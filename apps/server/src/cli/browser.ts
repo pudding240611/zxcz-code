@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -42,11 +43,7 @@ const runStep = Effect.fn("browserSetup.runStep")(function* (
 /** Under sudo, an unspecified home uses the invoking user's ~/.t3. */
 const setupBaseDir = Effect.fn("browserSetup.baseDir")(function* (explicit: Option.Option<string>) {
   const env = yield* HostProcess.Environment;
-  const raw =
-    Option.getOrUndefined(explicit)?.trim() ||
-    env.ZXCZ_HOME?.trim() ||
-    env.T3CODE_HOME?.trim() ||
-    undefined;
+  const raw = Option.getOrUndefined(explicit)?.trim() || readZxczEnv(env, "HOME")?.trim();
   if (raw !== undefined || env.SUDO_USER === undefined) return yield* resolveBaseDir(raw);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const entry = yield* spawner
@@ -123,7 +120,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       // sudo resets the environment, so a chosen home has to be on the command line.
       const setupCommand = yield* resolveRootCliCommand(
         PreviewBrowserHost.SETUP_SUBCOMMAND,
-        Option.isSome(baseDir) || Boolean(env.ZXCZ_HOME?.trim()) || Boolean(env.T3CODE_HOME?.trim())
+        Option.isSome(baseDir) || Boolean(readZxczEnv(env, "HOME"))
           ? ["--base-dir", baseDirPath]
           : [],
       );

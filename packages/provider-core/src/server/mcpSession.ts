@@ -1,4 +1,5 @@
 import type { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { readZxczEnv, type EnvRecord } from "@t3tools/shared/zxczEnv";
 import type * as Effect from "effect/Effect";
 
 /**
@@ -20,10 +21,8 @@ export function parseMcpToolExposureMode(
 }
 
 /** True when `ZXCZ_DISABLE_BUILTIN_MCP` (or legacy `T3CODE_DISABLE_BUILTIN_MCP`) disables per-thread built-in MCP registration. */
-export function isBuiltinMcpDisabledByEnv(): boolean {
-  const raw = (
-    process.env.ZXCZ_DISABLE_BUILTIN_MCP?.trim() || process.env.T3CODE_DISABLE_BUILTIN_MCP?.trim()
-  )?.toLowerCase();
+export function isBuiltinMcpDisabledByEnv(env: EnvRecord = process.env): boolean {
+  const raw = readZxczEnv(env, "DISABLE_BUILTIN_MCP")?.trim().toLowerCase();
   return raw === "1" || raw === "true";
 }
 

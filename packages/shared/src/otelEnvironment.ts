@@ -9,6 +9,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 
 import { OtlpHeadersFromString, OtlpProtocol, type SignalExport } from "./observability.ts";
+import { readZxczEnv } from "./zxczEnv.ts";
 
 type OtlpSignalName = "TRACES" | "METRICS" | "LOGS";
 
@@ -347,17 +348,21 @@ export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>
   T3CODE_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
 
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
-  Config.all({
-    ...sdkFlags,
-    zxczTelemetry: flag("ZXCZ_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
-    telemetry: flag("T3CODE_TELEMETRY_ENABLED", T3CODE_TRUE, T3CODE_FALSE, String),
-  }).pipe(
-    Effect.map(
-      ({ zxczTelemetry, telemetry, t3, spec }) =>
-        (zxczTelemetry.value ?? telemetry.value ?? !isCiEnvironment(env)) &&
+  Config.all(sdkFlags).pipe(
+    Effect.map(({ t3, spec }) => {
+      const raw = readZxczEnv(env, "TELEMETRY_ENABLED")?.trim().toLowerCase();
+      const telemetry =
+        raw !== undefined && T3CODE_TRUE.includes(raw)
+          ? true
+          : raw !== undefined && T3CODE_FALSE.includes(raw)
+            ? false
+            : undefined;
+      return (
+        (telemetry ?? !isCiEnvironment(env)) &&
         !isDoNotTrackSet(env) &&
-        !(t3.value ?? spec.value ?? false),
-    ),
+        !(t3.value ?? spec.value ?? false)
+      );
+    }),
     Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
     Effect.orDie,
     Effect.runSync,
@@ -376,7 +381,11 @@ export interface SignalEndpoint {
 export const resolveSignalEndpoint = (
   otel: OtelEnvironment,
   signal: SignalName,
-  t3: { readonly url: string | undefined; readonly export: SignalExport },
+  t3: {
+    readonly url: string | undefined;
+    readonly variable?: string | undefined;
+    readonly export: SignalExport;
+  },
   fallback: { readonly bootstrapUrl: string | undefined; readonly settingsUrl: string | undefined },
 ): SignalEndpoint | undefined => {
   if (otel.disabled) {
@@ -388,7 +397,7 @@ export const resolveSignalEndpoint = (
       url: t3Url,
       export: t3.export,
       source: "environment",
-      variable: `T3CODE_OTLP_${signal.toUpperCase()}_URL`,
+      variable: t3.variable ?? `T3CODE_OTLP_${signal.toUpperCase()}_URL`,
     };
   }
   return OtelSignal.$match(otel[signal], {

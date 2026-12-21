@@ -2,6 +2,7 @@ import * as NodeDns from "node:dns";
 import * as NodeNet from "node:net";
 
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
+import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -10,12 +11,14 @@ import * as Schema from "effect/Schema";
  * Hosts that may receive webhooks although they are private or plain `http:`, for testing
  * against a local receiver. Comma-separated host names or addresses; unset denies them all.
  */
-export const ALLOWED_HOSTS_ENV = "T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS";
+export const ALLOWED_HOSTS_ENV = "ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS";
+export const LEGACY_ALLOWED_HOSTS_ENV = "T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS";
 
-export const allowedHosts = Config.String(ALLOWED_HOSTS_ENV).pipe(
-  Config.withDefault(""),
-  Config.map((value) => value.split(",").filter((host) => host.trim() !== "")),
-);
+export const allowedHosts = zxczConfigWithDefault(
+  "MCP_WEBHOOK_ALLOWED_HOSTS",
+  Config.String,
+  "",
+).pipe(Config.map((value) => value.split(",").filter((host) => host.trim() !== "")));
 
 export class WebhookAddressRejected extends Schema.TaggedError<WebhookAddressRejected>()(
   "WebhookAddressRejected",

@@ -5,7 +5,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -23,6 +22,7 @@ import {
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { type ReleaseChannel, releaseResourceAttributes } from "@t3tools/shared/releaseResource";
+import { optionalZxczConfigName } from "@t3tools/shared/zxczEnv";
 import packageJson from "../package.json" with { type: "json" };
 
 // Official release workflows set this telemetry channel; other builds report dev.
@@ -33,14 +33,7 @@ export const telemetryChannel: ReleaseChannel =
 
 /** A blank value is unset; nonblank values (including paths) retain their original whitespace. */
 export const optionalEnvStringWithAlias = (primary: string, legacy: string) =>
-  Config.all([
-    Config.String(primary).pipe(Config.option),
-    Config.String(legacy).pipe(Config.option),
-  ]).pipe(
-    Config.map((values) =>
-      Option.firstSomeOf(values.map(Option.filter((value: string) => value.trim() !== ""))),
-    ),
-  );
+  optionalZxczConfigName(primary, legacy, Config.String);
 
 export const DEFAULT_PORT = 3773;
 

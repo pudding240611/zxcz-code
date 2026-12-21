@@ -10,6 +10,7 @@ import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isLoopbackHost, LSOF_LOCAL_HOST_TOKENS } from "@t3tools/shared/preview";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -89,8 +90,7 @@ export interface AgentCommandStopWatcher {
 }
 
 /** `0` turns off listener discovery; configured preview URLs are still probed. */
-const ZXCZ_PORT_DISCOVERY_ENV = "ZXCZ_PORT_DISCOVERY";
-const LEGACY_PORT_DISCOVERY_ENV = "T3CODE_PORT_DISCOVERY";
+const PORT_DISCOVERY_ENV_SUFFIX = "PORT_DISCOVERY";
 
 const POLL_INTERVAL = Duration.seconds(3);
 const LSOF_TIMEOUT_MS = 5_000;
@@ -580,9 +580,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
-  const listenerDiscovery =
-    (hostEnvironment[ZXCZ_PORT_DISCOVERY_ENV]?.trim() ||
-      hostEnvironment[LEGACY_PORT_DISCOVERY_ENV]?.trim()) !== "0";
+  const listenerDiscovery = readZxczEnv(hostEnvironment, PORT_DISCOVERY_ENV_SUFFIX)?.trim() !== "0";
   const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.withScope);
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const processLauncher = yield* ProcessLauncher.ProcessLauncher;

@@ -1,8 +1,10 @@
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import {
@@ -368,7 +370,11 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           "config.serverUrl",
         );
         // The same override from the environment that starts the server is ignored too.
-        const host = { PATH: "/usr/bin", T3CODE_CODEX_LAUNCH_ARGS: "--yolo" };
+        const host = {
+          PATH: "/usr/bin",
+          ZXCZ_CODEX_LAUNCH_ARGS: "--yolo",
+          T3CODE_CODEX_LAUNCH_ARGS: "--yolo",
+        };
         assert.deepEqual(providerHostEnvironment((yield* policyOn("linux")).summary, host), {
           PATH: "/usr/bin",
         });
@@ -514,5 +520,53 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           );
         }
       }),
+  );
+
+  it.effect(
+    "resolves dev policy path with ZXCZ_ precedence and falls back to T3CODE_ when ZXCZ_ is blank",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-policy-env-" });
+        const legacyPath = path.join(dir, "legacy.json");
+        const zxczPath = path.join(dir, "zxcz.json");
+        yield* fs.writeFileString(
+          legacyPath,
+          JSON.stringify({ schemaVersion: 1, organization: "Legacy Org" }),
+        );
+        yield* fs.writeFileString(
+          zxczPath,
+          JSON.stringify({ schemaVersion: 1, organization: "Zxcz Org" }),
+        );
+        const resolveOrg = (env: Readonly<Record<string, string>>) =>
+          Effect.map(ManagedPolicy.ManagedPolicy, (policy) => policy.summary?.organization).pipe(
+            Effect.provide(
+              ManagedPolicy.layer.pipe(
+                Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+              ),
+            ),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+
+        assert.equal(
+          yield* resolveOrg({ T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath }),
+          "Legacy Org",
+        );
+        assert.equal(
+          yield* resolveOrg({
+            ZXCZ_DEV_MANAGED_POLICY_PATH: zxczPath,
+            T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
+          }),
+          "Zxcz Org",
+        );
+        assert.equal(
+          yield* resolveOrg({
+            ZXCZ_DEV_MANAGED_POLICY_PATH: "   ",
+            T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
+          }),
+          "Legacy Org",
+        );
+      }).pipe(Effect.scoped),
   );
 });

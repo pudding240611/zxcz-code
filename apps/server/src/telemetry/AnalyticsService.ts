@@ -1,6 +1,7 @@
 // T3 ingest retains events and deduplicates retries by UUID.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isCiEnvironment, isDoNotTrackSet } from "@t3tools/shared/otelEnvironment";
+import { optionalZxczConfig, readZxczEnv, zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import type { ClientOs } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -68,16 +69,11 @@ function retryDelayMs(failures: number, random: number): number {
 }
 
 const TelemetryEnvConfig = Config.all({
-  ingestKey: Config.String("T3CODE_TELEMETRY_KEY").pipe(Config.withDefault("")),
-  ingestHost: Config.String("T3CODE_TELEMETRY_HOST").pipe(Config.withDefault("")),
-  enabled: Config.Boolean("ZXCZ_TELEMETRY_ENABLED").pipe(
-    Config.orElse(() => Config.Boolean("T3CODE_TELEMETRY_ENABLED")),
-    Config.option,
-  ),
-  flushBatchSize: Config.Number("T3CODE_TELEMETRY_FLUSH_BATCH_SIZE").pipe(Config.withDefault(20)),
-  maxBufferedEvents: Config.Number("T3CODE_TELEMETRY_MAX_BUFFERED_EVENTS").pipe(
-    Config.withDefault(1_000),
-  ),
+  ingestKey: zxczConfigWithDefault("TELEMETRY_KEY", Config.String, ""),
+  ingestHost: zxczConfigWithDefault("TELEMETRY_HOST", Config.String, ""),
+  enabled: optionalZxczConfig("TELEMETRY_ENABLED", Config.Boolean),
+  flushBatchSize: zxczConfigWithDefault("TELEMETRY_FLUSH_BATCH_SIZE", Config.Number, 20),
+  maxBufferedEvents: zxczConfigWithDefault("TELEMETRY_MAX_BUFFERED_EVENTS", Config.Number, 1_000),
   wslDistroName: Config.String("WSL_DISTRO_NAME").pipe(Config.option),
 });
 
@@ -150,7 +146,8 @@ function serverOsFromNodePlatform(platform: string): ClientOs {
 export const make = Effect.gen(function* () {
   const telemetryConfig = yield* TelemetryEnvConfig;
   const hostEnvironment = yield* HostProcess.Environment;
-  const awaitingShellConsent = hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1";
+  const awaitingShellConsent =
+    readZxczEnv(hostEnvironment, "DESKTOP_SHELL_DISCOVERY_PENDING") === "1";
   const enabledByDefault = !isCiEnvironment(hostEnvironment);
   const enabledAtStartup =
     telemetryConfig.ingestHost.trim() !== "" &&
@@ -164,12 +161,9 @@ export const make = Effect.gen(function* () {
     if (!enabledAtStartup || !policyAllows || isDoNotTrackSet(hostEnvironment))
       return Effect.succeed(false);
     if (!awaitingShellConsent) return Effect.succeed(true);
-    if (hostEnvironment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING === "1")
+    if (readZxczEnv(hostEnvironment, "DESKTOP_SHELL_DISCOVERY_PENDING") === "1")
       return Effect.succeed(false);
-    const preference =
-      hostEnvironment.ZXCZ_TELEMETRY_ENABLED?.trim() ||
-      hostEnvironment.T3CODE_TELEMETRY_ENABLED?.trim() ||
-      undefined;
+    const preference = readZxczEnv(hostEnvironment, "TELEMETRY_ENABLED")?.trim();
     return Config.Boolean("ZXCZ_TELEMETRY_ENABLED").pipe(
       Config.withDefault(enabledByDefault),
       Effect.provideService(

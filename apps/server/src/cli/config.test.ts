@@ -1112,4 +1112,86 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
     }),
   );
+
+  it.effect(
+    "resolves core server env vars with ZXCZ_ precedence and falls back to T3CODE_ when ZXCZ_ is blank",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const legacyHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-legacy-home-" });
+        const zxczHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-zxcz-home-" });
+        const legacyToken = "legacy-dev-auth-token-that-is-at-least-32-chars";
+        const zxczToken = "zxcz-dev-auth-token-that-is-at-least-32-chars-ok";
+        const resolveWith = (env: Record<string, string>) =>
+          resolveServerConfig(
+            {
+              ...minimalWebFlags(legacyHome),
+              baseDir: Option.none(),
+              port: Option.none(),
+              devUrl: Option.some(new URL("http://localhost:5173")),
+            },
+            Option.none(),
+            { prepareDirectories: false },
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                NetService.layer,
+              ),
+            ),
+            Effect.map((c) => ({
+              baseDir: c.baseDir,
+              port: c.port,
+              host: c.host,
+              devAuthToken: c.devAuthToken && Redacted.value(c.devAuthToken),
+              otlpTracesUrl: c.otlpTracesUrl,
+              otlpTracesVariable: c.otlpTracesVariable,
+            })),
+          );
+
+        const legacyEnv = {
+          T3CODE_HOME: legacyHome,
+          T3CODE_PORT: "4111",
+          T3CODE_HOST: "127.0.0.1",
+          T3CODE_DEV_AUTH_TOKEN: legacyToken,
+          T3CODE_OTLP_TRACES_URL: "http://legacy:4318/v1/traces",
+        };
+        const expectedLegacy = {
+          baseDir: legacyHome,
+          port: 4111,
+          host: "127.0.0.1",
+          devAuthToken: legacyToken,
+          otlpTracesUrl: "http://legacy:4318/v1/traces",
+          otlpTracesVariable: "T3CODE_OTLP_TRACES_URL",
+        };
+        expect(yield* resolveWith(legacyEnv)).toEqual(expectedLegacy);
+        expect(
+          yield* resolveWith({
+            ...legacyEnv,
+            ZXCZ_HOME: zxczHome,
+            ZXCZ_PORT: "4222",
+            ZXCZ_HOST: "127.0.0.2",
+            ZXCZ_DEV_AUTH_TOKEN: zxczToken,
+            ZXCZ_OTLP_TRACES_URL: "http://zxcz:4318/v1/traces",
+          }),
+        ).toEqual({
+          baseDir: zxczHome,
+          port: 4222,
+          host: "127.0.0.2",
+          devAuthToken: zxczToken,
+          otlpTracesUrl: "http://zxcz:4318/v1/traces",
+          otlpTracesVariable: "ZXCZ_OTLP_TRACES_URL",
+        });
+        expect(
+          yield* resolveWith({
+            ...legacyEnv,
+            ZXCZ_HOME: "   ",
+            ZXCZ_PORT: "",
+            ZXCZ_HOST: " \t ",
+            ZXCZ_DEV_AUTH_TOKEN: "   ",
+            ZXCZ_OTLP_TRACES_URL: "  ",
+          }),
+        ).toEqual(expectedLegacy);
+      }),
+  );
 });
