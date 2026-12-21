@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Effect from "effect/Effect";
 
 export const PRIVATE_DIR_MODE = 0o700;
@@ -17,7 +18,7 @@ function isTruthyEnv(value: string | undefined): boolean {
 
 function shouldSkipRestrictiveUmask(env: NodeJS.ProcessEnv = process.env): boolean {
   if (Boolean(env.VITEST) || env.NODE_ENV === "test") return true;
-  if (isTruthyEnv(env.T3CODE_KEEP_UMASK)) return true;
+  if (isTruthyEnv(readZxczEnv(env, "KEEP_UMASK"))) return true;
   return false;
 }
 

@@ -6,7 +6,11 @@ import {
   type SignalExport,
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
-import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
+import {
+  optionalZxczConfig,
+  optionalZxczConfigWithVariable,
+  zxczConfigWithDefault,
+} from "@t3tools/shared/zxczEnv";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { DesktopBackendBootstrap, PortSchema } from "@t3tools/contracts";
 import * as Config from "effect/Config";
@@ -52,16 +56,7 @@ export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.optional,
 );
 
-export const envHomeConfig = Config.all({
-  zxczHome: Config.String("ZXCZ_HOME").pipe(Config.option),
-  legacyHome: Config.String("T3CODE_HOME").pipe(Config.option),
-}).pipe(
-  Config.map(({ zxczHome, legacyHome }) =>
-    Option.fromUndefinedOr(
-      preferredZxczEnvValue(Option.getOrUndefined(zxczHome), Option.getOrUndefined(legacyHome)),
-    ),
-  ),
-);
+export const envHomeConfig = optionalZxczConfig("HOME", Config.String);
 const devUrlFlag = Flag.String("dev-url").pipe(
   Flag.withSchema(Schema.URLFromString),
   Flag.withDescription("Dev web URL to proxy/redirect to (equivalent to VITE_DEV_SERVER_URL)."),
@@ -107,54 +102,45 @@ const lanFlag = Flag.Boolean("lan").pipe(
   Flag.optional,
 );
 
-export const traceFileConfig = Config.String("T3CODE_TRACE_FILE").pipe(
-  Config.option,
+export const traceFileConfig = optionalZxczConfig("TRACE_FILE", Config.String).pipe(
   Config.map(Option.getOrUndefined),
 );
-export const traceMaxFilesConfig = Config.Int("T3CODE_TRACE_MAX_FILES").pipe(
-  Config.withDefault(10),
-);
+export const traceMaxFilesConfig = zxczConfigWithDefault("TRACE_MAX_FILES", Config.Int, 10);
 
 const EnvServerConfig = Config.all({
-  logLevel: Config.LogLevel("T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
-  traceMinLevel: Config.LogLevel("T3CODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
-  traceTimingEnabled: Config.Boolean("T3CODE_TRACE_TIMING_ENABLED").pipe(Config.withDefault(true)),
+  logLevel: zxczConfigWithDefault("LOG_LEVEL", Config.LogLevel, "Info"),
+  traceMinLevel: zxczConfigWithDefault("TRACE_MIN_LEVEL", Config.LogLevel, "Info"),
+  traceTimingEnabled: zxczConfigWithDefault("TRACE_TIMING_ENABLED", Config.Boolean, true),
   traceFile: traceFileConfig,
-  traceMaxBytes: Config.Int("T3CODE_TRACE_MAX_BYTES").pipe(Config.withDefault(10 * 1024 * 1024)),
+  traceMaxBytes: zxczConfigWithDefault("TRACE_MAX_BYTES", Config.Int, 10 * 1024 * 1024),
   traceMaxFiles: traceMaxFilesConfig,
-  traceBatchWindowMs: Config.Int("T3CODE_TRACE_BATCH_WINDOW_MS").pipe(Config.withDefault(1_000)),
-  otlpTracesUrl: Config.String("T3CODE_OTLP_TRACES_URL").pipe(
-    Config.option,
+  traceBatchWindowMs: zxczConfigWithDefault("TRACE_BATCH_WINDOW_MS", Config.Int, 1_000),
+  otlpTracesUrl: optionalZxczConfigWithVariable("OTLP_TRACES_URL", Config.String).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  otlpMetricsUrl: Config.String("T3CODE_OTLP_METRICS_URL").pipe(
-    Config.option,
+  otlpMetricsUrl: optionalZxczConfigWithVariable("OTLP_METRICS_URL", Config.String).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  otlpLogsUrl: Config.String("T3CODE_OTLP_LOGS_URL").pipe(
-    Config.option,
+  otlpLogsUrl: optionalZxczConfigWithVariable("OTLP_LOGS_URL", Config.String).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  otlpExportIntervalMs: Config.Int("T3CODE_OTLP_EXPORT_INTERVAL_MS").pipe(
-    Config.withDefault(10_000),
+  otlpExportIntervalMs: zxczConfigWithDefault("OTLP_EXPORT_INTERVAL_MS", Config.Int, 10_000),
+  otlpHeaders: optionalZxczConfig("OTLP_HEADERS", (name) =>
+    Config.schema(OtlpHeadersFromString, name),
+  ).pipe(Config.map(Option.getOrUndefined)),
+  otlpProtocol: zxczConfigWithDefault(
+    "OTLP_PROTOCOL",
+    (name) => Config.schema(OtlpProtocol, name),
+    "http/json",
   ),
-  otlpHeaders: Config.schema(OtlpHeadersFromString, "T3CODE_OTLP_HEADERS").pipe(
-    Config.option,
+  mode: optionalZxczConfig("MODE", (name) => Config.schema(ServerConfig.RuntimeMode, name)).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  otlpProtocol: Config.schema(OtlpProtocol, "T3CODE_OTLP_PROTOCOL").pipe(
-    Config.withDefault("http/json"),
-  ),
-  mode: Config.schema(ServerConfig.RuntimeMode, "T3CODE_MODE").pipe(
-    Config.option,
-    Config.map(Option.getOrUndefined),
-  ),
-  port: Config.Port("T3CODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  host: Config.String("T3CODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  port: optionalZxczConfig("PORT", Config.Port).pipe(Config.map(Option.getOrUndefined)),
+  host: optionalZxczConfig("HOST", Config.String).pipe(Config.map(Option.getOrUndefined)),
   t3Home: envHomeConfig.pipe(Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(
-    Config.withDefault(""),
+  devAllowedOrigins: zxczConfigWithDefault("DEV_ALLOWED_ORIGINS", Config.String, "").pipe(
     Config.map((value) =>
       value
         .split(",")
@@ -162,51 +148,48 @@ const EnvServerConfig = Config.all({
         .filter((entry) => entry.length > 0),
     ),
   ),
-  noBrowser: Config.Boolean("T3CODE_NO_BROWSER").pipe(
-    Config.option,
+  noBrowser: optionalZxczConfig("NO_BROWSER", Config.Boolean).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  bootstrapFd: Config.Int("T3CODE_BOOTSTRAP_FD").pipe(
-    Config.option,
+  bootstrapFd: optionalZxczConfig("BOOTSTRAP_FD", Config.Int).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  autoBootstrapProjectFromCwd: Config.Boolean("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD").pipe(
-    Config.option,
+  autoBootstrapProjectFromCwd: optionalZxczConfig(
+    "AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
+    Config.Boolean,
+  ).pipe(Config.map(Option.getOrUndefined)),
+  logWebSocketEvents: optionalZxczConfig("LOG_WS_EVENTS", Config.Boolean).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  logWebSocketEvents: Config.Boolean("T3CODE_LOG_WS_EVENTS").pipe(
-    Config.option,
+  tailscaleServeEnabled: optionalZxczConfig("TAILSCALE_SERVE", Config.Boolean).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  tailscaleServeEnabled: Config.Boolean("T3CODE_TAILSCALE_SERVE").pipe(
-    Config.option,
+  tailscaleServePort: optionalZxczConfig("TAILSCALE_SERVE_PORT", Config.Port).pipe(
     Config.map(Option.getOrUndefined),
   ),
-  tailscaleServePort: Config.Port("T3CODE_TAILSCALE_SERVE_PORT").pipe(
-    Config.option,
-    Config.map(Option.getOrUndefined),
-  ),
-  lan: Config.Boolean("T3CODE_LAN").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  lan: optionalZxczConfig("LAN", Config.Boolean).pipe(Config.map(Option.getOrUndefined)),
 });
 
-const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
-  Config.map((token) => Redacted.make(Redacted.value(token).trim())),
-  Config.mapEffect((token) =>
-    Redacted.value(token).length === 0 || Redacted.value(token).length >= 32
-      ? Effect.succeed(token)
-      : Effect.fail(
-          new Config.ConfigError(
-            new Schema.SchemaError(
-              new SchemaIssue.InvalidValue({
-                message: "T3CODE_DEV_AUTH_TOKEN must contain at least 32 characters.",
-              }),
-            ),
-          ),
-        ),
+const DevAuthTokenConfig = optionalZxczConfigWithVariable("DEV_AUTH_TOKEN", Config.Redacted).pipe(
+  Config.mapEffect(
+    Option.match({
+      onNone: () => Effect.undefined,
+      onSome: ({ value, variable }) => {
+        const token = Redacted.make(Redacted.value(value).trim());
+        return Redacted.value(token).length >= 32
+          ? Effect.succeed(token)
+          : Effect.fail(
+              new Config.ConfigError(
+                new Schema.SchemaError(
+                  new SchemaIssue.InvalidValue({
+                    message: `${variable} must contain at least 32 characters.`,
+                  }),
+                ),
+              ),
+            );
+      },
+    }),
   ),
-  Config.option,
-  Config.map(Option.filter((token) => Redacted.value(token).length > 0)),
-  Config.map(Option.getOrUndefined),
 );
 
 export interface CliServerFlags {
@@ -481,7 +464,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const traces = OtelEnvironment.resolveSignalEndpoint(
     otel,
     "traces",
-    { url: env.otlpTracesUrl, export: signalExport },
+    { url: env.otlpTracesUrl?.value, variable: env.otlpTracesUrl?.variable, export: signalExport },
     {
       bootstrapUrl: bootstrap?.otlpTracesUrl,
       settingsUrl: persistedObservabilitySettings.otlpTracesUrl,
@@ -490,7 +473,11 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const metrics = OtelEnvironment.resolveSignalEndpoint(
     otel,
     "metrics",
-    { url: env.otlpMetricsUrl, export: signalExport },
+    {
+      url: env.otlpMetricsUrl?.value,
+      variable: env.otlpMetricsUrl?.variable,
+      export: signalExport,
+    },
     {
       bootstrapUrl: bootstrap?.otlpMetricsUrl,
       settingsUrl: persistedObservabilitySettings.otlpMetricsUrl,
@@ -499,7 +486,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const logs = OtelEnvironment.resolveSignalEndpoint(
     otel,
     "logs",
-    { url: env.otlpLogsUrl, export: signalExport },
+    { url: env.otlpLogsUrl?.value, variable: env.otlpLogsUrl?.variable, export: signalExport },
     {
       bootstrapUrl: bootstrap?.otlpLogsUrl,
       settingsUrl: persistedObservabilitySettings.otlpLogsUrl,

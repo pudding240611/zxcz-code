@@ -121,11 +121,7 @@ const recordTwentyEvents = Effect.gen(function* () {
 const analyticsLayerWith = (
   client: HttpClient.HttpClient,
   policy?: ManagedPolicyDocument,
-  telemetryEnv: {
-    readonly T3CODE_TELEMETRY_ENABLED?: boolean;
-    readonly T3CODE_TELEMETRY_KEY?: string;
-    readonly T3CODE_TELEMETRY_HOST?: string;
-  } = {
+  telemetryEnv: Readonly<Record<string, string | boolean | undefined>> = {
     T3CODE_TELEMETRY_ENABLED: true,
   },
 ) =>
@@ -353,6 +349,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       assert.deepEqual(yield* onCi({}), []);
       assert.equal((yield* onCi({ T3CODE_TELEMETRY_ENABLED: true })).length, 1);
     }),
+  );
+
+  it.effect(
+    "prefers ZXCZ_TELEMETRY_ENABLED over T3CODE_TELEMETRY_ENABLED and falls back when ZXCZ_ is blank",
+    () =>
+      Effect.gen(function* () {
+        const sendWith = (env: Readonly<Record<string, string>>) =>
+          sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, env).pipe(
+            Effect.provideService(HostProcess.Environment, {}),
+          );
+        assert.deepEqual(yield* sendWith({ T3CODE_TELEMETRY_ENABLED: "false" }), []);
+        assert.deepEqual(
+          yield* sendWith({ ZXCZ_TELEMETRY_ENABLED: "false", T3CODE_TELEMETRY_ENABLED: "true" }),
+          [],
+        );
+        assert.equal(
+          (yield* sendWith({
+            ZXCZ_TELEMETRY_ENABLED: "true",
+            T3CODE_TELEMETRY_ENABLED: "false",
+          })).length,
+          1,
+        );
+        assert.deepEqual(
+          yield* sendWith({ ZXCZ_TELEMETRY_ENABLED: "   ", T3CODE_TELEMETRY_ENABLED: "false" }),
+          [],
+        );
+      }),
   );
 
   it.effect("drops a batch the endpoint rejects without sending it again", () =>

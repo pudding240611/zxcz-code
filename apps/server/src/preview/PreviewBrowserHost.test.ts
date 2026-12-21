@@ -129,4 +129,20 @@ describe("diagnoseLaunchFailure", () => {
       expect(error).toBeUndefined();
     }),
   );
+
+  it("reads browser sandbox opt-out with ZXCZ_ precedence and blank ZXCZ_ fallback", () => {
+    expect(PreviewBrowserHost.sandboxDisabled({ T3CODE_SERVER_BROWSER_SANDBOX: "0" })).toBe(true);
+    expect(
+      PreviewBrowserHost.sandboxDisabled({
+        ZXCZ_SERVER_BROWSER_SANDBOX: "1",
+        T3CODE_SERVER_BROWSER_SANDBOX: "0",
+      }),
+    ).toBe(false);
+    expect(
+      PreviewBrowserHost.sandboxDisabled({
+        ZXCZ_SERVER_BROWSER_SANDBOX: "  ",
+        T3CODE_SERVER_BROWSER_SANDBOX: "0",
+      }),
+    ).toBe(true);
+  });
 });

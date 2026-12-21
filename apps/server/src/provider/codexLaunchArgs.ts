@@ -6,15 +6,21 @@ import {
 import * as Effect from "effect/Effect";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
+const ZXCZ_CODEX_LAUNCH_ARGS_ENV = "ZXCZ_CODEX_LAUNCH_ARGS";
 const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
+const CODEX_LAUNCH_ARGS_ENV_NAMES = new Set([
+  ZXCZ_CODEX_LAUNCH_ARGS_ENV,
+  T3CODE_CODEX_LAUNCH_ARGS_ENV,
+]);
 
 export const resolveCodexLaunchArgs = (
   launchArgs?: string,
   environment: NodeJS.ProcessEnv = process.env,
 ) => {
-  const override = environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
-  return override?.trim() ? override : launchArgs?.trim() || "";
+  const override = readZxczEnv(environment, "CODEX_LAUNCH_ARGS");
+  return override ?? (launchArgs?.trim() || "");
 };
 
 // Consume host-only launch configuration before stripping it from the child environment.
@@ -24,16 +30,20 @@ export const resolveCodexInstanceLaunch = Effect.fn(function* (
   hostEnvironment: NodeJS.ProcessEnv,
 ) {
   const overrides = yield* applyProviderInstanceEnvironment(
-    instanceEnvironment?.filter(
-      (variable) => variable.name.toUpperCase() === T3CODE_CODEX_LAUNCH_ARGS_ENV,
+    instanceEnvironment?.filter((variable) =>
+      CODEX_LAUNCH_ARGS_ENV_NAMES.has(variable.name.toUpperCase()),
     ),
-    { [T3CODE_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[T3CODE_CODEX_LAUNCH_ARGS_ENV] },
+    {
+      [ZXCZ_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[ZXCZ_CODEX_LAUNCH_ARGS_ENV],
+      [T3CODE_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[T3CODE_CODEX_LAUNCH_ARGS_ENV],
+    },
   );
   const environment = yield* mergeProviderInstanceEnvironment(
     "codex",
     instanceEnvironment,
     hostEnvironment,
   );
+  delete environment[ZXCZ_CODEX_LAUNCH_ARGS_ENV];
   delete environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
   return {
     launchArgs:

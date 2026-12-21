@@ -65,7 +65,23 @@ describe("filePermissions", () => {
         }),
         undefined,
       );
-      assert.deepEqual(applied, [RESTRICTIVE_UMASK]);
+      assert.equal(
+        yield* applyRestrictiveUmask({
+          platform: "linux",
+          env: { ZXCZ_KEEP_UMASK: "0", T3CODE_KEEP_UMASK: "1" },
+          setUmask: mockSetUmask,
+        }),
+        0o022,
+      );
+      assert.equal(
+        yield* applyRestrictiveUmask({
+          platform: "linux",
+          env: { ZXCZ_KEEP_UMASK: "   ", T3CODE_KEEP_UMASK: "1" },
+          setUmask: mockSetUmask,
+        }),
+        undefined,
+      );
+      assert.deepEqual(applied, [RESTRICTIVE_UMASK, RESTRICTIVE_UMASK]);
     }),
   );
 

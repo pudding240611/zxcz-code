@@ -1,5 +1,6 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -63,4 +64,26 @@ it.effect("refuses private callbacks unless allowlisted, and the client never re
       "localhost is not a public address",
     );
   }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("reads webhook allowed hosts with ZXCZ_ precedence and blank ZXCZ_ fallback", () =>
+  Effect.gen(function* () {
+    const read = (env: Readonly<Record<string, string>>) =>
+      McpWebhookTransport.allowedHosts.pipe(
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+      );
+    expect(yield* read({ T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1" })).toEqual(["127.0.0.1"]);
+    expect(
+      yield* read({
+        ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS: "localhost",
+        T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1",
+      }),
+    ).toEqual(["localhost"]);
+    expect(
+      yield* read({
+        ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS: "   ",
+        T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1",
+      }),
+    ).toEqual(["127.0.0.1"]);
+  }),
 );

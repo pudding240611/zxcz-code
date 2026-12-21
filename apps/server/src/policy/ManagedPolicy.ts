@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { optionalZxczConfig } from "@t3tools/shared/zxczEnv";
 import {
   ManagedPolicyFileError,
   managedPolicyPath,
@@ -182,7 +183,7 @@ const make = Effect.gen(function* () {
   // builds never do: any override a user can set is a way around the policy.
   const devPath =
     telemetryChannel === "dev"
-      ? yield* Config.option(Config.String("T3CODE_DEV_MANAGED_POLICY_PATH")).pipe(
+      ? yield* optionalZxczConfig("DEV_MANAGED_POLICY_PATH", Config.String).pipe(
           Effect.orElseSucceed(() => Option.none<string>()),
         )
       : Option.none<string>();

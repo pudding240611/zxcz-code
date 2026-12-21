@@ -31,11 +31,26 @@ describe("ResourceMonitorBinary", () => {
         Effect.provideService(HostProcess.Platform, "freebsd"),
         Effect.provideService(HostProcess.Architecture, "ia32"),
         Effect.provideService(HostProcess.Environment, {
+          ZXCZ_RESOURCE_MONITOR_PATH: "   ",
           T3CODE_RESOURCE_MONITOR_PATH: binaryPath,
         }),
       );
 
       assert.equal(yield* service.resolve, binaryPath);
+
+      const zxczBinaryPath = `${baseDir}/zxcz-resource-monitor`;
+      yield* fileSystem.writeFileString(zxczBinaryPath, "binary");
+      yield* fileSystem.chmod(zxczBinaryPath, 0o755);
+      const zxczService = yield* ResourceMonitorBinary.make().pipe(
+        Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+        Effect.provideService(HostProcess.Platform, "freebsd"),
+        Effect.provideService(HostProcess.Architecture, "ia32"),
+        Effect.provideService(HostProcess.Environment, {
+          ZXCZ_RESOURCE_MONITOR_PATH: zxczBinaryPath,
+          T3CODE_RESOURCE_MONITOR_PATH: binaryPath,
+        }),
+      );
+      assert.equal(yield* zxczService.resolve, zxczBinaryPath);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

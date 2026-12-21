@@ -1,3 +1,4 @@
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
@@ -43,7 +44,7 @@ export async function runCliCommand() {
     attachConsoleStdin();
     const importStart = performance.now();
     const { runCli } = await import("./binCli.ts");
-    if (process.env.T3CODE_STARTUP_PROFILE_DIR) {
+    if (readZxczEnv(process.env, "STARTUP_PROFILE_DIR")) {
       performance.measure("server.import.binCli", { start: importStart });
     }
     runCli();

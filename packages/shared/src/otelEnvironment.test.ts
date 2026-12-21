@@ -438,6 +438,24 @@ describe("isRelayTracingEnabled", () => {
     assert.isFalse(
       OtelEnvironment.isRelayTracingEnabled({ CI: "true", T3CODE_TELEMETRY_ENABLED: "false" }),
     );
+    assert.isFalse(
+      OtelEnvironment.isRelayTracingEnabled({
+        ZXCZ_TELEMETRY_ENABLED: "false",
+        T3CODE_TELEMETRY_ENABLED: "true",
+      }),
+    );
+    assert.isTrue(
+      OtelEnvironment.isRelayTracingEnabled({
+        ZXCZ_TELEMETRY_ENABLED: "true",
+        T3CODE_TELEMETRY_ENABLED: "false",
+      }),
+    );
+    assert.isFalse(
+      OtelEnvironment.isRelayTracingEnabled({
+        ZXCZ_TELEMETRY_ENABLED: "   ",
+        T3CODE_TELEMETRY_ENABLED: "false",
+      }),
+    );
   });
 
   it.effect("product opt-out beats SDK enable without disabling user-configured tracing", () =>
