@@ -144,19 +144,19 @@ Memory records and private-thread fences are tagged with the active environment 
 
 A WebSocket session scoped only for `proposals:submit` receives a submission receipt for its
 enrolled projects. An outside MCP client also needs approval for write access and enrollment.
-The server owner configures `T3CODE_PROPOSAL_SOURCE_PROJECTS` as a JSON object keyed by session ID,
+The server owner configures `ZXCZ_PROPOSAL_SOURCE_PROJECTS` (legacy `T3CODE_PROPOSAL_SOURCE_PROJECTS` still works as a fallback) as a JSON object keyed by session ID,
 with an array of project IDs for each session. Session revocation still takes effect through
 the existing auth paths. In-app MCP agents derive the project from the calling thread.
 
 The Muse pull runs a server-side executable and may accept a binary or credential path override.
 WebSocket pulls require terminal operate access. Handing a proposal to a workflow also requires
 terminal operate access because the workflow definition chooses its own side effects and modes.
-Scheduled pulls use the server's `T3CODE_MUSE_BOT_BINARY`, `MUSE_COOKIES`, and `MUSE_VM_ID`
-configuration.
+Scheduled pulls use the server's `ZXCZ_MUSE_BOT_BINARY` (legacy `T3CODE_MUSE_BOT_BINARY` fallback),
+`MUSE_COOKIES`, and `MUSE_VM_ID` configuration.
 
 ### Reusable dev credential
 
-Web development servers can accept a fixed `T3CODE_DEV_AUTH_TOKEN` across worktrees and ports on one
+Web development servers can accept a fixed `ZXCZ_DEV_AUTH_TOKEN` (legacy `T3CODE_DEV_AUTH_TOKEN` still works as a fallback) across worktrees and ports on one
 hostname (see the [development runbook](../operations/00_development.md#reusable-dev-credential)). It
 grants administrative access and is ignored by desktop and non-development servers.
 

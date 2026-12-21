@@ -38,7 +38,7 @@ Tools that act as a running zxcz Code thread (`delegate_task`, `create_threads`,
 
 - Use `t3_thread_launch` + `t3_thread_wait` / `t3_thread_read` to run and follow work.
 - Pass `projectId` or `threadId` explicitly (or `allProjects: true` on `t3_thread_list`).
-- **MCP Events (`io.modelcontextprotocol/events`)**: Bots can poll, stream, or subscribe via HTTPS webhooks (up to 1-hour leases; latest 1,000 milestones buffered in memory) for turn, approval, guest, PR watch, and workflow events. For local webhook testing, set `T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS=localhost,127.0.0.1` on the server.
+- **MCP Events (`io.modelcontextprotocol/events`)**: Bots can poll, stream, or subscribe via HTTPS webhooks (up to 1-hour leases; latest 1,000 milestones buffered in memory) for turn, approval, guest, PR watch, and workflow events. For local webhook testing, set `ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS=localhost,127.0.0.1` on the server (legacy `T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS` still works as a fallback when unset or blank).
 
 <a name="host-scripts-t3-thread"></a>
 

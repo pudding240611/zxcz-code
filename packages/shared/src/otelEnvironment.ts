@@ -253,6 +253,12 @@ const endpointSignal = (name: OtlpSignalName, own: Settings, generic: Settings):
 };
 
 const sdkFlags = {
+  zxcz: flag(
+    "ZXCZ_OTEL_SDK_DISABLED",
+    T3CODE_TRUE,
+    T3CODE_FALSE,
+    (value) => `ZXCZ_OTEL_SDK_DISABLED=${value} is not a yes or a no and was ignored`,
+  ),
   t3: flag(
     "T3CODE_OTEL_SDK_DISABLED",
     T3CODE_TRUE,
@@ -265,7 +271,7 @@ const sdkFlags = {
     ["true"],
     ["false"],
     (value) =>
-      `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or T3CODE_OTEL_SDK_DISABLED to say it any other way`,
+      `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or ZXCZ_OTEL_SDK_DISABLED to say it any other way`,
   ),
 };
 
@@ -282,8 +288,8 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
     logs: exporter("OTEL_LOGS_EXPORTER"),
   }),
 }).pipe(
-  Effect.map(({ t3, spec, resource, generic, exporters, ...own }) => {
-    const disabled = t3.value ?? spec.value ?? false;
+  Effect.map(({ zxcz, t3, spec, resource, generic, exporters, ...own }) => {
+    const disabled = zxcz.value ?? t3.value ?? spec.value ?? false;
     const signals = disabled
       ? undefined
       : {
@@ -295,16 +301,19 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
       signals === undefined ? [] : Object.values(signals).flatMap((resolved) => resolved.used),
     );
     const warnings = [
-      t3.warning,
+      zxcz.warning,
+      zxcz.value === undefined ? t3.warning : undefined,
       spec.warning,
       resource.warning,
       ...Array.from(used, (setting) => setting.warning),
     ].filter((warning) => warning !== undefined);
     if (disabled) {
       warnings.push(
-        t3.value
-          ? "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
-          : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set T3CODE_OTEL_SDK_DISABLED=false to export anyway",
+        zxcz.value
+          ? "ZXCZ_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
+          : t3.value
+            ? "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
+            : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set ZXCZ_OTEL_SDK_DISABLED=false to export anyway",
       );
     }
     return {
@@ -349,7 +358,7 @@ export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>
 
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
   Config.all(sdkFlags).pipe(
-    Effect.map(({ t3, spec }) => {
+    Effect.map(({ zxcz, t3, spec }) => {
       const raw = readZxczEnv(env, "TELEMETRY_ENABLED")?.trim().toLowerCase();
       const telemetry =
         raw !== undefined && T3CODE_TRUE.includes(raw)
@@ -360,7 +369,7 @@ export const isRelayTracingEnabled = (env: Readonly<Record<string, string | unde
       return (
         (telemetry ?? !isCiEnvironment(env)) &&
         !isDoNotTrackSet(env) &&
-        !(t3.value ?? spec.value ?? false)
+        !(zxcz.value ?? t3.value ?? spec.value ?? false)
       );
     }),
     Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
@@ -397,7 +406,7 @@ export const resolveSignalEndpoint = (
       url: t3Url,
       export: t3.export,
       source: "environment",
-      variable: t3.variable ?? `T3CODE_OTLP_${signal.toUpperCase()}_URL`,
+      variable: t3.variable ?? `ZXCZ_OTLP_${signal.toUpperCase()}_URL`,
     };
   }
   return OtelSignal.$match(otel[signal], {

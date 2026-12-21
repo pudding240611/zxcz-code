@@ -53,7 +53,7 @@ tar -cpf "$snapshot/legacy.tar" "$@" &&
 
 ```sh
 version='<已核实的目标版本号，不含 v>'
-T3CODE_VERSION="$version" sh /path/to/install.sh &&
+ZXCZ_VERSION="$version" sh /path/to/install.sh &&
   ~/.local/bin/zxcz service install &&
   ~/.local/bin/zxcz service status
 ```
@@ -72,4 +72,4 @@ T3CODE_VERSION="$version" sh /path/to/install.sh &&
 
 对已有原生归档且能通过数据库预检的旧版，使用 `zxcz update <版本> --allow-downgrade`。回到 `0.1.13-fork.gaa51d34f` 时恢复首次切换的停机快照。
 
-`T3CODE_RELEASE_BASE_URL` 只覆盖下载地址。镜像根目录下按 `v<版本>/` 存放归档和 `SHA256SUMS`。为 CLI 导出此变量，远程更新则写入 `~/.t3/service.env` 并重启服务。受管策略的 `limits.updates.feedUrl` 优先，也会用镜像根目录的平台更新清单（如 NAS 的 `latest-linux.yml`）替代 `zxcz update` 的 GitHub 版本发现。通过客户端安装公开发现的版本前，确认所用镜像有相同版本的归档和校验文件。[受管策略](../user/managed-policy.md)
+`ZXCZ_RELEASE_BASE_URL`（旧版 `T3CODE_RELEASE_BASE_URL` 和 `T3CODE_VERSION` 在对应 `ZXCZ_*` 未设置或为空时仍作为回退兼容）只覆盖下载地址。镜像根目录下按 `v<版本>/` 存放归档和 `SHA256SUMS`。为 CLI 导出此变量，远程更新则写入 `~/.t3/service.env` 并重启服务。受管策略的 `limits.updates.feedUrl` 优先，也会用镜像根目录的平台更新清单（如 NAS 的 `latest-linux.yml`）替代 `zxcz update` 的 GitHub 版本发现。通过客户端安装公开发现的版本前，确认所用镜像有相同版本的归档和校验文件。[受管策略](../user/managed-policy.md)
