@@ -7,7 +7,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -209,6 +215,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
               managedDirectory: "unused-managed-installation",
               resolve: () => Effect.succeed(executable),
               acquire,
+              state: Effect.succeed({
+                driver: ProviderDriverKind.make("codex"),
+                operationId: null,
+                phase: "idle",
+                downloadedBytes: 0,
+                totalBytes: null,
+                version: executable.version,
+                installedVersion: executable.version,
+                source: executable.source,
+                executablePath: executable.executablePath,
+                canRemove: false,
+                message: null,
+              }),
             }),
           ),
           Effect.provideService(

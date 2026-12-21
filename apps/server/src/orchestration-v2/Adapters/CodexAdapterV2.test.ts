@@ -1994,6 +1994,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Stream.runForEach((event) =>
           Effect.sync(() => {
             events.push(event);
+            if (event.type === "turn_item.updated") {
+              runtime.onTurnItemDelivered?.(event.turnItem);
+            }
           }).pipe(
             Effect.andThen(
               event.type === "turn.terminal"
@@ -11688,13 +11691,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
   it.effect("captures an MCP app's resource and holds the turn open until it lands", () =>
     Effect.gen(function* () {
+      const allowCapture = yield* Deferred.make<void>();
       const appCaptured = yield* Deferred.make<OrchestrationV2TurnItem>();
-      const harness = yield* makeCodexReplayHarness(mcpAppTranscript, (event) =>
-        event.type === "turn_item.updated" &&
-        event.turnItem.type === "dynamic_tool" &&
-        event.turnItem.status === "completed"
-          ? Deferred.succeed(appCaptured, event.turnItem)
-          : Effect.void,
+      const harness = yield* makeCodexReplayHarness(
+        mcpAppTranscript,
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.status === "completed"
+            ? Deferred.succeed(appCaptured, event.turnItem)
+            : Effect.void,
+        (method) =>
+          method === "mcpServer/resource/read" ? Deferred.await(allowCapture) : Effect.void,
       );
       const now = yield* DateTime.now;
 
@@ -11707,6 +11715,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           text: MCP_APP_PROMPT,
         }),
       );
+      yield* harness.firstTerminal;
+      assert.isTrue(yield* harness.hasPendingBackgroundWork);
+      yield* Deferred.succeed(allowCapture, undefined);
       const item = yield* Deferred.await(appCaptured);
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
 

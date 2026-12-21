@@ -216,7 +216,17 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.provideService(Path.Path, path),
   );
   const snapshot = yield* makeManagedServerProvider({
-    resolveMaintenance: () => Effect.succeed({ provider: DRIVER, packageName: null, update: null }),
+    resolveMaintenance: () =>
+      runtime.installation.state.pipe(
+        Effect.map((state) => ({
+          provider: DRIVER,
+          packageName: null,
+          update: null,
+          ...(state.source === "local" && state.executablePath
+            ? { installPath: state.executablePath }
+            : {}),
+        })),
+      ),
     getSettings: host.settings.get,
     streamSettings: host.settings.changes,
     haveSettingsChanged: () => false,
