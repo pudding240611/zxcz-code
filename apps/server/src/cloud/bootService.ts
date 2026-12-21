@@ -83,6 +83,17 @@ export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
 /** Task Scheduler keeps its own copy; this one lets status and repair read the task back. */
 const BOOT_SERVICE_TASK_FILE = `${BOOT_SERVICE_NAME}-task.xml`;
+const SERVICE_MIGRATION_ROLLBACK_FILE = ".legacy-migration-rollback.json";
+
+const decodeLegacyMigrationSnapshot = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      state: Schema.NullOr(Schema.String),
+      ledger: Schema.NullOr(Schema.String),
+      restartPending: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
 
 /** systemd expands `%` specifiers, including in unquoted append-log paths. */
 function escapeSystemdSpecifiers(value: string): string {
@@ -1096,7 +1107,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   let systemdUnitDir = platform === "linux" ? yield* readSystemdUnitDirectory(runner) : undefined;
   let { manager: detectedManager, unitPath, plan } = resolveTarget(systemdUnitDir);
   const statePath = path.join(input.baseDir, "runtime", SERVICE_STATE_FILE);
+  const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
   const restartPendingPath = path.join(input.baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
+  const migrationRollbackPath = path.join(path.dirname(statePath), SERVICE_MIGRATION_ROLLBACK_FILE);
   const canonicalPath = (dir: string) =>
     fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
   const isThisHome = (dir: string) =>
@@ -1216,8 +1229,18 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
     Option.isSome(result) && result.value.code === 0;
+  const launchdJobState = (label: string = BOOT_SERVICE_LAUNCHD_LABEL) =>
+    probe("launchctl", ["print", `gui/${uid}/${label}`]).pipe(
+      Effect.map((result) =>
+        Option.isNone(result)
+          ? ("unknown" as const)
+          : result.value.code === 0
+            ? ("loaded" as const)
+            : ("unloaded" as const),
+      ),
+    );
   const launchdJobLoaded = (label: string = BOOT_SERVICE_LAUNCHD_LABEL) =>
-    probe("launchctl", ["print", `gui/${uid}/${label}`]).pipe(Effect.map(succeeded));
+    launchdJobState(label).pipe(Effect.map((state) => state === "loaded"));
   const readLaunchdProblems = Effect.fn("cloud.boot_service.read_launchd_problems")(function* (
     label: string = BOOT_SERVICE_LAUNCHD_LABEL,
   ) {
@@ -1411,6 +1434,152 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const readInstalledUnit = (targetUnitPath: string) =>
     fs.readFile(targetUnitPath).pipe(Effect.map(decodeServiceUnit));
 
+  interface LegacyMigrationSnapshot {
+    readonly state: Option.Option<string>;
+    readonly ledger: Option.Option<string>;
+    readonly restartPending: Option.Option<string>;
+    wroteUnit: boolean;
+  }
+
+  const readPersistedMigrationSnapshot = () =>
+    fs.readFileString(migrationRollbackPath).pipe(
+      Effect.flatMap(decodeLegacyMigrationSnapshot),
+      Effect.map((persisted): LegacyMigrationSnapshot => ({
+        state: Option.fromNullishOr(persisted.state),
+        ledger: Option.fromNullishOr(persisted.ledger),
+        restartPending: Option.fromNullishOr(persisted.restartPending),
+        wroteUnit: true,
+      })),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+  const writePersistedMigrationSnapshot = (snapshot: LegacyMigrationSnapshot) =>
+    writeDurably(
+      migrationRollbackPath,
+      JSON.stringify({
+        state: Option.getOrNull(snapshot.state),
+        ledger: Option.getOrNull(snapshot.ledger),
+        restartPending: Option.getOrNull(snapshot.restartPending),
+      }),
+    );
+
+  const restoreLegacyService = Effect.fn("cloud.boot_service.restore_legacy_service")(function* (
+    legacyManager: BootServiceManager,
+  ) {
+    if (legacyManager.kind === "systemd") {
+      yield* runSteps([
+        {
+          step: "reloading systemd after failed migration",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "daemon-reload"],
+        },
+        {
+          step: "clearing the legacy t3code.service start limit",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "reset-failed", LEGACY_BOOT_SERVICE_UNIT_FILE],
+        },
+        {
+          step: "restarting the legacy t3code.service unit",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "restart", LEGACY_BOOT_SERVICE_UNIT_FILE],
+        },
+      ]).pipe(Effect.ignore);
+      return;
+    }
+    if (
+      legacyManager.kind === "launchd" &&
+      (yield* launchdJobState(LEGACY_BOOT_SERVICE_LAUNCHD_LABEL)) === "loaded"
+    ) {
+      return;
+    }
+    yield* runSteps(legacyManager.restart.map((step) => ({ ...step, optional: true }))).pipe(
+      Effect.ignore,
+    );
+  });
+
+  const stopLegacyForMigration = Effect.fn("cloud.boot_service.stop_legacy_for_migration")(
+    function* (
+      legacyManager: BootServiceManager,
+      options?: { readonly restoreOnFailure?: boolean },
+    ) {
+      if (legacyManager.kind !== "launchd") {
+        yield* stopForRestart(legacyManager.stop.map((step) => ({ ...step, optional: true })));
+        return;
+      }
+      const stateBefore = yield* launchdJobState(LEGACY_BOOT_SERVICE_LAUNCHD_LABEL);
+      const stopResult = yield* stopForRestart(
+        legacyManager.stop.map((step) => ({ ...step, optional: false })),
+      ).pipe(Effect.exit);
+      if (Exit.isSuccess(stopResult)) return;
+      const stateAfter = yield* launchdJobState(LEGACY_BOOT_SERVICE_LAUNCHD_LABEL);
+      // launchctl bootout rejects an already-unloaded job; only tolerate that when both probes confirm unloaded.
+      if (stateBefore === "unloaded" && stateAfter === "unloaded") {
+        return;
+      }
+      if (
+        options?.restoreOnFailure !== false &&
+        stateBefore === "loaded" &&
+        stateAfter === "unloaded"
+      ) {
+        yield* restoreLegacyService(legacyManager);
+      }
+      return yield* Effect.failCause(stopResult.cause);
+    },
+  );
+
+  const rollbackLegacyMigration = Effect.fn("cloud.boot_service.rollback_legacy_migration")(
+    function* (
+      legacyManager: BootServiceManager,
+      options: {
+        readonly snapshot?: LegacyMigrationSnapshot;
+        readonly removeUnit?: boolean;
+        readonly restartLegacy: boolean;
+      },
+    ) {
+      const snapshot = options.snapshot ?? (yield* readPersistedMigrationSnapshot());
+      const shouldRemoveUnit = options.removeUnit === true || snapshot?.wroteUnit === true;
+      if (snapshot !== undefined || shouldRemoveUnit) {
+        yield* withSelectionLock(
+          statePath,
+          withSelectionLock(
+            unitPath,
+            Effect.gen(function* () {
+              if (snapshot !== undefined) {
+                if (Option.isSome(snapshot.state)) {
+                  yield* writeDurably(statePath, snapshot.state.value);
+                } else {
+                  yield* fs.remove(statePath, { force: true });
+                }
+                if (Option.isSome(snapshot.ledger)) {
+                  yield* writeDurably(ledgerPath, snapshot.ledger.value);
+                } else {
+                  yield* fs.remove(ledgerPath, { force: true });
+                }
+                if (Option.isSome(snapshot.restartPending)) {
+                  yield* fs.writeFileString(restartPendingPath, snapshot.restartPending.value, {
+                    mode: 0o600,
+                  });
+                } else {
+                  yield* fs.remove(restartPendingPath, { force: true });
+                }
+              }
+              if (shouldRemoveUnit) {
+                yield* fs.remove(unitPath, { force: true });
+              }
+              yield* fs.remove(migrationRollbackPath, { force: true });
+            }),
+          ),
+        ).pipe(Effect.ignore);
+      }
+      if (options.restartLegacy) {
+        yield* restoreLegacyService(legacyManager);
+      }
+    },
+  );
+
   const cleanupLegacyUnit = Effect.fn("cloud.boot_service.cleanup_legacy_unit")(function* (
     legacyManager: BootServiceManager,
   ) {
@@ -1436,6 +1605,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     } else if (legacyManager.kind === "launchd") {
       yield* fs.remove(legacyManager.unitPath, { force: true }).pipe(Effect.ignore);
     }
+    yield* fs.remove(migrationRollbackPath, { force: true }).pipe(Effect.ignore);
   });
 
   const install = Effect.fn("cloud.boot_service.install")(function* (
@@ -1661,10 +1831,6 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       installed && start && runningInsideService && manager.kind === "schtasks"
         ? manager.handoff
         : undefined;
-    if (installed && start && handoff === undefined) {
-      yield* checkLedger();
-      yield* stopForRestart(manager.stop);
-    }
     if (
       legacyInstalledForThisHome &&
       legacyManager !== undefined &&
@@ -1672,18 +1838,27 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       handoff === undefined
     ) {
       yield* checkLedger();
-      yield* stopForRestart(legacyManager.stop.map((step) => ({ ...step, optional: true })));
+      yield* stopLegacyForMigration(legacyManager, { restoreOnFailure: !installed }).pipe(
+        Effect.tapError(() =>
+          installed
+            ? rollbackLegacyMigration(legacyManager, { removeUnit: true, restartLegacy: true })
+            : Effect.void,
+        ),
+      );
+    }
+    if (installed && start && handoff === undefined) {
+      yield* checkLedger();
+      yield* stopForRestart(manager.stop).pipe(
+        Effect.tapError(() =>
+          legacyInstalledForThisHome && legacyManager !== undefined
+            ? rollbackLegacyMigration(legacyManager, { removeUnit: true, restartLegacy: true })
+            : Effect.void,
+        ),
+      );
     }
 
-    let legacyMigrationRollback:
-      | {
-          readonly state: Option.Option<string>;
-          readonly ledger: Option.Option<string>;
-          readonly restartPending: Option.Option<string>;
-          wroteUnit: boolean;
-        }
-      | undefined;
-    const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
+    let legacyMigrationRollback: LegacyMigrationSnapshot | undefined;
+    let legacyActivationAttempted = false;
 
     // State first, then unit. The launcher acquires only one at a time, and a
     // failure to lock the unit must never prevent its durable update commit.
@@ -1748,6 +1923,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               restartPending: previousRestartPending,
               wroteUnit: false,
             };
+            if (!start || handoff !== undefined) {
+              yield* writePersistedMigrationSnapshot(legacyMigrationRollback);
+            }
           }
           // Files can match the new version even when activation fails; keep that install retryable.
           yield* fs.writeFileString(restartPendingPath, `${input.cliVersion}\n`, { mode: 0o600 });
@@ -1827,6 +2005,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           if (handoff !== undefined) {
             yield* handOffRestart(handoff);
           } else if (start) {
+            if (legacyInstalledForThisHome) {
+              legacyActivationAttempted = true;
+            }
             yield* runSteps(manager.activate);
             if (legacyInstalledForThisHome && legacyManager !== undefined) {
               yield* cleanupLegacyUnit(legacyManager);
@@ -1848,70 +2029,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         cause._tag === "PlatformError" ? new BootServiceInstallError({ cause }) : cause,
       ),
       Effect.tapError(() =>
-        installed && start && handoff === undefined
-          ? runSteps(manager.restart).pipe(Effect.ignore)
-          : legacyInstalledForThisHome && start && handoff === undefined
-            ? Effect.gen(function* () {
-                if (legacyMigrationRollback !== undefined) {
-                  const snapshot = legacyMigrationRollback;
-                  yield* withSelectionLock(
-                    statePath,
-                    withSelectionLock(
-                      unitPath,
-                      Effect.gen(function* () {
-                        if (Option.isSome(snapshot.state)) {
-                          yield* writeDurably(statePath, snapshot.state.value);
-                        } else {
-                          yield* fs.remove(statePath, { force: true });
-                        }
-                        if (Option.isSome(snapshot.ledger)) {
-                          yield* writeDurably(ledgerPath, snapshot.ledger.value);
-                        } else {
-                          yield* fs.remove(ledgerPath, { force: true });
-                        }
-                        if (Option.isSome(snapshot.restartPending)) {
-                          yield* fs.writeFileString(
-                            restartPendingPath,
-                            snapshot.restartPending.value,
-                            { mode: 0o600 },
-                          );
-                        } else {
-                          yield* fs.remove(restartPendingPath, { force: true });
-                        }
-                        if (snapshot.wroteUnit) {
-                          yield* fs.remove(unitPath, { force: true });
-                        }
-                      }),
-                    ),
-                  ).pipe(Effect.ignore);
-                }
-                if (legacyManager !== undefined && manager.kind !== "systemd") {
-                  yield* runSteps(
-                    legacyManager.restart.map((step) => ({ ...step, optional: true })),
-                  ).pipe(Effect.ignore);
-                  return;
-                }
-                yield* runSteps([
-                  {
-                    step: "reloading systemd after failed migration",
-                    optional: true,
-                    command: "systemctl",
-                    args: ["--user", "daemon-reload"],
-                  },
-                  {
-                    step: "clearing the legacy t3code.service start limit",
-                    optional: true,
-                    command: "systemctl",
-                    args: ["--user", "reset-failed", LEGACY_BOOT_SERVICE_UNIT_FILE],
-                  },
-                  {
-                    step: "restarting the legacy t3code.service unit",
-                    optional: true,
-                    command: "systemctl",
-                    args: ["--user", "restart", LEGACY_BOOT_SERVICE_UNIT_FILE],
-                  },
-                ]).pipe(Effect.ignore);
+        legacyInstalledForThisHome && legacyManager !== undefined
+          ? legacyMigrationRollback !== undefined || legacyActivationAttempted
+            ? rollbackLegacyMigration(legacyManager, {
+                ...(legacyMigrationRollback === undefined
+                  ? {}
+                  : { snapshot: legacyMigrationRollback }),
+                removeUnit:
+                  legacyMigrationRollback?.wroteUnit === true || legacyActivationAttempted,
+                restartLegacy: start && handoff === undefined,
               })
+            : start && handoff === undefined
+              ? restoreLegacyService(legacyManager)
+              : Effect.void
+          : installed && start && handoff === undefined
+            ? runSteps(manager.restart).pipe(Effect.ignore)
             : Effect.void,
       ),
     );
@@ -1995,14 +2127,24 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       return "queued" as const;
     }
     if (legacyPendingCleanup && legacyManager !== undefined) {
-      yield* stopForRestart(legacyManager.stop.map((step) => ({ ...step, optional: true })));
-    }
-    yield* stopForRestart(manager.stop);
-    yield* runSteps(manager.activate).pipe(
-      Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
-    );
-    if (legacyPendingCleanup && legacyManager !== undefined) {
+      yield* Effect.gen(function* () {
+        yield* stopLegacyForMigration(legacyManager, { restoreOnFailure: false });
+        yield* stopForRestart(manager.stop);
+        yield* runSteps(manager.activate);
+      }).pipe(
+        Effect.tapError(() =>
+          rollbackLegacyMigration(legacyManager, {
+            removeUnit: true,
+            restartLegacy: true,
+          }),
+        ),
+      );
       yield* cleanupLegacyUnit(legacyManager);
+    } else {
+      yield* stopForRestart(manager.stop);
+      yield* runSteps(manager.activate).pipe(
+        Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
+      );
     }
     yield* fs.remove(restartPendingPath, { force: true });
     return "restarted" as const;
@@ -2103,6 +2245,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
       }
     }
+    yield* fs.remove(migrationRollbackPath, { force: true }).pipe(Effect.ignore);
     yield* runSteps(manager.finalize);
     return true;
   }).pipe(Effect.withSpan("cloud.boot_service.uninstall"));

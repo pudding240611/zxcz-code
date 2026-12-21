@@ -238,6 +238,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     failCommand: string | undefined;
     interruptCommand?: string;
     stateAfterStop?: string;
+    /** Keep `active` unchanged when a stop/bootout command fails. */
+    keepActiveOnFailedStop?: boolean;
     /** `undefined` makes `loginctl show-user` fail, as when logind does not know the user. */
     linger: string | undefined;
     managerReachable: boolean;
@@ -334,8 +336,9 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         !(yield* fs.exists(path.join(managerUnitDir, "zxcz.service")));
       // A timed-out stop may still stop the service.
       if (
-        command === "systemctl --user stop zxcz.service" ||
-        command.startsWith("launchctl bootout --wait ")
+        !(failed && control.keepActiveOnFailedStop) &&
+        (command === "systemctl --user stop zxcz.service" ||
+          command.startsWith("launchctl bootout --wait "))
       ) {
         control.active = false;
       }
@@ -2280,6 +2283,183 @@ process.disconnect();
         expect(yield* fs.exists(legacyUnitPath)).toBe(false);
         expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
         expect(commands).toContain(`launchctl bootstrap gui/501 ${newUnitPath}`);
+      }),
+  );
+
+  it.effect(
+    "aborts launchd migration without bootstrapping de.zxcz.code.service when legacy bootout fails while loaded",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, statePath, commands, control } =
+          yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const agentsDir = path.join(home, "Library", "LaunchAgents");
+        const legacyUnitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+        const newUnitPath = path.join(agentsDir, "de.zxcz.code.service.plist");
+        const legacyVersionDir = path.join(baseDir, "runtime", "versions", "1.2.2");
+        yield* fs.makeDirectory(legacyVersionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(legacyVersionDir, "t3"), "#!/bin/sh\n");
+        yield* fs.writeFileString(path.join(legacyVersionDir, ".install-complete"), "1.2.2\n");
+        const quarantine = {
+          "1.2.1": {
+            firstFailedAt: 1,
+            lastFailedAt: 1,
+            updateId: "u1",
+            reason: "candidate-exited" as const,
+          },
+        };
+        const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.2",
+            launcherVersion: "1.2.2",
+            quarantine,
+          }),
+        );
+        const legacyState = yield* fs.readFileString(statePath);
+        const legacyLedger = yield* fs.readFileString(ledgerPath);
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          legacyLaunchdPlist(path.join(legacyVersionDir, "t3"), baseDir),
+        );
+
+        // When legacy bootout fails and the legacy launch agent remains loaded, abort without
+        // writing or bootstrapping de.zxcz.code.service so two agents never run concurrently.
+        control.active = true;
+        control.keepActiveOnFailedStop = true;
+        control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+        commands.length = 0;
+
+        const failed = yield* service.install().pipe(Effect.flip);
+        expect(failed._tag).toBe("BootServiceCommandError");
+        expect(control.active).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(yield* fs.exists(newUnitPath)).toBe(false);
+        expect(yield* fs.readFileString(statePath)).toBe(legacyState);
+        expect(yield* fs.readFileString(ledgerPath)).toBe(legacyLedger);
+        expect(
+          yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
+        ).toBe(false);
+        expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
+        expect(commands).not.toContain(`launchctl bootstrap gui/501 ${newUnitPath}`);
+        expect(commands).not.toContain("launchctl enable gui/501/de.zxcz.code.service");
+
+        // When the legacy launch agent is already unloaded, a bootout rejection is tolerated.
+        control.active = false;
+        commands.length = 0;
+        const plan = yield* service.install();
+        expect(plan.unitPath).toBe(newUnitPath);
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(commands).toContain(`launchctl bootstrap gui/501 ${newUnitPath}`);
+      }),
+  );
+
+  it.effect(
+    "rolls back new plist and state and re-bootstraps legacy launch agent when deferred migration restart fails",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, statePath, commands, control } =
+          yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const agentsDir = path.join(home, "Library", "LaunchAgents");
+        const legacyUnitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+        const newUnitPath = path.join(agentsDir, "de.zxcz.code.service.plist");
+        const legacyVersionDir = path.join(baseDir, "runtime", "versions", "1.2.2");
+        yield* fs.makeDirectory(legacyVersionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(legacyVersionDir, "t3"), "#!/bin/sh\n");
+        yield* fs.writeFileString(path.join(legacyVersionDir, ".install-complete"), "1.2.2\n");
+        const quarantine = {
+          "1.2.1": {
+            firstFailedAt: 1,
+            lastFailedAt: 1,
+            updateId: "u1",
+            reason: "candidate-exited" as const,
+          },
+        };
+        const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.2",
+            launcherVersion: "1.2.2",
+            quarantine,
+          }),
+        );
+        const legacyState = yield* fs.readFileString(statePath);
+        const legacyLedger = yield* fs.readFileString(ledgerPath);
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          legacyLaunchdPlist(path.join(legacyVersionDir, "t3"), baseDir),
+        );
+
+        // Stage deferred migration without activating the new label yet.
+        yield* service.install({ start: false });
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+
+        // If bootstrapping the new label fails during restart, roll back new plist/state
+        // and re-bootstrap the legacy plist instead of retrying the new plist.
+        const newBootstrap = `launchctl bootstrap gui/501 ${newUnitPath}`;
+        const legacyBootstrap = `launchctl bootstrap gui/501 ${legacyUnitPath}`;
+        control.failCommand = newBootstrap;
+        commands.length = 0;
+
+        const failed = yield* service.restart.pipe(Effect.flip);
+        expect(failed._tag).toBe("BootServiceCommandError");
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(yield* fs.exists(newUnitPath)).toBe(false);
+        expect(yield* fs.readFileString(statePath)).toBe(legacyState);
+        expect(yield* fs.readFileString(ledgerPath)).toBe(legacyLedger);
+        expect(
+          yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
+        ).toBe(false);
+        expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
+        expect(commands).toContain(legacyBootstrap);
+        expect(commands.filter((command) => command === newBootstrap)).toHaveLength(1);
+        expect(control.active).toBe(true);
+        expect(yield* service.status).toMatchObject({
+          installed: true,
+          current: false,
+          unitPath: legacyUnitPath,
+          installedVersion: "1.2.2",
+          launcherVersion: "1.2.2",
+          problems: [],
+        });
+
+        // A failed legacy bootout during deferred restart also aborts and rolls back cleanly.
+        control.failCommand = undefined;
+        yield* service.install({ start: false });
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+        control.active = true;
+        control.keepActiveOnFailedStop = true;
+        control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+        commands.length = 0;
+
+        const bootoutFailed = yield* service.restart.pipe(Effect.flip);
+        expect(bootoutFailed._tag).toBe("BootServiceCommandError");
+        expect(control.active).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(yield* fs.exists(newUnitPath)).toBe(false);
+        expect(yield* fs.readFileString(statePath)).toBe(legacyState);
+        expect(yield* fs.readFileString(ledgerPath)).toBe(legacyLedger);
+        expect(commands).not.toContain(newBootstrap);
+
+        // Once clear, deferred install + restart completes the migration.
+        control.failCommand = undefined;
+        control.keepActiveOnFailedStop = false;
+        yield* service.install({ start: false });
+        expect(yield* service.restart).toBe("restarted");
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+        expect(yield* service.status).toMatchObject({
+          installed: true,
+          current: true,
+          unitPath: newUnitPath,
+        });
       }),
   );
 
