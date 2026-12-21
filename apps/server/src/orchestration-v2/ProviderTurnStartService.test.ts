@@ -550,6 +550,7 @@ function makeLocalCommandHarness(input: {
     readonly binding: RemoteBinding.RemoteBinding;
     readonly routes: RemoteBinding.RemoteRoutes;
   };
+  readonly remoteStopWriteFailure?: unknown;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed" | "interrupted";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -1153,6 +1154,7 @@ function makeLocalCommandHarness(input: {
     }),
   );
   const events: Array<OrchestrationV2DomainEvent> = [];
+  let remoteStopWriteFailure = input.remoteStopWriteFailure;
   const interruptRun = () => {
     projection = {
       ...projection,
@@ -1440,13 +1442,25 @@ function makeLocalCommandHarness(input: {
         Layer.mock(EventSink.EventSinkV2)({
           writeIfRunCurrent,
           write: ({ events: incoming }) =>
-            Effect.sync(() => {
-              for (const event of incoming) {
-                events.push(event);
-                projection = ProjectionStore.applyToProjection(projection, event);
-              }
-              return [];
-            }),
+            remoteStopWriteFailure !== undefined &&
+            incoming.some(
+              (event) =>
+                event.type === "thread.remote-stop-updated" &&
+                event.payload.state === "remote_terminal_confirmed",
+            )
+              ? Effect.fail(
+                  new EventSink.EventSinkWriteError({
+                    eventCount: incoming.length,
+                    cause: remoteStopWriteFailure,
+                  }),
+                )
+              : Effect.sync(() => {
+                  for (const event of incoming) {
+                    events.push(event);
+                    projection = ProjectionStore.applyToProjection(projection, event);
+                  }
+                  return [];
+                }),
         }),
         IdAllocator.layer,
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
@@ -1565,6 +1579,9 @@ function makeLocalCommandHarness(input: {
     getRun,
     setProjection: (next: OrchestrationV2ThreadProjection) => {
       projection = next;
+    },
+    setRemoteStopWriteFailure: (failure: unknown) => {
+      remoteStopWriteFailure = failure;
     },
     resolveRuntimePolicy,
     createWorktree,
@@ -3389,6 +3406,168 @@ effectIt.effect(
       expect(close).not.toHaveBeenCalled();
       expect(routes.get(harness.projection().thread.id)).toBe(foreignProxy);
     }),
+);
+
+effectIt.effect.each([
+  {
+    name: "keeps persisted remote_state_unknown when retiring an active empty-job route owned by a different run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:active-route-b"),
+    attempted: false,
+    expectedState: "remote_state_unknown" as const,
+    expectedNeedsAttention: true,
+  },
+  {
+    name: "keeps persisted remote_state_unknown when retiring an active job-stopping route owned by a different run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:active-route-b"),
+    attempted: true,
+    expectedState: "remote_state_unknown" as const,
+    expectedNeedsAttention: true,
+  },
+  {
+    name: "confirms persisted remote_state_unknown when recovering a route owned by the persisted run",
+    persistedRunId: RunId.make("run:persisted-stop-a"),
+    routeOwnerRunId: RunId.make("run:persisted-stop-a"),
+    attempted: false,
+    expectedState: "remote_terminal_confirmed" as const,
+    expectedNeedsAttention: false,
+  },
+])(
+  "$name",
+  ({ persistedRunId, routeOwnerRunId, attempted, expectedState, expectedNeedsAttention }) =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const routes = new RemoteBinding.RemoteRoutes();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+        remoteFixture: { routes, binding },
+      });
+      const base = harness.projection();
+      harness.setProjection({
+        ...base,
+        thread: {
+          ...base.thread,
+          remoteStopStatus: {
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId: persistedRunId,
+            writerLockHolderThreadId: base.thread.id,
+            detail: "Remote runner timed out before confirming terminal state.",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+          },
+        },
+      });
+      const close = vi.fn();
+      const stopJobs = vi.fn(async () => ({
+        attempted,
+        confirmed: true,
+        stoppedJobIds: attempted ? ["wc_job_recovered"] : [],
+      }));
+      routes.bind(
+        base.thread.id,
+        binding,
+        {
+          close,
+          handle: async () => undefined,
+          hasPendingStopWork: () => false,
+          stopJobs,
+        },
+        routeOwnerRunId,
+      );
+
+      yield* harness.start;
+
+      expect(stopJobs).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(harness.projection().thread.remoteStopStatus?.state).toBe(expectedState);
+      expect(harness.projection().thread.remoteStopStatus?.needsAttention).toBe(
+        expectedNeedsAttention,
+      );
+      expect(harness.projection().thread.remoteStopStatus?.runId).toBe(persistedRunId);
+    }),
+);
+
+effectIt.effect(
+  "retries route recovery when terminal confirmation persistence fails after retiring the route",
+  () => {
+    const binding: RemoteBinding.RemoteBinding = {
+      workspaceKind: "remote",
+      backend: "mcp",
+      mcpEndpoint: "http://127.0.0.1:18480/mcp",
+      remoteProject: "agent:fixture:project",
+      runnerId: "fixture",
+      access: "write",
+    };
+    const routes = new RemoteBinding.RemoteRoutes();
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+      remoteFixture: { routes, binding },
+      remoteStopWriteFailure: new Error("database unavailable"),
+    });
+    const initial = harness.projection();
+    const owner = RunId.make("run:previous-stop");
+    harness.setProjection({
+      ...initial,
+      thread: {
+        ...initial.thread,
+        remoteStopStatus: {
+          state: "stop_accepted",
+          needsAttention: false,
+          runId: owner,
+          writerLockHolderThreadId: initial.thread.id,
+          detail: null,
+          updatedAt: "2026-12-17T00:00:00.000Z",
+        },
+      },
+    });
+    const close = vi.fn();
+    routes.bind(
+      initial.thread.id,
+      binding,
+      {
+        close,
+        handle: async () => undefined,
+        hasPendingStopWork: () => false,
+        stopJobs: async () => ({ attempted: false, confirmed: true, stoppedJobIds: [] }),
+      },
+      owner,
+    );
+
+    return Effect.gen(function* () {
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const { storedEffect } = yield* enqueueStart(harness.projection());
+      for (const attemptCount of [1, 2]) {
+        expect(yield* worker.runOnce()).toBe(true);
+        expect(yield* storedEffect).toMatchObject({ status: "pending", attemptCount });
+        expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+        expect(harness.projection().thread.remoteStopStatus?.state).toBe("stop_accepted");
+        expect(routes.hasActiveRoute(initial.thread.id)).toBe(false);
+        expect(harness.open).not.toHaveBeenCalled();
+        yield* TestClock.adjust("1 second");
+      }
+
+      harness.setRemoteStopWriteFailure(undefined);
+      expect(yield* worker.runOnce()).toBe(true);
+      expect(yield* storedEffect).toMatchObject({ status: "succeeded", attemptCount: 3 });
+      expect(close).toHaveBeenCalledOnce();
+      expect(harness.projection().thread.remoteStopStatus).toMatchObject({
+        state: "remote_terminal_confirmed",
+        needsAttention: false,
+        runId: owner,
+        writerLockHolderThreadId: null,
+      });
+    }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+  },
 );
 
 effectIt.effect("retries abandoned-turn cleanup without failing the continuation early", () =>
