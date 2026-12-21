@@ -6,6 +6,7 @@ import {
   isDelegatedAppThread,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
+  ProviderSessionId,
   StorageCleanupReportEntry,
 } from "@t3tools/contracts";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -129,6 +130,17 @@ const DAY_MS = 86_400_000;
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
+// Reclaim idle Antigravity brain/*/scratch build/temp caches after 6 hours of inactivity.
+const ANTIGRAVITY_SCRATCH_IDLE_MS = 6 * 60 * 60 * 1_000;
+const ANTIGRAVITY_CONVERSATION_SUFFIXES = [
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".db-journal",
+  ".meta",
+] as const;
+const isSafeSingleSegment = (name: string) =>
+  name.length > 0 && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\\");
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
@@ -2714,6 +2726,214 @@ const make = Effect.gen(function* () {
       );
     }
   });
+  const cleanAntigravityStorage = Effect.fn("StorageCleanup.cleanAntigravityStorage")(function* (
+    now: number,
+  ) {
+    const antigravityRoot = path.join(config.stateDir, "providers", "antigravity");
+    if (!(yield* fs.exists(antigravityRoot))) return;
+    const realRoot = yield* fs.realPath(antigravityRoot);
+    const realParent = yield* fs.realPath(path.dirname(antigravityRoot));
+    if (realRoot !== path.join(realParent, path.basename(antigravityRoot))) return;
+
+    const providerThreadRows = yield* sql<{
+      nativeId: string;
+      providerSessionId: string | null;
+      providerStatus: string;
+      deletedAt: string | null;
+      hasActiveRun: number;
+      hasPendingOutbox: number;
+    }>`
+      SELECT
+        json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS "nativeId",
+        pt.provider_session_id AS "providerSessionId",
+        pt.status AS "providerStatus",
+        t.deleted_at AS "deletedAt",
+        CASE WHEN t.deleted_at IS NULL AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id = pt.thread_id AND r.status IN ('queued', 'starting', 'running')
+        ) THEN 1 ELSE 0 END AS "hasActiveRun",
+        CASE WHEN EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox e
+          WHERE e.thread_id = pt.thread_id AND e.status IN ('pending', 'running')
+        ) THEN 1 ELSE 0 END AS "hasPendingOutbox"
+      FROM orchestration_v2_projection_provider_threads pt
+      LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+      WHERE pt.driver = 'antigravity'
+        AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL
+    `.pipe(NodeSqliteClient.readOnly);
+
+    const liveSessionIds = new Set<string>();
+    for (const row of providerThreadRows) {
+      if (
+        row.providerSessionId !== null &&
+        !liveSessionIds.has(row.providerSessionId) &&
+        (yield* providerSessions.isLive(ProviderSessionId.make(row.providerSessionId)))
+      ) {
+        liveSessionIds.add(row.providerSessionId);
+      }
+    }
+
+    const activeNativeIds = new Set<string>();
+    const retainedNativeIds = new Set<string>();
+    const deletedCandidateNativeIds = new Set<string>();
+    for (const row of providerThreadRows) {
+      const nativeId = row.nativeId.trim();
+      if (!isSafeSingleSegment(nativeId)) continue;
+      const isLiveSession =
+        row.providerSessionId !== null && liveSessionIds.has(row.providerSessionId);
+      if (
+        isLiveSession ||
+        row.providerStatus === "active" ||
+        row.hasActiveRun === 1 ||
+        row.hasPendingOutbox === 1
+      ) {
+        activeNativeIds.add(nativeId);
+        retainedNativeIds.add(nativeId);
+        continue;
+      }
+      if (row.deletedAt === null) {
+        retainedNativeIds.add(nativeId);
+      } else {
+        deletedCandidateNativeIds.add(nativeId);
+      }
+    }
+    const deletedNativeIds = new Set<string>();
+    for (const nativeId of deletedCandidateNativeIds) {
+      if (!retainedNativeIds.has(nativeId)) {
+        deletedNativeIds.add(nativeId);
+      }
+    }
+
+    const realNonSymlinkDir = Effect.fnUntraced(function* (directory: string) {
+      if (!inside(realRoot, directory)) return null;
+      const stat = yield* fs.lstat(directory).pipe(Effect.orElseSucceed(() => null));
+      if (stat === null || stat.type !== "Directory") return null;
+      const resolved = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => null));
+      if (resolved === null || resolved !== directory || !inside(realRoot, resolved)) return null;
+      return resolved;
+    });
+
+    const scratchCutoffMs = now - ANTIGRAVITY_SCRATCH_IDLE_MS;
+    const inspectIdleTree = Effect.fnUntraced(function* (rootDir: string) {
+      const rootStat = yield* fs.lstat(rootDir).pipe(Effect.orElseSucceed(() => null));
+      if (rootStat === null || rootStat.type !== "Directory") return null;
+      const rootMtime = Option.getOrNull(rootStat.mtime);
+      if (rootMtime === null || rootMtime.getTime() >= scratchCutoffMs) return null;
+
+      let bytes = 0;
+      let files = 0;
+      const stack = [rootDir];
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        const entries = yield* fs.readDirectory(current).pipe(Effect.orElseSucceed(() => null));
+        if (entries === null) return null;
+        for (const name of entries) {
+          const child = path.join(current, name);
+          if (!inside(rootDir, child)) return null;
+          const stat = yield* fs.lstat(child).pipe(Effect.orElseSucceed(() => null));
+          if (stat === null) return null;
+          const mtime = Option.getOrNull(stat.mtime);
+          if (mtime === null || mtime.getTime() >= scratchCutoffMs) return null;
+          if (stat.type === "Directory") {
+            stack.push(child);
+          } else {
+            files++;
+            if (stat.type === "File") {
+              bytes += Number(stat.size);
+            }
+          }
+        }
+      }
+      return { bytes, files };
+    });
+
+    let removedScratchDirs = 0;
+    let removedDeletedSessions = 0;
+    let bytesFreed = 0;
+
+    const profiles = yield* fs.readDirectory(realRoot).pipe(Effect.orElseSucceed(() => []));
+    for (const profileName of profiles) {
+      if (!isSafeSingleSegment(profileName)) continue;
+      const profileDir = yield* realNonSymlinkDir(path.join(realRoot, profileName));
+      if (profileDir === null) continue;
+      const acpDir = yield* realNonSymlinkDir(path.join(profileDir, "antigravity-acp"));
+      if (acpDir === null) continue;
+
+      const conversationsDir = yield* realNonSymlinkDir(path.join(acpDir, "conversations"));
+      const annotationsDir = yield* realNonSymlinkDir(path.join(acpDir, "annotations"));
+      const brainDir = yield* realNonSymlinkDir(path.join(acpDir, "brain"));
+
+      // 1. Reclaim Antigravity conversation DBs, annotations, and brain dirs for deleted threads.
+      for (const nativeId of deletedNativeIds) {
+        let removedAny = false;
+        if (brainDir !== null) {
+          const convBrainDir = yield* realNonSymlinkDir(path.join(brainDir, nativeId));
+          if (convBrainDir !== null) {
+            yield* fs.remove(convBrainDir, { recursive: true, force: true }).pipe(Effect.ignore);
+            removedAny = true;
+          }
+        }
+        if (conversationsDir !== null) {
+          for (const suffix of ANTIGRAVITY_CONVERSATION_SUFFIXES) {
+            const target = path.join(conversationsDir, `${nativeId}${suffix}`);
+            const stat = yield* fs.lstat(target).pipe(Effect.orElseSucceed(() => null));
+            if (stat === null || stat.type === "SymbolicLink") continue;
+            bytesFreed += Number(stat.size);
+            yield* fs.remove(target, { force: true }).pipe(Effect.ignore);
+            removedAny = true;
+          }
+        }
+        if (annotationsDir !== null) {
+          const target = path.join(annotationsDir, `${nativeId}.pbtxt`);
+          const stat = yield* fs.lstat(target).pipe(Effect.orElseSucceed(() => null));
+          if (stat !== null && stat.type !== "SymbolicLink") {
+            bytesFreed += Number(stat.size);
+            yield* fs.remove(target, { force: true }).pipe(Effect.ignore);
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          removedDeletedSessions++;
+        }
+      }
+
+      // 2. Reclaim idle brain/<conversationId>/scratch directories (e.g. build/target caches)
+      // while keeping conversation DBs and brain artifacts intact.
+      if (brainDir === null) continue;
+      const conversations = yield* fs.readDirectory(brainDir).pipe(Effect.orElseSucceed(() => []));
+      for (const convId of conversations) {
+        if (!isSafeSingleSegment(convId) || activeNativeIds.has(convId)) continue;
+        const convDir = yield* realNonSymlinkDir(path.join(brainDir, convId));
+        if (convDir === null) continue;
+        const scratchDir = yield* realNonSymlinkDir(path.join(convDir, "scratch"));
+        if (scratchDir === null) continue;
+        const idle = yield* inspectIdleTree(scratchDir);
+        if (idle === null) continue;
+        yield* fs.remove(scratchDir, { recursive: true, force: true }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              removedScratchDirs++;
+              bytesFreed += idle.bytes;
+            }),
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning("Antigravity scratch directory cleanup failed", {
+              path: scratchDir,
+              cause,
+            }),
+          ),
+        );
+      }
+    }
+
+    if (removedScratchDirs > 0 || removedDeletedSessions > 0) {
+      yield* Effect.logInfo("storage cleanup removed Antigravity scratch/session files", {
+        removedScratchDirs,
+        removedDeletedSessions,
+        bytesFreed,
+      });
+    }
+  });
   // Deleted and terminal temporary worktrees wait on session stops: any stop while one waits,
   // or a stop inside one kept for another reason. Pending triggers stay active until swept.
   let deletedWorktreeWaits = true;
@@ -2735,6 +2955,9 @@ const make = Effect.gen(function* () {
     const entries: StorageCleanupReportEntry[] = [];
     yield* cleanCheckpointRefs().pipe(
       Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+    );
+    yield* cleanAntigravityStorage(now).pipe(
+      Effect.catch((cause) => Effect.logWarning("Antigravity storage cleanup failed", { cause })),
     );
     yield* retryLeftovers(entries).pipe(
       Effect.catch((error) =>

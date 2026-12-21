@@ -5482,4 +5482,229 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
         }).pipe(Effect.provide(MilestoneHub.layer)),
       ),
   );
+
+  describe("Antigravity brain scratch and deleted-thread session cleanup", () => {
+    const setupAntigravityCleanup = Effect.fn("test.setupAntigravityCleanup")(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fixture = yield* cleanupFixture(DISABLED_STORAGE_CLEANUP, sql);
+      const { fs, config } = fixture;
+      const timestamp = DateTime.formatIso(at(0));
+      yield* sql`INSERT INTO projection_projects ${sql.insert({
+        project_id: "project-1",
+        title: "Antigravity cleanup",
+        workspace_root: fixture.repo,
+        scripts_json: "[]",
+        created_at: timestamp,
+        updated_at: timestamp,
+        deleted_at: null,
+      })}`;
+      const acpRoot = `${config.stateDir}/providers/antigravity/profile-hash-1/antigravity-acp`;
+      const brainRoot = `${acpRoot}/brain`;
+      const convRoot = `${acpRoot}/conversations`;
+      const annRoot = `${acpRoot}/annotations`;
+      yield* fs.makeDirectory(brainRoot, { recursive: true });
+      yield* fs.makeDirectory(convRoot, { recursive: true });
+      yield* fs.makeDirectory(annRoot, { recursive: true });
+
+      const addAntigravityThread = Effect.fn("test.addAntigravityThread")(function* (input: {
+        readonly threadId: string;
+        readonly nativeId: string;
+        readonly deleted?: boolean;
+        readonly providerStatus?: string;
+        readonly providerSessionId?: string | null;
+        readonly activeRun?: boolean;
+      }) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+          thread_id: input.threadId,
+          project_id: "project-1",
+          title: input.threadId,
+          default_provider: "antigravity",
+          runtime_mode: "full-access",
+          interaction_mode: "default",
+          created_at: timestamp,
+          updated_at: timestamp,
+          archived_at: null,
+          deleted_at: input.deleted ? timestamp : null,
+          payload_json: JSON.stringify({ worktreePath: null }),
+        })}`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_threads ${sql.insert({
+          provider_thread_id: `pt:${input.threadId}:${input.nativeId}`,
+          thread_id: input.threadId,
+          owner_node_id: null,
+          provider: "antigravity",
+          driver: "antigravity",
+          provider_instance_id: "antigravity",
+          provider_session_id: input.providerSessionId ?? null,
+          status: input.providerStatus ?? "idle",
+          first_run_ordinal: 1,
+          last_run_ordinal: 1,
+          updated_at: timestamp,
+          payload_json: JSON.stringify({
+            nativeThreadRef: { kind: "antigravity_session", nativeId: input.nativeId },
+          }),
+        })}`;
+        if (input.activeRun) {
+          yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+            run_id: `run:${input.threadId}`,
+            thread_id: input.threadId,
+            ordinal: 1,
+            provider: "antigravity",
+            provider_thread_id: `pt:${input.threadId}:${input.nativeId}`,
+            status: "running",
+            requested_at: timestamp,
+            completed_at: null,
+            payload_json: "{}",
+          })}`;
+        }
+      });
+
+      const seedConversationFiles = Effect.fn("test.seedConversationFiles")(function* (
+        nativeId: string,
+        ageSec: number,
+      ) {
+        const convBrain = `${brainRoot}/${nativeId}`;
+        const scratchDir = `${convBrain}/scratch`;
+        const targetDir = `${scratchDir}/target/debug`;
+        yield* fs.makeDirectory(targetDir, { recursive: true });
+        yield* fs.writeFileString(`${convBrain}/plan.md`, "# Plan\n");
+        yield* fs.writeFileString(`${targetDir}/lib.a`, "rust-build-artifact");
+        yield* fs.writeFileString(`${convRoot}/${nativeId}.db`, "sqlite-bytes");
+        yield* fs.writeFileString(`${convRoot}/${nativeId}.db-wal`, "wal-bytes");
+        yield* fs.writeFileString(`${annRoot}/${nativeId}.pbtxt`, "annotation");
+        const nowMs = yield* Clock.currentTimeMillis;
+        const mtime = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - ageSec * 1000));
+        for (const p of [`${targetDir}/lib.a`, targetDir, `${scratchDir}/target`, scratchDir]) {
+          yield* fs.utimes(p, mtime, mtime);
+        }
+        return {
+          convBrain,
+          scratchDir,
+          dbPath: `${convRoot}/${nativeId}.db`,
+          annPath: `${annRoot}/${nativeId}.pbtxt`,
+        };
+      });
+
+      return {
+        ...fixture,
+        sql,
+        acpRoot,
+        brainRoot,
+        convRoot,
+        annRoot,
+        addAntigravityThread,
+        seedConversationFiles,
+      };
+    });
+
+    it.live(
+      "removes stale brain/*/scratch while keeping fresh scratch, active sessions, brain artifacts, and conversation DBs",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, addAntigravityThread, seedConversationFiles } =
+              yield* setupAntigravityCleanup();
+
+            // 1. Idle conversation whose scratch is >6h old -> scratch removed, plan.md + .db kept
+            const staleId = "11111111-1111-4111-8111-111111111111";
+            yield* addAntigravityThread({ threadId: "t-stale", nativeId: staleId });
+            const stale = yield* seedConversationFiles(staleId, 8 * 3600);
+
+            // 2. Idle conversation whose scratch was written recently (<6h) -> scratch kept
+            const freshId = "22222222-2222-4222-8222-222222222222";
+            yield* addAntigravityThread({ threadId: "t-fresh", nativeId: freshId });
+            const fresh = yield* seedConversationFiles(freshId, 60);
+
+            // 3. Active conversation (running turn) even with old scratch mtime -> scratch kept
+            const activeId = "33333333-3333-4333-8333-333333333333";
+            yield* addAntigravityThread({
+              threadId: "t-active",
+              nativeId: activeId,
+              providerStatus: "active",
+              activeRun: true,
+            });
+            const active = yield* seedConversationFiles(activeId, 12 * 3600);
+
+            yield* service.runNow;
+
+            expect(yield* fs.exists(stale.scratchDir)).toBe(false);
+            expect(yield* fs.exists(`${stale.convBrain}/plan.md`)).toBe(true);
+            expect(yield* fs.exists(stale.dbPath)).toBe(true);
+
+            expect(yield* fs.exists(fresh.scratchDir)).toBe(true);
+            expect(yield* fs.exists(active.scratchDir)).toBe(true);
+          }).pipe(Effect.provide(Sqlite.layerMemory)),
+        ),
+    );
+
+    it.live(
+      "reclaims brain dir, conversation DB, and annotations for deleted threads unless another non-deleted thread still references the native conversation",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, addAntigravityThread, seedConversationFiles } =
+              yield* setupAntigravityCleanup();
+
+            // Deleted thread -> entire brain dir + conversation DB + wal + annotation removed
+            const deletedId = "44444444-4444-4444-8444-444444444444";
+            yield* addAntigravityThread({
+              threadId: "t-deleted",
+              nativeId: deletedId,
+              deleted: true,
+            });
+            const deleted = yield* seedConversationFiles(deletedId, 60);
+
+            // Shared native conversation: one deleted thread + one live thread -> kept intact
+            const sharedId = "55555555-5555-4555-8555-555555555555";
+            yield* addAntigravityThread({
+              threadId: "t-shared-deleted",
+              nativeId: sharedId,
+              deleted: true,
+            });
+            yield* addAntigravityThread({
+              threadId: "t-shared-live",
+              nativeId: sharedId,
+              deleted: false,
+            });
+            const shared = yield* seedConversationFiles(sharedId, 60);
+
+            yield* service.runNow;
+
+            expect(yield* fs.exists(deleted.convBrain)).toBe(false);
+            expect(yield* fs.exists(deleted.dbPath)).toBe(false);
+            expect(yield* fs.exists(`${deleted.dbPath}-wal`)).toBe(false);
+            expect(yield* fs.exists(deleted.annPath)).toBe(false);
+
+            expect(yield* fs.exists(shared.convBrain)).toBe(true);
+            expect(yield* fs.exists(shared.dbPath)).toBe(true);
+            expect(yield* fs.exists(shared.annPath)).toBe(true);
+          }).pipe(Effect.provide(Sqlite.layerMemory)),
+        ),
+    );
+
+    it.live(
+      "skips symlinked Antigravity scratch directories so cleanup cannot escape managed storage",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const { service, fs, brainRoot } = yield* setupAntigravityCleanup();
+            const outside = yield* fs.realPath(
+              yield* fs.makeTempDirectoryScoped({ prefix: "outside-scratch-" }),
+            );
+            yield* fs.writeFileString(`${outside}/important.txt`, "keep");
+            const nowMs = yield* Clock.currentTimeMillis;
+            const oldDate = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - 24 * 3600 * 1000));
+            yield* fs.utimes(`${outside}/important.txt`, oldDate, oldDate);
+            yield* fs.utimes(outside, oldDate, oldDate);
+
+            const convBrain = `${brainRoot}/66666666-6666-4666-8666-666666666666`;
+            yield* fs.makeDirectory(convBrain, { recursive: true });
+            yield* fs.symlink(outside, `${convBrain}/scratch`);
+
+            yield* service.runNow;
+
+            expect(yield* fs.exists(`${outside}/important.txt`)).toBe(true);
+          }).pipe(Effect.provide(Sqlite.layerMemory)),
+        ),
+    );
+  });
 });
