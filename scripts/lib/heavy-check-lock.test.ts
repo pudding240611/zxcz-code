@@ -41,6 +41,25 @@ describe("planHeavyCheckLock", () => {
     });
   });
 
+  it("supports T3CODE_* fallbacks, ZXCZ_* precedence, and blank ZXCZ_* fallback", () => {
+    expect(planHeavyCheckLock({ ...base, env: { T3CODE_HEAVY_CHECK_LOCK_HELD: "1" } })).toEqual({
+      kind: "skip",
+      reason: "held",
+    });
+    expect(
+      planHeavyCheckLock({
+        ...base,
+        env: { ZXCZ_HEAVY_CHECK_LOCK: "/new.lock", T3CODE_HEAVY_CHECK_LOCK: "/old.lock" },
+      }),
+    ).toEqual({ kind: "lock", path: "/new.lock" });
+    expect(
+      planHeavyCheckLock({
+        ...base,
+        env: { ZXCZ_HEAVY_CHECK_LOCK: " \t ", T3CODE_HEAVY_CHECK_LOCK: "/old.lock" },
+      }),
+    ).toEqual({ kind: "lock", path: "/old.lock" });
+  });
+
   it("runs unlocked where flock is unavailable", () => {
     expect(planHeavyCheckLock({ ...base, env: {}, hasFlock: false })).toEqual({
       kind: "skip",

@@ -4,20 +4,20 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/pudding240611/zxcz-code/HEAD/scripts/install.sh | sh
 #
-# Environment:
-#   T3CODE_CHANNEL           release train to follow: stable, nightly, or preview
-#                            (default: stable; preview is a maintainers' test train)
-#   T3CODE_VERSION           exact version to install (overrides T3CODE_CHANNEL)
-#   T3CODE_HOME              T3 home directory (default: ~/.t3)
-#   T3CODE_INSTALL_BIN_DIR   where the `t3` command goes (default: ~/.local/bin)
-#   T3CODE_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
+# Environment (legacy T3CODE_* names are also accepted as fallbacks):
+#   ZXCZ_CHANNEL           release train to follow: stable, nightly, or preview
+#                          (default: stable; preview is a maintainers' test train)
+#   ZXCZ_VERSION           exact version to install (overrides ZXCZ_CHANNEL)
+#   ZXCZ_HOME              zxcz home directory (default: ~/.t3)
+#   ZXCZ_INSTALL_BIN_DIR   where the `zxcz` command goes (default: ~/.local/bin)
+#   ZXCZ_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #
-# The archive is unpacked into $T3CODE_HOME/runtime/versions/<version>, the
+# The archive is unpacked into $ZXCZ_HOME/runtime/versions/<version>, the
 # same layout `t3 service install` uses, so the service reuses this download
 # instead of fetching the release again.
 set -eu
 
-has_path_override() {
+has_value() {
   case "$1" in
     *[![:space:]]*) return 0 ;;
     *) return 1 ;;
@@ -25,10 +25,12 @@ has_path_override() {
 }
 
 repo="pudding240611/zxcz-code"
-base_url="${T3CODE_RELEASE_BASE_URL:-https://github.com/${repo}/releases/download}"
+base_url="${ZXCZ_RELEASE_BASE_URL:-}"
+has_value "$base_url" || base_url="${T3CODE_RELEASE_BASE_URL:-}"
+has_value "$base_url" || base_url="https://github.com/${repo}/releases/download"
 t3_home="${ZXCZ_HOME:-}"
-has_path_override "$t3_home" || t3_home="${T3CODE_HOME:-}"
-has_path_override "$t3_home" || t3_home="$HOME/.t3"
+has_value "$t3_home" || t3_home="${T3CODE_HOME:-}"
+has_value "$t3_home" || t3_home="$HOME/.t3"
 case "$t3_home" in
   /*) ;;
   *)
@@ -38,8 +40,8 @@ case "$t3_home" in
     ;;
 esac
 bin_dir="${ZXCZ_INSTALL_BIN_DIR:-}"
-has_path_override "$bin_dir" || bin_dir="${T3CODE_INSTALL_BIN_DIR:-}"
-has_path_override "$bin_dir" || bin_dir="$HOME/.local/bin"
+has_value "$bin_dir" || bin_dir="${T3CODE_INSTALL_BIN_DIR:-}"
+has_value "$bin_dir" || bin_dir="$HOME/.local/bin"
 # Trailing slashes would put `//` in the paths the t3 command guard compares.
 while [ "${t3_home%/}" != "$t3_home" ] && [ "$t3_home" != / ]; do t3_home="${t3_home%/}"; done
 while [ "${bin_dir%/}" != "$bin_dir" ] && [ "$bin_dir" != / ]; do bin_dir="${bin_dir%/}"; done
@@ -312,12 +314,17 @@ select_release() {
   ' "$1"
 }
 
-channel="${T3CODE_CHANNEL:-stable}"
-version="${T3CODE_VERSION:-}"
+channel="${ZXCZ_CHANNEL:-}"
+has_value "$channel" || channel="${T3CODE_CHANNEL:-}"
+has_value "$channel" || channel="stable"
+version="${ZXCZ_VERSION:-}"
+has_value "$version" || version="${T3CODE_VERSION:-}"
+has_value "$version" || version=""
+explicit_version="$version"
 if [ -z "$version" ]; then
   case "$channel" in
     stable | nightly | preview) ;;
-    *) fail "T3CODE_CHANNEL must be stable, nightly, or preview" ;;
+    *) fail "ZXCZ_CHANNEL (or T3CODE_CHANNEL) must be stable, nightly, or preview" ;;
   esac
   tmp_index="$(mktemp)"
   trap 'rm -f "$tmp_index"' EXIT
@@ -333,16 +340,16 @@ if [ -z "$version" ]; then
   done
   rm -f "$tmp_index"
   trap - EXIT
-  [ -n "$version" ] || fail "could not find a ${channel} release; set T3CODE_VERSION"
+  [ -n "$version" ] || fail "could not find a ${channel} release; set ZXCZ_VERSION (or T3CODE_VERSION)"
 fi
 case "$version" in
   *-preview.*)
-    if [ "$channel" = preview ] || [ -n "${T3CODE_VERSION:-}" ]; then
+    if [ "$channel" = preview ] || [ -n "$explicit_version" ]; then
       printf '%s\n' \
         "t3 ${version} is a preview build." \
         "  Preview builds are cut by maintainers from unreleased branches to exercise the release" \
         "  pipeline. They can be broken, receive no fixes, and are never offered as updates." \
-        "  Set T3CODE_CHANNEL=stable (the default) for a supported build." >&2
+        "  Set ZXCZ_CHANNEL=stable (the default) for a supported build." >&2
     fi
     ;;
 esac

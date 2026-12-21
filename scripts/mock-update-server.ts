@@ -2,6 +2,7 @@
 import * as NodeHttp from "node:http";
 
 import { NodeHttpServer, NodeRuntime, NodeServices } from "@effect/platform-node";
+import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -18,9 +19,11 @@ const resolveMockUpdateServerConfig = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* Config.all({
-    port: Config.Port("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.withDefault(3000)),
-    root: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_ROOT").pipe(
-      Config.withDefault("../release-mock"),
+    port: zxczConfigWithDefault("DESKTOP_MOCK_UPDATE_SERVER_PORT", Config.Port, 3000),
+    root: zxczConfigWithDefault(
+      "DESKTOP_MOCK_UPDATE_SERVER_ROOT",
+      Config.String,
+      "../release-mock",
     ),
   });
 

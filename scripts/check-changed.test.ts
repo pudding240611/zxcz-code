@@ -481,7 +481,12 @@ function launcherFixture() {
     root,
     source,
     write,
-    run(failStep = "", extraArgs: ReadonlyArray<string> = [], cache = "") {
+    run(
+      failStep = "",
+      extraArgs: ReadonlyArray<string> = [],
+      cache = "",
+      extraEnv: Record<string, string> = {},
+    ) {
       return NodeChildProcess.spawnSync(
         process.execPath,
         ["scripts/check-changed.ts", ...extraArgs, "HEAD"],
@@ -491,12 +496,16 @@ function launcherFixture() {
           env: {
             ...env,
             CI: "",
+            ZXCZ_FULL_TESTS: "",
             T3CODE_FULL_TESTS: "",
+            ZXCZ_PRECOMMIT_KNIP: "",
             T3CODE_PRECOMMIT_KNIP: "",
+            ZXCZ_VP_CACHE: "",
             T3CODE_VP_CACHE: cache,
             TEMP: NodeOS.tmpdir(),
             RECORDS: records,
             FAIL_STEP: failStep,
+            ...extraEnv,
           },
         },
       );
@@ -536,6 +545,22 @@ it.each([
     expect(result.stdout).toContain("fixture stderr: lint");
   },
 );
+
+it("prefers ZXCZ_VP_CACHE over T3CODE_VP_CACHE and falls back when blank", () => {
+  using project = launcherFixture();
+  project.write(project.source, "export const value = 4;\n");
+  const zxczWins = project.run("", [], "1", { ZXCZ_VP_CACHE: "0" });
+  expect(zxczWins.status, zxczWins.stdout + zxczWins.stderr).toBe(0);
+  expect(
+    project.calls().some(({ args }) => args.includes("typecheck") && args.includes("--no-cache")),
+  ).toBe(true);
+
+  const blankFallback = project.run("", [], "0", { ZXCZ_VP_CACHE: " \t " });
+  expect(blankFallback.status, blankFallback.stdout + blankFallback.stderr).toBe(0);
+  expect(
+    project.calls().some(({ args }) => args.includes("typecheck") && args.includes("--no-cache")),
+  ).toBe(true);
+});
 
 it("reruns the same check when task caching is disabled", () => {
   using project = launcherFixture();

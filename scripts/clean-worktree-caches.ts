@@ -125,9 +125,12 @@ export function cleanWorktreeCaches(options: {
 
 if (import.meta.main) {
   const all = process.argv.includes("--all");
+  const projectRoot = [process.env.ZXCZ_PROJECT_ROOT, process.env.T3CODE_PROJECT_ROOT].find(
+    (value) => value !== undefined && value.trim() !== "",
+  );
   const result = cleanWorktreeCaches({
     worktree: NodePath.dirname(import.meta.dirname),
-    projectRoot: process.env.T3CODE_PROJECT_ROOT,
+    projectRoot,
     all,
   });
   const mib = (result.removedBytes / (1024 * 1024)).toFixed(1);

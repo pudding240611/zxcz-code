@@ -44,8 +44,11 @@ const REAL_PROVIDERS = [
 export const SCENARIO_LINEAR_PORT = 13_997;
 
 export const SCENARIO_MACHINE_ENV = {
+  ZXCZ_ENVIRONMENT_LABEL: "Scenario",
   T3CODE_ENVIRONMENT_LABEL: "Scenario",
+  ZXCZ_ENVIRONMENT_MACHINE_KIND: "laptop",
   T3CODE_ENVIRONMENT_MACHINE_KIND: "laptop",
+  ZXCZ_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
   T3CODE_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
 };
 
@@ -137,6 +140,7 @@ const startApp = Effect.fn("startApp")(function* (input: {
     PATH: [path.join(input.home, "bin"), hostEnvironment.PATH ?? ""].join(
       (yield* HostProcess.Platform) === "win32" ? ";" : ":",
     ),
+    ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     ...SCENARIO_MACHINE_ENV,
   };
@@ -162,14 +166,17 @@ const startApp = Effect.fn("startApp")(function* (input: {
       mode: 0o600,
     });
     const ports = ["--port", serverPort, "--dev-url", origin];
-    const webEnv = { ...env, T3CODE_PORT_OFFSET: String(Number(webPort) - BASE_WEB_PORT) };
+    const portOffset = String(Number(webPort) - BASE_WEB_PORT);
+    const webEnv = { ...env, ZXCZ_PORT_OFFSET: portOffset, T3CODE_PORT_OFFSET: portOffset };
     const server = yield* start({
       cwd: checkout,
       command: node,
       args: devRunner("dev:server", ports),
       env: {
         ...webEnv,
+        ZXCZ_DEV_ALLOWED_ORIGINS: origin,
         T3CODE_DEV_ALLOWED_ORIGINS: origin,
+        ZXCZ_DEV_AUTH_TOKEN: credential,
         T3CODE_DEV_AUTH_TOKEN: credential,
       },
       onLine: (line) => (line.includes("pairingUrl:") ? Effect.void : Console.log(line)),

@@ -4,6 +4,14 @@ const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
 
+function readZxczEnv(suffix) {
+  const primary = process.env[`ZXCZ_${suffix}`];
+  if (primary !== undefined && primary.trim() !== "") return primary;
+  const legacy = process.env[`T3CODE_${suffix}`];
+  if (legacy !== undefined && legacy.trim() !== "") return legacy;
+  return undefined;
+}
+
 // afterPack runs before signing and installer creation, against the final ASAR layout.
 module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => {
   if (!["darwin", "win32", "linux"].includes(electronPlatformName)) {
@@ -11,7 +19,7 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     return;
   }
   // Generating the cache runs the bundle, and a PR preview's bundle must never run next to signing secrets.
-  if (process.env.T3CODE_DESKTOP_UNTRUSTED_BUNDLE === "true") {
+  if (readZxczEnv("DESKTOP_UNTRUSTED_BUNDLE") === "true") {
     console.log("[server-compile-cache] Skipping untrusted bundle");
     return;
   }

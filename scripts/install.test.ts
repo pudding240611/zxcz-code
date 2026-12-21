@@ -386,6 +386,34 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
         await NodeFSP.rm(root, { recursive: true, force: true });
       }
     });
+
+    it.each([
+      ["uses legacy T3CODE_VERSION", { ZXCZ_VERSION: "", T3CODE_VERSION: "1.2.3" }],
+      ["prefers ZXCZ_VERSION", { ZXCZ_VERSION: "1.2.3", T3CODE_VERSION: "9.9.9" }],
+      ["falls back from blank ZXCZ_VERSION", { ZXCZ_VERSION: " \t ", T3CODE_VERSION: "1.2.3" }],
+    ] as const)("%s", async (_, versionEnv) => {
+      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-version-env-"));
+      try {
+        const windows = HostProcess.Platform.defaultValue() === "win32";
+        const [home, binDir] = [NodePath.join(root, "home"), NodePath.join(root, "bin")];
+        const result = await installOver({
+          script: windows ? "install.ps1" : "install.sh",
+          home,
+          binDir,
+          env: {
+            ZXCZ_HOME: home,
+            ZXCZ_INSTALL_BIN_DIR: binDir,
+            ZXCZ_CHANNEL: " \t ",
+            T3CODE_CHANNEL: "stable",
+            ZXCZ_RELEASE_BASE_URL: " \t ",
+            ...versionEnv,
+          },
+        });
+        expect(result.code, result.output).toBe(0);
+      } finally {
+        await NodeFSP.rm(root, { recursive: true, force: true });
+      }
+    });
   },
 );
 
