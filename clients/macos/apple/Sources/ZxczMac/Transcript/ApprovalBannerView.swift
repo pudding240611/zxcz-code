@@ -1,6 +1,38 @@
+import AppKit
 import SwiftUI
 
+@MainActor
+private final class PromptKeyMonitorBox {
+    private var monitor: Any?
+    var handler: ((NSEvent) -> NSEvent?)?
+
+    func installIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handler?(event) ?? event
+            }
+        }
+    }
+
+    func remove() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        handler = nil
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+}
+
 struct ApprovalBannerView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let request: FfiPendingRequestCard
     let enabled: Bool
     let respondApproval: (String, String?) -> Void
@@ -10,6 +42,8 @@ struct ApprovalBannerView: View {
     @State private var feedbackText = ""
     @State private var form: UserInputFormState
     @State private var isSubmitting = false
+    @State private var hoveredOptionIndex: Int?
+    @State private var keyMonitor = PromptKeyMonitorBox()
 
     init(
         request: FfiPendingRequestCard,
@@ -25,6 +59,8 @@ struct ApprovalBannerView: View {
         self.dismissUserInput = dismissUserInput
         _form = State(initialValue: UserInputFormState(questions: Self.questionSpecs(for: request)))
     }
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     private var isApproval: Bool {
         switch request.kind {
@@ -60,26 +96,21 @@ struct ApprovalBannerView: View {
         enabled && !isSubmitting
     }
 
+    private var cardBackground: Color {
+        colorScheme == .dark ? Color(hex: 0x1D1E24) : theme.bgSurface
+    }
+
+    private var cardBorderColor: Color {
+        if isApproval {
+            return Color.orange.opacity(colorScheme == .dark ? 0.36 : 0.42)
+        }
+        return colorScheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.11)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label(isApproval ? "Approval Required" : "Input Required", systemImage: isApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.orange)
-                if !isApproval && form.questions.count > 1 {
-                    Text("\(form.normalizedIndex + 1) / \(form.questions.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if !isApproval && request.dismissible {
-                    Button("Dismiss") { dismiss() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!controlsEnabled)
-                        .help("Dismiss question without answering")
-                }
-            }
+        let _ = updateKeyMonitorHandler()
+        VStack(alignment: .leading, spacing: 10) {
+            headerRow
 
             if let prompt = request.prompt, !prompt.isEmpty {
                 if Self.looksLikeDiff(prompt) || request.kind == "file-change" {
@@ -89,15 +120,19 @@ struct ApprovalBannerView: View {
                         .font(.system(size: 12, design: .monospaced))
                         .textSelection(.enabled)
                         .lineLimit(8)
-                        .padding(8)
+                        .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                        )
                 }
             }
 
             if let reason = request.reason, !reason.isEmpty {
                 Text(reason)
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
 
@@ -108,46 +143,182 @@ struct ApprovalBannerView: View {
             } else if !isApproval {
                 userInputForm
             } else {
-                HStack(spacing: 8) {
-                    TextField("Optional feedback…", text: $feedbackText)
-                        .textFieldStyle(.roundedBorder)
-                    Button(role: .destructive) {
-                        reply("decline")
-                    } label: {
-                        Label("Deny", systemImage: "xmark")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Deny request")
-
-                    Button("Session") {
-                        reply("acceptForSession")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Approve for this session")
-
-                    Button {
-                        reply("accept")
-                    } label: {
-                        Label("Approve", systemImage: "checkmark")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .help("Approve once")
-                }
-                .controlSize(.small)
-                .disabled(!enabled)
+                approvalActionsRow
             }
         }
-        .padding(10)
-        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.orange.opacity(0.27), lineWidth: 1))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(cardBorderColor, lineWidth: 0.9)
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.08),
+            radius: 16,
+            y: 6
+        )
+        .onAppear {
+            if !isApproval && canRespond {
+                keyMonitor.installIfNeeded()
+                updateKeyMonitorHandler()
+            }
+        }
+        .onDisappear {
+            keyMonitor.remove()
+        }
         .onChange(of: request.requestId) { _, _ in
             feedbackText = ""
             isSubmitting = false
+            hoveredOptionIndex = nil
             form.reset(questions: Self.questionSpecs(for: request))
         }
         .onChange(of: request.questions) { _, _ in
             form.syncQuestions(Self.questionSpecs(for: request))
         }
+        .onChange(of: form.normalizedIndex) { _, _ in
+            hoveredOptionIndex = nil
+        }
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            if isApproval {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text("Approval Required")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+            } else {
+                let activeHeader = form.activeQuestion?.header.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                HStack(spacing: 6) {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                    Text(activeHeader.isEmpty ? "Question" : activeHeader)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+
+                if form.questions.count > 1 {
+                    HStack(spacing: 4) {
+                        ForEach(0..<form.questions.count, id: \.self) { idx in
+                            let q = form.questions[idx]
+                            let isCurrent = idx == form.normalizedIndex
+                            let isAnswered = UserInputAnswerBuilder.resolveAnswer(for: q, draft: form.drafts[q.id]) != nil
+                            Button {
+                                guard controlsEnabled else { return }
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    form.selectQuestion(at: idx)
+                                }
+                            } label: {
+                                Capsule()
+                                    .fill(
+                                        isCurrent
+                                            ? theme.accent
+                                            : (isAnswered ? theme.accent.opacity(0.45) : Color.secondary.opacity(0.25))
+                                    )
+                                    .frame(width: isCurrent ? 18 : 7, height: 5)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Question \(idx + 1) of \(form.questions.count)")
+                        }
+                        Text("\(form.normalizedIndex + 1)/\(form.questions.count)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 2)
+                    }
+                    .padding(.leading, 4)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if !isApproval, let active = form.activeQuestion {
+                if !active.required {
+                    Text("Optional")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: Capsule())
+                }
+                if active.multiSelect {
+                    Text("Multi-select")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: Capsule())
+                }
+            }
+
+            if !isApproval && request.dismissible {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(theme.bgSubtle, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!controlsEnabled)
+                .help("Dismiss question without answering")
+            }
+        }
+    }
+
+    private var approvalActionsRow: some View {
+        HStack(spacing: 8) {
+            TextField("Optional feedback…", text: $feedbackText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                )
+
+            Button(role: .destructive) {
+                reply("decline")
+            } label: {
+                Label("Deny", systemImage: "xmark")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Deny request")
+
+            Button("Session") {
+                reply("acceptForSession")
+            }
+            .font(.system(size: 12, weight: .medium))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Approve for this session")
+
+            Button {
+                reply("accept")
+            } label: {
+                Label("Approve", systemImage: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .help("Approve once")
+        }
+        .disabled(!enabled)
     }
 
     @ViewBuilder
@@ -155,32 +326,25 @@ struct ApprovalBannerView: View {
         if form.questions.isEmpty {
             HStack(spacing: 8) {
                 TextField("Type your answer…", text: $form.fallbackFreeText)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                    )
                     .onSubmit { submitUserInput() }
-                Button("Submit") { submitUserInput() }
-                    .buttonStyle(.borderedProminent)
+
+                confirmButton(title: "Confirm", showEnterHint: form.canSubmit, action: submitUserInput)
                     .disabled(!controlsEnabled || !form.canSubmit)
             }
-            .controlSize(.small)
             .disabled(!controlsEnabled)
         } else if let active = form.activeQuestion {
             VStack(alignment: .leading, spacing: 10) {
                 questionSection(active)
-                HStack(spacing: 8) {
-                    if form.questions.count > 1 {
-                        Button("Previous") { form.goPrevious() }
-                            .buttonStyle(.bordered)
-                            .disabled(!controlsEnabled || !form.canGoPrevious)
-                        Button("Next") { form.goNext() }
-                            .buttonStyle(.bordered)
-                            .disabled(!controlsEnabled || !form.canGoNext)
-                    }
-                    Spacer()
-                    Button("Submit") { submitUserInput() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!controlsEnabled || !form.canSubmit)
-                }
-                .controlSize(.small)
+                footerRow(for: active)
             }
             .disabled(!controlsEnabled)
         }
@@ -188,93 +352,268 @@ struct ApprovalBannerView: View {
 
     private func questionSection(_ q: UserInputQuestionSpec) -> some View {
         let draft = form.drafts[q.id]
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                if !q.header.isEmpty {
-                    Text(q.header)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.18), in: Capsule())
-                }
-                if !q.required {
-                    Text("Optional")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                if q.multiSelect {
-                    Text("Select one or more")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
+        return VStack(alignment: .leading, spacing: 8) {
             if !q.question.isEmpty {
                 Text(q.question)
-                    .font(.callout)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.95))
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+
             if !q.options.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(q.options.enumerated()), id: \.offset) { _, opt in
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(q.options.enumerated()), id: \.offset) { idx, opt in
                         let wireValue = opt.wireValue
                         let selected = UserInputAnswerBuilder.isOptionSelected(wireValue, for: q, in: draft)
+                        let hovered = hoveredOptionIndex == idx
                         Button {
-                            form.toggleOption(wireValue, for: q.id)
+                            selectOption(wireValue, for: q)
                         } label: {
-                            HStack(alignment: .top, spacing: 7) {
-                                Image(systemName: q.multiSelect
-                                      ? (selected ? "checkmark.square.fill" : "square")
-                                      : (selected ? "largecircle.fill.circle" : "circle"))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                                    .padding(.top, 1)
-                                VStack(alignment: .leading, spacing: 1) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(selected ? Color.white : Color.secondary)
+                                    .frame(width: 20, height: 20)
+                                    .background(
+                                        selected ? theme.accent : theme.bgSubtle,
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(selected ? Color.clear : theme.borderSubtle, lineWidth: 0.7)
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(opt.label)
-                                        .font(.caption.weight(.medium))
+                                        .font(.system(size: 12.5, weight: .medium))
                                         .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     if !opt.description.isEmpty {
                                         Text(opt.description)
-                                            .font(.caption2)
+                                            .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
-                                Spacer(minLength: 0)
+
+                                Spacer(minLength: 6)
+
+                                Image(systemName: q.multiSelect
+                                      ? (selected ? "checkmark.square.fill" : "square")
+                                      : (selected ? "checkmark.circle.fill" : "circle"))
+                                    .font(.system(size: 13.5))
+                                    .foregroundStyle(selected ? theme.accent : Color.secondary.opacity(0.45))
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(
+                                        selected
+                                            ? theme.accent.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                                            : (hovered ? theme.bgSubtle : Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.025))
+                                    )
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.1), lineWidth: 0.7)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(
+                                        selected
+                                            ? theme.accent.opacity(0.55)
+                                            : (hovered ? theme.borderDefault : theme.borderSubtle),
+                                        lineWidth: selected ? 1.0 : 0.7
+                                    )
                             )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { isHovering in
+                            hoveredOptionIndex = isHovering ? idx : (hoveredOptionIndex == idx ? nil : hoveredOptionIndex)
+                        }
                     }
                 }
             }
+
             if q.allowCustomAnswer {
                 TextField(
-                    q.options.isEmpty ? "Type your answer…" : "Or type a custom answer…",
+                    q.options.isEmpty ? "Type your answer and press ↩…" : "Or type a custom answer and press ↩…",
                     text: Binding(
                         get: { form.drafts[q.id]?.customAnswer ?? "" },
                         set: { value in form.setCustomAnswer(value, for: q.id) }
                     )
                 )
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.borderSubtle, lineWidth: 0.8)
+                )
                 .onSubmit { handleTextFieldSubmit() }
             }
+        }
+    }
+
+    private func footerRow(for active: UserInputQuestionSpec) -> some View {
+        let showBack = form.questions.count > 1 && form.canGoPrevious
+        let showNext = !form.isLastQuestion && (active.multiSelect || form.canGoNext || active.options.isEmpty)
+        let showConfirm = form.isLastQuestion || form.canSubmit
+        let hintText: String? = {
+            if form.isLastQuestion && form.canSubmit {
+                return "Press ↩ to confirm"
+            }
+            if !form.isLastQuestion && !active.multiSelect && !active.options.isEmpty {
+                return "Select an option to continue"
+            }
+            if !form.isLastQuestion && form.canGoNext {
+                return "Press ↩ for next"
+            }
+            return nil
+        }()
+
+        return HStack(spacing: 8) {
+            if showBack {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        form.goPrevious()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Back")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .disabled(!controlsEnabled)
+            }
+
+            if let hintText {
+                Text(hintText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+
+            Spacer(minLength: 6)
+
+            if showNext {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        form.goNext()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Next")
+                            .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(form.canGoNext ? Color.primary : Color.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .disabled(!controlsEnabled || !form.canGoNext)
+            }
+
+            if showConfirm {
+                confirmButton(
+                    title: isSubmitting ? "Sending…" : "Confirm",
+                    showEnterHint: form.isLastQuestion && form.canSubmit && !isSubmitting,
+                    action: submitUserInput
+                )
+                .disabled(!controlsEnabled || !form.canSubmit)
+            }
+        }
+    }
+
+    private func confirmButton(title: String, showEnterHint: Bool, action: @escaping () -> Void) -> some View {
+        let ready = controlsEnabled && form.canSubmit
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                if showEnterHint {
+                    Text("↩")
+                        .font(.system(size: 11, weight: .semibold))
+                        .opacity(0.85)
+                }
+            }
+            .foregroundStyle(ready ? Color.white : Color.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5.5)
+            .background(ready ? theme.accent : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func selectOption(_ wireValue: String, for question: UserInputQuestionSpec) {
+        guard controlsEnabled else { return }
+        // Resign any NSTextView (e.g. chat composer) focus so pressing Return confirms immediately.
+        if NSApp.keyWindow?.firstResponder is NSTextView {
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+        withAnimation(.easeInOut(duration: 0.14)) {
+            _ = form.selectOptionAndAdvanceIfAppropriate(wireValue, for: question.id)
+        }
+    }
+
+    private func updateKeyMonitorHandler() {
+        keyMonitor.handler = { event in
+            guard !isApproval, canRespond, controlsEnabled else { return event }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard mods.isEmpty else { return event }
+            // Never intercept keys while typing inside an editable text view (composer or custom answer field).
+            if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+                return event
+            }
+
+            // Return / Numpad Enter: advance to next step or confirm/submit.
+            if event.keyCode == 36 || event.keyCode == 76 {
+                if !form.isLastQuestion && form.canGoNext {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        form.goNext()
+                    }
+                    return nil
+                }
+                if form.canSubmit {
+                    submitUserInput()
+                    return nil
+                }
+                return event
+            }
+
+            // Number keys 1..9 quick-select an option on the active question.
+            if let chars = event.charactersIgnoringModifiers,
+               chars.count == 1,
+               let digit = Int(chars),
+               digit >= 1, digit <= 9,
+               let active = form.activeQuestion,
+               digit <= active.options.count {
+                selectOption(active.options[digit - 1].wireValue, for: active)
+                return nil
+            }
+
+            return event
         }
     }
 
     private func handleTextFieldSubmit() {
         guard controlsEnabled else { return }
         if !form.isLastQuestion {
-            form.goNext()
+            withAnimation(.easeInOut(duration: 0.14)) {
+                form.goNext()
+            }
         } else {
             submitUserInput()
         }
@@ -389,9 +728,9 @@ private struct InlineApprovalDiffPreview: View {
                 .frame(maxHeight: 200)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7)
         )
     }

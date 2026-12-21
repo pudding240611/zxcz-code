@@ -271,9 +271,32 @@ struct UserInputFormState: Equatable, Sendable {
         activeIndex = max(0, min(index, questions.count - 1))
     }
 
+    enum OptionSelectionOutcome: Equatable, Sendable {
+        case stayed
+        case advancedToNextQuestion
+    }
+
     mutating func toggleOption(_ optionValue: String, for questionId: String) {
         guard let question = questions.first(where: { $0.id == questionId }) else { return }
         drafts[questionId] = UserInputAnswerBuilder.toggleOption(optionValue, for: question, in: drafts[questionId])
+    }
+
+    /// Selects/toggles an option and automatically advances to the next question when
+    /// a single-select choice is made on a non-last active question.
+    @discardableResult
+    mutating func selectOptionAndAdvanceIfAppropriate(_ optionValue: String, for questionId: String) -> OptionSelectionOutcome {
+        guard let question = questions.first(where: { $0.id == questionId }) else {
+            return .stayed
+        }
+        drafts[questionId] = UserInputAnswerBuilder.toggleOption(optionValue, for: question, in: drafts[questionId])
+        if !question.multiSelect,
+           activeQuestion?.id == questionId,
+           !isLastQuestion,
+           canGoNext {
+            activeIndex = normalizedIndex + 1
+            return .advancedToNextQuestion
+        }
+        return .stayed
     }
 
     mutating func setCustomAnswer(_ text: String, for questionId: String) {

@@ -141,4 +141,15 @@ form.selectQuestion(at: 2)
 form.syncQuestions([regionQuestion, featuresQuestion])
 precondition(form.normalizedIndex == 1 && form.drafts["region"]?.selectedValues == ["eu-west-1"] && form.drafts["features"]?.selectedValues == ["Metrics"])
 
+// Auto-advance on single-select non-last question; stay on multi-select and last/single question.
+var autoForm = UserInputFormState(questions: questions)
+precondition(autoForm.selectOptionAndAdvanceIfAppropriate("us-east-1", for: "region") == .advancedToNextQuestion)
+precondition(autoForm.normalizedIndex == 1 && autoForm.activeQuestion?.id == "features")
+precondition(autoForm.selectOptionAndAdvanceIfAppropriate("Metrics", for: "features") == .stayed)
+precondition(autoForm.normalizedIndex == 1)
+
+var singleForm = UserInputFormState(questions: [regionQuestion])
+precondition(singleForm.selectOptionAndAdvanceIfAppropriate("eu-west-1", for: "region") == .stayed)
+precondition(singleForm.canSubmit && singleForm.builtAnswers?["region"] == .text("eu-west-1"))
+
 print("User input answer state tests passed.")
