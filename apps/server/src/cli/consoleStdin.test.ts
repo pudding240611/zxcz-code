@@ -45,6 +45,32 @@ describe("attachConsoleStdin", () => {
     expect(attachConsoleStdin()).toBe(42);
     expect(process.stdin.isTTY).toBe(true);
     expect(interactiveStdin()).toBe(42);
+    expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+  });
+
+  it("prefers ZXCZ_DESKTOP_CLI_LAUNCHER, falls back when blank, and clears both vars", async () => {
+    vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "0");
+    vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "1");
+    let mod = await import("./consoleStdin.ts");
+    expect(mod.attachConsoleStdin()).toBeUndefined();
+    expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+
+    vi.resetModules();
+    vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "  ");
+    vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "1");
+    mod = await import("./consoleStdin.ts");
+    expect(mod.attachConsoleStdin()).toBe(42);
+    expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+
+    vi.resetModules();
+    vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "1");
+    vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "0");
+    mod = await import("./consoleStdin.ts");
+    expect(mod.attachConsoleStdin()).toBe(42);
+    expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
     expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
   });
 

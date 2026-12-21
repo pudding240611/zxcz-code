@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as OptimizationProposals from "./OptimizationProposals.ts";
@@ -139,9 +140,7 @@ const commandFor = (
 const make = Effect.gen(function* () {
   const collector = yield* OptimizationProposals.OptimizationProposals;
   const processes = yield* ProcessRunner.ProcessRunner;
-  const binary = yield* Config.String("T3CODE_MUSE_BOT_BINARY").pipe(
-    Config.withDefault("muse-bot"),
-  );
+  const binary = yield* zxczConfigWithDefault("MUSE_BOT_BINARY", Config.String, "muse-bot");
 
   const pullSource = Effect.fn("MuseBotProposalSource.pullSource")(function* (
     input: OptimizationProposalPullMuseInput,

@@ -27,11 +27,12 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { isWindowsRenameLock } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
+import { optionalZxczConfigWithVariable } from "./zxczEnv.ts";
 
 export const CLOUDFLARED_VERSION = "2026.10.4";
 // Minimum for --output support and the eMudhra fix, which 2026.10.2 macOS builds lack.
 export const CLOUDFLARED_MIN_VERSION = "2026.10.3";
-const CLOUDFLARED_PATH_ENV_NAME = "T3CODE_CLOUDFLARED_PATH";
+const CLOUDFLARED_PATH_ENV_SUFFIX = "CLOUDFLARED_PATH";
 
 const CLOUDFLARED_DOWNLOAD_TIMEOUT = "10 minutes";
 
@@ -148,18 +149,10 @@ const ACTIVATE_RETRY_COUNT = 40;
 const ACTIVATE_RETRY_DELAY = "250 millis";
 
 const trimmedString = (name: string) =>
-  Config.String(name).pipe(
-    Config.option,
-    Config.map(
-      Option.flatMap((value) => {
-        const trimmed = value.trim();
-        return trimmed.length > 0 ? Option.some(trimmed) : Option.none();
-      }),
-    ),
-  );
+  Config.String(name).pipe(Config.map((value) => value.trim()));
 
 const CloudflaredConfig = Config.all({
-  executableOverride: trimmedString(CLOUDFLARED_PATH_ENV_NAME),
+  executableOverride: optionalZxczConfigWithVariable(CLOUDFLARED_PATH_ENV_SUFFIX, trimmedString),
 });
 
 export interface CloudflaredRelayClientOptions {
@@ -410,11 +403,14 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
   const resolve: RelayClientShape["resolve"] = Effect.gen(function* () {
     const config = yield* loadCloudflaredConfig;
     if (Option.isSome(config.executableOverride)) {
-      const override = yield* compatibleCandidate(config.executableOverride.value, "override");
+      const override = yield* compatibleCandidate(
+        config.executableOverride.value.value,
+        "override",
+      );
       if (override) return override;
       yield* Effect.logWarning(
-        `${CLOUDFLARED_PATH_ENV_NAME} must point to cloudflared ${CLOUDFLARED_MIN_VERSION} or newer`,
-        { executablePath: config.executableOverride.value },
+        `${config.executableOverride.value.variable} must point to cloudflared ${CLOUDFLARED_MIN_VERSION} or newer`,
+        { executablePath: config.executableOverride.value.value },
       );
       return missingStatus;
     }
@@ -598,11 +594,14 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     yield* report("checking");
     const config = yield* loadCloudflaredConfig;
     if (Option.isSome(config.executableOverride)) {
-      const override = yield* compatibleCandidate(config.executableOverride.value, "override");
+      const override = yield* compatibleCandidate(
+        config.executableOverride.value.value,
+        "override",
+      );
       if (override) return override;
       return yield* new RelayClientInstallError({
         reason: "override_missing",
-        message: `${CLOUDFLARED_PATH_ENV_NAME} must point to cloudflared ${CLOUDFLARED_MIN_VERSION} or newer.`,
+        message: `${config.executableOverride.value.variable} must point to cloudflared ${CLOUDFLARED_MIN_VERSION} or newer.`,
       });
     }
     const existing = yield* compatibleCandidate(managedPath, "managed", CLOUDFLARED_VERSION);

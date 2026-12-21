@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import type { ServerInstallation } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
 import packageJson from "../../package.json" with { type: "json" };
 import {
@@ -50,7 +51,7 @@ const decodeInstallManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(I
  * version to avoid claiming another `t3` invocation is the npm install.
  */
 export const resolveEntryPath = Effect.gen(function* () {
-  const npmLauncher = (yield* HostProcess.Environment).T3CODE_NPM_LAUNCHER_PATH?.trim();
+  const npmLauncher = readZxczEnv(yield* HostProcess.Environment, "NPM_LAUNCHER_PATH")?.trim();
   if (npmLauncher) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -171,7 +172,7 @@ export const resolveCliCommand = Effect.fn("invocation.resolveCliCommand")(funct
 /** Script installs have no single launcher; desktop shims and standalone binaries do. */
 const resolveInstallLauncher = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const shim = (yield* HostProcess.Environment).T3CODE_CLI_PATH?.trim();
+  const shim = readZxczEnv(yield* HostProcess.Environment, "CLI_PATH")?.trim();
   if (shim && (yield* fs.exists(shim).pipe(Effect.orElseSucceed(() => false)))) {
     return Option.some(shim);
   }
@@ -199,7 +200,7 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
   const onPath = zxczOnPath ?? legacyOnPath;
   const onPathName = zxczOnPath !== null ? "zxcz" : "t3";
   if (onPath !== null) {
-    const shim = (yield* HostProcess.Environment).T3CODE_CLI_PATH?.trim();
+    const shim = readZxczEnv(yield* HostProcess.Environment, "CLI_PATH")?.trim();
     const fs = yield* FileSystem.FileSystem;
     const real = (file: string) => fs.realPath(file).pipe(Effect.orElseSucceed(() => null));
     // Windows `t3.cmd` shims are text files that never realpath to the executable they run.

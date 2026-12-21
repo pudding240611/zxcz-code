@@ -175,6 +175,22 @@ describe("resolveProviderProbeTimeoutMs", () => {
         host,
       ),
     ).toBe(30000);
+    expect(
+      resolveProviderProbeTimeoutMs(
+        "claude",
+        25000,
+        { ZXCZ_CLAUDE_PROBE_TIMEOUT_MS: "45000", T3CODE_CLAUDE_PROBE_TIMEOUT_MS: "30000" },
+        host,
+      ),
+    ).toBe(45000);
+    expect(
+      resolveProviderProbeTimeoutMs(
+        "claude",
+        25000,
+        { ZXCZ_CLAUDE_PROBE_TIMEOUT_MS: "  ", T3CODE_CLAUDE_PROBE_TIMEOUT_MS: "30000" },
+        host,
+      ),
+    ).toBe(30000);
   });
 
   it.each([

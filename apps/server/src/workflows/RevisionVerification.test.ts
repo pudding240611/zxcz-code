@@ -226,6 +226,10 @@ if [ -f "${path.join(root, ".git", "pass-valid")}" ]; then
     echo "LEAKED_OPENAI_API_KEY"
     exit 1
   fi
+  if [ -z "$ZXCZ_HOME" ] || [ "$ZXCZ_HOME" != "$T3CODE_HOME" ]; then
+    echo "MISSING_OR_MISMATCHED_ZXCZ_HOME"
+    exit 1
+  fi
   printf '{"numTotalTests":1,"numPassedTests":1,"numFailedTests":0}' > "$REPORT"
   echo "1 passed (1)"
   exit 0

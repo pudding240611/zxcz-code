@@ -51,6 +51,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution, mergePathEntries } from "@t3tools/shared/shell";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
 import { acpRegistryManagedBinaryDirectories } from "@t3tools/provider-acp-registry/server";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
@@ -3083,11 +3084,17 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       increment(terminalSessionsTotal, { lifecycle: eventType }).pipe(
         Effect.andThen(
           Effect.gen(function* () {
+            const runtimeHasShellOverride =
+              session.runtimeEnv?.ZXCZ_TERMINAL_SHELL !== undefined ||
+              session.runtimeEnv?.T3CODE_TERMINAL_SHELL !== undefined;
+            const configuredTerminalShell = runtimeHasShellOverride
+              ? (readZxczEnv(session.runtimeEnv ?? {}, "TERMINAL_SHELL") ?? "")
+              : readZxczEnv(baseEnv, "TERMINAL_SHELL");
             const shellCandidates = yield* resolveShellCandidates(
               shellResolver,
               platform,
               baseEnv,
-              session.runtimeEnv?.T3CODE_TERMINAL_SHELL ?? baseEnv.T3CODE_TERMINAL_SHELL,
+              configuredTerminalShell,
             ).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               withShellPreparationTimeout,

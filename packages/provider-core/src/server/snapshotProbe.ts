@@ -20,6 +20,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
 
@@ -52,8 +53,10 @@ export const resolveProviderProbeTimeoutMs = (
   hostEnvironment: NodeJS.ProcessEnv = process.env,
 ): number => {
   // Timeout is app configuration, not a variable the Provider child needs to inherit.
-  const key = `T3CODE_${provider.toUpperCase()}_PROBE_TIMEOUT_MS`;
-  const timeoutMs = Number(environment[key] ?? hostEnvironment[key]);
+  const suffix = `${provider.toUpperCase()}_PROBE_TIMEOUT_MS`;
+  const timeoutMs = Number(
+    readZxczEnv(environment, suffix) ?? readZxczEnv(hostEnvironment, suffix),
+  );
   // Overrides only extend: callers nest these deadlines and size optional work inside them
   // against the defaults. Node timers overflow above a signed 32-bit delay.
   return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647

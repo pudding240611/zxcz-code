@@ -10,14 +10,17 @@ import { optimizeDeps, resolveConfig } from "vite";
 
 const webRoot = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
 
+const startupProfileDir =
+  process.env.ZXCZ_STARTUP_PROFILE_DIR?.trim() || process.env.T3CODE_STARTUP_PROFILE_DIR?.trim();
+
 const configStart = performance.now();
 const config = await resolveConfig({ root: webRoot, logLevel: "error" }, "serve");
-if (process.env.T3CODE_STARTUP_PROFILE_DIR) {
+if (startupProfileDir) {
   performance.measure("web.warmDepCache.resolveConfig", { start: configStart });
 }
 const optimizeStart = performance.now();
 await optimizeDeps(config);
-if (process.env.T3CODE_STARTUP_PROFILE_DIR) {
+if (startupProfileDir) {
   performance.measure("web.warmDepCache.optimizeDeps", { start: optimizeStart });
 }
 console.log("[warm-dep-cache] web dependency cache is warm");

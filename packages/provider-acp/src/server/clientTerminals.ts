@@ -258,6 +258,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
                 !key.startsWith("T3_ACP_MCP_") &&
                 !key.startsWith("WORKSPACE_MCP_") &&
                 !key.startsWith("WORKSPACE_PI_") &&
+                key !== "ZXCZ_THREAD_ID" &&
                 key !== "T3CODE_THREAD_ID" &&
                 key !== "WORKSPACE_THREAD_ID" &&
                 key !== "ACP_CGROUP_WRAPPER"

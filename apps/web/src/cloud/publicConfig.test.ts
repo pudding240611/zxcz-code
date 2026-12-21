@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig } from "./publicConfig.ts";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -14,6 +14,15 @@ describe("hasCloudPublicConfig", () => {
     vi.stubEnv("VITE_T3CODE_RELAY_URL", "http://relay.example.test");
 
     expect(hasCloudPublicConfig()).toBe(false);
+  });
+
+  it("prefers VITE_ZXCZ_RELAY_URL and falls back to VITE_T3CODE_RELAY_URL when blank", () => {
+    vi.stubEnv("VITE_ZXCZ_RELAY_URL", "https://zxcz.relay.example.test");
+    vi.stubEnv("VITE_T3CODE_RELAY_URL", "https://legacy.relay.example.test");
+    expect(resolveCloudPublicConfig().relayUrl).toBe("https://zxcz.relay.example.test");
+
+    vi.stubEnv("VITE_ZXCZ_RELAY_URL", "  ");
+    expect(resolveCloudPublicConfig().relayUrl).toBe("https://legacy.relay.example.test");
   });
 
   describe("browser origins", () => {

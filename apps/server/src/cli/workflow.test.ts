@@ -217,6 +217,22 @@ it.effect("signal from an agent's shell answers in the name of the agent's threa
     assert.deepStrictEqual(fromThread.calls.at(0), { threadId: "thread-7", limit: 1, runLimit: 1 });
     assert.strictEqual(sessionLabels.at(-1), "Release reviewer agent");
 
+    const fromZxcz = yield* runCli(answer, read, {
+      ZXCZ_THREAD_ID: "thread-8",
+      T3CODE_THREAD_ID: "thread-7",
+    });
+    assert.deepStrictEqual(fromZxcz.calls.at(0), { threadId: "thread-8", limit: 1, runLimit: 1 });
+
+    const fromBlankZxcz = yield* runCli(answer, read, {
+      ZXCZ_THREAD_ID: "  ",
+      T3CODE_THREAD_ID: "thread-7",
+    });
+    assert.deepStrictEqual(fromBlankZxcz.calls.at(0), {
+      threadId: "thread-7",
+      limit: 1,
+      runLimit: 1,
+    });
+
     // A thread it cannot read, or no thread at all, answers as the command.
     for (const [env, call] of [
       [

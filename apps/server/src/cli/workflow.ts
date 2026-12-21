@@ -1,5 +1,6 @@
 import { WorkflowHook, WorkflowRunStatus } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { preferredZxczEnvValue, readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -272,7 +273,10 @@ const signalCommand = Command.make("signal", {
       }
       // An agent answers through this command, so its answer is named after its thread.
       const env = yield* HostProcess.Environment;
-      const callingThread = (env.WORKSPACE_THREAD_ID ?? env.T3CODE_THREAD_ID)?.trim();
+      const callingThread = preferredZxczEnvValue(
+        env.WORKSPACE_THREAD_ID,
+        readZxczEnv(env, "THREAD_ID"),
+      )?.trim();
       const threadTitle =
         callingThread === undefined || callingThread === ""
           ? undefined

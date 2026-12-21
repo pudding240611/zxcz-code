@@ -690,16 +690,38 @@ describe("RelayClient", () => {
         version: RelayClient.CLOUDFLARED_VERSION,
       });
 
-      const resolveWithOverride = manager.resolve.pipe(
-        Effect.provideService(
-          ConfigProvider.ConfigProvider,
-          ConfigProvider.fromEnv({
-            env: { PATH: "", T3CODE_CLOUDFLARED_PATH: executablePath },
-          }),
-        ),
-        Effect.provideService(HostProcess.Environment, { PATH: "" }),
-      );
-      expect(yield* resolveWithOverride).toEqual({
+      const resolveWithOverride = (env: Record<string, string>) =>
+        manager.resolve.pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })),
+          Effect.provideService(HostProcess.Environment, { PATH: "" }),
+        );
+      expect(
+        yield* resolveWithOverride({ PATH: "", T3CODE_CLOUDFLARED_PATH: executablePath }),
+      ).toEqual({
+        status: "available",
+        executablePath,
+        source: "override",
+        version: RelayClient.CLOUDFLARED_VERSION,
+      });
+      expect(
+        yield* resolveWithOverride({
+          PATH: "",
+          ZXCZ_CLOUDFLARED_PATH: executablePath,
+          T3CODE_CLOUDFLARED_PATH: `${baseDir}/missing-cloudflared`,
+        }),
+      ).toEqual({
+        status: "available",
+        executablePath,
+        source: "override",
+        version: RelayClient.CLOUDFLARED_VERSION,
+      });
+      expect(
+        yield* resolveWithOverride({
+          PATH: "",
+          ZXCZ_CLOUDFLARED_PATH: "  ",
+          T3CODE_CLOUDFLARED_PATH: executablePath,
+        }),
+      ).toEqual({
         status: "available",
         executablePath,
         source: "override",

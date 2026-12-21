@@ -171,6 +171,15 @@ it.layer(NodeServices.layer)("host CLI commands", (it) => {
       expect((yield* hostCommand("win32", { T3CODE_CLI_PATH: shim })).command).toBe(
         `& "${shim}" doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"`,
       );
+      expect(
+        (yield* hostCommand("win32", {
+          ZXCZ_CLI_PATH: shim,
+          T3CODE_CLI_PATH: path.join(home, "legacy-gone.cmd"),
+        })).command,
+      ).toBe(`& "${shim}" doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"`);
+      expect(
+        (yield* hostCommand("win32", { ZXCZ_CLI_PATH: "  ", T3CODE_CLI_PATH: shim })).command,
+      ).toBe(`& "${shim}" doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"`);
       expect((yield* hostCommand("win32", {})).command).toBe(
         'zxcz doctor "--base-dir" "C:\\Users\\Jane Doe\\.t3"',
       );
