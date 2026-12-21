@@ -902,13 +902,17 @@ private struct WorkspaceSessionPane: View {
                         }
                     }
                 }
-                .frame(maxHeight: 150)
-                .padding(.horizontal, 12)
+                .frame(maxWidth: 780)
+                .frame(maxHeight: 320)
+                .padding(.horizontal, 24)
                 .padding(.bottom, 8)
+                .frame(maxWidth: .infinity)
             } else if let request = thread.pendingRequests.first {
                 approval(request, visit: visit, generation: generation)
-                    .padding(.horizontal, 12)
+                    .frame(maxWidth: 780)
+                    .padding(.horizontal, 24)
                     .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity)
             }
 
             if thread.subagents.contains(where: \.isRunning) {
