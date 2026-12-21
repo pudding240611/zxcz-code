@@ -22,6 +22,7 @@ import {
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { sanitizeBranchFragment } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
+import { optionalZxczConfig, zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import { recognizeRemoteWith } from "@t3tools/source-control-core/shared/definition";
 import { definition } from "../shared/definition.ts";
 
@@ -47,17 +48,14 @@ const BITBUCKET_API_REQUEST_TIMEOUT = "30 seconds";
 const CONCURRENCY = 4;
 
 const BitbucketApiEnvConfig = Config.all({
-  baseUrl: Config.String("T3CODE_BITBUCKET_API_BASE_URL").pipe(
-    Config.withDefault(DEFAULT_API_BASE_URL),
-  ),
-  accessToken: Config.String("T3CODE_BITBUCKET_ACCESS_TOKEN").pipe(Config.option),
-  email: Config.String("T3CODE_BITBUCKET_EMAIL").pipe(Config.option),
-  apiToken: Config.String("T3CODE_BITBUCKET_API_TOKEN").pipe(Config.option),
+  baseUrl: zxczConfigWithDefault("BITBUCKET_API_BASE_URL", Config.String, DEFAULT_API_BASE_URL),
+  accessToken: optionalZxczConfig("BITBUCKET_ACCESS_TOKEN", Config.String),
+  email: optionalZxczConfig("BITBUCKET_EMAIL", Config.String),
+  apiToken: optionalZxczConfig("BITBUCKET_API_TOKEN", Config.String),
 });
 
 // Server and Data Center use a different API; a custom Cloud endpoint must be explicit.
-export const BitbucketServesHost = Config.String("T3CODE_BITBUCKET_API_BASE_URL").pipe(
-  Config.option,
+export const BitbucketServesHost = optionalZxczConfig("BITBUCKET_API_BASE_URL", Config.String).pipe(
   Config.map(
     (baseUrl) => (host: string) =>
       Option.isSome(baseUrl) || host === "bitbucket.org" || host.endsWith(".bitbucket.org"),
@@ -619,7 +617,7 @@ function authFromCredential(credential: BitbucketCredential | null): SourceContr
     account: Option.none(),
     host: Option.some("bitbucket.org"),
     detail: Option.some(
-      "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.",
+      "Add a Bitbucket token in Settings → Source control & issues, or set the ZXCZ_BITBUCKET_* environment variables on the server.",
     ),
   };
 }

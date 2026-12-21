@@ -2717,13 +2717,34 @@ it.layer(
     Effect.gen(function* () {
       const gitBash = String.raw`C:\Program Files\Git\bin\bash.exe`;
       const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { T3CODE_TERMINAL_SHELL: gitBash },
+        env: {
+          ZXCZ_TERMINAL_SHELL: gitBash,
+          T3CODE_TERMINAL_SHELL: String.raw`C:\legacy\bash.exe`,
+        },
       }).pipe(Effect.provide(layerWithHostPlatform("win32")));
 
-      yield* manager.open(openInput({ env: { T3CODE_TERMINAL_SHELL: "" } }));
+      yield* manager.open(
+        openInput({ env: { ZXCZ_TERMINAL_SHELL: "", T3CODE_TERMINAL_SHELL: "" } }),
+      );
       yield* manager.open(openInput({ terminalId: "interactive" }));
 
       expect(ptyAdapter.spawnInputs.map((input) => input.shell)).toEqual(["pwsh.exe", gitBash]);
+    }),
+  );
+
+  it.effect("falls back from blank ZXCZ_TERMINAL_SHELL to T3CODE_TERMINAL_SHELL", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        env: {
+          ZXCZ_TERMINAL_SHELL: "  ",
+          T3CODE_TERMINAL_SHELL: "/opt/legacy/bash",
+          SHELL: "/bin/zsh",
+        },
+      }).pipe(Effect.provide(layerWithHostPlatform("linux")));
+
+      yield* manager.open(openInput());
+
+      expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/opt/legacy/bash");
     }),
   );
 
@@ -3138,6 +3159,8 @@ it.layer(
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: {
           PORT: "5173",
+          ZXCZ_PORT: "3773",
+          ZXCZ_THREAD_ID: "server-thread",
           T3CODE_PORT: "3773",
           T3CODE_THREAD_ID: "server-thread",
           VITE_DEV_SERVER_URL: "http://localhost:5173",
@@ -3160,6 +3183,8 @@ it.layer(
       if (!spawnInput) return;
 
       expect(spawnInput.env.PORT).toBeUndefined();
+      expect(spawnInput.env.ZXCZ_PORT).toBeUndefined();
+      expect(spawnInput.env.ZXCZ_THREAD_ID).toBeUndefined();
       expect(spawnInput.env.T3CODE_PORT).toBeUndefined();
       expect(spawnInput.env.T3CODE_THREAD_ID).toBeUndefined();
       expect(spawnInput.env.WORKSPACE_THREAD_ID).toBe("thread-1");

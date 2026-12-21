@@ -25,9 +25,25 @@ import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.lo
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
 
+const readEnvName = (
+  env: Readonly<Record<string, string | undefined>>,
+  primary: string,
+  fallback: string,
+): string | undefined => {
+  const current = env[primary];
+  if (current !== undefined && current.trim().length > 0) return current;
+  const legacy = env[fallback];
+  if (legacy !== undefined && legacy.trim().length > 0) return legacy;
+  return undefined;
+};
+const readEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+  suffix: string,
+): string | undefined => readEnvName(env, `ZXCZ_${suffix}`, `T3CODE_${suffix}`);
+
 const isTest = Boolean(process.env.VITEST);
 // Signal single-origin dev explicitly; loadRepoEnv can restore deleted URL keys from .env.
-const isSingleOriginDev = process.env.T3CODE_SINGLE_ORIGIN_DEV === "1";
+const isSingleOriginDev = readEnv(process.env, "SINGLE_ORIGIN_DEV") === "1";
 
 const port = Number(process.env.PORT ?? 5733);
 const explicitHost = isTest ? undefined : process.env.HOST?.trim();
@@ -35,7 +51,11 @@ const host = explicitHost || "localhost";
 const configuredWsUrl = isTest || isSingleOriginDev ? undefined : process.env.VITE_WS_URL?.trim();
 const configuredHttpUrl =
   isTest || isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
-const configuredRelayUrl = repoEnv.VITE_T3CODE_RELAY_URL?.trim() || "";
+const configuredRelayUrl =
+  (
+    readEnvName(repoEnv, "VITE_ZXCZ_RELAY_URL", "ZXCZ_RELAY_URL") ??
+    readEnvName(repoEnv, "VITE_T3CODE_RELAY_URL", "T3CODE_RELAY_URL")
+  )?.trim() || "";
 const configuredClerkPublishableKey = repoEnv.VITE_CLERK_PUBLISHABLE_KEY?.trim() || "";
 const configuredClerkJwtTemplate = repoEnv.VITE_CLERK_JWT_TEMPLATE?.trim() || "";
 const configuredClerkCliOAuthClientId = repoEnv.VITE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || "";
@@ -43,10 +63,12 @@ const configuredRelayTracingUrl = repoEnv.VITE_RELAY_OTLP_TRACES_URL?.trim() || 
 const configuredRelayTracingDataset = repoEnv.VITE_RELAY_OTLP_TRACES_DATASET?.trim() || "";
 const configuredRelayTracingToken = repoEnv.VITE_RELAY_OTLP_TRACES_TOKEN?.trim() || "";
 const configuredHostedAppChannel = process.env.VITE_HOSTED_APP_CHANNEL?.trim() || "";
-const configuredReleaseChannel =
-  process.env.T3CODE_BUILT_DEV === "1" ? "dev" : process.env.VITE_RELEASE_CHANNEL?.trim() || "";
+// `vp run dev --share --built` rebuilds on every change. The license manifest
+// is about 2 s of each build, and nothing in that mode reads it.
+const builtDev = readEnv(process.env, "BUILT_DEV") === "1";
+const configuredReleaseChannel = builtDev ? "dev" : process.env.VITE_RELEASE_CHANNEL?.trim() || "";
 const configuredDesktopUpdateRepository =
-  process.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+  readEnv(process.env, "DESKTOP_UPDATE_REPOSITORY")?.trim() ||
   process.env.GITHUB_REPOSITORY?.trim() ||
   "";
 const configuredHostedAppUrl = (() => {
@@ -62,13 +84,9 @@ const configuredHostedAppUrl = (() => {
   }
   return undefined;
 })();
-const sourcemapEnv = process.env.T3CODE_WEB_SOURCEMAP?.trim().toLowerCase();
+const sourcemapEnv = readEnv(process.env, "WEB_SOURCEMAP")?.trim().toLowerCase();
 
-// `vp run dev --share --built` rebuilds on every change. The license manifest
-// is about 2 s of each build, and nothing in that mode reads it.
-const builtDev = process.env.T3CODE_BUILT_DEV === "1";
-
-const bundledDevEnv = process.env.T3CODE_BUNDLED_DEV?.trim().toLowerCase();
+const bundledDevEnv = readEnv(process.env, "BUNDLED_DEV")?.trim().toLowerCase();
 const bundledDev = bundledDevEnv === "1" || bundledDevEnv === "true";
 
 // Bundled dev and `build --watch` pass Rolldown `exclude` but not Vite's default `ignored`, so
@@ -200,10 +218,10 @@ function resolveDevProxyTarget(
   }
 }
 
-// Agent shells inherit T3CODE_PORT from a live server; browser tests must never proxy to it.
+// Agent shells inherit ZXCZ_PORT/T3CODE_PORT from a live server; browser tests must never proxy to it.
 const devProxyTarget = isTest
   ? undefined
-  : resolveDevProxyTarget(process.env.T3CODE_PORT, configuredWsUrl);
+  : resolveDevProxyTarget(readEnv(process.env, "PORT"), configuredWsUrl);
 
 // Brotli quality 5 encodes in hundreds of ms; default quality 11 would replace transfer stalls with encode stalls.
 function devCompressionPlugin(): Plugin {
@@ -281,7 +299,7 @@ function bootstrapTitlePlugin(): Plugin {
 }
 
 // Allow Tailnet hosts for sharing; Tailscale-controlled DNS prevents attacker rebinding.
-const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
+const configuredAllowedHosts = (readEnv(process.env, "DEV_ALLOWED_HOSTS") ?? "")
   .split(",")
   .map((entry) => entry.trim())
   .filter((entry) => entry.length > 0);
@@ -345,6 +363,7 @@ export default defineConfig(({ command }) => {
       "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
       // Override .env URLs with empty values in single-origin dev so clients use window.location.origin.
       "import.meta.env.VITE_HTTP_URL": JSON.stringify(configuredHttpUrl ?? ""),
+      "import.meta.env.VITE_ZXCZ_RELAY_URL": JSON.stringify(configuredRelayUrl),
       "import.meta.env.VITE_T3CODE_RELAY_URL": JSON.stringify(configuredRelayUrl),
       "import.meta.env.VITE_CLERK_PUBLISHABLE_KEY": JSON.stringify(configuredClerkPublishableKey),
       "import.meta.env.VITE_CLERK_JWT_TEMPLATE": JSON.stringify(configuredClerkJwtTemplate),
@@ -358,6 +377,9 @@ export default defineConfig(({ command }) => {
       "import.meta.env.VITE_RELAY_OTLP_TRACES_TOKEN": JSON.stringify(configuredRelayTracingToken),
       "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
       "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
+      "import.meta.env.ZXCZ_DESKTOP_UPDATE_REPOSITORY": JSON.stringify(
+        configuredDesktopUpdateRepository,
+      ),
       "import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY": JSON.stringify(
         configuredDesktopUpdateRepository,
       ),

@@ -103,6 +103,7 @@ const verificationEnvironment = (tmpStateDir: string): NodeJS.ProcessEnv => {
       env[key] = value;
     }
   }
+  env.ZXCZ_HOME = tmpStateDir;
   env.T3CODE_HOME = tmpStateDir;
   env.GOMAXPROCS = "2";
   env.GOMEMLIMIT = "1800MiB";

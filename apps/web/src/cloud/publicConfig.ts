@@ -49,7 +49,9 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
     ),
     clerkJwtTemplate: trimNonEmpty(import.meta.env.VITE_CLERK_JWT_TEMPLATE as string | undefined),
     relayUrl: normalizeSecureRelayUrl(
-      (import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ?? "",
+      trimNonEmpty(import.meta.env.VITE_ZXCZ_RELAY_URL as string | undefined) ??
+        trimNonEmpty(import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ??
+        "",
     ),
     relayTracing: {
       tracesUrl: normalizeSecureUrl(

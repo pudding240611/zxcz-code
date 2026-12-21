@@ -20,6 +20,16 @@ import {
 export { shouldBundleCliDependency };
 
 const repoEnv = loadRepoEnv();
+const readEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+  suffix: string,
+): string | undefined => {
+  const current = env[`ZXCZ_${suffix}`];
+  if (current !== undefined && current.trim().length > 0) return current;
+  const legacy = env[`T3CODE_${suffix}`];
+  if (legacy !== undefined && legacy.trim().length > 0) return legacy;
+  return undefined;
+};
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 // The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
 const buildVersion =
@@ -28,10 +38,10 @@ const buildVersion =
 const cliBuildChannel = /^[^-+]+-(?:nightly|preview)\./.test(buildVersion) ? "nightly" : "latest";
 // Official release workflows set the telemetry channel; local builds and forks use "dev".
 const TELEMETRY_CHANNELS = ["stable", "nightly", "preview", "dev"];
-const telemetryChannel = process.env.T3CODE_TELEMETRY_CHANNEL?.trim() || "dev";
+const telemetryChannel = readEnv(process.env, "TELEMETRY_CHANNEL")?.trim() || "dev";
 if (!TELEMETRY_CHANNELS.includes(telemetryChannel)) {
   throw new Error(
-    `T3CODE_TELEMETRY_CHANNEL must be one of ${TELEMETRY_CHANNELS.join(", ")}, got "${telemetryChannel}".`,
+    `ZXCZ_TELEMETRY_CHANNEL (or T3CODE_TELEMETRY_CHANNEL) must be one of ${TELEMETRY_CHANNELS.join(", ")}, got "${telemetryChannel}".`,
   );
 }
 
@@ -39,10 +49,10 @@ if (!TELEMETRY_CHANNELS.includes(telemetryChannel)) {
 // "bundle" emits the embedded CLI. "1" builds dist-exe/t3 from the bootstrap.
 // TEMPORARY one-time Node fix. Remove when fixed: https://github.com/nodejs/node/issues/67048
 // "bootstrap" stops at bin.mjs for scripts/cli.ts to inject (linux-arm64).
-const packMode = process.env.T3CODE_PACK_EXE;
+const packMode = readEnv(process.env, "PACK_EXE");
 const packBootstrap = packMode === "1" || packMode === "bootstrap";
 const packExecutable = packBootstrap || packMode === "bundle";
-const cliAssetDir = process.env.T3CODE_CLI_ASSET_DIR ?? "";
+const cliAssetDir = readEnv(process.env, "CLI_ASSET_DIR") ?? "";
 if (packExecutable && !cliAssetDir) throw new Error("Build the executable with build:exe.");
 // TEMPORARY one-time Node fix. Remove when fixed: https://github.com/nodejs/node/issues/67048
 // No linux-arm64: --build-sea output cannot load on 16/64 KiB page kernels, so it builds natively.
@@ -53,7 +63,7 @@ const SEA_TARGETS = {
   "win-arm64": { platform: "win", arch: "arm64" },
   "win-x64": { platform: "win", arch: "x64" },
 } as const;
-const packExecutableTarget = process.env.T3CODE_PACK_EXE_TARGET?.trim();
+const packExecutableTarget = readEnv(process.env, "PACK_EXE_TARGET")?.trim();
 const cliNodeVersion = rootPackageJson.engines.node;
 if (packExecutable && !packExecutableTarget && process.versions.node !== cliNodeVersion) {
   throw new Error(
@@ -62,7 +72,7 @@ if (packExecutable && !packExecutableTarget && process.versions.node !== cliNode
 }
 if (packExecutableTarget && !Object.hasOwn(SEA_TARGETS, packExecutableTarget)) {
   throw new Error(
-    `T3CODE_PACK_EXE_TARGET must be one of ${Object.keys(SEA_TARGETS).join(", ")}, got "${packExecutableTarget}".`,
+    `ZXCZ_PACK_EXE_TARGET (or T3CODE_PACK_EXE_TARGET) must be one of ${Object.keys(SEA_TARGETS).join(", ")}, got "${packExecutableTarget}".`,
   );
 }
 const packExecutableTargets = packExecutableTarget
@@ -153,29 +163,29 @@ export default mergeConfig(
       define: {
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
-        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),
+        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(readEnv(repoEnv, "RELAY_URL")?.trim() ?? ""),
         __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
+          readEnv(repoEnv, "CLERK_PUBLISHABLE_KEY")?.trim() ?? "",
         ),
         __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() ?? "",
+          readEnv(repoEnv, "CLERK_CLI_OAUTH_CLIENT_ID")?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() ?? "",
+          readEnv(repoEnv, "RELAY_CLIENT_OTLP_TRACES_URL")?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() ?? "",
+          readEnv(repoEnv, "RELAY_CLIENT_OTLP_TRACES_DATASET")?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() ?? "",
+          readEnv(repoEnv, "RELAY_CLIENT_OTLP_TRACES_TOKEN")?.trim() ?? "",
         ),
       },
     },
     test: {
       // Skip unused provider adapter & replay fixture suites locally and on PR core CI unless
-      // T3CODE_FULL_TESTS=1 or full CI (push to main / PR touching those providers).
-      ...(process.env.T3CODE_FULL_TESTS !== "1" &&
-      (process.env.CI !== "true" || process.env.T3CODE_CORE_TESTS === "1")
+      // ZXCZ_FULL_TESTS=1/T3CODE_FULL_TESTS=1 or full CI (push to main / PR touching those providers).
+      ...(readEnv(process.env, "FULL_TESTS") !== "1" &&
+      (process.env.CI !== "true" || readEnv(process.env, "CORE_TESTS") === "1")
         ? {
             exclude: [...UNUSED_SERVER_PROVIDER_TESTS],
           }

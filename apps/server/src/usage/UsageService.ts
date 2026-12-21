@@ -12,7 +12,7 @@ import {
   UsageReadError,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { readZxczEnv } from "@t3tools/shared/zxczEnv";
+import { readZxczEnv, readZxczEnvName } from "@t3tools/shared/zxczEnv";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -58,6 +58,7 @@ import {
 } from "./usagePricing.ts";
 import {
   DESKTOP_HOST_SCOPE_ENV,
+  LEGACY_DESKTOP_HOST_SCOPE_ENV,
   listTranscriptFiles,
   readDirectoryVolumeId,
   readPhysicalSourceId,
@@ -230,7 +231,11 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
-  const hostScope = hostEnvironment[DESKTOP_HOST_SCOPE_ENV]?.trim();
+  const hostScope = readZxczEnvName(
+    hostEnvironment,
+    DESKTOP_HOST_SCOPE_ENV,
+    LEGACY_DESKTOP_HOST_SCOPE_ENV,
+  )?.trim();
   // A mount or a directory's on-disk name does not change under a running server.
   // A miss is not cached: the directory may not exist yet.
   const physicalSourceIds = new Map<string, Promise<string | undefined>>();

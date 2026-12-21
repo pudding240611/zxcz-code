@@ -538,6 +538,7 @@ export const make = Effect.gen(function* () {
       // Before client attachment, truecolor probes wait for terminal replies nobody can send.
       COLORTERM: "",
       // Project scripts keep the default shell; the preference is for interactive terminals only.
+      ZXCZ_TERMINAL_SHELL: "",
       T3CODE_TERMINAL_SHELL: "",
     };
     const observe = input.observeCompletion;

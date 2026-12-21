@@ -17,9 +17,17 @@ export function getDesktopUpdateDownloadedVersion(state: DesktopUpdateState): st
   return state.downloadedVersion ?? state.availableVersion;
 }
 
+function defaultDesktopUpdateRepository(): string | undefined {
+  return (
+    import.meta.env.ZXCZ_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+    import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+    undefined
+  );
+}
+
 export function getDesktopUpdateReleaseUrl(
   version: string | null,
-  repository: string | undefined = import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY,
+  repository: string | undefined = defaultDesktopUpdateRepository(),
 ): string | null {
   const normalizedVersion = version?.trim();
   if (!normalizedVersion) return null;
@@ -27,7 +35,7 @@ export function getDesktopUpdateReleaseUrl(
 }
 
 export function getDesktopUpdateReleaseHistoryUrl(
-  repository: string | undefined = import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY,
+  repository: string | undefined = defaultDesktopUpdateRepository(),
 ): string {
   return desktopReleasePageUrl(repository);
 }

@@ -144,7 +144,7 @@ test("the Vite+ toolchain is cached before the job installs or runs project code
 test("a version override rewrites only the app version", () => {
   const config = read("../apps/mobile/app.config.ts");
   const next = setMobileVersion(config, "9.8.7");
-  assert.match(next, /^ {2}version: repoEnv\.T3CODE_MOBILE_VERSION \?\? "9\.8\.7",$/m);
+  assert.match(next, /^ {2}version: readEnv\(repoEnv, "MOBILE_VERSION"\) \?\? "9\.8\.7",$/m);
   assert.equal(setMobileVersion(next, "9.8.7"), next);
   assert.deepEqual(
     next.split("\n").filter((line, index) => line !== config.split("\n")[index]).length,
@@ -154,6 +154,33 @@ test("a version override rewrites only the app version", () => {
     assert.throws(() => setMobileVersion(config, version), /two or three dot-separated integers/);
   }
   assert.throws(() => setMobileVersion("export default {};", "1.2.3"), /Could not update/);
+});
+
+test("fingerprint.config.js reads app.config.ts default version and honors ZXCZ_MOBILE_VERSION fallback", () => {
+  const fingerprintPath = join(__dirname, "../../apps/mobile/fingerprint.config.js");
+  const loadMajor = (env) => {
+    const prevZxcz = process.env.ZXCZ_MOBILE_VERSION;
+    const prevLegacy = process.env.T3CODE_MOBILE_VERSION;
+    if (env.ZXCZ_MOBILE_VERSION === undefined) delete process.env.ZXCZ_MOBILE_VERSION;
+    else process.env.ZXCZ_MOBILE_VERSION = env.ZXCZ_MOBILE_VERSION;
+    if (env.T3CODE_MOBILE_VERSION === undefined) delete process.env.T3CODE_MOBILE_VERSION;
+    else process.env.T3CODE_MOBILE_VERSION = env.T3CODE_MOBILE_VERSION;
+    delete require.cache[require.resolve(fingerprintPath)];
+    try {
+      const cfg = require(fingerprintPath);
+      return cfg.extraSources.find((s) => s.id === "appMajorVersion")?.contents;
+    } finally {
+      if (prevZxcz === undefined) delete process.env.ZXCZ_MOBILE_VERSION;
+      else process.env.ZXCZ_MOBILE_VERSION = prevZxcz;
+      if (prevLegacy === undefined) delete process.env.T3CODE_MOBILE_VERSION;
+      else process.env.T3CODE_MOBILE_VERSION = prevLegacy;
+      delete require.cache[require.resolve(fingerprintPath)];
+    }
+  };
+
+  assert.match(loadMajor({}), /^\d+$/);
+  assert.equal(loadMajor({ ZXCZ_MOBILE_VERSION: "7.1.0", T3CODE_MOBILE_VERSION: "5.0.0" }), "7");
+  assert.equal(loadMajor({ ZXCZ_MOBILE_VERSION: "  ", T3CODE_MOBILE_VERSION: "5.0.0" }), "5");
 });
 
 test("a release version bump rewrites only the version of each release manifest", () => {

@@ -51,7 +51,11 @@ import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as UsageService from "./UsageService.ts";
-import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
+import {
+  DESKTOP_HOST_SCOPE_ENV,
+  LEGACY_DESKTOP_HOST_SCOPE_ENV,
+  physicalSourceIdOf,
+} from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import { makeScanCacheWriter, SCAN_CACHE_FILE_NAME } from "./usageScanCache.ts";
@@ -1605,10 +1609,31 @@ describe("UsageService", () => {
         assert.strictEqual(missing?.resolvedHomePath, dir);
         assert.isUndefined(missing?.physicalSourceId);
         yield* Effect.promise(() => NodeFSP.mkdir(dir, { recursive: true }));
+        const expectedId = physicalSourceIdOf(
+          scope,
+          yield* Effect.promise(() => NodeFSP.realpath(dir)),
+        );
         assert.strictEqual(
           piFingerprint(yield* service.readSummary(WINDOW))?.physicalSourceId,
-          physicalSourceIdOf(scope, yield* Effect.promise(() => NodeFSP.realpath(dir))),
+          expectedId,
         );
+        const legacySummary = yield* UsageService.make.pipe(
+          Effect.flatMap((legacy) => legacy.readSummary(WINDOW)),
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-physical-source-legacy",
+              home,
+              settings,
+              platform: "win32",
+              environment: {
+                [DESKTOP_HOST_SCOPE_ENV]: "  ",
+                [LEGACY_DESKTOP_HOST_SCOPE_ENV]: scope,
+              },
+            }),
+          ),
+        );
+        assert.strictEqual(piFingerprint(legacySummary)?.physicalSourceId, expectedId);
       }).pipe(
         Effect.scoped,
         Effect.provide(

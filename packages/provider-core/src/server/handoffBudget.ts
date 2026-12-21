@@ -9,15 +9,17 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { withMessageSenderNote } from "@t3tools/contracts";
+import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 
 import * as Config from "effect/Config";
 
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16_000;
 const HANDOFF_BYTE_CAP = 64_000;
-export const handoffTokenCapConfig = Config.Int("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP").pipe(
-  Config.withDefault(DEFAULT_HANDOFF_TOKEN_CAP),
-  Config.map((value) => Math.max(1_024, Math.min(HANDOFF_BYTE_CAP, value))),
-);
+export const handoffTokenCapConfig = zxczConfigWithDefault(
+  "CONTEXT_HANDOFF_TOKEN_CAP",
+  Config.Int,
+  DEFAULT_HANDOFF_TOKEN_CAP,
+).pipe(Config.map((value) => Math.max(1_024, Math.min(HANDOFF_BYTE_CAP, value))));
 
 // Only accepted roots with matching native identity count; row reuse must not revive old usage.
 export function latestNativeContextUsage(

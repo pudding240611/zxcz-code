@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -78,6 +79,7 @@ function fakeLinear(
   beforeAnswer?: (operation: string) => Effect.Effect<void>,
 ) {
   const requests: Array<{
+    readonly url: string;
     readonly authorization: string | undefined;
     readonly operation: string;
     readonly query: string;
@@ -92,6 +94,7 @@ function fakeLinear(
         const parsed = JSON.parse(text) as { query: string; variables: Record<string, unknown> };
         const operation = /^(?:query|mutation) (\w+)/.exec(parsed.query)?.[1] ?? "?";
         requests.push({
+          url: request.url,
           authorization: request.headers.authorization,
           operation,
           query: parsed.query,
@@ -643,4 +646,44 @@ describe("LinearIssueTracker", () => {
       link: { name: "Intake", about: "", url: "https://linear.app/team/ENG/new?template=tpl_2" },
     });
   });
+
+  it.effect("prefers ZXCZ_LINEAR_API_URL and falls back to T3CODE_LINEAR_API_URL when blank", () =>
+    Effect.gen(function* () {
+      const urlFor = (env: Record<string, string>) =>
+        Effect.gen(function* () {
+          const fake = fakeLinear({
+            T3Issues: () => ({
+              issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+            }),
+          });
+          const live = yield* fake.tracker.pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })),
+          );
+          yield* live.listIssues({
+            ...target,
+            state: "all",
+            involvement: "all",
+            sort: "updated",
+            limit: 1,
+          });
+          return fake.requests[0]?.url;
+        });
+
+      expect(yield* urlFor({ T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql" })).toBe(
+        "https://legacy.linear.test/graphql",
+      );
+      expect(
+        yield* urlFor({
+          ZXCZ_LINEAR_API_URL: "https://zxcz.linear.test/graphql",
+          T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql",
+        }),
+      ).toBe("https://zxcz.linear.test/graphql");
+      expect(
+        yield* urlFor({
+          ZXCZ_LINEAR_API_URL: "  ",
+          T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql",
+        }),
+      ).toBe("https://legacy.linear.test/graphql");
+    }),
+  );
 });

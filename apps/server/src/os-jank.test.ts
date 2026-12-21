@@ -173,6 +173,9 @@ effectIt.effect(
               "__T3CODE_ENV_JAVA_HOME_START__",
               "/opt/homebrew/opt/openjdk@17",
               "__T3CODE_ENV_JAVA_HOME_END__",
+              "__T3CODE_ENV_ZXCZ_FEATURE_FLAGS_START__",
+              "zxcz_flag",
+              "__T3CODE_ENV_ZXCZ_FEATURE_FLAGS_END__",
               "__T3CODE_ENV_T3CODE_FEATURE_FLAGS_START__",
               "tanstack_source",
               "__T3CODE_ENV_T3CODE_FEATURE_FLAGS_END__",
@@ -186,6 +189,7 @@ effectIt.effect(
             SHELL: "/bin/zsh",
             PATH: "/usr/bin",
             JAVA_HOME: "/custom/jdk",
+            ZXCZ_FEATURE_FLAGS: "",
             T3CODE_FEATURE_FLAGS: "",
           };
 
@@ -199,6 +203,8 @@ effectIt.effect(
 
           assert.equal(missing.JAVA_HOME, "/opt/homebrew/opt/openjdk@17");
           assert.equal(explicit.JAVA_HOME, "/custom/jdk");
+          assert.equal(missing.ZXCZ_FEATURE_FLAGS, "zxcz_flag");
+          assert.equal(explicit.ZXCZ_FEATURE_FLAGS, "");
           assert.equal(missing.T3CODE_FEATURE_FLAGS, "tanstack_source");
           assert.equal(explicit.T3CODE_FEATURE_FLAGS, "");
         }),

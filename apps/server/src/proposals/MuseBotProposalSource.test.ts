@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -151,4 +152,33 @@ it.effect(
       assert.isTrue(result.sources.history?.historyGap);
       assert.strictEqual(result.sources.history?.inserted, 1);
     }).pipe(Effect.scoped, Effect.provide(layerHarness)),
+);
+
+it.effect(
+  "prefers ZXCZ_MUSE_BOT_BINARY over T3CODE_MUSE_BOT_BINARY and falls back when blank",
+  () =>
+    Effect.gen(function* () {
+      const { binaryPath, ...baseInput } = yield* fixture();
+      const pullWithEnv = (env: Record<string, string>) =>
+        MuseBotProposalSource.MuseBotProposalSource.use((source) =>
+          source.pull({ ...baseInput, sources: ["ideas"] }),
+        ).pipe(
+          Effect.provide(
+            layerHarness.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+          ),
+        );
+
+      assert.strictEqual(
+        (yield* pullWithEnv({
+          ZXCZ_MUSE_BOT_BINARY: binaryPath,
+          T3CODE_MUSE_BOT_BINARY: "/no/bin",
+        })).sources.ideas?.inserted,
+        1,
+      );
+      assert.strictEqual(
+        (yield* pullWithEnv({ ZXCZ_MUSE_BOT_BINARY: "  ", T3CODE_MUSE_BOT_BINARY: binaryPath }))
+          .sources.ideas?.inserted,
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

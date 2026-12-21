@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The SDK must load from disk beside its Webpack chunks.
 import * as NodeModule from "node:module";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
 // createRequire preserves adjacent Webpack chunks and native modules in bundled/SEA builds.
 const requireCursorSdk = NodeModule.createRequire(import.meta.url);
@@ -10,7 +11,7 @@ export function loadCursorSdk(): typeof import("@cursor/sdk") {
   if (sdk !== undefined) return sdk;
   const start = performance.now();
   sdk = requireCursorSdk("@cursor/sdk") as typeof import("@cursor/sdk");
-  if (process.env.T3CODE_STARTUP_PROFILE_DIR) {
+  if (readZxczEnv(process.env, "STARTUP_PROFILE_DIR")) {
     performance.measure("provider.cursor.importSdk", { start });
   }
   return sdk;
@@ -20,7 +21,7 @@ export function loadCursorSqlite(): typeof import("@cursor/sdk/sqlite") {
   if (sqlite !== undefined) return sqlite;
   const start = performance.now();
   sqlite = requireCursorSdk("@cursor/sdk/sqlite") as typeof import("@cursor/sdk/sqlite");
-  if (process.env.T3CODE_STARTUP_PROFILE_DIR) {
+  if (readZxczEnv(process.env, "STARTUP_PROFILE_DIR")) {
     performance.measure("provider.cursor.importSqliteStore", { start });
   }
   return sqlite;

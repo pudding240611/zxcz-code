@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { DesktopUpdateState } from "@t3tools/contracts";
 
 import {
@@ -171,6 +171,19 @@ describe("desktop update UI helpers", () => {
       "https://github.com/fork/desktop/releases/tag/v1.2.3",
     );
   });
+
+  it("prefers ZXCZ_DESKTOP_UPDATE_REPOSITORY and falls back to T3CODE_* when blank", () => {
+    vi.stubEnv("ZXCZ_DESKTOP_UPDATE_REPOSITORY", "zxcz/desktop");
+    vi.stubEnv("T3CODE_DESKTOP_UPDATE_REPOSITORY", "legacy/desktop");
+    expect(getDesktopUpdateReleaseHistoryUrl()).toBe("https://github.com/zxcz/desktop/releases");
+
+    vi.stubEnv("ZXCZ_DESKTOP_UPDATE_REPOSITORY", "  ");
+    expect(getDesktopUpdateReleaseHistoryUrl()).toBe("https://github.com/legacy/desktop/releases");
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("canCheckForUpdate", () => {

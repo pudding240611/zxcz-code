@@ -156,7 +156,10 @@ describe("ProjectSetupScriptRunner", () => {
   it.effect("keeps setup scripts independent of the interactive shell preference", () =>
     Effect.gen(function* () {
       const { opens } = yield* setup();
+      expect(opens[0]?.env?.ZXCZ_TERMINAL_SHELL).toBe("");
       expect(opens[0]?.env?.T3CODE_TERMINAL_SHELL).toBe("");
+      expect(opens[0]?.env?.ZXCZ_PROJECT_ROOT).toBe(opens[0]?.env?.T3CODE_PROJECT_ROOT);
+      expect(opens[0]?.env?.ZXCZ_WORKTREE_PATH).toBe(opens[0]?.env?.T3CODE_WORKTREE_PATH);
     }),
   );
 

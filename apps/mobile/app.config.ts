@@ -10,13 +10,29 @@ Object.assign(process.env, repoEnv);
 // Expo's TypeScript setup otherwise installs `typescript` on every start; we typecheck with tsrs.
 process.env.EXPO_NO_TYPESCRIPT_SETUP = "1";
 
+const readEnvName = (
+  env: Readonly<Record<string, string | undefined>>,
+  primary: string,
+  fallback: string,
+): string | undefined => {
+  const current = env[primary];
+  if (current !== undefined && current.trim().length > 0) return current;
+  const legacy = env[fallback];
+  if (legacy !== undefined && legacy.trim().length > 0) return legacy;
+  return undefined;
+};
+const readEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+  suffix: string,
+): string | undefined => readEnvName(env, `ZXCZ_${suffix}`, `T3CODE_${suffix}`);
+
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
-const isIosPersonalTeamBuild = repoEnv.T3CODE_IOS_PERSONAL_TEAM === "1";
+const isIosPersonalTeamBuild = readEnv(repoEnv, "IOS_PERSONAL_TEAM") === "1";
 const runtimeVersionPolicy =
   process.env.MOBILE_VERSION_POLICY ??
   (APP_VARIANT === "development" ? "appVersion" : "fingerprint");
 
-const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
+const personalTeamBundleIdentifier = readEnv(repoEnv, "IOS_PERSONAL_TEAM_BUNDLE_ID")?.trim();
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
@@ -28,7 +44,7 @@ if (
     !IOS_BUNDLE_IDENTIFIER_PATTERN.test(personalTeamBundleIdentifier))
 ) {
   throw new Error(
-    "T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.t3code when T3CODE_IOS_PERSONAL_TEAM=1.",
+    "ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID (or T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID) must be a reverse-DNS identifier such as com.example.zxcz when ZXCZ_IOS_PERSONAL_TEAM=1.",
   );
 }
 
@@ -229,15 +245,21 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
-const iosBuildNumber = repoEnv.T3CODE_MOBILE_IOS_BUILD_NUMBER?.trim();
-const appDisplayName = repoEnv.T3CODE_MOBILE_APP_NAME?.trim() || variant.appName;
+const iosBuildNumber = readEnv(repoEnv, "MOBILE_IOS_BUILD_NUMBER")?.trim();
+const appDisplayName = readEnv(repoEnv, "MOBILE_APP_NAME")?.trim() || variant.appName;
+const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") !== "0";
+const androidGoogleServicesFile = readEnv(repoEnv, "ANDROID_GOOGLE_SERVICES_FILE");
+const relayUrl =
+  readEnvName(repoEnv, "ZXCZ_RELAY_URL", "EXPO_PUBLIC_ZXCZ_RELAY_URL") ??
+  readEnvName(repoEnv, "T3CODE_RELAY_URL", "EXPO_PUBLIC_T3CODE_RELAY_URL") ??
+  null;
 
 const config: ExpoConfig = {
   name: appDisplayName,
   slug: "zxcz-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.4.0",
+  version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.4.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -246,7 +268,7 @@ const config: ExpoConfig = {
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: Boolean(easProjectId) && repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+    enabled: Boolean(easProjectId) && mobileUpdatesEnabled,
     ...(easProjectId ? { url: `https://u.expo.dev/${easProjectId}` } : {}),
     checkAutomatically: "ON_LOAD",
     fallbackToCacheTimeout: 0,
@@ -294,9 +316,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
-    ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
-      ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
-      : {}),
+    ...(androidGoogleServicesFile ? { googleServicesFile: androidGoogleServicesFile } : {}),
     adaptiveIcon: {
       backgroundColor: variant.assets.androidAdaptiveBackgroundColor,
       ...(variant.assets.androidAdaptiveBackgroundImage
@@ -474,7 +494,7 @@ const config: ExpoConfig = {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
     relay: {
-      url: repoEnv.T3CODE_RELAY_URL ?? null,
+      url: relayUrl,
     },
     clerk: {
       publishableKey: repoEnv.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY ?? null,
