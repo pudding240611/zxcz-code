@@ -375,4 +375,26 @@ describe("prompt stash context records", () => {
     const taken = usePromptStashStore.getState().takeEntry("entry-records");
     expect(taken.entry?.records).toEqual(records);
   });
+
+  it("migrates old-only t3code:prompt-stash:v2 in place on startup", async () => {
+    const storage = createMemoryStorage();
+    const legacyPayload = JSON.stringify({
+      version: 2,
+      state: { entries: [makeEntry({ id: "legacy-stash" })] },
+    });
+    storage.setItem("t3code:prompt-stash:v2", legacyPayload);
+    vi.stubGlobal("localStorage", storage);
+    vi.resetModules();
+    try {
+      const migrated = await import("./promptStashStore");
+      expect(migrated.usePromptStashStore.getState().entries.map((entry) => entry.id)).toEqual([
+        "legacy-stash",
+      ]);
+      expect(storage.getItem(PROMPT_STASH_STORAGE_KEY)).toBe(legacyPayload);
+      expect(storage.getItem("t3code:prompt-stash:v2")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
 });

@@ -254,4 +254,19 @@ describe("uiStateStore persistence", () => {
         .sidebarProjectScopeKeys,
     ).toEqual(["github.com/pingdotgg/t3code"]);
   });
+
+  it("migrates old-only t3code:ui-state:v1 in place when hydrating the store", async () => {
+    const legacyPayload = JSON.stringify({
+      projectOrder: ["env:project-a"],
+      pullRequestMergeMethod: "squash",
+    });
+    localStorageStub.setItem("t3code:ui-state:v1", legacyPayload);
+    vi.resetModules();
+    const { useUiStateStore } = await import("./uiStateStore");
+
+    expect(useUiStateStore.getState().projectOrder).toEqual(["env:project-a"]);
+    expect(useUiStateStore.getState().pullRequestMergeMethod).toBe("squash");
+    expect(localStorageStub.getItem(PERSISTED_STATE_KEY)).toBe(legacyPayload);
+    expect(localStorageStub.getItem("t3code:ui-state:v1")).toBeNull();
+  });
 });

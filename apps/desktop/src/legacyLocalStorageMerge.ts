@@ -3,12 +3,13 @@ interface MergeStorage {
   setItem(key: string, value: string): void;
 }
 
-const PROMPT_STASH_KEY = "t3code:prompt-stash:v2";
-const COMPOSER_DRAFTS_KEY = "t3code:composer-drafts:v1";
+const PROMPT_STASH_KEYS = new Set(["zxcz:prompt-stash:v2", "t3code:prompt-stash:v2"]);
+const COMPOSER_DRAFTS_KEYS = new Set(["zxcz:composer-drafts:v1", "t3code:composer-drafts:v1"]);
 const NOT_IMPORTED_KEYS = new Set([
   // Identifies one running install to the server; two apps must not share it.
   "t3.backgroundActivity.clientId",
   "t3code:snap-shot-setup-resume:v1",
+  "zxcz:snap-shot-setup-resume:v1",
 ]);
 /** Matches MAX_STASH_ENTRIES in apps/web/src/promptStashStore.ts. */
 const MAX_STASH_ENTRIES = 20;
@@ -59,21 +60,31 @@ function mergeComposerDrafts(current: JsonObject, legacy: JsonObject): JsonObjec
   return { ...current, state };
 }
 
-const isMergedKey = (key: string) => key === PROMPT_STASH_KEY || key === COMPOSER_DRAFTS_KEY;
+const isMergedKey = (key: string) => PROMPT_STASH_KEYS.has(key) || COMPOSER_DRAFTS_KEYS.has(key);
 
 function mergeValue(key: string, current: string, legacy: string): string | null {
-  const merge =
-    key === PROMPT_STASH_KEY
-      ? mergePromptStash
-      : key === COMPOSER_DRAFTS_KEY
-        ? mergeComposerDrafts
-        : null;
+  const merge = PROMPT_STASH_KEYS.has(key)
+    ? mergePromptStash
+    : COMPOSER_DRAFTS_KEYS.has(key)
+      ? mergeComposerDrafts
+      : null;
   if (merge === null) return null;
   const currentObject = parseObject(current);
   const legacyObject = parseObject(legacy);
   if (currentObject === null || legacyObject === null) return null;
   const merged = merge(currentObject, legacyObject);
   return merged === null ? null : JSON.stringify(merged);
+}
+
+function resolveTargetKey(storage: MergeStorage, key: string): string {
+  if (key.startsWith("t3code:")) {
+    const migratedKey = `zxcz:${key.slice("t3code:".length)}`;
+    if (storage.getItem(migratedKey) !== null) return migratedKey;
+  } else if (key.startsWith("zxcz:") && storage.getItem(key) === null) {
+    const legacyKey = `t3code:${key.slice("zxcz:".length)}`;
+    if (storage.getItem(legacyKey) !== null) return legacyKey;
+  }
+  return key;
 }
 
 export function mergeLegacyLocalStorage(
@@ -88,11 +99,12 @@ export function mergeLegacyLocalStorage(
   for (const key of keys) {
     if (NOT_IMPORTED_KEYS.has(key)) continue;
     const legacy = legacyItems[key]!;
-    const current = storage.getItem(key);
-    const next = current === null ? legacy : mergeValue(key, current, legacy);
+    const targetKey = resolveTargetKey(storage, key);
+    const current = storage.getItem(targetKey);
+    const next = current === null ? legacy : mergeValue(targetKey, current, legacy);
     if (next === null || next === current) continue;
     try {
-      storage.setItem(key, next);
+      storage.setItem(targetKey, next);
     } catch {
       complete = false;
     }

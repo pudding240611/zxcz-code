@@ -2,6 +2,14 @@ import * as Schema from "effect/Schema";
 import * as Record from "effect/Record";
 import { useSyncExternalStore } from "react";
 
+import {
+  defaultLegacyStorageKeys,
+  matchesStorageKey,
+  readMigratedStorageValue,
+  removeMigratedStorageValue,
+  writeMigratedStorageValue,
+} from "../lib/zxczStorage";
+
 export class LocalStorageOperationError extends Schema.TaggedError<LocalStorageOperationError>()(
   "LocalStorageOperationError",
   {
@@ -32,9 +40,9 @@ const fallbackStorage: Storage = (() => {
 const getStorage = (): Storage =>
   typeof window !== "undefined" ? window.localStorage : fallbackStorage;
 
-const read = (key: string) => {
+const read = (key: string, legacyKeys?: ReadonlyArray<string>) => {
   try {
-    return getStorage().getItem(key);
+    return readMigratedStorageValue(getStorage(), key, legacyKeys);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "read", storageKey: key, cause });
   }
@@ -56,23 +64,32 @@ const encode = <T, E>(key: string, schema: Schema.Codec<T, E>, value: T) => {
   }
 };
 
-export const getLocalStorageItem = <T, E>(key: string, schema: Schema.Codec<T, E>): T | null => {
-  const item = read(key);
+export const getLocalStorageItem = <T, E>(
+  key: string,
+  schema: Schema.Codec<T, E>,
+  legacyKeys?: ReadonlyArray<string>,
+): T | null => {
+  const item = read(key, legacyKeys);
   return item === null ? null : decode(key, schema, item);
 };
 
-export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) => {
+export const setLocalStorageItem = <T, E>(
+  key: string,
+  value: T,
+  schema: Schema.Codec<T, E>,
+  legacyKeys?: ReadonlyArray<string>,
+) => {
   const valueToSet = encode(key, schema, value);
   try {
-    getStorage().setItem(key, valueToSet);
+    writeMigratedStorageValue(getStorage(), key, valueToSet, legacyKeys);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "write", storageKey: key, cause });
   }
 };
 
-export const removeLocalStorageItem = (key: string) => {
+export const removeLocalStorageItem = (key: string, legacyKeys?: ReadonlyArray<string>) => {
   try {
-    getStorage().removeItem(key);
+    removeMigratedStorageValue(getStorage(), key, legacyKeys);
   } catch (cause) {
     throw new LocalStorageOperationError({ operation: "remove", storageKey: key, cause });
   }
@@ -97,9 +114,9 @@ function dispatchLocalStorageChange(key: string) {
   }
 }
 
-function readSerializedValue(key: string): string | null {
+function readSerializedValue(key: string, legacyKeys?: ReadonlyArray<string>): string | null {
   try {
-    return read(key);
+    return read(key, legacyKeys);
   } catch (error) {
     console.error("[LOCALSTORAGE] Could not read stored value.", error);
     return null;
@@ -127,14 +144,19 @@ export function readLocalStorageValue<T, E>(
   key: string,
   initialValue: T,
   schema: Schema.Codec<T, E>,
+  legacyKeys?: ReadonlyArray<string>,
 ): T {
-  return decodeOrInitial(key, schema, readSerializedValue(key), initialValue);
+  return decodeOrInitial(key, schema, readSerializedValue(key, legacyKeys), initialValue);
 }
 
 /** Fires on writes from this tab and from other tabs. */
-export function subscribeLocalStorageKey(key: string, onChange: () => void): () => void {
+export function subscribeLocalStorageKey(
+  key: string,
+  onChange: () => void,
+  legacyKeys: ReadonlyArray<string> = defaultLegacyStorageKeys(key),
+): () => void {
   const handleStorageChange = (event: StorageEvent) => {
-    if (event.key === key || event.key === null) {
+    if (event.key === null || matchesStorageKey(event.key, key, legacyKeys)) {
       onChange();
     }
   };
@@ -157,6 +179,7 @@ export function writeLocalStorageValue<T, E>(
   value: T | ((val: T) => T),
   initialValue: T,
   schema: Schema.Codec<T, E>,
+  legacyKeys?: ReadonlyArray<string>,
 ): void {
   try {
     let valueToStore: T;
@@ -164,7 +187,7 @@ export function writeLocalStorageValue<T, E>(
       // Fall back to the initial value so corrupt storage cannot block later writes.
       let currentValue = initialValue;
       try {
-        currentValue = getLocalStorageItem(key, schema) ?? initialValue;
+        currentValue = getLocalStorageItem(key, schema, legacyKeys) ?? initialValue;
       } catch (error) {
         console.error("[LOCALSTORAGE] Could not read stored value.", error);
       }
@@ -181,9 +204,9 @@ export function writeLocalStorageValue<T, E>(
       valueToStore = value;
     }
     if (valueToStore === null) {
-      removeLocalStorageItem(key);
+      removeLocalStorageItem(key, legacyKeys);
     } else {
-      setLocalStorageItem(key, valueToStore, schema);
+      setLocalStorageItem(key, valueToStore, schema, legacyKeys);
     }
     dispatchLocalStorageChange(key);
   } catch (error) {
@@ -195,16 +218,18 @@ export function useLocalStorage<T, E>(
   key: string,
   initialValue: T,
   schema: Schema.Codec<T, E>,
+  legacyKeys?: ReadonlyArray<string>,
 ): [T, (value: T | ((val: T) => T)) => void] {
-  const getSnapshot = () => readSerializedValue(key);
+  const getSnapshot = () => readSerializedValue(key, legacyKeys);
 
-  const subscribe = (onStoreChange: () => void) => subscribeLocalStorageKey(key, onStoreChange);
+  const subscribe = (onStoreChange: () => void) =>
+    subscribeLocalStorageKey(key, onStoreChange, legacyKeys);
 
   const serializedValue = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const storedValue = decodeOrInitial(key, schema, serializedValue, initialValue);
 
   const setValue = (value: T | ((val: T) => T)) => {
-    writeLocalStorageValue(key, value, initialValue, schema);
+    writeLocalStorageValue(key, value, initialValue, schema, legacyKeys);
   };
 
   return [storedValue, setValue];

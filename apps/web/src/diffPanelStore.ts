@@ -5,7 +5,7 @@ import type { RunId, ScopedThreadRef, ThreadId, TurnItemId } from "@t3tools/cont
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "./lib/storage";
+import { createMigratedZustandStorage } from "./lib/zxczStorage";
 
 export interface ToolCallDiffTarget {
   readonly threadId: ThreadId;
@@ -189,11 +189,9 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
         }),
     }),
     {
-      name: "t3code:diff-panel-state:v1",
+      name: "zxcz:diff-panel-state:v1",
       version: 2,
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
+      storage: createJSONStorage(() => createMigratedZustandStorage()),
       partialize: (state) => ({
         byThreadKey: state.byThreadKey,
         branchBaseRefByThreadKey: state.branchBaseRefByThreadKey,

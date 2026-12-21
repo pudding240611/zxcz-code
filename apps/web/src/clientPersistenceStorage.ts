@@ -1,8 +1,9 @@
 import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
+import { matchesStorageKey } from "./lib/zxczStorage";
 
-const CLIENT_SETTINGS_STORAGE_KEY = "t3code:client-settings:v1";
+export const CLIENT_SETTINGS_STORAGE_KEY = "zxcz:client-settings:v1";
 
 function hasWindow(): boolean {
   return typeof window !== "undefined";
@@ -30,7 +31,7 @@ export function subscribeBrowserClientSettingsWrites(onChange: () => void): () =
     return () => undefined;
   }
   const handleStorage = (event: StorageEvent) => {
-    if (event.key === CLIENT_SETTINGS_STORAGE_KEY || event.key === null) {
+    if (event.key === null || matchesStorageKey(event.key, CLIENT_SETTINGS_STORAGE_KEY)) {
       onChange();
     }
   };

@@ -756,6 +756,34 @@ describe("composerDraftStore context persistence", () => {
       vi.resetModules();
     }
   });
+
+  it("migrates old-only t3code:composer-drafts:v1 in place on hydration", async () => {
+    const sharedStorage = createMemoryStorage();
+    const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("legacy-draft-thread"));
+    const legacyPayload = JSON.stringify({
+      version: 9,
+      state: {
+        draftsByThreadKey: { [scopedThreadKey(threadRef)]: { prompt: "carried over" } },
+        draftThreadsByThreadKey: {},
+        logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+      },
+    });
+    sharedStorage.setItem("t3code:composer-drafts:v1", legacyPayload);
+    vi.stubGlobal("localStorage", sharedStorage);
+    vi.resetModules();
+    try {
+      const migrated = await import("./composerDraftStore");
+      expect(
+        migrated.useComposerDraftStore.getState().draftsByThreadKey[scopedThreadKey(threadRef)]
+          ?.prompt,
+      ).toBe("carried over");
+      expect(sharedStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBe(legacyPayload);
+      expect(sharedStorage.getItem("t3code:composer-drafts:v1")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
 });
 
 describe("composerDraftStore thread contexts", () => {

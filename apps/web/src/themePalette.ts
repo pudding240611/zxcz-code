@@ -34,6 +34,11 @@ import { m } from "./i18n/messages";
 import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
 import { applyThemeBackground } from "./themeBackground";
 import { applyThemeCss } from "./themeCss";
+import {
+  matchesStorageKey,
+  readMigratedStorageValue,
+  writeMigratedStorageValue,
+} from "./lib/zxczStorage";
 import { themeServerEnvironmentThemesAtom } from "./state/server";
 
 export { EMBER_THEME, GROVE_THEME, IRIS_THEME, OCEAN_THEME, T3_CHAT_THEME, THEME_COLOR_ROLES };
@@ -45,11 +50,11 @@ const OCEAN_THEME_ID = "ocean" as const;
 const EMBER_THEME_ID = "ember" as const;
 const IRIS_THEME_ID = "iris" as const;
 export const THEME_FILE_VERSION = 1 as const;
-export const CUSTOM_THEMES_STORAGE_KEY = "t3code:themes:v1";
-export const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
-export const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
-export const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
-export const ENVIRONMENT_THEMES_STORAGE_KEY = "t3code:environment-themes:v1";
+export const CUSTOM_THEMES_STORAGE_KEY = "zxcz:themes:v1";
+export const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "zxcz:theme-follow-system";
+export const THEME_APPEARANCE_MODE_STORAGE_KEY = "zxcz:theme-appearance-mode";
+export const THEME_HALVES_STORAGE_KEY = "zxcz:theme-halves:v1";
+export const ENVIRONMENT_THEMES_STORAGE_KEY = "zxcz:environment-themes:v1";
 
 const LEGACY_T3_CHAT_DARK_THEME_ID = "t3-chat-dark";
 
@@ -216,7 +221,7 @@ function readCustomThemeLibrarySnapshot(): CustomThemeLibrarySnapshot {
 
   let raw: string | null;
   try {
-    raw = window.localStorage.getItem(CUSTOM_THEMES_STORAGE_KEY);
+    raw = readMigratedStorageValue(window.localStorage, CUSTOM_THEMES_STORAGE_KEY);
   } catch (cause) {
     return { status: "unavailable", reason: "storage-unavailable", cause };
   }
@@ -335,7 +340,7 @@ const publishedThemesAtom = Atom.make((get): ReadonlyArray<EnvironmentTheme> | n
 function readStoredEnvironmentThemes(): ReadonlyArray<ThemeDefinition> {
   try {
     const parsed: unknown = JSON.parse(
-      window.localStorage.getItem(ENVIRONMENT_THEMES_STORAGE_KEY) ?? "null",
+      readMigratedStorageValue(window.localStorage, ENVIRONMENT_THEMES_STORAGE_KEY) ?? "null",
     );
     return Array.isArray(parsed) ? parseStoredThemes(parsed) : [];
   } catch {
@@ -359,7 +364,11 @@ export const environmentThemeDefinitionsAtom = Atom.make((get) => {
 export function storePublishedEnvironmentThemes(definitions: ReadonlyArray<ThemeDefinition>) {
   if (appAtomRegistry.get(publishedThemesAtom) === null) return;
   try {
-    window.localStorage.setItem(ENVIRONMENT_THEMES_STORAGE_KEY, JSON.stringify(definitions));
+    writeMigratedStorageValue(
+      window.localStorage,
+      ENVIRONMENT_THEMES_STORAGE_KEY,
+      JSON.stringify(definitions),
+    );
   } catch {
     // Without the stored copy the next launch paints stock colors until connect.
   }
@@ -393,7 +402,7 @@ export function subscribeToCustomThemes(listener: () => void): () => void {
     };
   }
   const handleStorage = (event: StorageEvent) => {
-    if (event.key === CUSTOM_THEMES_STORAGE_KEY || event.key === null) {
+    if (event.key === null || matchesStorageKey(event.key, CUSTOM_THEMES_STORAGE_KEY)) {
       invalidateCustomThemes();
     }
   };
@@ -1319,7 +1328,11 @@ function saveCustomThemes(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(CUSTOM_THEMES_STORAGE_KEY, JSON.stringify(storedThemes));
+    writeMigratedStorageValue(
+      window.localStorage,
+      CUSTOM_THEMES_STORAGE_KEY,
+      JSON.stringify(storedThemes),
+    );
     customThemeLibrarySnapshot = { status: "ready", storedThemes, themes };
   } catch (cause) {
     throw new ThemeLibraryStorageError({

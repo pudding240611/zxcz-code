@@ -20,7 +20,7 @@ import {
   toCanonicalThemeColor,
 } from "./themePalette";
 
-const THEME_STORAGE_KEY = "t3code:theme";
+const THEME_STORAGE_KEY = "zxcz:theme";
 const DEFAULT_DARK_CHROME = getDefaultThemeColors("dark").chrome;
 
 const bootScript = (() => {
@@ -404,5 +404,35 @@ describe("index.html boot script", () => {
 
     const dark = runBootScript({ storageThrows: true, prefersDark: true });
     expect(dark.isDark).toBe(true);
+  });
+
+  it("reads and migrates old-only t3code:* theme keys on boot", () => {
+    const map = new Map<string, string>([
+      ["t3code:theme", "grove"],
+      ["t3code:theme-appearance-mode", "dark"],
+    ]);
+    const documentElement = {
+      dataset: {} as Record<string, string | undefined>,
+      classList: { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() },
+      style: { backgroundColor: "", setProperty: vi.fn() },
+    };
+    const fakeWindow = {
+      localStorage: {
+        getItem: (key: string) => map.get(key) ?? null,
+        setItem: (key: string, value: string) => void map.set(key, value),
+        removeItem: (key: string) => void map.delete(key),
+      },
+      matchMedia: () => ({ matches: false }),
+    };
+    new Function("window", "document", "CSS", bootScript)(
+      fakeWindow,
+      { documentElement, querySelectorAll: () => [] },
+      { supports: () => true },
+    );
+    expect(documentElement.dataset.themeId).toBe("grove");
+    expect(map.get("zxcz:theme")).toBe("grove");
+    expect(map.get("zxcz:theme-appearance-mode")).toBe("dark");
+    expect(map.has("t3code:theme")).toBe(false);
+    expect(map.has("t3code:theme-appearance-mode")).toBe(false);
   });
 });

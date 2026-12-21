@@ -3,9 +3,11 @@ import { PullRequestMergeMethod } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state/projects";
+import { readMigratedStorageValue, writeMigratedStorageValue } from "./lib/zxczStorage";
 
-export const PERSISTED_STATE_KEY = "t3code:ui-state:v1";
+export const PERSISTED_STATE_KEY = "zxcz:ui-state:v1";
 const LEGACY_PERSISTED_STATE_KEYS = [
+  "t3code:ui-state:v1",
   "t3code:renderer-state:v8",
   "t3code:renderer-state:v7",
   "t3code:renderer-state:v6",
@@ -155,15 +157,12 @@ function readPersistedState(): UiState {
     return initialState;
   }
   try {
-    const raw = window.localStorage.getItem(PERSISTED_STATE_KEY);
+    const raw = readMigratedStorageValue(
+      window.localStorage,
+      PERSISTED_STATE_KEY,
+      LEGACY_PERSISTED_STATE_KEYS,
+    );
     if (!raw) {
-      for (const legacyKey of LEGACY_PERSISTED_STATE_KEYS) {
-        const legacyRaw = window.localStorage.getItem(legacyKey);
-        if (!legacyRaw) {
-          continue;
-        }
-        return parsePersistedState(JSON.parse(legacyRaw) as PersistedUiState);
-      }
       return initialState;
     }
     return parsePersistedState(JSON.parse(raw) as PersistedUiState);
@@ -177,7 +176,8 @@ export function persistState(state: UiState): void {
     return;
   }
   try {
-    window.localStorage.setItem(
+    writeMigratedStorageValue(
+      window.localStorage,
       PERSISTED_STATE_KEY,
       JSON.stringify({
         projectExpandedById: state.projectExpandedById,
@@ -192,13 +192,9 @@ export function persistState(state: UiState): void {
             : null,
         pullRequestMergeMethod: state.pullRequestMergeMethod,
       } satisfies PersistedUiState),
+      legacyKeysCleanedUp ? [] : LEGACY_PERSISTED_STATE_KEYS,
     );
-    if (!legacyKeysCleanedUp) {
-      legacyKeysCleanedUp = true;
-      for (const legacyKey of LEGACY_PERSISTED_STATE_KEYS) {
-        window.localStorage.removeItem(legacyKey);
-      }
-    }
+    legacyKeysCleanedUp = true;
   } catch {}
 }
 

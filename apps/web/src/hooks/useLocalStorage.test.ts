@@ -44,4 +44,32 @@ describe("local storage errors", () => {
     blocked = false;
     expect(getLocalStorageItem("read-key", Schema.String)).toBe("saved value");
   });
+
+  it("migrates old-only t3code:* values in place and preserves them on quota failure", async () => {
+    const storage = createStorage();
+    storage.setItem("t3code:sample-setting", JSON.stringify("migrated"));
+    vi.stubGlobal("window", { localStorage: storage });
+    const { getLocalStorageItem, removeLocalStorageItem } = await import("./useLocalStorage");
+
+    expect(getLocalStorageItem("zxcz:sample-setting", Schema.String)).toBe("migrated");
+    expect(storage.getItem("zxcz:sample-setting")).toBe(JSON.stringify("migrated"));
+    expect(storage.getItem("t3code:sample-setting")).toBeNull();
+
+    storage.setItem("t3code:sample-setting", JSON.stringify("stale"));
+    removeLocalStorageItem("zxcz:sample-setting");
+    expect(storage.getItem("t3code:sample-setting")).toBeNull();
+
+    const underlying = createStorage();
+    underlying.setItem("t3code:quota-key", JSON.stringify("kept"));
+    vi.stubGlobal("window", {
+      localStorage: {
+        ...underlying,
+        setItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+      },
+    });
+    expect(getLocalStorageItem("zxcz:quota-key", Schema.String)).toBe("kept");
+    expect(underlying.getItem("t3code:quota-key")).toBe(JSON.stringify("kept"));
+  });
 });
