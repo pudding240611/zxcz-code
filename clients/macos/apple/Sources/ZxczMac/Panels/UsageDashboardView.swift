@@ -163,13 +163,38 @@ struct UsageDashboardView: View {
                                 .disabled(store.isRefreshingQuotaLimits)
                                 .help("Refresh provider & CPA quotas")
                             }
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
-                                ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                    QuotaAccountRingsView(account: acct)
+                            let singleGroupAccounts = store.quotaAccounts.filter {
+                                QuotaWindowFormatter.groupedWindows(for: $0.windows).count <= 1
+                            }
+                            let multiGroupAccounts = store.quotaAccounts.filter {
+                                QuotaWindowFormatter.groupedWindows(for: $0.windows).count > 1
+                            }
+                            if !singleGroupAccounts.isEmpty {
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 270), spacing: 12, alignment: .top)],
+                                    spacing: 12
+                                ) {
+                                    ForEach(Array(singleGroupAccounts.enumerated()), id: \.offset) { _, acct in
+                                        QuotaAccountRingsView(account: acct)
+                                            .padding(14)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    }
+                                }
+                            }
+                            if !multiGroupAccounts.isEmpty {
+                                VStack(spacing: 12) {
+                                    ForEach(Array(multiGroupAccounts.enumerated()), id: \.offset) { _, acct in
+                                        QuotaAccountRingsView(
+                                            account: acct,
+                                            layoutMultiGroupHorizontally: true
+                                        )
                                         .padding(14)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(maxWidth: .infinity, alignment: .topLeading)
                                         .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    }
                                 }
                             }
                         }
