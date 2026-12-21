@@ -4260,6 +4260,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly now: DateTime.Utc;
     readonly cancelQueuedDelivery?: boolean;
     readonly keepCohortOpen?: boolean;
+    readonly stopCutoff?: {
+      readonly stopCommittedAt: DateTime.Utc;
+      readonly stopModeLimit: DispatchModes | undefined;
+    };
     // An interrupted or cancelled wake disposes only the results it carried. The cohort stays
     // open, and its delivery stays the wake's, so the wake's terminal reserves any sibling's result.
     readonly interruptedWakeTaskIds?: ReadonlyArray<NodeId>;
@@ -4318,7 +4322,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0));
     const clearDelivery = closeCohort || (prunedDelivery && remainingDeliveryTaskIds.length === 0);
     const stopRecord =
-      input.disposition === "stopped" && cohort?.disposition !== "disposed"
+      input.stopCutoff !== undefined &&
+      input.disposition === "stopped" &&
+      cohort?.disposition !== "disposed"
         ? mergeStopCutoff(
             cohort?.stopCommittedAt === undefined
               ? undefined
@@ -4326,21 +4332,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   stopCommittedAt: DateTime.makeUnsafe(cohort.stopCommittedAt),
                   stopModeLimit: cohort.stopModeLimit,
                 },
-            {
-              stopCommittedAt: stopScope?.stopCommittedAt ?? input.now,
-              stopModeLimit: narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling),
-            },
+            input.stopCutoff,
           )
         : undefined;
     const stopMetadata =
-      stopRecord === undefined
-        ? {}
-        : {
+      stopRecord !== undefined
+        ? {
             stopCommittedAt: DateTime.formatIso(stopRecord.stopCommittedAt),
             ...(stopRecord.stopModeLimit === undefined
               ? {}
               : { stopModeLimit: stopRecord.stopModeLimit }),
-          };
+          }
+        : cohort?.stopCommittedAt === undefined
+          ? {}
+          : {
+              stopCommittedAt: cohort.stopCommittedAt,
+              ...(cohort.stopModeLimit === undefined
+                ? {}
+                : { stopModeLimit: cohort.stopModeLimit }),
+            };
+    const baseCohort =
+      cohort === undefined
+        ? undefined
+        : (() => {
+            const {
+              stopCommittedAt: _previousStopCommittedAt,
+              stopModeLimit: _previousStopModeLimit,
+              ...rest
+            } = cohort;
+            return {
+              ...rest,
+              ...stopMetadata,
+            };
+          })();
     const nextCohort = closeCohort
       ? ({
           disposition: cohort?.disposition === "disposed" ? "disposed" : input.disposition,
@@ -4348,18 +4372,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextGeneration: cohort?.nextGeneration ?? 1,
           delivery: null,
         } as const)
-      : cohort === undefined
+      : baseCohort === undefined
         ? undefined
         : clearDelivery
           ? ({
-              ...cohort,
-              ...stopMetadata,
+              ...baseCohort,
               delivery: null,
             } as const)
           : prunedDelivery
             ? ({
-                ...cohort,
-                ...stopMetadata,
+                ...baseCohort,
                 delivery: {
                   ...delivery,
                   taskIds: remainingDeliveryTaskIds,
@@ -4367,10 +4389,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               } as const)
             : stopRecord === undefined
               ? cohort
-              : ({
-                  ...cohort,
-                  ...stopMetadata,
-                } as const);
+              : baseCohort;
     if (nextCohort !== undefined) {
       yield* emitEvent({
         type: "run.updated",
@@ -11849,6 +11868,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         disposition: "stopped",
         now,
         keepCohortOpen: true,
+        stopCutoff: { stopCommittedAt, stopModeLimit },
       }).pipe(Effect.provideService(DelegatedStopScope, { stopCommittedAt }));
     }
   });
@@ -14791,6 +14811,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentRunId,
         disposition: "stopped",
         now: input.now,
+        stopCutoff: { stopCommittedAt: effectiveStopAt, stopModeLimit: stopLimit },
         ...(excludedRunIds.has(parentRunId) ? { keepCohortOpen: true } : {}),
       });
     }
