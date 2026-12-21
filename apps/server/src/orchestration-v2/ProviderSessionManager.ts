@@ -340,6 +340,8 @@ interface LiveSessionEntry {
   readonly linkedEnvironmentsByThread: ReadonlyMap<ThreadId, boolean | null>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
+  /** Opaque identity of the live provider instance that opened this session, if tracked. */
+  readonly providerInstanceToken: object | undefined;
   readonly supportsMultipleProviderThreads: boolean;
   readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly exposedRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -1562,6 +1564,7 @@ export const layerWithOptions = (
       const removeLiveEntry = Effect.fn("ProviderSessionManager.removeLiveEntry")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
+          readonly onlyIfOpenGeneration?: number;
           readonly onlyIfIdleGeneration?: number;
           readonly onlyIfIdleFiber?: Fiber.Fiber<unknown, unknown>;
           readonly keepIfBusyOtherThan?: OwnBusyTurns;
@@ -1578,6 +1581,12 @@ export const layerWithOptions = (
                 const existing = current.get(key);
                 if (existing !== candidate) {
                   return [existing === undefined ? "gone" : "changed", current] as const;
+                }
+                if (
+                  input.onlyIfOpenGeneration !== undefined &&
+                  existing.openGeneration !== input.onlyIfOpenGeneration
+                ) {
+                  return ["kept", current] as const;
                 }
                 if (
                   input.onlyIfIdleGeneration !== undefined &&
@@ -1674,6 +1683,7 @@ export const layerWithOptions = (
         readonly detail?: string;
         readonly detachedThreadId?: ThreadId;
         readonly cancelIdleFiber?: boolean;
+        readonly onlyIfOpenGeneration?: number;
         readonly onlyIfIdleGeneration?: number;
         readonly onlyIfIdleFiber?: Fiber.Fiber<unknown, unknown>;
         readonly keepIfBusyOtherThan?: OwnBusyTurns;
@@ -3543,6 +3553,48 @@ export const layerWithOptions = (
 
       // Shutdown must fit the launcher's 5 s deadline with up to 15 sessions.
       const sessionScopes = yield* Scope.make("parallel");
+      const releaseRetiredInstanceSessions = Effect.fn(
+        "ProviderSessionManager.releaseRetiredInstanceSessions",
+      )(function* () {
+        if (registry.getInstanceToken === undefined) return;
+        const active = [...(yield* Ref.get(sessions)).values()];
+        yield* Effect.forEach(
+          active,
+          (entry) =>
+            Effect.gen(function* () {
+              if (entry.providerInstanceToken === undefined) return;
+              const currentToken = yield* registry.getInstanceToken!(entry.runtime.instanceId);
+              if (currentToken === entry.providerInstanceToken) return;
+              yield* releaseEntry({
+                providerSessionId: entry.runtime.providerSessionId,
+                reason: "manual_shutdown",
+                detail: `Provider instance ${entry.runtime.instanceId} was reloaded.`,
+                onlyIfOpenGeneration: entry.openGeneration,
+              }).pipe(logReleaseFailure(entry.runtime.providerSessionId));
+            }),
+          { concurrency: "unbounded", discard: true },
+        );
+      });
+      if (registry.subscribeChanges !== undefined && registry.getInstanceToken !== undefined) {
+        const subscribeChanges = registry.subscribeChanges;
+        // Subscribe inside a forked scope so test stubs using `Effect.never` do not block layer construction.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const instanceChanges = yield* subscribeChanges;
+            yield* releaseRetiredInstanceSessions();
+            yield* Stream.fromSubscription(instanceChanges).pipe(
+              Stream.runForEach(() => releaseRetiredInstanceSessions()),
+            );
+          }),
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.provider-instance-session-reconcile-failed", {
+              cause,
+            }),
+          ),
+          Effect.forkIn(layerScope),
+        );
+      }
       const shutdown = Effect.gen(function* () {
         const activeSessions = [...(yield* Ref.get(sessions)).values()];
         yield* Effect.forEach(
@@ -3605,6 +3657,7 @@ export const layerWithOptions = (
                     }),
                 ),
               );
+              const providerInstanceToken = registry.instanceTokenOf?.(adapter);
               const remoteCheck = yield* verifyRemoteAccess({
                 threadId: input.threadId,
                 driver: adapter.driver,
@@ -3619,7 +3672,23 @@ export const layerWithOptions = (
               }
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
-              if (live !== undefined) yield* releaseForLinkedEnvironments(live, input.threadId);
+              if (
+                live !== undefined &&
+                live.providerInstanceToken !== undefined &&
+                providerInstanceToken !== undefined &&
+                live.providerInstanceToken !== providerInstanceToken
+              ) {
+                yield* releaseEntry({
+                  providerSessionId: input.providerSessionId,
+                  reason: "manual_shutdown",
+                  detail: `Provider instance ${live.runtime.instanceId} was reloaded.`,
+                  onlyIfOpenGeneration: live.openGeneration,
+                }).pipe(logReleaseFailure(input.providerSessionId));
+              }
+              const stillLive = (yield* Ref.get(sessions)).get(key);
+              if (stillLive !== undefined) {
+                yield* releaseForLinkedEnvironments(stillLive, input.threadId);
+              }
               const existing = (yield* Ref.get(sessions)).get(key);
               if (existing !== undefined) {
                 const attached = existing.attachedThreadIds.has(input.threadId);
@@ -3665,24 +3734,38 @@ export const layerWithOptions = (
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
-                  adapter.openSession({
-                    threadId: input.threadId,
-                    providerSessionId: input.providerSessionId,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                    promptSuggestions: promptSuggestionsEnabled,
-                    ...(input.resumeFromSession === undefined
-                      ? {}
-                      : { resumeFromSession: input.resumeFromSession }),
-                    ...(input.initialNativeThreadId === undefined
-                      ? {}
-                      : { initialNativeThreadId: input.initialNativeThreadId }),
-                    ...(input.initialProviderItemIdentityVersion === undefined
-                      ? {}
-                      : {
-                          initialProviderItemIdentityVersion:
-                            input.initialProviderItemIdentityVersion,
-                        }),
+                  Effect.gen(function* () {
+                    const opened = yield* adapter.openSession({
+                      threadId: input.threadId,
+                      providerSessionId: input.providerSessionId,
+                      modelSelection: input.modelSelection,
+                      runtimePolicy: input.runtimePolicy,
+                      promptSuggestions: promptSuggestionsEnabled,
+                      ...(input.resumeFromSession === undefined
+                        ? {}
+                        : { resumeFromSession: input.resumeFromSession }),
+                      ...(input.initialNativeThreadId === undefined
+                        ? {}
+                        : { initialNativeThreadId: input.initialNativeThreadId }),
+                      ...(input.initialProviderItemIdentityVersion === undefined
+                        ? {}
+                        : {
+                            initialProviderItemIdentityVersion:
+                              input.initialProviderItemIdentityVersion,
+                          }),
+                    });
+                    if (
+                      providerInstanceToken !== undefined &&
+                      registry.getInstanceToken !== undefined
+                    ) {
+                      const latestToken = yield* registry.getInstanceToken(opened.instanceId);
+                      if (latestToken !== providerInstanceToken) {
+                        return yield* Effect.fail(
+                          `Provider instance ${opened.instanceId} was reloaded while opening session.`,
+                        );
+                      }
+                    }
+                    return opened;
                   }),
                   requestIdleRelease && {
                     scope: sessionScope,
@@ -3738,6 +3821,7 @@ export const layerWithOptions = (
                   mcpCredentialId === undefined
                     ? new Map()
                     : new Map([[input.threadId, mcpCredentialId]]),
+                providerInstanceToken,
                 supportsMultipleProviderThreads:
                   runtime.providerSession.capabilities.sessions
                     .supportsMultipleProviderThreadsPerSession,
@@ -3819,6 +3903,21 @@ export const layerWithOptions = (
             const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
             if (entry === undefined) {
               return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+            }
+            if (
+              entry.providerInstanceToken !== undefined &&
+              registry.getInstanceToken !== undefined
+            ) {
+              const currentToken = yield* registry.getInstanceToken(entry.runtime.instanceId);
+              if (currentToken !== entry.providerInstanceToken) {
+                yield* releaseEntry({
+                  providerSessionId,
+                  reason: "manual_shutdown",
+                  detail: `Provider instance ${entry.runtime.instanceId} was reloaded.`,
+                  onlyIfOpenGeneration: entry.openGeneration,
+                }).pipe(logReleaseFailure(providerSessionId));
+                return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+              }
             }
             yield* touchActivity(providerSessionId);
             return Option.some(entry.exposedRuntime);

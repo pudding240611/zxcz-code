@@ -6322,6 +6322,183 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live(
+    "restarts the ACP runtime before the next turn when its runtime scope is closed externally",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const runtimeScopes: Scope.Closeable[] = [];
+        let runtimeOrdinalSeen = 0;
+        const baseMakeRuntime = makeMockRuntime({
+          childProcessSpawner,
+          mockAgentPath,
+          environment: (runtimeOrdinal) => {
+            runtimeOrdinalSeen = runtimeOrdinal;
+            return {};
+          },
+        });
+        const instanceId = ProviderInstanceId.make("acp-test-external-scope-close");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                const scope = yield* Scope.Scope;
+                runtimeScopes.push(scope as Scope.Closeable);
+                return yield* baseMakeRuntime(runtimeInput);
+              }),
+          },
+          selfInvocation,
+        });
+        const threadId = ThreadId.make("thread-acp-external-scope-close");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-external-scope-close"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(runtimeOrdinalSeen, 1);
+
+        // Mirrors AntigravityAuth.stopOwnedProcesses closing the runtime scope directly.
+        yield* Scope.close(runtimeScopes[0]!, Exit.void);
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const terminal = Array.from(events).find((event) => event.type === "turn.terminal");
+        assert.equal(runtimeOrdinalSeen, 2);
+        assert.lengthOf(runtimeScopes, 2);
+        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : null, "completed");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "restarts the ACP runtime on the next turn after a prompt fails with AcpTransportError",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let runtimeOrdinalSeen = 0;
+        const baseMakeRuntime = makeMockRuntime({
+          childProcessSpawner,
+          mockAgentPath,
+          wrapRuntime: (runtime, runtimeOrdinal) => {
+            runtimeOrdinalSeen = runtimeOrdinal;
+            return runtimeOrdinal === 1
+              ? {
+                  ...runtime,
+                  prompt: () =>
+                    Effect.fail(
+                      new EffectAcpErrors.AcpTransportError({
+                        detail: "The ACP session runtime is closed.",
+                        cause: undefined,
+                      }),
+                    ),
+                }
+              : runtime;
+          },
+        });
+        const instanceId = ProviderInstanceId.make("acp-test-prompt-transport-error");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: baseMakeRuntime,
+          },
+          selfInvocation,
+        });
+        const threadId = ThreadId.make("thread-acp-prompt-transport-error");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-prompt-transport-error"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(runtimeOrdinalSeen, 1);
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const firstEvents = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const firstTerminal = Array.from(firstEvents).find(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.equal(
+          firstTerminal?.type === "turn.terminal" ? firstTerminal.status : null,
+          "failed",
+        );
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const secondEvents = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const secondTerminal = Array.from(secondEvents).find(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.equal(runtimeOrdinalSeen, 2);
+        assert.equal(
+          secondTerminal?.type === "turn.terminal" ? secondTerminal.status : null,
+          "completed",
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("fails a prompt its agent leaves silent past the inactivity timeout", () =>
     Effect.gen(function* () {
       const harness = yield* makePromptInactivityHarness({

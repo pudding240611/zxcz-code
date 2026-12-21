@@ -13,6 +13,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
@@ -239,4 +241,46 @@ it.effect("interrupts admitted session startup when a shared peer signs out", ()
     yield* Deferred.await(stopped);
     assert.isTrue(Exit.isFailure(yield* Fiber.await(startup)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("exposes live provider instance tokens that change when an instance is replaced", () =>
+  Effect.gen(function* () {
+    const first = makeInstance(personalId, personalAdapter);
+    const second = makeInstance(personalId, makeAdapter(personalId));
+    const currentInstance = yield* Ref.make<ProviderInstance | undefined>(first);
+    const changes = yield* PubSub.unbounded<void>();
+    const registry = yield* Effect.service(ProviderAdapterRegistry.ProviderAdapterRegistryV2).pipe(
+      Effect.provide(
+        layerRegistry.pipe(
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              getInstance: (id) =>
+                id === personalId ? Ref.get(currentInstance) : Effect.undefined,
+              listInstances: Ref.get(currentInstance).pipe(
+                Effect.map((instance) => (instance === undefined ? [] : [instance])),
+              ),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.fromPubSub(changes),
+              subscribeChanges: PubSub.subscribe(changes),
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const firstAdapter = yield* registry.get(personalId);
+    const firstToken = registry.instanceTokenOf?.(firstAdapter);
+    assert.isDefined(firstToken);
+    assert.strictEqual(yield* registry.getInstanceToken!(personalId), firstToken);
+
+    yield* Ref.set(currentInstance, second);
+    const secondAdapter = yield* registry.get(personalId);
+    const secondToken = registry.instanceTokenOf?.(secondAdapter);
+    assert.isDefined(secondToken);
+    assert.notStrictEqual(secondToken, firstToken);
+    assert.strictEqual(yield* registry.getInstanceToken!(personalId), secondToken);
+
+    yield* Ref.set(currentInstance, undefined);
+    assert.isUndefined(yield* registry.getInstanceToken!(personalId));
+  }),
 );
