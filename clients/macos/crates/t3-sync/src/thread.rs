@@ -92,6 +92,13 @@ pub struct SubagentSummary {
     pub completed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointTurnSummary {
+    pub turn_count: u64,
+    pub run_id: String,
+    pub prompt_preview: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedRunSummary {
     pub run_id: String,
@@ -806,6 +813,66 @@ impl ThreadStore {
             .filter_map(|checkpoint| checkpoint.get("appRunOrdinal")?.as_u64())
             .filter(|ordinal| *ordinal > 0)
             .max()
+    }
+
+    pub(crate) fn checkpoint_turns_for(&self, thread_id: &str) -> Vec<CheckpointTurnSummary> {
+        if self.thread_id != thread_id {
+            return Vec::new();
+        }
+        let Some(projection) = self.projection.as_ref() else {
+            return Vec::new();
+        };
+        let completed_runs: HashMap<&str, Option<&str>> = projection
+            .runs
+            .iter()
+            .filter(|run| str_field(run, "status") == Some("completed"))
+            .filter_map(|run| Some((str_field(run, "id")?, str_field(run, "userMessageId"))))
+            .collect();
+        let message_text: HashMap<&str, &str> = projection
+            .messages
+            .iter()
+            .filter_map(|msg| Some((str_field(msg, "id")?, str_field(msg, "text")?)))
+            .collect();
+
+        let mut by_turn: std::collections::BTreeMap<u64, CheckpointTurnSummary> =
+            std::collections::BTreeMap::new();
+        for checkpoint in &projection.checkpoints {
+            if !matches!(str_field(checkpoint, "status"), Some("ready" | "missing")) {
+                continue;
+            }
+            let Some(run_id) = str_field(checkpoint, "runId") else {
+                continue;
+            };
+            let Some(user_msg_id) = completed_runs.get(run_id) else {
+                continue;
+            };
+            let Some(ordinal) = checkpoint
+                .get("appRunOrdinal")
+                .and_then(|v| v.as_u64())
+                .filter(|ordinal| *ordinal > 0)
+            else {
+                continue;
+            };
+            let prompt_preview = user_msg_id
+                .and_then(|mid| message_text.get(mid).copied())
+                .and_then(|text| {
+                    let first_line = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())?;
+                    let clipped: String = first_line.chars().take(72).collect();
+                    Some(clipped)
+                });
+            by_turn.insert(
+                ordinal,
+                CheckpointTurnSummary {
+                    turn_count: ordinal,
+                    run_id: run_id.to_string(),
+                    prompt_preview,
+                },
+            );
+        }
+        by_turn.into_values().collect()
     }
 
     pub fn last_sequence(&self) -> Option<u64> {
@@ -4265,6 +4332,49 @@ mod tests {
         assert_eq!(vm.queued_runs[1].run_id, "r-q2");
         assert!(vm.queued_runs[1].fresh_context);
         assert!(!vm.queued_runs[1].editable);
+    }
+
+    #[test]
+    fn checkpoint_turns_for_lists_sorted_completed_turns_with_prompt_previews() {
+        let mut store = ThreadStore::new("t-cp");
+        let proj = json!({
+            "thread": { "id": "t-cp", "title": "Checkpoints" },
+            "runs": [
+                { "id": "r-1", "status": "completed", "userMessageId": "m-1" },
+                { "id": "r-2", "status": "running", "userMessageId": "m-2" },
+                { "id": "r-3", "status": "completed", "userMessageId": "m-3" }
+            ],
+            "messages": [
+                { "id": "m-1", "role": "user", "text": "Fix login bug\nSecond line" },
+                { "id": "m-2", "role": "user", "text": "In progress" },
+                { "id": "m-3", "role": "user", "text": "  Add split diff view  " }
+            ],
+            "checkpoints": [
+                { "id": "cp-3", "runId": "r-3", "status": "ready", "appRunOrdinal": 3 },
+                { "id": "cp-2", "runId": "r-2", "status": "ready", "appRunOrdinal": 2 },
+                { "id": "cp-1", "runId": "r-1", "status": "ready", "appRunOrdinal": 1 },
+                { "id": "cp-0", "runId": "r-1", "status": "ready", "appRunOrdinal": 0 }
+            ],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-21T02:00:00Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(proj.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+
+        let turns = store.checkpoint_turns_for("t-cp");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].turn_count, 1);
+        assert_eq!(turns[0].prompt_preview.as_deref(), Some("Fix login bug"));
+        assert_eq!(turns[1].turn_count, 3);
+        assert_eq!(turns[1].prompt_preview.as_deref(), Some("Add split diff view"));
+        assert!(store.checkpoint_turns_for("other").is_empty());
     }
 }
 

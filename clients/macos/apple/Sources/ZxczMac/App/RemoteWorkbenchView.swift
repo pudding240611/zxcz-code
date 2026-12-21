@@ -743,6 +743,7 @@ private struct WorkspaceSessionPane: View {
             case .changes:
                 let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId)
                 InlineThreadChanges(
+                    threadId: threadId,
                     workspaceRoot: resolvedWorkspaceRoot,
                     initialBranch: store.threadBranch(for: threadId),
                     checkpointDiff: diff,

@@ -652,6 +652,77 @@ extension ClientStore {
         )
     }
 
+    func fetchCheckpointTurns(
+        for threadId: String,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async -> [FfiCheckpointTurn] {
+        if let expectedGeneration, connectionGeneration != expectedGeneration { return [] }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else { return [] }
+        let core = self.core
+        let turns = await Task.detached(priority: .userInitiated) {
+            core.listCheckpointTurns(environmentId: env, threadId: threadId)
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration { return [] }
+        return turns
+    }
+
+    func fetchTurnDiff(
+        threadId: String,
+        fromTurnCount: UInt64,
+        toTurnCount: UInt64,
+        ignoreWhitespace: Bool,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> FfiParsedDiff? {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let core = self.core
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try core.getTurnDiff(
+                environmentId: env,
+                threadId: threadId,
+                fromTurnCount: fromTurnCount,
+                toTurnCount: toTurnCount,
+                ignoreWhitespace: ignoreWhitespace
+            )
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        return parsed
+    }
+
+    func fetchFullThreadDiff(
+        threadId: String,
+        ignoreWhitespace: Bool,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> FfiParsedDiff? {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let core = self.core
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try core.getFullThreadDiffWithOptions(
+                environmentId: env,
+                threadId: threadId,
+                ignoreWhitespace: ignoreWhitespace
+            )
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        return parsed
+    }
+
     func fetchGitRefs(
         cwd: String,
         environmentId: String? = nil,
