@@ -241,6 +241,44 @@ it.effect("reads the fork's releases by default without invoking any npm registr
   }),
 );
 
+it.effect(
+  "retries a failed GitHub lookup on the next check without evicting unpublished results",
+  () =>
+    Effect.gen(function* () {
+      const urls: string[] = [];
+      let releaseAvailable = false;
+      const service = yield* makeService(
+        () => Effect.die("GitHub release checks must not spawn npm"),
+        HttpClient.make((request) => {
+          urls.push(request.url);
+          const response = request.url.endsWith("/tags/v3.0.0")
+            ? new Response(null, { status: 404 })
+            : releaseAvailable
+              ? Response.json([{ tag_name: "v1.0.2", assets: releaseAssets("1.0.2") }])
+              : new Response(null, { status: 503 });
+          return Effect.succeed(HttpClientResponse.fromWeb(request, response));
+        }),
+        true,
+        false,
+      );
+
+      const failure = yield* service.get({ spec: "latest" }).pipe(Effect.result);
+      expect(Result.isFailure(failure)).toBe(true);
+      expect(urls).toHaveLength(1);
+      releaseAvailable = true;
+
+      expect(yield* service.get({ spec: "latest" })).toEqual({ version: "1.0.2" });
+      expect(yield* service.get({ spec: "latest" })).toEqual({ version: "1.0.2" });
+      expect(yield* service.get({ spec: "3.0.0" })).toBeNull();
+      expect(yield* service.get({ spec: "3.0.0" })).toBeNull();
+      expect(urls).toEqual([
+        "https://api.github.com/repos/pudding240611/zxcz-code/releases?per_page=100&page=1",
+        "https://api.github.com/repos/pudding240611/zxcz-code/releases?per_page=100&page=1",
+        "https://api.github.com/repos/pudding240611/zxcz-code/releases/tags/v3.0.0",
+      ]);
+    }),
+);
+
 it.effect("requires the host archive and SHA256SUMS for GitHub track and exact-tag lookups", () =>
   Effect.gen(function* () {
     const releasesByTag = new Map([
