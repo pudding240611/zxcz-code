@@ -39,12 +39,6 @@ interface RemoteJobTracker {
     | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
   >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
-  readonly finishExecute: (
-    tokenSeq: number,
-    result: Readonly<Record<string, unknown>>,
-    startedAtEpoch: number | undefined,
-    transportFailed: boolean,
-  ) => ReadonlyArray<string>;
   readonly endMutation: (tokenSeq: number, transportFailed: boolean) => void;
   readonly isFenced: () => boolean;
   readonly ingestExecuteOutput: (
@@ -3090,7 +3084,7 @@ export function createRemoteJobTracker(input: {
     };
   }
 
-  const ingestExecuteOutputInternal = (
+  const ingestExecuteOutput = (
     result: Readonly<Record<string, unknown>>,
     startedAtEpoch?: number,
   ): ReadonlyArray<string> => {
@@ -4519,28 +4513,6 @@ export function createRemoteJobTracker(input: {
         entry.resolve();
       }
     },
-    finishExecute: (tokenSeq, result, startedAtEpoch, transportFailed) => {
-      const entry = activeExecutes.get(tokenSeq);
-      invalidateInFlightReconcile();
-      let rejectErr: Error | undefined;
-      if (entry) {
-        activeExecutes.delete(tokenSeq);
-        if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
-          const deadline = performance.now() + executeRecoveryGraceMs;
-          markUncertainExecute();
-          armExecuteGrace(deadline);
-          rejectErr = new Error("Remote command execution was interrupted or timed out.");
-          Object.defineProperty(rejectErr, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
-        }
-      }
-      const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
-      notifyStateChange();
-      if (entry) {
-        if (rejectErr) entry.reject(rejectErr);
-        else entry.resolve();
-      }
-      return ownedIds;
-    },
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
       if (!entry) return;
@@ -4561,7 +4533,7 @@ export function createRemoteJobTracker(input: {
     isFenced: () => fenced,
     ingestExecuteOutput: (result, startedAtEpoch) => {
       invalidateInFlightReconcile();
-      const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
+      const ownedIds = ingestExecuteOutput(result, startedAtEpoch);
       notifyStateChange();
       return ownedIds;
     },

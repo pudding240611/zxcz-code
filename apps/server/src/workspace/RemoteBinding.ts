@@ -11,9 +11,10 @@ import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { type RemoteStopResult } from "./RemoteJobBridge.ts";
 import {
+  createRemoteRoutesPersistenceWriter,
   type PersistedUnsettledRemoteWorkspace,
   type RemoteRoutesOptions,
-  type RemoteRoutesPersistence,
+  type RemoteRoutesPersistenceWriter,
 } from "./RemotePersistence.ts";
 import { connectWorkspace, type RemoteWorkspaceProxy } from "./RemotePolicy.ts";
 
@@ -232,11 +233,16 @@ export class RemoteRoutes {
     string,
     { readonly lease: symbol; readonly threadId: ThreadId }
   >();
-  private readonly persistence: RemoteRoutesPersistence | undefined;
-  private hasPersistedState = false;
+  private readonly persistenceWriter: RemoteRoutesPersistenceWriter | undefined;
 
   constructor(options?: RemoteRoutesOptions) {
-    this.persistence = options?.persistence;
+    this.persistenceWriter = options?.persistence
+      ? createRemoteRoutesPersistenceWriter(options.persistence, options.onPersistenceError)
+      : undefined;
+  }
+
+  flushPersistence(): Promise<void> {
+    return this.persistenceWriter?.flush() ?? Promise.resolve();
   }
 
   private toPersistedRecord(
@@ -244,50 +250,44 @@ export class RemoteRoutes {
     entry: RouteEntry,
   ): PersistedUnsettledRemoteWorkspace | undefined {
     if (entry.binding.access !== "write") return undefined;
-    const exported = entry.proxy.exportPendingState?.();
-    const hasPendingWork = Boolean(entry.proxy.hasPendingStopWork?.());
-    const hasInFlightExecute =
-      exported?.hasInFlightExecute === true || (exported?.inFlightExecutes?.length ?? 0) > 0;
-    const hasInFlightMutation =
-      exported?.hasInFlightMutation === true || (exported?.inFlightMutations?.length ?? 0) > 0;
-    const uncertainExecute = exported
-      ? exported.uncertainExecute || hasInFlightExecute
-      : hasPendingWork;
-    const uncertainMutation = exported?.uncertainMutation === true || hasInFlightMutation;
-    const activeJobIds = exported ? [...exported.activeJobIds] : [];
-    const contradictedJobIds =
-      exported?.contradictedJobIds && exported.contradictedJobIds.length > 0
-        ? [...exported.contradictedJobIds]
-        : undefined;
+    const exp = entry.proxy.exportPendingState?.();
+    const pendingWork = Boolean(entry.proxy.hasPendingStopWork?.());
+    const inFlightExec =
+      exp?.hasInFlightExecute === true || (exp?.inFlightExecutes?.length ?? 0) > 0;
+    const inFlightMut =
+      exp?.hasInFlightMutation === true || (exp?.inFlightMutations?.length ?? 0) > 0;
+    const uncertainExecute = exp ? exp.uncertainExecute || inFlightExec : pendingWork;
+    const uncertainMutation = exp?.uncertainMutation === true || inFlightMut;
+    const activeJobIds = exp ? [...exp.activeJobIds] : [];
+    const contradictedJobIds = exp?.contradictedJobIds?.length
+      ? [...exp.contradictedJobIds]
+      : undefined;
     const unconfirmedStop = entry.unconfirmedStop || entry.stopping !== undefined;
-    const isUnsettled =
-      unconfirmedStop ||
-      hasPendingWork ||
-      activeJobIds.length > 0 ||
-      (contradictedJobIds?.length ?? 0) > 0 ||
-      uncertainExecute ||
-      uncertainMutation;
-    if (!isUnsettled) return undefined;
-
-    const remainingGraceMs = (remaining: number | undefined, deadline: number | undefined) =>
-      remaining !== undefined && Number.isFinite(remaining)
-        ? Math.max(0, Math.ceil(remaining))
+    if (
+      !unconfirmedStop &&
+      !pendingWork &&
+      activeJobIds.length === 0 &&
+      !contradictedJobIds &&
+      !uncertainExecute &&
+      !uncertainMutation
+    ) {
+      return undefined;
+    }
+    const graceMs = (rem?: number, deadline?: number) =>
+      rem !== undefined && Number.isFinite(rem)
+        ? Math.max(0, Math.ceil(rem))
         : deadline !== undefined && deadline > 0
           ? Math.max(0, Math.ceil(deadline - performance.now()))
           : undefined;
-    const executeGraceMs = uncertainExecute
-      ? remainingGraceMs(
-          exported?.uncertainExecuteGraceRemainingMs,
-          exported?.uncertainExecuteDeadlineMs,
+    const execGrace = uncertainExecute
+      ? graceMs(exp?.uncertainExecuteGraceRemainingMs, exp?.uncertainExecuteDeadlineMs)
+      : undefined;
+    const mutGrace = uncertainMutation
+      ? graceMs(
+          exp?.uncertainMutationGraceRemainingMs,
+          exp?.uncertainMutation ? exp.uncertainMutationDeadlineMs : undefined,
         )
       : undefined;
-    const mutationGraceMs = uncertainMutation
-      ? remainingGraceMs(
-          exported?.uncertainMutationGraceRemainingMs,
-          exported?.uncertainMutation ? exported.uncertainMutationDeadlineMs : undefined,
-        )
-      : undefined;
-
     return {
       threadId,
       binding: entry.binding,
@@ -295,46 +295,34 @@ export class RemoteRoutes {
       ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
       ...(entry.ownerRunId !== undefined ? { ownerRunId: entry.ownerRunId } : {}),
       activeJobIds,
-      ...(exported?.ownedJobIds?.length ? { ownedJobIds: [...exported.ownedJobIds] } : {}),
-      ...(exported?.confirmedProjectJobIds?.length
-        ? { confirmedProjectJobIds: [...exported.confirmedProjectJobIds] }
+      ...(exp?.ownedJobIds?.length ? { ownedJobIds: [...exp.ownedJobIds] } : {}),
+      ...(exp?.confirmedProjectJobIds?.length
+        ? { confirmedProjectJobIds: [...exp.confirmedProjectJobIds] }
         : {}),
       ...(contradictedJobIds ? { contradictedJobIds } : {}),
       uncertainExecute,
-      ...(hasInFlightExecute ? { hasInFlightExecute: true } : {}),
-      ...(executeGraceMs !== undefined ? { uncertainExecuteGraceRemainingMs: executeGraceMs } : {}),
+      ...(inFlightExec ? { hasInFlightExecute: true } : {}),
+      ...(execGrace !== undefined ? { uncertainExecuteGraceRemainingMs: execGrace } : {}),
       ...(uncertainMutation ? { uncertainMutation: true } : {}),
-      ...(hasInFlightMutation ? { hasInFlightMutation: true } : {}),
-      ...(mutationGraceMs !== undefined
-        ? { uncertainMutationGraceRemainingMs: mutationGraceMs }
-        : {}),
+      ...(inFlightMut ? { hasInFlightMutation: true } : {}),
+      ...(mutGrace !== undefined ? { uncertainMutationGraceRemainingMs: mutGrace } : {}),
       unconfirmedStop,
     };
   }
 
   private persistState(): void {
-    if (!this.persistence) return;
+    if (!this.persistenceWriter) return;
     const records: Array<PersistedUnsettledRemoteWorkspace> = [];
-    const seenThreads = new Set<ThreadId>();
+    const seen = new Set<ThreadId>();
     const consider = (threadId: ThreadId, entry: RouteEntry) => {
-      if (seenThreads.has(threadId)) return;
-      seenThreads.add(threadId);
+      if (seen.has(threadId)) return;
+      seen.add(threadId);
       const record = this.toPersistedRecord(threadId, entry);
       if (record) records.push(record);
     };
-    for (const [threadId, active] of this.routes.entries()) {
-      if (active !== null) consider(threadId, active);
-    }
-    for (const [threadId, pending] of this.pendingStopEntries.entries()) {
-      consider(threadId, pending);
-    }
-    if (records.length === 0 && !this.hasPersistedState) return;
-    try {
-      this.persistence.save(records);
-      this.hasPersistedState = records.length > 0;
-    } catch {
-      // Keep in-memory locks authoritative if a write-only disk flush fails transiently.
-    }
+    for (const [id, active] of this.routes) if (active !== null) consider(id, active);
+    for (const [id, pending] of this.pendingStopEntries) consider(id, pending);
+    this.persistenceWriter.enqueue(records);
   }
 
   private detachStateListener(entry: RouteEntry): void {

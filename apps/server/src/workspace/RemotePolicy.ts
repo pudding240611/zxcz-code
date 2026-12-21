@@ -1185,7 +1185,6 @@ export async function connectWorkspace(
     }
     let receivedResponse = false;
     let definitiveRejection = false;
-    let executeFinished = false;
     let result: Record<string, unknown>;
     try {
       result = isEditTool
@@ -1204,10 +1203,6 @@ export async function connectWorkspace(
             )
           : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
-      if (isExecuteTool) {
-        executeFinished = true;
-        policy.recordOwnedJobs(tracker.finishExecute(opSeq, result, opEpoch, abort.signal.aborted));
-      }
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
       if (
@@ -1220,7 +1215,7 @@ export async function connectWorkspace(
       }
       throw err;
     } finally {
-      if (isExecuteTool && !executeFinished) {
+      if (isExecuteTool) {
         tracker.endExecute(
           opSeq,
           (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
@@ -1228,6 +1223,9 @@ export async function connectWorkspace(
       } else if (isEditTool) {
         tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
       }
+    }
+    if (isExecuteTool) {
+      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
     if (jobControl.has(name)) {
