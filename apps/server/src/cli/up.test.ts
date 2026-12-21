@@ -270,12 +270,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       label: "a failed restart restores quoted multiline legacy LAN entries byte-for-byte",
       installed: true,
       restartFails: true,
-      env: '# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
+      env: '\uFEFF# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
       args: ["--lan"],
       installs: 0,
       restarts: 2,
       envAfter:
-        '# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
+        '\uFEFF# user comment\nZXCZ_LAN=false\nexport T3CODE_LAN="legacy\nCUSTOM=embedded"\nOTHER=1\n',
     },
     {
       label: "declining an update changes nothing",
@@ -472,7 +472,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         installs: input.installs,
         restarts: input.restarts,
       });
-      expect(yield* fs.readFileString(`${baseDir}/service.env`)).toBe(input.envAfter);
+      expect(
+        new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+          yield* fs.readFile(`${baseDir}/service.env`),
+        ),
+      ).toBe(input.envAfter);
     }),
   );
 });

@@ -93,26 +93,27 @@ export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseD
   const fs = yield* FileSystem.FileSystem;
   const path = (yield* Path.Path).join(baseDir, SERVICE_ENV_FILE);
   const exists = yield* fs.exists(path);
-  const contents = exists ? yield* fs.readFileString(path) : "";
+  const rawBytes = exists ? yield* fs.readFile(path) : undefined;
+  const contents = rawBytes === undefined ? "" : new TextDecoder().decode(rawBytes);
   const entries = Object.entries(NodeUtil.parseEnv(contents)).flatMap(([key, value]) =>
     value === undefined ? [] : [[key, value] as const],
   );
-  return { path, exists, contents, entries: Object.fromEntries(entries) };
+  return { path, exists, rawBytes, contents, entries: Object.fromEntries(entries) };
 });
 
 export const restoreServiceEnv = Effect.fn("cli.service.restore_env")(function* (snapshot: {
   readonly path: string;
   readonly exists: boolean;
-  readonly contents: string;
+  readonly rawBytes: Uint8Array | undefined;
 }) {
   const fs = yield* FileSystem.FileSystem;
-  if (!snapshot.exists) {
+  if (!snapshot.exists || snapshot.rawBytes === undefined) {
     yield* fs.remove(snapshot.path, { force: true });
     return;
   }
   const path = yield* Path.Path;
   yield* fs.makeDirectory(path.dirname(snapshot.path), { recursive: true });
-  yield* fs.writeFileString(snapshot.path, snapshot.contents);
+  yield* fs.writeFile(snapshot.path, snapshot.rawBytes);
 });
 
 export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
