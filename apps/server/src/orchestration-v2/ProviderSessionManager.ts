@@ -3734,24 +3734,38 @@ export const layerWithOptions = (
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
-                  adapter.openSession({
-                    threadId: input.threadId,
-                    providerSessionId: input.providerSessionId,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                    promptSuggestions: promptSuggestionsEnabled,
-                    ...(input.resumeFromSession === undefined
-                      ? {}
-                      : { resumeFromSession: input.resumeFromSession }),
-                    ...(input.initialNativeThreadId === undefined
-                      ? {}
-                      : { initialNativeThreadId: input.initialNativeThreadId }),
-                    ...(input.initialProviderItemIdentityVersion === undefined
-                      ? {}
-                      : {
-                          initialProviderItemIdentityVersion:
-                            input.initialProviderItemIdentityVersion,
-                        }),
+                  Effect.gen(function* () {
+                    const opened = yield* adapter.openSession({
+                      threadId: input.threadId,
+                      providerSessionId: input.providerSessionId,
+                      modelSelection: input.modelSelection,
+                      runtimePolicy: input.runtimePolicy,
+                      promptSuggestions: promptSuggestionsEnabled,
+                      ...(input.resumeFromSession === undefined
+                        ? {}
+                        : { resumeFromSession: input.resumeFromSession }),
+                      ...(input.initialNativeThreadId === undefined
+                        ? {}
+                        : { initialNativeThreadId: input.initialNativeThreadId }),
+                      ...(input.initialProviderItemIdentityVersion === undefined
+                        ? {}
+                        : {
+                            initialProviderItemIdentityVersion:
+                              input.initialProviderItemIdentityVersion,
+                          }),
+                    });
+                    if (
+                      providerInstanceToken !== undefined &&
+                      registry.getInstanceToken !== undefined
+                    ) {
+                      const latestToken = yield* registry.getInstanceToken(opened.instanceId);
+                      if (latestToken !== providerInstanceToken) {
+                        return yield* Effect.fail(
+                          `Provider instance ${opened.instanceId} was reloaded while opening session.`,
+                        );
+                      }
+                    }
+                    return opened;
                   }),
                   requestIdleRelease && {
                     scope: sessionScope,
@@ -3760,19 +3774,6 @@ export const layerWithOptions = (
                   },
                 )
                 .pipe(
-                  Effect.tap((opened) =>
-                    providerInstanceToken !== undefined && registry.getInstanceToken !== undefined
-                      ? registry
-                          .getInstanceToken(opened.instanceId)
-                          .pipe(
-                            Effect.filterOrFail(
-                              (latestToken) => latestToken === providerInstanceToken,
-                              () =>
-                                `Provider instance ${opened.instanceId} was reloaded while opening session.`,
-                            ),
-                          )
-                      : Effect.void,
-                  ),
                   Effect.provideService(Scope.Scope, sessionScope),
                   // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
                   Effect.onError(() =>
