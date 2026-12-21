@@ -6262,6 +6262,316 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  // regression: #165 (upstream #56693) every parent idle pass re-archived finished delegated children
+  it.effect("archives a finished thread once across repeated archive unloads", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "codex-archive-once";
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-archive-once",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused-turn",
+              prompt: "unused-prompt",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "archive thread once",
+              frame: { id: 3, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", label: "archive result", frame: { id: 3, result: {} } },
+          ],
+        }),
+      );
+      const unload = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        archive: true,
+      });
+      yield* unload;
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+      yield* unload;
+      yield* unload;
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // regression: #165 (upstream #56693) a rollout archived before this session opened is refused once
+  it.effect("stops archiving a thread whose rollout Codex no longer finds", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "codex-archive-rollout-gone";
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-archive-rollout-gone",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused-turn",
+              prompt: "unused-prompt",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "archive missing rollout",
+              frame: { id: 3, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "no rollout found error",
+              frame: {
+                id: 3,
+                error: {
+                  code: -32600,
+                  message: `no rollout found for thread id ${nativeThreadId}`,
+                },
+              },
+            },
+          ],
+        }),
+      );
+      const archive = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        archive: true,
+      });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(archive)));
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+      yield* archive;
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // regression: #165 (upstream #56693) unarchive clears archived state even if retried resume fails
+  it.effect("archives again after an unarchived thread fails to resume", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "codex-rearchive-after-failed-resume";
+      const params = {
+        threadId: nativeThreadId,
+        excludeTurns: true,
+        cwd: CODEX_TEST_RUNTIME_POLICY.cwd,
+        model: CODEX_TEST_MODEL_SELECTION.model,
+        config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+      };
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-rearchive-after-failed-resume",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused-turn",
+              prompt: "unused-prompt",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "first archive",
+              frame: { id: 3, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", label: "first archive result", frame: { id: 3, result: {} } },
+            {
+              type: "expect_outbound",
+              label: "resume archived thread",
+              frame: { id: 4, method: "thread/resume", params },
+            },
+            {
+              type: "emit_inbound",
+              label: "resume archived error",
+              frame: {
+                id: 4,
+                error: { code: -32600, message: `session ${nativeThreadId} is archived` },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "unarchive thread",
+              frame: { id: 5, method: "thread/unarchive", params: { threadId: nativeThreadId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "unarchive result",
+              frame: { id: 5, result: { thread: { turns: [] } } },
+            },
+            {
+              type: "expect_outbound",
+              label: "retry resume",
+              frame: { id: 6, method: "thread/resume", params },
+            },
+            {
+              type: "emit_inbound",
+              label: "retry resume error",
+              frame: { id: 6, error: { code: -32600, message: "failed to load rollout" } },
+            },
+            {
+              type: "expect_outbound",
+              label: "second archive after unarchive",
+              frame: { id: 7, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", label: "second archive result", frame: { id: 7, result: {} } },
+          ],
+        }),
+      );
+      const archive = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        archive: true,
+      });
+      yield* archive;
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+      const error = yield* Effect.flip(
+        harness.runtime.resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        }),
+      );
+      assert.equal(error._tag, "ProviderAdapterResumeThreadError");
+      assert.isFalse(harness.runtime.isThreadArchived?.(harness.providerThread));
+      yield* archive;
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // regression: #165 (upstream #56693) a fork that unarchives its source must not leave it archived
+  it.effect("archives a thread again after a fork unarchived it", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "codex-rearchive-after-fork";
+      const forkThreadId = "codex-rearchive-fork-child";
+      const targetThreadId = ThreadId.make("thread-rearchive-fork-target");
+      const forkParams = {
+        threadId: nativeThreadId,
+        excludeTurns: true,
+        lastTurnId: "native-turn-first",
+        config: {
+          ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+          "shell_environment_policy.set.WORKSPACE_THREAD_ID": targetThreadId,
+        },
+      };
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-rearchive-after-fork",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused-turn",
+              prompt: "unused-prompt",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "first archive",
+              frame: { id: 3, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", label: "first archive result", frame: { id: 3, result: {} } },
+            {
+              type: "expect_outbound",
+              label: "fork archived thread",
+              frame: { id: 4, method: "thread/fork", params: forkParams },
+            },
+            {
+              type: "emit_inbound",
+              label: "fork archived error",
+              frame: {
+                id: 4,
+                error: { code: -32600, message: `session ${nativeThreadId} is archived` },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "unarchive before fork",
+              frame: { id: 5, method: "thread/unarchive", params: { threadId: nativeThreadId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "unarchive result",
+              frame: {
+                id: 5,
+                result: codexReplayThreadResult({ nativeThreadId, forkedFromId: null }),
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "retry fork",
+              frame: { id: 6, method: "thread/fork", params: forkParams },
+            },
+            {
+              type: "emit_inbound",
+              label: "fork result",
+              frame: {
+                id: 6,
+                result: codexReplayThreadResult({
+                  nativeThreadId: forkThreadId,
+                  forkedFromId: nativeThreadId,
+                }),
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "second archive after fork unarchived",
+              frame: { id: 7, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            { type: "emit_inbound", label: "second archive result", frame: { id: 7, result: {} } },
+          ],
+        }),
+      );
+      const archive = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        archive: true,
+      });
+      yield* archive;
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+      const firstTurn = codexReplaySourceTurn({
+        id: "provider-turn-first",
+        ordinal: 1,
+        nativeId: "native-turn-first",
+        providerThreadId: harness.providerThread.id,
+        now: yield* DateTime.now,
+      });
+      yield* harness.runtime.forkThread({
+        sourceProviderThread: harness.providerThread,
+        sourceProviderTurns: [firstTurn],
+        providerTurnId: firstTurn.id,
+        targetThreadId,
+      });
+      assert.isFalse(harness.runtime.isThreadArchived?.(harness.providerThread));
+      yield* archive;
+      yield* archive;
+      assert.isTrue(harness.runtime.isThreadArchived?.(harness.providerThread));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   // regression: #33747 Codex refuses thread/resume until an unsubscribed thread finishes closing
   it.effect.each([
     { name: "waits for thread/closed after a closing error", closedFirst: false },
