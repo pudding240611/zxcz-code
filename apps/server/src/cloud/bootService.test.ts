@@ -2578,8 +2578,8 @@ process.disconnect();
 
         // 3. Deferred install survived login with primary loaded, and legacy bootout fails:
         //    rollback unloads primary before removing its plist and leaves legacy running alone.
-        control.failCommands = undefined;
-        control.loadOnFailedBootstrap = undefined;
+        delete control.failCommands;
+        delete control.loadOnFailedBootstrap;
         control.keepActiveOnFailedStop = false;
         yield* fs.remove(newUnitPath, { force: true });
         yield* fs.writeFileString(statePath, legacyState);
