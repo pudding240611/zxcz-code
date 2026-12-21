@@ -73,9 +73,11 @@ const BOOT_SERVICE_NAME = "t3code";
 export const BOOT_SERVICE_UNIT_FILE = "zxcz.service";
 export const LEGACY_BOOT_SERVICE_UNIT_FILE = "t3code.service";
 // `.service` suffix keeps the label distinct from the desktop app's bundle id
-// (com.t3tools.t3code), so launchd and TCC records never collide.
-export const BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
+// (de.zxcz.code), so launchd and TCC records never collide.
+export const BOOT_SERVICE_LAUNCHD_LABEL = "de.zxcz.code.service";
+export const LEGACY_BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
 export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+export const LEGACY_BOOT_SERVICE_PLIST_FILE = `${LEGACY_BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
@@ -325,8 +327,11 @@ const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: 
 const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
   path.join(localAppData, "t3code", BOOT_SERVICE_TASK_FILE);
 
-const launchdPlistPath = (path: Path.Path, homeDir: string) =>
-  path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
+const launchdPlistPath = (
+  path: Path.Path,
+  homeDir: string,
+  plistFile: string = BOOT_SERVICE_PLIST_FILE,
+) => path.join(homeDir, "Library", "LaunchAgents", plistFile);
 
 function systemdManager(input: {
   readonly path: Path.Path;
@@ -419,10 +424,12 @@ function launchdManager(input: {
   readonly homeDir: string;
   readonly uid: number;
   readonly environmentPath: string;
+  readonly label?: string;
 }): BootServiceManager {
-  const unitPath = launchdPlistPath(input.path, input.homeDir);
+  const label = input.label ?? BOOT_SERVICE_LAUNCHD_LABEL;
+  const unitPath = launchdPlistPath(input.path, input.homeDir, `${label}.plist`);
   const domainTarget = `gui/${input.uid}`;
-  const serviceTarget = `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
+  const serviceTarget = `${domainTarget}/${label}`;
   // Unloaded jobs may reject bootout/enable. Bootstrap starts RunAtLoad/KeepAlive jobs; kickstart would restart them.
   return {
     kind: "launchd",
@@ -620,22 +627,30 @@ const readSystemdUnitDirectory = Effect.fn("cloud.boot_service.read_systemd_unit
   Effect.orElseSucceed(() => undefined),
 );
 
-/** Where this platform's service manager keeps the unit, whether or not one is installed. */
-export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* () {
+/** Where this platform's service manager keeps the unit (and any legacy unit), whether or not installed. */
+export const bootServiceUnitPaths = Effect.fn("cloud.boot_service.unit_paths")(function* () {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const homeDir = yield* HostProcess.HomeDirectory;
-  if (homeDir === "") return undefined;
-  if (platform === "darwin") return launchdPlistPath(path, homeDir);
+  if (homeDir === "") return [] as ReadonlyArray<string>;
+  if (platform === "darwin") {
+    return [
+      launchdPlistPath(path, homeDir, BOOT_SERVICE_PLIST_FILE),
+      launchdPlistPath(path, homeDir, LEGACY_BOOT_SERVICE_PLIST_FILE),
+    ];
+  }
   if (platform === "win32") {
     const localAppData = (yield* HostProcess.Environment).LOCALAPPDATA ?? "";
-    return localAppData === "" ? undefined : scheduledTaskPath(path, localAppData);
+    return localAppData === "" ? [] : [scheduledTaskPath(path, localAppData)];
   }
-  if (platform !== "linux") return undefined;
+  if (platform !== "linux") return [] as ReadonlyArray<string>;
   const unitDir =
     (yield* readSystemdUnitDirectory(yield* ProcessRunner.ProcessRunner)) ??
     defaultSystemdUnitDir(path, homeDir, (yield* HostProcess.Environment).XDG_CONFIG_HOME ?? "");
-  return path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+  return [
+    path.join(unitDir, BOOT_SERVICE_UNIT_FILE),
+    path.join(unitDir, LEGACY_BOOT_SERVICE_UNIT_FILE),
+  ];
 });
 
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(
@@ -1201,13 +1216,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
     Option.isSome(result) && result.value.code === 0;
-  const launchdJobLoaded = probe("launchctl", [
-    "print",
-    `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
-  ]).pipe(Effect.map(succeeded));
-  const readLaunchdProblems = Effect.fn("cloud.boot_service.read_launchd_problems")(function* () {
+  const launchdJobLoaded = (label: string = BOOT_SERVICE_LAUNCHD_LABEL) =>
+    probe("launchctl", ["print", `gui/${uid}/${label}`]).pipe(Effect.map(succeeded));
+  const readLaunchdProblems = Effect.fn("cloud.boot_service.read_launchd_problems")(function* (
+    label: string = BOOT_SERVICE_LAUNCHD_LABEL,
+  ) {
     const [loaded, disabled] = yield* Effect.all(
-      [launchdJobLoaded, probe("launchctl", ["print-disabled", `gui/${uid}`])],
+      [launchdJobLoaded(label), probe("launchctl", ["print-disabled", `gui/${uid}`])],
       { concurrency: "unbounded" },
     );
     const problems: BootServiceProblem[] = [];
@@ -1215,8 +1230,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Option.isSome(disabled) &&
       disabled.value.code === 0 &&
       // Older macOS versions print `true` instead of `disabled`.
-      (disabled.value.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => disabled`) ||
-        disabled.value.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => true`))
+      (disabled.value.stdout.includes(`"${label}" => disabled`) ||
+        disabled.value.stdout.includes(`"${label}" => true`))
     ) {
       problems.push("service-disabled");
     }
@@ -1376,6 +1391,53 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     }
   });
 
+  const legacyManagerFor = (manager: BootServiceManager | undefined) =>
+    manager?.kind === "systemd"
+      ? systemdManager({
+          path,
+          unitDir: path.dirname(manager.unitPath),
+          unitFile: LEGACY_BOOT_SERVICE_UNIT_FILE,
+        })
+      : manager?.kind === "launchd" && uid !== undefined
+        ? launchdManager({
+            path,
+            homeDir,
+            uid,
+            environmentPath,
+            label: LEGACY_BOOT_SERVICE_LAUNCHD_LABEL,
+          })
+        : undefined;
+
+  const readInstalledUnit = (targetUnitPath: string) =>
+    fs.readFile(targetUnitPath).pipe(Effect.map(decodeServiceUnit));
+
+  const cleanupLegacyUnit = Effect.fn("cloud.boot_service.cleanup_legacy_unit")(function* (
+    legacyManager: BootServiceManager,
+  ) {
+    if (legacyManager.kind === "systemd") {
+      yield* runSteps([
+        {
+          step: "disabling the legacy t3code.service unit",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "disable", LEGACY_BOOT_SERVICE_UNIT_FILE],
+          timeout: STOP_STEP_TIMEOUT,
+        },
+      ]).pipe(Effect.ignore);
+      yield* fs.remove(legacyManager.unitPath, { force: true }).pipe(Effect.ignore);
+      yield* runSteps([
+        {
+          step: "reloading systemd after removing legacy t3code.service",
+          optional: true,
+          command: "systemctl",
+          args: ["--user", "daemon-reload"],
+        },
+      ]).pipe(Effect.ignore);
+    } else if (legacyManager.kind === "launchd") {
+      yield* fs.remove(legacyManager.unitPath, { force: true }).pipe(Effect.ignore);
+    }
+  });
+
   const install = Effect.fn("cloud.boot_service.install")(function* (
     options?: BootServiceInstallOptions,
   ) {
@@ -1386,7 +1448,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     // The unit is per user. Rewriting one that serves another home moves the
     // service onto this home's data, which looks like every thread vanished.
     const refuseOtherBaseDir = Effect.gen(function* () {
-      const existingUnit = yield* readUnit().pipe(Effect.option);
+      const legacy = legacyManagerFor(manager);
+      const primaryUnit = yield* readUnit().pipe(Effect.option);
+      const existingUnit = Option.isSome(primaryUnit)
+        ? primaryUnit
+        : legacy === undefined
+          ? Option.none()
+          : yield* readInstalledUnit(legacy.unitPath).pipe(Effect.option);
       const installedBaseDir = Option.isSome(existingUnit)
         ? yield* otherBaseDirOf(existingUnit.value)
         : undefined;
@@ -1538,10 +1606,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-    const legacyUnitPath =
-      manager.kind === "systemd"
-        ? path.join(path.dirname(unitPath), LEGACY_BOOT_SERVICE_UNIT_FILE)
-        : undefined;
+    const legacyManager = legacyManagerFor(manager);
+    const legacyUnitPath = legacyManager?.unitPath;
     const legacyUnitContents =
       legacyUnitPath === undefined
         ? undefined
@@ -1601,20 +1667,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     }
     if (
       legacyInstalledForThisHome &&
-      legacyUnitPath !== undefined &&
+      legacyManager !== undefined &&
       start &&
       handoff === undefined
     ) {
       yield* checkLedger();
-      yield* stopForRestart([
-        {
-          step: "stopping the legacy t3code.service unit",
-          optional: true,
-          command: "systemctl",
-          args: ["--user", "stop", LEGACY_BOOT_SERVICE_UNIT_FILE],
-          timeout: STOP_STEP_TIMEOUT,
-        },
-      ]);
+      yield* stopForRestart(legacyManager.stop.map((step) => ({ ...step, optional: true })));
     }
 
     let legacyMigrationRollback:
@@ -1770,25 +1828,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             yield* handOffRestart(handoff);
           } else if (start) {
             yield* runSteps(manager.activate);
-            if (legacyInstalledForThisHome && legacyUnitPath !== undefined) {
-              yield* runSteps([
-                {
-                  step: "disabling the legacy t3code.service unit",
-                  optional: true,
-                  command: "systemctl",
-                  args: ["--user", "disable", LEGACY_BOOT_SERVICE_UNIT_FILE],
-                  timeout: STOP_STEP_TIMEOUT,
-                },
-              ]).pipe(Effect.ignore);
-              yield* fs.remove(legacyUnitPath, { force: true }).pipe(Effect.ignore);
-              yield* runSteps([
-                {
-                  step: "reloading systemd after removing legacy t3code.service",
-                  optional: true,
-                  command: "systemctl",
-                  args: ["--user", "daemon-reload"],
-                },
-              ]).pipe(Effect.ignore);
+            if (legacyInstalledForThisHome && legacyManager !== undefined) {
+              yield* cleanupLegacyUnit(legacyManager);
             }
             yield* withSelectionLock(
               statePath,
@@ -1844,6 +1885,12 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                     ),
                   ).pipe(Effect.ignore);
                 }
+                if (legacyManager !== undefined && manager.kind !== "systemd") {
+                  yield* runSteps(
+                    legacyManager.restart.map((step) => ({ ...step, optional: true })),
+                  ).pipe(Effect.ignore);
+                  return;
+                }
                 yield* runSteps([
                   {
                     step: "reloading systemd after failed migration",
@@ -1871,40 +1918,32 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return handoff !== undefined ? { ...installedPlan, handedOff: true } : installedPlan;
   });
 
-  const legacySystemdManager =
-    detectedManager?.kind === "systemd"
-      ? systemdManager({
-          path,
-          unitDir: path.dirname(unitPath),
-          unitFile: LEGACY_BOOT_SERVICE_UNIT_FILE,
-        })
-      : undefined;
-
   const resolveInstalledUnit = Effect.gen(function* () {
+    const legacyManager = legacyManagerFor(detectedManager);
     if (yield* fs.exists(unitPath)) {
       return {
         unitPath,
         unitFile: BOOT_SERVICE_UNIT_FILE,
+        launchdLabel: BOOT_SERVICE_LAUNCHD_LABEL,
         manager: detectedManager,
         isLegacy: false,
       } as const;
     }
-    if (legacySystemdManager !== undefined && (yield* fs.exists(legacySystemdManager.unitPath))) {
+    if (legacyManager !== undefined && (yield* fs.exists(legacyManager.unitPath))) {
       return {
-        unitPath: legacySystemdManager.unitPath,
+        unitPath: legacyManager.unitPath,
         unitFile: LEGACY_BOOT_SERVICE_UNIT_FILE,
-        manager: legacySystemdManager,
+        launchdLabel: LEGACY_BOOT_SERVICE_LAUNCHD_LABEL,
+        manager: legacyManager,
         isLegacy: true,
       } as const;
     }
     return undefined;
   });
 
-  const readInstalledUnit = (targetUnitPath: string) =>
-    fs.readFile(targetUnitPath).pipe(Effect.map(decodeServiceUnit));
-
   const restart: BootService["Service"]["restart"] = Effect.gen(function* () {
     const defaultManager = yield* requireManager;
+    const legacyManager = legacyManagerFor(defaultManager);
     const installedUnit = yield* resolveInstalledUnit;
     if (installedUnit === undefined) return "skipped" as const;
     const manager = installedUnit.manager ?? defaultManager;
@@ -1915,8 +1954,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       return "skipped" as const;
     }
     const legacyPendingCleanup =
-      !installedUnit.isLegacy && legacySystemdManager !== undefined
-        ? yield* readInstalledUnit(legacySystemdManager.unitPath).pipe(
+      !installedUnit.isLegacy && legacyManager !== undefined
+        ? yield* readInstalledUnit(legacyManager.unitPath).pipe(
             Effect.flatMap((contents) => {
               const legacyBaseDir = bootServiceBaseDirOf(contents);
               return legacyBaseDir === undefined
@@ -1955,40 +1994,15 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
     }
-    if (legacyPendingCleanup && legacySystemdManager !== undefined) {
-      yield* stopForRestart([
-        {
-          step: "stopping the legacy t3code.service unit",
-          optional: true,
-          command: "systemctl",
-          args: ["--user", "stop", LEGACY_BOOT_SERVICE_UNIT_FILE],
-          timeout: STOP_STEP_TIMEOUT,
-        },
-      ]);
+    if (legacyPendingCleanup && legacyManager !== undefined) {
+      yield* stopForRestart(legacyManager.stop.map((step) => ({ ...step, optional: true })));
     }
     yield* stopForRestart(manager.stop);
     yield* runSteps(manager.activate).pipe(
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
     );
-    if (legacyPendingCleanup && legacySystemdManager !== undefined) {
-      yield* runSteps([
-        {
-          step: "disabling the legacy t3code.service unit",
-          optional: true,
-          command: "systemctl",
-          args: ["--user", "disable", LEGACY_BOOT_SERVICE_UNIT_FILE],
-          timeout: STOP_STEP_TIMEOUT,
-        },
-      ]).pipe(Effect.ignore);
-      yield* fs.remove(legacySystemdManager.unitPath, { force: true }).pipe(Effect.ignore);
-      yield* runSteps([
-        {
-          step: "reloading systemd after removing legacy t3code.service",
-          optional: true,
-          command: "systemctl",
-          args: ["--user", "daemon-reload"],
-        },
-      ]).pipe(Effect.ignore);
+    if (legacyPendingCleanup && legacyManager !== undefined) {
+      yield* cleanupLegacyUnit(legacyManager);
     }
     yield* fs.remove(restartPendingPath, { force: true });
     return "restarted" as const;
@@ -2034,7 +2048,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               (problems) =>
                 !problems.includes("service-disabled") || !problems.includes("service-stopped"),
             )
-          : yield* launchdJobLoaded;
+          : yield* launchdJobLoaded(installedUnit.launchdLabel);
     return yield* Effect.acquireUseRelease(
       // Require every stop before repair when restoring, so the server releases the database.
       // Otherwise stops are best-effort; launchd rejects bootout of an unloaded job.
@@ -2054,13 +2068,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
 
   const uninstall: BootService["Service"]["uninstall"] = Effect.gen(function* () {
     const manager = yield* requireManager;
+    const legacyManager = legacyManagerFor(manager);
     const hasPrimary = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
     const hasLegacy =
-      legacySystemdManager !== undefined &&
+      legacyManager !== undefined &&
       (yield* fs
-        .exists(legacySystemdManager.unitPath)
+        .exists(legacyManager.unitPath)
         .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause }))));
     if (!hasPrimary && !hasLegacy) return false;
     if (hasPrimary) {
@@ -2069,10 +2084,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         .remove(unitPath)
         .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
     }
-    if (hasLegacy && legacySystemdManager !== undefined) {
+    if (hasLegacy && legacyManager !== undefined) {
       const legacyBelongsHere = !hasPrimary
         ? true
-        : yield* readInstalledUnit(legacySystemdManager.unitPath).pipe(
+        : yield* readInstalledUnit(legacyManager.unitPath).pipe(
             Effect.flatMap((contents) => {
               const legacyBaseDir = bootServiceBaseDirOf(contents);
               return legacyBaseDir === undefined
@@ -2082,9 +2097,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             Effect.orElseSucceed(() => false),
           );
       if (legacyBelongsHere) {
-        yield* runSteps(legacySystemdManager.deactivate);
+        yield* runSteps(legacyManager.deactivate);
         yield* fs
-          .remove(legacySystemdManager.unitPath)
+          .remove(legacyManager.unitPath)
           .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
       }
     }
@@ -2139,7 +2154,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         ? [...(yield* readSystemdProblems(true, installedUnit.unitFile))]
         : manager.kind === "schtasks"
           ? [...(yield* readSchtasksProblems(Option.some(unit)))]
-          : [...(yield* readLaunchdProblems())];
+          : [...(yield* readLaunchdProblems(installedUnit.launchdLabel))];
     if (yield* fs.exists(restartPendingPath)) problems.push("restart-pending");
     return {
       supported: true,

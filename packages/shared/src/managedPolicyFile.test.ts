@@ -10,6 +10,7 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
 
 import {
+  LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
   readManagedPolicy,
@@ -24,6 +25,7 @@ const policy = JSON.stringify({ schemaVersion: 1, organization: "Example Corp" }
 
 /** What a command prints and exits with. */
 type Result = { readonly stdout: string; readonly exitCode: number };
+type CommandReply = Result | ((args: ReadonlyArray<string>) => Result);
 
 /** Keys below the policy key ("" for the key itself), or the error every read fails with. */
 type RegistryAnswer = Readonly<Record<string, RegistryKey>> | WindowsRegistryError;
@@ -33,7 +35,7 @@ const POLICY_SUBKEY = WINDOWS_POLICY_KEY.slice("HKLM\\".length);
 /** Files that exist, what a command prints and exits with by command name, and the registry. */
 const machine = (
   files: Readonly<Record<string, string>>,
-  commands: Readonly<Record<string, Result>>,
+  commands: Readonly<Record<string, CommandReply>>,
   registry: RegistryAnswer,
 ) =>
   Layer.mergeAll(
@@ -53,8 +55,17 @@ const machine = (
     Layer.succeed(
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make((command) => {
-        const { command: name } = command as unknown as { readonly command: string };
-        const result = commands[name] ?? { stdout: "", exitCode: 127 };
+        const { command: name, args } = command as unknown as {
+          readonly command: string;
+          readonly args: ReadonlyArray<string>;
+        };
+        const reply = commands[name];
+        const result =
+          reply === undefined
+            ? { stdout: "", exitCode: 127 }
+            : typeof reply === "function"
+              ? reply(args)
+              : reply;
         return Effect.succeed(
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(1),
@@ -174,6 +185,65 @@ describe("readManagedPolicy", () => {
         "cannot be read",
       );
     }),
+  );
+
+  it.effect(
+    "reads legacy macOS managed preferences and prefers de.zxcz.code.plist when both exist",
+    () =>
+      Effect.gen(function* () {
+        assert.equal(
+          MACOS_MANAGED_PREFERENCES_PATH,
+          "/Library/Managed Preferences/de.zxcz.code.plist",
+        );
+        assert.equal(
+          LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
+          "/Library/Managed Preferences/com.t3tools.t3code.plist",
+        );
+        const newPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
+        const legacyPolicy = JSON.stringify({ schemaVersion: 1, organization: "Legacy Corp" });
+        const plutilByPath = {
+          "/usr/bin/plutil": (args: ReadonlyArray<string>) => {
+            const target = args.at(-1);
+            return target === MACOS_MANAGED_PREFERENCES_PATH
+              ? { stdout: newPolicy, exitCode: 0 }
+              : target === LEGACY_MACOS_MANAGED_PREFERENCES_PATH
+                ? { stdout: legacyPolicy, exitCode: 0 }
+                : { stdout: "", exitCode: 1 };
+          },
+        };
+        const readFull = (files: Readonly<Record<string, string>>) =>
+          readManagedPolicy("darwin").pipe(Effect.provide(machine(files, plutilByPath, {})));
+
+        const legacyOnly = yield* readFull({
+          [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
+        });
+        assert.deepStrictEqual(legacyOnly, {
+          source: LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
+          document: { schemaVersion: 1, organization: "Legacy Corp" },
+        });
+
+        const both = yield* readFull({
+          [MACOS_MANAGED_PREFERENCES_PATH]: "<new binary plist>",
+          [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
+        });
+        assert.deepStrictEqual(both, {
+          source: MACOS_MANAGED_PREFERENCES_PATH,
+          document: { schemaVersion: 1, organization: "New Corp" },
+        });
+
+        // A legacy profile beside a policy file still refuses rather than merging.
+        assert.include(
+          yield* read(
+            "darwin",
+            {
+              [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
+              [managedPolicyPath("darwin")]: policy,
+            },
+            plutilByPath,
+          ),
+          "deploy the policy one way",
+        );
+      }),
   );
 
   it.effect(

@@ -41,7 +41,7 @@ T3CODE_HOST=127.0.0.1
 ## Platform support
 
 - **Linux**: Requires systemd user services with lingering enabled so zxcz Code starts at boot and survives logout.
-- **macOS**: Starts at login, stops at logout. Keep the Mac logged in and awake for unattended access. If agents can't read Desktop/Documents/Downloads, grant Full Disk Access to the executable listed in `~/Library/LaunchAgents/com.t3tools.t3code.service.plist`.
+- **macOS**: Starts at login, stops at logout. Keep the Mac logged in and awake for unattended access. If agents can't read Desktop/Documents/Downloads, grant Full Disk Access to the executable listed in `~/Library/LaunchAgents/de.zxcz.code.service.plist`.
 - **Windows**: Runs windowless via Task Scheduler (`t3code-<domain>-<user>`) while signed in and auto-restarts on exit. Lock the screen instead of signing out for unattended access.
 
 > Note: Signing out of T3 Connect does not stop or uninstall the background service.

@@ -375,7 +375,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                   : input.command === "loginctl" && input.args[0] === "show-user"
                     ? `${control.linger ?? ""}\n`
                     : input.command === "launchctl" && input.args[0] === "print-disabled"
-                      ? `disabled services = {\n\t"${BootService.BOOT_SERVICE_LAUNCHD_LABEL}" => ${control.enabled ? "enabled" : "disabled"}\n}\n`
+                      ? `disabled services = {\n\t"${BootService.BOOT_SERVICE_LAUNCHD_LABEL}" => ${control.enabled ? "enabled" : "disabled"}\n\t"${BootService.LEGACY_BOOT_SERVICE_LAUNCHD_LABEL}" => ${control.enabled ? "enabled" : "disabled"}\n}\n`
                       : input.args[1] === "is-enabled"
                         ? control.enabled
                           ? "enabled\n"
@@ -1096,7 +1096,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
                 "systemctl --user restart zxcz.service",
               ]
             : [
-                "launchctl bootout --wait gui/501/com.t3tools.t3code.service",
+                "launchctl bootout --wait gui/501/de.zxcz.code.service",
                 `launchctl bootstrap gui/501 ${plan.unitPath}`,
               ],
         );
@@ -1701,9 +1701,7 @@ process.disconnect();
       const plan = yield* service.install();
 
       expect(
-        plan.unitPath.endsWith(
-          path.join("Library", "LaunchAgents", "com.t3tools.t3code.service.plist"),
-        ),
+        plan.unitPath.endsWith(path.join("Library", "LaunchAgents", "de.zxcz.code.service.plist")),
       ).toBe(true);
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
         `    <key>PATH</key>\n    <string>${macInstallerPath}:/usr/local/bin:/usr/sbin:/sbin</string>`,
@@ -1736,7 +1734,7 @@ process.disconnect();
       expect((yield* service.status).installed).toBe(false);
       expect(commands.some((command) => command.startsWith("systemctl "))).toBe(false);
       // launchd can take 90s to bootout; the runner's 60s default could let bootstrap race it.
-      expect(timeouts.get("launchctl bootout --wait gui/501/com.t3tools.t3code.service")).toEqual(
+      expect(timeouts.get("launchctl bootout --wait gui/501/de.zxcz.code.service")).toEqual(
         Duration.seconds(120),
       );
     }),
@@ -1961,7 +1959,7 @@ process.disconnect();
     Effect.gen(function* () {
       const { service, control } = yield* makeHarness("darwin");
       yield* service.install();
-      control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t3code.service";
+      control.failCommand = "launchctl bootout --wait gui/501/de.zxcz.code.service";
 
       yield* service.install();
       expect((yield* service.status).current).toBe(true);
@@ -2140,6 +2138,166 @@ process.disconnect();
       expect(yield* service.uninstall).toBe(true);
       expect(yield* fs.exists(legacyUnitPath)).toBe(false);
       expect(commands).toContain("systemctl --user disable --now t3code.service");
+      expect((yield* service.status).installed).toBe(false);
+    }),
+  );
+
+  const legacyLaunchdPlist = (program: string, baseDir: string, installBinDir?: string) =>
+    [
+      `<plist version="1.0"><dict>`,
+      `<key>Label</key><string>com.t3tools.t3code.service</string>`,
+      `<key>ProgramArguments</key><array><string>${program}</string><string>__service-launcher</string></array>`,
+      `<key>EnvironmentVariables</key><dict>`,
+      `<key>T3CODE_HOME</key><string>${baseDir}</string>`,
+      ...(installBinDir === undefined
+        ? []
+        : [`<key>T3CODE_INSTALL_BIN_DIR</key><string>${installBinDir}</string>`]),
+      `<key>T3_BOOT_SERVICE_UNIT</key><string>com.t3tools.t3code.service.plist</string>`,
+      `</dict></dict></plist>`,
+    ].join("\n");
+
+  it.effect(
+    "migrates a legacy com.t3tools.t3code.service launch agent for the same home to de.zxcz.code.service and restores it on failure",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, statePath, commands, control } =
+          yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const agentsDir = path.join(home, "Library", "LaunchAgents");
+        const legacyUnitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+        const newUnitPath = path.join(agentsDir, "de.zxcz.code.service.plist");
+        const legacyVersionDir = path.join(baseDir, "runtime", "versions", "1.2.2");
+        yield* fs.makeDirectory(legacyVersionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(legacyVersionDir, "t3"), "#!/bin/sh\n");
+        yield* fs.writeFileString(path.join(legacyVersionDir, ".install-complete"), "1.2.2\n");
+        const quarantine = {
+          "1.2.1": {
+            firstFailedAt: 1,
+            lastFailedAt: 1,
+            updateId: "u1",
+            reason: "candidate-exited" as const,
+          },
+        };
+        const ledgerPath = path.join(path.dirname(statePath), SERVICE_LEDGER_MARKER);
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.2",
+            launcherVersion: "1.2.2",
+            quarantine,
+          }),
+        );
+        const legacyState = yield* fs.readFileString(statePath);
+        const legacyLedger = yield* fs.readFileString(ledgerPath);
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          legacyLaunchdPlist(path.join(legacyVersionDir, "t3"), baseDir, "/custom/legacy/bin"),
+        );
+
+        // Legacy-only macOS installs remain visible to status (as non-current) and withStopped.
+        expect(yield* service.status).toMatchObject({
+          installed: true,
+          current: false,
+          unitPath: legacyUnitPath,
+          installedVersion: "1.2.2",
+          launcherVersion: "1.2.2",
+        });
+        commands.length = 0;
+        yield* service.withStopped(Effect.sync(() => commands.push("repair")));
+        expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
+        expect(commands).toContain(`launchctl bootstrap gui/501 ${legacyUnitPath}`);
+
+        // If bootstrapping de.zxcz.code.service fails twice, state, ledger, restart-pending, and plist roll back.
+        control.failCommand = `launchctl bootstrap gui/501 ${newUnitPath}`;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          commands.length = 0;
+          const failed = yield* service.install().pipe(Effect.flip);
+          expect(failed._tag).toBe("BootServiceCommandError");
+          expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+          expect(yield* fs.exists(newUnitPath)).toBe(false);
+          expect(yield* fs.readFileString(statePath)).toBe(legacyState);
+          expect(yield* fs.readFileString(ledgerPath)).toBe(legacyLedger);
+          expect(
+            yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
+          ).toBe(false);
+          expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
+          expect(commands).toContain(`launchctl bootstrap gui/501 ${legacyUnitPath}`);
+        }
+
+        // Once activation succeeds, de.zxcz.code.service replaces com.t3tools.t3code.service without double-launching.
+        control.failCommand = undefined;
+        commands.length = 0;
+        const plan = yield* service.install();
+        expect(plan.unitPath).toBe(newUnitPath);
+        expect(plan.installBinDir).toBe("/custom/legacy/bin");
+        expect(plan.program[0]).toContain("/1.2.3/zxcz");
+        expect(parseServiceState(yield* fs.readFileString(statePath))).toMatchObject({
+          activeVersion: "1.2.3",
+          launcherVersion: "1.2.3",
+          quarantine,
+        });
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        const newPlist = yield* fs.readFileString(newUnitPath);
+        expect(newPlist).toContain("<string>de.zxcz.code.service</string>");
+        expect(newPlist).toContain("<string>de.zxcz.code.service.plist</string>");
+        const legacyBootoutIndex = commands.indexOf(
+          "launchctl bootout --wait gui/501/com.t3tools.t3code.service",
+        );
+        const newBootstrapIndex = commands.indexOf(`launchctl bootstrap gui/501 ${newUnitPath}`);
+        expect(legacyBootoutIndex).toBeGreaterThanOrEqual(0);
+        expect(newBootstrapIndex).toBeGreaterThan(legacyBootoutIndex);
+        expect(yield* service.status).toMatchObject({
+          installed: true,
+          current: true,
+          unitPath: newUnitPath,
+        });
+      }),
+  );
+
+  it.effect(
+    "cleans up legacy com.t3tools.t3code.service when restarting after a deferred migration",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("darwin");
+        const path = yield* Path.Path;
+        const agentsDir = path.join(home, "Library", "LaunchAgents");
+        const legacyUnitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+        const newUnitPath = path.join(agentsDir, "de.zxcz.code.service.plist");
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          legacyLaunchdPlist(path.join(baseDir, "runtime", "versions", "1.2.2", "t3"), baseDir),
+        );
+
+        yield* service.install({ start: false });
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(yield* fs.exists(newUnitPath)).toBe(true);
+
+        commands.length = 0;
+        expect(yield* service.restart).toBe("restarted");
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
+        expect(commands).toContain(`launchctl bootstrap gui/501 ${newUnitPath}`);
+      }),
+  );
+
+  it.effect("uninstalls a legacy-only com.t3tools.t3code.service launch agent cleanly", () =>
+    Effect.gen(function* () {
+      const { service, fs, home, baseDir, commands } = yield* makeHarness("darwin");
+      const path = yield* Path.Path;
+      const agentsDir = path.join(home, "Library", "LaunchAgents");
+      const legacyUnitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+      yield* fs.makeDirectory(agentsDir, { recursive: true });
+      yield* fs.writeFileString(
+        legacyUnitPath,
+        legacyLaunchdPlist(path.join(baseDir, "runtime", "versions", "1.2.2", "t3"), baseDir),
+      );
+
+      expect(yield* service.uninstall).toBe(true);
+      expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+      expect(commands).toContain("launchctl bootout --wait gui/501/com.t3tools.t3code.service");
       expect((yield* service.status).installed).toBe(false);
     }),
   );

@@ -66,6 +66,9 @@ describe("probeResourceBudget", () => {
   );
 
   it.effect.each([
+    "app-zxcz.slice/app-zxcz-agents.slice/zxcz-codex-123.scope",
+    "app-zxcz-agents-123.slice/zxcz-codex-123.scope",
+    "zxcz-codex-123.scope",
     "app-t3code.slice/app-t3code-agents.slice/t3code-codex-123.scope",
     "app-t3code-agents-123.slice/t3code-codex-123.scope",
     "t3code-codex-123.scope",

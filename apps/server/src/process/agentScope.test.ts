@@ -28,8 +28,8 @@ vi.mock("node:os", async (importOriginal) => ({
   availableParallelism: () => 4,
 }));
 const userSlice = "/user.slice/user-1000.slice";
-const cgroupPath = `${userSlice}/user@1000.service/app.slice/t3code.service`;
-const agentSlice = "app-t3code-agents.slice";
+const cgroupPath = `${userSlice}/user@1000.service/app.slice/zxcz.service`;
+const agentSlice = "app-zxcz-agents.slice";
 const memoryMaxBytes = 12 * GiB - Math.floor(12 * GiB * 0.22);
 const memoryHighBytes = Math.floor(memoryMaxBytes * 0.85);
 const defaultProperties = [
@@ -87,6 +87,7 @@ const withFakeSystemd = <A, E>(
     oomPolicy = true,
     stopFails = false,
     leftovers = false,
+    legacyLeftovers = false,
     liveOwner = false,
     noBinSh = false,
     noScopes = false,
@@ -95,6 +96,7 @@ const withFakeSystemd = <A, E>(
     readonly oomPolicy?: boolean;
     readonly stopFails?: boolean;
     readonly leftovers?: boolean;
+    readonly legacyLeftovers?: boolean;
     readonly liveOwner?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
@@ -167,6 +169,12 @@ const withFakeSystemd = <A, E>(
     const { stateDir } = yield* ServerConfig.ServerConfig;
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
+    }
+    if (legacyLeftovers) {
+      units.set(ownedAgentSlice(stateDir).replace(/^app-zxcz-/, "app-t3code-"), {
+        activeState: "active",
+        result: "success",
+      });
     }
     const scope = yield* make.pipe(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
@@ -441,7 +449,7 @@ describe("AgentScope service", () => {
             "--user",
             "set-property",
             "--runtime",
-            "app-t3code.slice",
+            "app-zxcz.slice",
             "CPUWeight=10",
             "IOWeight=10",
             "TasksMax=25%",
@@ -603,10 +611,22 @@ describe("AgentScope service", () => {
             name: "terminal",
             survivesRestart: true,
           });
-          expect(sliceOf(terminal)).toBe("app-t3code-agents.slice");
+          expect(sliceOf(terminal)).toBe("app-zxcz-agents.slice");
           expect(stopsOf(calls)).toHaveLength(1);
         }),
       { leftovers: true },
+    ),
+  );
+
+  it.effect("stops leftover agents from a legacy app-t3code-agents slice on upgrade", () =>
+    withFakeSystemd(
+      ({ calls, stateDir }) =>
+        Effect.sync(() => {
+          const legacySlice = ownedAgentSlice(stateDir).replace(/^app-zxcz-/, "app-t3code-");
+          expect(ownedAgentSlice(stateDir)).toMatch(/^app-zxcz-agents-[0-9a-f]{12}\.slice$/);
+          expect(stopsOf(calls)).toEqual([["--user", "stop", legacySlice]]);
+        }),
+      { legacyLeftovers: true },
     ),
   );
 
@@ -623,6 +643,7 @@ describe("AgentScope service", () => {
         const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
         const unit = unitOf(agent);
         expect(agent.unit).toBe(unit);
+        expect(unit).toMatch(/^zxcz-t-[0-9a-f-]+\.scope$/);
 
         yield* scope.stop("session-2.scope");
         expect(calls.some((args) => args.includes("session-2.scope"))).toBe(false);
@@ -638,6 +659,14 @@ describe("AgentScope service", () => {
         yield* scope.stop(unit);
         expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", unit]]);
         expect(yield* scope.oomKilled("a")).toBe(false);
+
+        const legacyUnit = "t3code-codex-legacy12.scope";
+        exitedAgent(units, cgroupRoot, legacyUnit, { populated: true, oomKills: 0 });
+        yield* scope.stop(legacyUnit);
+        expect(stopsOf(calls)).toEqual([
+          ["--user", "stop", "--no-block", unit],
+          ["--user", "stop", "--no-block", legacyUnit],
+        ]);
       }),
     ),
   );
