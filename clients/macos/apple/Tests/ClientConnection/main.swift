@@ -244,8 +244,20 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         result.number = UInt64(reserved.count)
         return result
     }
+    var recordedHistoryPages: [(env: String, threadId: String, cursor: String, secondary: Bool)] = []
+    var historyPageGate: Gate?
+    var historyPageError: Error?
+
     override func openPreparedThread(`open`: PreparedThreadOpen) throws {
         if (open as? Open)?.thread == "slow" { slowOpen.hold() }
+    }
+    override func loadOlderThreadHistory(environmentId: String, threadId: String, cursor: String, secondary: Bool) throws -> Bool {
+        recordsLock.withLock {
+            recordedHistoryPages.append((environmentId, threadId, cursor, secondary))
+        }
+        if let gate = historyPageGate { gate.hold() }
+        if let err = historyPageError { throw err }
+        return true
     }
     override func prepareApproval(environmentId: String, threadId: String, requestId: String, decision: String,
                                   feedback: String?) throws -> PreparedThreadAction {
@@ -2459,6 +2471,28 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
     await drainObserver()
     precondition(store.primaryError == nil, "Transient NotConnected primaryError must auto-clear once connection is live")
+
+    // Regression 5 (#262: loadOlderHistory deduplicates in-flight cursor requests and forwards pane & cursor):
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 6,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [],
+        hasMoreHistory: true, historyCursor: "cursor-page-1"
+    ))
+    await drainObserver()
+    let histGate = Gate()
+    core.historyPageGate = histGate
+    let histTask = store.loadOlderHistory(secondary: false)!
+    await histGate.waitUntilStarted()
+    precondition(store.isLoadingOlderHistory, "isLoadingOlderHistory must be true while page request is in flight")
+    precondition(store.loadOlderHistory(secondary: false) == nil, "duplicate in-flight cursor request must be deduplicated")
+    core.historyPageGate = nil
+    histGate.finish()
+    await histTask.value
+    precondition(!store.isLoadingOlderHistory && store.olderHistoryError == nil)
+    precondition(core.recordedHistoryPages.count == 1)
+    precondition(core.recordedHistoryPages[0] == (env: "A", threadId: "t2", cursor: "cursor-page-1", secondary: false))
 }
 
 try await check()

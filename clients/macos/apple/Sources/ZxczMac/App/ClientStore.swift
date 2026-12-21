@@ -230,6 +230,12 @@ final class ClientStore {
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var primaryError: String?
     private(set) var secondaryError: String?
+    private(set) var isLoadingOlderHistory = false
+    private(set) var isLoadingOlderSecondaryHistory = false
+    private(set) var olderHistoryError: String?
+    private(set) var olderSecondaryHistoryError: String?
+    private var inFlightOlderHistoryKey: String?
+    private var inFlightSecondaryOlderHistoryKey: String?
     private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
     private struct PendingModelSwitch: Equatable {
         let id: UUID
@@ -853,6 +859,9 @@ final class ClientStore {
                 self.activeThread = nil
                 self.activeThreadRows.clear()
                 self.diff.reset()
+                self.isLoadingOlderHistory = false
+                self.olderHistoryError = nil
+                self.inFlightOlderHistoryKey = nil
                 self.primaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
                 let core = self.core
                 let result = await Self.background {
@@ -970,6 +979,9 @@ final class ClientStore {
                 }
                 self.secondaryAttachments.open(self.secondaryComposer.visit)
                 self.secondaryDiffState.reset()
+                self.isLoadingOlderSecondaryHistory = false
+                self.olderSecondaryHistoryError = nil
+                self.inFlightSecondaryOlderHistoryKey = nil
                 self.secondaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
                 let core = self.core
                 let result = await Self.background { try core.openPreparedThread(open: open) }
@@ -990,6 +1002,54 @@ final class ClientStore {
             return activeProfile?.environmentId == environment
         }
         return false
+    }
+
+    @discardableResult
+    func loadOlderHistory(secondary: Bool = false) -> Task<Void, Never>? {
+        guard let environment = activeProfile?.environmentId else { return nil }
+        let thread = secondary ? secondaryThread : activeThread
+        guard let thread,
+              thread.hasMoreHistory,
+              let cursor = thread.historyCursor,
+              !cursor.isEmpty else { return nil }
+        let key = "\(environment):\(thread.threadId):\(cursor)"
+        if secondary {
+            guard inFlightSecondaryOlderHistoryKey != key else { return nil }
+            inFlightSecondaryOlderHistoryKey = key
+            isLoadingOlderSecondaryHistory = true
+            olderSecondaryHistoryError = nil
+        } else {
+            guard inFlightOlderHistoryKey != key else { return nil }
+            inFlightOlderHistoryKey = key
+            isLoadingOlderHistory = true
+            olderHistoryError = nil
+        }
+        let threadId = thread.threadId
+        let generation = connectionGeneration
+        return perform(on: generation, { [core] in
+            try core.loadOlderThreadHistory(
+                environmentId: environment,
+                threadId: threadId,
+                cursor: cursor,
+                secondary: secondary
+            )
+        }) { result in
+            if secondary {
+                guard self.inFlightSecondaryOlderHistoryKey == key else { return }
+                self.inFlightSecondaryOlderHistoryKey = nil
+                self.isLoadingOlderSecondaryHistory = false
+                if case .failure(let err) = result {
+                    self.olderSecondaryHistoryError = Self.friendlyError(err)
+                }
+            } else {
+                guard self.inFlightOlderHistoryKey == key else { return }
+                self.inFlightOlderHistoryKey = nil
+                self.isLoadingOlderHistory = false
+                if case .failure(let err) = result {
+                    self.olderHistoryError = Self.friendlyError(err)
+                }
+            }
+        }
     }
 
     func launchNewThread(

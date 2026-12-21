@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use t3_wire::{DomainEvent, ProjectedTurnItem, ThreadProjection, ThreadStreamItem};
+use t3_wire::{DomainEvent, ProjectedTurnItem, ThreadHistoryPage, ThreadProjection, ThreadStreamItem};
 
 use crate::shell::SyncStatus;
 use crate::telemetry::{TurnTelemetry, derive_turn_telemetry};
@@ -859,11 +859,38 @@ impl ThreadStore {
             } => {
                 let mut decoded: ThreadProjection = serde_json::from_str(projection.get())?;
                 restore_snapshot_bodies(&mut decoded);
+                let mut effective_history_cursor = history_cursor;
+                let mut effective_has_more_history = has_more_history;
+
+                // Preserve already-loaded older history pages across bounded reconnect snapshots
+                // when the new bounded window's leading visible row is already present after an
+                // older prefix in the cached/live projection.
+                if (effective_has_more_history || effective_history_cursor.is_some())
+                    && let Some(prev_proj) = self.projection.take()
+                    && let Some(first_new) = decoded.visible_turn_items.first()
+                {
+                    let first_key = (
+                        first_new.source_thread_id.as_str(),
+                        first_new.source_item_id.as_str(),
+                    );
+                    if let Some(prefix_len) = prev_proj.visible_turn_items.iter().position(|r| {
+                        (r.source_thread_id.as_str(), r.source_item_id.as_str()) == first_key
+                    }) && prefix_len > 0
+                    {
+                        let older_prefix = prev_proj.visible_turn_items[..prefix_len].to_vec();
+                        merge_older_history_into_projection(&mut decoded, &older_prefix);
+                        merge_older_subagents_into_projection(&mut decoded, &prev_proj.subagents);
+                        effective_history_cursor = self.history_cursor.clone();
+                        effective_has_more_history =
+                            self.has_more_history && effective_history_cursor.is_some();
+                    }
+                }
+
                 self.run_output_chars.rebuild(&decoded.visible_turn_items);
                 self.projection = Some(decoded);
                 self.last_sequence = Some(snapshot_sequence);
-                self.history_cursor = history_cursor;
-                self.has_more_history = has_more_history;
+                self.history_cursor = effective_history_cursor;
+                self.has_more_history = effective_has_more_history;
                 self.latest_local_turn_ordinal = latest_local_turn_ordinal;
                 let prev = self.status.clone();
                 self.status = if self.awaiting_completion {
@@ -946,6 +973,28 @@ impl ThreadStore {
                 unknown_event_count: 1,
             }),
         }
+    }
+
+    /// Merges an older transcript history page fetched via `GET /api/orchestration/threads/:id/history`.
+    /// Returns `false` if the thread cursor moved (e.g. due to a newer snapshot) since the request started.
+    pub fn apply_history_page(&mut self, request_cursor: &str, page: ThreadHistoryPage) -> bool {
+        if self.history_cursor.as_deref() != Some(request_cursor) {
+            return false;
+        }
+        let Some(proj) = self.projection.as_mut() else {
+            return false;
+        };
+        merge_older_history_into_projection(proj, &page.items);
+        merge_older_subagents_into_projection(proj, &page.subagents);
+        self.run_output_chars.rebuild(&proj.visible_turn_items);
+        self.history_cursor = if page.has_more_history {
+            page.next_cursor
+        } else {
+            None
+        };
+        self.has_more_history = page.has_more_history && self.history_cursor.is_some();
+        self.delta_tracker.mark_full_snapshot();
+        true
     }
 
     pub fn take_snapshot_view(&mut self) -> ThreadDetailViewModel {
@@ -3948,4 +3997,261 @@ mod tests {
             Some("__subagent__:codex|child-1|running")
         );
     }
+
+    #[test]
+    fn apply_history_page_prepends_older_items_subagents_and_survives_reconnect() {
+        let mut store = ThreadStore::new("t-hist");
+        let make_row = |pos: usize, id: &str, run_id: &str, ordinal: i64, text: &str| {
+            json!({
+                "position": pos,
+                "visibility": "local",
+                "sourceThreadId": "t-hist",
+                "sourceItemId": id,
+                "item": {
+                    "id": id,
+                    "threadId": "t-hist",
+                    "type": "assistant_message",
+                    "runId": run_id,
+                    "ordinal": ordinal,
+                    "status": "completed",
+                    "text": text
+                }
+            })
+        };
+        let initial_proj = json!({
+            "thread": { "id": "t-hist", "title": "Long Thread" },
+            "runs": [
+                { "id": "r-rolled", "status": "rolled_back" },
+                { "id": "r-1", "status": "completed" },
+                { "id": "r-2", "status": "completed" }
+            ],
+            "subagents": [
+                { "id": "sub-new", "title": "Recent Worker", "driver": "codex", "status": "completed" }
+            ],
+            "turnItems": [
+                { "id": "item-3", "threadId": "t-hist", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "status": "completed", "text": "Recent 3" },
+                { "id": "item-4", "threadId": "t-hist", "type": "assistant_message", "runId": "r-2", "ordinal": 4, "status": "completed", "text": "Recent 4" }
+            ],
+            "visibleTurnItems": [
+                make_row(0, "item-3", "r-2", 3, "Recent 3"),
+                make_row(1, "item-4", "r-2", 4, "Recent 4")
+            ],
+            "updatedAt": "2026-12-21T00:00:02Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 10,
+                projection: serde_json::value::RawValue::from_string(initial_proj.to_string()).unwrap(),
+                history_cursor: Some("cur-1".into()),
+                has_more_history: true,
+                latest_local_turn_ordinal: Some(4),
+            })
+            .unwrap();
+
+        // Stale cursor must be ignored.
+        let stale_page: ThreadHistoryPage = serde_json::from_value(json!({
+            "snapshotSequence": 10,
+            "items": [make_row(0, "item-1", "r-1", 1, "Older 1")],
+            "nextCursor": null,
+            "hasMoreHistory": false,
+            "subagents": []
+        }))
+        .unwrap();
+        assert!(!store.apply_history_page("wrong-cursor", stale_page));
+        assert_eq!(store.history_cursor(), Some("cur-1"));
+
+        // Matching cursor prepends older items, drops rolled-back run rows, merges older subagents, and advances cursor.
+        let page1: ThreadHistoryPage = serde_json::from_value(json!({
+            "snapshotSequence": 10,
+            "items": [
+                make_row(0, "item-rolled", "r-rolled", 0, "Should skip"),
+                make_row(1, "item-1", "r-1", 1, "Older 1"),
+                make_row(2, "item-2", "r-1", 2, "Older 2")
+            ],
+            "nextCursor": "cur-2",
+            "hasMoreHistory": true,
+            "subagents": [
+                { "id": "sub-old", "title": "Older Worker", "driver": "codex", "status": "completed" },
+                { "id": "sub-new", "title": "Stale Copy", "driver": "codex", "status": "running" }
+            ]
+        }))
+        .unwrap();
+        assert!(store.apply_history_page("cur-1", page1));
+        assert_eq!(store.history_cursor(), Some("cur-2"));
+        assert!(store.has_more_history());
+        let view = store.take_snapshot_view();
+        let ids: Vec<&str> = view.rows.iter().map(|r| r.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["item-1", "item-2", "item-3", "item-4"]);
+        assert_eq!(view.subagents.len(), 2);
+        assert_eq!(view.subagents[0].id, "sub-old");
+        assert_eq!(view.subagents[1].status, "completed");
+
+        // Reconnect receiving a fresh bounded snapshot starting at item-3 must preserve cached older pages & cursor.
+        let reconnect_proj = json!({
+            "thread": { "id": "t-hist", "title": "Long Thread" },
+            "runs": [
+                { "id": "r-rolled", "status": "rolled_back" },
+                { "id": "r-1", "status": "completed" },
+                { "id": "r-2", "status": "completed" }
+            ],
+            "subagents": [
+                { "id": "sub-new", "title": "Recent Worker", "driver": "codex", "status": "completed" }
+            ],
+            "turnItems": [
+                { "id": "item-3", "threadId": "t-hist", "type": "assistant_message", "runId": "r-2", "ordinal": 3, "status": "completed", "text": "Recent 3" },
+                { "id": "item-4", "threadId": "t-hist", "type": "assistant_message", "runId": "r-2", "ordinal": 4, "status": "completed", "text": "Recent 4" },
+                { "id": "item-5", "threadId": "t-hist", "type": "assistant_message", "runId": "r-2", "ordinal": 5, "status": "completed", "text": "New 5" }
+            ],
+            "visibleTurnItems": [
+                make_row(0, "item-3", "r-2", 3, "Recent 3"),
+                make_row(1, "item-4", "r-2", 4, "Recent 4"),
+                make_row(2, "item-5", "r-2", 5, "New 5")
+            ],
+            "updatedAt": "2026-12-21T00:00:05Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 12,
+                projection: serde_json::value::RawValue::from_string(reconnect_proj.to_string()).unwrap(),
+                history_cursor: Some("cur-1".into()),
+                has_more_history: true,
+                latest_local_turn_ordinal: Some(5),
+            })
+            .unwrap();
+        let after_reconnect = store.take_snapshot_view();
+        let after_ids: Vec<&str> = after_reconnect.rows.iter().map(|r| r.item_id.as_str()).collect();
+        assert_eq!(after_ids, vec!["item-1", "item-2", "item-3", "item-4", "item-5"]);
+        assert_eq!(after_reconnect.history_cursor.as_deref(), Some("cur-2"));
+        assert!(after_reconnect.has_more_history);
+        assert_eq!(after_reconnect.subagents.len(), 2);
+    }
+}
+
+fn merge_older_history_into_projection(
+    projection: &mut ThreadProjection,
+    older_items: &[ProjectedTurnItem],
+) {
+    if older_items.is_empty() {
+        return;
+    }
+    let thread_id = str_field(&projection.thread, "id").unwrap_or("").to_string();
+    let rolled_back_runs: HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| str_field(run, "status") == Some("rolled_back"))
+        .filter_map(|run| str_field(run, "id"))
+        .collect();
+    let current_by_key: HashMap<(String, String), ProjectedTurnItem> = projection
+        .visible_turn_items
+        .iter()
+        .map(|row| ((row.source_thread_id.clone(), row.source_item_id.clone()), row.clone()))
+        .collect();
+    let mut turn_item_ids: HashSet<String> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| str_field(item, "id").map(ToString::to_string))
+        .collect();
+
+    let mut page_keys: HashSet<(String, String)> = HashSet::new();
+    let mut page: Vec<ProjectedTurnItem> = Vec::with_capacity(older_items.len());
+    let mut new_local_turn_items: Vec<Value> = Vec::new();
+    for page_row in older_items {
+        let key = (
+            page_row.source_thread_id.clone(),
+            page_row.source_item_id.clone(),
+        );
+        if page_keys.contains(&key) {
+            continue;
+        }
+        let is_local =
+            page_row.visibility == "local" || page_row.source_thread_id == thread_id;
+        let row = if let Some(existing) = current_by_key.get(&key) {
+            existing.clone()
+        } else {
+            if is_local
+                && let Some(run_id) = str_field(&page_row.item, "runId")
+                && rolled_back_runs.contains(run_id)
+            {
+                continue;
+            }
+            page_row.clone()
+        };
+        if is_local && turn_item_ids.insert(row.source_item_id.clone()) {
+            new_local_turn_items.push(row.item.clone());
+        }
+        page_keys.insert(key);
+        page.push(row);
+    }
+    if page.is_empty() {
+        return;
+    }
+
+    // Interleave page into current visible_turn_items (exact port of threadHistoryMerge.ts:interleavePage).
+    let current = &projection.visible_turn_items;
+    let current_index: HashMap<(String, String), usize> = current
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| ((row.source_thread_id.clone(), row.source_item_id.clone()), idx))
+        .collect();
+    let mut merged: Vec<ProjectedTurnItem> = Vec::with_capacity(current.len() + page.len());
+    let mut pending: Vec<ProjectedTurnItem> = Vec::new();
+    let mut next_idx = 0usize;
+    let emit_current_through = |end: usize,
+                                next: &mut usize,
+                                out: &mut Vec<ProjectedTurnItem>| {
+        while *next < end {
+            let row = &current[*next];
+            let key = (row.source_thread_id.clone(), row.source_item_id.clone());
+            if !page_keys.contains(&key) {
+                out.push(row.clone());
+            }
+            *next += 1;
+        }
+    };
+    for row in page {
+        let key = (row.source_thread_id.clone(), row.source_item_id.clone());
+        if let Some(&idx) = current_index.get(&key) {
+            emit_current_through(idx + 1, &mut next_idx, &mut merged);
+            merged.append(&mut pending);
+            merged.push(row);
+        } else {
+            pending.push(row);
+        }
+    }
+    merged.append(&mut pending);
+    emit_current_through(current.len(), &mut next_idx, &mut merged);
+    for (position, row) in merged.iter_mut().enumerate() {
+        row.position = position;
+    }
+    projection.visible_turn_items = merged;
+    if !new_local_turn_items.is_empty() {
+        new_local_turn_items.append(&mut projection.turn_items);
+        projection.turn_items = new_local_turn_items;
+    }
+}
+
+fn merge_older_subagents_into_projection(
+    projection: &mut ThreadProjection,
+    older_subagents: &[Value],
+) {
+    if older_subagents.is_empty() {
+        return;
+    }
+    let held: HashSet<String> = projection
+        .subagents
+        .iter()
+        .filter_map(|s| str_field(s, "id").map(ToString::to_string))
+        .collect();
+    let mut added: Vec<Value> = older_subagents
+        .iter()
+        .filter(|s| {
+            str_field(s, "id").is_some_and(|id| !held.contains(id))
+        })
+        .cloned()
+        .collect();
+    if added.is_empty() {
+        return;
+    }
+    added.append(&mut projection.subagents);
+    projection.subagents = added;
 }

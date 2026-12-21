@@ -141,6 +141,12 @@ enum ControlMsg {
         visit: ThreadVisit,
         target: Option<(String, Option<CachedThreadSeed>)>,
     },
+    LoadOlderHistory {
+        slot: usize,
+        thread_id: String,
+        cursor: String,
+        reply: oneshot::Sender<Result<bool, SyncError>>,
+    },
     CallRpc {
         deadline: Instant,
         method: String,
@@ -244,6 +250,26 @@ impl SupervisorHandle {
                 .map_err(|_| SyncError::Shutdown)?;
         }
         Ok(())
+    }
+
+    pub async fn load_older_history(
+        &self,
+        thread_id: String,
+        cursor: String,
+        secondary: bool,
+    ) -> Result<bool, SyncError> {
+        let (tx, rx) = oneshot::channel();
+        let slot = if secondary { SECONDARY } else { PRIMARY };
+        self.tx
+            .send(ControlMsg::LoadOlderHistory {
+                slot,
+                thread_id,
+                cursor,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| SyncError::Shutdown)?;
+        rx.await.map_err(|_| SyncError::Shutdown)?
     }
 
     pub async fn dispatch_command(&self, command: Value) -> Result<Value, SyncError> {
@@ -691,8 +717,11 @@ async fn run_supervisor(
 
                 // Run the active session until socket drop, reconnect request, or shutdown.
                 let session_started = Instant::now();
+                let auth_client = cached_auth.as_ref().expect("auth client initialized");
                 let outcome = run_connected_session(
                     &conn,
+                    auth_client,
+                    &creds,
                     &mut ctrl_rx,
                     &mut shutdown_rx,
                     &ev_tx,
@@ -749,6 +778,9 @@ async fn run_supervisor(
                                             Some(ControlMsg::ReconnectNow) => break,
                                             Some(ControlMsg::SelectThread { slot, visit, target }) => {
                                                 apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
+                                            }
+                                            Some(ControlMsg::LoadOlderHistory { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
                                             }
                                             Some(ControlMsg::CallRpc { reply, .. }) => {
                                                 let _ = reply.send(Err(SyncError::NotConnected));
@@ -815,6 +847,9 @@ async fn run_supervisor(
                                 Some(ControlMsg::SelectThread { slot, visit, target }) => {
                                     apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
                                 }
+                                Some(ControlMsg::LoadOlderHistory { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
                                 }
@@ -845,6 +880,9 @@ async fn wait_for_manual_retry_or_shutdown(
             ControlMsg::ReconnectNow => return false,
             ControlMsg::SelectThread { slot, visit, target } => {
                 apply_selection(&threads[slot], ev_tx, &visit, target, || ()).await;
+            }
+            ControlMsg::LoadOlderHistory { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
             }
             ControlMsg::CallRpc { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
@@ -1236,6 +1274,8 @@ impl Drop for SessionCloseSignal {
 
 async fn run_connected_session(
     conn: &RpcConnection,
+    auth: &AuthClient,
+    creds: &SessionCredentials,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
@@ -1446,6 +1486,61 @@ async fn run_connected_session(
                     Some(ControlMsg::SelectThread { slot, visit, target }) => {
                         let thread = if slot == PRIMARY { &mut primary } else { &mut secondary };
                         thread.select(conn, ev_tx, &visit, target).await;
+                    }
+                    Some(ControlMsg::LoadOlderHistory { slot, thread_id, cursor, reply }) => {
+                        let auth_clone = auth.clone();
+                        let access_token = creds.access_token.clone();
+                        let dpop_pem = creds.dpop_private_key_pem.clone();
+                        let thread_slot = Arc::clone(&threads[slot]);
+                        let ev_tx_clone = ev_tx.clone();
+                        let mut read_shutdown = shutdown_rx.clone();
+                        let mut session_closed = session_close_rx.clone();
+                        tokio::spawn(async move {
+                            complete_rpc(&mut read_shutdown, reply, async {
+                                tokio::select! {
+                                    biased;
+                                    _ = session_closed.wait_for(|done| *done) => {
+                                        Err(SyncError::Proto(ProtoError::Closed))
+                                    }
+                                    res = async {
+                                        let signer = match dpop_pem.as_deref() {
+                                            Some(pem) => Some(P256DpopSigner::from_pkcs8_pem(pem)?),
+                                            None => None,
+                                        };
+                                        let signer_ref: Option<&dyn DpopSigner> =
+                                            signer.as_ref().map(|s| s as &dyn DpopSigner);
+                                        let page = auth_clone
+                                            .fetch_thread_history_page(
+                                                &thread_id,
+                                                &cursor,
+                                                &access_token,
+                                                signer_ref,
+                                            )
+                                            .await?;
+                                        let applied = {
+                                            let mut guard = thread_slot.write().await;
+                                            match guard.as_mut() {
+                                                Some(store)
+                                                    if store.thread_id() == thread_id
+                                                        && store
+                                                            .visit
+                                                            .as_ref()
+                                                            .is_some_and(ThreadVisit::is_current) =>
+                                                {
+                                                    store.apply_history_page(&cursor, page)
+                                                }
+                                                _ => false,
+                                            }
+                                        };
+                                        if applied {
+                                            publish_thread_update(&thread_slot, &ev_tx_clone, true).await;
+                                        }
+                                        Ok::<bool, SyncError>(applied)
+                                    } => res,
+                                }
+                            })
+                            .await;
+                        });
                     }
                     Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
                         if is_read_only_rpc(&method) {
@@ -1948,12 +2043,32 @@ mod shutdown_tests {
         let shell = Arc::new(RwLock::new(ShellStore::new()));
         let threads: ThreadSlots = Default::default();
 
+        let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let creds = SessionCredentials {
+            url: format!("http://{addr}"),
+            access_token: "test-tok".to_string(),
+            expires_at_epoch_secs: None,
+            dpop_private_key_pem: None,
+            cf_access: None,
+            expected_environment_id: "env-1".to_string(),
+        };
+
         let session = tokio::spawn({
             let conn = conn.clone();
             let shell = shell.clone();
             let threads = threads.clone();
             async move {
-                run_connected_session(&conn, &mut ctrl_rx, &mut shutdown_rx, &ev_tx, &shell, &threads).await
+                run_connected_session(
+                    &conn,
+                    &auth,
+                    &creds,
+                    &mut ctrl_rx,
+                    &mut shutdown_rx,
+                    &ev_tx,
+                    &shell,
+                    &threads,
+                )
+                .await
             }
         });
 

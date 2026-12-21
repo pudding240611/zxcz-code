@@ -1105,6 +1105,19 @@ impl T3ClientCore {
         Ok(())
     }
 
+    pub fn load_older_thread_history(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        cursor: String,
+        secondary: bool,
+    ) -> Result<bool, CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        Ok(self
+            .runtime
+            .block_on(handle.load_older_history(thread_id, cursor, secondary))?)
+    }
+
     pub fn prepare_message(
         &self,
         environment_id: String,

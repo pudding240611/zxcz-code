@@ -10,8 +10,8 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use t3_wire::{
-    EnvironmentDescriptor, CLIENT_ANALYTICS_QUERY_PARAM, CLIENT_CAPABILITIES_QUERY_PARAM,
-    DEFAULT_CLIENT_CAPABILITIES, ORCHESTRATION_PROTOCOL_HEADER,
+    EnvironmentDescriptor, ThreadHistoryPage, CLIENT_ANALYTICS_QUERY_PARAM,
+    CLIENT_CAPABILITIES_QUERY_PARAM, DEFAULT_CLIENT_CAPABILITIES, ORCHESTRATION_PROTOCOL_HEADER,
     ORCHESTRATION_PROTOCOL_QUERY_PARAM, ORCHESTRATION_PROTOCOL_VERSION,
     SOCKET_FRAME_PARTS_QUERY_PARAM,
 };
@@ -343,6 +343,7 @@ impl SessionStateResponse {
     }
 }
 
+#[derive(Clone)]
 pub struct AuthClient {
     http: reqwest::Client,
     base_url: Url,
@@ -591,6 +592,55 @@ impl AuthClient {
         let resp = self
             .send_with_transient_retry(true, || {
                 let mut req = self.apply_gateway_headers(self.http.get(url.clone()), &url);
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "GET",
+                        &url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
+        Self::check_json_response(resp).await
+    }
+
+    /// Fetches `GET /api/orchestration/threads/:threadId/history?cursor=...` for older turns.
+    pub async fn fetch_thread_history_page(
+        &self,
+        thread_id: &str,
+        cursor: &str,
+        access_token: &str,
+        dpop_signer: Option<&dyn DpopSigner>,
+    ) -> Result<ThreadHistoryPage, AuthError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| AuthError::InvalidUrl("base url cannot be a base".to_string()))?;
+            segments.pop_if_empty();
+            segments.push("api");
+            segments.push("orchestration");
+            segments.push("threads");
+            segments.push(thread_id);
+            segments.push("history");
+        }
+        url.query_pairs_mut().append_pair("cursor", cursor);
+        let resp = self
+            .send_with_transient_retry(true, || {
+                let mut req = self
+                    .apply_gateway_headers(self.http.get(url.clone()), &url)
+                    .header(
+                        ORCHESTRATION_PROTOCOL_HEADER,
+                        ORCHESTRATION_PROTOCOL_VERSION.to_string(),
+                    );
                 if let Some(signer) = dpop_signer {
                     let proof = create_dpop_proof(
                         signer,
@@ -1109,6 +1159,47 @@ mod tests {
             .await
             .expect("renew_dpop_token should retry transient TCP drop");
         assert_eq!(renewed.access_token, "renewed-tok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_thread_history_page_sends_cursor_protocol_header_and_dpop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.starts_with("GET /api/orchestration/threads/thread-1/history?cursor=cur-1 "),
+                "unexpected request line: {req}"
+            );
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.contains("x-t3-orchestration-protocol: 2"));
+            assert!(lower.contains("authorization: dpop tok-hist"));
+            assert!(lower.contains("dpop: "));
+            let body = r#"{"snapshotSequence":42,"items":[],"nextCursor":"cur-2","hasMoreHistory":true,"subagents":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let signer = P256DpopSigner::generate();
+        let page = client
+            .fetch_thread_history_page("thread-1", "cur-1", "tok-hist", Some(&signer))
+            .await
+            .expect("history page should decode");
+        assert_eq!(page.snapshot_sequence, 42);
+        assert_eq!(page.next_cursor.as_deref(), Some("cur-2"));
+        assert!(page.has_more_history);
         server.await.unwrap();
     }
 }
