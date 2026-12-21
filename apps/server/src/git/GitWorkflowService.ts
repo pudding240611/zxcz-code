@@ -40,6 +40,7 @@ import { findNearestLocalGitMetadata } from "../vcs/worktreeRemoval.ts";
 import {
   captureOptionalRemoteServices,
   inspectRemoteWorkspaceCwd,
+  isRemotePlaceholderPath,
   isWindowsNetworkPath,
 } from "../workspace/RemoteBinding.ts";
 import { readRemoteLocalStatusIfRemote } from "../workspace/RemoteGitAdapter.ts";
@@ -677,15 +678,44 @@ export const make = Effect.gen(function* () {
       const targetPath = isWindowsNetworkPath(input.path, path)
         ? input.path
         : path.resolve(input.cwd, input.path);
-      const targetInspected = yield* inspectRemoteWorkspaceCwd(targetPath, capturedRemoteServices);
-      if (targetInspected.kind !== "native") {
+      if (isNetworkPath(input.cwd) || isNetworkPath(targetPath)) {
+        return yield* new GitCommandError({
+          operation: "GitWorkflowService.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail: "Refusing to remove a worktree on a network path.",
+        });
+      }
+      if (
+        isRemotePlaceholderPath(input.cwd) ||
+        isRemotePlaceholderPath(input.path) ||
+        isRemotePlaceholderPath(targetPath)
+      ) {
+        return yield* new GitCommandError({
+          operation: "GitWorkflowService.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail: "Local worktree operations are disabled for remote workspaces.",
+        });
+      }
+      const [cwdInspected, targetInspected] = yield* Effect.all([
+        inspectRemoteWorkspaceCwd(input.cwd, capturedRemoteServices),
+        inspectRemoteWorkspaceCwd(targetPath, capturedRemoteServices),
+      ]);
+      const remoteInspected =
+        cwdInspected.kind !== "native"
+          ? cwdInspected
+          : targetInspected.kind !== "native"
+            ? targetInspected
+            : null;
+      if (remoteInspected !== null) {
         return yield* new GitCommandError({
           operation: "GitWorkflowService.removeWorktree",
           command: "git worktree remove",
           cwd: input.cwd,
           detail:
-            targetInspected.kind === "remote-invalid"
-              ? targetInspected.detail
+            remoteInspected.kind === "remote-invalid"
+              ? remoteInspected.detail
               : "Local worktree operations are disabled for remote workspaces.",
         });
       }
@@ -698,8 +728,6 @@ export const make = Effect.gen(function* () {
         Effect.provideService(Path.Path, path),
       );
       if (
-        isNetworkPath(input.cwd) ||
-        isNetworkPath(targetPath) ||
         (yield* expandSymlinkHops(fileSystem, path, input.cwd)).hitNetworkPath ||
         (yield* expandSymlinkHops(fileSystem, path, targetPath)).hitNetworkPath ||
         cwdMeta.kind === "unsafe_network" ||

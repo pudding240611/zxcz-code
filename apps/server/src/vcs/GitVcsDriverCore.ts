@@ -7497,13 +7497,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Git also matches a worktree by its short name, which can name a different
     // folder than this path. Resolving it once keeps Git, the Windows deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
-    const target = path.resolve(input.cwd, input.path);
+    const target = isNetworkPath(input.path) ? input.path : path.resolve(input.cwd, input.path);
+    if (
+      !isNetworkPath(input.cwd) &&
+      !isNetworkPath(target) &&
+      (RemoteBinding.isRemotePlaceholderPath(input.cwd) ||
+        RemoteBinding.isRemotePlaceholderPath(input.path) ||
+        RemoteBinding.isRemotePlaceholderPath(target))
+    ) {
+      return yield* new GitCommandError({
+        operation: "GitVcsDriver.removeWorktree",
+        command: "git worktree remove",
+        cwd: input.cwd,
+        detail: "Local worktree removal is disabled for remote workspaces.",
+      });
+    }
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
       cwd: input.cwd,
       worktreePath: target,
       force: input.force === true,
       execute,
+      capturedRemoteServices,
       run: (args) =>
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", input.cwd, args, {
           timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
@@ -8018,7 +8033,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     effect.pipe(
       Effect.ensuring(
         Effect.gen(function* () {
-          if (isNetworkPath(cwd)) return;
+          if (isNetworkPath(cwd) || RemoteBinding.isRemotePlaceholderPath(cwd)) return;
+          if (
+            (yield* RemoteBinding.inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices)).kind !==
+            "native"
+          ) {
+            return;
+          }
           if ((yield* findNearestLocalGitMetadata(cwd)).kind === "unsafe_network") return;
           yield* Effect.all([
             invalidateListRefsSnapshot(cwd).pipe(Effect.ignore),

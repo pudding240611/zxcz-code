@@ -3574,9 +3574,26 @@ it.effect(
         ];
       let removedCount = 0;
       let onFind: Effect.Effect<void> = Effect.void;
+      let trackFs = false;
+      const trackedFsCalls: Array<string> = [];
+      const trackFsOp =
+        <A extends ReadonlyArray<unknown>, R>(op: string, fn: (target: string, ...rest: A) => R) =>
+        (target: string, ...rest: A): R => {
+          if (trackFs) trackedFsCalls.push(`${op}:${target}`);
+          return fn(target, ...rest);
+        };
+      const spyingFileSystem: FileSystem.FileSystem = {
+        ...fileSystem,
+        exists: trackFsOp("exists", fileSystem.exists),
+        lstat: trackFsOp("lstat", fileSystem.lstat),
+        stat: trackFsOp("stat", fileSystem.stat),
+        realPath: trackFsOp("realPath", fileSystem.realPath),
+        readLink: trackFsOp("readLink", fileSystem.readLink),
+      };
       const scopes = [AuthOrchestrationReadScope, AuthSourceControlWriteScope];
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
+        Layer.succeed(FileSystem.FileSystem, spyingFileSystem),
         Layer.mock(TaskFolders.TaskFolders)({
           find: () => onFind.pipe(Effect.as(null)),
           worktreeThreadIds: (worktreePath) =>
@@ -3756,6 +3773,35 @@ it.effect(
       }
       onFind = Effect.void;
       assert.isFalse(touchedForNetwork);
+      assert.equal(removedCount, 0);
+
+      // Remote placeholder paths are refused before touching the local filesystem or TaskFolders.
+      let touchedForRemote = false;
+      onFind = Effect.sync(() => {
+        touchedForRemote = true;
+      });
+      const remotePlaceholder = `${tmp}/.zxcz-remote/proj-remote-ws`;
+      for (const remoteInput of [
+        { cwd: remotePlaceholder, path: worktree },
+        { cwd: tmp, path: remotePlaceholder },
+      ]) {
+        trackedFsCalls.length = 0;
+        trackFs = true;
+        const refusedRemote = yield* client[WS_METHODS.vcsRemoveWorktree](remoteInput).pipe(
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+          Effect.exit,
+        );
+        trackFs = false;
+        assert.isTrue(Exit.isFailure(refusedRemote));
+        if (Exit.isFailure(refusedRemote)) {
+          const err = Cause.squash(refusedRemote.cause) as { _tag?: string; detail?: string };
+          assert.equal(err._tag, "GitCommandError");
+          assert.include(err.detail ?? "", "remote");
+        }
+        assert.deepEqual(trackedFsCalls, []);
+      }
+      onFind = Effect.void;
+      assert.isFalse(touchedForRemote);
       assert.equal(removedCount, 0);
 
       // Once no threads occupy the worktree, removal succeeds.

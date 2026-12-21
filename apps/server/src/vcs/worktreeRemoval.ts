@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import { expandSymlinkHops, resolveSafeLocalPath } from "../workspace/workspaceLease.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 
@@ -454,6 +455,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly force: boolean;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>) => Effect.Effect<A, E, R>;
+  readonly capturedRemoteServices?: RemoteBinding.CapturedRemoteServices | undefined;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -473,6 +475,29 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     });
   if (isNetworkPath(input.cwd) || isNetworkPath(worktreePath)) {
     return yield* refuse("Refusing to remove a worktree on a network path.");
+  }
+  if (
+    RemoteBinding.isRemotePlaceholderPath(input.cwd) ||
+    RemoteBinding.isRemotePlaceholderPath(worktreePath)
+  ) {
+    return yield* refuse("Local worktree removal is disabled for remote workspaces.");
+  }
+  const [cwdInspected, worktreeInspected] = yield* Effect.all([
+    RemoteBinding.inspectRemoteWorkspaceCwd(input.cwd, input.capturedRemoteServices),
+    RemoteBinding.inspectRemoteWorkspaceCwd(worktreePath, input.capturedRemoteServices),
+  ]);
+  const remoteInspected =
+    cwdInspected.kind !== "native"
+      ? cwdInspected
+      : worktreeInspected.kind !== "native"
+        ? worktreeInspected
+        : null;
+  if (remoteInspected !== null) {
+    return yield* refuse(
+      remoteInspected.kind === "remote-invalid"
+        ? remoteInspected.detail
+        : "Local worktree removal is disabled for remote workspaces.",
+    );
   }
   const worktreeMeta = yield* findNearestLocalGitMetadata(worktreePath);
   if (worktreeMeta.kind === "unsafe_network") {
