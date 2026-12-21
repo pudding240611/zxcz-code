@@ -14,15 +14,15 @@ const layerTest = VcsProjectConfig.layer.pipe(
 );
 
 describe("VcsProjectConfig", () => {
-  it.layer(layerTest)("discovers .t3code/vcs.json from nested workspaces", (it) => {
-    it.effect("returns the configured kind", () =>
+  it.layer(layerTest)("discovers .zxcz/vcs.json and falls back to .t3code/vcs.json", (it) => {
+    it.effect("reads .zxcz/vcs.json from nested workspaces", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-vcs-config-test-",
         });
-        const configDir = path.join(root, ".t3code");
+        const configDir = path.join(root, ".zxcz");
         const nested = path.join(root, "packages", "app");
         yield* fileSystem.makeDirectory(configDir, { recursive: true });
         yield* fileSystem.makeDirectory(nested, { recursive: true });
@@ -35,6 +35,56 @@ describe("VcsProjectConfig", () => {
         const kind = yield* config.resolveKind({ cwd: nested });
 
         assert.equal(kind, "jj");
+      }),
+    );
+
+    it.effect("falls back to legacy .t3code/vcs.json without deleting it", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-vcs-config-test-",
+        });
+        const configDir = path.join(root, ".t3code");
+        const legacyPath = path.join(configDir, "vcs.json");
+        const nested = path.join(root, "packages", "app");
+        yield* fileSystem.makeDirectory(configDir, { recursive: true });
+        yield* fileSystem.makeDirectory(nested, { recursive: true });
+        yield* fileSystem.writeFileString(legacyPath, JSON.stringify({ vcs: { kind: "jj" } }));
+
+        const config = yield* VcsProjectConfig.VcsProjectConfig;
+        const kind = yield* config.resolveKind({ cwd: nested });
+
+        assert.equal(kind, "jj");
+        assert.isTrue(yield* fileSystem.exists(legacyPath));
+      }),
+    );
+
+    it.effect("prefers .zxcz/vcs.json over .t3code/vcs.json in the same directory", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-vcs-config-test-",
+        });
+        const zxczDir = path.join(root, ".zxcz");
+        const legacyDir = path.join(root, ".t3code");
+        yield* fileSystem.makeDirectory(zxczDir, { recursive: true });
+        yield* fileSystem.makeDirectory(legacyDir, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(zxczDir, "vcs.json"),
+          JSON.stringify({ vcs: { kind: "git" } }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(legacyDir, "vcs.json"),
+          JSON.stringify({ vcs: { kind: "jj" } }),
+        );
+
+        const config = yield* VcsProjectConfig.VcsProjectConfig;
+        const kind = yield* config.resolveKind({ cwd: root });
+
+        assert.equal(kind, "git");
+        assert.isTrue(yield* fileSystem.exists(path.join(legacyDir, "vcs.json")));
       }),
     );
   });
@@ -64,7 +114,7 @@ describe("VcsProjectConfig", () => {
         const kind = yield* config.resolveKind({ cwd });
 
         assert.equal(kind, "jj");
-        const failedCandidate = path.join(cwd, ".t3code", "vcs.json");
+        const failedCandidate = path.join(cwd, ".zxcz", "vcs.json");
         const [error] = messages[0] as ReadonlyArray<unknown>;
         assert.instanceOf(error, VcsProjectConfig.VcsProjectConfigError);
         assert.equal(
