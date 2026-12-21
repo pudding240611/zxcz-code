@@ -20,7 +20,7 @@ use crate::config::{
     HostResourceTelemetryView, ProviderCatalogEntry, QuotaAccountView, ServerConfigStore,
     parse_resource_telemetry,
 };
-use crate::shell::{ShellStore, SidebarViewModel};
+use crate::shell::{AttentionEvent, ShellStore, SidebarViewModel};
 use crate::thread::{
     CachedThreadSeed, ThreadDelta, ThreadDetailViewModel, ThreadStore, ThreadUpdate, ThreadVisit,
 };
@@ -128,6 +128,7 @@ pub enum SupervisorEvent {
     },
     SessionPermissionsUpdated(Vec<String>),
     TelemetryUpdated(HostResourceTelemetryView),
+    AttentionEvents(Vec<AttentionEvent>),
 }
 
 type ThreadSlot = Arc<RwLock<Option<ThreadStore>>>;
@@ -1357,14 +1358,18 @@ async fn run_connected_session(
                     if include_snap {
                         shell_needs_persist = false;
                     }
-                    let (view, snap) = {
-                        let guard = shell.read().await;
+                    let (view, snap, attention) = {
+                        let mut guard = shell.write().await;
                         (
                             guard.view_model(),
                             if include_snap { guard.snapshot().cloned() } else { None },
+                            guard.drain_attention_events(),
                         )
                     };
                     let _ = ev_tx.send(SupervisorEvent::ShellUpdated { view, snapshot: snap }).await;
+                    if !attention.is_empty() {
+                        let _ = ev_tx.send(SupervisorEvent::AttentionEvents(attention)).await;
+                    }
                 }
                 for thread in [&mut primary, &mut secondary] {
                     if thread.dirty {

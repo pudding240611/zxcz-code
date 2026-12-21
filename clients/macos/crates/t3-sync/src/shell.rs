@@ -31,6 +31,28 @@ pub struct SidebarProjectRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellPendingRequest {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub response_capability: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionEvent {
+    RequestPending {
+        thread_id: String,
+        thread_title: String,
+        request: ShellPendingRequest,
+    },
+    RequestResolved {
+        thread_id: String,
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarThreadRow {
     pub id: String,
     pub project_id: String,
@@ -44,6 +66,7 @@ pub struct SidebarThreadRow {
     pub snoozed_until: Option<String>,
     pub pending_request_id: Option<String>,
     pub pending_request_kind: Option<String>,
+    pub pending_request: Option<ShellPendingRequest>,
     pub latest_message_preview: Option<String>,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
@@ -75,6 +98,9 @@ pub struct ShellStore {
     status: SyncStatus,
     awaiting_completion: bool,
     generation: u64,
+    attention_seeded: bool,
+    tracked_requests: HashMap<String, ShellPendingRequest>,
+    pending_attention_events: Vec<AttentionEvent>,
 }
 
 impl Default for ShellStore {
@@ -90,16 +116,88 @@ impl ShellStore {
             status: SyncStatus::Empty,
             awaiting_completion: false,
             generation: 0,
+            attention_seeded: false,
+            tracked_requests: HashMap::new(),
+            pending_attention_events: Vec::new(),
         }
     }
 
     pub fn from_cached(snapshot: ShellSnapshot) -> Self {
+        let tracked_requests = collect_active_requests(&snapshot);
         Self {
             snapshot: Some(snapshot),
             status: SyncStatus::Cached,
             awaiting_completion: false,
             generation: 0,
+            attention_seeded: true,
+            tracked_requests,
+            pending_attention_events: Vec::new(),
         }
+    }
+
+    pub fn drain_attention_events(&mut self) -> Vec<AttentionEvent> {
+        std::mem::take(&mut self.pending_attention_events)
+    }
+
+    fn reconcile_attention_events(&mut self) {
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let next = collect_active_requests(snap);
+        if !self.attention_seeded {
+            self.tracked_requests = next;
+            self.attention_seeded = true;
+            return;
+        }
+        let titles: HashMap<&str, &str> = snap
+            .threads
+            .iter()
+            .map(|t| (t.id.as_str(), t.title.as_str()))
+            .collect();
+        // Resolved or replaced requests
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for (thread_id, prev_req) in &self.tracked_requests {
+            let still_same = next
+                .get(thread_id)
+                .is_some_and(|cur| cur.id == prev_req.id);
+            if !still_same {
+                resolved.push((thread_id.clone(), prev_req.id.clone()));
+            }
+        }
+        resolved.sort();
+        for (thread_id, request_id) in resolved {
+            self.pending_attention_events
+                .push(AttentionEvent::RequestResolved {
+                    thread_id,
+                    request_id,
+                });
+        }
+        // Newly arrived pending requests
+        let mut arrived: Vec<(String, ShellPendingRequest)> = Vec::new();
+        for (thread_id, next_req) in &next {
+            let was_same = self
+                .tracked_requests
+                .get(thread_id)
+                .is_some_and(|prev| prev.id == next_req.id);
+            if !was_same {
+                arrived.push((thread_id.clone(), next_req.clone()));
+            }
+        }
+        arrived.sort_by(|a, b| a.0.cmp(&b.0));
+        for (thread_id, request) in arrived {
+            let thread_title = titles
+                .get(thread_id.as_str())
+                .copied()
+                .unwrap_or("Thread")
+                .to_string();
+            self.pending_attention_events
+                .push(AttentionEvent::RequestPending {
+                    thread_id,
+                    thread_title,
+                    request,
+                });
+        }
+        self.tracked_requests = next;
     }
 
     pub fn snapshot(&self) -> Option<&ShellSnapshot> {
@@ -179,6 +277,7 @@ impl ShellStore {
                 if authoritative {
                     self.generation += 1;
                 }
+                self.reconcile_attention_events();
                 let prev_status = self.status.clone();
                 self.status = if self.awaiting_completion {
                     SyncStatus::Synchronizing
@@ -292,6 +391,7 @@ impl ShellStore {
                     snap.archived_threads.retain(|t| t.id != tid);
                 }
                 snap.snapshot_sequence = sequence;
+                self.reconcile_attention_events();
                 let prev_status = self.status.clone();
                 self.status = if self.awaiting_completion {
                     SyncStatus::Synchronizing
@@ -326,6 +426,7 @@ impl ShellStore {
                 snap.threads.retain(|t| t.id != thread_id);
                 snap.archived_threads.retain(|t| t.id != thread_id);
                 snap.snapshot_sequence = sequence;
+                self.reconcile_attention_events();
                 ShellApplyOutcome {
                     changed: true,
                     snapshot_required: false,
@@ -400,6 +501,7 @@ impl ShellStore {
                 snoozed_until: t.snoozed_until.clone(),
                 pending_request_id: t.pending_runtime_request.as_ref().map(|r| r.id.clone()),
                 pending_request_kind: t.pending_runtime_request.as_ref().map(|r| r.kind.clone()),
+                pending_request: build_shell_pending_request(t),
                 latest_message_preview: t.latest_visible_message.as_ref().map(|m| {
                     let s = m.text.trim();
                     if s.chars().count() > 140 {
@@ -701,4 +803,147 @@ mod tests {
         assert!(!outcome.changed);
         assert_eq!(store.snapshot_sequence(), Some(6));
     }
+
+    #[test]
+    fn shell_tracks_pending_request_summary_and_emits_resolved_events() {
+        let mut store = ShellStore::new();
+        let initial = ShellSnapshot {
+            schema_version: 1,
+            snapshot_sequence: 1,
+            projects: vec![sample_project("p1", "/repo", None)],
+            threads: vec![sample_thread("t1", "p1", "running")],
+            archived_threads: Vec::new(),
+            older_settled: None,
+        };
+        store.apply_item(ShellStreamItem::Snapshot {
+            snapshot: initial,
+            resolved_repository_identity_roots: None,
+        });
+        assert!(store.drain_attention_events().is_empty());
+
+        // Thread receives a pending approval request.
+        let mut with_req = sample_thread("t1", "p1", "waiting");
+        with_req.title = "Deploy Check".to_string();
+        with_req.pending_runtime_request = Some(t3_wire::PendingRuntimeRequestSummary {
+            id: "req-42".to_string(),
+            kind: "command_approval".to_string(),
+            created_at: "2026-12-21T02:00:00Z".to_string(),
+            title: Some("Run migration".to_string()),
+            summary: Some("Execute\nsqlx migrate run".to_string()),
+            response_capability: Some("live".to_string()),
+            blocking: Some(true),
+            user_only: Some(false),
+        });
+        store.apply_item(ShellStreamItem::ThreadUpdated {
+            sequence: 2,
+            location: "active".to_string(),
+            thread: with_req,
+        });
+        let vm = store.view_model();
+        let req = vm.threads[0].pending_request.as_ref().expect("pending_request on shell row");
+        assert_eq!(req.id, "req-42");
+        assert_eq!(req.kind, "command_approval");
+        assert_eq!(req.title, "Run migration");
+        assert_eq!(req.summary.as_deref(), Some("Execute sqlx migrate run"));
+        assert_eq!(req.response_capability, "live");
+
+        let events = store.drain_attention_events();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            AttentionEvent::RequestPending { thread_id, thread_title, request }
+                if thread_id == "t1" && thread_title == "Deploy Check" && request.id == "req-42"
+        ));
+
+        // Request is resolved -> emits RequestResolved.
+        let resolved_thread = sample_thread("t1", "p1", "running");
+        store.apply_item(ShellStreamItem::ThreadUpdated {
+            sequence: 3,
+            location: "active".to_string(),
+            thread: resolved_thread,
+        });
+        let resolved_events = store.drain_attention_events();
+        assert_eq!(
+            resolved_events,
+            vec![AttentionEvent::RequestResolved {
+                thread_id: "t1".to_string(),
+                request_id: "req-42".to_string(),
+            }]
+        );
+        assert!(store.view_model().threads[0].pending_request.is_none());
+    }
+}
+
+fn single_line_summary(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > max_chars {
+        Some(format!("{}…", trimmed.chars().take(max_chars).collect::<String>()))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn build_shell_pending_request(t: &ThreadShell) -> Option<ShellPendingRequest> {
+    let req = t.pending_runtime_request.as_ref()?;
+    if req.kind == "auth_refresh" {
+        return None;
+    }
+    let default_title = match req.kind.as_str() {
+        "user_input" | "user-input" | "question" => "Input required",
+        _ => "Approval required",
+    };
+    let title = req
+        .title
+        .as_deref()
+        .and_then(|s| single_line_summary(s, 80))
+        .unwrap_or_else(|| default_title.to_string());
+    let summary = req
+        .summary
+        .as_deref()
+        .and_then(|s| single_line_summary(s, 140))
+        .or_else(|| {
+            t.latest_visible_message
+                .as_ref()
+                .and_then(|m| single_line_summary(&m.text, 140))
+        });
+    let response_capability = req
+        .response_capability
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if req.user_only == Some(true) {
+                "user_only".to_string()
+            } else {
+                "live".to_string()
+            }
+        });
+    Some(ShellPendingRequest {
+        id: req.id.clone(),
+        kind: req.kind.clone(),
+        title,
+        summary,
+        response_capability,
+    })
+}
+
+fn collect_active_requests(snap: &ShellSnapshot) -> HashMap<String, ShellPendingRequest> {
+    let mut map = HashMap::new();
+    for t in &snap.threads {
+        if t.deleted_at.is_some() || t.archived_at.is_some() {
+            continue;
+        }
+        if let Some(req) = build_shell_pending_request(t) {
+            map.insert(t.id.clone(), req);
+        }
+    }
+    map
 }

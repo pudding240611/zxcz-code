@@ -220,6 +220,12 @@ pub struct PendingRuntimeRequestSummary {
     pub kind: String,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_only: Option<bool>,

@@ -112,19 +112,30 @@ struct ZxczMacApp: App {
                 try ClientStore.openLocalCore()
             }.value
             let created = try ClientStore(core: core)
-            AttentionNotifier.shared.configure { threadId, envId in
-                if let envId, !envId.isEmpty {
-                    guard created.activeProfile?.environmentId == envId else { return }
+            AttentionNotifier.shared.configure(
+                onOpenThread: { threadId, envId in
+                    if let envId, !envId.isEmpty {
+                        guard created.activeProfile?.environmentId == envId else { return }
+                    }
+                    created.showGridMonitor = false
+                    created.mainDestination = .chat
+                    created.selectThread(threadId)
+                },
+                onAnswerRequest: { threadId, requestId, decision, envId in
+                    if let envId, !envId.isEmpty {
+                        guard created.activeProfile?.environmentId == envId else { return }
+                    }
+                    created.answerPendingRequest(threadId: threadId, requestId: requestId, decision: decision)
                 }
-                created.showGridMonitor = false
-                created.mainDestination = .chat
-                created.selectThread(threadId)
-            }
+            )
             created.onSidebarUpdated = { [weak created] sidebar in
                 AttentionNotifier.shared.update(
                     from: sidebar,
                     environmentId: created?.activeProfile?.environmentId ?? "default"
                 )
+            }
+            created.onAttentionEvents = { events, envId in
+                AttentionNotifier.shared.handleAttentionEvents(events, environmentId: envId)
             }
             created.onLiveEnvironmentConnected = { [weak created] environmentId in
                 created?.refreshServerTimeZone(environmentId: environmentId)

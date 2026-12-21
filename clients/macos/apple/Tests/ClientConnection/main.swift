@@ -85,6 +85,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
+    var recordedDirectAnswers: [(env: String, threadId: String, requestId: String, decision: String)] = []
     var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
     var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
     private var storedDrafts: [String: String] = [:]
@@ -264,6 +265,11 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         preparedWrites += 1
         recordedApprovalTargets.append("\(environmentId):\(threadId):\(requestId)")
         return PreparedThreadAction(noPointer: .init())
+    }
+    override func answerPendingRequest(environmentId: String, threadId: String, requestId: String, decision: String, feedback: String?) throws {
+        recordsLock.withLock {
+            recordedDirectAnswers.append((environmentId, threadId, requestId, decision))
+        }
     }
     override func prepareUserInputResponse(environmentId: String, threadId: String, requestId: String,
                                            answersJson: String) throws -> PreparedThreadAction {
@@ -478,7 +484,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     shell.hud.unreadThreadCount = 7
     shell.threads = [.init(id: "same", projectId: "same", title: "A row", status: "", isLiveRun: false,
         isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-        pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
+        pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
     let request = FfiPendingRequestCard(requestId: "request", threadId: "same", kind: "approval", prompt: nil,
         reason: nil, responseCapability: "", dismissible: false, createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
@@ -696,7 +702,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
               branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
@@ -878,11 +884,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     shell.threads = [
         .init(id: "t-wt", projectId: "p1", title: "WT", status: "idle", isLiveRun: false, isUnread: false,
               pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-              pendingRequestKind: nil, latestMessagePreview: nil, branch: "feat/wt",
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: "feat/wt",
               worktreePath: "/repos/worktrees/feat-wt", visibleItemCount: 0, updatedAt: nil),
         .init(id: "t-root", projectId: "p1", title: "Root", status: "idle", isLiveRun: false, isUnread: false,
               pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-              pendingRequestKind: nil, latestMessagePreview: nil, branch: "main",
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: "main",
               worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
     ]
     obsB.onSidebarUpdated(view: shell)
@@ -1018,7 +1024,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let obs = core.observers[0]
     func sidebarRow(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false, pinned: false,
-              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
               latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     func row(_ pos: UInt64, _ id: String, text: String? = nil, detail: String? = nil, streaming: Bool = false) -> FfiTranscriptRow {
@@ -1179,7 +1185,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let observer = core.observers[0]
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false, isUnread: false, pinned: false,
-              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
               latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
@@ -1253,7 +1259,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
               branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
@@ -1353,7 +1359,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
               branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     func detail(_ id: String, visit: UInt64, runId: String?) -> FfiThreadDetailViewModel {
@@ -1555,7 +1561,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
               branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
@@ -1884,7 +1890,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false,
               pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-              pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
               visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar; shell.status = .live; shell.threads = [row("t1"), row("t2"), row("t3")]
@@ -2336,7 +2342,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         row("t1"),
         .init(id: "t2", projectId: "p1", title: "Release prep", status: "idle", isLiveRun: false, isUnread: false,
               pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-              pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
               visibleItemCount: 0, updatedAt: nil),
         row("t3"),
     ]
@@ -2493,6 +2499,30 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(!store.isLoadingOlderHistory && store.olderHistoryError == nil)
     precondition(core.recordedHistoryPages.count == 1)
     precondition(core.recordedHistoryPages[0] == (env: "A", threadId: "t2", cursor: "cursor-page-1", secondary: false))
+
+    // Regression 6 (#269: attention events & answering a pending request without opening the thread):
+    var receivedAttention: [FfiAttentionEvent] = []
+    store.onAttentionEvents = { events, _ in receivedAttention.append(contentsOf: events) }
+    obsA3.onAttentionEvents(events: [
+        .requestPending(
+            threadId: "bg-thread",
+            threadTitle: "Background Task",
+            request: FfiShellPendingRequest(
+                id: "req-bg-1",
+                kind: "command_approval",
+                title: "Approve command",
+                summary: "Run cargo test",
+                responseCapability: "live"
+            )
+        ),
+        .requestResolved(threadId: "bg-thread", requestId: "req-bg-1"),
+    ])
+    await drainObserver()
+    precondition(receivedAttention.count == 2, "expected 2 attention events forwarded")
+    store.answerPendingRequest(threadId: "bg-thread", requestId: "req-bg-1", decision: "approve")
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    precondition(core.recordedDirectAnswers.count == 1)
+    precondition(core.recordedDirectAnswers[0] == (env: "A", threadId: "bg-thread", requestId: "req-bg-1", decision: "approve"))
 }
 
 try await check()
