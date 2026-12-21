@@ -664,8 +664,64 @@ const make = Effect.gen(function* () {
     return row.value;
   });
 
+  const assertNotRemoteProject = Effect.fnUntraced(function* (
+    operation: TaskFolderError["operation"],
+    project: { readonly projectId: ProjectId; readonly workspaceRoot: string },
+  ) {
+    if (RemoteBinding.isRemotePlaceholderPath(project.workspaceRoot)) {
+      return yield* new TaskFolderError({
+        operation,
+        detail: "Local worktree creation is disabled for remote workspaces.",
+      });
+    }
+    const bindingsResult = yield* RemoteBinding.loadBindings().pipe(
+      Effect.provideService(ServerConfig.ServerConfig, config),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.result,
+    );
+    if (bindingsResult._tag === "Failure") {
+      return yield* new TaskFolderError({
+        operation,
+        detail: "Remote workspace configuration is unreadable or invalid.",
+      });
+    }
+    if (
+      RemoteBinding.isRemoteProjectOrPlaceholder(
+        bindingsResult.success,
+        project.projectId,
+        project.workspaceRoot,
+      )
+    ) {
+      const binding = RemoteBinding.normalizedBinding(bindingsResult.success[project.projectId]);
+      return yield* new TaskFolderError({
+        operation,
+        detail:
+          binding === undefined
+            ? "Remote workspace binding is missing, retired, or invalid."
+            : "Local worktree creation is disabled for remote workspaces.",
+      });
+    }
+    if (!RemoteBinding.isWindowsNetworkPath(project.workspaceRoot, path)) {
+      const inspected = yield* RemoteBinding.inspectRemoteWorkspaceCwd(
+        project.workspaceRoot,
+        capturedRemoteServices,
+      );
+      if (inspected.kind !== "native") {
+        return yield* new TaskFolderError({
+          operation,
+          detail:
+            inspected.kind === "remote-invalid"
+              ? inspected.detail
+              : "Local worktree creation is disabled for remote workspaces.",
+        });
+      }
+    }
+  });
+
   const plan: TaskFolders["Service"]["plan"] = Effect.fn("TaskFolders.plan")(function* (input) {
     const project = yield* readProject("plan", input.projectId);
+    yield* assertNotRemoteProject("plan", project);
     const projectRoot = path.resolve(project.workspaceRoot);
     const classified = yield* Effect.forEach(
       yield* trackedFolders(project),
