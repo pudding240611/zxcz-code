@@ -11,7 +11,7 @@ export function cloudSpeechDisclosure(
   if (provider === "openrouter") {
     return resolve(
       msg(
-        "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. T3 requests zero data retention; your OpenRouter account may allow safety retention.",
+        "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. zxcz Code requests zero data retention; your OpenRouter account may allow safety retention.",
         { environment },
       ),
     );

@@ -1393,7 +1393,7 @@
   "4aeadf219a407b1e": "Este enlace apunta a una pull request que zxcz Code no puede leer.",
   "df1915cc1c939ef9": "Este enlace no tiene prompt.",
   "8003a27bc58d2daa": "Este enlace apunta a un repositorio que zxcz Code no puede leer.",
-  "207267a58d3542ba": "Cuando te detengas, {environment} envía la grabación a OpenRouter. OpenRouter elige quién ejecuta tu modelo. T3 solicita retención de datos cero; tu cuenta de OpenRouter puede permitir la retención por seguridad.",
+  "8c3ad64973bd0179": "Cuando te detengas, {environment} envía la grabación a OpenRouter. OpenRouter elige quién ejecuta tu modelo. zxcz Code solicita retención de datos cero; tu cuenta de OpenRouter puede permitir la retención por seguridad.",
   "0b84bfc6240a8b7f": "Al detenerte, {environment} envía tu grabación y pistas de vocabulario, incluidos los nombres de proyecto, a tu endpoint de transcripción personalizado.",
   "81b64c298285297c": "Cuando te detengas, {environment} envía tu grabación y las pistas de vocabulario, incluidos los nombres de proyecto, a {provider}.",
   "615ce9f2edf7208f": "Vincular una pull request",
@@ -2387,6 +2387,8 @@
   "b550d04490078bda": "Así los agentes de aquí podrán iniciar hilos en cada máquina que elijas, enviarles mensajes y esperarlos. Cada vínculo aparece en Clientes autorizados, en Compartir y acceso de esa máquina, donde se puede revocar.",
   "c2553b323479499a": "Esta app no conoce otras máquinas. Añádelas primero en Entornos.",
   "03860d65c4052ab5": "Comprobando qué máquinas ya están vinculadas…",
+  "2595c662f9daa600": "Olvidar {title}",
+  "20ffe8337f8f30ba": "Olvidar",
   "a81dc81a4cea9a24": "Vinculado desde {environment}",
   "33386c89f3b07fea": "Caducado. Vuelve a vincularlo con un código de emparejamiento nuevo.",
   "13d91e967cd9065c": "No responde en este momento.",
@@ -4175,7 +4177,6 @@
   "ed72aea6c71f7f6d": "La entrada de voz usa el primer micrófono conectado de esta lista. Un micrófono con cable o Bluetooth se añade por su nombre la primera vez que dictas con él conectado; hasta entonces aparece en Otros. Desliza hacia la izquierda sobre un micrófono con nombre para olvidarlo.",
   "49295375b18e1eaa": "{title}, {kind}, {position} de {count}",
   "ae4287de15deb58a": "Olvidar",
-  "2595c662f9daa600": "Olvidar {title}",
   "a71ffae963a09dca": "Selecciona un ajuste",
   "f0e853acd2006d53": "Entornos vinculados",
   "0b83813eb16a9bc0": "Permite que los agentes de una máquina trabajen en tus otras máquinas, y los de ellas en esta. Actívalo en cada máquina. Mientras esté desactivado, no se inicia nada nuevo a través de un vínculo; las tareas en curso terminan.",
@@ -6079,6 +6080,5 @@
   "ad208e3e32c85029": "Ocultar todo",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Llamadas a herramientas en el chat",
-  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran.",
-  "20ffe8337f8f30ba": "Olvidar"
+  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran."
 }

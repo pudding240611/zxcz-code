@@ -1393,7 +1393,7 @@
   "4aeadf219a407b1e": "This link names a pull request zxcz Code cannot read.",
   "df1915cc1c939ef9": "This link has no prompt.",
   "8003a27bc58d2daa": "This link names a repository zxcz Code cannot read.",
-  "207267a58d3542ba": "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. T3 requests zero data retention; your OpenRouter account may allow safety retention.",
+  "8c3ad64973bd0179": "After you stop, {environment} sends the recording to OpenRouter. OpenRouter chooses who runs your model. zxcz Code requests zero data retention; your OpenRouter account may allow safety retention.",
   "0b84bfc6240a8b7f": "After you stop, {environment} sends your recording and vocabulary hints, including project names, to your custom transcription endpoint.",
   "81b64c298285297c": "After you stop, {environment} sends your recording and vocabulary hints, including project names, to {provider}.",
   "615ce9f2edf7208f": "Link a pull request",
@@ -2387,6 +2387,8 @@
   "b550d04490078bda": "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.",
   "c2553b323479499a": "This app knows no other machines. Add them under Environments first.",
   "03860d65c4052ab5": "Checking which machines are already linked…",
+  "2595c662f9daa600": "Forget {title}",
+  "20ffe8337f8f30ba": "Forget",
   "a81dc81a4cea9a24": "Linked from {environment}",
   "33386c89f3b07fea": "Expired. Link it again with a new pairing code.",
   "13d91e967cd9065c": "Not answering right now.",
@@ -4182,7 +4184,6 @@
   "ed72aea6c71f7f6d": "Voice input uses the first connected microphone in this list. A wired or Bluetooth microphone is added by name the first time you dictate with it connected; until then it falls under Other. Swipe left on a named microphone to forget it.",
   "49295375b18e1eaa": "{title}, {kind}, {position} of {count}",
   "ae4287de15deb58a": "Forget",
-  "2595c662f9daa600": "Forget {title}",
   "a71ffae963a09dca": "Select a setting",
   "f0e853acd2006d53": "Linked environments",
   "0b83813eb16a9bc0": "Let agents on a machine work on your other machines, and theirs on it. Turn it on for each machine. While off, nothing new starts over a link; running tasks finish.",
@@ -6087,6 +6088,5 @@
   "ad208e3e32c85029": "Hide all",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Tool calls in chat",
-  "8d545d54c0a9e950": "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show.",
-  "20ffe8337f8f30ba": "Forget"
+  "8d545d54c0a9e950": "Hide the commands, edits, and searches agents run. Hide successful keeps failures. Zen shows only final answers. Approvals, questions, and errors always show."
 }
