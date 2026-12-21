@@ -247,7 +247,6 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 const iosBuildNumber = readEnv(repoEnv, "MOBILE_IOS_BUILD_NUMBER")?.trim();
 const appDisplayName = readEnv(repoEnv, "MOBILE_APP_NAME")?.trim() || variant.appName;
-const mobileVersion = readEnv(repoEnv, "MOBILE_VERSION") ?? "2.4.0";
 const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") !== "0";
 const androidGoogleServicesFile = readEnv(repoEnv, "ANDROID_GOOGLE_SERVICES_FILE");
 const relayUrl =
@@ -260,7 +259,7 @@ const config: ExpoConfig = {
   slug: "zxcz-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: mobileVersion,
+  version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.4.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
