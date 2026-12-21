@@ -40,12 +40,66 @@ const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 4] = [
 ];
 const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
 const HEAVY_RPC_TIMEOUT: Duration = Duration::from_secs(180);
+const REFRESH_PROVIDERS_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const CLIENT_ACTIVITY_INTERVAL: Duration = Duration::from_secs(25);
+const CLIENT_ACTIVITY_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIENT_ACTIVITY_TTL_MS: u64 = 45_000;
 
 fn rpc_timeout_for(method: &str) -> Duration {
     match method {
         "projects.mutate" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
+        methods::SERVER_REFRESH_PROVIDERS => REFRESH_PROVIDERS_RPC_TIMEOUT,
         _ => DEFAULT_RPC_TIMEOUT,
     }
+}
+
+/// Format a UTC `SystemTime` as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`) without external crates.
+fn format_utc_iso8601(now: SystemTime) -> String {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> Y-M-D).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+fn client_activity_payload(environment_id: &str, client_id: &str, now: SystemTime) -> Value {
+    let mut obj = serde_json::Map::new();
+    if !environment_id.is_empty() {
+        obj.insert("environmentId".into(), Value::String(environment_id.to_string()));
+    }
+    obj.insert("clientId".into(), Value::String(client_id.to_string()));
+    obj.insert("clientKind".into(), Value::String("desktop-renderer".into()));
+    obj.insert("visible".into(), Value::Bool(true));
+    obj.insert("focused".into(), Value::Bool(true));
+    obj.insert("recentlyInteracted".into(), Value::Bool(true));
+    obj.insert("appState".into(), Value::String("active".into()));
+    obj.insert(
+        "scopes".into(),
+        serde_json::json!([
+            { "type": "provider-status" },
+            { "type": "diagnostics" }
+        ]),
+    );
+    obj.insert("ttlMs".into(), Value::from(CLIENT_ACTIVITY_TTL_MS));
+    obj.insert("observedAt".into(), Value::String(format_utc_iso8601(now)));
+    Value::Object(obj)
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -667,7 +721,7 @@ async fn run_supervisor(
                     &state,
                     &ev_tx,
                     ConnectionState::Live {
-                        environment_id: env_id,
+                        environment_id: env_id.clone(),
                         server_version,
                     },
                 )
@@ -732,6 +786,52 @@ async fn run_supervisor(
                     }
                 });
 
+                // Keep the server's BackgroundPolicy leases alive for provider-status & diagnostics
+                // while this desktop client is connected so CPA & provider usage limits keep
+                // refreshing automatically on the server (matching Web's backgroundActivityReporter).
+                let activity_conn = conn.clone();
+                let activity_env_id = env_id.clone();
+                let activity_client_id = format!(
+                    "macos-desktop-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                );
+                let activity_task = tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(CLIENT_ACTIVITY_INTERVAL);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        ticker.tick().await;
+                        let payload = client_activity_payload(
+                            &activity_env_id,
+                            &activity_client_id,
+                            SystemTime::now(),
+                        );
+                        let deadline = Instant::now() + CLIENT_ACTIVITY_RPC_TIMEOUT;
+                        match activity_conn
+                            .call_raw_until(methods::SERVER_REPORT_CLIENT_ACTIVITY, payload, deadline)
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(ProtoError::Closed) => break,
+                            Err(ProtoError::RpcFailure(msg))
+                                if msg.contains("Unknown")
+                                    || msg.contains("not found")
+                                    || msg.contains("Forbidden")
+                                    || msg.contains("Unauthorized") =>
+                            {
+                                tracing::debug!(error = %msg, "stopping client activity lease heartbeat");
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "client activity heartbeat failed; will retry");
+                            }
+                        }
+                    }
+                });
+
                 // Run the active session until socket drop, reconnect request, or shutdown.
                 let session_started = Instant::now();
                 let auth_client = cached_auth.as_ref().expect("auth client initialized");
@@ -750,6 +850,7 @@ async fn run_supervisor(
 
                 cfg_task.abort();
                 telemetry_task.abort();
+                activity_task.abort();
                 {
                     shell.write().await.mark_disconnected();
                     // Publish the stale detail views before any later Live handshake.
@@ -1973,7 +2074,35 @@ mod shutdown_tests {
     fn heavy_mutations_get_extended_rpc_timeout() {
         assert_eq!(rpc_timeout_for("projects.mutate"), Duration::from_secs(180));
         assert_eq!(rpc_timeout_for("server.runStorageCleanup"), Duration::from_secs(180));
+        assert_eq!(
+            rpc_timeout_for(methods::SERVER_REFRESH_PROVIDERS),
+            Duration::from_secs(45)
+        );
         assert_eq!(rpc_timeout_for("orchestration.dispatchCommand"), DEFAULT_RPC_TIMEOUT);
+    }
+
+    #[test]
+    fn formats_utc_iso8601_and_client_activity_payload() {
+        assert_eq!(format_utc_iso8601(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        // 2024-02-29T23:59:59.500Z (leap day)
+        let leap = UNIX_EPOCH + Duration::from_millis(1_709_251_199_500);
+        assert_eq!(format_utc_iso8601(leap), "2024-02-29T23:59:59.500Z");
+        // 2026-12-21T05:30:00.000Z
+        let dec_2026 = UNIX_EPOCH + Duration::from_secs(1_797_831_000);
+        assert_eq!(format_utc_iso8601(dec_2026), "2026-12-21T05:30:00.000Z");
+
+        let payload = client_activity_payload("env-phi", "macos-client-1", dec_2026);
+        assert_eq!(payload["environmentId"], "env-phi");
+        assert_eq!(payload["clientId"], "macos-client-1");
+        assert_eq!(payload["clientKind"], "desktop-renderer");
+        assert_eq!(payload["visible"], true);
+        assert_eq!(payload["focused"], true);
+        assert_eq!(payload["recentlyInteracted"], true);
+        assert_eq!(payload["appState"], "active");
+        assert_eq!(payload["ttlMs"], CLIENT_ACTIVITY_TTL_MS);
+        assert_eq!(payload["observedAt"], "2026-12-21T05:30:00.000Z");
+        assert_eq!(payload["scopes"][0]["type"], "provider-status");
+        assert_eq!(payload["scopes"][1]["type"], "diagnostics");
     }
 
     #[tokio::test]

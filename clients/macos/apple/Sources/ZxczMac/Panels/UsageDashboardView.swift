@@ -72,11 +72,12 @@ struct UsageDashboardView: View {
 
                 Button {
                     loadUsage(awaitRefresh: true)
+                    store.refreshUsageLimits(force: true)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .disabled(isLoading)
+                .disabled(isLoading && store.isRefreshingQuotaLimits)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -143,9 +144,25 @@ struct UsageDashboardView: View {
                     // Live Provider Quotas
                     if !store.quotaAccounts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Provider Quotas")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text("Provider Quotas")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                if store.isRefreshingQuotaLimits {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Spacer()
+                                Button {
+                                    store.refreshUsageLimits(force: true)
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isRefreshingQuotaLimits)
+                                .help("Refresh provider & CPA quotas")
+                            }
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
                                 ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
                                     QuotaAccountRingsView(account: acct)
@@ -249,13 +266,19 @@ struct UsageDashboardView: View {
             }
         }
         .background(theme.bgApp)
-        .onAppear { loadUsage(awaitRefresh: false) }
+        .onAppear {
+            loadUsage(awaitRefresh: false)
+            store.refreshUsageLimits(force: false)
+        }
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
         }
         .onChange(of: window) { _, _ in loadUsage(awaitRefresh: false) }
-        .onChange(of: store.connectionGeneration) { _, _ in loadUsage(awaitRefresh: false) }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            loadUsage(awaitRefresh: false)
+            store.refreshUsageLimits(force: false)
+        }
     }
 
     private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {
