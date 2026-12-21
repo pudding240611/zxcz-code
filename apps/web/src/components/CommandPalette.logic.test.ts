@@ -1,11 +1,19 @@
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2RemoteStopStatus,
+} from "@t3tools/contracts";
 import type { Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
   newThreadNoProjectIndex,
   buildNestedSearchItems,
+  buildRetryRemoteStopActionItem,
   resolveCommandPaletteProject,
   buildThreadActionItems,
   buildLinkedThreadActionItems,
@@ -985,5 +993,105 @@ describe("newThreadNoProjectIndex", () => {
   it("keeps a pinned or current scratch project in its own place", () => {
     expect(newThreadNoProjectIndex([entry(false, true, true), entry()])).toBe(0);
     expect(newThreadNoProjectIndex([entry(true), entry(true, false, true), entry()])).toBe(1);
+  });
+});
+
+describe("buildRetryRemoteStopActionItem", () => {
+  const threadId = ThreadId.make("remote-stop-thread");
+  const runId = RunId.make("run:remote-stop");
+  const unknownStatus: OrchestrationV2RemoteStopStatus = {
+    state: "remote_state_unknown",
+    needsAttention: true,
+    runId,
+    writerLockHolderThreadId: threadId,
+    detail: "Runner stop timed out.",
+    updatedAt: "2026-07-28T10:00:00.000Z",
+  };
+  const confirmedStatus: OrchestrationV2RemoteStopStatus = {
+    state: "remote_terminal_confirmed",
+    needsAttention: false,
+    runId,
+    writerLockHolderThreadId: null,
+    detail: null,
+    updatedAt: "2026-07-28T10:01:00.000Z",
+  };
+
+  it("returns null without crashing when activeThread is undefined or null", () => {
+    const forceStopThread = vi.fn(async () => {});
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: undefined,
+        detailRemoteStopStatus: unknownStatus,
+        canForceStop: true,
+        icon: null,
+        forceStopThread,
+      }),
+    ).toBeNull();
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: null,
+        detailRemoteStopStatus: unknownStatus,
+        canForceStop: true,
+        icon: null,
+        forceStopThread,
+      }),
+    ).toBeNull();
+  });
+
+  it("uses authoritative detail remoteStopStatus over stale shell status in both directions", async () => {
+    const forceStopThread = vi.fn(async () => {});
+
+    // Detail has remote_state_unknown while shell is still null -> shows Retry stop.
+    const item = buildRetryRemoteStopActionItem({
+      activeThread: makeThreadFixture({ id: threadId, remoteStopStatus: null }),
+      detailRemoteStopStatus: unknownStatus,
+      canForceStop: true,
+      icon: null,
+      forceStopThread,
+    });
+    expect(item).not.toBeNull();
+    expect(item?.title).toBe("Retry stop");
+    await item?.run();
+    expect(forceStopThread).toHaveBeenCalledWith(threadId, runId);
+
+    // Detail confirms or clears stop while shell still holds stale remote_state_unknown -> hides Retry stop.
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: makeThreadFixture({ id: threadId, remoteStopStatus: unknownStatus }),
+        detailRemoteStopStatus: confirmedStatus,
+        canForceStop: true,
+        icon: null,
+        forceStopThread,
+      }),
+    ).toBeNull();
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: makeThreadFixture({ id: threadId, remoteStopStatus: unknownStatus }),
+        detailRemoteStopStatus: null,
+        canForceStop: true,
+        icon: null,
+        forceStopThread,
+      }),
+    ).toBeNull();
+
+    // Detail not yet loaded (undefined) falls back to shell status, gated on canForceStop.
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: makeThreadFixture({ id: threadId, remoteStopStatus: unknownStatus }),
+        detailRemoteStopStatus: undefined,
+        canForceStop: true,
+        icon: null,
+        forceStopThread,
+      }),
+    ).not.toBeNull();
+    expect(
+      buildRetryRemoteStopActionItem({
+        activeThread: makeThreadFixture({ id: threadId, remoteStopStatus: unknownStatus }),
+        detailRemoteStopStatus: undefined,
+        canForceStop: false,
+        icon: null,
+        forceStopThread,
+      }),
+    ).toBeNull();
   });
 });

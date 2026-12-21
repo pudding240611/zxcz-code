@@ -7,10 +7,8 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { useState } from "react";
 
-import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { useServerConfigs } from "../../state/entities";
+import { readThreadShell, useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
-import { environmentThreadShells } from "../../state/threads";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -50,9 +48,7 @@ export function useForceStopThread(environmentId: EnvironmentId) {
     const holderId = result.value.remoteStop?.writerLockHolderThreadId ?? null;
     const writerLockHolderTitle =
       holderId !== null && holderId !== threadId
-        ? (appAtomRegistry.get(
-            environmentThreadShells.threadShellAtom(scopeThreadRef(environmentId, holderId)),
-          )?.title ?? null)
+        ? (readThreadShell(scopeThreadRef(environmentId, holderId))?.title ?? null)
         : null;
     const notice = presentForceStopOutcome(
       { threadId, result: result.value, writerLockHolderTitle },

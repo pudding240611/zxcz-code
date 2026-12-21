@@ -23,7 +23,10 @@ import {
 import {
   type ScopedThreadRef,
   type EnvironmentId,
+  type OrchestrationV2RemoteStopStatus,
   type ProjectId,
+  type RunId,
+  type ThreadId,
   type EnvironmentMachineKind,
   type FilesystemBrowseEntry,
   type KeybindingCommand,
@@ -32,6 +35,7 @@ import {
   THREAD_JUMP_KEYBINDING_COMMANDS,
 } from "@t3tools/contracts";
 import { filterFilesystemBrowseEntries } from "@t3tools/client-runtime/state/filesystem";
+import { resolveThreadRemoteStopStatus } from "@t3tools/client-runtime/state/thread-execution";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { type ReactNode } from "react";
 import { msg } from "gt-react";
@@ -963,4 +967,34 @@ export function newThreadNoProjectIndex(
   }
   const pinnedCount = projects.filter((entry) => entry.pinned).length;
   return Math.min(pinnedCount + 1, projects.length);
+}
+
+export function buildRetryRemoteStopActionItem(
+  input: {
+    readonly activeThread: Pick<Thread, "id" | "remoteStopStatus"> | null | undefined;
+    readonly detailRemoteStopStatus: OrchestrationV2RemoteStopStatus | null | undefined;
+    readonly canForceStop: boolean;
+    readonly icon: ReactNode;
+    readonly forceStopThread: (threadId: ThreadId, runId?: RunId) => Promise<void>;
+  },
+  resolve: MessageResolver = m,
+): CommandPaletteActionItem | null {
+  if (input.activeThread == null || !input.canForceStop) return null;
+  const resolved = resolveThreadRemoteStopStatus(
+    input.detailRemoteStopStatus,
+    input.activeThread.remoteStopStatus,
+  );
+  if (resolved?.state !== "remote_state_unknown") return null;
+  const threadId = input.activeThread.id;
+  const remoteStopRunId = resolved.runId ?? undefined;
+  return {
+    kind: "action",
+    value: "action:retry-remote-stop",
+    searchTerms: ["retry", "stop", "force stop", "remote", "unlock", "writer lock"],
+    title: resolve(msg("Retry stop")),
+    icon: input.icon,
+    run: async () => {
+      await input.forceStopThread(threadId, remoteStopRunId);
+    },
+  };
 }

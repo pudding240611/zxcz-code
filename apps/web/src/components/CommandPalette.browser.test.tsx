@@ -1,5 +1,13 @@
+import { RegistryContext } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2RemoteStopStatus,
+} from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -8,6 +16,7 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import { environmentThreadDetails } from "../state/threads";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
@@ -18,6 +27,8 @@ const entities = vi.hoisted(() => ({
   activeThread: undefined as Thread | undefined,
   delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
   handleNewThread: vi.fn(async () => undefined),
+  canForceStop: false,
+  forceStopThread: vi.fn(async () => undefined),
 }));
 vi.mock("../state/server", async (original) => {
   const actual = await original<typeof import("../state/server")>();
@@ -50,6 +61,13 @@ vi.mock("../state/entities", async (original) => ({
   useVisibleThreadShells: () => entities.threads,
   useDelegatedUnderParent: () => entities.delegatedUnderParent,
 }));
+vi.mock("./chat/useForceStopThread", () => ({
+  useForceStopThread: () => ({
+    canForceStop: entities.canForceStop,
+    stoppingThreadId: null,
+    forceStopThread: entities.forceStopThread,
+  }),
+}));
 
 function setup(state: Partial<typeof entities> = {}) {
   // Earlier browser test files share this origin's localStorage; a remembered project
@@ -61,6 +79,8 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.activeThread = state.activeThread;
   entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
   entities.handleNewThread.mockClear();
+  entities.canForceStop = state.canForceStop ?? false;
+  entities.forceStopThread.mockClear();
 }
 
 function makeProject(title: string): Project {
@@ -383,5 +403,104 @@ describe("CommandPalette open intents", () => {
 
     await userEvent.keyboard("{Escape}");
     await expect.element(palette).not.toBeInTheDocument();
+  });
+
+  it("opens without crashing when there is no active thread", async () => {
+    setup({ activeThread: undefined, canForceStop: true });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({});
+
+    await expect
+      .element(page.getByPlaceholder("Search commands, projects, and threads..."))
+      .toHaveFocus();
+    await expect
+      .element(page.getByRole("option", { name: /^Retry stop$/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it("prefers authoritative detail remoteStopStatus over stale shell status for Retry stop", async () => {
+    const environmentId = EnvironmentId.make("remote");
+    const threadId = ThreadId.make("remote-stop-thread");
+    const runId = RunId.make("run:remote-stop");
+    const unknownStatus: OrchestrationV2RemoteStopStatus = {
+      state: "remote_state_unknown",
+      needsAttention: true,
+      runId,
+      writerLockHolderThreadId: threadId,
+      detail: "Runner stop request timed out.",
+      updatedAt: "2026-07-28T10:00:00.000Z",
+    };
+    const confirmedStatus: OrchestrationV2RemoteStopStatus = {
+      state: "remote_terminal_confirmed",
+      needsAttention: false,
+      runId,
+      writerLockHolderThreadId: null,
+      detail: null,
+      updatedAt: "2026-07-28T10:01:00.000Z",
+    };
+    const registry = AtomRegistry.make();
+    const detailStatusAtom = Atom.make<OrchestrationV2RemoteStopStatus | null | undefined>(
+      unknownStatus,
+    );
+    using _remoteStopAtom = vi
+      .spyOn(environmentThreadDetails, "remoteStopStatusAtom")
+      .mockReturnValue(detailStatusAtom);
+
+    // Authoritative detail reports remote_state_unknown even while the shell is still null.
+    setup({
+      activeThread: makeThreadFixture({
+        environmentId,
+        id: threadId,
+        remoteStopStatus: null,
+      }),
+      canForceStop: true,
+    });
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <CommandPalette>{null}</CommandPalette>
+      </RegistryContext.Provider>,
+    );
+
+    openCommandPalette({ query: "Retry stop" });
+    const retryOption = page.getByRole("option", { name: /^Retry stop$/ });
+    await expect.element(retryOption).toBeVisible();
+    await retryOption.click();
+    await vi.waitFor(() => expect(entities.forceStopThread).toHaveBeenCalledWith(threadId, runId));
+
+    // Authoritative detail confirms/clears stop even while the shell still carries stale unknown.
+    setup({
+      activeThread: makeThreadFixture({
+        environmentId,
+        id: threadId,
+        remoteStopStatus: unknownStatus,
+      }),
+      canForceStop: true,
+    });
+    registry.set(detailStatusAtom, confirmedStatus);
+    await screen.rerender(
+      <RegistryContext.Provider value={registry}>
+        <CommandPalette>{null}</CommandPalette>
+      </RegistryContext.Provider>,
+    );
+    openCommandPalette({ query: "Retry stop" });
+    await expect
+      .element(page.getByPlaceholder("Search commands, projects, and threads..."))
+      .toHaveValue("Retry stop");
+    await expect
+      .element(page.getByRole("option", { name: /^Retry stop$/ }))
+      .not.toBeInTheDocument();
+
+    // Live detail update to remote_state_unknown shows Retry stop, then null clears it over stale shell.
+    await act(() => {
+      registry.set(detailStatusAtom, unknownStatus);
+    });
+    await expect.element(page.getByRole("option", { name: /^Retry stop$/ })).toBeVisible();
+    await act(() => {
+      registry.set(detailStatusAtom, null);
+    });
+    await expect
+      .element(page.getByRole("option", { name: /^Retry stop$/ }))
+      .not.toBeInTheDocument();
   });
 });

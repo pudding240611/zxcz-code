@@ -32,6 +32,8 @@ vi.mock(import("@effect/atom-react"), async (importOriginal) => ({
 
 vi.mock(import("../../state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
+  readThreadShell: (() =>
+    state.holderTitle === null ? null : { title: state.holderTitle }) as never,
   useServerConfigs: (() =>
     new Map([
       [
@@ -39,12 +41,6 @@ vi.mock(import("../../state/entities"), async (importOriginal) => ({
         { environment: { capabilities: { threadForceStop: state.supported } } },
       ],
     ])) as never,
-}));
-
-vi.mock(import("../../rpc/atomRegistry"), () => ({
-  appAtomRegistry: {
-    get: () => (state.holderTitle === null ? null : { title: state.holderTitle }),
-  } as never,
 }));
 
 vi.mock(import("../ui/toast"), () => ({
