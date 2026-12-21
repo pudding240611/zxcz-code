@@ -116,7 +116,8 @@ export function coalesceReentrantCalls(run: () => void): () => void {
   };
 }
 
-const EXPANDED_DIRECTORIES_STORAGE_KEY = "t3code.fileTreeExpandedDirectories";
+const EXPANDED_DIRECTORIES_STORAGE_KEY = "zxcz:file-tree-expanded-directories";
+const LEGACY_EXPANDED_DIRECTORIES_STORAGE_KEYS = ["t3code.fileTreeExpandedDirectories"] as const;
 // Roots are kept most recent first and capped so worktrees that come and go do not grow storage.
 const MAX_STORED_ROOTS = 20;
 // Every restored folder is listed when the panel mounts, so a root keeps the folders nearest it.
@@ -127,7 +128,13 @@ const StoredExpandedDirectories = Schema.Array(
 
 function readStoredExpandedDirectories() {
   try {
-    return getLocalStorageItem(EXPANDED_DIRECTORIES_STORAGE_KEY, StoredExpandedDirectories) ?? [];
+    return (
+      getLocalStorageItem(
+        EXPANDED_DIRECTORIES_STORAGE_KEY,
+        StoredExpandedDirectories,
+        LEGACY_EXPANDED_DIRECTORIES_STORAGE_KEYS,
+      ) ?? []
+    );
   } catch (error) {
     console.error(error);
     return [];
@@ -156,6 +163,7 @@ export function writeExpandedDirectories(root: string, paths: readonly string[])
       EXPANDED_DIRECTORIES_STORAGE_KEY,
       next.slice(0, MAX_STORED_ROOTS),
       StoredExpandedDirectories,
+      LEGACY_EXPANDED_DIRECTORIES_STORAGE_KEYS,
     );
   } catch (error) {
     console.error(error);

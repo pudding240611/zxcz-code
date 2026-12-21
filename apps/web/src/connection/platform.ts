@@ -43,6 +43,8 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
+import { readMigratedStorageValue, writeMigratedStorageValue } from "../lib/zxczStorage";
+
 import { APP_VERSION } from "../branding";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
@@ -349,16 +351,16 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
   },
 );
 
-const ANALYTICS_DEVICE_ID_KEY = "t3code:analytics-device-id";
+const ANALYTICS_DEVICE_ID_KEY = "zxcz:analytics-device-id";
 
 // Lives as long as this browser profile's site data. Storage can be blocked, which only drops the id.
 const analyticsDevice = {
   id: Effect.sync(
     Option.liftThrowable(() => {
-      const existing = window.localStorage.getItem(ANALYTICS_DEVICE_ID_KEY);
+      const existing = readMigratedStorageValue(window.localStorage, ANALYTICS_DEVICE_ID_KEY);
       if (existing) return existing;
       const created = randomUUID();
-      window.localStorage.setItem(ANALYTICS_DEVICE_ID_KEY, created);
+      writeMigratedStorageValue(window.localStorage, ANALYTICS_DEVICE_ID_KEY, created);
       return created;
     }),
   ),

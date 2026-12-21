@@ -154,4 +154,26 @@ describe("versionSkew", () => {
       ),
     ).toBe(false);
   });
+
+  it("migrates legacy t3code:version-mismatch-dismissals:v1 in place on read", () => {
+    const store = new Map<string, string>([
+      ["t3code:version-mismatch-dismissals:v1", JSON.stringify({ keys: ["env-1:0.0.34:0.0.33"] })],
+    ]);
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+        removeItem: (key: string) => store.delete(key),
+      },
+    });
+    try {
+      expect(isVersionMismatchDismissed("env-1:0.0.34:0.0.33")).toBe(true);
+      expect(store.get("zxcz:version-mismatch-dismissals:v1")).toBe(
+        JSON.stringify({ keys: ["env-1:0.0.34:0.0.33"] }),
+      );
+      expect(store.has("t3code:version-mismatch-dismissals:v1")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

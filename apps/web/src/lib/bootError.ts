@@ -1,9 +1,11 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 
+import { readMigratedStorageValue, writeMigratedStorageValue } from "./zxczStorage";
+
 const FALLBACK_TRIAGE_COMMAND = "t3 triage";
 const DOWNLOAD_URL = "https://github.com/pudding240611/zxcz-code/releases";
 const ISSUE_URL = "https://github.com/pudding240611/zxcz-code/issues/new";
-const LAST_FAILURE_KEY = "t3code:boot-failed-at";
+const LAST_FAILURE_KEY = "zxcz:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
 const MAX_ERROR_CHARS = 6_000;
@@ -146,8 +148,8 @@ function readEnvironment(bridge: DesktopBridge | undefined): BootErrorEnvironmen
 /** Opens More options by default when startup already failed in this tab a moment ago. */
 function isRepeatFailure(now: number) {
   try {
-    const previous = Number(sessionStorage.getItem(LAST_FAILURE_KEY));
-    sessionStorage.setItem(LAST_FAILURE_KEY, String(now));
+    const previous = Number(readMigratedStorageValue(sessionStorage, LAST_FAILURE_KEY));
+    writeMigratedStorageValue(sessionStorage, LAST_FAILURE_KEY, String(now));
     return now - previous < REPEAT_FAILURE_MS;
   } catch {
     return false;

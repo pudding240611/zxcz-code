@@ -17,6 +17,11 @@ import { msg } from "gt-react";
 import { APP_VERSION } from "~/branding";
 import { environmentCatalog } from "~/connection/catalog";
 import { m } from "~/i18n/messages";
+import {
+  readMigratedStorageValue,
+  removeMigratedStorageValue,
+  writeMigratedStorageValue,
+} from "~/lib/zxczStorage";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { desktopUpdateStateAtom } from "~/state/desktopUpdate";
 import { serverEnvironment } from "~/state/server";
@@ -204,7 +209,7 @@ export function postponeUpdateRestart(): void {
   decideRestart?.(false);
 }
 
-const SAVED_RESULT_KEY = "t3code:update-everything-result:v1";
+const SAVED_RESULT_KEY = "zxcz:update-everything-result:v1";
 const SAVED_RESULT_MAX_AGE_MS = 10 * 60 * 1000;
 // Covers a background service's 30-minute trial start, like the server update itself.
 const HANDOFF_TIMEOUT_MS = 32 * 60 * 1000;
@@ -252,7 +257,8 @@ export function saveUpdateEverythingResult(result: UpdateEverythingResult): void
     ];
   });
   try {
-    window.localStorage.setItem(
+    writeMigratedStorageValue(
+      window.localStorage,
       SAVED_RESULT_KEY,
       JSON.stringify({
         savedAt: Date.now(),
@@ -269,15 +275,15 @@ export function saveUpdateEverythingResult(result: UpdateEverythingResult): void
 
 export function clearSavedUpdateEverythingResult(): void {
   try {
-    window.localStorage.removeItem(SAVED_RESULT_KEY);
+    removeMigratedStorageValue(window.localStorage, SAVED_RESULT_KEY);
   } catch {}
 }
 
 function takeSavedUpdateEverythingResult(): typeof SavedResult.Type | null {
   try {
-    const raw = window.localStorage.getItem(SAVED_RESULT_KEY);
+    const raw = readMigratedStorageValue(window.localStorage, SAVED_RESULT_KEY);
     if (raw === null) return null;
-    window.localStorage.removeItem(SAVED_RESULT_KEY);
+    removeMigratedStorageValue(window.localStorage, SAVED_RESULT_KEY);
     return Option.getOrNull(
       Option.filter(
         decodeSavedResult(raw),

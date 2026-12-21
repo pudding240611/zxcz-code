@@ -2,6 +2,7 @@ import { VoiceTranscriptionDestination } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
+import { readMigratedStorageValue, removeMigratedStorageValue } from "../lib/zxczStorage";
 import {
   getLocalStorageItem,
   readLocalStorageValue,
@@ -11,8 +12,8 @@ import {
 } from "../hooks/useLocalStorage";
 
 // Separate keys: a stale window saving ordinary preferences must not restore either grant.
-const AUDIO_KEY = "t3code:voice-audio-grant:v1";
-const CLEANUP_KEY = "t3code:voice-cleanup-grant:v1";
+const AUDIO_KEY = "zxcz:voice-audio-grant:v1";
+const CLEANUP_KEY = "zxcz:voice-cleanup-grant:v1";
 // "device" is Apple Speech in the macOS desktop app. Audio stays on this device, so it stays out of the shared contract.
 const AudioDestination = Schema.Union([
   VoiceTranscriptionDestination,
@@ -37,7 +38,7 @@ const readChoice = () => readLocalStorageValue(AUDIO_KEY, null, AudioChoice);
 
 function readSaveMarker(id: string | undefined) {
   try {
-    return id ? window.localStorage.getItem(savedKey(id)) : null;
+    return id ? readMigratedStorageValue(window.localStorage, savedKey(id)) : null;
   } catch {
     return undefined;
   }
@@ -65,7 +66,7 @@ function replaceChoice(choice: AudioChoice, previous = readChoice()) {
   const old = pendingGrant(previous);
   writeLocalStorageValue(AUDIO_KEY, choice, null, AudioChoice);
   if (old && pendingGrant(getLocalStorageItem(AUDIO_KEY, AudioChoice))?.id !== old.id)
-    window.localStorage.removeItem(savedKey(old.id));
+    removeMigratedStorageValue(window.localStorage, savedKey(old.id));
 }
 
 export function chooseAudioDestination(destination: AudioDestination | null) {
@@ -94,7 +95,7 @@ export function bindAudioGrant(id: string) {
     let cachedRaw: string | null = null;
     let choice: AudioChoice = null;
     const current = () => {
-      const raw = window.localStorage.getItem(AUDIO_KEY);
+      const raw = readMigratedStorageValue(window.localStorage, AUDIO_KEY);
       if (raw !== cachedRaw) {
         choice = raw ? decodeChoice(raw) : null;
         cachedRaw = raw;

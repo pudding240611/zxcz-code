@@ -41,7 +41,7 @@ function setup({ sent = 0, writable = true, alreadyStarred = false } = {}) {
   page.focused = true;
   page.activeElement = null;
   page.events = new EventTarget();
-  const store = new Map([["t3code:github-star-prompt:sent", String(sent)]]);
+  const store = new Map([["zxcz:github-star-prompt:sent", String(sent)]]);
   vi.stubGlobal("document", {
     hasFocus: () => page.focused,
     get activeElement() {
@@ -56,6 +56,9 @@ function setup({ sent = 0, writable = true, alreadyStarred = false } = {}) {
       setItem: (key: string, value: string) => {
         if (!writable) throw new Error("QuotaExceededError");
         store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
       },
     },
   });
@@ -150,7 +153,7 @@ describe("recordPromptSent", () => {
     starred.failed = true;
     await (await startSession()).send();
     expect(add).not.toHaveBeenCalled();
-    expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
+    expect(store.has("zxcz:github-star-prompt:dismissed")).toBe(false);
     starred.failed = false;
     await (await startSession()).send();
     expect(add).toHaveBeenCalledOnce();
@@ -159,7 +162,7 @@ describe("recordPromptSent", () => {
 
   it("never asks when another tab dismisses it during the star check", async () => {
     const store = setup({ sent: 5 });
-    starred.duringCheck = () => store.set("t3code:github-star-prompt:dismissed", "true");
+    starred.duringCheck = () => store.set("zxcz:github-star-prompt:dismissed", "true");
     await (await startSession()).send();
     expect(add).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
@@ -170,7 +173,7 @@ describe("recordPromptSent", () => {
     click(add.mock.lastCall?.[0].actionProps);
     await vi.advanceTimersByTimeAsync(0);
     expect(update.mock.lastCall?.[1]).toMatchObject({ title: "Thanks for the star!" });
-    expect(store.get("t3code:github-star-prompt:dismissed")).toBe("true");
+    expect(store.get("zxcz:github-star-prompt:dismissed")).toBe("true");
     expect(openExternal).not.toHaveBeenCalled();
 
     setup({ sent: 5 });
@@ -194,6 +197,24 @@ describe("recordPromptSent", () => {
     expect(openExternal).not.toHaveBeenCalled();
     click(typeof fallback === "object" ? fallback.actionProps : undefined);
     expect(openExternal).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
+  });
+
+  it("migrates legacy t3code star-prompt count and dismissal keys in place", async () => {
+    const store = setup();
+    store.clear();
+    store.set("t3code:github-star-prompt:sent", "5");
+    await (await startSession()).send();
+    expect(add).toHaveBeenCalledOnce();
+    expect(store.get("zxcz:github-star-prompt:sent")).toBe("6");
+    expect(store.has("t3code:github-star-prompt:sent")).toBe(false);
+
+    store.clear();
+    store.set("t3code:github-star-prompt:dismissed", "true");
+    await (await startSession()).send();
+    expect(add).toHaveBeenCalledOnce();
+    expect(store.get("zxcz:github-star-prompt:dismissed")).toBe("true");
+    expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
     vi.unstubAllGlobals();
   });
 });

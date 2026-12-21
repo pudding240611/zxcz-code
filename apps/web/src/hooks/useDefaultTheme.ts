@@ -1,11 +1,12 @@
+import { readMigratedStorageValue, writeMigratedStorageValue } from "../lib/zxczStorage";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { themeServerSettingsAtom } from "../state/server";
 import { getThemeDefinition, singleAppearanceOf, subscribeToCustomThemes } from "../themePalette";
 import { getThemeSnapshot, setAppearanceMode, setTheme } from "./useTheme";
 
-const APPLIED_DEFAULT_THEME_STORAGE_PREFIX = "t3code:default-theme-applied:v2:";
-const APPLIED_DEFAULT_APPEARANCE_STORAGE_PREFIX = "t3code:default-appearance-applied:v1:";
+const APPLIED_DEFAULT_THEME_STORAGE_PREFIX = "zxcz:default-theme-applied:v2:";
+const APPLIED_DEFAULT_APPEARANCE_STORAGE_PREFIX = "zxcz:default-appearance-applied:v1:";
 
 /** Include set time so reasserting the same theme still applies. */
 export function defaultThemeGeneration(theme: string, setAt: string): string {
@@ -44,7 +45,7 @@ export function themeSetsOwnMode(input: {
 function readAppliedGeneration(storageKey: string): string | null {
   if (typeof window === "undefined") return null;
   try {
-    return window.localStorage.getItem(storageKey);
+    return readMigratedStorageValue(window.localStorage, storageKey);
   } catch {
     return null;
   }
@@ -52,7 +53,7 @@ function readAppliedGeneration(storageKey: string): string | null {
 
 function writeAppliedGeneration(storageKey: string, generation: string): void {
   try {
-    window.localStorage.setItem(storageKey, generation);
+    writeMigratedStorageValue(window.localStorage, storageKey, generation);
   } catch {}
 }
 
