@@ -1657,7 +1657,10 @@ export const layer: Layer.Layer<
         if (Option.isNone(prepared)) return yield* failRemote();
         const acquired = yield* Effect.try({
           try: () => {
-            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id);
+            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
+              projectId,
+              cwd,
+            });
           },
           catch: RemoteBinding.unavailable,
         }).pipe(Effect.result);

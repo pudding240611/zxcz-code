@@ -39,6 +39,12 @@ interface RemoteJobTracker {
     | { readonly ok: false; readonly reason: "uncertain_mutation" | "fenced_or_timeout" }
   >;
   readonly endExecute: (tokenSeq: number, transportFailed: boolean) => void;
+  readonly finishExecute: (
+    tokenSeq: number,
+    result: Readonly<Record<string, unknown>>,
+    startedAtEpoch: number | undefined,
+    transportFailed: boolean,
+  ) => ReadonlyArray<string>;
   readonly endMutation: (tokenSeq: number, transportFailed: boolean) => void;
   readonly isFenced: () => boolean;
   readonly ingestExecuteOutput: (
@@ -2365,7 +2371,15 @@ export function createRemoteJobTracker(input: {
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
   readonly executeRecoveryGraceMs?: number | undefined;
+  readonly onStateChange?: (() => void) | undefined;
 }): RemoteJobTracker {
+  const notifyStateChange = () => {
+    try {
+      input.onStateChange?.();
+    } catch {
+      // Persistence listeners must not disrupt remote tool execution or job control.
+    }
+  };
   const jobs = new Map<string, "active" | "terminal">();
   const ownedJobIds = new Set<string>();
   const confirmedProjectJobIds = new Set<string>();
@@ -2494,6 +2508,7 @@ export function createRemoteJobTracker(input: {
       });
       promise.catch(() => undefined);
       activeMutations.set(seq, { promise, resolve, reject });
+      notifyStateChange();
       return { ok: true, seq, epoch: currentExecuteEpoch };
     }
     const epoch = ++currentExecuteEpoch;
@@ -2506,6 +2521,7 @@ export function createRemoteJobTracker(input: {
     });
     promise.catch(() => undefined);
     activeExecutes.set(seq, { promise, resolve, reject });
+    notifyStateChange();
     return { ok: true, seq, epoch };
   };
 
@@ -3074,7 +3090,7 @@ export function createRemoteJobTracker(input: {
     };
   }
 
-  const ingestExecuteOutput = (
+  const ingestExecuteOutputInternal = (
     result: Readonly<Record<string, unknown>>,
     startedAtEpoch?: number,
   ): ReadonlyArray<string> => {
@@ -3414,6 +3430,7 @@ export function createRemoteJobTracker(input: {
       return;
     }
     const requireStateForAllTargets = toolName === "observe_jobs";
+    let changed = false;
     for (const id of targetIds) {
       if (!jobs.has(id)) continue;
       const state = evalRes.states.get(id);
@@ -3425,9 +3442,11 @@ export function createRemoteJobTracker(input: {
       ) {
         invalidateInFlightReconcile();
         markJobContradicted(id);
+        changed = true;
       } else if (state === "active") {
         invalidateInFlightReconcile();
         setJobActive(id);
+        changed = true;
       } else if (state === "terminal") {
         if (
           observedBeforeEpoch !== undefined &&
@@ -3437,8 +3456,10 @@ export function createRemoteJobTracker(input: {
         }
         contradictedJobIds.delete(id);
         jobs.set(id, "terminal");
+        changed = true;
       }
     }
+    if (changed) notifyStateChange();
   };
 
   const exportPendingState = (): RemotePendingWorkState => {
@@ -3560,6 +3581,7 @@ export function createRemoteJobTracker(input: {
         () => {
           markUncertainExecute();
           inheritedExecutes.delete(rawPending);
+          notifyStateChange();
         },
         (reason) => {
           const inheritedDeadline =
@@ -3573,6 +3595,7 @@ export function createRemoteJobTracker(input: {
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + executeRecoveryGraceMs,
           );
           inheritedExecutes.delete(rawPending);
+          notifyStateChange();
         },
       );
     }
@@ -3582,6 +3605,7 @@ export function createRemoteJobTracker(input: {
       rawPending.then(
         () => {
           inheritedMutations.delete(rawPending);
+          notifyStateChange();
         },
         (reason) => {
           const inheritedDeadline =
@@ -3594,9 +3618,11 @@ export function createRemoteJobTracker(input: {
             inheritedDeadline > 0 ? inheritedDeadline : performance.now() + mutationRecoveryGraceMs,
           );
           inheritedMutations.delete(rawPending);
+          notifyStateChange();
         },
       );
     }
+    notifyStateChange();
   };
 
   const canDiscoverJobs = () =>
@@ -3682,6 +3708,7 @@ export function createRemoteJobTracker(input: {
     ) {
       uncertainMutation = false;
       uncertainMutationDeadlineMs = 0;
+      notifyStateChange();
       return true;
     }
     return false;
@@ -4483,12 +4510,36 @@ export function createRemoteJobTracker(input: {
         const deadline = performance.now() + executeRecoveryGraceMs;
         markUncertainExecute();
         armExecuteGrace(deadline);
+        notifyStateChange();
         const err = new Error("Remote command execution was interrupted or timed out.");
         Object.defineProperty(err, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
       } else {
+        notifyStateChange();
         entry.resolve();
       }
+    },
+    finishExecute: (tokenSeq, result, startedAtEpoch, transportFailed) => {
+      const entry = activeExecutes.get(tokenSeq);
+      invalidateInFlightReconcile();
+      let rejectErr: Error | undefined;
+      if (entry) {
+        activeExecutes.delete(tokenSeq);
+        if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
+          const deadline = performance.now() + executeRecoveryGraceMs;
+          markUncertainExecute();
+          armExecuteGrace(deadline);
+          rejectErr = new Error("Remote command execution was interrupted or timed out.");
+          Object.defineProperty(rejectErr, EXECUTE_DEADLINE_SYMBOL, { value: deadline });
+        }
+      }
+      const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
+      notifyStateChange();
+      if (entry) {
+        if (rejectErr) entry.reject(rejectErr);
+        else entry.resolve();
+      }
+      return ownedIds;
     },
     endMutation: (tokenSeq, transportFailed) => {
       const entry = activeMutations.get(tokenSeq);
@@ -4498,17 +4549,21 @@ export function createRemoteJobTracker(input: {
       if (transportFailed) {
         const deadline = performance.now() + mutationRecoveryGraceMs;
         armMutationGrace(deadline);
+        notifyStateChange();
         const err = new Error("Remote file mutation failed or timed out.");
         Object.defineProperty(err, MUTATION_DEADLINE_SYMBOL, { value: deadline });
         entry.reject(err);
       } else {
+        notifyStateChange();
         entry.resolve();
       }
     },
     isFenced: () => fenced,
     ingestExecuteOutput: (result, startedAtEpoch) => {
       invalidateInFlightReconcile();
-      return ingestExecuteOutput(result, startedAtEpoch);
+      const ownedIds = ingestExecuteOutputInternal(result, startedAtEpoch);
+      notifyStateChange();
+      return ownedIds;
     },
     snapshotExecuteEpoch: () => currentExecuteEpoch,
     noteCorruptedJobControlCall: (
@@ -4517,11 +4572,14 @@ export function createRemoteJobTracker(input: {
     ): void => {
       if (toolName !== "observe_jobs") return;
       invalidateInFlightReconcile();
+      let changed = false;
       for (const id of requestedJobIds) {
         if (jobs.has(id)) {
           markJobContradicted(id);
+          changed = true;
         }
       }
+      if (changed) notifyStateChange();
     },
     ingestJobControlOutput,
     exportPendingState,
@@ -4534,11 +4592,13 @@ export function createRemoteJobTracker(input: {
       if (hasUnsettledExecutes()) {
         markUncertainExecute();
       }
+      notifyStateChange();
     },
     stopJobs: () => {
       if (!inFlightStop) {
         inFlightStop = executeStop().finally(() => {
           inFlightStop = undefined;
+          notifyStateChange();
         });
       }
       return inFlightStop;
@@ -4553,7 +4613,9 @@ export function createRemoteJobTracker(input: {
       const id = ++nextReconcileId;
       const slot: { readonly id: number; promise?: Promise<RemoteStopResult> } = { id };
       inFlightReconcile = slot;
-      const promise = executeStop(true, id);
+      const promise = executeStop(true, id).finally(() => {
+        notifyStateChange();
+      });
       if (inFlightReconcile === slot) {
         slot.promise = promise;
       }

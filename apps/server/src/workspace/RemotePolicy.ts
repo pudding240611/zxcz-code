@@ -441,6 +441,7 @@ export interface RemoteWorkspaceProxy {
   readonly stopJobs?: () => Promise<RemoteStopResult>;
   readonly exportPendingState?: () => RemotePendingWorkState;
   readonly adoptPendingState?: (state: RemotePendingWorkState) => void;
+  readonly onStateChange?: (listener: () => void) => () => void;
 }
 
 async function readChunkWithAbort(
@@ -1122,6 +1123,7 @@ export async function connectWorkspace(
     controlOptions?: RemoteControlCallOptions,
   ) => sendControlInternal(method, params, timeoutMs, "stop", controlOptions);
 
+  const stateListeners = new Set<() => void>();
   tracker = createRemoteJobTracker({
     binding,
     rawToolNames,
@@ -1133,6 +1135,11 @@ export async function connectWorkspace(
     mutationRecoveryGraceMs: options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
     executeRecoveryGraceMs:
       options?.executeRecoveryGraceMs ?? options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
+    onStateChange: () => {
+      for (const listener of stateListeners) {
+        listener();
+      }
+    },
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
     const injectProject = jobControl.has(name)
@@ -1178,6 +1185,7 @@ export async function connectWorkspace(
     }
     let receivedResponse = false;
     let definitiveRejection = false;
+    let executeFinished = false;
     let result: Record<string, unknown>;
     try {
       result = isEditTool
@@ -1196,6 +1204,10 @@ export async function connectWorkspace(
             )
           : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
+      if (isExecuteTool) {
+        executeFinished = true;
+        policy.recordOwnedJobs(tracker.finishExecute(opSeq, result, opEpoch, abort.signal.aborted));
+      }
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
       if (
@@ -1208,7 +1220,7 @@ export async function connectWorkspace(
       }
       throw err;
     } finally {
-      if (isExecuteTool) {
+      if (isExecuteTool && !executeFinished) {
         tracker.endExecute(
           opSeq,
           (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
@@ -1216,9 +1228,6 @@ export async function connectWorkspace(
       } else if (isEditTool) {
         tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
       }
-    }
-    if (isExecuteTool) {
-      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
     }
     if (abort.signal.aborted) return deny();
     if (jobControl.has(name)) {
@@ -1245,6 +1254,12 @@ export async function connectWorkspace(
     adoptPendingState: (state: RemotePendingWorkState) => {
       tracker.adoptPendingState(state);
       policy.recordOwnedJobs(state.ownedJobIds ?? []);
+    },
+    onStateChange: (listener: () => void) => {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
     },
     async handle(message: unknown) {
       const { method, params } = record(message);
