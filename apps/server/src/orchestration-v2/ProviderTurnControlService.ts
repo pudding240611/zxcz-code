@@ -57,7 +57,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
-    /** Persisting an unconfirmed remote stop failed and must be retried. */
+    /** Persisting the remote stop status failed and must be retried. */
     remoteStopPersistenceFailed: Schema.optional(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -823,22 +823,45 @@ export const layer: Layer.Layer<
                 remoteRoutes.hasConfirmedStop(input.threadId, ownerMatches)));
           if (unconfirmedDetail !== undefined) {
             yield* recordUnconfirmedRemoteStop(unconfirmedDetail);
-          } else if (shouldRecordConfirmedRemoteStop) {
+          } else if (shouldRecordConfirmedRemoteStop || input.remoteStopAccepted === true) {
             const now = yield* DateTime.now;
-            const confirmedRunId = targetRunId ?? null;
+            const statusRunId = targetRunId ?? null;
+            // Rebinding can evict the original confirmation. Recheck ownership in the write
+            // transaction so a delayed retry cannot replace a newer run's stop status.
+            const onlyIf =
+              input.remoteStopAccepted === true
+                ? projections.findThread(input.threadId).pipe(
+                    Effect.map((thread) => {
+                      const current = thread?.remoteStopStatus;
+                      return (
+                        current?.runId === statusRunId &&
+                        (current.state === "stop_accepted" ||
+                          (shouldRecordConfirmedRemoteStop &&
+                            current.state === "remote_state_unknown"))
+                      );
+                    }),
+                    Effect.orDie,
+                  )
+                : Effect.succeed(true);
             yield* eventSink
               .write({
+                onlyIf,
                 events: [
                   buildRemoteStopUpdatedEvent({
                     threadId: input.threadId,
-                    runId: confirmedRunId ?? undefined,
+                    runId: statusRunId ?? undefined,
                     now,
                     status: {
-                      state: "remote_terminal_confirmed",
-                      needsAttention: false,
-                      runId: confirmedRunId,
-                      writerLockHolderThreadId: remoteRoutes.getWriterLockHolder(input.threadId),
-                      detail: null,
+                      state: shouldRecordConfirmedRemoteStop
+                        ? "remote_terminal_confirmed"
+                        : "remote_state_unknown",
+                      needsAttention: !shouldRecordConfirmedRemoteStop,
+                      runId: statusRunId,
+                      writerLockHolderThreadId:
+                        remoteRoutes?.getWriterLockHolder(input.threadId) ?? null,
+                      detail: shouldRecordConfirmedRemoteStop
+                        ? null
+                        : "Remote stop confirmation could not be recovered because the remote route is no longer active.",
                       updatedAt: DateTime.formatIso(now),
                     },
                   }),
@@ -854,7 +877,7 @@ export const layer: Layer.Layer<
                       }
                     }).pipe(
                       Effect.andThen(
-                        Effect.logWarning("Failed to record confirmed remote stop", {
+                        Effect.logWarning("Failed to record remote stop status", {
                           threadId: input.threadId,
                           cause: Cause.pretty(cause),
                         }),
@@ -923,6 +946,11 @@ export const layer: Layer.Layer<
               requestRuntimeRestart: true,
             })
             .pipe(
+              Effect.catchCauseIf(
+                (cause) =>
+                  remoteStopPersistenceError !== undefined && !Cause.hasInterruptsOnly(cause),
+                () => Effect.fail(failRemoteStopPersistence()),
+              ),
               Effect.catchTags({
                 ProviderAdapterInterruptTimeoutError: (cause) =>
                   Effect.fail(

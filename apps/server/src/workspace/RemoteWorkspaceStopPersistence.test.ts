@@ -1654,10 +1654,11 @@ effectIt.effect(
     }),
 );
 
-effectIt.effect(
-  "keeps live provider-turn.interrupt retryable until unconfirmed remote stop status is durably persisted",
-  () =>
+effectIt.effect.each(["an unconfirmed stop", "a confirmed stop with provider timeout"] as const)(
+  "keeps live provider-turn.interrupt retryable until persistence recovers for %s",
+  (scenario) =>
     Effect.gen(function* () {
+      const providerTimeout = scenario === "a confirmed stop with provider timeout";
       const routes = new RemoteRoutes();
       const sessionId = ProviderSessionId.make("session:live-remote-interrupt");
       const instanceId = ProviderInstanceId.make("codex");
@@ -1683,19 +1684,24 @@ effectIt.effect(
           readonly providerThread: { readonly id: ProviderThreadId };
           readonly providerTurnId: ProviderTurnId;
         }) =>
-          Effect.suspend(() => {
+          Effect.gen(function* () {
             interruptTurnCalls += 1;
-            if (interruptTurnCalls > 1) {
-              return Effect.fail(
-                new ProviderAdapter.ProviderAdapterInterruptError({
-                  driver: ProviderDriverKind.make("codex"),
-                  providerThreadId: interruptInput.providerThread.id,
-                  providerTurnId: interruptInput.providerTurnId,
-                  cause: "Provider turn is not active.",
-                }),
-              );
+            if (providerTimeout) {
+              return yield* new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                driver: ProviderDriverKind.make("codex"),
+                providerThreadId: interruptInput.providerThread.id,
+                providerTurnId: interruptInput.providerTurnId,
+                timeoutMs: 1_000,
+              });
             }
-            return Effect.void;
+            if (interruptTurnCalls > 1) {
+              return yield* new ProviderAdapter.ProviderAdapterInterruptError({
+                driver: ProviderDriverKind.make("codex"),
+                providerThreadId: interruptInput.providerThread.id,
+                providerTurnId: interruptInput.providerTurnId,
+                cause: "Provider turn is not active.",
+              });
+            }
           }),
         steerTurn: () => Effect.void,
         respondToRuntimeRequest: () => Effect.void,
@@ -1823,7 +1829,7 @@ effectIt.effect(
           reason: "simulated live turn already running",
         });
 
-        const proxyState = { confirmed: false, pending: true, stopCalls: 0 };
+        const proxyState = { confirmed: providerTimeout, pending: true, stopCalls: 0 };
         const release = routes.bind(threadId, binding, makeStubProxy(proxyState), run.id);
 
         const interruptCmdId = CommandId.make("cmd:interrupt:live-interrupt");
@@ -1846,8 +1852,8 @@ effectIt.effect(
           return yield* Fiber.join(fiber);
         });
 
-        // Attempt 1 fails on projection read; attempts 2-5 fail on eventSink write (through maxAttempts).
-        remainingReadFailures = 1;
+        remainingReadFailures = providerTimeout ? 0 : 1;
+        failRemoteStopWrite = providerTimeout;
         expect(yield* runWorkerStep).toBe(true);
         expect(remainingReadFailures).toBe(0);
 
@@ -1884,9 +1890,6 @@ effectIt.effect(
           ).toBe(false);
         }
 
-        // Once persistence recovers on attempt 6 while the runner still times out, the worker
-        // durably persists remote_state_unknown (needsAttention: true), keeps the interrupt
-        // unresponsive even if the turn is already inactive, and succeeds the outbox effect.
         failRemoteStopWrite = false;
         yield* TestClock.adjust("1 minute");
         expect(yield* runWorkerStep).toBe(true);
@@ -1898,15 +1901,17 @@ effectIt.effect(
         expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
 
         const projAfterRecovery = yield* orchestrator.getThreadProjection(threadId);
-        expect(projAfterRecovery.thread.remoteStopStatus?.state).toBe("remote_state_unknown");
-        expect(projAfterRecovery.thread.remoteStopStatus?.needsAttention).toBe(true);
+        expect(projAfterRecovery.thread.remoteStopStatus?.state).toBe(
+          providerTimeout ? "remote_terminal_confirmed" : "remote_state_unknown",
+        );
+        expect(projAfterRecovery.thread.remoteStopStatus?.needsAttention).toBe(!providerTimeout);
         expect(projAfterRecovery.thread.remoteStopStatus?.runId).toBe(run.id);
         expect(projAfterRecovery.thread.remoteStopStatus?.writerLockHolderThreadId).toBe(threadId);
         expect(
           projAfterRecovery.turnItems.some(
             (item) => item.type === "error" && item.title === "Remote job stop unconfirmed",
           ),
-        ).toBe(true);
+        ).toBe(!providerTimeout);
         expect(
           projAfterRecovery.turnItems.some(
             (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
@@ -2313,9 +2318,9 @@ effectIt.effect(
     }),
 );
 
-effectIt.effect(
-  "does not fence or stop a newer run's rebound remote route when a prior live provider-turn.interrupt retries",
-  () =>
+effectIt.effect.each(["original", "newer"] as const)(
+  "protects the rebound remote route when the %s run owns the accepted stop on interrupt retry",
+  (stopOwner) =>
     Effect.gen(function* () {
       const routes = new RemoteRoutes();
       const sessionId = ProviderSessionId.make("session:rebind-before-retry");
@@ -2576,7 +2581,29 @@ effectIt.effect(
         const proxyBState = { confirmed: true, pending: true, stopCalls: 0 };
         const releaseB = routes.bind(threadId, binding, makeStubProxy(proxyBState), runB.id);
 
-        // Retry Run A's pending provider-turn.interrupt; it must NOT fence or stop Run B's route.
+        if (stopOwner === "newer") {
+          const acceptedAt = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("event:rebind:accepted-b"),
+                type: "thread.remote-stop-updated",
+                threadId,
+                runId: runB.id,
+                occurredAt: acceptedAt,
+                payload: {
+                  state: "stop_accepted",
+                  needsAttention: false,
+                  runId: runB.id,
+                  writerLockHolderThreadId: threadId,
+                  detail: null,
+                  updatedAt: DateTime.formatIso(acceptedAt),
+                },
+              },
+            ],
+          });
+        }
+
         yield* TestClock.adjust("1 minute");
         const attempt2Fiber = yield* Effect.forkChild(worker.runOnce());
         yield* TestClock.adjust("3 seconds");
@@ -2588,6 +2615,12 @@ effectIt.effect(
         expect(routes.getWriterLockHolder(threadId)).toBe(threadId);
         expect(Option.getOrUndefined(yield* outbox.get(interruptEffectId))?.status).toBe(
           "succeeded",
+        );
+        const projAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+        expect(projAfterRetry.thread.remoteStopStatus).toMatchObject(
+          stopOwner === "original"
+            ? { state: "remote_state_unknown", needsAttention: true, runId: runA.id }
+            : { state: "stop_accepted", needsAttention: false, runId: runB.id },
         );
 
         releaseB();
