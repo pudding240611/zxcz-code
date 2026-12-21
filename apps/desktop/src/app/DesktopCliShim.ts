@@ -50,10 +50,16 @@ export const renderCliShim = (input: {
             "chcp 65001 >nul",
           ]
         : []),
+      `set "ZXCZ_CLI_PATH=${cmdText(input.shimPath)}"`,
       `set "T3CODE_CLI_PATH=${cmdText(input.shimPath)}"`,
-      `if not defined T3CODE_HOME set "T3CODE_HOME=${cmdText(input.t3Home)}"`,
+      `set "t3_home=${cmdText(input.t3Home)}"`,
+      'if defined T3CODE_HOME if not "%T3CODE_HOME: =%"=="" set "t3_home=%T3CODE_HOME%"',
+      'if defined ZXCZ_HOME if not "%ZXCZ_HOME: =%"=="" set "t3_home=%ZXCZ_HOME%"',
+      'set "ZXCZ_HOME=%t3_home%"',
+      'set "T3CODE_HOME=%t3_home%"',
       'set "ELECTRON_RUN_AS_NODE=1"',
       // Electron's Windows executable starts without stdin; this tells the CLI to reopen the console.
+      'set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"',
       'set "T3CODE_DESKTOP_CLI_LAUNCHER=1"',
       // A goto, not a parenthesized block: "Program Files (x86)" would close the block early.
       `if exist ${cmdWord(target.executable)} goto run`,
@@ -71,9 +77,12 @@ export const renderCliShim = (input: {
   const header = [
     "#!/bin/sh",
     `# ${MARKER}`,
+    `export ZXCZ_CLI_PATH=${shellWord(input.shimPath)}`,
     `export T3CODE_CLI_PATH=${shellWord(input.shimPath)}`,
     `home=${shellWord(input.t3Home)}`,
-    'export T3CODE_HOME="${T3CODE_HOME:-$home}"',
+    'case "${ZXCZ_HOME:-}" in *[![:space:]]*) home="$ZXCZ_HOME" ;; *) case "${T3CODE_HOME:-}" in *[![:space:]]*) home="$T3CODE_HOME" ;; esac ;; esac',
+    'export ZXCZ_HOME="$home"',
+    'export T3CODE_HOME="$home"',
     "export ELECTRON_RUN_AS_NODE=1",
     `app=${shellWord(target.kind === "appimage" ? target.appImage : target.executable)}`,
     'if [ ! -x "$app" ]; then',

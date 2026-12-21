@@ -252,6 +252,53 @@ describe("DesktopPreReadyPlatform", () => {
   });
 
   it.effect(
+    "prefers ZXCZ_DESKTOP_LAUNCHER_PATH over T3CODE_DESKTOP_LAUNCHER_PATH and falls back when blank",
+    () => {
+      vi.stubEnv("VITE_DEV_SERVER_URL", "");
+      getSwitchValueMock.mockReturnValue("");
+
+      const runWith = (env: Record<string, string>) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            writeFileSyncMock.mockClear();
+            yield* Layer.build(
+              DesktopPreReadyPlatform.layer.pipe(
+                Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+                Layer.provide(
+                  DesktopConfig.layerTest({
+                    XDG_DATA_HOME: "/xdg",
+                    APPIMAGE: "/Applications/current.AppImage",
+                    ...env,
+                  }),
+                ),
+              ),
+            );
+            return writeFileSyncMock.mock.calls.find(
+              ([path]) => path === "/xdg/applications/de.zxcz.code.desktop",
+            )?.[1];
+          }),
+        );
+
+      return Effect.gen(function* () {
+        assert.include(
+          yield* runWith({
+            ZXCZ_DESKTOP_LAUNCHER_PATH: "/opt/zxcz/bin",
+            T3CODE_DESKTOP_LAUNCHER_PATH: "/opt/legacy/bin",
+          }),
+          "Exec=/opt/zxcz/bin %U",
+        );
+        assert.include(
+          yield* runWith({
+            ZXCZ_DESKTOP_LAUNCHER_PATH: "   ",
+            T3CODE_DESKTOP_LAUNCHER_PATH: "/opt/legacy/bin",
+          }),
+          "Exec=/opt/legacy/bin %U",
+        );
+      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
+    },
+  );
+
+  it.effect(
     "acquires a synchronous pre-ready layer before an asynchronous Clerk-shaped layer",
     () =>
       Effect.gen(function* () {

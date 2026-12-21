@@ -247,10 +247,16 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(first.cwd, environment.backendCwd);
         assert.equal(first.captureOutput, true);
         assert.equal(first.env.ELECTRON_RUN_AS_NODE, "1");
+        assert.equal(first.env.ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING, "1");
         assert.equal(first.env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING, "1");
+        assert.isUndefined(first.env.ZXCZ_PORT);
         assert.isUndefined(first.env.T3CODE_PORT);
+        assert.isUndefined(first.env.ZXCZ_MODE);
         assert.isUndefined(first.env.T3CODE_MODE);
+        assert.isUndefined(first.env.ZXCZ_DESKTOP_LAN_HOST);
         assert.isUndefined(first.env.T3CODE_DESKTOP_LAN_HOST);
+        assert.isTrue("ZXCZ_PORT" in first.env);
+        assert.isTrue("T3CODE_PORT" in first.env);
 
         assert.equal(first.bootstrap.mode, "desktop");
         assert.equal(first.bootstrap.noBrowser, true);
@@ -456,6 +462,7 @@ describe("DesktopBackendConfiguration", () => {
             "--exec",
             "env",
             `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${resolvedPath}`,
+            `ZXCZ_HOME=${t3Home}`,
             `T3CODE_HOME=${t3Home}`,
             `${linuxAppRoot}/zxcz`,
             "--bootstrap-fd",
@@ -752,9 +759,12 @@ describe("DesktopBackendConfiguration", () => {
         const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
         const primary = yield* configuration.resolvePrimary;
         const wsl = yield* configuration.resolveWsl({ port: 5050, distro: null });
+        assert.equal(wsl.env.ZXCZ_DESKTOP_HOST_SCOPE, primary.env.ZXCZ_DESKTOP_HOST_SCOPE);
         assert.equal(wsl.env.T3CODE_DESKTOP_HOST_SCOPE, primary.env.T3CODE_DESKTOP_HOST_SCOPE);
+        assert.equal(primary.env.ZXCZ_DESKTOP_HOST_SCOPE, primary.env.T3CODE_DESKTOP_HOST_SCOPE);
+        assert.include((wsl.env.WSLENV ?? "").split(":"), "ZXCZ_DESKTOP_HOST_SCOPE");
         assert.include((wsl.env.WSLENV ?? "").split(":"), "T3CODE_DESKTOP_HOST_SCOPE");
-        return primary.env.T3CODE_DESKTOP_HOST_SCOPE;
+        return primary.env.ZXCZ_DESKTOP_HOST_SCOPE;
       }).pipe(
         Effect.provide(
           layerBackendConfiguration().pipe(
@@ -792,7 +802,9 @@ describe("DesktopBackendConfiguration", () => {
 
         assert.equal(config.env.OTEL_SDK_DISABLED, "true");
         assert.include((config.env.WSLENV ?? "").split(":"), "OTEL_SDK_DISABLED");
+        assert.equal(config.env.ZXCZ_TELEMETRY_ENABLED, "false");
         assert.equal(config.env.T3CODE_TELEMETRY_ENABLED, "false");
+        assert.include((config.env.WSLENV ?? "").split(":"), "ZXCZ_TELEMETRY_ENABLED");
         assert.include((config.env.WSLENV ?? "").split(":"), "T3CODE_TELEMETRY_ENABLED");
         assert.equal(config.env.OTEL_RESOURCE_ATTRIBUTES, "deployment.environment.name=staging");
         assert.include((config.env.WSLENV ?? "").split(":"), "OTEL_RESOURCE_ATTRIBUTES");
@@ -841,10 +853,11 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(config.httpBaseUrl.href, "http://172.27.0.99:5050/");
         assert.equal(config.env.OPENAI_API_KEY, "openai-key");
         assert.equal(config.env.ANTHROPIC_API_KEY, "anthropic-key");
+        assert.equal(config.env.ZXCZ_OTLP_PROTOCOL, "http/protobuf");
         assert.equal(config.env.T3CODE_OTLP_PROTOCOL, "http/protobuf");
         assert.equal(
           config.env.WSLENV,
-          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:T3CODE_DESKTOP_HOST_SCOPE:ANTHROPIC_API_KEY:T3CODE_OTLP_HEADERS:T3CODE_OTLP_PROTOCOL",
+          "GOPATH/p:OPENAI_API_KEY/u:EMPTY::AZURE_DEVOPS_EXT_PAT/u:ZXCZ_DESKTOP_HOST_SCOPE:T3CODE_DESKTOP_HOST_SCOPE:ANTHROPIC_API_KEY:ZXCZ_OTLP_HEADERS:T3CODE_OTLP_HEADERS:ZXCZ_OTLP_PROTOCOL:T3CODE_OTLP_PROTOCOL",
         );
       }).pipe(
         Effect.provide(
@@ -871,6 +884,58 @@ describe("DesktopBackendConfiguration", () => {
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "resolveWsl prefers ZXCZ_* over T3CODE_*, falls back on blank ZXCZ_*, and forwards both names",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-backend-config-test-",
+        });
+
+        yield* Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const config = yield* configuration.resolveWsl({ port: 5050, distro: null });
+
+          assert.equal(config.env.ZXCZ_FEATURE_FLAGS, "zxcz_flag");
+          assert.equal(config.env.T3CODE_FEATURE_FLAGS, "zxcz_flag");
+          assert.equal(config.env.ZXCZ_TELEMETRY_ENABLED, "false");
+          assert.equal(config.env.T3CODE_TELEMETRY_ENABLED, "false");
+          assert.isUndefined(config.env.ZXCZ_HOME);
+          assert.isUndefined(config.env.T3CODE_HOME);
+          const wslEnvEntries = (config.env.WSLENV ?? "").split(":");
+          assert.include(wslEnvEntries, "ZXCZ_FEATURE_FLAGS");
+          assert.include(wslEnvEntries, "T3CODE_FEATURE_FLAGS");
+          assert.include(wslEnvEntries, "ZXCZ_TELEMETRY_ENABLED");
+          assert.include(wslEnvEntries, "T3CODE_TELEMETRY_ENABLED");
+        }).pipe(
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(layerServerExposure),
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(
+                DesktopWslEnvironment.layerTest({
+                  isAvailable: true,
+                  windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
+                  getDistroIp: () => Option.some("172.27.0.99"),
+                }),
+              ),
+              Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            ZXCZ_HOME: "C:\\Windows\\zxcz",
+            T3CODE_HOME: "C:\\Windows\\t3",
+            ZXCZ_FEATURE_FLAGS: "zxcz_flag",
+            T3CODE_FEATURE_FLAGS: "legacy_flag",
+            ZXCZ_TELEMETRY_ENABLED: "   ",
+            T3CODE_TELEMETRY_ENABLED: "false",
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect(

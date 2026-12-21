@@ -34,14 +34,37 @@ describe("resolveDesktopSshCliRunner", () => {
     Effect.gen(function* () {
       const environment = yield* packagedEnvironment;
 
-      const runner = resolveDesktopSshCliRunner(environment, {
-        [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
-      });
+      assert.deepStrictEqual(
+        resolveDesktopSshCliRunner(environment, {
+          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+        }),
+        {
+          archiveVersion: "0.0.22",
+          releaseBaseUrl: "https://mirror.example.com/t3code",
+        },
+      );
 
-      assert.deepStrictEqual(runner, {
-        archiveVersion: "0.0.22",
-        releaseBaseUrl: "https://mirror.example.com/t3code",
-      });
+      assert.deepStrictEqual(
+        resolveDesktopSshCliRunner(environment, {
+          ZXCZ_RELEASE_BASE_URL: "https://mirror.example.com/zxcz",
+          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+        }),
+        {
+          archiveVersion: "0.0.22",
+          releaseBaseUrl: "https://mirror.example.com/zxcz",
+        },
+      );
+
+      assert.deepStrictEqual(
+        resolveDesktopSshCliRunner(environment, {
+          ZXCZ_RELEASE_BASE_URL: "   ",
+          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+        }),
+        {
+          archiveVersion: "0.0.22",
+          releaseBaseUrl: "https://mirror.example.com/t3code",
+        },
+      );
     }),
   );
 });
