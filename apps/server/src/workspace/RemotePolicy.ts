@@ -163,10 +163,16 @@ function deny(): never {
 const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
 const SESSION_EXPIRED = Symbol("RemoteSessionExpired");
 
-function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
+function createDefinitiveRejectionError(
+  message = "Remote workspace request denied or unavailable.",
+): Error {
   const error = new Error(message);
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
-  throw error;
+  return error;
+}
+
+function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
+  throw createDefinitiveRejectionError(message);
 }
 
 function denySessionExpired(message = "Remote workspace request denied or unavailable."): never {
@@ -773,15 +779,25 @@ export async function connectWorkspace(
     | undefined;
   const agentControlRebuildBudget = { remaining: MAX_AGENT_CONTROL_SESSION_REBUILDS };
 
-  const send = (method: string, params: unknown, notify = false, timeoutMs = requestTimeoutMs) =>
-    mainClient(
+  const send = (method: string, params: unknown, notify = false, timeoutMs = requestTimeoutMs) => {
+    const boundedTimeoutMs = Math.floor(timeoutMs);
+    if (!(boundedTimeoutMs > 0)) {
+      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+    }
+    return mainClient(
       method,
       params,
       notify,
-      AbortSignal.any([abort.signal, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)))]),
+      AbortSignal.any([abort.signal, AbortSignal.timeout(boundedTimeoutMs)]),
     );
-  const sendMutation = (method: string, params: unknown, timeoutMs = toolTimeoutMs) =>
-    mainClient(method, params, false, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
+  };
+  const sendMutation = (method: string, params: unknown, timeoutMs = toolTimeoutMs) => {
+    const boundedTimeoutMs = Math.floor(timeoutMs);
+    if (!(boundedTimeoutMs > 0)) {
+      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+    }
+    return mainClient(method, params, false, AbortSignal.timeout(boundedTimeoutMs));
+  };
 
   const parseToolList = (rawTools: ReadonlyArray<unknown>) => {
     const parsedRawToolNames = new Set<string>();
@@ -1159,29 +1175,38 @@ export async function connectWorkspace(
     let opSeq = 0;
     let opEpoch: number | undefined;
     if (isEditTool || isExecuteTool) {
-      const waitStart = performance.now();
+      const deadlineMs = performance.now() + Math.floor(timeoutMs);
+      if (!(Math.floor(deadlineMs - performance.now()) > 0)) {
+        return denyDefinitive("Remote workspace request timed out.");
+      }
       const slot = await tracker.acquireWriteSlot(
         isEditTool ? "mutation" : "execute",
         timeoutMs,
         abort.signal,
+        deadlineMs,
       );
       if (!slot.ok) {
         return slot.reason === "uncertain_mutation"
           ? denyDefinitive(
               "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
             )
-          : denyDefinitive();
+          : slot.reason === "timeout"
+            ? denyDefinitive("Remote workspace request timed out.")
+            : denyDefinitive();
       }
-      if (abort.signal.aborted || tracker.isFenced()) {
+      const remainingBeforeSend = Math.floor(deadlineMs - performance.now());
+      if (abort.signal.aborted || tracker.isFenced() || !(remainingBeforeSend > 0)) {
         if (isExecuteTool) tracker.endExecute(slot.seq, false);
         else tracker.endMutation(slot.seq, false);
-        return denyDefinitive();
+        return abort.signal.aborted || tracker.isFenced()
+          ? denyDefinitive()
+          : denyDefinitive("Remote workspace request timed out.");
       }
       opSeq = slot.seq;
       if (isExecuteTool) {
         opEpoch = slot.epoch;
       }
-      effectiveTimeoutMs = Math.max(1, timeoutMs - Math.floor(performance.now() - waitStart));
+      effectiveTimeoutMs = remainingBeforeSend;
     }
     let receivedResponse = false;
     let definitiveRejection = false;
