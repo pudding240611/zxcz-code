@@ -11,7 +11,12 @@ struct ComposerTextView: NSViewRepresentable {
     var minHeight: CGFloat = 28
     var maxHeight: CGFloat = 160
     var hasActivePopup: Bool = false
+    var requestedCursorLocation: Int? = nil
+    var cursorSyncToken: Int = 0
     var onSubmit: () -> Void
+    var onSteerNextQueued: () -> Bool = { false }
+    var onEditLatestQueued: () -> Bool = { false }
+    var onCursorChange: (Int) -> Void = { _ in }
     var onPasteImageURLs: ([URL]) -> Void = { _ in }
     var onPasteImageTiff: (Data) -> Void = { _ in }
     var onPopupMove: (Int) -> Void = { _ in }
@@ -40,6 +45,12 @@ struct ComposerTextView: NSViewRepresentable {
         textView.hasActivePopup = hasActivePopup
         textView.onSubmit = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSubmit()
+        }
+        textView.onSteerNextQueued = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onSteerNextQueued() ?? false
+        }
+        textView.onEditLatestQueued = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onEditLatestQueued() ?? false
         }
         textView.onPasteImageURLs = { [weak coordinator = context.coordinator] urls in
             coordinator?.parent.onPasteImageURLs(urls)
@@ -104,11 +115,19 @@ struct ComposerTextView: NSViewRepresentable {
                 context.coordinator.recalculateHeight()
             }
         }
+        if context.coordinator.lastCursorSyncToken != cursorSyncToken {
+            context.coordinator.lastCursorSyncToken = cursorSyncToken
+            if let loc = requestedCursorLocation {
+                let clamped = max(0, min(loc, (textView.string as NSString).length))
+                textView.setSelectedRange(NSRange(location: clamped, length: 0))
+            }
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
         weak var textView: NSTextView?
+        var lastCursorSyncToken: Int = 0
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
@@ -119,7 +138,13 @@ struct ComposerTextView: NSViewRepresentable {
             self.textView = textView
             recalculateHeight()
             if textView.hasMarkedText() { return }
+            parent.onCursorChange(textView.selectedRange().location)
             parent.text = textView.string
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView, !textView.hasMarkedText() else { return }
+            parent.onCursorChange(textView.selectedRange().location)
         }
 
         func recalculateHeight() {
@@ -179,6 +204,8 @@ private final class IMEAwareTextView: NSTextView {
     var sendWithCommandEnter: Bool = false
     var hasActivePopup: Bool = false
     var onSubmit: (() -> Void)?
+    var onSteerNextQueued: (() -> Bool)?
+    var onEditLatestQueued: (() -> Bool)?
     var onPasteImageURLs: (([URL]) -> Void)?
     var onPasteImageTiff: ((Data) -> Void)?
     var onPopupMove: ((Int) -> Void)?
@@ -240,9 +267,19 @@ private final class IMEAwareTextView: NSTextView {
                 break
             }
         }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !hasActivePopup && !hasMarkedText() {
+            // Option+Up (⌥↑) edits the latest queued run into the composer.
+            if event.keyCode == 126 && flags == [.option] {
+                if onEditLatestQueued?() == true { return }
+            }
+            // Cmd+Shift+Return (⌘⇧↩) promotes the next queued run to steer now.
+            if (event.keyCode == 36 || event.keyCode == 76) && flags == [.command, .shift] {
+                if onSteerNextQueued?() == true { return }
+            }
+        }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn, !hasMarkedText() {
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if sendWithCommandEnter {
                 if flags.contains(.command) {
                     onSubmit?()

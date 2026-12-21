@@ -22,17 +22,20 @@ use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
     CachedThreadSeed, ConnectionState, HudSummary, ModelSelectionOption, ModelSelectionOptionValue,
-    PendingQuestion, PendingQuestionOption, PendingRequestCard, SessionCredentials,
-    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary, SupervisorEvent,
-    SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
-    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    PendingQuestion, PendingQuestionOption, PendingRequestCard, QueuedRunSummary,
+    SessionCredentials, SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary,
+    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
+    ThreadMetadata, ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
+    spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
     get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, thread_simple_command, thread_snooze_command,
-    thread_unsnooze_command,
+    optimization_proposals_triage_payload, queue_resume_command,
+    queued_message_promote_to_steer_command, queued_run_cancel_command, queued_run_edit_command,
+    queued_run_reorder_command, queued_run_start_command, thread_simple_command,
+    thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -583,6 +586,31 @@ impl From<SubagentSummary> for FfiSubagentSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiQueuedRunSummary {
+    pub run_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub fresh_context: bool,
+    pub queue_held: bool,
+    pub editable: bool,
+    pub created_at: Option<String>,
+}
+
+impl From<QueuedRunSummary> for FfiQueuedRunSummary {
+    fn from(q: QueuedRunSummary) -> Self {
+        Self {
+            run_id: q.run_id,
+            message_id: q.message_id,
+            text: q.text,
+            fresh_context: q.fresh_context,
+            queue_held: q.queue_held,
+            editable: q.editable,
+            created_at: q.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -603,6 +631,7 @@ pub struct FfiThreadDetailViewModel {
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
     pub subagents: Vec<FfiSubagentSummary>,
+    pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -629,6 +658,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             subagents: vm.subagents.into_iter().map(Into::into).collect(),
+            queued_runs: vm.queued_runs.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -653,6 +683,7 @@ pub struct FfiThreadMetadata {
     pub telemetry: FfiTurnTelemetry,
     pub pending_requests: Vec<FfiPendingRequestCard>,
     pub subagents: Vec<FfiSubagentSummary>,
+    pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -676,6 +707,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             telemetry: meta.telemetry.into(),
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
             subagents: meta.subagents.into_iter().map(Into::into).collect(),
+            queued_runs: meta.queued_runs.into_iter().map(Into::into).collect(),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -1260,6 +1292,84 @@ impl T3ClientCore {
             Some(until) => thread_snooze_command(&thread_id, &until),
             None => thread_unsnooze_command(&thread_id),
         };
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn cancel_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_cancel_command(&thread_id, &run_id);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn edit_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+        text: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_edit_command(&thread_id, &run_id, &text);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn reorder_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+        before_run_id: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_reorder_command(&thread_id, &run_id, before_run_id.as_deref());
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn start_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_start_command(&thread_id, &run_id);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn promote_queued_run_to_steer(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        queued_run_id: String,
+        target_run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_message_promote_to_steer_command(
+            &thread_id,
+            &queued_run_id,
+            &target_run_id,
+        );
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn resume_thread_queue(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queue_resume_command(&thread_id);
         self.runtime.block_on(handle.dispatch_command(payload))?;
         Ok(())
     }
@@ -2470,7 +2580,7 @@ mod tests {
             provider_instance_id: None, model_label: None, model_selection: None,
             runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
             latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
-            rows: vec![], pending_requests: vec![], subagents: vec![],
+            rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
             has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
@@ -2638,7 +2748,7 @@ mod tests {
                 runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
-                pending_requests: Vec::new(), subagents: Vec::new(), has_more_history: false, history_cursor: None,
+                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(), has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {

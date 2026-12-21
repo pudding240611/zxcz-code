@@ -800,4 +800,214 @@ extension ClientStore {
         }
         return result
     }
+
+    // MARK: - Queued Runs & Real Slash Commands (#266)
+
+    func cancelQueuedRun(threadId: String, runId: String, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.cancelQueuedRun(environmentId: envId, threadId: threadId, runId: runId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func editQueuedRun(threadId: String, runId: String, text: String, secondary: Bool = false, completed: (() -> Void)? = nil) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.editQueuedRun(environmentId: envId, threadId: threadId, runId: runId, text: text)
+        }) { result in
+            switch result {
+            case .success:
+                completed?()
+            case .failure(let err):
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func reorderQueuedRun(threadId: String, runId: String, beforeRunId: String?, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.reorderQueuedRun(environmentId: envId, threadId: threadId, runId: runId, beforeRunId: beforeRunId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func steerOrStartQueuedRun(threadId: String, queuedRunId: String, targetRunId: String?, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            if let targetRunId, !targetRunId.isEmpty {
+                try core.promoteQueuedRunToSteer(
+                    environmentId: envId,
+                    threadId: threadId,
+                    queuedRunId: queuedRunId,
+                    targetRunId: targetRunId
+                )
+            } else {
+                try core.startQueuedRun(environmentId: envId, threadId: threadId, runId: queuedRunId)
+            }
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func resumeThreadQueue(threadId: String, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.resumeThreadQueue(environmentId: envId, threadId: threadId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    /// Forks the thread into a side chat opened in the second pane (`/side`, `/btw`).
+    func startSideChat(fromThreadId sourceThreadId: String, prompt: String, secondary: Bool = false) {
+        guard let targetEnv = activeProfile?.environmentId else { return }
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newThreadId = UUID().uuidString.lowercased()
+        let generation = connectionGeneration
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "thread.fork",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "sourceThreadId": sourceThreadId,
+                        "targetThreadId": newThreadId,
+                        "sourcePoint": ["type": "latest_stable"],
+                        "title": "Side chat",
+                        "sideChat": true,
+                    ],
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                if !trimmedPrompt.isEmpty {
+                    _ = try await callRpc(
+                        "orchestration.dispatchCommand",
+                        payload: [
+                            "type": "message.dispatch",
+                            "createdBy": "user",
+                            "creationSource": "web",
+                            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                            "threadId": newThreadId,
+                            "messageId": "msg:\(UUID().uuidString.lowercased())",
+                            "text": trimmedPrompt,
+                            "attachments": [] as [[String: Any]],
+                            "dispatchMode": ["type": "start_immediately"],
+                        ],
+                        environmentId: targetEnv,
+                        on: generation
+                    )
+                    guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                }
+                showGridMonitor = false
+                mainDestination = .chat
+                if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil {
+                    if selectedThreadId == nil {
+                        _ = selectThread(newThreadId)
+                    } else {
+                        showPaneError("Side chat created, but the second pane is busy.", secondary: secondary)
+                    }
+                }
+            } catch {
+                guard connectionGeneration == generation,
+                      activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                showPaneError(Self.friendlyError(error), secondary: secondary)
+            }
+        }
+    }
+
+    /// Dispatches a message with explicit `freshContext` (armed by `/clear`) or custom transformed text (`/audit`).
+    func dispatchCustomMessage(
+        threadId: String,
+        text: String,
+        freshContext: Bool = false,
+        runId: String? = nil,
+        queueIfActive: Bool = false,
+        secondary: Bool = false,
+        onSuccess: (() -> Void)? = nil
+    ) {
+        guard let targetEnv = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
+        let dispatchMode: [String: Any]
+        if let runId, !runId.isEmpty {
+            if freshContext || queueIfActive {
+                dispatchMode = ["type": "queue_after_active"]
+            } else {
+                dispatchMode = ["type": "steer_active", "targetRunId": runId]
+            }
+        } else {
+            dispatchMode = ["type": "start_immediately"]
+        }
+        var payload: [String: Any] = [
+            "type": "message.dispatch",
+            "createdBy": "user",
+            "creationSource": "web",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "messageId": "msg:\(UUID().uuidString.lowercased())",
+            "text": text,
+            "attachments": [] as [[String: Any]],
+            "dispatchMode": dispatchMode,
+        ]
+        if freshContext {
+            payload["freshContext"] = true
+        }
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: payload,
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                onSuccess?()
+            } catch {
+                guard connectionGeneration == generation,
+                      activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                showPaneError(Self.friendlyError(error), secondary: secondary)
+            }
+        }
+    }
+
+    func configuredCrossModelAuditReviewers() -> [(instanceId: String, model: String, optionsSummary: String?)] {
+        guard hasLoadedServerSettingsForActiveProfile,
+              let rawJson = serverSettingsJson,
+              let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reviewers = root["crossModelReviewers"] as? [[String: Any]] else {
+            return []
+        }
+        return reviewers.compactMap { entry in
+            guard let model = entry["model"] as? String, !model.isEmpty else { return nil }
+            let instanceId = (entry["instanceId"] as? String) ?? (entry["provider"] as? String) ?? ""
+            guard !instanceId.isEmpty else { return nil }
+            var optSummary: String?
+            if let opts = entry["options"] as? [[String: Any]], !opts.isEmpty {
+                let parts = opts.compactMap { opt -> String? in
+                    guard let id = opt["id"] as? String, let val = opt["value"] else { return nil }
+                    return "\(id)=\(val)"
+                }
+                if !parts.isEmpty { optSummary = parts.joined(separator: ", ") }
+            }
+            return (instanceId: instanceId, model: model, optionsSummary: optSummary)
+        }
+    }
 }
