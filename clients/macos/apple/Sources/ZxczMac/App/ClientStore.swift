@@ -857,11 +857,20 @@ final class ClientStore {
                 let core = self.core
                 let result = await Self.background {
                     try core.openPreparedThread(open: open)
-                    if let seen { try core.dispatchPreparedThreadAction(action: seen) }
+                    if let seen {
+                        do {
+                            try core.dispatchPreparedThreadAction(action: seen)
+                        } catch CoreError.NotConnected {
+                            // Best-effort read-receipt while still connecting; thread open itself succeeded.
+                        }
+                    }
                 }
                 guard self.connectionGeneration == generation else { return }
                 if self.selectedVisitId == visit, case .failure(let error) = result {
-                    self.primaryError = Self.friendlyError(error)
+                    let message = Self.friendlyError(error)
+                    if !(self.isLiveConnection && Self.isTransientTransportMessage(message)) {
+                        self.primaryError = message
+                    }
                 }
             } catch {
                 if self.connectionGeneration == generation, self.primarySelectionToken == token {
@@ -1359,6 +1368,9 @@ final class ClientStore {
             || lower.contains("connection closed")
             || lower.contains("connection timed out")
             || lower.contains("not connected")
+            || lower.contains("waiting for connection to recover")
+            || lower.contains("reconnecting automatically")
+            || lower.contains("handshake timed out")
             || lower.contains("websocket transport error")
             || lower.contains("liveness timeout")
             || lower.contains("rpc session closed")
@@ -2128,8 +2140,14 @@ final class ClientStore {
             errorBanner = "Authentication expired: \(reason). Please re-pair."
         case .live(let environment, _):
             errorBanner = credentialWarning
+            if Self.isTransientTransportMessage(primaryError) { primaryError = nil }
             if Self.isTransientTransportMessage(secondaryError) { secondaryError = nil }
+            if Self.isTransientTransportMessage(diffError) { diffError = nil }
+            if Self.isTransientTransportMessage(secondaryDiffError) { secondaryDiffError = nil }
             if Self.isTransientTransportMessage(serverSettingsError) { serverSettingsError = nil }
+            pendingThreadErrors = pendingThreadErrors.filter { origin, message in
+                !(origin.environment == environment && Self.isTransientTransportMessage(message))
+            }
             if activeProfile?.environmentId == environment {
                 if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {
                     loadServerSettings()
@@ -2253,6 +2271,9 @@ final class ClientStore {
             )
             activeThread = metadataOnly
             activeThreadRows.replaceAll(with: view.rows)
+            if view.status == .live, Self.isTransientTransportMessage(primaryError) {
+                primaryError = nil
+            }
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
             let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
             reconcilePendingModelSwitch(
@@ -2264,6 +2285,9 @@ final class ClientStore {
             )
             secondaryThread = metadataOnly
             secondaryThreadRows.replaceAll(with: view.rows)
+            if view.status == .live, Self.isTransientTransportMessage(secondaryError) {
+                secondaryError = nil
+            }
         }
     }
 

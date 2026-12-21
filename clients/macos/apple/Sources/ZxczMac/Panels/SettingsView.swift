@@ -106,8 +106,18 @@ struct SettingsView: View {
     @State private var didSeedServerDrafts = false
 
     // Interactive pane states
+    private struct ProviderSheetItem: Identifiable {
+        let provider: FfiProviderEntry
+        var id: String { provider.instanceId }
+    }
+
     @State private var expandedProviderIds: Set<String> = []
     @State private var providerActionError: String?
+    @State private var showAddProviderSheet = false
+    @State private var activeProviderAuthSheet: ProviderSheetItem?
+    @State private var pendingDeleteProvider: FfiProviderEntry?
+    @State private var pendingResetProvider: FfiProviderEntry?
+    @State private var deletingProviderIds: Set<String> = []
     @State private var renamingProjectId: String?
     @State private var renamingProjectTitle = ""
     private struct PendingProjectDeletion {
@@ -957,17 +967,25 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 5. Server Providers (#273)
+    // MARK: - 5. Server Providers (#273, #274)
 
     private var serverProvidersPane: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                sectionHeader("Providers", subtitle: "AI CLI instances, health status, models, and quota sources on the paired server.")
+            HStack(spacing: 8) {
+                sectionHeader("Providers", subtitle: "AI CLI instances, health status, sign-in, models, and quota sources on the paired server.")
                 Spacer()
+                Button {
+                    showAddProviderSheet = true
+                } label: {
+                    Label("Add Provider", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!store.canManageServerProviders || store.activeProfile == nil)
                 Button {
                     store.refreshServerProviders()
                 } label: {
-                    Label(store.isRefreshingProviders ? "Refreshing…" : "Refresh Providers", systemImage: "arrow.clockwise")
+                    Label(store.isRefreshingProviders ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
                 .disabled(store.isRefreshingProviders || store.activeProfile == nil)
@@ -977,15 +995,36 @@ struct SettingsView: View {
                 Text(providerActionError)
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .textSelection(.enabled)
             }
 
             if store.providers.isEmpty {
                 serverOfflineNotice
             } else {
-                settingsCard {
-                    ForEach(Array(store.providers.enumerated()), id: \.element.instanceId) { idx, provider in
-                        if idx > 0 { Divider().opacity(0.5) }
-                        let isExpanded = expandedProviderIds.contains(provider.instanceId)
+                let explicitIds = explicitProviderInstanceIds
+                let visibleProviders = store.providers.filter { provider in
+                    ProviderSettingsVisibility.shouldDisplayInSettings(
+                        instanceId: provider.instanceId,
+                        driver: provider.driver,
+                        isDefault: provider.isDefault,
+                        enabled: provider.enabled,
+                        explicitInstanceIds: explicitIds
+                    )
+                }
+                if visibleProviders.isEmpty {
+                    settingsCard {
+                        Text("No configured providers yet. Click Add Provider to add one.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    settingsCard {
+                        ForEach(Array(visibleProviders.enumerated()), id: \.element.instanceId) { idx, provider in
+                            if idx > 0 { Divider().opacity(0.5) }
+                            let isExpanded = expandedProviderIds.contains(provider.instanceId)
+                            let isDeleting = deletingProviderIds.contains(provider.instanceId)
+                            let isDefaultDirty = provider.isDefault && explicitIds.contains(provider.instanceId)
+                        let supportsSetup = provider.canAuthenticate || provider.canInstall || provider.canLogout
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
                                 Circle()
@@ -1001,12 +1040,57 @@ struct SettingsView: View {
                                             .padding(.vertical, 1.5)
                                             .background(providerStatusColor(provider).opacity(0.14), in: Capsule())
                                             .foregroundStyle(providerStatusColor(provider))
+                                        if !provider.installed {
+                                            Text("Not installed")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.orange)
+                                        }
+                                        if let email = provider.authEmail, !email.isEmpty {
+                                            Text(email)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
                                     }
-                                    Text("\(provider.driver) · \(provider.instanceId) · \(provider.models.count) models")
+                                    Text("\(provider.driver) · \(provider.instanceId)\(provider.version.map { " · v\($0)" } ?? "") · \(provider.models.count) models")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.tertiary)
                                 }
                                 Spacer()
+
+                                if supportsSetup {
+                                    Button {
+                                        activeProviderAuthSheet = ProviderSheetItem(provider: provider)
+                                    } label: {
+                                        Text(providerSetupButtonTitle(provider))
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(!store.canManageServerProviders || isDeleting)
+                                }
+
+                                if !provider.isDefault && store.canManageServerProviders {
+                                    Button {
+                                        pendingDeleteProvider = provider
+                                    } label: {
+                                        if isDeleting {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.red.opacity(0.85))
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Delete provider instance")
+                                    .disabled(isDeleting)
+                                }
+
                                 Toggle("", isOn: Binding(
                                     get: { provider.enabled },
                                     set: { newEnabled in
@@ -1015,7 +1099,7 @@ struct SettingsView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
-                                .disabled(!store.canManageServerProviders)
+                                .disabled(!store.canManageServerProviders || isDeleting)
 
                                 Button {
                                     if isExpanded {
@@ -1118,8 +1202,43 @@ struct SettingsView: View {
                                             .padding(.leading, 18)
                                         }
                                     }
+
+                                    if store.canManageServerProviders && (!provider.isDefault || isDefaultDirty || supportsSetup) {
+                                        HStack(spacing: 8) {
+                                            if supportsSetup {
+                                                Button {
+                                                    activeProviderAuthSheet = ProviderSheetItem(provider: provider)
+                                                } label: {
+                                                    Label("Install & Sign-In…", systemImage: "person.badge.key")
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
+                                            Spacer()
+                                            if isDefaultDirty {
+                                                Button("Reset to Defaults") {
+                                                    pendingResetProvider = provider
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                                .disabled(isDeleting)
+                                            } else if !provider.isDefault {
+                                                Button(role: .destructive) {
+                                                    pendingDeleteProvider = provider
+                                                } label: {
+                                                    Label("Delete Provider", systemImage: "trash")
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                                .disabled(isDeleting)
+                                            }
+                                        }
+                                        .padding(.leading, 18)
+                                        .padding(.top, 4)
+                                    }
                                 }
                                 .padding(.bottom, 4)
+                            }
                             }
                         }
                     }
@@ -1137,6 +1256,95 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+        }
+        .sheet(isPresented: $showAddProviderSheet) {
+            AddProviderInstanceSheet()
+                .environment(store)
+        }
+        .sheet(item: $activeProviderAuthSheet) { item in
+            ProviderAuthSheet(provider: item.provider)
+                .environment(store)
+        }
+        .alert(
+            "Delete Provider \"\(pendingDeleteProvider?.displayName ?? "")\"?",
+            isPresented: Binding(
+                get: { pendingDeleteProvider != nil },
+                set: { if !$0 { pendingDeleteProvider = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { pendingDeleteProvider = nil }
+            Button("Delete", role: .destructive) {
+                if let target = pendingDeleteProvider {
+                    pendingDeleteProvider = nil
+                    removeProviderInstance(target)
+                }
+            }
+        } message: {
+            if let target = pendingDeleteProvider {
+                Text("Remove custom provider instance '\(target.instanceId)' and its stored settings from the paired server?")
+            }
+        }
+        .alert(
+            "Reset \"\(pendingResetProvider?.displayName ?? "")\" to Defaults?",
+            isPresented: Binding(
+                get: { pendingResetProvider != nil },
+                set: { if !$0 { pendingResetProvider = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { pendingResetProvider = nil }
+            Button("Reset", role: .destructive) {
+                if let target = pendingResetProvider {
+                    pendingResetProvider = nil
+                    removeProviderInstance(target)
+                }
+            }
+        } message: {
+            if let target = pendingResetProvider {
+                Text("Clear custom settings overrides for the built-in '\(target.instanceId)' provider on the paired server?")
+            }
+        }
+    }
+
+    private func providerSetupButtonTitle(_ provider: FfiProviderEntry) -> String {
+        if !provider.installed && provider.canInstall { return "Install" }
+        if provider.authStatus == "unauthenticated" && provider.canAuthenticate { return "Sign In" }
+        return "Setup"
+    }
+
+    private var explicitProviderInstanceIds: Set<String> {
+        ProviderSettingsVisibility.explicitInstanceIds(
+            fromServerSettingsJson: store.hasLoadedServerSettingsForActiveProfile ? store.serverSettingsJson : nil
+        )
+    }
+
+    private func removeProviderInstance(_ provider: FfiProviderEntry) {
+        guard store.canManageServerProviders else { return }
+        providerActionError = nil
+        let targetEnv = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        let instanceId = provider.instanceId
+        deletingProviderIds.insert(instanceId)
+        let payload = ProviderInstanceSlug.buildRemoveMutationPayload(instanceId: instanceId)
+        Task {
+            do {
+                _ = try await store.callRpc(
+                    "server.updateSettings",
+                    payload: payload,
+                    environmentId: targetEnv,
+                    on: gen
+                )
+                guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
+                deletingProviderIds.remove(instanceId)
+                expandedProviderIds.remove(instanceId)
+                store.loadServerSettings()
+                store.refreshServerProviders()
+            } catch {
+                guard store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                deletingProviderIds.remove(instanceId)
+                providerActionError = ClientStore.friendlyError(error)
             }
         }
     }

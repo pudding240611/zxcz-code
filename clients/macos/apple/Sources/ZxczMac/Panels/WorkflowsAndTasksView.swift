@@ -918,7 +918,7 @@ private struct ScheduledTaskEditorSheet: View {
     }
 }
 
-private final class CoreManagedStreamTransport: ManagedStreamTransport, @unchecked Sendable {
+final class CoreManagedStreamTransport: ManagedStreamTransport, @unchecked Sendable {
     private let core: T3ClientCore
 
     init(core: T3ClientCore) {

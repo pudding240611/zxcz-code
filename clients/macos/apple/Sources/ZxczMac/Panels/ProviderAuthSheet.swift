@@ -1,0 +1,841 @@
+import AppKit
+import SwiftUI
+
+/// Native sheet for Provider CLI installation (`provider.install.*`) and authentication (`provider.auth.*`) (#274).
+struct ProviderAuthSheet: View {
+    let provider: FfiProviderEntry
+    @Environment(ClientStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var installStream = ManagedStreamController()
+    @State private var authStream = ManagedStreamController()
+    @State private var installState: ProviderInstallStateModel?
+    @State private var authState: ProviderAuthStateModel?
+    @State private var selectedMethodId: String = ""
+    @State private var callbackUrlInput: String = ""
+    @State private var terminalInput: String = ""
+    @State private var credentialValues: [String: String] = [:]
+    @State private var copiedDeviceCode = false
+    @State private var isBusy = false
+    @State private var actionError: String?
+    @State private var confirmLogout = false
+    @State private var confirmUninstall = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var liveProvider: FfiProviderEntry {
+        store.providers.first(where: { $0.instanceId == provider.instanceId }) ?? provider
+    }
+    private var isSignedIn: Bool {
+        liveProvider.authStatus == "authenticated"
+            || (liveProvider.authStatus == "unknown" && authState?.phase == "succeeded")
+    }
+    private var isLive: Bool {
+        if case .live = store.connectionState { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().opacity(0.6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let actionError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(actionError)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    if liveProvider.canInstall || installState != nil {
+                        installSection
+                    }
+
+                    if liveProvider.canAuthenticate || liveProvider.canLogout || authState != nil {
+                        authSection
+                    }
+                }
+                .padding(18)
+            }
+
+            Divider().opacity(0.6)
+            HStack {
+                Text("\(liveProvider.driver) · \(liveProvider.instanceId)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.regular)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 540, height: 520)
+        .background(theme.bgApp)
+        .onAppear { startStreams() }
+        .onDisappear {
+            installStream.stop()
+            authStream.stop()
+        }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            startStreams()
+        }
+        .onChange(of: isLive) { _, live in
+            if live { startStreams() }
+        }
+        .alert("Sign out of \(liveProvider.displayName)?", isPresented: $confirmLogout) {
+            Button("Cancel", role: .cancel) {}
+            Button("Sign Out", role: .destructive) { performLogout() }
+        } message: {
+            Text("Stored provider credentials for \(liveProvider.instanceId) will be cleared on the server.")
+        }
+        .alert("Uninstall \(liveProvider.displayName) CLI?", isPresented: $confirmUninstall) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall", role: .destructive) { performUninstall() }
+        } message: {
+            Text("This removes the server-managed CLI binary for \(liveProvider.driver).")
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(liveProvider.displayName)
+                        .font(.system(size: 15, weight: .semibold))
+                    statusPill(
+                        text: liveProvider.installed ? "Installed" : "Not Installed",
+                        color: liveProvider.installed ? theme.doneGreen : .orange
+                    )
+                    if isSignedIn {
+                        statusPill(text: "Signed In", color: theme.doneGreen)
+                    } else if liveProvider.authStatus == "unauthenticated" {
+                        statusPill(text: "Signed Out", color: .secondary)
+                    }
+                }
+                if let email = liveProvider.authEmail, !email.isEmpty {
+                    Text(email)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button {
+                store.refreshServerProviders()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Refresh provider status")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    // MARK: - CLI Install Section
+
+    private var installSection: some View {
+        sectionBox("CLI Installation", icon: "arrow.down.circle") {
+            let phase = installState?.phase ?? "idle"
+            let active = installState?.isActive == true
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    let versionText = installState?.installedVersion ?? liveProvider.version
+                    if let versionText, !versionText.isEmpty {
+                        Text("Installed version: \(versionText)")
+                            .font(.system(size: 12.5, weight: .medium))
+                    } else {
+                        Text(liveProvider.installed ? "CLI available on server" : "CLI not yet installed")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    if let source = installState?.source, !source.isEmpty {
+                        Text("Source: \(source)\(installState?.executablePath.map { " · \($0)" } ?? "")")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer()
+                if active {
+                    Button("Cancel") { cancelInstall() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                } else {
+                    if installState?.canRemove == true {
+                        Button("Uninstall", role: .destructive) { confirmUninstall = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy || !store.canManageServerProviders)
+                    }
+                    Button(liveProvider.installed ? "Reinstall / Update" : "Install CLI") {
+                        startInstall()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy || !store.canManageServerProviders)
+                }
+            }
+
+            if active {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let frac = installState?.progressFraction {
+                        ProgressView(value: frac)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    HStack {
+                        Text(phase.capitalized)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let bytes = installState?.byteProgressLabel {
+                            Text(bytes)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+
+            if let msg = installState?.message, !msg.isEmpty {
+                Text(msg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(phase == "failed" ? Color.red : Color.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    // MARK: - Auth Section
+
+    private var authSection: some View {
+        sectionBox("Authentication", icon: "person.badge.key") {
+            let phase = authState?.phase ?? "idle"
+            let active = authState?.isActive == true
+            let methods = authState?.methods ?? []
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isSignedIn ? "Authenticated" : (active ? "Sign-in in progress (\(phase))…" : "Not signed in"))
+                        .font(.system(size: 12.5, weight: .medium))
+                    if let owner = authState?.credentialOwner {
+                        Text("Credential owner: \(owner)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Spacer()
+                if active, authState?.flowId != nil {
+                    Button("Cancel") { cancelAuth() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                } else {
+                    if isSignedIn && liveProvider.canLogout {
+                        Button("Sign Out", role: .destructive) { confirmLogout = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isBusy || !store.canManageServerProviders)
+                    }
+                    if liveProvider.canAuthenticate {
+                        Button(isSignedIn ? "Reconnect" : "Sign In") {
+                            startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isBusy || !store.canManageServerProviders)
+                    }
+                }
+            }
+
+            if !active && !methods.isEmpty {
+                Divider().opacity(0.45)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Sign-In Methods")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(methods) { method in
+                        HStack(spacing: 8) {
+                            Image(systemName: selectedMethodId == method.id ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(selectedMethodId == method.id ? Color.accentColor : .secondary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(method.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                if let detail = method.accountEmail ?? method.description, !detail.isEmpty {
+                                    Text(detail)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if method.canRemove {
+                                Button {
+                                    removeAuthMethod(methodId: method.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.red.opacity(0.85))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove saved auth method")
+                                .disabled(isBusy || !store.canManageServerProviders)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { selectedMethodId = method.id }
+                    }
+                }
+            }
+
+            if let urlStr = authState?.authorizationUrl,
+               let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr),
+               authState?.interaction == nil,
+               active {
+                HStack(spacing: 8) {
+                    Button {
+                        NSWorkspace.shared.open(validUrl)
+                    } label: {
+                        Label("Open Sign-In Page", systemImage: "safari")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Copy URL") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(validUrl.absoluteString, forType: .string)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if let interaction = authState?.interaction, let flowId = authState?.flowId {
+                Divider().opacity(0.45)
+                interactionView(interaction, flowId: flowId)
+            }
+
+            if let msg = authState?.message, !msg.isEmpty {
+                Text(msg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(phase == "failed" ? Color.red : Color.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func interactionView(_ interaction: ProviderAuthInteractionModel, flowId: String) -> some View {
+        switch interaction {
+        case .deviceCode(_, let urlStr, let userCode):
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Enter this verification code in your browser:")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text(userCode)
+                        .font(.system(size: 20, weight: .bold, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(theme.bgCodeBlock, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(theme.borderDefault, lineWidth: 0.8))
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(userCode, forType: .string)
+                        copiedDeviceCode = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedDeviceCode = false }
+                    } label: {
+                        Label(copiedDeviceCode ? "Copied" : "Copy Code", systemImage: copiedDeviceCode ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    if let url = ProviderInstanceSlug.validatedSignInURL(urlStr) {
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("Open Browser", systemImage: "safari")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+        case .browser(let interactionId, let urlStr, let requiresConsent, let acceptsCallback):
+            VStack(alignment: .leading, spacing: 8) {
+                if let url = ProviderInstanceSlug.validatedSignInURL(urlStr) {
+                    HStack(spacing: 8) {
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("Open Sign-In URL", systemImage: "safari")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Copy URL") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                if requiresConsent {
+                    HStack(spacing: 8) {
+                        Button("Approve Browser Sign-In") {
+                            respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "browser", "action": "accept"])
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                        Button("Decline", role: .destructive) {
+                            respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "browser", "action": "decline"])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                    }
+                }
+                if acceptsCallback {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("If your browser redirects to a localhost callback URL, paste it here:")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("http://localhost:.../callback?code=...", text: $callbackUrlInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                            Button("Complete") {
+                                completeAuth(flowId: flowId, callbackUrl: callbackUrlInput)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(isBusy || callbackUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }
+
+        case .credentials(let interactionId, let fields):
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(fields) { field in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(field.label)
+                            .font(.system(size: 11.5, weight: .medium))
+                        let binding = Binding<String>(
+                            get: { credentialValues[field.name] ?? "" },
+                            set: { credentialValues[field.name] = $0 }
+                        )
+                        if field.secret {
+                            SecureField(field.label, text: binding)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                        } else {
+                            TextField(field.label, text: binding)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Submit Credentials") {
+                        var values: [String: String] = [:]
+                        for f in fields { values[f.name] = credentialValues[f.name] ?? "" }
+                        respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "credentials", "values": values])
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+            }
+
+        case .terminal(let interactionId, let output):
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView {
+                    Text(output.isEmpty ? "Waiting for CLI prompt…" : output)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(8)
+                }
+                .frame(height: 110)
+                .background(theme.bgCodeBlock, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+
+                HStack(spacing: 8) {
+                    TextField("Send input to CLI…", text: $terminalInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .onSubmit { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
+                    Button("Send") { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy)
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers & RPC Actions
+
+    private func startStreams() {
+        let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
+        let transport = CoreManagedStreamTransport(core: store.core)
+        let envId = store.activeProfile?.environmentId
+
+        if liveProvider.canInstall {
+            installStream.start(
+                transport: transport,
+                environmentId: envId,
+                method: "provider.install.subscribe",
+                payloadJson: payload
+            ) { raw in
+                if let next = ProviderInstallStateModel.from(jsonString: raw) {
+                    let prevPhase = installState?.phase
+                    installState = next
+                    if next.phase == "succeeded" && prevPhase != "succeeded" {
+                        store.refreshServerProviders()
+                    }
+                }
+            }
+        }
+
+        if liveProvider.canAuthenticate || liveProvider.canLogout {
+            authStream.start(
+                transport: transport,
+                environmentId: envId,
+                method: "provider.auth.subscribe",
+                payloadJson: payload
+            ) { raw in
+                if let next = ProviderAuthStateModel.from(jsonString: raw) {
+                    let prevPhase = authState?.phase
+                    authState = next
+                    if selectedMethodId.isEmpty, let first = next.methods.first {
+                        selectedMethodId = first.id
+                    }
+                    if next.phase == "succeeded" && prevPhase != "succeeded" {
+                        store.refreshServerProviders()
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendTerminalInput(flowId: String, interactionId: String) {
+        let line = terminalInput + "\n"
+        terminalInput = ""
+        respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "terminal", "data": line])
+    }
+
+    private func startInstall() {
+        runProviderRpc("provider.install.start", payload: ["instanceId": provider.instanceId]) { raw in
+            if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
+        }
+    }
+
+    private func cancelInstall() {
+        guard let opId = installState?.operationId else { return }
+        runProviderRpc("provider.install.cancel", payload: ["instanceId": provider.instanceId, "operationId": opId]) { raw in
+            if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
+        }
+    }
+
+    private func performUninstall() {
+        runProviderRpc("provider.install.remove", payload: ["instanceId": provider.instanceId]) { raw in
+            if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
+            store.refreshServerProviders()
+        }
+    }
+
+    private func startAuth(methodId: String?) {
+        var payload: [String: Any] = ["instanceId": provider.instanceId, "callbackMode": "client"]
+        if let methodId, !methodId.isEmpty { payload["methodId"] = methodId }
+        runProviderRpc("provider.auth.start", payload: payload) { raw in
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }
+    }
+
+    private func respondAuth(flowId: String, interactionId: String, response: [String: Any]) {
+        runProviderRpc(
+            "provider.auth.respond",
+            payload: [
+                "instanceId": provider.instanceId,
+                "flowId": flowId,
+                "interactionId": interactionId,
+                "response": response,
+            ]
+        ) { raw in
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }
+    }
+
+    private func completeAuth(flowId: String, callbackUrl: String) {
+        let trimmed = callbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        runProviderRpc(
+            "provider.auth.complete",
+            payload: [
+                "instanceId": provider.instanceId,
+                "flowId": flowId,
+                "callbackUrl": trimmed,
+            ]
+        ) { raw in
+            callbackUrlInput = ""
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            store.refreshServerProviders()
+        }
+    }
+
+    private func cancelAuth() {
+        guard let flowId = authState?.flowId else { return }
+        runProviderRpc("provider.auth.cancel", payload: ["instanceId": provider.instanceId, "flowId": flowId]) { raw in
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }
+    }
+
+    private func performLogout() {
+        runProviderRpc("provider.auth.logout", payload: ["instanceId": provider.instanceId]) { raw in
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            store.refreshServerProviders()
+        }
+    }
+
+    private func removeAuthMethod(methodId: String) {
+        runProviderRpc("provider.auth.removeMethod", payload: ["instanceId": provider.instanceId, "methodId": methodId]) { raw in
+            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            store.refreshServerProviders()
+        }
+    }
+
+    private func runProviderRpc(
+        _ method: String,
+        payload: [String: Any],
+        onSuccess: @escaping ([String: Any]) -> Void
+    ) {
+        let targetEnv = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        isBusy = true
+        actionError = nil
+        Task {
+            do {
+                let result = try await store.callRpc(method, payload: payload, environmentId: targetEnv, on: gen)
+                guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
+                isBusy = false
+                onSuccess(result)
+            } catch {
+                guard store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                isBusy = false
+                actionError = ClientStore.friendlyError(error)
+            }
+        }
+    }
+
+    private func sectionBox<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.75))
+    }
+
+    private func statusPill(text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
+/// Native sheet for adding a custom provider instance (`server.updateSettings` `operation: "create"`).
+struct AddProviderInstanceSheet: View {
+    @Environment(ClientStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var selectedDriver: String = "codex"
+    @State private var displayName: String = ""
+    @State private var instanceId: String = ""
+    @State private var didEditInstanceId = false
+    @State private var enabled = true
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+    private var existingIds: Set<String> { Set(store.providers.map(\.instanceId)) }
+    private var driverChoices: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for d in store.providers.map(\.driver) + ["codex", "claudeAgent", "antigravity", "cursor", "opencode", "grok", "muse", "pi"] {
+            if seen.insert(d).inserted { ordered.append(d) }
+        }
+        return ordered
+    }
+    private var trimmedId: String { instanceId.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validationError: String? {
+        if trimmedId.isEmpty { return "Instance ID is required." }
+        if !ProviderInstanceSlug.isValid(trimmedId) {
+            return "Must start with a letter and contain only letters, digits, '_' or '-' (max 64 chars)."
+        }
+        if existingIds.contains(trimmedId) {
+            return "An instance named '\(trimmedId)' already exists."
+        }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add Provider Instance")
+                .font(.system(size: 15, weight: .semibold))
+            Text("Create an additional account or configuration slot for any supported provider driver.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Driver")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 96, alignment: .leading)
+                    Picker("Driver", selection: $selectedDriver) {
+                        ForEach(driverChoices, id: \.self) { driver in
+                            Text(driver).tag(driver)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+
+                HStack {
+                    Text("Display Name")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 96, alignment: .leading)
+                    TextField("e.g. Codex Work", text: $displayName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5))
+                }
+
+                HStack {
+                    Text("Instance ID")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 96, alignment: .leading)
+                    TextField("e.g. codex_work", text: $instanceId)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: instanceId) { _, _ in didEditInstanceId = true }
+                }
+
+                if let validationError {
+                    Text(validationError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 102)
+                }
+
+                Toggle("Enable immediately", isOn: $enabled)
+                    .font(.system(size: 12))
+                    .padding(.leading, 102)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(isSubmitting ? "Creating…" : "Create Provider") {
+                    createInstance()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSubmitting || validationError != nil || !store.canManageServerProviders)
+            }
+            .padding(.top, 4)
+        }
+        .padding(18)
+        .frame(width: 440)
+        .background(theme.bgApp)
+        .onAppear {
+            if let first = driverChoices.first { selectedDriver = first }
+            regenerateSlugIfNeeded()
+        }
+        .onChange(of: selectedDriver) { _, _ in
+            didEditInstanceId = false
+            regenerateSlugIfNeeded()
+        }
+        .onChange(of: displayName) { _, _ in
+            if !didEditInstanceId { regenerateSlugIfNeeded() }
+        }
+    }
+
+    private func regenerateSlugIfNeeded() {
+        let derived = ProviderInstanceSlug.deriveInstanceId(
+            driver: selectedDriver,
+            displayName: displayName,
+            existingIds: existingIds
+        )
+        instanceId = derived
+        didEditInstanceId = false
+    }
+
+    private func createInstance() {
+        guard validationError == nil else { return }
+        let targetEnv = store.activeProfile?.environmentId
+        let gen = store.connectionGeneration
+        let payload = ProviderInstanceSlug.buildCreateMutationPayload(
+            instanceId: trimmedId,
+            driver: selectedDriver,
+            displayName: displayName.isEmpty ? trimmedId : displayName,
+            enabled: enabled
+        )
+        isSubmitting = true
+        errorMessage = nil
+        Task {
+            do {
+                _ = try await store.callRpc("server.updateSettings", payload: payload, environmentId: targetEnv, on: gen)
+                guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
+                isSubmitting = false
+                store.loadServerSettings()
+                store.refreshServerProviders()
+                dismiss()
+            } catch {
+                guard store.connectionGeneration == gen,
+                      store.activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                isSubmitting = false
+                errorMessage = ClientStore.friendlyError(error)
+            }
+        }
+    }
+}

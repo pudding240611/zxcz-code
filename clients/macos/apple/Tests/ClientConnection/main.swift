@@ -475,7 +475,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
-                                  status: "", supportsPlanMode: false, models: [])
+                                  installed: true, version: nil, status: "", authStatus: "unknown", authEmail: nil,
+                                  canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
+                                  supportsPlanMode: false, models: [])
     let quota = FfiQuotaAccount(sourceLabel: "A quota", accountId: "a", driver: "test", email: nil, plan: nil, windows: [])
     let telemetry = FfiHostTelemetry(readAt: "A", cpuPercent: 1, rssBytes: 1, processCount: 1)
     func queue(_ o: ClientObserver, token: String) {
@@ -2081,7 +2083,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
     let agyProvider = FfiProviderEntry(
-        instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true, status: "ready",
+        instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        canAuthenticate: true, canLogout: true, canInstall: false, isDefault: false,
         supportsPlanMode: true,
         models: [
             .init(
@@ -2206,7 +2210,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
     let codexPersonal = FfiProviderEntry(
-        instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true, status: "ready",
+        instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
         supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
     )
     obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
@@ -2276,7 +2282,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
 
     // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
     let acpModeProvider = FfiProviderEntry(
-        instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true, status: "ready",
+        instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "unknown", authEmail: nil,
+        canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
         supportsPlanMode: false,
         models: [
             .init(
@@ -2441,6 +2449,16 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     core.setSendGate(nil)
     sendLockGate.finish()
     await lockedSend.value
+
+    // Regression 4 (transient NotConnected / transport errors in primaryError auto-clear when connection recovers to .live):
+    store.clearPrimaryError()
+    core.actionDispatchError = CoreError.NotConnected
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError?.contains("Not connected to server") == true)
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.primaryError == nil, "Transient NotConnected primaryError must auto-clear once connection is live")
 }
 
 try await check()
