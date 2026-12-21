@@ -1,7 +1,7 @@
 use t3_render::{DiffFile, DiffHunk, DiffLine, DiffLineKind, ParsedDiff, RenderedBlock, StyledSpan};
 use t3_sync::{
-    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelView, QuotaAccountView,
-    QuotaWindowView,
+    HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
+    QuotaAccountView, QuotaWindowView,
 };
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -76,10 +76,28 @@ impl From<RenderedBlock> for FfiRenderedBlock {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProviderModelOptionChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl From<ProviderModelOptionChoice> for FfiProviderModelOptionChoice {
+    fn from(c: ProviderModelOptionChoice) -> Self {
+        Self {
+            id: c.id,
+            label: c.label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiProviderModel {
     pub slug: String,
     pub name: String,
+    pub reasoning_option_id: Option<String>,
+    pub reasoning_options: Vec<FfiProviderModelOptionChoice>,
+    pub excluded_reasoning_option_ids: Vec<String>,
 }
 
 impl From<ProviderModelView> for FfiProviderModel {
@@ -87,6 +105,9 @@ impl From<ProviderModelView> for FfiProviderModel {
         Self {
             slug: m.slug,
             name: m.name,
+            reasoning_option_id: m.reasoning_option_id,
+            reasoning_options: m.reasoning_options.into_iter().map(Into::into).collect(),
+            excluded_reasoning_option_ids: m.excluded_reasoning_option_ids,
         }
     }
 }
@@ -97,7 +118,15 @@ pub struct FfiProviderEntry {
     pub driver: String,
     pub display_name: String,
     pub enabled: bool,
+    pub installed: bool,
+    pub version: Option<String>,
     pub status: String,
+    pub auth_status: String,
+    pub auth_email: Option<String>,
+    pub can_authenticate: bool,
+    pub can_logout: bool,
+    pub can_install: bool,
+    pub is_default: bool,
     pub supports_plan_mode: bool,
     pub models: Vec<FfiProviderModel>,
 }
@@ -109,7 +138,15 @@ impl From<ProviderCatalogEntry> for FfiProviderEntry {
             driver: p.driver,
             display_name: p.display_name,
             enabled: p.enabled,
+            installed: p.installed,
+            version: p.version,
             status: p.status,
+            auth_status: p.auth_status,
+            auth_email: p.auth_email,
+            can_authenticate: p.can_authenticate,
+            can_logout: p.can_logout,
+            can_install: p.can_install,
+            is_default: p.is_default,
             supports_plan_mode: p.supports_plan_mode,
             models: p.models.into_iter().map(Into::into).collect(),
         }

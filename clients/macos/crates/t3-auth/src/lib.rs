@@ -10,8 +10,8 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use t3_wire::{
-    EnvironmentDescriptor, CLIENT_ANALYTICS_QUERY_PARAM, CLIENT_CAPABILITIES_QUERY_PARAM,
-    DEFAULT_CLIENT_CAPABILITIES, ORCHESTRATION_PROTOCOL_HEADER,
+    EnvironmentDescriptor, ThreadHistoryPage, CLIENT_ANALYTICS_QUERY_PARAM,
+    CLIENT_CAPABILITIES_QUERY_PARAM, DEFAULT_CLIENT_CAPABILITIES, ORCHESTRATION_PROTOCOL_HEADER,
     ORCHESTRATION_PROTOCOL_QUERY_PARAM, ORCHESTRATION_PROTOCOL_VERSION,
     SOCKET_FRAME_PARTS_QUERY_PARAM,
 };
@@ -25,6 +25,27 @@ const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-
 const SUBJECT_TYPE_BOOTSTRAP: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
 const SUBJECT_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 const REQUESTED_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
+const TRANSIENT_HTTP_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(500),
+    Duration::from_millis(800),
+    Duration::from_millis(1200),
+];
+
+fn is_retryable_transport_error(err: &reqwest::Error, allow_timeout_retry: bool) -> bool {
+    // Only retry pre-response transport/connection failures (e.g. Fake-IP TUN instant RST,
+    // TLS handshake reset, Broken pipe) — never HTTP status rejections or decode errors.
+    // Non-idempotent POSTs (such as DPoP token renewal) exclude timeouts so an already-rotated
+    // token is never retried after a slow server response.
+    if err.status().is_some() {
+        return false;
+    }
+    if err.is_timeout() {
+        return allow_timeout_retry;
+    }
+    err.is_connect() || err.is_request()
+}
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -239,6 +260,90 @@ pub struct WebSocketTicketResponse {
     pub expires_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAuthInfo {
+    #[serde(default)]
+    pub server_update_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStateResponse {
+    pub authenticated: bool,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
+    #[serde(default)]
+    pub auth: Option<SessionAuthInfo>,
+}
+
+const LEGACY_SCOPE_PARENTS: &[(&str, &str)] = &[
+    ("proposals:submit", "orchestration:operate"),
+    ("filesystem:read", "orchestration:read"),
+    ("diagnostics:read", "orchestration:read"),
+    ("settings:write", "orchestration:operate"),
+    ("providers:manage", "orchestration:operate"),
+    ("environment:maintain", "orchestration:operate"),
+    ("preview:operate", "orchestration:operate"),
+    ("source-control:write", "orchestration:operate"),
+    ("filesystem:write", "orchestration:operate"),
+    ("terminal:read", "terminal:operate"),
+];
+
+impl SessionStateResponse {
+    /// Mirrors `sessionGrantsScope` in `packages/contracts/src/auth.ts`.
+    pub fn grants_scope(&self, scope: &str) -> bool {
+        if !self.authenticated {
+            return false;
+        }
+        if let Some(permissions) = self.permissions.as_deref() {
+            return permissions.iter().any(|s| s == scope);
+        }
+        let scopes = self.scopes.as_deref().unwrap_or(&[]);
+        if scopes.iter().any(|s| s == scope) {
+            return true;
+        }
+        if self
+            .auth
+            .as_ref()
+            .and_then(|a| a.server_update_scope.as_deref())
+            .is_some()
+        {
+            return false;
+        }
+        LEGACY_SCOPE_PARENTS
+            .iter()
+            .find(|(child, _)| *child == scope)
+            .is_some_and(|(_, parent)| scopes.iter().any(|s| s == parent))
+    }
+
+    pub fn effective_permissions(&self) -> Vec<String> {
+        if !self.authenticated {
+            return Vec::new();
+        }
+        if let Some(permissions) = self.permissions.as_ref() {
+            return permissions.clone();
+        }
+        let mut granted = self.scopes.clone().unwrap_or_default();
+        if self
+            .auth
+            .as_ref()
+            .and_then(|a| a.server_update_scope.as_deref())
+            .is_none()
+        {
+            for (child, parent) in LEGACY_SCOPE_PARENTS {
+                if granted.iter().any(|s| s == parent) && !granted.iter().any(|s| s == child) {
+                    granted.push((*child).to_string());
+                }
+            }
+        }
+        granted
+    }
+}
+
+#[derive(Clone)]
 pub struct AuthClient {
     http: reqwest::Client,
     base_url: Url,
@@ -256,6 +361,10 @@ impl AuthClient {
         // Policy::none() is mandatory so CF Access secrets are never leaked across 3xx redirects.
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(2)
             .timeout(Duration::from_secs(20))
             .build()?;
         Ok(Self {
@@ -366,16 +475,47 @@ impl AuthClient {
         Self::decode_response(status.as_u16(), &resp.bytes().await?)
     }
 
+    /// Sends an HTTP request with short automatic retries on transient pre-response transport
+    /// errors (such as Fake-IP TUN / proxy instant TCP RST or stale keep-alive socket drop).
+    async fn send_with_transient_retry<F>(
+        &self,
+        allow_timeout_retry: bool,
+        mut build_request: F,
+    ) -> Result<reqwest::Response, AuthError>
+    where
+        F: FnMut() -> Result<reqwest::RequestBuilder, AuthError>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let req = build_request()?;
+            match req.send().await {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if is_retryable_transport_error(&err, allow_timeout_retry)
+                        && attempt < TRANSIENT_HTTP_RETRY_DELAYS.len() =>
+                {
+                    let delay = TRANSIENT_HTTP_RETRY_DELAYS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(AuthError::Http(err)),
+            }
+        }
+    }
+
     /// Fetches `GET /.well-known/t3/environment` and validates `orchestrationProtocolVersion == 2`.
     pub async fn fetch_descriptor(&self) -> Result<EnvironmentDescriptor, AuthError> {
         let url = self.endpoint("/.well-known/t3/environment")?;
-        let req = self
-            .apply_gateway_headers(self.http.get(url.clone()), &url)
-            .header(
-                ORCHESTRATION_PROTOCOL_HEADER,
-                ORCHESTRATION_PROTOCOL_VERSION.to_string(),
-            );
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_transient_retry(true, || {
+                Ok(self
+                    .apply_gateway_headers(self.http.get(url.clone()), &url)
+                    .header(
+                        ORCHESTRATION_PROTOCOL_HEADER,
+                        ORCHESTRATION_PROTOCOL_VERSION.to_string(),
+                    ))
+            })
+            .await?;
         let desc: EnvironmentDescriptor = Self::check_json_response(resp).await?;
         if desc.orchestration_protocol_version != Some(ORCHESTRATION_PROTOCOL_VERSION) {
             return Err(AuthError::ProtocolIncompatible {
@@ -428,14 +568,133 @@ impl AuthClient {
             ("subject_token_type", SUBJECT_TYPE_ACCESS_TOKEN),
             ("requested_token_type", REQUESTED_TYPE_ACCESS_TOKEN),
         ];
-        let proof = create_dpop_proof(dpop_signer, "POST", &url, None, self.clock_offset_secs)?;
+        // Retry only pre-response connect/transport drops (not timeouts) with a fresh DPoP jti.
         let resp = self
-            .apply_gateway_headers(self.http.post(url.clone()), &url)
-            .header("DPoP", proof)
-            .form(&form)
-            .send()
+            .send_with_transient_retry(false, || {
+                let proof =
+                    create_dpop_proof(dpop_signer, "POST", &url, None, self.clock_offset_secs)?;
+                Ok(self
+                    .apply_gateway_headers(self.http.post(url.clone()), &url)
+                    .header("DPoP", proof)
+                    .form(&form))
+            })
             .await?;
         Self::check_json_response(resp).await
+    }
+
+    /// Fetches `GET /api/auth/session` to inspect the authenticated session's granted permissions.
+    pub async fn fetch_session_state(
+        &self,
+        access_token: &str,
+        dpop_signer: Option<&dyn DpopSigner>,
+    ) -> Result<SessionStateResponse, AuthError> {
+        let url = self.endpoint("/api/auth/session")?;
+        let resp = self
+            .send_with_transient_retry(true, || {
+                let mut req = self.apply_gateway_headers(self.http.get(url.clone()), &url);
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "GET",
+                        &url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
+        Self::check_json_response(resp).await
+    }
+
+    /// Fetches `GET /api/orchestration/threads/:threadId/history?cursor=...` for older turns.
+    pub async fn fetch_thread_history_page(
+        &self,
+        thread_id: &str,
+        cursor: &str,
+        access_token: &str,
+        dpop_signer: Option<&dyn DpopSigner>,
+    ) -> Result<ThreadHistoryPage, AuthError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| AuthError::InvalidUrl("base url cannot be a base".to_string()))?;
+            segments.pop_if_empty();
+            segments.push("api");
+            segments.push("orchestration");
+            segments.push("threads");
+            segments.push(thread_id);
+            segments.push("history");
+        }
+        url.query_pairs_mut().append_pair("cursor", cursor);
+        let resp = self
+            .send_with_transient_retry(true, || {
+                let mut req = self
+                    .apply_gateway_headers(self.http.get(url.clone()), &url)
+                    .header(
+                        ORCHESTRATION_PROTOCOL_HEADER,
+                        ORCHESTRATION_PROTOCOL_VERSION.to_string(),
+                    );
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "GET",
+                        &url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
+        Self::check_json_response(resp).await
+    }
+
+    /// Uploads raw attachment bytes to a server-minted `/api/attachments/upload/...` URL.
+    pub async fn upload_attachment(
+        &self,
+        relative_url: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), AuthError> {
+        if !relative_url.starts_with("/api/attachments/upload/")
+            || relative_url.contains("..")
+            || relative_url.contains("://")
+        {
+            return Err(AuthError::InvalidUrl(
+                "invalid attachment upload path".to_string(),
+            ));
+        }
+        let url = self.endpoint(relative_url)?;
+        let mime = mime_type.to_string();
+        let resp = self
+            .send_with_transient_retry(false, || {
+                let req = self
+                    .http
+                    .post(url.clone())
+                    .header("Content-Type", &mime)
+                    .body(bytes.clone());
+                Ok(self.apply_gateway_headers(req, &url))
+            })
+            .await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        Self::check_response_status(status, content_type)
     }
 
     /// Requests a short-lived RPC WebSocket ticket and constructs the signed `/ws` URL.
@@ -511,22 +770,26 @@ impl AuthClient {
         access_token: &str,
         dpop_signer: Option<&dyn DpopSigner>,
     ) -> Result<WebSocketTicketResponse, AuthError> {
-        let mut req = self.apply_gateway_headers(self.http.post(url.clone()), url);
-        if let Some(signer) = dpop_signer {
-            let proof = create_dpop_proof(
-                signer,
-                "POST",
-                url,
-                Some(access_token),
-                self.clock_offset_secs,
-            )?;
-            req = req
-                .header("Authorization", format!("DPoP {access_token}"))
-                .header("DPoP", proof);
-        } else {
-            req = req.header("Authorization", format!("Bearer {access_token}"));
-        }
-        let resp = req.send().await?;
+        let resp = self
+            .send_with_transient_retry(true, || {
+                let mut req = self.apply_gateway_headers(self.http.post(url.clone()), url);
+                if let Some(signer) = dpop_signer {
+                    let proof = create_dpop_proof(
+                        signer,
+                        "POST",
+                        url,
+                        Some(access_token),
+                        self.clock_offset_secs,
+                    )?;
+                    req = req
+                        .header("Authorization", format!("DPoP {access_token}"))
+                        .header("DPoP", proof);
+                } else {
+                    req = req.header("Authorization", format!("Bearer {access_token}"));
+                }
+                Ok(req)
+            })
+            .await?;
         Self::check_json_response(resp).await
     }
 }
@@ -633,5 +896,380 @@ mod tests {
         let pem = signer.to_pkcs8_pem().unwrap();
         let restored = P256DpopSigner::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(signer.public_jwk(), restored.public_jwk());
+    }
+
+    #[test]
+    fn session_state_grants_scope_matches_contract_rules() {
+        let read_only = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:read".into()]),
+            permissions: Some(vec!["orchestration:read".into()]),
+            auth: None,
+        };
+        assert!(!read_only.grants_scope("settings:write"));
+        assert!(!read_only.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let empty_permissions = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: Some(Vec::new()),
+            auth: None,
+        };
+        assert!(!empty_permissions.grants_scope("settings:write"));
+        assert!(empty_permissions.effective_permissions().is_empty());
+
+        let writable = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:read".into(), "orchestration:operate".into()]),
+            permissions: Some(vec![
+                "orchestration:read".into(),
+                "settings:write".into(),
+            ]),
+            auth: None,
+        };
+        assert!(writable.grants_scope("settings:write"));
+        assert!(writable.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let legacy = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: None,
+        };
+        assert!(legacy.grants_scope("settings:write"));
+        assert!(legacy.effective_permissions().iter().any(|s| s == "settings:write"));
+
+        let split_without_permissions = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: Some(SessionAuthInfo {
+                server_update_scope: Some("environment:maintain".into()),
+            }),
+        };
+        assert!(!split_without_permissions.grants_scope("settings:write"));
+        assert!(
+            !split_without_permissions
+                .effective_permissions()
+                .iter()
+                .any(|s| s == "settings:write")
+        );
+
+        let unauthenticated = SessionStateResponse {
+            authenticated: false,
+            scopes: Some(vec!["settings:write".into()]),
+            permissions: Some(vec!["settings:write".into()]),
+            auth: None,
+        };
+        assert!(!unauthenticated.grants_scope("settings:write"));
+        assert!(unauthenticated.effective_permissions().is_empty());
+    }
+
+    #[test]
+    fn legacy_scope_expansion_matches_all_contract_children() {
+        let expected_children: &[(&str, &str)] = &[
+            ("proposals:submit", "orchestration:operate"),
+            ("filesystem:read", "orchestration:read"),
+            ("diagnostics:read", "orchestration:read"),
+            ("settings:write", "orchestration:operate"),
+            ("providers:manage", "orchestration:operate"),
+            ("environment:maintain", "orchestration:operate"),
+            ("preview:operate", "orchestration:operate"),
+            ("source-control:write", "orchestration:operate"),
+            ("filesystem:write", "orchestration:operate"),
+            ("terminal:read", "terminal:operate"),
+        ];
+
+        for (child, parent) in expected_children {
+            let legacy_with_parent = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![(*parent).into()]),
+                permissions: None,
+                auth: None,
+            };
+            assert!(
+                legacy_with_parent.grants_scope(child),
+                "expected legacy parent {parent} to grant {child}"
+            );
+            assert!(
+                legacy_with_parent
+                    .effective_permissions()
+                    .iter()
+                    .any(|s| s == child),
+                "expected effective_permissions for {parent} to include {child}"
+            );
+
+            let split_server = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![(*parent).into()]),
+                permissions: None,
+                auth: Some(SessionAuthInfo {
+                    server_update_scope: Some("environment:maintain".into()),
+                }),
+            };
+            assert!(
+                !split_server.grants_scope(child),
+                "split server without explicit permissions must not expand {child}"
+            );
+            assert!(
+                !split_server
+                    .effective_permissions()
+                    .iter()
+                    .any(|s| s == child),
+                "split server effective_permissions must not expand {child}"
+            );
+
+            let wrong_parent = if *parent == "terminal:operate" {
+                "orchestration:operate"
+            } else {
+                "terminal:operate"
+            };
+            let legacy_wrong_parent = SessionStateResponse {
+                authenticated: true,
+                scopes: Some(vec![wrong_parent.into()]),
+                permissions: None,
+                auth: None,
+            };
+            assert!(
+                !legacy_wrong_parent.grants_scope(child),
+                "unrelated parent {wrong_parent} must not grant {child}"
+            );
+        }
+
+        // Guard against the prior underscore typo.
+        let operate = SessionStateResponse {
+            authenticated: true,
+            scopes: Some(vec!["orchestration:operate".into()]),
+            permissions: None,
+            auth: None,
+        };
+        assert!(!operate.grants_scope("source_control:write"));
+        assert!(
+            !operate
+                .effective_permissions()
+                .iter()
+                .any(|s| s == "source_control:write")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ws_url_retries_once_after_transient_tcp_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: immediately drop the TCP socket (simulates Fake-IP TUN instant RST/EOF).
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+
+            // Attempt 2: return a valid WebSocket ticket JSON response.
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = second.read(&mut buf).await;
+            let body = r#"{"ticket":"tok-retry-ok"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            second.write_all(response.as_bytes()).await.unwrap();
+            let _ = second.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let ws_url = client
+            .resolve_ws_url("access-token-test", None)
+            .await
+            .expect("retry should recover after transient drop");
+        assert!(ws_url.as_str().contains("wsTicket=tok-retry-ok"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_ws_url_recovers_after_three_consecutive_tcp_drops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Simulate 3 consecutive Fake-IP TUN instant resets before a healthy socket lands.
+            for _ in 0..3 {
+                let (dropped, _) = listener.accept().await.unwrap();
+                drop(dropped);
+            }
+            let (mut ok_sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = ok_sock.read(&mut buf).await;
+            let body = r#"{"ticket":"tok-after-burst"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            ok_sock.write_all(response.as_bytes()).await.unwrap();
+            let _ = ok_sock.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let ws_url = client
+            .resolve_ws_url("access-token-test", None)
+            .await
+            .expect("retry budget must survive 3 consecutive transient resets");
+        assert!(ws_url.as_str().contains("wsTicket=tok-after-burst"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sequential_ticket_and_session_reuse_single_keepalive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Accept exactly ONE TCP connection and serve both requests on it.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+
+            let n1 = sock.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(req1.starts_with("POST /api/auth/websocket-ticket/rpc "));
+            let body1 = r#"{"ticket":"tok-keepalive"}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            sock.write_all(resp1.as_bytes()).await.unwrap();
+
+            let n2 = sock.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(req2.starts_with("GET /api/auth/session "));
+            let body2 = r#"{"authenticated":true,"permissions":["orchestration:read"]}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            sock.write_all(resp2.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let ws_url = client.resolve_ws_url("access-token-test", None).await.unwrap();
+        assert!(ws_url.as_str().contains("wsTicket=tok-keepalive"));
+        let session = client.fetch_session_state("access-token-test", None).await.unwrap();
+        assert!(session.authenticated);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn renew_dpop_token_retries_after_transient_tcp_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = second.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /oauth/token "));
+            let body = r#"{"access_token":"renewed-tok","token_type":"DPoP","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            second.write_all(resp.as_bytes()).await.unwrap();
+            let _ = second.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let signer = P256DpopSigner::generate();
+        let renewed = client
+            .renew_dpop_token("old-tok", &signer)
+            .await
+            .expect("renew_dpop_token should retry transient TCP drop");
+        assert_eq!(renewed.access_token, "renewed-tok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_thread_history_page_sends_cursor_protocol_header_and_dpop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.starts_with("GET /api/orchestration/threads/thread-1/history?cursor=cur-1 "),
+                "unexpected request line: {req}"
+            );
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.contains("x-t3-orchestration-protocol: 2"));
+            assert!(lower.contains("authorization: dpop tok-hist"));
+            assert!(lower.contains("dpop: "));
+            let body = r#"{"snapshotSequence":42,"items":[],"nextCursor":"cur-2","hasMoreHistory":true,"subagents":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let signer = P256DpopSigner::generate();
+        let page = client
+            .fetch_thread_history_page("thread-1", "cur-1", "tok-hist", Some(&signer))
+            .await
+            .expect("history page should decode");
+        assert_eq!(page.snapshot_sequence, 42);
+        assert_eq!(page.next_cursor.as_deref(), Some("cur-2"));
+        assert!(page.has_more_history);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_posts_raw_bytes_and_rejects_invalid_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /api/attachments/upload/tok.sig HTTP/1.1"));
+            assert!(req.to_ascii_lowercase().contains("content-type: application/pdf"));
+            assert!(req.ends_with("%PDF-1.7"));
+            let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        assert!(client
+            .upload_attachment("/api/other/path", "text/plain", b"hi".to_vec())
+            .await
+            .is_err());
+        client
+            .upload_attachment(
+                "/api/attachments/upload/tok.sig",
+                "application/pdf",
+                b"%PDF-1.7".to_vec(),
+            )
+            .await
+            .expect("upload_attachment should succeed on 204");
+        server.await.unwrap();
     }
 }

@@ -37,6 +37,7 @@ import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Settings from "./serverSettings.ts";
+import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -49,7 +50,9 @@ import { withWorkspaceLease, withWorktreeBindReservation } from "./workspace/wor
 import { describe, expect, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
+  EnvironmentId,
   EventId,
+  MilestoneId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -65,8 +68,25 @@ import * as DateTime from "effect/DateTime";
 import {
   storageCleanupActivityAt,
   storageCleanupPullRequestMerged,
+  storageCleanupTemporaryThread,
   storageCleanupThreadIdle,
 } from "./storageCleanup.ts";
+import {
+  managedWorktreesDirectories,
+  resolveManagedWorktreesDirectories,
+} from "./worktreesDirectory.ts";
+
+const DISABLED_STORAGE_CLEANUP: StorageCleanupSettings = {
+  worktreeKeepWhen: "uncommitted-changes",
+  worktreeAfterDays: null,
+  worktreeSettledAfterDays: null,
+  worktreeOnMerge: false,
+  worktreeOnDelete: false,
+  worktreeUnchanged: false,
+  worktreeMaxCount: null,
+  browserArtifactsAfterDays: null,
+  logsAfterDays: null,
+};
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -334,7 +354,7 @@ const allocatedBytes = (fs: FileSystem.FileSystem, file: string) =>
 
 const cleanupFixture = (
   storageCleanup: StorageCleanupSettings = {
-    ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+    ...DISABLED_STORAGE_CLEANUP,
     worktreeAfterDays: 8,
     worktreeOnDelete: true,
   },
@@ -372,6 +392,7 @@ const cleanupFixture = (
     let onLiveCheck: Effect.Effect<void> = Effect.void;
     let outboxStatus: string | null = null;
     let scheduledThreadIds: string[] = [];
+    let activeWorkflowRunIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
     let fullStatusCalls = 0;
     let statusCommands = 0;
@@ -523,7 +544,9 @@ const cleanupFixture = (
                           ].map((worktreePath) => ({ worktreePath }))
                         : strings.join("").includes("scheduled_tasks")
                           ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                          : strings.join("").includes("workflow_runs")
+                            ? activeWorkflowRunIds.map((runId) => ({ runId }))
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -587,7 +610,11 @@ const cleanupFixture = (
           storageCleanup: {
             ...settings.storageCleanup,
             worktreeAfterDays: null,
+            worktreeSettledAfterDays: null,
+            worktreeOnMerge: false,
             worktreeOnDelete: false,
+            worktreeUnchanged: false,
+            worktreeMaxCount: null,
           },
         };
       },
@@ -606,6 +633,9 @@ const cleanupFixture = (
       },
       setScheduledThreadIds: (next: string[]) => {
         scheduledThreadIds = next;
+      },
+      setActiveWorkflowRunIds: (next: string[]) => {
+        activeWorkflowRunIds = next;
       },
       setDeletedThreads: (next: OrchestrationV2ThreadShell[]) => {
         deletedThreads = next;
@@ -703,7 +733,7 @@ const legacyCheckpointRef = (threadId: string, turn: number) =>
 const checkpointCleanupFixture = Effect.fn("test.checkpointCleanupFixture")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const git = yield* GitVcsDriver.GitVcsDriver;
-  const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup, sql);
+  const fixture = yield* cleanupFixture(DISABLED_STORAGE_CLEANUP, sql);
   const { repo, worktree, command } = fixture;
   const timestamp = DateTime.formatIso(at(0));
   yield* sql`INSERT INTO projection_projects ${sql.insert({
@@ -1376,7 +1406,7 @@ describe("subagent worktree ownership", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeSettledAfterDays: scenario === "immediate" ? 0 : 8,
       });
       const root = shell({
@@ -1455,7 +1485,7 @@ describe("subagent worktree ownership", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeOnMerge: true,
           worktreeOnDelete: true,
           worktreeAfterDays: 30,
@@ -1541,7 +1571,7 @@ describe("subagent worktree ownership", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* pausedMeasurementFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeSettledAfterDays: 0,
         });
         const root = shell({ settledAt: at(-20 * DAY_MS), settledOverride: "settled" });
@@ -1623,7 +1653,7 @@ describe("subagent worktree ownership", () => {
       const fixture = yield* cleanupFixture();
       fixture.setSettings({
         storageCleanup: {
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeSettledAfterDays: scenario === "recent-inactive" ? null : 8,
           worktreeAfterDays: scenario === "recent-inactive" ? 8 : null,
         },
@@ -1743,7 +1773,7 @@ describe("subagent worktree ownership", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeSettledAfterDays: 8,
       });
       const linkedParent = `${yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-link-" })}/worktrees`;
@@ -1765,7 +1795,7 @@ describe("subagent worktree ownership", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeSettledAfterDays: 8,
       }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
       const settled = { branch: "feature", settledAt: at(-20 * DAY_MS) };
@@ -1873,7 +1903,7 @@ describe("deleted thread worktrees", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: null,
           worktreeOnDelete: true,
         });
@@ -1910,7 +1940,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: null,
         worktreeOnDelete: true,
       });
@@ -1932,7 +1962,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: 8,
         worktreeOnDelete: false,
       });
@@ -2013,7 +2043,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: null,
         worktreeOnDelete: true,
       });
@@ -2035,7 +2065,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: null,
         worktreeOnDelete: true,
       });
@@ -2067,7 +2097,7 @@ describe("deleted thread worktrees", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: null,
           worktreeOnDelete: true,
         });
@@ -2113,7 +2143,7 @@ describe("deleted thread worktrees", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: null,
           worktreeOnDelete: true,
         });
@@ -2144,7 +2174,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: null,
         worktreeOnDelete: true,
       });
@@ -2168,7 +2198,7 @@ describe("deleted thread worktrees", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: null,
           worktreeOnDelete: true,
         });
@@ -2198,7 +2228,7 @@ describe("deleted thread worktrees", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: null,
           worktreeOnDelete: true,
         });
@@ -2270,7 +2300,7 @@ describe("deleted thread worktrees", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture({
-        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        ...DISABLED_STORAGE_CLEANUP,
         worktreeAfterDays: null,
         worktreeOnDelete: true,
       });
@@ -2890,7 +2920,7 @@ describe("storage cleanup reports and local file policies", () => {
       runCleanupTest(
         Effect.gen(function* () {
           const fixture = yield* cleanupFixture({
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeAfterDays: 8,
             worktreeOnDelete,
           });
@@ -3421,7 +3451,7 @@ describe("storage cleanup reports and local file policies", () => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeAfterDays: days,
           worktreeOnDelete: true,
         });
@@ -3807,7 +3837,7 @@ describe("storage cleanup reports and local file policies", () => {
         yield* TestClock.setTime(NOW_MS);
         const { service, fs, repo, worktree, command, setThreads, statusCommands } =
           yield* cleanupFixture({
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeUnchanged: state !== "merged-only",
             worktreeOnMerge: true,
           });
@@ -3834,7 +3864,7 @@ describe("storage cleanup reports and local file policies", () => {
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, worktree, setThreads } = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeSettledAfterDays: 11,
           worktreeOnMerge: true,
           worktreeUnchanged: true,
@@ -3873,7 +3903,7 @@ describe("storage cleanup reports and local file policies", () => {
       runCleanupTest(
         Effect.gen(function* () {
           const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeUnchanged: true,
           });
           setThreads([
@@ -3901,7 +3931,7 @@ describe("storage cleanup reports and local file policies", () => {
       runCleanupTest(
         Effect.gen(function* () {
           const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeUnchanged: true,
           });
           setThreads([
@@ -3932,7 +3962,7 @@ describe("storage cleanup reports and local file policies", () => {
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, repo, worktree, command, setThreads } = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeUnchanged: true,
         });
         setThreads([shell({ branch: "feature", worktreePath: worktree, archivedAt: at(-DAY_MS) })]);
@@ -3956,7 +3986,7 @@ describe("storage cleanup reports and local file policies", () => {
       Effect.gen(function* () {
         const { service, fs, repo, worktree, command, setThreads, setStoredWorktreePaths } =
           yield* cleanupFixture({
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeUnchanged: true,
           });
         const second = `${worktree}-2`;
@@ -4399,7 +4429,7 @@ describe("settled worktree rechecks", () => {
         fixture.setSettings({
           autoResumeLimitedThreads: false,
           storageCleanup: {
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeSettledAfterDays: 0,
           },
         });
@@ -4444,7 +4474,7 @@ describe("settled worktree rechecks", () => {
         fixture.setSettings({
           autoResumeLimitedThreads: false,
           storageCleanup: {
-            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            ...DISABLED_STORAGE_CLEANUP,
             worktreeSettledAfterDays: 0,
           },
         });
@@ -4501,7 +4531,7 @@ describe("settled worktree rechecks", () => {
           });
           fixture.setSettings({
             storageCleanup: {
-              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              ...DISABLED_STORAGE_CLEANUP,
               worktreeSettledAfterDays: 0,
             },
           });
@@ -4526,7 +4556,7 @@ it.effect("keeps saved usage data when removing a settled checkout", () =>
       yield* TestClock.setTime(NOW_MS);
       const fixture = yield* cleanupFixture();
       fixture.setSettings({
-        storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, worktreeSettledAfterDays: 0 },
+        storageCleanup: { ...DISABLED_STORAGE_CLEANUP, worktreeSettledAfterDays: 0 },
       });
       fixture.setThreads([
         shell({ branch: "feature", worktreePath: fixture.worktree, settledAt: at(0) }),
@@ -4548,7 +4578,7 @@ it.effect(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeOnDelete: true,
         });
         const symlinkParent = `${fixture.worktree}-alias`;
@@ -4578,7 +4608,7 @@ it.effect(
         yield* TestClock.setTime(NOW_MS);
         const path = yield* Path.Path;
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeOnDelete: true,
         });
         const externalDir = `${fixture.config.baseDir}/external-target`;
@@ -4648,7 +4678,7 @@ it.effect(
         yield* TestClock.setTime(NOW_MS);
         const path = yield* Path.Path;
         const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeOnDelete: true,
         });
         const outsideDeep = path.join(fixture.config.baseDir, "outside", "a", "b", "c");
@@ -4684,7 +4714,7 @@ it.effect(
         yield* TestClock.setTime(NOW_MS);
         const path = yield* Path.Path;
         const paused = yield* pausedMeasurementFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          ...DISABLED_STORAGE_CLEANUP,
           worktreeSettledAfterDays: 0,
           worktreeKeepWhen: "tracked-changes",
         });
@@ -4721,3 +4751,735 @@ it.effect(
       }),
     ),
 );
+
+describe("workflow, default cap, symlink normalization, and temporary branch cleanup", () => {
+  const workflowShell = (overrides: Partial<OrchestrationV2ThreadShell> = {}) =>
+    shell({
+      id: ThreadId.make("workflow:review-1"),
+      title: "Review PR #306",
+      createdBy: "system",
+      creationSource: "server",
+      status: "completed",
+      createdAt: at(-60_000),
+      updatedAt: at(-10_000),
+      latestRunCompletedAt: at(-10_000),
+      workflowRun: {
+        environmentId: EnvironmentId.make("env-local"),
+        runId: "wf-run-1",
+        workflow: "pr-review",
+        step: "review",
+      },
+      ...overrides,
+    });
+
+  it("identifies temporary workflow and delegated threads while respecting pins and overrides", () => {
+    expect(storageCleanupTemporaryThread(workflowShell())).toBe(true);
+    expect(storageCleanupTemporaryThread(workflowShell({ pinnedAt: at(0) }))).toBe(false);
+    expect(storageCleanupTemporaryThread(workflowShell({ settledOverride: "active" }))).toBe(false);
+    expect(
+      storageCleanupTemporaryThread(
+        shell({
+          branch: "t3/review-pr-306",
+          lineage: {
+            rootThreadId: ThreadId.make("root"),
+            parentThreadId: ThreadId.make("root"),
+            relationshipToParent: "subagent",
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(storageCleanupTemporaryThread(shell({ branch: "t3/user-branch" }))).toBe(false);
+  });
+
+  it.effect.each(["completed", "cancelled", "failed"] as const)(
+    "reclaims a clean workflow worktree, deletes its t3/* branch, and prunes on %s under default settings",
+    (status) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const wfWorktree = `${fixture.config.worktreesDir}/zxcz-code/t3-wf-${status}`;
+          const branch = `t3/review-pr-${status}`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", branch, wfWorktree]);
+          // Create a stale worktree registration whose directory is already gone to verify prune.
+          const staleWorktree = `${fixture.config.worktreesDir}/zxcz-code/t3-stale`;
+          yield* fixture.command(fixture.repo, [
+            "worktree",
+            "add",
+            "-b",
+            "t3/stale",
+            staleWorktree,
+          ]);
+          const staleAdmin = (yield* fixture.command(staleWorktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fixture.fs.remove(staleWorktree, { recursive: true });
+          expect(yield* fixture.fs.exists(staleAdmin)).toBe(true);
+
+          fixture.setThreads([workflowShell({ branch, worktreePath: wfWorktree, status })]);
+          const report = yield* fixture.service.runNow;
+          expect(report.entries.find((entry) => entry.path === wfWorktree)).toMatchObject({
+            outcome: "removed",
+            reason: `Temporary thread ${status}`,
+          });
+          expect(yield* fixture.fs.exists(wfWorktree)).toBe(false);
+          const branchCheck = yield* fixture.command(fixture.repo, ["branch", "--list", branch]);
+          expect(branchCheck.stdout.trim()).toBe("");
+          expect(yield* fixture.fs.exists(staleAdmin)).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect(
+    "reclaims a clean workflow worktree left on a detached HEAD, and keeps one with unreachable commits",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const cleanDetached = `${fixture.config.worktreesDir}/zxcz-code/t3-detached-clean`;
+          const unpushedDetached = `${fixture.config.worktreesDir}/zxcz-code/t3-detached-unpushed`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "--detach", cleanDetached]);
+          yield* fixture.command(fixture.repo, ["worktree", "add", "--detach", unpushedDetached]);
+          yield* fixture.fs.writeFileString(`${unpushedDetached}/tracked.txt`, "detached commit\n");
+          yield* fixture.command(unpushedDetached, ["commit", "-am", "detached work"]);
+
+          fixture.setThreads([
+            workflowShell({
+              id: ThreadId.make("workflow:detached-clean"),
+              branch: null,
+              worktreePath: cleanDetached,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:detached-unpushed"),
+              branch: null,
+              worktreePath: unpushedDetached,
+            }),
+          ]);
+          const report = yield* fixture.service.runNow;
+          expect(report.entries.find((entry) => entry.path === cleanDetached)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(report.entries.find((entry) => entry.path === unpushedDetached)).toMatchObject({
+            outcome: "kept",
+            reason: "Repository or branch changed",
+          });
+          expect(yield* fixture.fs.exists(cleanDetached)).toBe(false);
+          expect(yield* fixture.fs.exists(unpushedDetached)).toBe(true);
+        }),
+      ),
+  );
+
+  it.effect("protects dirty, running, and quota-waiting workflow worktrees from reclamation", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+        fixture.setSettings({ autoResumeLimitedThreads: true });
+        const dirtyTracked = `${fixture.config.worktreesDir}/zxcz-code/t3-dirty-tracked`;
+        const dirtyUntracked = `${fixture.config.worktreesDir}/zxcz-code/t3-dirty-untracked`;
+        const runningWt = `${fixture.config.worktreesDir}/zxcz-code/t3-running`;
+        const quotaWt = `${fixture.config.worktreesDir}/zxcz-code/t3-quota`;
+        yield* fixture.command(fixture.repo, [
+          "worktree",
+          "add",
+          "-b",
+          "t3/dirty-tracked",
+          dirtyTracked,
+        ]);
+        yield* fixture.command(fixture.repo, [
+          "worktree",
+          "add",
+          "-b",
+          "t3/dirty-untracked",
+          dirtyUntracked,
+        ]);
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "t3/running", runningWt]);
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "t3/quota", quotaWt]);
+        yield* fixture.fs.writeFileString(`${dirtyTracked}/tracked.txt`, "modified\n");
+        yield* fixture.fs.writeFileString(`${dirtyUntracked}/new-file.txt`, "untracked\n");
+
+        const resetAt = DateTime.formatIso(at(DAY_MS));
+        fixture.setThreads([
+          workflowShell({
+            id: ThreadId.make("workflow:dirty-tracked"),
+            branch: "t3/dirty-tracked",
+            worktreePath: dirtyTracked,
+            status: "completed",
+          }),
+          workflowShell({
+            id: ThreadId.make("workflow:dirty-untracked"),
+            branch: "t3/dirty-untracked",
+            worktreePath: dirtyUntracked,
+            status: "completed",
+          }),
+          workflowShell({
+            id: ThreadId.make("workflow:running"),
+            branch: "t3/running",
+            worktreePath: runningWt,
+            status: "running",
+          }),
+          workflowShell({
+            id: ThreadId.make("workflow:quota"),
+            branch: "t3/quota",
+            worktreePath: quotaWt,
+            status: "failed",
+            latestRunId: RunId.make("run-quota"),
+            lastErrorClass: "usage_limit",
+            usageLimitResetAt: resetAt,
+            limitRecovery: {
+              runId: RunId.make("run-quota"),
+              resetAt,
+              autoResume: true,
+              snooze: false,
+            },
+          }),
+        ]);
+        const report = yield* fixture.service.runNow;
+        for (const protectedPath of [dirtyTracked, dirtyUntracked, runningWt, quotaWt]) {
+          expect(report.entries.find((entry) => entry.path === protectedPath)).toMatchObject({
+            outcome: "kept",
+          });
+          expect(yield* fixture.fs.exists(protectedPath)).toBe(true);
+        }
+      }),
+    ),
+  );
+
+  it.effect(
+    "normalizes .t3 -> .zxcz symlinked worktree paths across DB matching, removal, orphans, and session stops",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const path = yield* Path.Path;
+          const fs = yield* FileSystem.FileSystem;
+          const home = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-home-" }),
+          );
+          const realHome = path.join(home, ".zxcz");
+          const linkHome = path.join(home, ".t3");
+          const realWorktrees = path.join(realHome, "worktrees");
+          yield* fs.makeDirectory(realWorktrees, { recursive: true });
+          yield* fs.symlink(realHome, linkHome);
+
+          // managedWorktreesDirectories includes sibling .t3/.zxcz alias and resolves to one unique realPath.
+          const configured = managedWorktreesDirectories(
+            { worktreesDirectory: "", previousWorktreesDirectories: [] },
+            realWorktrees,
+            path,
+            home,
+          );
+          expect(configured).toContain(path.join(linkHome, "worktrees"));
+          const resolvedRoots = yield* resolveManagedWorktreesDirectories({
+            fileSystem: fs,
+            path,
+            directories: configured,
+          });
+          expect(resolvedRoots).toEqual([realWorktrees]);
+
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          fixture.setSettings({ worktreesDirectory: realWorktrees });
+          const realWt = path.join(realWorktrees, "zxcz-code", "t3-sym-review");
+          const symlinkWt = path.join(linkHome, "worktrees", "zxcz-code", "t3-sym-review");
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "t3/sym-review", realWt]);
+          // Database stores the legacy .t3 symlink spelling while the session reports the .zxcz realPath.
+          fixture.setThreads([
+            workflowShell({
+              id: ThreadId.make("workflow:sym-review"),
+              branch: "t3/sym-review",
+              worktreePath: symlinkWt,
+              status: "completed",
+            }),
+          ]);
+          fixture.setOpenSessionCwd(realWt);
+          fixture.setSessionLive(true);
+
+          const events = yield* Queue.unbounded<{
+            readonly event: OrchestrationV2DomainEvent;
+            readonly processed: Deferred.Deferred<void>;
+          }>();
+          yield* fixture.activate(
+            Stream.fromQueue(events).pipe(
+              Stream.flatMap(({ event, processed }) =>
+                Stream.succeed(event).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.succeed(processed, undefined)).pipe(Stream.drain),
+                  ),
+                ),
+              ),
+            ),
+          );
+          // Wait for startup sweep: worktree is kept while session is live, and NOT reported as orphan.
+          const firstReport = yield* fixture.service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runCollect,
+          );
+          yield* fixture.service.drain;
+          expect(firstReport[0]?.entries.filter((entry) => entry.threadId === null)).toEqual([]);
+          expect(firstReport[0]?.entries.find((entry) => entry.path === symlinkWt)).toMatchObject({
+            outcome: "kept",
+            reason: "Provider session is still open",
+          });
+          expect(yield* fs.exists(realWt)).toBe(true);
+
+          // Session stops with the .zxcz realPath spelling -> wakes cleanup and removes the .t3-stored worktree.
+          fixture.setSessionLive(false);
+          const processed = yield* Deferred.make<void>();
+          yield* Queue.offer(events, {
+            event: {
+              id: EventId.make("event:sym-session-stopped"),
+              type: "provider-session.updated",
+              threadId: ThreadId.make("workflow:sym-review"),
+              occurredAt: at(0),
+              payload: {
+                id: ProviderSessionId.make("session-1"),
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                status: "stopped",
+                cwd: realWt,
+                model: null,
+                capabilities: CodexProviderCapabilitiesV2,
+                extensionStatuses: [],
+                createdAt: at(-60_000),
+                updatedAt: at(0),
+                lastError: null,
+              },
+            },
+            processed,
+          });
+          yield* Deferred.await(processed);
+          yield* fixture.service.drain;
+          expect(yield* fs.exists(realWt)).toBe(false);
+          const branchCheck = yield* fixture.command(fixture.repo, [
+            "branch",
+            "--list",
+            "t3/sym-review",
+          ]);
+          expect(branchCheck.stdout.trim()).toBe("");
+        }),
+      ),
+  );
+
+  it.effect(
+    "enforces worktreeMaxCount by evicting oldest clean idle worktrees while preserving dirty and running ones",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DISABLED_STORAGE_CLEANUP,
+            worktreeMaxCount: 2,
+          });
+          const makeWt = Effect.fnUntraced(function* (name: string) {
+            const wt = `${fixture.config.worktreesDir}/zxcz-code/${name}`;
+            yield* fixture.command(fixture.repo, ["worktree", "add", "-b", `topic/${name}`, wt]);
+            yield* fixture.fs.writeFileString(`${wt}/tracked.txt`, `${name}\n`);
+            yield* fixture.command(wt, ["commit", "-am", name]);
+            return wt;
+          });
+          const oldestClean = yield* makeWt("oldest-clean");
+          const olderDirty = yield* makeWt("older-dirty");
+          const midClean = yield* makeWt("mid-clean");
+          const newestRunning = yield* makeWt("newest-running");
+          yield* fixture.fs.writeFileString(`${olderDirty}/tracked.txt`, "uncommitted\n");
+
+          fixture.setThreads([
+            shell({
+              id: ThreadId.make("t-oldest"),
+              branch: "topic/oldest-clean",
+              worktreePath: oldestClean,
+              latestRunCompletedAt: at(-4 * DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-dirty"),
+              branch: "topic/older-dirty",
+              worktreePath: olderDirty,
+              latestRunCompletedAt: at(-3 * DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-mid"),
+              branch: "topic/mid-clean",
+              worktreePath: midClean,
+              latestRunCompletedAt: at(-2 * DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-running"),
+              branch: "topic/newest-running",
+              worktreePath: newestRunning,
+              status: "running",
+              latestRunCompletedAt: at(-1 * DAY_MS),
+            }),
+          ]);
+
+          const report = yield* fixture.service.runNow;
+          // 4 worktrees with maxCount=2 -> evicts oldest-clean and mid-clean, keeping older-dirty and newest-running.
+          expect(yield* fixture.fs.exists(oldestClean)).toBe(false);
+          expect(yield* fixture.fs.exists(midClean)).toBe(false);
+          expect(yield* fixture.fs.exists(olderDirty)).toBe(true);
+          expect(yield* fixture.fs.exists(newestRunning)).toBe(true);
+          expect(report.entries.find((entry) => entry.path === oldestClean)).toMatchObject({
+            outcome: "removed",
+            reason: "Exceeded maximum worktree count (2)",
+          });
+          // Non-system user branches are preserved even when evicted by cap.
+          const branchCheck = yield* fixture.command(fixture.repo, [
+            "branch",
+            "--list",
+            "topic/oldest-clean",
+          ]);
+          expect(branchCheck.stdout.trim()).toBe("topic/oldest-clean");
+        }),
+      ),
+  );
+
+  it.effect(
+    "deletes temporary t3/* branches only when integrated or PR merged, and keeps closed-unmerged, unpushed, or user branches",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const { repo, command, fs } = fixture;
+          const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-branch-remote-" });
+          yield* command(remote, ["init", "--bare", "-b", "main"]);
+          yield* command(repo, ["remote", "add", "origin", remote]);
+          yield* command(repo, ["push", "origin", "main"]);
+
+          const makeCommitted = Effect.fnUntraced(function* (branch: string, dirName: string) {
+            const wt = `${fixture.config.worktreesDir}/zxcz-code/${dirName}`;
+            yield* command(repo, ["worktree", "add", "-b", branch, wt]);
+            yield* fs.writeFileString(`${wt}/tracked.txt`, `${branch}\n`);
+            yield* command(wt, ["commit", "-am", branch]);
+            const sha = (yield* command(wt, ["rev-parse", "HEAD"])).stdout.trim();
+            return { wt, sha };
+          });
+
+          const integratedWt = `${fixture.config.worktreesDir}/zxcz-code/t3-integrated`;
+          yield* command(repo, ["worktree", "add", "-b", "t3/integrated", integratedWt]);
+          const unpushed = yield* makeCommitted("t3/unpushed-work", "t3-unpushed");
+          const mergedPr = yield* makeCommitted("t3/merged-pr", "t3-merged");
+          const closedExact = yield* makeCommitted("t3/closed-exact", "t3-closed-exact");
+          const closedStale = yield* makeCommitted("t3/closed-stale", "t3-closed-stale");
+          const userBranchWt = `${fixture.config.worktreesDir}/zxcz-code/user-branch`;
+          yield* command(repo, ["worktree", "add", "-b", "topic/keep-me", userBranchWt]);
+
+          fixture.setBranchPullRequests({
+            "t3/merged-pr": {
+              number: 10,
+              title: "Merged",
+              url: "https://github.com/example/repo/pull/10",
+              baseRef: "main",
+              headRef: "t3/merged-pr",
+              headSha: mergedPr.sha,
+              state: "merged",
+              repositoryKey: null,
+              updatedAt: "2026-06-09T12:00:00.000Z",
+            } as GitManager.GitBranchPullRequest,
+            "t3/closed-exact": {
+              number: 11,
+              title: "Closed exact",
+              url: "https://github.com/example/repo/pull/11",
+              baseRef: "main",
+              headRef: "t3/closed-exact",
+              headSha: closedExact.sha,
+              state: "closed",
+              repositoryKey: null,
+              updatedAt: "2026-06-09T12:00:00.000Z",
+            } as GitManager.GitBranchPullRequest,
+            "t3/closed-stale": {
+              number: 12,
+              title: "Closed stale",
+              url: "https://github.com/example/repo/pull/12",
+              baseRef: "main",
+              headRef: "t3/closed-stale",
+              headSha: "0".repeat(40),
+              state: "closed",
+              repositoryKey: null,
+              updatedAt: "2026-06-09T12:00:00.000Z",
+            } as GitManager.GitBranchPullRequest,
+          });
+
+          fixture.setThreads([
+            workflowShell({
+              id: ThreadId.make("workflow:integrated"),
+              branch: "t3/integrated",
+              worktreePath: integratedWt,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:unpushed"),
+              branch: "t3/unpushed-work",
+              worktreePath: unpushed.wt,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:merged"),
+              branch: "t3/merged-pr",
+              worktreePath: mergedPr.wt,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:closed-exact"),
+              branch: "t3/closed-exact",
+              worktreePath: closedExact.wt,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:closed-stale"),
+              branch: "t3/closed-stale",
+              worktreePath: closedStale.wt,
+            }),
+            workflowShell({
+              id: ThreadId.make("workflow:user-branch"),
+              branch: "topic/keep-me",
+              worktreePath: userBranchWt,
+            }),
+          ]);
+
+          yield* fixture.service.runNow;
+
+          // All clean workflow worktrees are removed from disk.
+          for (const removed of [
+            integratedWt,
+            unpushed.wt,
+            mergedPr.wt,
+            closedExact.wt,
+            closedStale.wt,
+            userBranchWt,
+          ]) {
+            expect(yield* fs.exists(removed)).toBe(false);
+          }
+
+          const branches = (yield* command(repo, [
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/",
+          ])).stdout
+            .trim()
+            .split("\n");
+          // Integrated and merged PR temporary branches are deleted.
+          expect(branches).not.toContain("t3/integrated");
+          expect(branches).not.toContain("t3/merged-pr");
+          // Closed-unmerged, unpushed, and user feature branches are kept so commits stay recoverable.
+          expect(branches).toContain("t3/closed-exact");
+          expect(branches).toContain("t3/unpushed-work");
+          expect(branches).toContain("t3/closed-stale");
+          expect(branches).toContain("topic/keep-me");
+        }),
+      ),
+  );
+
+  it.effect(
+    "triggers cleanup when run.updated finishes a workflow worktree and honors mode off",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const wfWt = `${fixture.config.worktreesDir}/zxcz-code/t3-event-wf`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "t3/event-wf", wfWt]);
+          const wfThread = workflowShell({
+            id: ThreadId.make("workflow:event-wf"),
+            branch: "t3/event-wf",
+            worktreePath: wfWt,
+            status: "running",
+          });
+          fixture.setThreads([wfThread]);
+
+          const events = yield* Queue.unbounded<{
+            readonly event: OrchestrationV2DomainEvent;
+            readonly processed: Deferred.Deferred<void>;
+          }>();
+          yield* fixture.activate(
+            Stream.fromQueue(events).pipe(
+              Stream.flatMap(({ event, processed }) =>
+                Stream.succeed(event).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.succeed(processed, undefined)).pipe(Stream.drain),
+                  ),
+                ),
+              ),
+            ),
+          );
+          yield* fixture.service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(true);
+
+          fixture.setThreads([{ ...wfThread, status: "completed" }]);
+          const processed = yield* Deferred.make<void>();
+          yield* Queue.offer(events, {
+            event: {
+              id: EventId.make("event:wf-run-completed"),
+              type: "run.updated",
+              threadId: wfThread.id,
+              occurredAt: at(0),
+              payload: {
+                id: RunId.make("run-wf-1"),
+                ordinal: 1,
+                status: "completed",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                modelSelection: wfThread.modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                userMessageId: null,
+                activeAttemptId: null,
+                createdAt: at(-60_000),
+                updatedAt: at(0),
+                startedAt: at(-50_000),
+                completedAt: at(0),
+              },
+            } as unknown as OrchestrationV2DomainEvent,
+            processed,
+          });
+          yield* Deferred.await(processed);
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(false);
+
+          // Explicit mode: "off" disables cleanup completely.
+          const optOutWt = `${fixture.config.worktreesDir}/zxcz-code/t3-opt-out`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "t3/opt-out", optOutWt]);
+          fixture.setSettings({ worktreeCleanup: { mode: "off" } });
+          fixture.setThreads([
+            workflowShell({
+              id: ThreadId.make("workflow:opt-out"),
+              branch: "t3/opt-out",
+              worktreePath: optOutWt,
+              status: "completed",
+            }),
+          ]);
+          expect((yield* fixture.service.runNow).entries).toEqual([]);
+          expect(yield* fixture.fs.exists(optOutWt)).toBe(true);
+        }),
+      ),
+  );
+
+  it.effect("keeps a completed checkout of an active workflow when over the count cap", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DISABLED_STORAGE_CLEANUP,
+          worktreeMaxCount: 1,
+        });
+        const idleWorktree = `${fixture.config.worktreesDir}/idle`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "topic/idle", idleWorktree]);
+        fixture.setActiveWorkflowRunIds(["wf-run-1"]);
+        fixture.setThreads([
+          workflowShell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            createdAt: at(-4 * DAY_MS),
+            updatedAt: at(-4 * DAY_MS),
+            latestRunCompletedAt: at(-4 * DAY_MS),
+          }),
+          shell({
+            branch: "topic/idle",
+            worktreePath: idleWorktree,
+            createdAt: at(-2 * DAY_MS),
+            updatedAt: at(-2 * DAY_MS),
+          }),
+        ]);
+
+        const report = yield* fixture.service.runNow;
+
+        expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
+          "original\n",
+        );
+        expect(yield* fixture.fs.exists(idleWorktree)).toBe(false);
+        expect(report.entries.find((entry) => entry.path === idleWorktree)).toMatchObject({
+          outcome: "removed",
+          reason: "Exceeded maximum worktree count (1)",
+        });
+      }),
+    ),
+  );
+
+  it.effect(
+    "keeps non-iteration workflow worktrees while workflow_runs.ended_at is NULL and reclaims on workflow.run_ended",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const hub = yield* MilestoneHub.MilestoneHub;
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+          const wfWt = `${fixture.config.worktreesDir}/zxcz-code/t3-neon-implement`;
+          yield* fixture.command(fixture.repo, [
+            "worktree",
+            "add",
+            "-b",
+            "t3/neon-implement",
+            wfWt,
+          ]);
+          const wfThread = workflowShell({
+            id: ThreadId.make("workflow:neon-implement"),
+            branch: "t3/neon-implement",
+            worktreePath: wfWt,
+            status: "completed",
+            workflowRun: {
+              environmentId: EnvironmentId.make("env-local"),
+              runId: "wf-run-neon",
+              workflow: "neon-contributor",
+              step: "implement",
+            },
+          });
+          fixture.setActiveWorkflowRunIds(["wf-run-neon"]);
+          fixture.setThreads([wfThread]);
+
+          const protectedReport = yield* fixture.service.runNow;
+          expect(protectedReport.counts.removed).toBe(0);
+          expect(yield* fixture.fs.exists(wfWt)).toBe(true);
+
+          yield* fixture.activate(Stream.empty);
+          yield* fixture.service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(true);
+
+          const reclaimed = yield* fixture.service.reports.pipe(
+            Stream.filter(
+              (report) =>
+                report?.entries.some(
+                  (entry) => entry.path === wfWt && entry.outcome === "removed",
+                ) ?? false,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          fixture.setActiveWorkflowRunIds([]);
+          yield* hub.publish({
+            id: MilestoneId.make("ms-wf-neon-ended"),
+            type: "workflow.run_ended",
+            occurredAt: "2026-06-10T12:00:00.000Z",
+            projectId: null,
+            threadId: null,
+            parentThreadId: null,
+            actor: { type: "system" },
+            isSubagentChild: false,
+            workflowRunId: "wf-run-neon",
+            workflow: "neon-contributor",
+            runTitle: "Contributor",
+            parentWorkflowRunId: null,
+            outcome: "completed",
+            detail: null,
+          });
+          yield* Fiber.join(reclaimed);
+          yield* fixture.service.drain;
+          expect(yield* fixture.fs.exists(wfWt)).toBe(false);
+          const branchCheck = yield* fixture.command(fixture.repo, [
+            "branch",
+            "--list",
+            "t3/neon-implement",
+          ]);
+          expect(branchCheck.stdout.trim()).toBe("");
+        }).pipe(Effect.provide(MilestoneHub.layer)),
+      ),
+  );
+});

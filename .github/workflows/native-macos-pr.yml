@@ -48,12 +48,72 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
             Tests/ComposerDraftTests.swift -o "$RUNNER_TEMP/composer-draft-check"
           "$RUNNER_TEMP/composer-draft-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Tests/DraftDebounce/main.swift -o "$RUNNER_TEMP/draft-debounce-check"
+          "$RUNNER_TEMP/draft-debounce-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Sources/ZxczMac/Composer/ThreadComposerSelection.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/ThreadComposerSelection/main.swift -o "$RUNNER_TEMP/thread-composer-selection-check"
+          "$RUNNER_TEMP/thread-composer-selection-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadDiffState.swift \
             Tests/ThreadDiffState/main.swift -o "$RUNNER_TEMP/thread-diff-check"
           "$RUNNER_TEMP/thread-diff-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/LiveGitChangesController.swift \
+            Tests/LiveGitChanges/main.swift -o "$RUNNER_TEMP/live-git-changes-check"
+          "$RUNNER_TEMP/live-git-changes-check"
           swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffHunkNavigation.swift \
             Tests/DiffHunkNavigation/main.swift -o "$RUNNER_TEMP/diff-hunk-check"
           "$RUNNER_TEMP/diff-hunk-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/DiffPresentationLogic.swift \
+            Tests/DiffPresentation/main.swift -o "$RUNNER_TEMP/diff-presentation-check"
+          "$RUNNER_TEMP/diff-presentation-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Diff/ThreadCheckoutResolver.swift \
+            Tests/ThreadCheckoutResolver/main.swift -o "$RUNNER_TEMP/thread-checkout-check"
+          "$RUNNER_TEMP/thread-checkout-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Transcript/UserInputAnswerState.swift \
+            Tests/UserInputAnswerState/main.swift -o "$RUNNER_TEMP/user-input-answer-check"
+          "$RUNNER_TEMP/user-input-answer-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/TerminalSessionController.swift \
+            Tests/TerminalSession/main.swift -o "$RUNNER_TEMP/terminal-session-check"
+          "$RUNNER_TEMP/terminal-session-check"
+          swiftc -O -g -swift-version 5 Sources/ZxczMac/Theme/CodeSyntaxHighlighter.swift \
+            Tests/CodeSyntaxHighlighter/main.swift \
+            -framework AppKit -framework SwiftUI -o "$RUNNER_TEMP/syntax-highlighter-check"
+          "$RUNNER_TEMP/syntax-highlighter-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/ManagedStreamController.swift \
+            Tests/ManagedStream/main.swift -o "$RUNNER_TEMP/managed-stream-check"
+          "$RUNNER_TEMP/managed-stream-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/ProviderSetupLogic.swift \
+            Tests/ProviderSetup/main.swift -o "$RUNNER_TEMP/provider-setup-check"
+          "$RUNNER_TEMP/provider-setup-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Sources/ZxczMac/Composer/ThreadComposerSelection.swift \
+            Sources/ZxczMac/Composer/ComposerSlashAndQueueLogic.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/ComposerSlashAndQueue/main.swift -o "$RUNNER_TEMP/composer-slash-queue-check"
+          "$RUNNER_TEMP/composer-slash-queue-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/PendingImageAttachment.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/PendingImageAttachment/main.swift -o "$RUNNER_TEMP/pending-attachment-check"
+          "$RUNNER_TEMP/pending-attachment-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/PendingImageAttachment.swift \
+            Sources/ZxczMac/Platform/ThreadExportLogic.swift \
+            Tests/DragDropAndExport/main.swift -o "$RUNNER_TEMP/dnd-export-check"
+          "$RUNNER_TEMP/dnd-export-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/SidebarGrouping.swift \
+            Sources/ZxczMac/Panels/ServerSettingsSnapshot.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/RenderMemoization/main.swift -framework CoreFoundation \
+            -o "$RUNNER_TEMP/render-memoization-check"
+          "$RUNNER_TEMP/render-memoization-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/ThreadRowDeltaStore.swift \
+            Tests/ThreadDelta/main.swift -framework CoreFoundation \
+            -o "$RUNNER_TEMP/thread-delta-check"
+          "$RUNNER_TEMP/thread-delta-check"
+          swiftc -swift-version 5 Sources/ZxczMac/App/MenuNavigationState.swift \
+            Tests/MenuCommands/main.swift -o "$RUNNER_TEMP/menu-commands-check"
+          "$RUNNER_TEMP/menu-commands-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
@@ -104,12 +164,114 @@ jobs:
           swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
-            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" "$s/App/WorkbenchSession.swift" \
+            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
+            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/SidebarGrouping.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
-            "$s/Diff/ThreadDiffState.swift" "$s/Platform/LoginKeychainStore.swift" \
+            "$s/Composer/PendingImageAttachment.swift" "$s/Composer/ThreadComposerSelection.swift" \
+            "$s/Diff/ThreadCheckoutResolver.swift" \
+            "$s/Diff/ThreadDiffState.swift" "$s/Panels/ServerSettingsSnapshot.swift" \
+            "$s/Platform/LoginKeychainStore.swift" \
+            "$s/Transcript/UserInputAnswerState.swift" \
             Tests/Support/MemoryKeychain.swift Tests/ClientConnection/main.swift \
             -o "$RUNNER_TEMP/native-connection-check"
           "$RUNNER_TEMP/native-connection-check"
+
+      - name: Test NSTableView transcript diffing, height cache, and tail-follow
+        working-directory: clients/macos/apple
+        run: |
+          s=Sources/ZxczMac
+          swiftc -O -g -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+            -framework Security -framework SystemConfiguration -framework CoreFoundation \
+            -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
+            "$s/Generated/t3_client_core.swift" \
+            "$s/App/ThreadRowDeltaStore.swift" \
+            "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/Theme/AppTheme.swift" \
+            "$s/Theme/CodeSyntaxHighlighter.swift" \
+            "$s/Theme/FileTypeStyle.swift" \
+            "$s/Theme/MacPreferences.swift" \
+            "$s/Transcript/TranscriptRowRenderer.swift" \
+            "$s/Transcript/TranscriptCellView.swift" \
+            "$s/Transcript/TranscriptTableView.swift" \
+            Tests/TranscriptTable/main.swift \
+            -o "$RUNNER_TEMP/transcript-table-check"
+          status=0
+          "$RUNNER_TEMP/transcript-table-check" || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            sleep 2
+            for report in "$HOME"/Library/Logs/DiagnosticReports/transcript-table-check* /Library/Logs/DiagnosticReports/transcript-table-check*; do
+              if [[ -f "$report" ]]; then
+                head -n 220 "$report" >&2
+              fi
+            done
+            exit "$status"
+          fi
+
+      - name: Capture synthetic transcript before and after
+        id: transcript_evidence
+        if: >-
+          github.repository == 'pudding240611/zxcz-code' && github.event.pull_request.number == 298 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'neon/mac-251-nstableview-transcript'
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: clients/macos/apple
+        env:
+          BEFORE: 2ebd177a0650e76a34bfab35d870842f4eed7435
+          AFTER: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/transcript-snapshot.XXXXXX")
+          out="$RUNNER_TEMP/transcript-evidence"
+          mkdir -p "$out"
+          git fetch --quiet --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$BEFORE"
+          git show "$BEFORE:clients/macos/apple/Sources/ZxczMac/Transcript/TranscriptTableView.swift" > "$work/BeforeTranscriptTableView.swift"
+          s=Sources/ZxczMac
+          common_flags=(
+            -swift-version 5 -parse-as-library -target arm64-apple-macos15.0
+            -I Generated/FFI -L Generated/Lib -lt3_client_core
+            -framework Security -framework SystemConfiguration -framework CoreFoundation
+            -framework AppKit -framework QuartzCore -framework SwiftUI -framework Vision -liconv -lz
+            "$s/Generated/t3_client_core.swift"
+            "$s/Theme/AppTheme.swift"
+            "$s/Theme/CodeSyntaxHighlighter.swift"
+            "$s/Theme/FileTypeStyle.swift"
+            "$s/Theme/MacPreferences.swift"
+            Tests/ComponentSnapshot/ComponentSnapshot.swift
+            Tests/TranscriptSnapshot/TranscriptSnapshot.swift
+          )
+          swiftc "${common_flags[@]}" "$work/BeforeTranscriptTableView.swift" -o "$work/transcript-before"
+          swiftc "${common_flags[@]}" \
+            "$s/App/ThreadRowDeltaStore.swift" \
+            "$s/App/ThreadRowDeltaStore+FFI.swift" \
+            "$s/Transcript/TranscriptRowRenderer.swift" \
+            "$s/Transcript/TranscriptCellView.swift" \
+            "$s/Transcript/TranscriptTableView.swift" \
+            -o "$work/transcript-after"
+          before_png="$out/before-${BEFORE:0:12}.png"
+          after_png="$out/after-${AFTER:0:12}.png"
+          "$work/transcript-before" "$before_png"
+          "$work/transcript-after" "$after_png"
+          for png in "$before_png" "$after_png"; do
+            [[ -f "$png" && -s "$png" && ! -L "$png" ]]
+            sips -Z 64 -s format png "$png" --out "$work/$(basename "$png")" >/dev/null
+            test -s "$work/$(basename "$png")"
+          done
+          printf 'before=%s\nafter=%s\n' "${BEFORE:0:12}" "${AFTER:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified transcript before and after PNGs
+        if: steps.transcript_evidence.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-transcript-${{ steps.transcript_evidence.outputs.after }}
+          path: |
+            ${{ runner.temp }}/transcript-evidence/before-${{ steps.transcript_evidence.outputs.before }}.png
+            ${{ runner.temp }}/transcript-evidence/after-${{ steps.transcript_evidence.outputs.after }}.png
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Capture compact session picker with synthetic titles
         id: session_evidence

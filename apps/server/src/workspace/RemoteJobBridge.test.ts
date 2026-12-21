@@ -12779,7 +12779,7 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
         expect(pxExecPrefix.hasPendingStopWork?.()).toBe(true);
         relExecPrefix();
         expect((await rExecPrefix.prepareStop(tidExecPrefix)).confirmed).toBe(false);
-        expect(listJobsCalls).toBe(label === "nonheader-err-before-explicit-done" ? 2 : 1);
+        expect(listJobsCalls).toBe(1);
         pxExecPrefix.close();
       }
 
@@ -13591,6 +13591,1320 @@ it("enforces outer ok/success:false envelopes, object-valued active wrapper conf
     }
   }
   expect(routes.hasActiveRoute(ThreadId.make("unused"))).toBe(false);
+});
+
+interface SessionedMockOptions {
+  readonly tools?:
+    | ReadonlyArray<Record<string, unknown>>
+    | (() => ReadonlyArray<Record<string, unknown>>);
+  readonly jobId: string;
+  readonly onToolCall?: (input: {
+    readonly toolName: string;
+    readonly toolArgs: Record<string, unknown>;
+    readonly sessionHeader: string | undefined;
+    readonly id: number | undefined;
+    readonly expire: () => void;
+  }) => Response | undefined;
+}
+
+function makeSessionedMockServer(options: SessionedMockOptions) {
+  let activeSession = "s1";
+  let nextSessionNumber = 1;
+  let initializeOutage = false;
+  let initializeCount = 0;
+  const requests: Array<{
+    readonly method: string;
+    readonly toolName?: string;
+    readonly sessionHeader?: string;
+    readonly arguments?: Record<string, unknown>;
+  }> = [];
+
+  const expire = () => {
+    activeSession = `expired-${nextSessionNumber}`;
+  };
+  const setOutage = (down: boolean) => {
+    initializeOutage = down;
+  };
+
+  const transport: typeof fetch = async (_url, init) => {
+    const sessionHeader = new Headers(init?.headers).get("mcp-session-id") ?? undefined;
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    requests.push({
+      method: req.method,
+      ...(req.params?.name ? { toolName: req.params.name } : {}),
+      ...(sessionHeader !== undefined ? { sessionHeader } : {}),
+      ...(req.params?.arguments ? { arguments: req.params.arguments } : {}),
+    });
+
+    if (req.method === "initialize") {
+      initializeCount += 1;
+      if (initializeOutage) return new Response("Service Unavailable", { status: 503 });
+      const issued = `s${nextSessionNumber++}`;
+      activeSession = issued;
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        },
+        { headers: { "mcp-session-id": issued } },
+      );
+    }
+    if (sessionHeader !== activeSession) {
+      return new Response("Session not found", { status: 404 });
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      const listedTools =
+        typeof options.tools === "function" ? options.tools() : (options.tools ?? ALL_TOOLS);
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { tools: listedTools },
+      });
+    }
+    const toolName = req.params?.name ?? "";
+    const toolArgs = req.params?.arguments ?? {};
+    const custom = options.onToolCall?.({
+      toolName,
+      toolArgs,
+      sessionHeader,
+      id: req.id,
+      expire,
+    });
+    if (custom) return custom;
+    if (toolName === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: `running\njob_id: ${options.jobId}` }] },
+      });
+    }
+    if (toolName === "stop_job") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [
+            { type: "text", text: `job_id: ${String(toolArgs.job_id)}\nstop_effect: requested` },
+          ],
+        },
+      });
+    }
+    if (toolName === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: `stopped; exit_code: -1\njob_id: ${options.jobId}\ncommand_execution_state: stopped\n`,
+            },
+          ],
+        },
+      });
+    }
+    if (toolName === "call_runtime_tool" && toolArgs.tool === "list_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "No jobs.\n" }] },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: "==> query 0\n" }] },
+    });
+  };
+
+  return {
+    transport,
+    requests,
+    expire,
+    setOutage,
+    getInitializeCount: () => initializeCount,
+  };
+}
+
+it("rebuilds an expired MCP control session on 404 for Stop, re-verifies binding, and releases the writer lock only after confirmation", async () => {
+  const mock = makeSessionedMockServer({ jobId: "wc_job_stale_1" });
+  const routes = new RemoteRoutes();
+  const threadA = ThreadId.make("thread-stale-session-a");
+  const threadB = ThreadId.make("thread-stale-session-b");
+  const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+  const releaseA = routes.bind(threadA, binding, proxy);
+
+  await proxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 60" } },
+  });
+  releaseA();
+  expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+  // Expire s1 during a temporary restart outage (503 on initialize): Stop stays unconfirmed and lock stays held.
+  mock.expire();
+  mock.setOutage(true);
+  const failedStop = await routes.prepareStop(threadA);
+  expect(failedStop.confirmed).toBe(false);
+  expect(routes.hasUnconfirmedStop(threadA)).toBe(true);
+  expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+  // Server comes back: s1 still returns 404, while a fresh initialize issues working s2.
+  mock.setOutage(false);
+  const beforeRecoveryIndex = mock.requests.length;
+  const recoveredStop = await routes.prepareStop(threadA);
+  expect(recoveredStop).toEqual({
+    attempted: true,
+    confirmed: true,
+    stoppedJobIds: ["wc_job_stale_1"],
+  });
+  expect(routes.hasUnconfirmedStop(threadA)).toBe(false);
+  expect(routes.hasPendingStop(threadA)).toBe(false);
+
+  const recoveryRequests = mock.requests.slice(beforeRecoveryIndex);
+  const rebuildInitIndex = recoveryRequests.findIndex((entry) => entry.method === "initialize");
+  expect(rebuildInitIndex).toBeGreaterThanOrEqual(0);
+  expect(recoveryRequests[rebuildInitIndex]?.sessionHeader).toBeUndefined();
+  const rebuildProbeIndex = recoveryRequests.findIndex(
+    (entry, idx) =>
+      idx > rebuildInitIndex &&
+      entry.toolName === "search_project_texts" &&
+      entry.sessionHeader === "s2" &&
+      entry.arguments?.project === binding.remoteProject,
+  );
+  const retriedStopIndex = recoveryRequests.findIndex(
+    (entry, idx) =>
+      idx > rebuildInitIndex && entry.toolName === "stop_job" && entry.sessionHeader === "s2",
+  );
+  const retriedObserveIndex = recoveryRequests.findIndex(
+    (entry, idx) =>
+      idx > rebuildInitIndex && entry.toolName === "observe_jobs" && entry.sessionHeader === "s2",
+  );
+  expect(rebuildProbeIndex).toBeGreaterThan(rebuildInitIndex);
+  expect(retriedStopIndex).toBeGreaterThan(rebuildProbeIndex);
+  expect(retriedObserveIndex).toBeGreaterThan(retriedStopIndex);
+
+  // Writer lock is now released for another thread and for restarting the same thread.
+  const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+    stopTimeoutMs: 2_000,
+  });
+  routes.bind(threadB, binding, otherProxy)();
+  const restartedProxy = await connectWorkspace(binding, "tok", mock.transport, {
+    stopTimeoutMs: 2_000,
+  });
+  routes.bind(threadA, binding, restartedProxy)();
+});
+
+it("limits control-session rebuilds to stop and observe calls and keeps ordinary tool calls on the original session", async () => {
+  const extendedTools = [
+    ...ALL_TOOLS,
+    {
+      name: "read_files",
+      inputSchema: {
+        type: "object",
+        properties: { project: { type: "string" }, paths: { type: "array" } },
+        required: ["project", "paths"],
+      },
+    },
+    {
+      name: "edit_project_files",
+      inputSchema: {
+        type: "object",
+        properties: { project: { type: "string" }, edits: { type: "array" } },
+        required: ["project", "edits"],
+      },
+    },
+  ];
+
+  const agentMock = makeSessionedMockServer({ tools: extendedTools, jobId: "wc_job_obs_1" });
+  const proxy = await connectWorkspace(binding, "tok", agentMock.transport, {
+    stopTimeoutMs: 2_000,
+  });
+  try {
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    expect(agentMock.getInitializeCount()).toBe(1);
+
+    // Expire s1: ordinary read, edit, and execute calls must fail without rebuilding.
+    agentMock.expire();
+    for (const call of [
+      { name: "read_files", arguments: { paths: ["README.md"] } },
+      { name: "edit_project_files", arguments: { edits: [] } },
+      { name: "run_shell", arguments: { command: "echo hi" } },
+      { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_foreign" }] } },
+    ]) {
+      await expect(proxy.handle({ method: "tools/call", params: call })).rejects.toThrow(
+        "Remote workspace request denied or unavailable.",
+      );
+    }
+    expect(agentMock.getInitializeCount()).toBe(1);
+
+    // Owned observe_jobs rebuilds the control session and resumes observation.
+    const observed = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_obs_1" }] } },
+    })) as { content: Array<{ text: string }> };
+    expect(agentMock.getInitializeCount()).toBe(2);
+    expect(observed.content[0]?.text).toContain("stopped");
+
+    // Ordinary reads stay on the original dead session and never ride on the rebuilt control session.
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: { name: "read_files", arguments: { paths: ["README.md"] } },
+      }),
+    ).rejects.toThrow("Remote workspace request denied or unavailable.");
+    expect(agentMock.getInitializeCount()).toBe(2);
+  } finally {
+    proxy.close();
+  }
+
+  // Session expiry between stop_job and observe_jobs still rebuilds and confirms terminal state.
+  const midStopMock = makeSessionedMockServer({
+    jobId: "wc_job_mid_stop",
+    onToolCall: ({ toolName, id, expire }) => {
+      if (toolName !== "stop_job") return undefined;
+      expire();
+      return Response.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: "job_id: wc_job_mid_stop\nstop_effect: requested" }],
+        },
+      });
+    },
+  });
+  const routes = new RemoteRoutes();
+  const thread = ThreadId.make("thread-expire-mid-stop");
+  const stopProxy = await connectWorkspace(binding, "tok", midStopMock.transport, {
+    stopTimeoutMs: 2_000,
+  });
+  const release = routes.bind(thread, binding, stopProxy);
+  await stopProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 30" } },
+  });
+  release();
+  expect(await routes.prepareStop(thread)).toEqual({
+    attempted: true,
+    confirmed: true,
+    stoppedJobIds: ["wc_job_mid_stop"],
+  });
+  expect(midStopMock.getInitializeCount()).toBe(2);
+});
+
+it("bounds control-session rebuilds and never releases the writer lock without a verified terminal confirmation", async () => {
+  // 1. Binding probe fails on rebuilt session -> stop/observe never sent to unverified session, lock stays held.
+  {
+    let probeShouldFail = false;
+    const stopCallsOnNewSession: string[] = [];
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_probe_fail",
+      onToolCall: ({ toolName, sessionHeader, id }) => {
+        if (sessionHeader !== "s1" && (toolName === "stop_job" || toolName === "observe_jobs")) {
+          stopCallsOnNewSession.push(toolName);
+        }
+        if (toolName === "search_project_texts" && probeShouldFail) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: "project mismatch" }] },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-probe-fail-a");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 1_500 });
+    const release = routes.bind(threadA, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    release();
+
+    mock.expire();
+    probeShouldFail = true;
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(stopCallsOnNewSession).toEqual([]);
+    expect(() => routes.bind(ThreadId.make("thread-probe-fail-b"), binding, proxy)).toThrow(
+      "Remote workspace busy",
+    );
+    proxy.close();
+  }
+
+  // 2. Rebuilt session confirms binding, but observe_jobs still reports running -> lock stays held.
+  {
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_still_running",
+      onToolCall: ({ toolName, id }) =>
+        toolName === "observe_jobs"
+          ? Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: "running\njob_id: wc_job_still_running" }],
+              },
+            })
+          : undefined,
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-still-running-a");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 1_500 });
+    const release = routes.bind(threadA, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    release();
+
+    mock.expire();
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(() => routes.bind(ThreadId.make("thread-still-running-b"), binding, proxy)).toThrow(
+      "Remote workspace busy",
+    );
+    proxy.close();
+  }
+
+  // 3. Broken server returns 404 on every control call even for fresh sessions -> rebuilds stay bounded and lock stays held.
+  {
+    let breakControlCalls = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_404_loop",
+      onToolCall: ({ toolName }) =>
+        breakControlCalls &&
+        (toolName === "stop_job" || toolName === "observe_jobs" || toolName === "call_runtime_tool")
+          ? new Response("Session not found", { status: 404 })
+          : undefined,
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-404-loop-a");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 1_500 });
+    const release = routes.bind(threadA, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    release();
+
+    breakControlCalls = true;
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(mock.getInitializeCount()).toBeLessThanOrEqual(3);
+    expect(mock.getInitializeCount()).toBeGreaterThanOrEqual(2);
+    expect(() => routes.bind(ThreadId.make("thread-404-loop-b"), binding, proxy)).toThrow(
+      "Remote workspace busy",
+    );
+    proxy.close();
+  }
+
+  // 4. Restarted session with a valid probe that temporarily omits stop_job must not strand the lock;
+  // once stop_job returns, a subsequent Stop rebuilds cleanly and releases the writer lock.
+  {
+    let omitStopJob = false;
+    let jobStopped = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_restored_stop_tool",
+      tools: () => (omitStopJob ? ALL_TOOLS.filter((tool) => tool.name !== "stop_job") : ALL_TOOLS),
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "stop_job") {
+          jobStopped = true;
+          return undefined;
+        }
+        if (toolName === "observe_jobs" && !jobStopped) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: "running\njob_id: wc_job_restored_stop_tool" }],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-omitted-stop-a");
+    const threadB = ThreadId.make("thread-omitted-stop-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 1_500 });
+    const release = routes.bind(threadA, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 30" } },
+    });
+    release();
+
+    mock.expire();
+    omitStopJob = true;
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(jobStopped).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Once stop_job returns on the runner, a subsequent Stop must recover and release the lock.
+    omitStopJob = false;
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_restored_stop_tool"],
+    });
+    expect(jobStopped).toBe(true);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 1_500,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+});
+
+it("requires established ownership or fresh project-scoped confirmation for uncertain targets across MCP session expiry", async () => {
+  // 1. Ambiguous execute output puts wc_job_foreign in activeJobIds with no ownedJobIds;
+  // after 404 expiry, empty project-scoped list_jobs must NOT replay stop_job/observe_jobs
+  // for wc_job_foreign and must release the writer lock cleanly.
+  {
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_foreign",
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "{}" },
+                { type: "text", text: "running\njob_id: wc_job_foreign" },
+              ],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-unverified-empty-a");
+    const threadB = ThreadId.make("thread-unverified-empty-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous" } },
+    });
+    expect(proxy.exportPendingState()).toMatchObject({
+      activeJobIds: ["wc_job_foreign"],
+      uncertainExecute: true,
+    });
+    expect(proxy.exportPendingState().ownedJobIds).toBeUndefined();
+    releaseA();
+
+    mock.expire();
+    const stopResult = await routes.prepareStop(threadA);
+    expect(stopResult).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    expect(
+      mock.requests.filter(
+        (entry) => entry.toolName === "stop_job" || entry.toolName === "observe_jobs",
+      ),
+    ).toEqual([]);
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "call_runtime_tool" &&
+          entry.sessionHeader === "s2" &&
+          entry.arguments?.tool === "list_jobs",
+      ),
+    ).toBe(true);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 2. When project-scoped list_jobs fails after 404 expiry, unverified wc_job_foreign must NOT
+  // receive stop_job/observe_jobs and the writer lock must stay held.
+  {
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_foreign",
+      onToolCall: ({ toolName, toolArgs, id }) => {
+        if (toolName === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "{}" },
+                { type: "text", text: "running\njob_id: wc_job_foreign" },
+              ],
+            },
+          });
+        }
+        if (toolName === "call_runtime_tool" && toolArgs.tool === "list_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: "error: unavailable" }] },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-unverified-fail-a");
+    const threadB = ThreadId.make("thread-unverified-fail-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous-fail" } },
+    });
+    releaseA();
+
+    mock.expire();
+    const stopResult = await routes.prepareStop(threadA);
+    expect(stopResult.confirmed).toBe(false);
+    expect(
+      mock.requests.filter(
+        (entry) => entry.toolName === "stop_job" || entry.toolName === "observe_jobs",
+      ),
+    ).toEqual([]);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+    proxy.close();
+  }
+
+  // 3. When fresh project-scoped list_jobs on the rebuilt session confirms the job IS running
+  // in binding.remoteProject, Stop authorizes stop_job + observe_jobs (even across another 404)
+  // and releases the lock after terminal confirmation.
+  {
+    let expiredAfterStop = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_confirmed_project",
+      onToolCall: ({ toolName, toolArgs, sessionHeader, id, expire }) => {
+        if (toolName === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "{}" },
+                { type: "text", text: "running\njob_id: wc_job_confirmed_project" },
+              ],
+            },
+          });
+        }
+        if (toolName === "call_runtime_tool" && toolArgs.tool === "list_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: "wc_job_confirmed_project | running\n" }],
+            },
+          });
+        }
+        if (toolName === "stop_job" && sessionHeader === "s2" && !expiredAfterStop) {
+          expiredAfterStop = true;
+          expire();
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "job_id: wc_job_confirmed_project\nstop_effect: requested" },
+              ],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-unverified-confirmed-a");
+    const threadB = ThreadId.make("thread-unverified-confirmed-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous-confirmed" } },
+    });
+    expect(proxy.exportPendingState().ownedJobIds).toBeUndefined();
+    releaseA();
+
+    mock.expire();
+    const stopResult = await routes.prepareStop(threadA);
+    expect(stopResult).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_confirmed_project"],
+    });
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" &&
+          entry.sessionHeader === "s2" &&
+          entry.arguments?.job_id === "wc_job_confirmed_project",
+      ),
+    ).toBe(true);
+    expect(
+      mock.requests.some(
+        (entry) => entry.toolName === "observe_jobs" && entry.sessionHeader === "s3",
+      ),
+    ).toBe(true);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 4. Mixed owned + unverified targets: after 404 expiry, Stop stops and observes only the owned
+  // job and never sends stop_job or observe_jobs for the unverified foreign ID.
+  {
+    let execCount = 0;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_owned_mix",
+      onToolCall: ({ toolName, toolArgs, id }) => {
+        if (toolName === "run_shell") {
+          execCount += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content:
+                execCount === 1
+                  ? [{ type: "text", text: "running\njob_id: wc_job_owned_mix" }]
+                  : [
+                      { type: "text", text: "{}" },
+                      { type: "text", text: "running\njob_id: wc_job_foreign_mix" },
+                    ],
+            },
+          });
+        }
+        if (toolName === "call_runtime_tool" && toolArgs.tool === "list_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: "wc_job_owned_mix | running\n" }],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-mixed-own-unverified-a");
+    const threadB = ThreadId.make("thread-mixed-own-unverified-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "owned" } },
+    });
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous" } },
+    });
+    expect(proxy.exportPendingState().ownedJobIds).toEqual(["wc_job_owned_mix"]);
+    expect(proxy.exportPendingState().activeJobIds).toContain("wc_job_foreign_mix");
+    releaseA();
+
+    mock.expire();
+    const stopResult = await routes.prepareStop(threadA);
+    expect(stopResult).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_owned_mix"],
+    });
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" && entry.arguments?.job_id === "wc_job_foreign_mix",
+      ),
+    ).toBe(false);
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "observe_jobs" &&
+          JSON.stringify(entry.arguments).includes("wc_job_foreign_mix"),
+      ),
+    ).toBe(false);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 5. Conflicting untrusted execute output for an unverified ID must not poison contradictedJobIds
+  // or wedge the writer lease once project-scoped list_jobs confirms no running jobs, while a
+  // contradiction on a verified job still blocks absence confirmation until terminal observation.
+  {
+    for (const mode of ["healthy", "expired", "handoff"] as const) {
+      const mock = makeSessionedMockServer({
+        jobId: "wc_job_test",
+        onToolCall: ({ toolName, id }) => {
+          if (toolName === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  { type: "text", text: "ordinary output" },
+                  { type: "text", text: "running\njob_id: wc_job_test" },
+                  { type: "text", text: "completed\njob_id: wc_job_test" },
+                ],
+              },
+            });
+          }
+          return undefined;
+        },
+      });
+      const routes = new RemoteRoutes();
+      const threadA = ThreadId.make(`thread-untrusted-conflict-${mode}-a`);
+      const threadB = ThreadId.make(`thread-untrusted-conflict-${mode}-b`);
+      const proxy = await connectWorkspace(binding, "tok", mock.transport, {
+        stopTimeoutMs: 2_000,
+      });
+      const releaseA = routes.bind(threadA, binding, proxy);
+
+      await proxy.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "echo untrusted-conflict" } },
+      });
+      expect(proxy.exportPendingState()).toMatchObject({
+        activeJobIds: ["wc_job_test"],
+        uncertainExecute: true,
+      });
+      expect(proxy.exportPendingState().ownedJobIds).toBeUndefined();
+      expect(proxy.exportPendingState().contradictedJobIds).toBeUndefined();
+      releaseA();
+
+      let nextProxy: Awaited<ReturnType<typeof connectWorkspace>> | undefined;
+      if (mode === "expired") {
+        mock.expire();
+      } else if (mode === "handoff") {
+        nextProxy = await connectWorkspace(binding, "tok", mock.transport, {
+          stopTimeoutMs: 2_000,
+        });
+        const releaseNext = routes.bind(threadA, binding, nextProxy);
+        releaseNext();
+      }
+
+      const stopResult = await routes.prepareStop(threadA);
+      expect(stopResult).toEqual({
+        attempted: true,
+        confirmed: true,
+        stoppedJobIds: [],
+      });
+      expect(routes.hasPendingStop(threadA)).toBe(false);
+      expect(routes.hasUnconfirmedStop(threadA)).toBe(false);
+      expect(
+        mock.requests.filter(
+          (entry) => entry.toolName === "stop_job" || entry.toolName === "observe_jobs",
+        ),
+      ).toEqual([]);
+
+      const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+        stopTimeoutMs: 2_000,
+      });
+      routes.bind(threadB, binding, otherProxy)();
+      otherProxy.close();
+      nextProxy?.close();
+      proxy.close();
+    }
+
+    let observeTransient = true;
+    const verifiedMock = makeSessionedMockServer({
+      jobId: "wc_job_verified_contra",
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "running\njob_id: wc_job_verified_contra" },
+                { type: "text", text: "completed\njob_id: wc_job_verified_contra" },
+              ],
+            },
+          });
+        }
+        if (toolName === "observe_jobs" && observeTransient) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: "temporary error" }] },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-verified-contra-contrast-a");
+    const threadB = ThreadId.make("thread-verified-contra-contrast-b");
+    const proxy = await connectWorkspace(binding, "tok", verifiedMock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "verified-conflict" } },
+    });
+    expect(proxy.exportPendingState().ownedJobIds).toEqual(["wc_job_verified_contra"]);
+    expect(proxy.exportPendingState().contradictedJobIds).toEqual(["wc_job_verified_contra"]);
+    releaseA();
+
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    observeTransient = false;
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_verified_contra"],
+    });
+    proxy.close();
+
+    let echoRound = 0;
+    let discarded = false;
+    const echoMock = makeSessionedMockServer({
+      jobId: "wc_job_prev_owned",
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          echoRound += 1;
+          if (echoRound === 1) return undefined;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "ordinary output" },
+                { type: "text", text: "running\njob_id: wc_job_prev_owned" },
+                { type: "text", text: "completed\njob_id: wc_job_prev_owned" },
+              ],
+            },
+          });
+        }
+        if (toolName === "observe_jobs" && discarded) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { isError: true, content: [{ type: "text", text: "error: job not found" }] },
+          });
+        }
+        return undefined;
+      },
+    });
+    const echoProxy = await connectWorkspace(binding, "tok", echoMock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    const releaseEcho = routes.bind(threadA, binding, echoProxy);
+    await echoProxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "start-owned" } },
+    });
+    await echoProxy.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_prev_owned" }] } },
+    });
+    discarded = true;
+    await echoProxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo-old-owned-id" } },
+    });
+    expect(echoProxy.exportPendingState().contradictedJobIds).toBeUndefined();
+    releaseEcho();
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    const otherProxy = await connectWorkspace(binding, "tok", echoMock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    otherProxy.close();
+    echoProxy.close();
+
+    const adoptedMock = makeSessionedMockServer({ jobId: "wc_job_adopted_unowned" });
+    const adoptedRoutes = new RemoteRoutes();
+    const threadAdopted = ThreadId.make("thread-adopted-unowned-contra-a");
+    const threadAdoptedOther = ThreadId.make("thread-adopted-unowned-contra-b");
+    let adoptedNow = 1_000;
+    using _adoptedNowSpy = vi.spyOn(performance, "now").mockImplementation(() => adoptedNow);
+    const adoptedProxy = await connectWorkspace(binding, "tok", adoptedMock.transport, {
+      stopTimeoutMs: 2_000,
+      executeRecoveryGraceMs: 2_000,
+    });
+    adoptedProxy.adoptPendingState?.({
+      activeJobIds: ["wc_job_adopted_unowned"],
+      contradictedJobIds: ["wc_job_adopted_unowned"],
+      uncertainExecute: true,
+    });
+    expect(adoptedProxy.exportPendingState().contradictedJobIds).toBeUndefined();
+    const releaseAdopted = adoptedRoutes.bind(threadAdopted, binding, adoptedProxy);
+    releaseAdopted();
+    expect((await adoptedRoutes.prepareStop(threadAdopted)).confirmed).toBe(false);
+    adoptedNow = 4_000;
+    expect(await adoptedRoutes.prepareStop(threadAdopted)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    expect(
+      adoptedMock.requests.filter(
+        (entry) => entry.toolName === "stop_job" || entry.toolName === "observe_jobs",
+      ),
+    ).toEqual([]);
+    const afterAdoptedProxy = await connectWorkspace(binding, "tok", adoptedMock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    adoptedRoutes.bind(threadAdoptedOther, binding, afterAdoptedProxy)();
+    afterAdoptedProxy.close();
+    adoptedProxy.close();
+  }
+});
+
+it("allows rebuilding without call_runtime_tool for owned-job stop/observe while still requiring it for discovery", async () => {
+  // 1. Owned job with a replacement runner that omits call_runtime_tool but supports probe, stop_job, and observe_jobs.
+  {
+    let omitRuntimeTool = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_no_runtime_tool",
+      tools: () =>
+        omitRuntimeTool ? ALL_TOOLS.filter((tool) => tool.name !== "call_runtime_tool") : ALL_TOOLS,
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-no-runtime-owned-a");
+    const threadB = ThreadId.make("thread-no-runtime-owned-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 60" } },
+    });
+    releaseA();
+
+    omitRuntimeTool = true;
+    mock.expire();
+    const stopResult = await routes.prepareStop(threadA);
+    expect(stopResult).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_no_runtime_tool"],
+    });
+    expect(
+      mock.requests.some((entry) => entry.toolName === "stop_job" && entry.sessionHeader === "s2"),
+    ).toBe(true);
+    expect(
+      mock.requests.some(
+        (entry) => entry.toolName === "observe_jobs" && entry.sessionHeader === "s2",
+      ),
+    ).toBe(true);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 2. Uncertain execute requiring list_jobs discovery still rejects a replacement without call_runtime_tool
+  // and recovers once call_runtime_tool returns.
+  {
+    let omitRuntimeTool = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_needs_discovery",
+      tools: () =>
+        omitRuntimeTool ? ALL_TOOLS.filter((tool) => tool.name !== "call_runtime_tool") : ALL_TOOLS,
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                { type: "text", text: "{}" },
+                { type: "text", text: "running\njob_id: wc_job_needs_discovery" },
+              ],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-no-runtime-discovery-a");
+    const threadB = ThreadId.make("thread-no-runtime-discovery-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous" } },
+    });
+    releaseA();
+
+    omitRuntimeTool = true;
+    mock.expire();
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    omitRuntimeTool = false;
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 3. Mixed target (owned job + ambiguous execute): Stop #1 stops the owned job without
+  // call_runtime_tool, later retries stay bounded, and restoration recovers discovery and releases the lock.
+  {
+    let omitRuntimeTool = false;
+    let execCount = 0;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_mixed_owned",
+      tools: () =>
+        omitRuntimeTool ? ALL_TOOLS.filter((tool) => tool.name !== "call_runtime_tool") : ALL_TOOLS,
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "run_shell") {
+          execCount += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content:
+                execCount === 1
+                  ? [{ type: "text", text: "running\njob_id: wc_job_mixed_owned" }]
+                  : [
+                      { type: "text", text: "{}" },
+                      { type: "text", text: "running\njob_id: wc_job_mixed_ambig" },
+                    ],
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-mixed-restore-discovery-a");
+    const threadB = ThreadId.make("thread-mixed-restore-discovery-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "owned" } },
+    });
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "ambiguous" } },
+    });
+    releaseA();
+
+    // Stop #1: list_jobs rebuild fails while call_runtime_tool is omitted, stop_job rebuild succeeds
+    // and confirms wc_job_mixed_owned terminal, and lock remains held until discovery succeeds.
+    omitRuntimeTool = true;
+    mock.expire();
+    const firstStop = await routes.prepareStop(threadA);
+    expect(firstStop.confirmed).toBe(false);
+    expect(firstStop.stoppedJobIds).toEqual(["wc_job_mixed_owned"]);
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" && entry.arguments?.job_id === "wc_job_mixed_ambig",
+      ),
+    ).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Stop #2 while call_runtime_tool is still omitted: attempts a bounded rebuild and stays unconfirmed.
+    const initCountBeforeRetry = mock.getInitializeCount();
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(mock.getInitializeCount() - initCountBeforeRetry).toBe(1);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Runner restores call_runtime_tool and expires the replacement session -> Stop #3 rebuilds
+    // with call_runtime_tool restored, completes list_jobs discovery, and releases the writer lock.
+    omitRuntimeTool = false;
+    mock.expire();
+    expect(await routes.prepareStop(threadA)).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: [],
+    });
+    expect(
+      mock.requests.some(
+        (entry) =>
+          entry.toolName === "stop_job" && entry.arguments?.job_id === "wc_job_mixed_ambig",
+      ),
+    ).toBe(false);
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+});
+
+it("treats session expiry on observe_jobs as missing evidence without contradicting the job and preserves prior contradictions", async () => {
+  // 1. After stop_job succeeds, observe_jobs hits 404 on retry (exhausting control retry).
+  // Stop #1 stays unconfirmed without marking the job contradicted, and Stop #2 on a healthy
+  // session recovers via 'job not found' + empty list_jobs once the completed job is discarded.
+  {
+    let failObserveWith404 = false;
+    let jobDiscarded = false;
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_404_missing_evidence",
+      onToolCall: ({ toolName, toolArgs, id }) => {
+        if (toolName === "stop_job") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: `job_id: ${String(toolArgs.job_id)}\nstop_effect: requested`,
+                },
+              ],
+            },
+          });
+        }
+        if (toolName === "observe_jobs") {
+          if (failObserveWith404) {
+            return new Response("Session not found", { status: 404 });
+          }
+          if (jobDiscarded) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "error: job not found" }] },
+            });
+          }
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-404-no-contra-a");
+    const threadB = ThreadId.make("thread-404-no-contra-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 60" } },
+    });
+    releaseA();
+
+    // Stop #1: stop_job succeeds on s2 after 404, but observe_jobs hits 404 on both s2 and rebuilt s3.
+    // Even if list_jobs returns empty, observe_jobs session expiry is missing evidence (not absence-eligible
+    // and not a contradiction).
+    mock.expire();
+    failObserveWith404 = true;
+    const firstStop = await routes.prepareStop(threadA);
+    expect(firstStop.confirmed).toBe(false);
+    expect(proxy.exportPendingState().contradictedJobIds).toBeUndefined();
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+
+    // Stop #2: runner is healthy again and already discarded the completed job -> 'job not found' + empty list_jobs confirms.
+    failObserveWith404 = false;
+    jobDiscarded = true;
+    const secondStop = await routes.prepareStop(threadA);
+    expect(secondStop).toEqual({
+      attempted: true,
+      confirmed: true,
+      stoppedJobIds: ["wc_job_404_missing_evidence"],
+    });
+    const otherProxy = await connectWorkspace(binding, "tok", mock.transport, {
+      stopTimeoutMs: 2_000,
+    });
+    routes.bind(threadB, binding, otherProxy)();
+    proxy.close();
+  }
+
+  // 2. A prior real contradiction is preserved across a subsequent observe_jobs session 404,
+  // so later 'job not found' + empty list_jobs still refuses absence confirmation.
+  {
+    let phase: "contradict" | "expire404" | "not_found" = "contradict";
+    const mock = makeSessionedMockServer({
+      jobId: "wc_job_prior_contra_404",
+      onToolCall: ({ toolName, id }) => {
+        if (toolName === "observe_jobs") {
+          if (phase === "contradict") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  { type: "text", text: "running\njob_id: wc_job_prior_contra_404" },
+                  {
+                    type: "text",
+                    text: "completed; exit_code: 0\njob_id: wc_job_prior_contra_404",
+                  },
+                ],
+              },
+            });
+          }
+          if (phase === "expire404") {
+            return new Response("Session not found", { status: 404 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "error: job not found" }] },
+          });
+        }
+        return undefined;
+      },
+    });
+    const routes = new RemoteRoutes();
+    const threadA = ThreadId.make("thread-prior-contra-404-a");
+    const threadB = ThreadId.make("thread-prior-contra-404-b");
+    const proxy = await connectWorkspace(binding, "tok", mock.transport, { stopTimeoutMs: 2_000 });
+    const releaseA = routes.bind(threadA, binding, proxy);
+
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 60" } },
+    });
+    releaseA();
+
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(proxy.exportPendingState().contradictedJobIds).toContain("wc_job_prior_contra_404");
+
+    phase = "expire404";
+    mock.expire();
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(proxy.exportPendingState().contradictedJobIds).toContain("wc_job_prior_contra_404");
+
+    phase = "not_found";
+    expect((await routes.prepareStop(threadA)).confirmed).toBe(false);
+    expect(() => routes.bind(threadB, binding, proxy)).toThrow("Remote workspace busy");
+    proxy.close();
+  }
 });
 
 it("holds writer exclusion for interrupted remote executes across an empty list_jobs until the job appears or grace + probe settle", async () => {

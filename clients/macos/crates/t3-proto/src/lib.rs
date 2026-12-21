@@ -1,13 +1,16 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use socket2::{SockRef, TcpKeepalive};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -19,9 +22,14 @@ use tokio_tungstenite::WebSocketStream;
 /// Prefix marking non-final parts of a split WebSocket text frame (`frameParts=1`).
 pub const FRAME_PART_PREFIX: char = '\u{001e}';
 pub const MAX_REASSEMBLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "freebsd"))]
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -47,13 +55,36 @@ pub enum ProtoError {
     Closed,
 }
 
+impl ProtoError {
+    /// Returns `true` when the error represents a transient socket/transport failure
+    /// (such as Broken pipe, Connection reset, or liveness timeout) rather than an
+    /// auth/protocol/application rejection.
+    pub fn is_transient_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::LivenessTimeout(_) | Self::Closed
+        )
+    }
+
+    /// Clones a connection-termination reason for failing pending unary/stream callers
+    /// without double-wrapping `ProtoError::Transport`.
+    pub(crate) fn clone_for_pending(&self) -> Self {
+        match self {
+            Self::Transport(msg) => Self::Transport(msg.clone()),
+            Self::LivenessTimeout(dur) => Self::LivenessTimeout(*dur),
+            Self::Closed => Self::Closed,
+            other => Self::Transport(other.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "_tag")]
-enum ClientMessage<'a> {
+enum ClientMessage<'a, P: Serialize + ?Sized = serde_json::Value> {
     Request {
         id: String,
         tag: &'a str,
-        payload: &'a serde_json::Value,
+        payload: &'a P,
         headers: Vec<(String, String)>,
     },
     Ack {
@@ -131,7 +162,7 @@ impl FramePartJoiner {
     /// Returns `Ok(Some(complete_json_frame))` when a whole message is ready,
     /// `Ok(None)` when a non-final part was buffered (still counts as socket liveness),
     /// or `Err` if reassembled size would exceed `max_bytes`.
-    pub fn push(&mut self, frame: &str) -> Result<Option<String>, ProtoError> {
+    pub fn push<'a>(&mut self, frame: &'a str) -> Result<Option<Cow<'a, str>>, ProtoError> {
         if let Some(rest) = frame.strip_prefix(FRAME_PART_PREFIX) {
             if self.pending.len().saturating_add(rest.len()) > self.max_bytes {
                 self.pending.clear();
@@ -150,7 +181,7 @@ impl FramePartJoiner {
                     self.max_bytes
                 )));
             }
-            return Ok(Some(frame.to_string()));
+            return Ok(Some(Cow::Borrowed(frame)));
         }
         if self.pending.len().saturating_add(frame.len()) > self.max_bytes {
             self.pending.clear();
@@ -161,13 +192,20 @@ impl FramePartJoiner {
         }
         let mut complete = std::mem::take(&mut self.pending);
         complete.push_str(frame);
-        Ok(Some(complete))
+        Ok(Some(Cow::Owned(complete)))
     }
 }
 
 pub enum StreamEvent {
     Item(Box<RawValue>),
     End,
+    Error(ProtoError),
+}
+
+pub enum StreamTryRecv {
+    Item(Box<RawValue>),
+    Empty,
+    Ended,
     Error(ProtoError),
 }
 
@@ -180,7 +218,34 @@ pub struct RpcStream {
 
 impl RpcStream {
     pub async fn next(&mut self) -> Option<Result<Box<RawValue>, ProtoError>> {
-        match self.rx.recv().await? {
+        let ev = self.rx.recv().await?;
+        self.map_event(ev)
+    }
+
+    pub fn try_next(&mut self) -> StreamTryRecv {
+        if self.closed {
+            return StreamTryRecv::Ended;
+        }
+        match self.rx.try_recv() {
+            Ok(StreamEvent::Item(raw)) => StreamTryRecv::Item(raw),
+            Ok(StreamEvent::End) => {
+                self.closed = true;
+                StreamTryRecv::Ended
+            }
+            Ok(StreamEvent::Error(err)) => {
+                self.closed = true;
+                StreamTryRecv::Error(err)
+            }
+            Err(mpsc::error::TryRecvError::Empty) => StreamTryRecv::Empty,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                self.closed = true;
+                StreamTryRecv::Ended
+            }
+        }
+    }
+
+    fn map_event(&mut self, ev: StreamEvent) -> Option<Result<Box<RawValue>, ProtoError>> {
+        match ev {
             StreamEvent::Item(raw) => Some(Ok(raw)),
             StreamEvent::End => {
                 self.closed = true;
@@ -213,7 +278,10 @@ impl Drop for RpcStream {
 }
 
 fn interrupt_frame(id: &str) -> Option<String> {
-    serde_json::to_string(&ClientMessage::Interrupt { request_id: id.to_owned() }).ok()
+    serde_json::to_string(&ClientMessage::<serde_json::Value>::Interrupt {
+        request_id: id.to_owned(),
+    })
+    .ok()
 }
 
 enum PendingRequest {
@@ -293,31 +361,14 @@ impl RpcConnection {
             req.headers_mut().insert(name, value);
         }
 
-        let (ws_stream, _response) =
-            tokio_tungstenite::connect_async(req).await.map_err(|err| match err {
-                tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                    let status = resp.status().as_u16();
-                    let content_type = resp
-                        .headers()
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let detail = resp
-                        .body()
-                        .as_deref()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    if status == 426 {
-                        ProtoError::ProtocolIncompatible { detail }
-                    } else if (300..400).contains(&status) || content_type.contains("text/html") {
-                        ProtoError::CfAccessBlocked { status }
-                    } else {
-                        ProtoError::UpgradeRejected { status, detail }
-                    }
-                }
-                other => ProtoError::Transport(other.to_string()),
-            })?;
+        let (ws_stream, _response) = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, async move {
+            let tcp = connect_tcp_with_keepalive(req.uri()).await?;
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None)
+                .await
+                .map_err(map_tungstenite_connect_error)
+        })
+        .await
+        .map_err(|_| ProtoError::Transport("websocket connect timed out after 15s".to_string()))??;
 
         Ok(Self::from_socket(ws_stream, cfg))
     }
@@ -344,14 +395,20 @@ impl RpcConnection {
             }
         });
         let writer_task = io.spawn(async move {
-            let reason = loop {
-                match outbound_rx.recv().await {
-                    Some(msg) => {
-                        if let Err(err) = ws_sink.send(msg).await {
-                            break ProtoError::Transport(err.to_string());
-                        }
+            let reason = 'writer: loop {
+                let Some(first) = outbound_rx.recv().await else {
+                    break ProtoError::Closed;
+                };
+                if let Err(err) = ws_sink.feed(first).await {
+                    break ProtoError::Transport(err.to_string());
+                }
+                while let Ok(next) = outbound_rx.try_recv() {
+                    if let Err(err) = ws_sink.feed(next).await {
+                        break 'writer ProtoError::Transport(err.to_string());
                     }
-                    None => break ProtoError::Closed,
+                }
+                if let Err(err) = ws_sink.flush().await {
+                    break ProtoError::Transport(err.to_string());
                 }
             };
             let _ = writer_done_tx.send(reason);
@@ -368,6 +425,10 @@ impl RpcConnection {
         io.spawn(async move {
             let mut joiner = FramePartJoiner::default();
             let mut last_frame = Instant::now();
+            // On macOS, monotonic `Instant` freezes while the system is asleep.
+            // Track wall-clock time alongside `Instant` so waking from sleep immediately
+            // retires a stale TCP/TUN socket instead of writing into a dead Broken pipe.
+            let mut last_frame_wall = SystemTime::now();
             let mut ping_tick = tokio::time::interval(ping_interval);
             ping_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ping_tick.tick().await; // skip immediate first tick
@@ -378,10 +439,18 @@ impl RpcConnection {
                         break res.unwrap_or(ProtoError::Closed);
                     }
                     _ = ping_tick.tick() => {
-                        if last_frame.elapsed() >= liveness_timeout {
+                        let wall_elapsed = SystemTime::now()
+                            .duration_since(last_frame_wall)
+                            .unwrap_or_default();
+                        if last_frame.elapsed() >= liveness_timeout || wall_elapsed >= liveness_timeout {
                             break ProtoError::LivenessTimeout(liveness_timeout);
                         }
-                        if let Ok(ping_json) = serde_json::to_string(&ClientMessage::Ping) {
+                        // Send both WebSocket protocol-level Ping (keeps Cloudflare/Nginx/TUN proxies warm)
+                        // and RPC-level JSON Ping (keeps Effect RPC server liveness happy).
+                        let _ = pong_tx.try_send(Message::Ping(Vec::new().into()));
+                        if let Ok(ping_json) =
+                            serde_json::to_string(&ClientMessage::<serde_json::Value>::Ping)
+                        {
                             if pong_tx.send(Message::Text(ping_json.into())).await.is_err() {
                                 break ProtoError::Closed;
                             }
@@ -391,6 +460,7 @@ impl RpcConnection {
                         match maybe_in {
                             Some(Ok(Message::Text(text))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                                 inbound_reader.fetch_add(1, Ordering::Relaxed);
                                 let whole = match joiner.push(text.as_str()) {
                                     Ok(Some(whole)) => whole,
@@ -398,24 +468,30 @@ impl RpcConnection {
                                     Err(err) => break err,
                                 };
                                 if let Some(ref tap_tx) = tap {
-                                    let _ = tap_tx.send(whole.clone());
+                                    let _ = tap_tx.send(whole.as_ref().to_owned());
                                 }
-                                if let Err(err) = handle_server_frame(&whole, &pending_reader, &ack_tx).await {
+                                if let Err(err) =
+                                    handle_server_frame(whole.as_ref(), &pending_reader, &ack_tx)
+                                        .await
+                                {
                                     tracing::warn!(%err, "failed to decode server RPC frame");
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                                 let _ = pong_tx.try_send(Message::Pong(payload));
                             }
                             Some(Ok(Message::Pong(_))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                             }
                             Some(Ok(Message::Close(_))) | None => {
                                 break ProtoError::Closed;
                             }
                             Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => {
                                 last_frame = Instant::now();
+                                last_frame_wall = SystemTime::now();
                             }
                             Some(Err(err)) => {
                                 break ProtoError::Transport(err.to_string());
@@ -432,13 +508,11 @@ impl RpcConnection {
             for (_, req) in closed {
                 match req {
                     PendingRequest::Unary(tx) => {
-                        let _ = tx.send(Err(ProtoError::Transport(close_reason.to_string())));
+                        let _ = tx.send(Err(close_reason.clone_for_pending()));
                     }
                     PendingRequest::Stream(tx) => {
                         let _ = tx
-                            .send(StreamEvent::Error(ProtoError::Transport(
-                                close_reason.to_string(),
-                            )))
+                            .send(StreamEvent::Error(close_reason.clone_for_pending()))
                             .await;
                     }
                 }
@@ -473,10 +547,40 @@ impl RpcConnection {
         payload: serde_json::Value,
         deadline: Instant,
     ) -> Result<Box<RawValue>, ProtoError> {
+        self.call_raw_serializable_until(tag, &payload, deadline)
+            .await
+    }
+
+    pub async fn call_raw_json(
+        &self,
+        tag: &str,
+        payload_json: &str,
+    ) -> Result<Box<RawValue>, ProtoError> {
+        self.call_raw_json_until(tag, payload_json, Instant::now() + DEFAULT_RPC_TIMEOUT)
+            .await
+    }
+
+    pub async fn call_raw_json_until(
+        &self,
+        tag: &str,
+        payload_json: &str,
+        deadline: Instant,
+    ) -> Result<Box<RawValue>, ProtoError> {
+        let raw_payload: Box<RawValue> = serde_json::from_str(payload_json)?;
+        self.call_raw_serializable_until(tag, raw_payload.as_ref(), deadline)
+            .await
+    }
+
+    async fn call_raw_serializable_until<P: Serialize + ?Sized>(
+        &self,
+        tag: &str,
+        payload: &P,
+        deadline: Instant,
+    ) -> Result<Box<RawValue>, ProtoError> {
         let response = async {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
             let (tx, rx) = oneshot::channel();
-            self.start_request(&id, tag, &payload, PendingRequest::Unary(tx), Some(deadline))
+            self.start_request(&id, tag, payload, PendingRequest::Unary(tx), Some(deadline))
                 .await?;
             let _pending = PendingUnary { conn: self, id: &id };
             rx.await.map_err(|_| ProtoError::Closed)?
@@ -486,11 +590,11 @@ impl RpcConnection {
             .map_err(|_| ProtoError::RpcTimeout)?
     }
 
-    async fn start_request(
+    async fn start_request<P: Serialize + ?Sized>(
         &self,
         id: &str,
         tag: &str,
-        payload: &serde_json::Value,
+        payload: &P,
         entry: PendingRequest,
         deadline: Option<Instant>,
     ) -> Result<(), ProtoError> {
@@ -533,6 +637,90 @@ impl RpcConnection {
             outbound: self.outbound.clone(),
             closed: false,
         })
+    }
+}
+
+async fn connect_tcp_with_keepalive(
+    uri: &tokio_tungstenite::tungstenite::http::Uri,
+) -> Result<TcpStream, ProtoError> {
+    let scheme = uri.scheme_str().unwrap_or("ws");
+    let raw_host = uri
+        .host()
+        .ok_or_else(|| ProtoError::Transport("missing host in websocket URL".to_string()))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let port = uri.port_u16().unwrap_or_else(|| {
+        if scheme.eq_ignore_ascii_case("wss") {
+            443
+        } else {
+            80
+        }
+    });
+
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| ProtoError::Transport(format!("IO error: {err}")))?;
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(tcp) => {
+                if let Err(err) = tcp.set_nodelay(true) {
+                    tracing::debug!(%err, "failed to enable TCP_NODELAY on websocket socket");
+                }
+                let mut keepalive = TcpKeepalive::new()
+                    .with_time(TCP_KEEPALIVE_TIME)
+                    .with_interval(TCP_KEEPALIVE_INTERVAL);
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "freebsd"
+                ))]
+                {
+                    keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
+                }
+                if let Err(err) = SockRef::from(&tcp).set_tcp_keepalive(&keepalive) {
+                    tracing::debug!(%err, "failed to enable TCP keepalive on websocket socket");
+                }
+                return Ok(tcp);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(ProtoError::Transport(match last_err {
+        Some(err) => format!("IO error: {err}"),
+        None => format!("could not resolve host {host}:{port}"),
+    }))
+}
+
+fn map_tungstenite_connect_error(err: tokio_tungstenite::tungstenite::Error) -> ProtoError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let detail = resp
+                .body()
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if status == 426 {
+                ProtoError::ProtocolIncompatible { detail }
+            } else if (300..400).contains(&status) || content_type.contains("text/html") {
+                ProtoError::CfAccessBlocked { status }
+            } else {
+                ProtoError::UpgradeRejected { status, detail }
+            }
+        }
+        other => ProtoError::Transport(other.to_string()),
     }
 }
 
@@ -585,7 +773,7 @@ async fn handle_server_frame(
                     } else {
                         // Crucial: send Ack after queueing the chunk so the server's 8-chunk
                         // output window never stalls.
-                        let ack = ClientMessage::Ack { request_id: key };
+                        let ack = ClientMessage::<serde_json::Value>::Ack { request_id: key };
                         if let Ok(encoded) = serde_json::to_string(&ack) {
                             let _ = ack_tx.send(encoded).await;
                         }
@@ -759,13 +947,12 @@ mod tests {
         assert_eq!(joiner.push("\u{001e}{\"_tag\":").unwrap(), None);
         assert_eq!(joiner.push("\u{001e}\"Pong\"").unwrap(), None);
         assert_eq!(
-            joiner.push("}").unwrap(),
-            Some("{\"_tag\":\"Pong\"}".to_string())
+            joiner.push("}").unwrap().as_deref(),
+            Some("{\"_tag\":\"Pong\"}")
         );
-        assert_eq!(
-            joiner.push("{\"_tag\":\"Pong\"}").unwrap(),
-            Some("{\"_tag\":\"Pong\"}".to_string())
-        );
+        let unsplit = joiner.push("{\"_tag\":\"Pong\"}").unwrap().unwrap();
+        assert!(matches!(unsplit, Cow::Borrowed(_)));
+        assert_eq!(unsplit.as_ref(), "{\"_tag\":\"Pong\"}");
     }
 
     #[test]
@@ -774,7 +961,7 @@ mod tests {
         assert_eq!(joiner.push("\u{001e}123456").unwrap(), None);
         assert!(joiner.push("\u{001e}78901").is_err());
         // Buffer was cleared on overflow so subsequent small frame succeeds
-        assert_eq!(joiner.push("ok").unwrap(), Some("ok".to_string()));
+        assert_eq!(joiner.push("ok").unwrap().as_deref(), Some("ok"));
     }
 
     #[test]
@@ -808,5 +995,81 @@ mod tests {
         let parsed_exit: ExitEnvelope = serde_json::from_str(exit.exit.unwrap().get()).unwrap();
         assert_eq!(parsed_exit.tag, "Success");
         assert!(parsed_exit.value.unwrap().get().contains("0.1.14"));
+    }
+
+    #[test]
+    fn clone_for_pending_preserves_transport_without_double_wrapping() {
+        let err = ProtoError::Transport("IO error: Broken pipe (os error 32)".to_string());
+        assert!(err.is_transient_transport());
+        let cloned = err.clone_for_pending();
+        assert_eq!(
+            cloned.to_string(),
+            "websocket transport error: IO error: Broken pipe (os error 32)"
+        );
+        assert!(ProtoError::Closed.is_transient_transport());
+        assert!(ProtoError::LivenessTimeout(Duration::from_secs(45)).is_transient_transport());
+        assert!(!ProtoError::RpcFailure("bad".into()).is_transient_transport());
+        assert!(!ProtoError::CfAccessBlocked { status: 302 }.is_transient_transport());
+    }
+
+    #[tokio::test]
+    async fn connect_sets_keepalive_and_completes_unary_rpc_over_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(req))) = ws.next().await {
+                let parsed: serde_json::Value = serde_json::from_str(req.as_str()).unwrap();
+                let id = parsed["id"].as_str().unwrap();
+                let reply = serde_json::json!({
+                    "_tag": "Exit",
+                    "requestId": id,
+                    "exit": { "_tag": "Success", "value": { "ok": true } }
+                });
+                ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+
+        let conn = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}/ws")))
+            .await
+            .unwrap();
+        let value: serde_json::Value = conn.call("test.ping", serde_json::json!({})).await.unwrap();
+        assert_eq!(value["ok"], true);
+        drop(conn);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_raw_json_passes_raw_payload_and_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(req))) = ws.next().await {
+                let parsed: serde_json::Value = serde_json::from_str(req.as_str()).unwrap();
+                assert_eq!(parsed["payload"]["count"], 7);
+                let id = parsed["id"].as_str().unwrap();
+                let reply = serde_json::json!({
+                    "_tag": "Exit",
+                    "requestId": id,
+                    "exit": { "_tag": "Success", "value": { "echo": "raw-ok" } }
+                });
+                ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+
+        let conn = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}/ws")))
+            .await
+            .unwrap();
+        let raw = conn
+            .call_raw_json("test.raw", r#"{"count":7}"#)
+            .await
+            .unwrap();
+        assert_eq!(raw.get(), r#"{"echo":"raw-ok"}"#);
+        assert!(conn.call_raw_json("test.bad", "{invalid").await.is_err());
+        drop(conn);
+        server.await.unwrap();
     }
 }

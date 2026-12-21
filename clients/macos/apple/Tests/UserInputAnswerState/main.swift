@@ -1,0 +1,144 @@
+import Foundation
+
+let regionQuestion = UserInputQuestionSpec(
+    id: "region",
+    header: "Region",
+    question: "Which region should we deploy to?",
+    options: [
+        UserInputOptionSpec(label: "US East", description: "Virginia", value: "us-east-1"),
+        UserInputOptionSpec(label: "EU West", description: "Ireland", value: "eu-west-1"),
+    ],
+    multiSelect: false,
+    allowCustomAnswer: false,
+    initialAnswer: nil,
+    required: true
+)
+
+let featuresQuestion = UserInputQuestionSpec(
+    id: "features",
+    header: "Features",
+    question: "Enable optional modules",
+    options: [
+        UserInputOptionSpec(label: "Metrics", description: "Prometheus", value: nil),
+        UserInputOptionSpec(label: "Tracing", description: "OTLP", value: "otlp-tracing"),
+    ],
+    multiSelect: true,
+    allowCustomAnswer: true,
+    initialAnswer: nil,
+    required: false
+)
+
+let notesQuestion = UserInputQuestionSpec(
+    id: "notes",
+    header: "Notes",
+    question: "Extra instructions",
+    options: [],
+    multiSelect: false,
+    allowCustomAnswer: true,
+    initialAnswer: "default note",
+    required: true
+)
+
+let questions = [regionQuestion, featuresQuestion, notesQuestion]
+var drafts = UserInputAnswerBuilder.initialDrafts(for: questions)
+
+// Required question "region" unanswered -> must refuse to build answers.
+precondition(UserInputAnswerBuilder.buildAnswers(questions: questions, drafts: drafts) == nil)
+
+// Custom text on a question with allowCustomAnswer == false must be ignored.
+drafts["region"] = UserInputAnswerBuilder.setCustomAnswer("custom-region", for: regionQuestion, in: drafts["region"])
+precondition(UserInputAnswerBuilder.buildAnswers(questions: questions, drafts: drafts) == nil)
+
+// Selecting US East uses wire value "us-east-1" keyed by "region", never "answer".
+drafts["region"] = UserInputAnswerBuilder.toggleOption("us-east-1", for: regionQuestion, in: drafts["region"])
+let firstAnswers = UserInputAnswerBuilder.buildAnswers(questions: questions, drafts: drafts)!
+precondition(firstAnswers["answer"] == nil)
+precondition(firstAnswers["region"] == .text("us-east-1"))
+precondition(firstAnswers["features"] == .choices([]))
+precondition(firstAnswers["notes"] == .text("default note"))
+
+// Selecting multiple options on multiSelect produces an array in selection order.
+drafts["features"] = UserInputAnswerBuilder.toggleOption("Metrics", for: featuresQuestion, in: drafts["features"])
+drafts["features"] = UserInputAnswerBuilder.toggleOption("otlp-tracing", for: featuresQuestion, in: drafts["features"])
+let secondAnswers = UserInputAnswerBuilder.buildAnswers(questions: questions, drafts: drafts)!
+precondition(secondAnswers["features"] == .choices(["Metrics", "otlp-tracing"]))
+
+let encoded = try UserInputAnswerBuilder.encodeAnswersJson(secondAnswers)
+let decoded = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as! [String: Any]
+precondition(decoded["region"] as? String == "us-east-1")
+precondition(decoded["features"] as? [String] == ["Metrics", "otlp-tracing"])
+precondition(decoded["notes"] as? String == "default note")
+precondition(decoded["answer"] == nil)
+
+// Typing a custom answer on features overrides multi-select choices.
+drafts["features"] = UserInputAnswerBuilder.setCustomAnswer("all modules", for: featuresQuestion, in: drafts["features"])
+let thirdAnswers = UserInputAnswerBuilder.buildAnswers(questions: questions, drafts: drafts)!
+precondition(thirdAnswers["features"] == .text("all modules"))
+precondition(!UserInputAnswerBuilder.isOptionSelected("Metrics", for: featuresQuestion, in: drafts["features"]))
+
+// Parity with buildPendingUserInputAnswers: all-optional single-choice prompts return `{}` when unselected
+// and preserve explicit empty-string option values, optional free text, cleared initialAnswer, and required multiSelect.
+let optionalBool = UserInputQuestionSpec(
+    id: "extras", header: "Extras", question: "Enable extras?",
+    options: [.init(label: "true", description: "", value: "true"), .init(label: "false", description: "", value: "false")],
+    multiSelect: false, allowCustomAnswer: false, initialAnswer: nil, required: false
+)
+let optionalMode = UserInputQuestionSpec(
+    id: "mode", header: "Mode", question: "Select mode",
+    options: [.init(label: "\"\"", description: "", value: ""), .init(label: "fast", description: "", value: "fast")],
+    multiSelect: false, allowCustomAnswer: false, initialAnswer: nil, required: false
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalBool, optionalMode], drafts: [:]) == [:])
+let emptyOptionSelected = UserInputAnswerBuilder.toggleOption("", for: optionalMode, in: nil)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalBool, optionalMode], drafts: ["mode": emptyOptionSelected]) == ["mode": .text("")])
+
+let optionalFreeText = UserInputQuestionSpec(
+    id: "comment", header: "Comment", question: "Any notes?",
+    options: [], multiSelect: false, allowCustomAnswer: true, initialAnswer: nil, required: false
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [optionalFreeText], drafts: [:]) == ["comment": .text("")])
+
+var clearedNotesDrafts = UserInputAnswerBuilder.initialDrafts(for: [notesQuestion])
+clearedNotesDrafts["notes"] = UserInputAnswerBuilder.setCustomAnswer("", for: notesQuestion, in: clearedNotesDrafts["notes"])
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [notesQuestion], drafts: clearedNotesDrafts) == ["notes": .text("")])
+
+let requiredMulti = UserInputQuestionSpec(
+    id: "targets", header: "Targets", question: "Pick targets",
+    options: [.init(label: "macOS", description: "", value: "macos"), .init(label: "iOS", description: "", value: "ios")],
+    multiSelect: true, allowCustomAnswer: false, initialAnswer: nil, required: true
+)
+precondition(UserInputAnswerBuilder.buildAnswers(questions: [requiredMulti], drafts: [:]) == nil)
+
+// Multi-question form navigation (Next / Previous), draft preservation, and capability checks.
+precondition(UserInputFormState.canRespond(responseCapability: "live"))
+precondition(UserInputFormState.canRespond(responseCapability: "message"))
+precondition(!UserInputFormState.canRespond(responseCapability: "not_resumable"))
+
+var form = UserInputFormState(questions: questions)
+precondition(form.normalizedIndex == 0 && form.isFirstQuestion && !form.isLastQuestion && !form.canGoPrevious && !form.canGoNext && !form.canSubmit)
+form.goNext()
+precondition(form.normalizedIndex == 0)
+
+form.toggleOption("eu-west-1", for: "region")
+precondition(form.canGoNext && form.canSubmit)
+form.goNext()
+precondition(form.normalizedIndex == 1 && form.activeQuestion?.id == "features" && form.canGoPrevious && form.canGoNext)
+
+form.toggleOption("Metrics", for: "features")
+form.goNext()
+precondition(form.normalizedIndex == 2 && form.activeQuestion?.id == "notes" && form.isLastQuestion && !form.canGoNext && form.canGoPrevious)
+
+form.setCustomAnswer("ship it", for: "notes")
+form.goPrevious()
+precondition(form.normalizedIndex == 1 && form.activeQuestion?.id == "features")
+form.goPrevious()
+precondition(form.normalizedIndex == 0 && form.activeQuestion?.id == "region")
+
+let steppedAnswers = form.builtAnswers!
+precondition(steppedAnswers["region"] == .text("eu-west-1") && steppedAnswers["features"] == .choices(["Metrics"]) && steppedAnswers["notes"] == .text("ship it"))
+
+form.selectQuestion(at: 2)
+form.syncQuestions([regionQuestion, featuresQuestion])
+precondition(form.normalizedIndex == 1 && form.drafts["region"]?.selectedValues == ["eu-west-1"] && form.drafts["features"]?.selectedValues == ["Metrics"])
+
+print("User input answer state tests passed.")

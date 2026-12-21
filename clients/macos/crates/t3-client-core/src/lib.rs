@@ -12,24 +12,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use phase2::{
     FfiDiffFile, FfiDiffHunk, FfiDiffLine, FfiDiffLineKind, FfiDiffRepository, FfiHostTelemetry,
-    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel, FfiQuotaAccount,
-    FfiQuotaWindow, FfiRenderedBlock, FfiStyledSpan,
+    FfiOptimizationProposal, FfiParsedDiff, FfiProviderEntry, FfiProviderModel,
+    FfiProviderModelOptionChoice, FfiQuotaAccount, FfiQuotaWindow, FfiRenderedBlock,
+    FfiStyledSpan,
 };
 use serde_json::Value;
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken};
 use t3_cache::{CacheError, CacheStore, DraftRevision, ServerProfile};
 use t3_render::RenderCache;
 use t3_sync::{
-    CachedThreadSeed, ConnectionState, HudSummary, PendingRequestCard, SessionCredentials,
-    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SupervisorEvent, SupervisorHandle,
-    SyncError, SyncStatus, ThreadDetailViewModel, ThreadVisit, TranscriptRow, spawn_supervisor,
+    AttentionEvent, CachedThreadSeed, CheckpointTurnSummary, ConnectionState, HudSummary,
+    ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption,
+    PendingRequestCard, QueuedRunSummary, SessionCredentials, ShellPendingRequest,
+    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary, SupervisorEvent,
+    SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
+    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
-    DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
-    get_full_thread_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
-    optimization_proposals_triage_payload, thread_runtime_mode_command, thread_simple_command,
-    thread_snooze_command,
+    DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
+    get_full_thread_diff_payload_with_options, get_turn_diff_payload, launch_thread_payload,
+    optimization_proposals_list_payload, optimization_proposals_triage_payload,
+    queue_resume_command, queued_message_promote_to_steer_command, queued_run_cancel_command,
+    queued_run_edit_command, queued_run_reorder_command, queued_run_start_command,
+    thread_simple_command, thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
 
@@ -137,7 +143,7 @@ impl From<ConnectionState> for FfiConnectionState {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSyncStatus {
     Empty,
     Cached,
@@ -200,6 +206,63 @@ impl From<SidebarProjectRow> for FfiProjectRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiShellPendingRequest {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub response_capability: String,
+}
+
+impl From<ShellPendingRequest> for FfiShellPendingRequest {
+    fn from(r: ShellPendingRequest) -> Self {
+        Self {
+            id: r.id,
+            kind: r.kind,
+            title: r.title,
+            summary: r.summary,
+            response_capability: r.response_capability,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAttentionEvent {
+    RequestPending {
+        thread_id: String,
+        thread_title: String,
+        request: FfiShellPendingRequest,
+    },
+    RequestResolved {
+        thread_id: String,
+        request_id: String,
+    },
+}
+
+impl From<AttentionEvent> for FfiAttentionEvent {
+    fn from(ev: AttentionEvent) -> Self {
+        match ev {
+            AttentionEvent::RequestPending {
+                thread_id,
+                thread_title,
+                request,
+            } => Self::RequestPending {
+                thread_id,
+                thread_title,
+                request: request.into(),
+            },
+            AttentionEvent::RequestResolved {
+                thread_id,
+                request_id,
+            } => Self::RequestResolved {
+                thread_id,
+                request_id,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiThreadRow {
     pub id: String,
@@ -214,8 +277,10 @@ pub struct FfiThreadRow {
     pub snoozed_until: Option<String>,
     pub pending_request_id: Option<String>,
     pub pending_request_kind: Option<String>,
+    pub pending_request: Option<FfiShellPendingRequest>,
     pub latest_message_preview: Option<String>,
     pub branch: Option<String>,
+    pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
 }
@@ -235,8 +300,10 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             snoozed_until: t.snoozed_until,
             pending_request_id: t.pending_request_id,
             pending_request_kind: t.pending_request_kind,
+            pending_request: t.pending_request.map(Into::into),
             latest_message_preview: t.latest_message_preview,
             branch: t.branch,
+            worktree_path: t.worktree_path,
             visible_item_count: t.visible_item_count,
             updated_at: t.updated_at,
         }
@@ -266,7 +333,7 @@ impl From<SidebarViewModel> for FfiSidebarViewModel {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiTranscriptRow {
     pub position: u64,
     pub item_id: String,
@@ -280,10 +347,87 @@ pub struct FfiTranscriptRow {
     pub detail: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    #[uniffi(default = 0)]
+    pub content_digest: u64,
+}
+
+fn transcript_row_content_digest(
+    item_type: &str,
+    status: Option<&str>,
+    streaming: bool,
+    title: Option<&str>,
+    text: Option<&str>,
+    detail: Option<&str>,
+) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in &(bytes.len() as u64).to_le_bytes() {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(PRIME);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(PRIME);
+    };
+    let mix_opt = |h: &mut u64, v: Option<&str>| {
+        if let Some(s) = v {
+            *h ^= 1;
+            *h = h.wrapping_mul(PRIME);
+            mix_bytes(h, s.as_bytes());
+        } else {
+            *h ^= 0;
+            *h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix_bytes(&mut h, item_type.as_bytes());
+    mix_opt(&mut h, status);
+    h ^= if streaming { 0x55 } else { 0xaa };
+    h = h.wrapping_mul(PRIME);
+    mix_opt(&mut h, title);
+    mix_opt(&mut h, text);
+    mix_opt(&mut h, detail);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    if h == 0 { 1 } else { h }
+}
+
+#[uniffi::export]
+pub fn compute_transcript_row_digest(
+    item_type: String,
+    status: Option<String>,
+    streaming: bool,
+    title: Option<String>,
+    text: Option<String>,
+    detail: Option<String>,
+) -> u64 {
+    transcript_row_content_digest(
+        &item_type,
+        status.as_deref(),
+        streaming,
+        title.as_deref(),
+        text.as_deref(),
+        detail.as_deref(),
+    )
 }
 
 impl From<TranscriptRow> for FfiTranscriptRow {
     fn from(r: TranscriptRow) -> Self {
+        let content_digest = transcript_row_content_digest(
+            &r.item_type,
+            r.status.as_deref(),
+            r.streaming,
+            r.title.as_deref(),
+            r.text.as_deref(),
+            r.detail.as_deref(),
+        );
         Self {
             position: r.position as u64,
             item_id: r.item_id,
@@ -297,11 +441,56 @@ impl From<TranscriptRow> for FfiTranscriptRow {
             detail: r.detail,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            content_digest,
         }
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPendingQuestionOption {
+    pub label: String,
+    pub description: String,
+    pub value: Option<String>,
+}
+
+impl From<PendingQuestionOption> for FfiPendingQuestionOption {
+    fn from(o: PendingQuestionOption) -> Self {
+        Self {
+            label: o.label,
+            description: o.description,
+            value: o.value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPendingQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<FfiPendingQuestionOption>,
+    pub multi_select: bool,
+    pub allow_custom_answer: bool,
+    pub initial_answer: Option<String>,
+    pub required: bool,
+}
+
+impl From<PendingQuestion> for FfiPendingQuestion {
+    fn from(q: PendingQuestion) -> Self {
+        Self {
+            id: q.id,
+            header: q.header,
+            question: q.question,
+            options: q.options.into_iter().map(Into::into).collect(),
+            multi_select: q.multi_select,
+            allow_custom_answer: q.allow_custom_answer,
+            initial_answer: q.initial_answer,
+            required: q.required,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPendingRequestCard {
     pub request_id: String,
     pub thread_id: String,
@@ -309,8 +498,10 @@ pub struct FfiPendingRequestCard {
     pub prompt: Option<String>,
     pub reason: Option<String>,
     pub response_capability: String,
+    pub dismissible: bool,
     pub created_at: String,
     pub options: Vec<String>,
+    pub questions: Vec<FfiPendingQuestion>,
 }
 
 impl From<PendingRequestCard> for FfiPendingRequestCard {
@@ -322,13 +513,186 @@ impl From<PendingRequestCard> for FfiPendingRequestCard {
             prompt: c.prompt,
             reason: c.reason,
             response_capability: c.response_capability,
+            dismissible: c.dismissible,
             created_at: c.created_at,
             options: c.options,
+            questions: c.questions.into_iter().map(Into::into).collect(),
         }
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiModelSelectionOptionValue {
+    Text { value: String },
+    Bool { value: bool },
+}
+
+impl From<ModelSelectionOptionValue> for FfiModelSelectionOptionValue {
+    fn from(v: ModelSelectionOptionValue) -> Self {
+        match v {
+            ModelSelectionOptionValue::Text(value) => Self::Text { value },
+            ModelSelectionOptionValue::Bool(value) => Self::Bool { value },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiModelSelectionOption {
+    pub id: String,
+    pub value: FfiModelSelectionOptionValue,
+}
+
+impl From<ModelSelectionOption> for FfiModelSelectionOption {
+    fn from(o: ModelSelectionOption) -> Self {
+        Self {
+            id: o.id,
+            value: o.value.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiThreadModelSelection {
+    pub instance_id: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub options: Vec<FfiModelSelectionOption>,
+}
+
+impl From<ThreadModelSelection> for FfiThreadModelSelection {
+    fn from(ms: ThreadModelSelection) -> Self {
+        Self {
+            instance_id: ms.instance_id,
+            provider: ms.provider,
+            model: ms.model,
+            options: ms.options.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTurnTelemetry {
+    pub running_count: u32,
+    pub measured_model: Option<String>,
+    pub tps: Option<f64>,
+    pub ttft_seconds: Option<f64>,
+    pub cache_hit_percent: Option<f64>,
+    pub turn_cost_usd: Option<f64>,
+    pub turn_cost_currency: Option<String>,
+    pub context_used_tokens: Option<u64>,
+    pub context_max_tokens: Option<u64>,
+    pub context_used_percent: Option<f64>,
+    pub context_cached_pct: f64,
+    pub context_cache_write_pct: f64,
+    pub context_uncached_pct: f64,
+    pub context_reasoning_pct: f64,
+    pub context_output_pct: f64,
+    pub context_other_pct: f64,
+}
+
+impl From<t3_sync::TurnTelemetry> for FfiTurnTelemetry {
+    fn from(t: t3_sync::TurnTelemetry) -> Self {
+        Self {
+            running_count: t.running_count,
+            measured_model: t.measured_model,
+            tps: t.tps,
+            ttft_seconds: t.ttft_seconds,
+            cache_hit_percent: t.cache_hit_percent,
+            turn_cost_usd: t.turn_cost_usd,
+            turn_cost_currency: t.turn_cost_currency,
+            context_used_tokens: t.context_used_tokens,
+            context_max_tokens: t.context_max_tokens,
+            context_used_percent: t.context_used_percent,
+            context_cached_pct: t.context_cached_pct,
+            context_cache_write_pct: t.context_cache_write_pct,
+            context_uncached_pct: t.context_uncached_pct,
+            context_reasoning_pct: t.context_reasoning_pct,
+            context_output_pct: t.context_output_pct,
+            context_other_pct: t.context_other_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSubagentSummary {
+    pub id: String,
+    pub title: String,
+    pub driver: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub child_thread_id: Option<String>,
+    pub progress: Option<String>,
+    pub result: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<SubagentSummary> for FfiSubagentSummary {
+    fn from(s: SubagentSummary) -> Self {
+        Self {
+            id: s.id,
+            title: s.title,
+            driver: s.driver,
+            model: s.model,
+            status: s.status,
+            child_thread_id: s.child_thread_id,
+            progress: s.progress,
+            result: s.result,
+            started_at: s.started_at,
+            completed_at: s.completed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCheckpointTurn {
+    pub turn_count: u64,
+    pub run_id: String,
+    pub prompt_preview: Option<String>,
+}
+
+impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
+    fn from(value: CheckpointTurnSummary) -> Self {
+        Self {
+            turn_count: value.turn_count,
+            run_id: value.run_id,
+            prompt_preview: value.prompt_preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiScrollAnchor {
+    pub anchor_item_id: Option<String>,
+    pub pinned_to_bottom: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiQueuedRunSummary {
+    pub run_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub fresh_context: bool,
+    pub queue_held: bool,
+    pub editable: bool,
+    pub created_at: Option<String>,
+}
+
+impl From<QueuedRunSummary> for FfiQueuedRunSummary {
+    fn from(q: QueuedRunSummary) -> Self {
+        Self {
+            run_id: q.run_id,
+            message_id: q.message_id,
+            text: q.text,
+            fresh_context: q.fresh_context,
+            queue_held: q.queue_held,
+            editable: q.editable,
+            created_at: q.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiThreadDetailViewModel {
     pub visit_id: u64,
     pub thread_id: String,
@@ -337,11 +701,19 @@ pub struct FfiThreadDetailViewModel {
     pub sequence: Option<u64>,
     pub active_run_id: Option<String>,
     pub active_run_status: Option<String>,
+    pub provider_instance_id: Option<String>,
     pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
     pub runtime_mode: Option<String>,
     pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
     pub rows: Vec<FfiTranscriptRow>,
     pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
+    pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -356,13 +728,118 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             sequence: vm.sequence,
             active_run_id: vm.active_run_id,
             active_run_status: vm.active_run_status,
+            provider_instance_id: vm.provider_instance_id,
             model_label: vm.model_label,
+            model_selection: vm.model_selection.map(Into::into),
             runtime_mode: vm.runtime_mode,
             interaction_mode: vm.interaction_mode,
+            branch: vm.branch,
+            worktree_path: vm.worktree_path,
+            latest_run_output_chars: vm.latest_run_output_chars,
+            telemetry: vm.telemetry.into(),
             rows: vm.rows.into_iter().map(Into::into).collect(),
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: vm.subagents.into_iter().map(Into::into).collect(),
+            queued_runs: vm.queued_runs.into_iter().map(Into::into).collect(),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiThreadMetadata {
+    pub title: String,
+    pub status: FfiSyncStatus,
+    pub sequence: Option<u64>,
+    pub active_run_id: Option<String>,
+    pub active_run_status: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub model_label: Option<String>,
+    pub model_selection: Option<FfiThreadModelSelection>,
+    pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub latest_run_output_chars: u64,
+    pub telemetry: FfiTurnTelemetry,
+    pub pending_requests: Vec<FfiPendingRequestCard>,
+    pub subagents: Vec<FfiSubagentSummary>,
+    pub queued_runs: Vec<FfiQueuedRunSummary>,
+    pub has_more_history: bool,
+    pub history_cursor: Option<String>,
+}
+
+impl From<ThreadMetadata> for FfiThreadMetadata {
+    fn from(meta: ThreadMetadata) -> Self {
+        Self {
+            title: meta.title,
+            status: meta.status.into(),
+            sequence: meta.sequence,
+            active_run_id: meta.active_run_id,
+            active_run_status: meta.active_run_status,
+            provider_instance_id: meta.provider_instance_id,
+            model_label: meta.model_label,
+            model_selection: meta.model_selection.map(Into::into),
+            runtime_mode: meta.runtime_mode,
+            interaction_mode: meta.interaction_mode,
+            branch: meta.branch,
+            worktree_path: meta.worktree_path,
+            latest_run_output_chars: meta.latest_run_output_chars,
+            telemetry: meta.telemetry.into(),
+            pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
+            subagents: meta.subagents.into_iter().map(Into::into).collect(),
+            queued_runs: meta.queued_runs.into_iter().map(Into::into).collect(),
+            has_more_history: meta.has_more_history,
+            history_cursor: meta.history_cursor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTranscriptRowTextAppend {
+    pub position: u64,
+    pub item_id: String,
+    pub text_append: Option<String>,
+    pub detail_append: Option<String>,
+    pub status: Option<String>,
+    pub streaming: bool,
+    pub updated_at: Option<String>,
+}
+
+impl From<TranscriptRowTextAppend> for FfiTranscriptRowTextAppend {
+    fn from(append: TranscriptRowTextAppend) -> Self {
+        Self {
+            position: append.position as u64,
+            item_id: append.item_id,
+            text_append: append.text_append,
+            detail_append: append.detail_append,
+            status: append.status,
+            streaming: append.streaming,
+            updated_at: append.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiThreadDelta {
+    pub visit_id: u64,
+    pub thread_id: String,
+    pub metadata: Option<FfiThreadMetadata>,
+    pub removed_item_ids: Vec<String>,
+    pub upserts: Vec<FfiTranscriptRow>,
+    pub text_appends: Vec<FfiTranscriptRowTextAppend>,
+}
+
+impl From<ThreadDelta> for FfiThreadDelta {
+    fn from(delta: ThreadDelta) -> Self {
+        Self {
+            visit_id: delta.visit_id,
+            thread_id: delta.thread_id,
+            metadata: delta.metadata.map(Into::into),
+            removed_item_ids: delta.removed_item_ids,
+            upserts: delta.upserts.into_iter().map(Into::into).collect(),
+            text_appends: delta.text_appends.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -414,12 +891,15 @@ pub trait ClientObserver: Send + Sync {
     );
     fn on_sidebar_updated(&self, view: FfiSidebarViewModel);
     fn on_thread_updated(&self, view: FfiThreadDetailViewModel);
+    fn on_thread_delta(&self, delta: FfiThreadDelta);
     fn on_config_updated(
         &self,
         providers: Vec<FfiProviderEntry>,
         quota_accounts: Vec<FfiQuotaAccount>,
     );
+    fn on_session_permissions_updated(&self, permissions: Vec<String>);
     fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry);
+    fn on_attention_events(&self, events: Vec<FfiAttentionEvent>);
 }
 
 struct ActiveSession {
@@ -427,6 +907,7 @@ struct ActiveSession {
     instance: Arc<()>,
     environment_id: String,
     handle: SupervisorHandle,
+    auth: Option<AuthClient>,
     observer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -442,6 +923,35 @@ struct DraftDispatch {
 
 #[derive(uniffi::Object)]
 pub struct PreparedMessage(Mutex<Option<DraftDispatch>>);
+
+struct RichDraftDispatch {
+    environment_id: String,
+    thread_id: String,
+    text: String,
+    revision: Option<DraftRevision>,
+    cache: Arc<Mutex<CacheStore>>,
+}
+
+impl RichDraftDispatch {
+    fn clear_draft(self) -> bool {
+        match self.revision {
+            Some(revision) => self
+                .cache
+                .lock()
+                .ok()
+                .and_then(|mut cache| {
+                    cache
+                        .clear_sent_draft(&self.environment_id, &self.thread_id, &self.text, revision)
+                        .ok()
+                })
+                .unwrap_or(false),
+            None => true,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PreparedRichMessage(BoundOperation<RichDraftDispatch>);
 
 struct SessionTicket<T> {
     origin: Arc<()>,
@@ -485,12 +995,26 @@ impl PreparedThreadOpen {
 #[derive(uniffi::Object)]
 pub struct PreparedProposalRead(BoundOperation<Value>);
 
+#[uniffi::export(callback_interface)]
+pub trait StreamEventCallback: Send + Sync {
+    fn on_event_json(&self, event_json: String);
+    fn on_closed(&self, reason: Option<String>);
+}
+
+enum StreamSlot {
+    Pending,
+    Active(tokio::sync::oneshot::Sender<()>),
+    Cancelled,
+}
+
 #[derive(uniffi::Object)]
 pub struct T3ClientCore {
     runtime: tokio::runtime::Runtime,
     cache: Arc<Mutex<CacheStore>>,
     render_cache: Mutex<RenderCache>,
     session: Mutex<Option<ActiveSession>>,
+    streams: Arc<Mutex<std::collections::HashMap<u64, StreamSlot>>>,
+    next_stream_id: std::sync::atomic::AtomicU64,
 }
 
 #[uniffi::export]
@@ -538,6 +1062,37 @@ impl T3ClientCore {
         Ok(guard.load_draft(&environment_id, &thread_id)?.map(|d| d.text))
     }
 
+    pub fn save_thread_scroll_anchor(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        anchor_item_id: Option<String>,
+        pinned_to_bottom: bool,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.cache.lock().map_err(lock_err)?;
+        guard.save_scroll_anchor(
+            &environment_id,
+            &thread_id,
+            anchor_item_id.as_deref(),
+            pinned_to_bottom,
+        )?;
+        Ok(())
+    }
+
+    pub fn load_thread_scroll_anchor(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<Option<FfiScrollAnchor>, CoreError> {
+        let guard = self.cache.lock().map_err(lock_err)?;
+        Ok(guard
+            .load_scroll_anchor(&environment_id, &thread_id)?
+            .map(|a| FfiScrollAnchor {
+                anchor_item_id: a.anchor_item_id,
+                pinned_to_bottom: a.pinned_to_bottom,
+            }))
+    }
+
     pub fn inspect_server(
         &self,
         url: String,
@@ -579,6 +1134,7 @@ impl T3ClientCore {
             .load_shell(&environment_id)?
             .map(|entry| entry.snapshot);
 
+        let auth = AuthClient::new(url.clone(), cf_access.clone()).ok();
         let creds = SessionCredentials {
             url,
             expected_environment_id: environment_id.clone(),
@@ -589,106 +1145,40 @@ impl T3ClientCore {
         };
 
         let _guard = self.runtime.enter();
-        let (handle, mut ev_rx) = spawn_supervisor(creds, cached_shell);
+        let (handle, ev_rx) = spawn_supervisor(creds, cached_shell);
         let shutdown = handle.shutdown_signal();
         let cache = Arc::clone(&self.cache);
         let env_for_task = environment_id.clone();
         let observer: Arc<dyn ClientObserver> = Arc::from(observer);
 
-        // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
-        // so Swift can safely call back into T3ClientCore from inside any observer callback
-        // without triggering `block_on` re-entrancy panics or starving network I/O workers.
-        let observer_thread = std::thread::Builder::new()
-            .name("t3-observer".to_string())
-            .spawn(move || {
-                let can_persist = || !*shutdown.borrow();
-                let mut last_server_version = String::new();
-                while let Some(ev) = ev_rx.blocking_recv() {
-                    match ev {
-                        SupervisorEvent::ConnectionChanged(state) => {
-                            if let ConnectionState::Live {
-                                ref server_version, ..
-                            } = state
-                            {
-                                last_server_version = server_version.clone();
-                            }
-                            observer.on_connection_changed(state.into());
-                        }
-                        SupervisorEvent::TokenRenewed {
-                            access_token,
-                            expires_at_epoch_secs,
-                        } => {
-                            observer.on_token_renewed(
-                                env_for_task.clone(),
-                                access_token,
-                                expires_at_epoch_secs,
-                            );
-                        }
-                        SupervisorEvent::ShellUpdated { view, snapshot } => {
-                            if let Some(snap) = snapshot
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_shell(
-                                    &env_for_task,
-                                    &snap,
-                                    &last_server_version,
-                                    None,
-                                );
-                            }
-                            observer.on_sidebar_updated(view.into());
-                        }
-                        SupervisorEvent::ThreadUpdated {
-                            thread_id,
-                            view,
-                            persist,
-                        } => {
-                            if let Some(seed) = persist
-                                && let Ok(mut guard) = cache.lock()
-                                && can_persist()
-                            {
-                                let _ = guard.save_thread(
-                                    &env_for_task,
-                                    &thread_id,
-                                    seed.sequence,
-                                    &seed.projection,
-                                    seed.has_more_history,
-                                    seed.history_cursor.as_deref(),
-                                    seed.latest_local_turn_ordinal,
-                                );
-                            }
-                            observer.on_thread_updated(view.into());
-                        }
-                        SupervisorEvent::ConfigUpdated {
-                            providers,
-                            quota_accounts,
-                        } => {
-                            observer.on_config_updated(
-                                providers.into_iter().map(Into::into).collect(),
-                                quota_accounts.into_iter().map(Into::into).collect(),
-                            );
-                        }
-                        SupervisorEvent::TelemetryUpdated(telemetry) => {
-                            observer.on_telemetry_updated(telemetry.into());
-                        }
-                    }
-                }
-            })
-            .map_err(|e| CoreError::Internal {
-                message: format!("failed to spawn observer thread: {e}"),
-            })?;
+        let (observer_thread, _cache_writer) = spawn_observer_delivery(
+            self.runtime.handle(),
+            cache,
+            env_for_task,
+            ev_rx,
+            shutdown,
+            observer,
+        )?;
 
         let mut sess = self.session.lock().map_err(lock_err)?;
         *sess = Some(ActiveSession {
             instance: Arc::new(()),
             environment_id,
             handle,
+            auth,
             observer_thread: Some(observer_thread),
         });
         Ok(())
     }
 
     pub fn disconnect(&self) {
+        if let Ok(mut streams) = self.streams.lock() {
+            for (_, slot) in streams.drain() {
+                if let StreamSlot::Active(cancel_tx) = slot {
+                    let _ = cancel_tx.send(());
+                }
+            }
+        }
         if let Ok(mut session) = self.session.lock()
             && let Some(active) = session.take()
         {
@@ -764,6 +1254,19 @@ impl T3ClientCore {
         Ok(())
     }
 
+    pub fn load_older_thread_history(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        cursor: String,
+        secondary: bool,
+    ) -> Result<bool, CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        Ok(self
+            .runtime
+            .block_on(handle.load_older_history(thread_id, cursor, secondary))?)
+    }
+
     pub fn prepare_message(
         &self,
         environment_id: String,
@@ -828,6 +1331,55 @@ impl T3ClientCore {
         self.prepare_thread_action(&environment_id, payload)
     }
 
+    /// Answers a pending approval request by `(thread_id, request_id)` without requiring the thread to be open (#269).
+    pub fn answer_pending_request(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        decision: String,
+        feedback: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let cmd = RespondRuntimeRequestCommand::approval(thread_id, request_id, decision, feedback);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn prepare_user_input_response(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+        answers_json: String,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let answers: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&answers_json)
+                .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        validate_user_input_answers(&answers)?;
+        let cmd = RespondRuntimeRequestCommand::user_input(thread_id, request_id, answers);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.prepare_thread_action(&environment_id, payload)
+    }
+
+    pub fn prepare_user_input_dismiss(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        request_id: String,
+    ) -> Result<Arc<PreparedThreadAction>, CoreError> {
+        let cmd = DismissUserInputCommand::new(thread_id, request_id);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        self.prepare_thread_action(&environment_id, payload)
+    }
+
     pub fn prepare_thread_edit(
         &self,
         environment_id: String,
@@ -873,8 +1425,86 @@ impl T3ClientCore {
         let handle = self.active_handle()?;
         let payload = match until_iso {
             Some(until) => thread_snooze_command(&thread_id, &until),
-            None => thread_simple_command("thread.unsnooze", &thread_id),
+            None => thread_unsnooze_command(&thread_id),
         };
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn cancel_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_cancel_command(&thread_id, &run_id);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn edit_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+        text: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_edit_command(&thread_id, &run_id, &text);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn reorder_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+        before_run_id: Option<String>,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_reorder_command(&thread_id, &run_id, before_run_id.as_deref());
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn start_queued_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_run_start_command(&thread_id, &run_id);
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn promote_queued_run_to_steer(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        queued_run_id: String,
+        target_run_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queued_message_promote_to_steer_command(
+            &thread_id,
+            &queued_run_id,
+            &target_run_id,
+        );
+        self.runtime.block_on(handle.dispatch_command(payload))?;
+        Ok(())
+    }
+
+    pub fn resume_thread_queue(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<(), CoreError> {
+        let (_, handle) = self.bound_handle(&environment_id)?;
+        let payload = queue_resume_command(&thread_id);
         self.runtime.block_on(handle.dispatch_command(payload))?;
         Ok(())
     }
@@ -931,21 +1561,19 @@ impl T3ClientCore {
         Ok(thread_id.to_string())
     }
 
-    pub fn set_thread_runtime_mode(
-        &self,
-        thread_id: String,
-        runtime_mode: String,
-    ) -> Result<(), CoreError> {
-        let handle = self.active_handle()?;
-        let payload = thread_runtime_mode_command(&thread_id, &runtime_mode);
-        self.runtime.block_on(handle.dispatch_command(payload))?;
-        Ok(())
-    }
-
     pub fn get_full_thread_diff(
         &self,
         environment_id: String,
         thread_id: String,
+    ) -> Result<Option<FfiParsedDiff>, CoreError> {
+        self.get_full_thread_diff_with_options(environment_id, thread_id, false)
+    }
+
+    pub fn get_full_thread_diff_with_options(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        ignore_whitespace: bool,
     ) -> Result<Option<FfiParsedDiff>, CoreError> {
         let (active_env, handle) = self.active_env_and_handle()?;
         if active_env != environment_id {
@@ -954,11 +1582,452 @@ impl T3ClientCore {
         let Some(to_turn_count) = self.runtime.block_on(handle.diff_turn_count_for(&thread_id)) else {
             return Ok(None);
         };
-        let payload = get_full_thread_diff_payload(&thread_id, to_turn_count);
+        let payload = get_full_thread_diff_payload_with_options(
+            &thread_id,
+            to_turn_count,
+            ignore_whitespace,
+        );
         let res = self
             .runtime
             .block_on(handle.call_rpc(methods::GET_FULL_THREAD_DIFF, payload))?;
         checkpoint_diff::parse(&res).map(Some)
+    }
+
+    pub fn list_checkpoint_turns(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Vec<FfiCheckpointTurn> {
+        let Ok((active_env, handle)) = self.active_env_and_handle() else {
+            return Vec::new();
+        };
+        if active_env != environment_id {
+            return Vec::new();
+        }
+        self.runtime
+            .block_on(handle.checkpoint_turns_for(&thread_id))
+            .into_iter()
+            .map(FfiCheckpointTurn::from)
+            .collect()
+    }
+
+    pub fn get_turn_diff(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        from_turn_count: u64,
+        to_turn_count: u64,
+        ignore_whitespace: bool,
+    ) -> Result<Option<FfiParsedDiff>, CoreError> {
+        if to_turn_count < from_turn_count {
+            return Err(CoreError::InvalidArgument {
+                message: "toTurnCount must be >= fromTurnCount".into(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Ok(None);
+        }
+        let payload = get_turn_diff_payload(
+            &thread_id,
+            from_turn_count,
+            to_turn_count,
+            ignore_whitespace,
+        );
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::GET_TURN_DIFF, payload))?;
+        checkpoint_diff::parse(&res).map(Some)
+    }
+
+    pub fn upload_chat_attachment(
+        &self,
+        environment_id: String,
+        attachment_type: String,
+        name: String,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        if attachment_type != "image" && attachment_type != "file" {
+            return Err(CoreError::InvalidArgument {
+                message: "attachment_type must be 'image' or 'file'".into(),
+            });
+        }
+        if data.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "attachment data must not be empty".into(),
+            });
+        }
+        let (active_env, handle, auth) = {
+            let guard = self.session.lock().map_err(lock_err)?;
+            let sess = guard.as_ref().ok_or(CoreError::NotConnected)?;
+            let auth = sess.auth.clone().ok_or_else(|| CoreError::Auth {
+                message: "invalid server url for attachment upload".into(),
+            })?;
+            (sess.environment_id.clone(), sess.handle.clone(), auth)
+        };
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let size_bytes = data.len();
+        let create_payload = serde_json::json!({
+            "type": attachment_type,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+        });
+        let created = self
+            .runtime
+            .block_on(handle.call_rpc("attachments.createUploadUrl", create_payload))?;
+        let attachment_id = created
+            .get("attachmentId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Sync {
+                message: "attachments.createUploadUrl response missing attachmentId".into(),
+            })?
+            .to_string();
+        let relative_url = created
+            .get("relativeUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Sync {
+                message: "attachments.createUploadUrl response missing relativeUrl".into(),
+            })?
+            .to_string();
+        self.runtime
+            .block_on(auth.upload_attachment(&relative_url, &mime_type, data))?;
+        let record = serde_json::json!({
+            "type": attachment_type,
+            "id": attachment_id,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+        });
+        Ok(record.to_string())
+    }
+
+    pub fn get_server_settings_json(&self, environment_id: String) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let res = self
+            .runtime
+            .block_on(handle.call_rpc(methods::SERVER_GET_SETTINGS, serde_json::json!({})))?;
+        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+    }
+
+    pub fn update_server_settings_json(
+        &self,
+        environment_id: String,
+        patch_json: String,
+    ) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let patch: serde_json::Value = serde_json::from_str(&patch_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        t3_wire::validate_server_settings_patch(&patch)
+            .map_err(|message| CoreError::InvalidArgument { message })?;
+        let res = self.runtime.block_on(handle.call_rpc(
+            methods::SERVER_UPDATE_SETTINGS,
+            serde_json::json!({ "patch": patch }),
+        ))?;
+        serde_json::to_string(&res).map_err(|e| CoreError::Internal { message: e.to_string() })
+    }
+
+    pub fn refresh_server_providers(&self, environment_id: String) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::SERVER_REFRESH_PROVIDERS, serde_json::json!({})))?;
+        Ok(())
+    }
+
+    pub fn call_rpc_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+    ) -> Result<String, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        self.runtime
+            .block_on(handle.call_rpc_json(&method, &payload_json))
+            .map_err(|err| match err {
+                SyncError::Json(e) => CoreError::InvalidArgument {
+                    message: e.to_string(),
+                },
+                other => other.into(),
+            })
+    }
+
+    pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {
+        FfiParsedDiff::from(t3_render::parse_unified_diff(&raw_diff))
+    }
+
+    pub fn rename_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        title: String,
+    ) -> Result<(), CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Thread title cannot be empty".to_string(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = t3_wire::thread_rename_command(&thread_id, trimmed);
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    pub fn delete_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = t3_wire::thread_delete_command(&thread_id);
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    pub fn prepare_rich_message(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        text: String,
+    ) -> Result<Arc<PreparedRichMessage>, CoreError> {
+        let (origin, handle) = self.bound_handle(&environment_id)?;
+        let revision = if text.is_empty() {
+            None
+        } else {
+            let rev = self
+                .cache
+                .lock()
+                .map_err(lock_err)?
+                .draft_revision(&environment_id, &thread_id, &text)?
+                .ok_or_else(|| CoreError::InvalidArgument {
+                    message: "The saved draft changed. Reopen the thread before sending.".into(),
+                })?;
+            Some(rev)
+        };
+        let dispatch = RichDraftDispatch {
+            environment_id,
+            thread_id,
+            text,
+            revision,
+            cache: self.cache.clone(),
+        };
+        Ok(Arc::new(PreparedRichMessage(SessionTicket {
+            origin,
+            payload: Mutex::new(Some((handle, dispatch))),
+        })))
+    }
+
+    /// Dispatches a prepared rich message and clears its saved draft transactionally via
+    /// `clear_sent_draft`. Returns `false` after server ACK if the saved draft had to be kept.
+    pub fn dispatch_prepared_rich_message(
+        &self,
+        prepared: Arc<PreparedRichMessage>,
+        message_id: String,
+        attachments_json: String,
+        dispatch_mode: String,
+        target_run_id: Option<String>,
+    ) -> Result<bool, CoreError> {
+        let (handle, send) = self.claim(&prepared.0)?;
+        let attachments: Vec<serde_json::Value> = serde_json::from_str(&attachments_json)
+            .map_err(|e| CoreError::InvalidArgument { message: e.to_string() })?;
+        let mode = match dispatch_mode.as_str() {
+            "queue_after_active" => t3_wire::DispatchMode::QueueAfterActive,
+            "steer_active" => {
+                let run_id = target_run_id.ok_or_else(|| CoreError::InvalidArgument {
+                    message: "steer_active requires target_run_id".to_string(),
+                })?;
+                t3_wire::DispatchMode::SteerActive { target_run_id: run_id }
+            }
+            _ => t3_wire::DispatchMode::StartImmediately,
+        };
+        let cmd = t3_wire::DispatchMessageCommand::with_details(
+            send.thread_id.clone(),
+            message_id,
+            send.text.clone(),
+            attachments,
+            mode,
+        );
+        let payload = serde_json::to_value(cmd)
+            .map_err(|e| CoreError::Internal { message: e.to_string() })?;
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
+        Ok(send.clear_draft())
+    }
+
+    pub fn reserve_stream_id(&self) -> Result<u64, CoreError> {
+        let stream_id = self
+            .next_stream_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let mut guard = self.streams.lock().map_err(lock_err)?;
+        guard.insert(stream_id, StreamSlot::Pending);
+        Ok(stream_id)
+    }
+
+    pub fn open_stream_with_id_json(
+        &self,
+        stream_id: u64,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<(), CoreError> {
+        {
+            let guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {}
+                Some(StreamSlot::Cancelled) | None => {
+                    drop(guard);
+                    if let Ok(mut g) = self.streams.lock() {
+                        g.remove(&stream_id);
+                    }
+                    return Ok(());
+                }
+                Some(StreamSlot::Active(_)) => {
+                    return Err(CoreError::InvalidArgument {
+                        message: "Stream ID is already active".to_string(),
+                    });
+                }
+            }
+        }
+        let (active_env, handle) = match self.active_env_and_handle() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err);
+            }
+        };
+        if active_env != environment_id {
+            if let Ok(mut g) = self.streams.lock() {
+                g.remove(&stream_id);
+            }
+            return Err(CoreError::NotConnected);
+        }
+        let payload: serde_json::Value = match serde_json::from_str(&payload_json) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(CoreError::InvalidArgument { message: e.to_string() });
+            }
+        };
+        let mut stream = match self.runtime.block_on(handle.open_stream(&method, payload)) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err.into());
+            }
+        };
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled_during_open = {
+            let mut guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Active(cancel_tx));
+                    false
+                }
+                _ => {
+                    guard.remove(&stream_id);
+                    true
+                }
+            }
+        };
+        if cancelled_during_open {
+            self.runtime.block_on(stream.interrupt());
+            return Ok(());
+        }
+        let streams = Arc::clone(&self.streams);
+        self.runtime.spawn(async move {
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        stream.interrupt().await;
+                        break None;
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(Ok(raw)) => {
+                                callback.on_event_json(raw.get().to_string());
+                            }
+                            Some(Err(err)) => {
+                                break Some(err.to_string());
+                            }
+                            None => {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            if let Ok(mut guard) = streams.lock() {
+                guard.remove(&stream_id);
+            }
+            callback.on_closed(reason);
+        });
+        Ok(())
+    }
+
+    pub fn open_stream_json(
+        &self,
+        environment_id: String,
+        method: String,
+        payload_json: String,
+        callback: Box<dyn StreamEventCallback>,
+    ) -> Result<u64, CoreError> {
+        let stream_id = self.reserve_stream_id()?;
+        self.open_stream_with_id_json(stream_id, environment_id, method, payload_json, callback)?;
+        Ok(stream_id)
+    }
+
+    pub fn close_stream(&self, stream_id: u64) {
+        if let Ok(mut guard) = self.streams.lock() {
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Cancelled);
+                }
+                Some(StreamSlot::Active(_)) => {
+                    if let Some(StreamSlot::Active(cancel_tx)) = guard.remove(&stream_id) {
+                        let _ = cancel_tx.send(());
+                    }
+                }
+                Some(StreamSlot::Cancelled) | None => {}
+            }
+        }
     }
 
     pub fn prepare_proposal_read(
@@ -1050,6 +2119,8 @@ impl T3ClientCore {
             cache: Arc::new(Mutex::new(cache)),
             render_cache: Mutex::new(RenderCache::default()),
             session: Mutex::new(None),
+            streams: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            next_stream_id: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -1126,6 +2197,313 @@ impl T3ClientCore {
 
 }
 
+const MAX_PENDING_THREAD_SNAPSHOTS: usize = 64;
+
+#[derive(Default)]
+struct PendingCacheWrites {
+    shell: Option<(t3_wire::ShellSnapshot, String)>,
+    threads: std::collections::HashMap<String, (u64, CachedThreadSeed)>,
+    next_order: u64,
+    closed: bool,
+}
+
+enum CacheWriteItem {
+    Shell(t3_wire::ShellSnapshot, String),
+    Thread(String, CachedThreadSeed),
+}
+
+struct CacheWriteQueue {
+    pending: Mutex<PendingCacheWrites>,
+    notify: tokio::sync::Notify,
+}
+
+impl CacheWriteQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: Mutex::new(PendingCacheWrites::default()),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn enqueue_shell(&self, snapshot: t3_wire::ShellSnapshot, server_version: String) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            pending.shell = Some((snapshot, server_version));
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn enqueue_thread(&self, thread_id: String, seed: CachedThreadSeed) {
+        if let Ok(mut pending) = self.pending.lock()
+            && !pending.closed
+        {
+            if !pending.threads.contains_key(&thread_id)
+                && pending.threads.len() >= MAX_PENDING_THREAD_SNAPSHOTS
+            {
+                if let Some(oldest_id) = pending
+                    .threads
+                    .iter()
+                    .min_by_key(|(_, (order, _))| *order)
+                    .map(|(id, _)| id.clone())
+                {
+                    pending.threads.remove(&oldest_id);
+                }
+            }
+            pending.next_order = pending.next_order.wrapping_add(1);
+            let order = pending.next_order;
+            pending.threads.insert(thread_id, (order, seed));
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.closed = true;
+            drop(pending);
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_next(&self) -> (Option<CacheWriteItem>, bool) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return (None, true);
+        };
+        if let Some((snap, version)) = pending.shell.take() {
+            return (Some(CacheWriteItem::Shell(snap, version)), pending.closed);
+        }
+        // Pop the oldest pending thread snapshot one at a time so recency order in SQLite
+        // matches enqueue order and at most one snapshot is held outside the bounded queue.
+        if let Some(oldest_id) = pending
+            .threads
+            .iter()
+            .min_by_key(|(_, (order, _))| *order)
+            .map(|(id, _)| id.clone())
+        {
+            let closed = pending.closed;
+            if let Some((_, seed)) = pending.threads.remove(&oldest_id) {
+                return (Some(CacheWriteItem::Thread(oldest_id, seed)), closed);
+            }
+        }
+        (None, pending.closed)
+    }
+}
+
+fn spawn_cache_writer(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_cache_writer_with(
+        runtime,
+        cache,
+        environment_id,
+        queue,
+        shutdown,
+        |snap| serde_json::to_string(snap),
+        |projection| serde_json::to_string(projection),
+    )
+}
+
+fn spawn_cache_writer_with<FS, FT>(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    queue: Arc<CacheWriteQueue>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    serialize_shell: FS,
+    serialize_thread: FT,
+) -> tokio::task::JoinHandle<()>
+where
+    FS: Fn(&t3_wire::ShellSnapshot) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+    FT: Fn(&t3_wire::ThreadProjection) -> Result<String, serde_json::Error> + Send + Sync + 'static,
+{
+    let serialize_shell = Arc::new(serialize_shell);
+    let serialize_thread = Arc::new(serialize_thread);
+    runtime.spawn(async move {
+        loop {
+            let (next_item, closed) = queue.take_next();
+            let Some(item) = next_item else {
+                if closed || *shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|done| *done) => break,
+                    _ = queue.notify.notified() => continue,
+                }
+            };
+            if *shutdown.borrow() {
+                break;
+            }
+            let cache = Arc::clone(&cache);
+            let env = environment_id.clone();
+            let check_shutdown = shutdown.clone();
+            let serialize_shell = Arc::clone(&serialize_shell);
+            let serialize_thread = Arc::clone(&serialize_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                // Serialize snapshot JSON outside the cache mutex so save_draft/load_draft
+                // never contend with transcript or sidebar serialization.
+                match item {
+                    CacheWriteItem::Shell(snap, server_version) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_shell(&snap)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_shell_json(
+                                &env,
+                                snap.snapshot_sequence,
+                                &server_version,
+                                None,
+                                &payload_json,
+                            );
+                        }
+                    }
+                    CacheWriteItem::Thread(thread_id, seed) => {
+                        if !*check_shutdown.borrow()
+                            && let Ok(payload_json) = serialize_thread(&seed.projection)
+                            && !*check_shutdown.borrow()
+                            && let Ok(mut guard) = cache.lock()
+                            && !*check_shutdown.borrow()
+                        {
+                            let _ = guard.save_thread_json(
+                                &env,
+                                &thread_id,
+                                seed.sequence,
+                                &payload_json,
+                                seed.has_more_history,
+                                seed.history_cursor.as_deref(),
+                                seed.latest_local_turn_ordinal,
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    })
+}
+
+fn spawn_observer_delivery(
+    runtime: &tokio::runtime::Handle,
+    cache: Arc<Mutex<CacheStore>>,
+    environment_id: String,
+    mut ev_rx: tokio::sync::mpsc::Receiver<SupervisorEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observer: Arc<dyn ClientObserver>,
+) -> Result<(std::thread::JoinHandle<()>, tokio::task::JoinHandle<()>), CoreError> {
+    let persist_queue = CacheWriteQueue::new();
+    let writer_task = spawn_cache_writer(
+        runtime,
+        cache,
+        environment_id.clone(),
+        Arc::clone(&persist_queue),
+        shutdown.clone(),
+    );
+
+    // Deliver observer callbacks on a dedicated OS thread (NOT a Tokio worker thread)
+    // so Swift can safely call back into T3ClientCore from inside any observer callback
+    // without triggering `block_on` re-entrancy panics or starving network I/O workers.
+    let queue_for_observer = Arc::clone(&persist_queue);
+    let observer_thread = std::thread::Builder::new()
+        .name("t3-observer".to_string())
+        .spawn(move || {
+            let can_persist = || !*shutdown.borrow();
+            let mut last_server_version = String::new();
+            while let Some(ev) = ev_rx.blocking_recv() {
+                match ev {
+                    SupervisorEvent::ConnectionChanged(state) => {
+                        if let ConnectionState::Live {
+                            ref server_version, ..
+                        } = state
+                        {
+                            last_server_version = server_version.clone();
+                        }
+                        observer.on_connection_changed(state.into());
+                    }
+                    SupervisorEvent::TokenRenewed {
+                        access_token,
+                        expires_at_epoch_secs,
+                    } => {
+                        observer.on_token_renewed(
+                            environment_id.clone(),
+                            access_token,
+                            expires_at_epoch_secs,
+                        );
+                    }
+                    SupervisorEvent::ShellUpdated { view, snapshot } => {
+                        if let Some(snap) = snapshot
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_shell(snap, last_server_version.clone());
+                        }
+                        observer.on_sidebar_updated(view.into());
+                    }
+                    SupervisorEvent::ThreadUpdated {
+                        thread_id,
+                        view,
+                        persist,
+                    } => {
+                        if let Some(seed) = persist
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_thread(thread_id, seed);
+                        }
+                        observer.on_thread_updated(view.into());
+                    }
+                    SupervisorEvent::ThreadDelta {
+                        thread_id,
+                        delta,
+                        persist,
+                    } => {
+                        if let Some(seed) = persist
+                            && can_persist()
+                        {
+                            queue_for_observer.enqueue_thread(thread_id, seed);
+                        }
+                        if !delta.is_empty() {
+                            observer.on_thread_delta(delta.into());
+                        }
+                    }
+                    SupervisorEvent::ConfigUpdated {
+                        providers,
+                        quota_accounts,
+                    } => {
+                        observer.on_config_updated(
+                            providers.into_iter().map(Into::into).collect(),
+                            quota_accounts.into_iter().map(Into::into).collect(),
+                        );
+                    }
+                    SupervisorEvent::SessionPermissionsUpdated(permissions) => {
+                        observer.on_session_permissions_updated(permissions);
+                    }
+                    SupervisorEvent::TelemetryUpdated(telemetry) => {
+                        observer.on_telemetry_updated(telemetry.into());
+                    }
+                    SupervisorEvent::AttentionEvents(events) => {
+                        if !events.is_empty() {
+                            observer.on_attention_events(events.into_iter().map(Into::into).collect());
+                        }
+                    }
+                }
+            }
+            queue_for_observer.close();
+        })
+        .map_err(|e| {
+            persist_queue.close();
+            CoreError::Internal {
+                message: format!("failed to spawn observer thread: {e}"),
+            }
+        })?;
+    Ok((observer_thread, writer_task))
+}
+
 fn build_cf_access(
     url: &str,
     id: Option<String>,
@@ -1164,6 +2542,31 @@ fn now_millis() -> i64 {
 mod pairing_tests;
 #[cfg(test)]
 mod scope_tests;
+
+fn validate_user_input_answers(
+    answers: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<(), CoreError> {
+    for (question_id, value) in answers {
+        if question_id.trim().is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Question ID cannot be empty.".to_string(),
+            });
+        }
+        let valid = match value {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Array(items) => items.iter().all(serde_json::Value::is_string),
+            _ => false,
+        };
+        if !valid {
+            return Err(CoreError::InvalidArgument {
+                message: format!(
+                    "Answer for question '{question_id}' must be a string or an array of strings."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1252,8 +2655,11 @@ mod tests {
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
@@ -1303,8 +2709,11 @@ mod tests {
             fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
             fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
         }
 
         let core = T3ClientCore::new_in_memory().unwrap();
@@ -1337,5 +2746,417 @@ mod tests {
             Some("from-observer".to_string())
         );
         core.disconnect();
+    }
+
+    #[test]
+    fn user_input_answer_validation_accepts_typed_question_ids_and_rejects_bad_values() {
+        let mut valid = std::collections::BTreeMap::new();
+        valid.insert("region".to_string(), serde_json::json!("us-east-1"));
+        valid.insert("features".to_string(), serde_json::json!(["a", "b"]));
+        valid.insert("optional_multi".to_string(), serde_json::json!([]));
+        assert!(validate_user_input_answers(&valid).is_ok());
+
+        let empty = std::collections::BTreeMap::new();
+        assert!(validate_user_input_answers(&empty).is_ok());
+
+        let mut blank_id = std::collections::BTreeMap::new();
+        blank_id.insert("   ".to_string(), serde_json::json!("ok"));
+        assert!(matches!(
+            validate_user_input_answers(&blank_id),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+
+        let mut numeric = std::collections::BTreeMap::new();
+        numeric.insert("region".to_string(), serde_json::json!(42));
+        assert!(matches!(
+            validate_user_input_answers(&numeric),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+
+        let mut mixed_array = std::collections::BTreeMap::new();
+        mixed_array.insert("features".to_string(), serde_json::json!(["a", 1]));
+        assert!(matches!(
+            validate_user_input_answers(&mixed_array),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn disconnect_cancels_active_stream_handles() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        core.streams.lock().unwrap().insert(99, StreamSlot::Active(tx));
+        core.disconnect();
+        assert!(core.streams.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_ok());
+    }
+
+    fn test_shell_snapshot(seq: u64) -> t3_wire::ShellSnapshot {
+        t3_wire::ShellSnapshot {
+            schema_version: 1, snapshot_sequence: seq, projects: vec![],
+            threads: vec![], archived_threads: vec![], older_settled: None,
+        }
+    }
+
+    fn test_thread_seed(id: &str, seq: u64) -> CachedThreadSeed {
+        CachedThreadSeed {
+            sequence: seq,
+            projection: serde_json::from_value(serde_json::json!({
+                "thread": { "id": id, "seq": seq },
+                "updatedAt": "2026-12-17T00:00:00Z"
+            })).unwrap(),
+            has_more_history: false, history_cursor: None, latest_local_turn_ordinal: Some(seq as i64),
+        }
+    }
+
+    #[test]
+    fn observer_delivers_updates_without_waiting_for_cache_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RecordingObserver(mpsc::Sender<u64>, mpsc::Sender<u64>);
+        impl ClientObserver for RecordingObserver {
+            fn on_connection_changed(&self, _: FfiConnectionState) {}
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, view: FfiSidebarViewModel) { let _ = self.0.send(view.generation); }
+            fn on_thread_updated(&self, view: FfiThreadDetailViewModel) { let _ = self.1.send(view.visit_id); }
+            fn on_thread_delta(&self, _: FfiThreadDelta) {}
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (sidebar_tx, sidebar_rx) = mpsc::channel();
+        let (thread_tx, thread_rx) = mpsc::channel();
+        let observer: Arc<dyn ClientObserver> = Arc::new(RecordingObserver(sidebar_tx, thread_tx));
+        let (observer_thread, writer_task) = spawn_observer_delivery(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-1".into(), ev_rx, shutdown_rx, observer,
+        ).unwrap();
+
+        // Hold the cache mutex to prove delivery does not wait for SQLite writes.
+        let cache_guard = core.cache.lock().unwrap();
+        let sidebar_view = SidebarViewModel {
+            status: SyncStatus::Live, snapshot_sequence: Some(7), generation: 42,
+            projects: vec![], threads: vec![],
+            hud: HudSummary { active_run_count: 0, pending_approval_count: 0, pending_input_count: 0, unread_thread_count: 0 },
+        };
+        let thread_view = ThreadDetailViewModel {
+            visit_id: 99, thread_id: "t-1".into(), title: "T1".into(), status: SyncStatus::Live,
+            sequence: Some(11), active_run_id: None, active_run_status: None,
+            provider_instance_id: None, model_label: None, model_selection: None,
+            runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
+            latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
+            rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
+            has_more_history: false, history_cursor: None,
+        };
+        ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
+            environment_id: "env-1".into(), server_version: "1.2.3".into(),
+        })).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ShellUpdated {
+            view: sidebar_view, snapshot: Some(test_shell_snapshot(7)),
+        }).unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ThreadUpdated {
+            thread_id: "t-1".into(), view: thread_view, persist: Some(test_thread_seed("t-1", 11)),
+        }).unwrap();
+
+        let delivered_sidebar = sidebar_rx.recv_timeout(Duration::from_millis(500));
+        let delivered_thread = thread_rx.recv_timeout(Duration::from_millis(500));
+        drop(cache_guard);
+        drop(ev_tx);
+        observer_thread.join().unwrap();
+        core.runtime.block_on(writer_task).unwrap();
+
+        assert_eq!(delivered_sidebar.expect("sidebar update was blocked by cache write"), 42);
+        assert_eq!(delivered_thread.expect("thread update was blocked by cache write"), 99);
+        let mut cache = core.cache.lock().unwrap();
+        let saved_shell = cache.load_shell("env-1").unwrap().expect("shell persisted");
+        assert_eq!((saved_shell.snapshot.snapshot_sequence, saved_shell.server_version.as_str()), (7, "1.2.3"));
+        let saved_thread = cache.load_thread("env-1", "t-1").unwrap().expect("thread persisted");
+        assert_eq!((saved_thread.snapshot_sequence, saved_thread.latest_local_turn_ordinal), (11, Some(11)));
+    }
+
+    #[test]
+    fn cache_writer_coalesces_pending_writes_and_stops_on_shutdown() {
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let queue = CacheWriteQueue::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let cache_guard = core.cache.lock().unwrap();
+        let writer_task = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-c".into(), Arc::clone(&queue), shutdown_rx,
+        );
+        // Queue older then newer snapshots while SQLite is busy; newer must win.
+        queue.enqueue_shell(test_shell_snapshot(1), "1.0.0".into());
+        queue.enqueue_shell(test_shell_snapshot(2), "2.0.0".into());
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 10));
+        queue.enqueue_thread("t-c".into(), test_thread_seed("t-c", 20));
+        queue.close();
+        drop(cache_guard);
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        let shell = cache.load_shell("env-c").unwrap().unwrap();
+        assert_eq!((shell.snapshot.snapshot_sequence, shell.server_version.as_str()), (2, "2.0.0"));
+        assert_eq!(cache.load_thread("env-c", "t-c").unwrap().unwrap().snapshot_sequence, 20);
+        drop(cache);
+
+        // Shutdown must prevent persisting queued writes and terminate the writer promptly.
+        let queue2 = CacheWriteQueue::new();
+        let cache_guard2 = core.cache.lock().unwrap();
+        let writer_task2 = spawn_cache_writer(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-stopped".into(), Arc::clone(&queue2), shutdown_tx.subscribe(),
+        );
+        queue2.enqueue_shell(test_shell_snapshot(99), "9.9.9".into());
+        shutdown_tx.send_replace(true);
+        drop(cache_guard2);
+        core.runtime.block_on(writer_task2).unwrap();
+        assert!(core.cache.lock().unwrap().load_shell("env-stopped").unwrap().is_none());
+    }
+
+    #[test]
+    fn transcript_row_content_digest_is_nonzero_and_tracks_visual_fields() {
+        let base = TranscriptRow {
+            position: 1,
+            item_id: "item-1".to_string(),
+            item_type: "command_execution".to_string(),
+            ordinal: 1,
+            run_id: Some("run-1".to_string()),
+            status: Some("completed".to_string()),
+            streaming: false,
+            title: Some("cargo test".to_string()),
+            text: Some("cargo test --workspace".to_string()),
+            detail: Some("test result: ok".to_string()),
+            created_at: Some("2026-12-17T00:00:00Z".to_string()),
+            updated_at: Some("2026-12-17T00:00:01Z".to_string()),
+        };
+        let ffi_base = FfiTranscriptRow::from(base.clone());
+        assert_ne!(ffi_base.content_digest, 0);
+
+        let mut same_visual = base.clone();
+        same_visual.position = 9;
+        same_visual.updated_at = Some("2026-12-17T01:00:00Z".to_string());
+        assert_eq!(FfiTranscriptRow::from(same_visual).content_digest, ffi_base.content_digest);
+
+        let mut streaming_changed = base.clone();
+        streaming_changed.streaming = true;
+        assert_ne!(FfiTranscriptRow::from(streaming_changed).content_digest, ffi_base.content_digest);
+
+        let mut detail_changed = base.clone();
+        detail_changed.detail = Some("test result: FAILED".to_string());
+        assert_ne!(FfiTranscriptRow::from(detail_changed).content_digest, ffi_base.content_digest);
+
+        // Distinguish boundary split ("ab", None) vs ("a", Some("b")).
+        let d1 = transcript_row_content_digest("assistant_message", None, false, None, Some("ab"), None);
+        let d2 = transcript_row_content_digest("assistant_message", None, false, None, Some("a"), Some("b"));
+        assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn thread_delta_delivers_ffi_delta_without_resending_full_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Recording {
+            snapshots: Mutex<Vec<FfiThreadDetailViewModel>>,
+            deltas: Mutex<Vec<FfiThreadDelta>>,
+            delta_tx: mpsc::Sender<()>,
+        }
+        impl ClientObserver for Recording {
+            fn on_connection_changed(&self, _: FfiConnectionState) {}
+            fn on_token_renewed(&self, _: String, _: String, _: Option<i64>) {}
+            fn on_sidebar_updated(&self, _: FfiSidebarViewModel) {}
+            fn on_thread_updated(&self, v: FfiThreadDetailViewModel) { self.snapshots.lock().unwrap().push(v); }
+            fn on_thread_delta(&self, d: FfiThreadDelta) {
+                self.deltas.lock().unwrap().push(d);
+                let _ = self.delta_tx.send(());
+            }
+            fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_session_permissions_updated(&self, _: Vec<String>) {}
+            fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
+            fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
+        }
+
+        let core = T3ClientCore::new_in_memory().unwrap();
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let (delta_tx, delta_rx) = mpsc::channel();
+        let recording = Arc::new(Recording {
+            snapshots: Mutex::new(Vec::new()),
+            deltas: Mutex::new(Vec::new()),
+            delta_tx,
+        });
+        let observer: Arc<dyn ClientObserver> = recording.clone();
+        let (observer_thread, writer_task) = spawn_observer_delivery(
+            core.runtime.handle(), Arc::clone(&core.cache), "env-1".into(), ev_rx, shutdown, observer,
+        ).unwrap();
+
+        let delta = ThreadDelta {
+            visit_id: 7, thread_id: "t-1".into(),
+            metadata: Some(ThreadMetadata {
+                title: "Renamed".into(), status: SyncStatus::Live, sequence: Some(2),
+                active_run_id: Some("run-1".into()), active_run_status: Some("running".into()),
+                provider_instance_id: Some("codex".into()),
+                model_label: Some("model-a".into()),
+                model_selection: Some(ThreadModelSelection {
+                    instance_id: "codex".into(),
+                    provider: Some("codex".into()),
+                    model: "model-a".into(),
+                    options: vec![
+                        ModelSelectionOption {
+                            id: "reasoningEffort".into(),
+                            value: ModelSelectionOptionValue::Text("high".into()),
+                        },
+                        ModelSelectionOption {
+                            id: "fastMode".into(),
+                            value: ModelSelectionOptionValue::Bool(true),
+                        },
+                    ],
+                }),
+                runtime_mode: Some("auto".into()), interaction_mode: None,
+                branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
+                telemetry: t3_sync::TurnTelemetry::default(),
+                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(), has_more_history: false, history_cursor: None,
+            }),
+            removed_item_ids: vec!["old-row".into()],
+            upserts: vec![TranscriptRow {
+                position: 1, item_id: "row-2".into(), item_type: "command_execution".into(),
+                ordinal: 2, run_id: Some("run-1".into()), status: Some("running".into()),
+                streaming: true, title: Some("cargo test".into()), text: None,
+                detail: Some("running".into()), created_at: None, updated_at: None,
+            }],
+            text_appends: vec![TranscriptRowTextAppend {
+                position: 0, item_id: "row-1".into(), text_append: Some(" world".into()),
+                detail_append: None, status: Some("streaming".into()), streaming: true,
+                updated_at: Some("t2".into()),
+            }],
+        };
+
+        let seed_projection_2: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+            "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
+            "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:01Z"
+        })).unwrap();
+        let seed_projection_3: t3_wire::ThreadProjection = serde_json::from_value(serde_json::json!({
+            "thread": { "id": "t-1", "projectId": "p-1", "title": "Renamed" },
+            "visibleTurnItems": [], "updatedAt": "2026-01-01T00:00:02Z"
+        })).unwrap();
+
+        // Hold cache mutex and attach a persist seed to the nonempty delta to prove
+        // ThreadDelta delivery does not wait for save_thread on the observer thread.
+        let cache_guard = core.cache.lock().unwrap();
+        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
+            thread_id: "t-1".into(),
+            delta: delta.clone(),
+            persist: Some(CachedThreadSeed {
+                sequence: 2, projection: seed_projection_2, has_more_history: false,
+                history_cursor: None, latest_local_turn_ordinal: None,
+            }),
+        }).unwrap();
+        delta_rx.recv_timeout(Duration::from_millis(500)).expect("nonempty thread delta with persist seed was blocked by cache write");
+
+        // An empty delta with a newer seed still persists without emitting another observer callback.
+        ev_tx.blocking_send(SupervisorEvent::ThreadDelta {
+            thread_id: "t-1".into(),
+            delta: ThreadDelta::empty(7, "t-1"),
+            persist: Some(CachedThreadSeed {
+                sequence: 3, projection: seed_projection_3, has_more_history: false,
+                history_cursor: None, latest_local_turn_ordinal: None,
+            }),
+        }).unwrap();
+
+        drop(cache_guard);
+        drop(ev_tx);
+        observer_thread.join().unwrap();
+        core.runtime.block_on(writer_task).unwrap();
+
+        assert!(recording.snapshots.lock().unwrap().is_empty());
+        assert_eq!(*recording.deltas.lock().unwrap(), vec![FfiThreadDelta::from(delta)]);
+        assert_eq!(core.cache.lock().unwrap().load_thread("env-1", "t-1").unwrap().map(|e| e.snapshot_sequence), Some(3));
+    }
+
+    #[test]
+    fn draft_save_persists_while_snapshot_writer_is_stalled_in_serialization() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let core = Arc::new(T3ClientCore::new_in_memory().unwrap());
+        let queue = CacheWriteQueue::new();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+
+        let writer_task = spawn_cache_writer_with(
+            core.runtime.handle(),
+            Arc::clone(&core.cache),
+            "env-d".into(),
+            Arc::clone(&queue),
+            shutdown_rx,
+            |snap| serde_json::to_string(snap),
+            move |projection| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                serde_json::to_string(projection)
+            },
+        );
+
+        queue.enqueue_thread("t-big".into(), test_thread_seed("t-big", 42));
+        entered_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("snapshot serializer did not start");
+
+        // Save and load a draft on another thread while transcript serialization is stalled;
+        // must complete promptly without waiting for the snapshot writer.
+        let (draft_done_tx, draft_done_rx) = mpsc::channel();
+        let core_for_draft = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let saved = core_for_draft
+                .save_draft("env-d".into(), "t-draft".into(), "typed while snapshot stalled".into())
+                .and_then(|()| core_for_draft.load_draft("env-d".into(), "t-draft".into()));
+            let _ = draft_done_tx.send(saved);
+        });
+
+        let loaded = draft_done_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("draft save/load was blocked by stalled snapshot serialization")
+            .expect("draft save/load failed");
+        assert_eq!(loaded.as_deref(), Some("typed while snapshot stalled"));
+
+        let _ = release_tx.send(());
+        queue.close();
+        core.runtime.block_on(writer_task).unwrap();
+
+        let mut cache = core.cache.lock().unwrap();
+        assert_eq!(
+            cache.load_thread("env-d", "t-big").unwrap().map(|e| e.snapshot_sequence),
+            Some(42)
+        );
+        assert_eq!(
+            cache.load_draft("env-d", "t-draft").unwrap().map(|d| d.text),
+            Some("typed while snapshot stalled".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_write_queue_bounds_pending_threads_and_preserves_recency() {
+        let queue = CacheWriteQueue::new();
+        for i in 0..(MAX_PENDING_THREAD_SNAPSHOTS + 20) {
+            queue.enqueue_thread(format!("t-{i}"), test_thread_seed(&format!("t-{i}"), i as u64));
+        }
+        // Refresh the oldest surviving thread (t-20) so t-21 becomes the next LRU eviction candidate.
+        queue.enqueue_thread("t-20".into(), test_thread_seed("t-20", 999));
+        queue.enqueue_thread("t-new".into(), test_thread_seed("t-new", 1000));
+
+        let mut drained = Vec::new();
+        while let (Some(CacheWriteItem::Thread(id, seed)), _) = queue.take_next() {
+            drained.push((id, seed.sequence));
+        }
+        assert_eq!(drained.len(), MAX_PENDING_THREAD_SNAPSHOTS);
+        assert!(!drained.iter().any(|(id, _)| id == "t-0" || id == "t-19" || id == "t-21"));
+        assert!(drained.iter().any(|(id, seq)| id == "t-20" && *seq == 999));
+        assert_eq!(drained.last().map(|(id, _)| id.as_str()), Some("t-new"));
     }
 }

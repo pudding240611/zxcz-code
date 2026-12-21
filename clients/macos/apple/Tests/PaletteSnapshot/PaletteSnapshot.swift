@@ -25,9 +25,12 @@ enum ControlCenterTab { case quota, dispatch }
     let activeThread: FixtureThread? = nil
     let activeProfile: FixtureProfile? = FixtureProfile()
     var selectedThreadId: String?
+    var actionableSelectedThreadId: String? { selectedThreadId }
+    var isSwitchingPrimaryThread: Bool { false }
     var opened: [String] = []
     var showNewThreadSheet = false
     var showDiffInspector = false
+    func openDiffInspector() { preconditionFailure("Unexpected command") }
     func selectThread(_ id: String) { selectedThreadId = id; opened.append(id) }
     func openControlCenter(_ tab: ControlCenterTab) { preconditionFailure("Unexpected command") }
     func openReleases() { preconditionFailure("Unexpected command") }

@@ -4,7 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use t3_auth::{AuthClient, AuthError, CloudflareAccessToken, DpopSigner, P256DpopSigner};
-use t3_proto::{ConnectConfig, DEFAULT_RPC_TIMEOUT, ProtoError, RpcConnection, RpcStream};
+use t3_proto::{
+    ConnectConfig, DEFAULT_RPC_TIMEOUT, ProtoError, RpcConnection, RpcStream, StreamTryRecv,
+};
 use t3_wire::methods;
 use t3_wire::{
     ServerConfigStreamEvent, ShellSnapshot, ShellStreamItem, SubscribeServerConfigInput,
@@ -18,14 +20,41 @@ use crate::config::{
     HostResourceTelemetryView, ProviderCatalogEntry, QuotaAccountView, ServerConfigStore,
     parse_resource_telemetry,
 };
-use crate::shell::{ShellStore, SidebarViewModel};
-use crate::thread::{CachedThreadSeed, ThreadDetailViewModel, ThreadStore, ThreadVisit};
+use crate::shell::{AttentionEvent, ShellStore, SidebarViewModel};
+use crate::thread::{
+    CachedThreadSeed, CheckpointTurnSummary, ThreadDelta, ThreadDetailViewModel, ThreadStore,
+    ThreadUpdate, ThreadVisit,
+};
 
-const COALESCE_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz UI push cap
+const COALESCE_INTERVAL: Duration = Duration::from_millis(16); // ~60 Hz UI push cap
+const STREAM_BATCH_LIMIT: usize = 64;
 const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
+const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(150),
+    Duration::from_millis(350),
+    Duration::from_millis(700),
+    Duration::from_millis(1200),
+];
+const SHORT_SESSION_THRESHOLD: Duration = Duration::from_secs(2);
+const HEAVY_RPC_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn rpc_timeout_for(method: &str) -> Duration {
+    match method {
+        "projects.mutate" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
+        _ => DEFAULT_RPC_TIMEOUT,
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -89,11 +118,18 @@ pub enum SupervisorEvent {
         view: ThreadDetailViewModel,
         persist: Option<CachedThreadSeed>,
     },
+    ThreadDelta {
+        thread_id: String,
+        delta: ThreadDelta,
+        persist: Option<CachedThreadSeed>,
+    },
     ConfigUpdated {
         providers: Vec<ProviderCatalogEntry>,
         quota_accounts: Vec<QuotaAccountView>,
     },
+    SessionPermissionsUpdated(Vec<String>),
     TelemetryUpdated(HostResourceTelemetryView),
+    AttentionEvents(Vec<AttentionEvent>),
 }
 
 type ThreadSlot = Arc<RwLock<Option<ThreadStore>>>;
@@ -107,14 +143,46 @@ enum ControlMsg {
         visit: ThreadVisit,
         target: Option<(String, Option<CachedThreadSeed>)>,
     },
+    LoadOlderHistory {
+        slot: usize,
+        thread_id: String,
+        cursor: String,
+        reply: oneshot::Sender<Result<bool, SyncError>>,
+    },
     CallRpc {
         deadline: Instant,
         method: String,
         payload: Value,
         reply: oneshot::Sender<Result<Value, SyncError>>,
     },
+    CallRpcRawJson {
+        deadline: Instant,
+        method: String,
+        payload_json: String,
+        reply: oneshot::Sender<Result<String, SyncError>>,
+    },
+    OpenStream {
+        method: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<RpcStream, SyncError>>,
+    },
     ReconnectNow,
     Shutdown,
+}
+
+#[derive(Clone)]
+pub struct VisitTracker {
+    visits: [Arc<Mutex<u64>>; 2],
+}
+
+impl VisitTracker {
+    pub fn is_current(&self, visit_id: u64) -> bool {
+        visit_id != 0
+            && self
+                .visits
+                .iter()
+                .any(|clock| *clock.lock().unwrap_or_else(|e| e.into_inner()) == visit_id)
+    }
 }
 
 #[derive(Clone)]
@@ -128,6 +196,11 @@ pub struct SupervisorHandle {
 }
 
 impl SupervisorHandle {
+    pub fn visit_tracker(&self) -> VisitTracker {
+        VisitTracker {
+            visits: self.visits.clone(),
+        }
+    }
     pub async fn connection_state(&self) -> ConnectionState {
         self.state.read().await.clone()
     }
@@ -153,6 +226,21 @@ impl SupervisorHandle {
             }
         }
         None
+    }
+
+    pub async fn checkpoint_turns_for(&self, thread_id: &str) -> Vec<CheckpointTurnSummary> {
+        for slot in &self.threads {
+            let guard = slot.read().await;
+            if let Some(turns) = guard
+                .as_ref()
+                .filter(|store| store.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                .map(|store| store.checkpoint_turns_for(thread_id))
+                .filter(|turns| !turns.is_empty())
+            {
+                return turns;
+            }
+        }
+        Vec::new()
     }
 
     pub fn reserve_thread_visit(&self) -> ThreadVisit {
@@ -181,18 +269,96 @@ impl SupervisorHandle {
         Ok(())
     }
 
+    pub async fn load_older_history(
+        &self,
+        thread_id: String,
+        cursor: String,
+        secondary: bool,
+    ) -> Result<bool, SyncError> {
+        let (tx, rx) = oneshot::channel();
+        let slot = if secondary { SECONDARY } else { PRIMARY };
+        self.tx
+            .send(ControlMsg::LoadOlderHistory {
+                slot,
+                thread_id,
+                cursor,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| SyncError::Shutdown)?;
+        rx.await.map_err(|_| SyncError::Shutdown)?
+    }
+
     pub async fn dispatch_command(&self, command: Value) -> Result<Value, SyncError> {
         self.call_rpc(methods::DISPATCH_COMMAND, command).await
     }
 
     pub async fn call_rpc(&self, method: &str, payload: Value) -> Result<Value, SyncError> {
-        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let deadline = Instant::now() + rpc_timeout_for(method);
         let mut shutdown = self.shutdown_signal();
         let response = async {
             let (reply, received) = oneshot::channel();
             self.tx
                 .send(ControlMsg::CallRpc {
                     deadline,
+                    method: method.to_string(),
+                    payload,
+                    reply,
+                })
+                .await
+                .map_err(|_| SyncError::Shutdown)?;
+            received.await.map_err(|_| {
+                if *self.shutdown_tx.borrow() {
+                    SyncError::Shutdown
+                } else {
+                    SyncError::Proto(ProtoError::Closed)
+                }
+            })?
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+            res = tokio::time::timeout_at(deadline, response) => res.map_err(|_| ProtoError::RpcTimeout)?,
+        }
+    }
+
+    pub async fn call_rpc_json(&self, method: &str, payload_json: &str) -> Result<String, SyncError> {
+        let _: Box<RawValue> = serde_json::from_str(payload_json)?;
+        let deadline = Instant::now() + rpc_timeout_for(method);
+        let mut shutdown = self.shutdown_signal();
+        let response = async {
+            let (reply, received) = oneshot::channel();
+            self.tx
+                .send(ControlMsg::CallRpcRawJson {
+                    deadline,
+                    method: method.to_string(),
+                    payload_json: payload_json.to_string(),
+                    reply,
+                })
+                .await
+                .map_err(|_| SyncError::Shutdown)?;
+            received.await.map_err(|_| {
+                if *self.shutdown_tx.borrow() {
+                    SyncError::Shutdown
+                } else {
+                    SyncError::Proto(ProtoError::Closed)
+                }
+            })?
+        };
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => Err(SyncError::Shutdown),
+            res = tokio::time::timeout_at(deadline, response) => res.map_err(|_| ProtoError::RpcTimeout)?,
+        }
+    }
+
+    pub async fn open_stream(&self, method: &str, payload: Value) -> Result<RpcStream, SyncError> {
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        let mut shutdown = self.shutdown_signal();
+        let response = async {
+            let (reply, received) = oneshot::channel();
+            self.tx
+                .send(ControlMsg::OpenStream {
                     method: method.to_string(),
                     payload,
                     reply,
@@ -325,16 +491,29 @@ async fn maybe_renew_token(
     Ok(())
 }
 
+struct EstablishedConnection {
+    conn: RpcConnection,
+    cfg_stream: RpcStream,
+    config_store: ServerConfigStore,
+    env_id: String,
+    server_version: String,
+    session_permissions: Vec<String>,
+}
+
 async fn establish_connection(
     creds: &mut SessionCredentials,
+    cached_auth: &mut Option<AuthClient>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
     state: &Arc<RwLock<ConnectionState>>,
-) -> Result<(RpcConnection, RpcStream, ServerConfigStore, String, String), SyncError> {
+) -> Result<EstablishedConnection, SyncError> {
     set_conn_state(state, ev_tx, ConnectionState::Connecting).await;
-    let auth = AuthClient::new(&creds.url, creds.cf_access.clone())?;
+    if cached_auth.is_none() {
+        *cached_auth = Some(AuthClient::new(&creds.url, creds.cf_access.clone())?);
+    }
+    let auth = cached_auth.as_ref().expect("auth client initialized");
 
     // Proactive DPoP renewal before connecting if close to expiry.
-    if let Err(err) = maybe_renew_token(creds, &auth, ev_tx, false).await {
+    if let Err(err) = maybe_renew_token(creds, auth, ev_tx, false).await {
         tracing::warn!(error = %err, "proactive DPoP renewal failed; trying current token");
     }
 
@@ -344,22 +523,52 @@ async fn establish_connection(
     };
     let signer_ref: Option<&dyn DpopSigner> = signer.as_ref().map(|s| s as &dyn DpopSigner);
 
+    // Fetch WS ticket first, then query /api/auth/session sequentially on the same AuthClient so
+    // the second request reuses the warm TLS keep-alive socket instead of opening a second cold
+    // TLS handshake through local TUN/proxy hops.
     let ws_url = match auth.resolve_ws_url(&creds.access_token, signer_ref).await {
         Ok(url) => url,
         Err(AuthError::Rejected { status: 401, .. }) if creds.dpop_private_key_pem.is_some() => {
             // Token expired on server -> attempt one in-place DPoP renewal before surfacing AuthRequired.
-            maybe_renew_token(creds, &auth, ev_tx, true).await?;
+            maybe_renew_token(creds, auth, ev_tx, true).await?;
             auth.resolve_ws_url(&creds.access_token, signer_ref).await?
         }
         Err(err) => return Err(SyncError::Auth(err)),
     };
+    let session_res = auth.fetch_session_state(&creds.access_token, signer_ref).await;
 
-    let gateway_headers = auth.ws_gateway_headers(&ws_url);
-    let mut cfg = ConnectConfig::new(ws_url.to_string());
-    cfg.extra_headers = gateway_headers;
+    let session_permissions = match session_res {
+        Ok(session) => session.effective_permissions(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read /api/auth/session; defaulting to read-only permissions");
+            Vec::new()
+        }
+    };
 
     set_conn_state(state, ev_tx, ConnectionState::Handshaking).await;
-    let conn = RpcConnection::connect(cfg).await?;
+    let mut current_ws_url = ws_url;
+    let mut retry_idx = 0usize;
+    let conn = loop {
+        let mut cfg = ConnectConfig::new(current_ws_url.to_string());
+        cfg.extra_headers = auth.ws_gateway_headers(&current_ws_url);
+        match RpcConnection::connect(cfg).await {
+            Ok(conn) => break conn,
+            Err(err)
+                if err.is_transient_transport()
+                    && retry_idx < HANDSHAKE_TRANSIENT_RETRY_DELAYS.len() =>
+            {
+                // Fake-IP TUN proxies and Cloudflare edge hops occasionally reset the initial TCP/TLS
+                // handshake with EPIPE (Broken pipe) or ECONNRESET. Retry briefly with a fresh WS
+                // ticket before surfacing a reconnect backoff to the UI.
+                let delay = HANDSHAKE_TRANSIENT_RETRY_DELAYS[retry_idx];
+                retry_idx += 1;
+                tracing::info!(attempt = retry_idx, error = %err, "transient websocket handshake error; retrying");
+                tokio::time::sleep(delay).await;
+                current_ws_url = auth.resolve_ws_url(&creds.access_token, signer_ref).await?;
+            }
+            Err(err) => return Err(SyncError::Proto(err)),
+        }
+    };
 
     let mut cfg_stream = conn
         .subscribe_raw(
@@ -372,29 +581,40 @@ async fn establish_connection(
         .await?;
 
     let mut config_store = ServerConfigStore::default();
-    let (env_id, server_version) = loop {
-        let Some(item) = cfg_stream.next().await else {
-            return Err(SyncError::Proto(ProtoError::Closed));
-        };
-        let ev = ServerConfigStreamEvent::from_raw(item?)?;
-        config_store.apply_event(&ev);
-        if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
-            if !creds.expected_environment_id.is_empty()
-                && config.environment.environment_id != creds.expected_environment_id
-            {
-                return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
-                    "environmentId mismatch: expected {}, got {}",
-                    creds.expected_environment_id, config.environment.environment_id
-                ))));
+    let (env_id, server_version) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Some(item) = cfg_stream.next().await else {
+                return Err(SyncError::Proto(ProtoError::Closed));
+            };
+            let ev = ServerConfigStreamEvent::from_raw(item?)?;
+            config_store.apply_event(&ev);
+            if let ServerConfigStreamEvent::Snapshot { config, .. } = ev {
+                if !creds.expected_environment_id.is_empty()
+                    && config.environment.environment_id != creds.expected_environment_id
+                {
+                    return Err(SyncError::Auth(AuthError::InvalidResponse(format!(
+                        "environmentId mismatch: expected {}, got {}",
+                        creds.expected_environment_id, config.environment.environment_id
+                    ))));
+                }
+                return Ok((
+                    config.environment.environment_id,
+                    config.environment.server_version,
+                ));
             }
-            break (
-                config.environment.environment_id,
-                config.environment.server_version,
-            );
         }
-    };
+    })
+    .await
+    .map_err(|_| SyncError::Proto(ProtoError::Transport("server config handshake timed out after 20s".to_string())))??;
 
-    Ok((conn, cfg_stream, config_store, env_id, server_version))
+    Ok(EstablishedConnection {
+        conn,
+        cfg_stream,
+        config_store,
+        env_id,
+        server_version,
+        session_permissions,
+    })
 }
 
 async fn run_supervisor(
@@ -420,6 +640,7 @@ async fn run_supervisor(
     }
 
     let mut attempt: u32 = 0;
+    let mut cached_auth: Option<AuthClient> = None;
 
     'outer: loop {
         if *shutdown_rx.borrow() {
@@ -431,10 +652,17 @@ async fn run_supervisor(
                 set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
                 break 'outer;
             }
-            res = establish_connection(&mut creds, &ev_tx, &state) => res,
+            res = establish_connection(&mut creds, &mut cached_auth, &ev_tx, &state) => res,
         };
         match connect_result {
-            Ok((conn, mut cfg_stream, mut config_store, env_id, server_version)) => {
+            Ok(EstablishedConnection {
+                conn,
+                mut cfg_stream,
+                mut config_store,
+                env_id,
+                server_version,
+                session_permissions,
+            }) => {
                 set_conn_state(
                     &state,
                     &ev_tx,
@@ -444,6 +672,10 @@ async fn run_supervisor(
                     },
                 )
                 .await;
+
+                let _ = ev_tx
+                    .send(SupervisorEvent::SessionPermissionsUpdated(session_permissions))
+                    .await;
 
                 let _ = ev_tx
                     .send(SupervisorEvent::ConfigUpdated {
@@ -501,8 +733,12 @@ async fn run_supervisor(
                 });
 
                 // Run the active session until socket drop, reconnect request, or shutdown.
+                let session_started = Instant::now();
+                let auth_client = cached_auth.as_ref().expect("auth client initialized");
                 let outcome = run_connected_session(
                     &conn,
+                    auth_client,
+                    &creds,
                     &mut ctrl_rx,
                     &mut shutdown_rx,
                     &ev_tx,
@@ -510,6 +746,7 @@ async fn run_supervisor(
                     &threads,
                 )
                 .await;
+                let session_duration = session_started.elapsed();
 
                 cfg_task.abort();
                 telemetry_task.abort();
@@ -521,7 +758,7 @@ async fn run_supervisor(
                         if let Some(t) = slot.write().await.as_mut() {
                             t.mark_disconnected();
                         }
-                        publish_thread_view(slot, &ev_tx, false).await;
+                        publish_thread_update(slot, &ev_tx, false).await;
                     }
                 }
 
@@ -531,17 +768,51 @@ async fn run_supervisor(
                         break 'outer;
                     }
                     SessionEnd::Reconnect(reason) => {
-                        attempt = 1;
+                        let is_manual = reason == "manual reconnect";
+                        attempt = 0;
                         set_conn_state(
                             &state,
                             &ev_tx,
                             ConnectionState::Reconnecting {
-                                attempt,
+                                attempt: 1,
                                 backoff_ms: INITIAL_BACKOFF_MS,
                                 reason,
                             },
                         )
                         .await;
+                        if !is_manual && session_duration < SHORT_SESSION_THRESHOLD {
+                            let sleep = tokio::time::sleep(Duration::from_millis(INITIAL_BACKOFF_MS));
+                            tokio::pin!(sleep);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut sleep => break,
+                                    msg = next_control(&mut ctrl_rx, &mut shutdown_rx) => {
+                                        match msg {
+                                            Some(ControlMsg::Shutdown) | None => {
+                                                set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
+                                                break 'outer;
+                                            }
+                                            Some(ControlMsg::ReconnectNow) => break,
+                                            Some(ControlMsg::SelectThread { slot, visit, target }) => {
+                                                apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
+                                            }
+                                            Some(ControlMsg::LoadOlderHistory { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                            Some(ControlMsg::CallRpc { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                            Some(ControlMsg::CallRpcRawJson { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                            Some(ControlMsg::OpenStream { reply, .. }) => {
+                                                let _ = reply.send(Err(SyncError::NotConnected));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -593,7 +864,16 @@ async fn run_supervisor(
                                 Some(ControlMsg::SelectThread { slot, visit, target }) => {
                                     apply_selection(&threads[slot], &ev_tx, &visit, target, || ()).await;
                                 }
+                                Some(ControlMsg::LoadOlderHistory { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
                                 Some(ControlMsg::CallRpc { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
+                                Some(ControlMsg::CallRpcRawJson { reply, .. }) => {
+                                    let _ = reply.send(Err(SyncError::NotConnected));
+                                }
+                                Some(ControlMsg::OpenStream { reply, .. }) => {
                                     let _ = reply.send(Err(SyncError::NotConnected));
                                 }
                             }
@@ -618,7 +898,16 @@ async fn wait_for_manual_retry_or_shutdown(
             ControlMsg::SelectThread { slot, visit, target } => {
                 apply_selection(&threads[slot], ev_tx, &visit, target, || ()).await;
             }
+            ControlMsg::LoadOlderHistory { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
+            }
             ControlMsg::CallRpc { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
+            }
+            ControlMsg::CallRpcRawJson { reply, .. } => {
+                let _ = reply.send(Err(SyncError::NotConnected));
+            }
+            ControlMsg::OpenStream { reply, .. } => {
                 let _ = reply.send(Err(SyncError::NotConnected));
             }
         }
@@ -634,7 +923,7 @@ async fn apply_selection<S>(
     take_subscription: impl FnOnce() -> S,
 ) -> Option<S> {
     if !visit.is_current() { return None; }
-    let store = target.map(|(id, seed)| {
+    let mut store = target.map(|(id, seed)| {
         let mut store = match seed {
             Some(seed) => ThreadStore::from_cached(id, seed),
             None => ThreadStore::new(id),
@@ -642,7 +931,7 @@ async fn apply_selection<S>(
         store.visit = Some(visit.clone());
         store
     });
-    let view = store.as_ref().map(ThreadStore::view_model);
+    let view = store.as_mut().map(ThreadStore::take_snapshot_view);
     let mut slot = active_thread.write().await;
     let (previous, subscription) = visit.commit(|| {
         (std::mem::replace(&mut *slot, store), take_subscription())
@@ -688,15 +977,38 @@ async fn subscribe_shell_stream(
     Ok(stream)
 }
 
-async fn publish_thread_view(slot: &ThreadSlot, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
+async fn publish_thread_update(
+    slot: &ThreadSlot,
+    ev_tx: &mpsc::Sender<SupervisorEvent>,
+    persist: bool,
+) {
     let payload = {
-        let guard = slot.read().await;
-        guard.as_ref()
+        let mut guard = slot.write().await;
+        guard
+            .as_mut()
             .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
-            .map(|t| SupervisorEvent::ThreadUpdated {
-                thread_id: t.thread_id().to_string(),
-                view: t.view_model(),
-                persist: if persist { build_cached_seed(t) } else { None },
+            .and_then(|t| {
+                let seed = if persist { build_cached_seed(t) } else { None };
+                match t.take_update() {
+                    Some(ThreadUpdate::Snapshot(view)) => Some(SupervisorEvent::ThreadUpdated {
+                        thread_id: t.thread_id().to_string(),
+                        view,
+                        persist: seed,
+                    }),
+                    Some(ThreadUpdate::Delta(delta)) => Some(SupervisorEvent::ThreadDelta {
+                        thread_id: t.thread_id().to_string(),
+                        delta,
+                        persist: seed,
+                    }),
+                    None => seed.map(|seed| SupervisorEvent::ThreadDelta {
+                        thread_id: t.thread_id().to_string(),
+                        delta: ThreadDelta::empty(
+                            t.visit.as_ref().map_or(0, ThreadVisit::id),
+                            t.thread_id().to_string(),
+                        ),
+                        persist: Some(seed),
+                    }),
+                }
             })
     };
     if let Some(payload) = payload {
@@ -720,6 +1032,9 @@ async fn subscribe_thread_stream(
             return Ok(());
         };
         store.mark_synchronizing();
+        if force_full {
+            store.mark_needs_full_snapshot();
+        }
         let after_sequence = if force_full {
             None
         } else {
@@ -727,7 +1042,7 @@ async fn subscribe_thread_stream(
         };
         (store.thread_id().to_string(), after_sequence, visit)
     };
-    publish_thread_view(active_thread, ev_tx, false).await;
+    publish_thread_update(active_thread, ev_tx, false).await;
     if !visit.is_current() {
         return Ok(());
     }
@@ -763,7 +1078,7 @@ impl<'a> ThreadSubscription<'a> {
     }
 
     async fn flush(&self, ev_tx: &mpsc::Sender<SupervisorEvent>, persist: bool) {
-        publish_thread_view(self.slot, ev_tx, persist).await;
+        publish_thread_update(self.slot, ev_tx, persist).await;
     }
 
     async fn interrupt(&mut self) {
@@ -812,52 +1127,172 @@ impl<'a> ThreadSubscription<'a> {
         }
     }
 
-    async fn apply(&mut self, conn: &RpcConnection, ev_tx: &mpsc::Sender<SupervisorEvent>, next: Option<Result<Box<RawValue>, ProtoError>>) {
-        match next {
-            Some(Ok(raw)) => {
-                match ThreadStreamItem::from_raw(raw) {
-                    Ok(item) => {
-                        let result = {
-                            let mut guard = self.slot.write().await;
-                            guard.as_mut()
-                                .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
-                                .map(|t| t.apply_stream_item(item))
-                        };
-                        match result {
-                            Some(Ok(outcome)) if outcome.changed || outcome.became_live => {
-                                self.dirty = true;
-                                self.needs_persist = true;
-                                self.persist_now |= outcome.became_live;
-                            }
-                            Some(Err(err)) => {
-                                tracing::warn!(error = %err, "thread item decode error; reloading full snapshot");
-                                self.interrupt().await;
-                                self.subscribe(conn, ev_tx, true).await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
-                        self.interrupt().await;
-                        self.subscribe(conn, ev_tx, true).await;
-                    }
+    async fn apply(
+        &mut self,
+        conn: &RpcConnection,
+        ev_tx: &mpsc::Sender<SupervisorEvent>,
+        first: Option<Result<Box<RawValue>, ProtoError>>,
+    ) -> Option<String> {
+        let mut items = Vec::new();
+        let mut trailing_err: Option<ProtoError> = None;
+        let mut trailing_ended = false;
+        let mut reload_needed = false;
+
+        match first {
+            Some(Ok(raw)) => match ThreadStreamItem::from_raw(raw) {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
+                    reload_needed = true;
                 }
+            },
+            Some(Err(err)) if err.is_transient_transport() => {
+                self.stream = None;
+                return Some(format!("thread stream transport error: {err}"));
             }
             Some(Err(err)) => {
                 self.stream = None;
                 self.mark_error(err.to_string()).await;
+                return None;
             }
             None => {
                 self.stream = None;
                 self.mark_error("Conversation stream closed.".into()).await;
+                return None;
             }
         }
+
+        if !reload_needed && let Some(stream) = self.stream.as_mut() {
+            while items.len() < STREAM_BATCH_LIMIT {
+                match stream.try_next() {
+                    StreamTryRecv::Item(raw) => match ThreadStreamItem::from_raw(raw) {
+                        Ok(item) => items.push(item),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "thread stream envelope decode error; reloading");
+                            reload_needed = true;
+                            break;
+                        }
+                    },
+                    StreamTryRecv::Empty => break,
+                    StreamTryRecv::Ended => {
+                        trailing_ended = true;
+                        break;
+                    }
+                    StreamTryRecv::Error(err) => {
+                        trailing_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !items.is_empty() {
+            let mut decode_err: Option<serde_json::Error> = None;
+            {
+                let mut guard = self.slot.write().await;
+                if let Some(t) = guard
+                    .as_mut()
+                    .filter(|t| t.visit.as_ref().is_some_and(ThreadVisit::is_current))
+                {
+                    for item in items {
+                        match t.apply_stream_item(item) {
+                            Ok(outcome) if outcome.changed || outcome.became_live => {
+                                self.dirty = true;
+                                self.needs_persist = true;
+                                self.persist_now |= outcome.became_live;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                decode_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = decode_err {
+                tracing::warn!(error = %err, "thread item decode error; reloading full snapshot");
+                self.interrupt().await;
+                self.subscribe(conn, ev_tx, true).await;
+                return None;
+            }
+        }
+
+        if reload_needed {
+            self.interrupt().await;
+            self.subscribe(conn, ev_tx, true).await;
+            return None;
+        }
+        if let Some(err) = trailing_err {
+            self.stream = None;
+            if err.is_transient_transport() {
+                return Some(format!("thread stream transport error: {err}"));
+            }
+            self.mark_error(err.to_string()).await;
+        } else if trailing_ended {
+            self.stream = None;
+            self.mark_error("Conversation stream closed.".into()).await;
+        }
+        None
+    }
+}
+
+enum QueuedRpc {
+    Value {
+        deadline: Instant,
+        method: String,
+        payload: Value,
+        reply: oneshot::Sender<Result<Value, SyncError>>,
+    },
+    RawJson {
+        deadline: Instant,
+        method: String,
+        payload_json: String,
+        reply: oneshot::Sender<Result<String, SyncError>>,
+    },
+}
+
+fn is_read_only_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        methods::SERVER_PROBE
+            | methods::SERVER_GET_CONFIG
+            | methods::SERVER_GET_SETTINGS
+            | methods::GET_TURN_ITEM
+            | methods::GET_THREAD_FAMILY
+            | methods::SEARCH_THREADS
+            | methods::GET_ARCHIVED_SHELL_SNAPSHOT
+            | methods::GET_OLDER_SETTLED_THREADS
+            | methods::GET_TURN_DIFF
+            | methods::GET_FULL_THREAD_DIFF
+            | methods::OPTIMIZATION_PROPOSALS_LIST
+            | "projects.listEntries"
+            | "projects.searchEntries"
+            | "projects.readFile"
+            | "filesystem.browse"
+            | "pullRequests.list"
+            | "pullRequests.detail"
+            | "pullRequests.checks"
+            | "issues.list"
+            | "issues.detail"
+            | "git.status"
+            | "git.diff"
+            | "git.listBranches"
+    )
+}
+
+struct SessionCloseSignal(watch::Sender<bool>);
+
+impl Drop for SessionCloseSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
     }
 }
 
 async fn run_connected_session(
     conn: &RpcConnection,
+    auth: &AuthClient,
+    creds: &SessionCredentials,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
@@ -882,6 +1317,34 @@ async fn run_connected_session(
     let mut persist_tick = tokio::time::interval(CACHE_PERSIST_INTERVAL);
     persist_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Run mutating RPCs sequentially on a dedicated per-session task instead of awaiting
+    // them inline inside the `select!` loop, while read-only RPCs run concurrently.
+    let (session_close_tx, session_close_rx) = watch::channel(false);
+    let _session_close_guard = SessionCloseSignal(session_close_tx);
+    let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<QueuedRpc>();
+    let rpc_conn = conn.clone();
+    let mut rpc_shutdown = shutdown_rx.clone();
+    let _rpc_worker = AbortOnDrop(tokio::spawn(async move {
+        while let Some(req) = rpc_rx.recv().await {
+            match req {
+                QueuedRpc::Value { deadline, method, payload, reply } => {
+                    complete_rpc(&mut rpc_shutdown, reply, async {
+                        let raw = rpc_conn.call_raw_until(&method, payload, deadline).await?;
+                        Ok(serde_json::from_str(raw.get())?)
+                    })
+                    .await;
+                }
+                QueuedRpc::RawJson { deadline, method, payload_json, reply } => {
+                    complete_rpc(&mut rpc_shutdown, reply, async {
+                        let raw = rpc_conn.call_raw_json_until(&method, &payload_json, deadline).await?;
+                        Ok(raw.get().to_owned())
+                    })
+                    .await;
+                }
+            }
+        }
+    }));
+
     loop {
         tokio::select! {
             _ = persist_tick.tick(), if shell_needs_persist || primary.needs_persist || secondary.needs_persist => {
@@ -896,6 +1359,8 @@ async fn run_connected_session(
                 for thread in [&mut primary, &mut secondary] {
                     if thread.needs_persist {
                         thread.needs_persist = false;
+                        thread.dirty = false;
+                        thread.persist_now = false;
                         thread.flush(ev_tx, true).await;
                     }
                 }
@@ -909,14 +1374,18 @@ async fn run_connected_session(
                     if include_snap {
                         shell_needs_persist = false;
                     }
-                    let (view, snap) = {
-                        let guard = shell.read().await;
+                    let (view, snap, attention) = {
+                        let mut guard = shell.write().await;
                         (
                             guard.view_model(),
                             if include_snap { guard.snapshot().cloned() } else { None },
+                            guard.drain_attention_events(),
                         )
                     };
                     let _ = ev_tx.send(SupervisorEvent::ShellUpdated { view, snapshot: snap }).await;
+                    if !attention.is_empty() {
+                        let _ = ev_tx.send(SupervisorEvent::AttentionEvents(attention)).await;
+                    }
                 }
                 for thread in [&mut primary, &mut secondary] {
                     if thread.dirty {
@@ -931,43 +1400,85 @@ async fn run_connected_session(
             }
 
             maybe_shell = shell_stream.next() => {
+                let mut shell_items = Vec::new();
+                let mut shell_reload = false;
+                let mut shell_end: Option<SessionEnd> = None;
+
                 match maybe_shell {
-                    Some(Ok(raw)) => {
-                        match ShellStreamItem::from_raw(raw) {
-                            Ok(item) => {
-                                let outcome = shell.write().await.apply_item(item);
-                                if outcome.snapshot_required {
-                                    tracing::info!("shell requested full snapshot; resubscribing without cursor");
-                                    shell_stream.interrupt().await;
-                                    match subscribe_shell_stream(conn, shell, true).await {
-                                        Ok(s) => shell_stream = s,
-                                        Err(e) => return SessionEnd::Reconnect(e.to_string()),
-                                    }
-                                } else if outcome.changed || outcome.became_live {
-                                    shell_dirty = true;
-                                    shell_needs_persist = true;
-                                    if outcome.became_live {
-                                        shell_persist_now = true;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "shell item decode failed; reloading full snapshot");
-                                shell_stream.interrupt().await;
-                                match subscribe_shell_stream(conn, shell, true).await {
-                                    Ok(s) => shell_stream = s,
-                                    Err(e) => return SessionEnd::Reconnect(e.to_string()),
-                                }
-                            }
+                    Some(Ok(raw)) => match ShellStreamItem::from_raw(raw) {
+                        Ok(item) => shell_items.push(item),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "shell item decode failed; reloading full snapshot");
+                            shell_reload = true;
                         }
-                    }
+                    },
                     Some(Err(err)) => return SessionEnd::Reconnect(format!("shell stream error: {err}")),
                     None => return SessionEnd::Reconnect("shell stream ended".to_string()),
                 }
+
+                if !shell_reload {
+                    while shell_items.len() < STREAM_BATCH_LIMIT {
+                        match shell_stream.try_next() {
+                            StreamTryRecv::Item(raw) => match ShellStreamItem::from_raw(raw) {
+                                Ok(item) => shell_items.push(item),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "shell item decode failed; reloading full snapshot");
+                                    shell_reload = true;
+                                    break;
+                                }
+                            },
+                            StreamTryRecv::Empty => break,
+                            StreamTryRecv::Ended => {
+                                shell_end = Some(SessionEnd::Reconnect("shell stream ended".to_string()));
+                                break;
+                            }
+                            StreamTryRecv::Error(err) => {
+                                shell_end = Some(SessionEnd::Reconnect(format!("shell stream error: {err}")));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !shell_items.is_empty() {
+                    let mut guard = shell.write().await;
+                    for item in shell_items {
+                        let outcome = guard.apply_item(item);
+                        if outcome.snapshot_required {
+                            shell_reload = true;
+                            break;
+                        } else if outcome.changed || outcome.became_live {
+                            shell_dirty = true;
+                            shell_needs_persist = true;
+                            if outcome.became_live {
+                                shell_persist_now = true;
+                            }
+                        }
+                    }
+                }
+
+                if shell_reload {
+                    tracing::info!("resubscribing shell stream without cursor");
+                    shell_stream.interrupt().await;
+                    match subscribe_shell_stream(conn, shell, true).await {
+                        Ok(s) => shell_stream = s,
+                        Err(e) => return SessionEnd::Reconnect(e.to_string()),
+                    }
+                } else if let Some(end) = shell_end {
+                    return end;
+                }
             }
 
-            item = primary.next() => primary.apply(conn, ev_tx, item).await,
-            item = secondary.next() => secondary.apply(conn, ev_tx, item).await,
+            item = primary.next() => {
+                if let Some(reason) = primary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
+            item = secondary.next() => {
+                if let Some(reason) = secondary.apply(conn, ev_tx, item).await {
+                    return SessionEnd::Reconnect(reason);
+                }
+            }
 
             ctrl = next_control(ctrl_rx, shutdown_rx) => {
                 match ctrl {
@@ -997,11 +1508,112 @@ async fn run_connected_session(
                         let thread = if slot == PRIMARY { &mut primary } else { &mut secondary };
                         thread.select(conn, ev_tx, &visit, target).await;
                     }
+                    Some(ControlMsg::LoadOlderHistory { slot, thread_id, cursor, reply }) => {
+                        let auth_clone = auth.clone();
+                        let access_token = creds.access_token.clone();
+                        let dpop_pem = creds.dpop_private_key_pem.clone();
+                        let thread_slot = Arc::clone(&threads[slot]);
+                        let ev_tx_clone = ev_tx.clone();
+                        let mut read_shutdown = shutdown_rx.clone();
+                        let mut session_closed = session_close_rx.clone();
+                        tokio::spawn(async move {
+                            complete_rpc(&mut read_shutdown, reply, async {
+                                tokio::select! {
+                                    biased;
+                                    _ = session_closed.wait_for(|done| *done) => {
+                                        Err(SyncError::Proto(ProtoError::Closed))
+                                    }
+                                    res = async {
+                                        let signer = match dpop_pem.as_deref() {
+                                            Some(pem) => Some(P256DpopSigner::from_pkcs8_pem(pem)?),
+                                            None => None,
+                                        };
+                                        let signer_ref: Option<&dyn DpopSigner> =
+                                            signer.as_ref().map(|s| s as &dyn DpopSigner);
+                                        let page = auth_clone
+                                            .fetch_thread_history_page(
+                                                &thread_id,
+                                                &cursor,
+                                                &access_token,
+                                                signer_ref,
+                                            )
+                                            .await?;
+                                        let applied = {
+                                            let mut guard = thread_slot.write().await;
+                                            match guard.as_mut() {
+                                                Some(store)
+                                                    if store.thread_id() == thread_id
+                                                        && store
+                                                            .visit
+                                                            .as_ref()
+                                                            .is_some_and(ThreadVisit::is_current) =>
+                                                {
+                                                    store.apply_history_page(&cursor, page)
+                                                }
+                                                _ => false,
+                                            }
+                                        };
+                                        if applied {
+                                            publish_thread_update(&thread_slot, &ev_tx_clone, true).await;
+                                        }
+                                        Ok::<bool, SyncError>(applied)
+                                    } => res,
+                                }
+                            })
+                            .await;
+                        });
+                    }
                     Some(ControlMsg::CallRpc { deadline, method, payload, reply }) => {
-                        complete_rpc(shutdown_rx, reply, async {
-                            let raw = conn.call_raw_until(&method, payload, deadline).await?;
-                            Ok(serde_json::from_str(raw.get())?)
-                        }).await;
+                        if is_read_only_rpc(&method) {
+                            let read_conn = conn.clone();
+                            let mut read_shutdown = shutdown_rx.clone();
+                            let mut session_closed = session_close_rx.clone();
+                            tokio::spawn(async move {
+                                complete_rpc(&mut read_shutdown, reply, async {
+                                    tokio::select! {
+                                        biased;
+                                        _ = session_closed.wait_for(|done| *done) => Err(SyncError::Proto(ProtoError::Closed)),
+                                        res = read_conn.call_raw_until(&method, payload, deadline) => {
+                                            let raw = res?;
+                                            Ok(serde_json::from_str(raw.get())?)
+                                        }
+                                    }
+                                })
+                                .await;
+                            });
+                        } else if let Err(err) = rpc_tx.send(QueuedRpc::Value { deadline, method, payload, reply }) {
+                            if let QueuedRpc::Value { reply, .. } = err.0 {
+                                let _ = reply.send(Err(SyncError::Proto(ProtoError::Closed)));
+                            }
+                        }
+                    }
+                    Some(ControlMsg::CallRpcRawJson { deadline, method, payload_json, reply }) => {
+                        if is_read_only_rpc(&method) {
+                            let read_conn = conn.clone();
+                            let mut read_shutdown = shutdown_rx.clone();
+                            let mut session_closed = session_close_rx.clone();
+                            tokio::spawn(async move {
+                                complete_rpc(&mut read_shutdown, reply, async {
+                                    tokio::select! {
+                                        biased;
+                                        _ = session_closed.wait_for(|done| *done) => Err(SyncError::Proto(ProtoError::Closed)),
+                                        res = read_conn.call_raw_json_until(&method, &payload_json, deadline) => {
+                                            let raw = res?;
+                                            Ok(raw.get().to_owned())
+                                        }
+                                    }
+                                })
+                                .await;
+                            });
+                        } else if let Err(err) = rpc_tx.send(QueuedRpc::RawJson { deadline, method, payload_json, reply }) {
+                            if let QueuedRpc::RawJson { reply, .. } = err.0 {
+                                let _ = reply.send(Err(SyncError::Proto(ProtoError::Closed)));
+                            }
+                        }
+                    }
+                    Some(ControlMsg::OpenStream { method, payload, reply }) => {
+                        let res = conn.subscribe_raw(&method, payload).await.map_err(SyncError::from);
+                        let _ = reply.send(res);
                     }
                 }
             }
@@ -1009,10 +1621,10 @@ async fn run_connected_session(
     }
 }
 
-async fn complete_rpc(
+async fn complete_rpc<T>(
     shutdown: &mut watch::Receiver<bool>,
-    mut reply: oneshot::Sender<Result<Value, SyncError>>,
-    work: impl Future<Output = Result<Value, SyncError>>,
+    mut reply: oneshot::Sender<Result<T, SyncError>>,
+    work: impl Future<Output = Result<T, SyncError>>,
 ) {
     // Keep mutations in order, but never wait on a cancelled caller or an old session.
     let result = tokio::select! {
@@ -1251,8 +1863,259 @@ mod shutdown_tests {
     #[tokio::test]
     async fn cancelled_caller_does_not_start_queued_work() {
         let (_keep, mut shutdown) = watch::channel(false);
-        let (reply, received) = oneshot::channel();
+        let (reply, received) = oneshot::channel::<Result<Value, SyncError>>();
         drop(received);
         complete_rpc(&mut shutdown, reply, async { panic!("cancelled work started") }).await;
+    }
+
+    #[tokio::test]
+    async fn thread_subscription_flush_emits_snapshots_on_open_and_resync_and_deltas_on_stream() {
+        use serde_json::json;
+
+        let (tx, _rx) = mpsc::channel(4);
+        let (shutdown_tx, _keep) = watch::channel(false);
+        let handle = SupervisorHandle {
+            tx, visits: Default::default(), shutdown_tx,
+            state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
+            shell: Arc::new(RwLock::new(ShellStore::new())),
+            threads: Default::default(),
+        };
+        let tracker = handle.visit_tracker();
+        let (events, mut out) = mpsc::channel(8);
+        let visit = handle.reserve_thread_visit();
+        let secondary = handle.reserve_secondary_visit();
+        assert!(tracker.is_current(visit.id()) && tracker.is_current(secondary.id()));
+
+        apply_selection(&handle.threads[PRIMARY], &events, &visit, Some(("t1".into(), None)), || ()).await.unwrap();
+        let Some(SupervisorEvent::ThreadUpdated { mut view, persist, .. }) = out.recv().await else {
+            panic!("expected full snapshot on open");
+        };
+        assert!(persist.is_none());
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        let sub = ThreadSubscription::new(&handle.threads[PRIMARY]);
+        let apply_raw = |store: &mut ThreadStore, frame: Value| {
+            let raw = RawValue::from_string(frame.to_string()).unwrap();
+            store.apply_stream_item(ThreadStreamItem::from_raw(raw).unwrap()).unwrap();
+        };
+        let ev = |seq: u64, kind: &str, payload: Value| json!({
+            "kind": "event", "sequence": seq,
+            "event": { "type": kind, "threadId": "t1", "occurredAt": "2026-12-09T00:00:01Z", "payload": payload }
+        });
+        let initial_proj = json!({
+            "thread": { "id": "t1", "title": "Flush Test" },
+            "runs": [{ "id": "r1", "status": "running" }],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-09T00:00:00Z"
+        });
+
+        // Initial server snapshot flushes as a full snapshot.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            json!({ "kind": "snapshot", "snapshotSequence": 1, "projection": initial_proj, "hasMoreHistory": false }));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadUpdated { view: snap_view, .. }) = out.recv().await else {
+            panic!("expected full snapshot after initial server snapshot");
+        };
+        view = snap_view;
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        // New row flushes as a delta upsert.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            ev(2, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hel", "streaming": true, "updatedAt": "t1" })));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, persist, .. }) = out.recv().await else { panic!("expected delta") };
+        assert!(persist.is_none() && delta.upserts.len() == 1 && view.apply_delta(&delta));
+        assert_eq!(view, handle.active_thread_view().await.unwrap());
+
+        // Coalesced text appends flush as a single delta-encoded text_append.
+        {
+            let mut guard = handle.threads[PRIMARY].write().await;
+            let store = guard.as_mut().unwrap();
+            apply_raw(store, ev(3, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hello", "streaming": true, "updatedAt": "t2" })));
+            apply_raw(store, ev(4, "turn-item.updated", json!({ "id": "m1", "threadId": "t1", "runId": "r1", "ordinal": 1, "type": "assistant_message", "text": "Hello!", "streaming": false, "updatedAt": "t3" })));
+        }
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, .. }) = out.recv().await else { panic!("expected delta") };
+        assert!(delta.upserts.is_empty() && delta.text_appends.len() == 1);
+        assert_eq!(delta.text_appends[0].text_append.as_deref(), Some("lo!"));
+        assert_eq!(delta.metadata.as_ref().unwrap().latest_run_output_chars, 6);
+        assert!(view.apply_delta(&delta) && view == handle.active_thread_view().await.unwrap());
+
+        // Persist-only flush emits an empty delta carrying the cached seed.
+        sub.flush(&events, true).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, persist, .. }) = out.recv().await else { panic!("expected persist delta") };
+        assert!(delta.is_empty() && persist.unwrap().sequence == 4);
+
+        // Rollback emits a removal delta.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            ev(5, "run.updated", json!({ "id": "r1", "status": "rolled_back" })));
+        sub.flush(&events, false).await;
+        let Some(SupervisorEvent::ThreadDelta { delta, .. }) = out.recv().await else { panic!("expected removal delta") };
+        assert_eq!(delta.removed_item_ids, vec!["m1".to_string()]);
+        assert!(view.apply_delta(&delta) && view == handle.active_thread_view().await.unwrap());
+
+        // Resync snapshot emits a full snapshot again.
+        apply_raw(handle.threads[PRIMARY].write().await.as_mut().unwrap(),
+            json!({ "kind": "snapshot", "snapshotSequence": 10, "projection": initial_proj, "hasMoreHistory": false }));
+        sub.flush(&events, true).await;
+        let Some(SupervisorEvent::ThreadUpdated { view: resync_view, persist, .. }) = out.recv().await else {
+            panic!("expected full snapshot on resync");
+        };
+        assert_eq!(persist.unwrap().sequence, 10);
+        assert_eq!(resync_view, handle.active_thread_view().await.unwrap());
+
+        // Switching primary retires old primary visit while keeping secondary visit current.
+        let next_primary = handle.reserve_thread_visit();
+        assert!(!tracker.is_current(visit.id()) && tracker.is_current(next_primary.id()) && tracker.is_current(secondary.id()));
+    }
+
+    #[test]
+    fn heavy_mutations_get_extended_rpc_timeout() {
+        assert_eq!(rpc_timeout_for("projects.mutate"), Duration::from_secs(180));
+        assert_eq!(rpc_timeout_for("server.runStorageCleanup"), Duration::from_secs(180));
+        assert_eq!(rpc_timeout_for("orchestration.dispatchCommand"), DEFAULT_RPC_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn unary_rpc_does_not_deadlock_when_shell_stream_exceeds_channel_capacity() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (server_done_tx, mut server_done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut shell_req_id: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    _ = &mut server_done_rx => break,
+                    maybe_msg = ws.next() => {
+                        let Some(Ok(msg)) = maybe_msg else { break };
+                        let Message::Text(text) = msg else { continue };
+                        let parsed: Value = serde_json::from_str(&text).unwrap();
+                        if parsed.get("_tag").and_then(Value::as_str) != Some("Request") {
+                            continue;
+                        }
+                        let req_id = parsed["id"].as_str().unwrap().to_string();
+                        let tag = parsed["tag"].as_str().unwrap();
+
+                        if tag == methods::SUBSCRIBE_SHELL {
+                            shell_req_id = Some(req_id.clone());
+                            let snap = json!({
+                                "_tag": "Chunk",
+                                "requestId": req_id,
+                                "values": [{
+                                    "kind": "snapshot",
+                                    "snapshot": {
+                                        "snapshotSequence": 1,
+                                        "projects": [{
+                                            "id": "p1",
+                                            "title": "ToDelete",
+                                            "workspaceRoot": "/tmp/to-delete",
+                                            "deletedAt": null
+                                        }],
+                                        "threads": []
+                                    }
+                                }]
+                            });
+                            ws.send(Message::Text(snap.to_string().into())).await.unwrap();
+                        } else if tag == "projects.mutate" {
+                            let shell_id = shell_req_id.clone().expect("shell stream must be open");
+                            // Emit 200 shell events (> t3-proto's 128-slot stream channel) BEFORE
+                            // replying to the unary RPC. Previously, awaiting CallRpc inline inside
+                            // run_connected_session caused a circular deadlock until RPC timeout.
+                            for seq in 2..=201u64 {
+                                let ev = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": shell_id,
+                                    "values": [{
+                                        "kind": "event",
+                                        "event": {
+                                            "sequence": seq,
+                                            "type": "thread.deleted",
+                                            "payload": { "threadId": format!("t-{seq}") }
+                                        }
+                                    }]
+                                });
+                                ws.send(Message::Text(ev.to_string().into())).await.unwrap();
+                            }
+                            let reply = json!({
+                                "_tag": "Exit",
+                                "requestId": req_id,
+                                "exit": { "_tag": "Success", "value": { "deleted": true } }
+                            });
+                            ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+
+        let conn = RpcConnection::connect(ConnectConfig::new(format!("ws://{addr}"))).await.unwrap();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let shell = Arc::new(RwLock::new(ShellStore::new()));
+        let threads: ThreadSlots = Default::default();
+
+        let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let creds = SessionCredentials {
+            url: format!("http://{addr}"),
+            access_token: "test-tok".to_string(),
+            expires_at_epoch_secs: None,
+            dpop_private_key_pem: None,
+            cf_access: None,
+            expected_environment_id: "env-1".to_string(),
+        };
+
+        let session = tokio::spawn({
+            let conn = conn.clone();
+            let shell = shell.clone();
+            let threads = threads.clone();
+            async move {
+                run_connected_session(
+                    &conn,
+                    &auth,
+                    &creds,
+                    &mut ctrl_rx,
+                    &mut shutdown_rx,
+                    &ev_tx,
+                    &shell,
+                    &threads,
+                )
+                .await
+            }
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        ctrl_tx
+            .send(ControlMsg::CallRpc {
+                deadline: Instant::now() + Duration::from_secs(5),
+                method: "projects.mutate".to_string(),
+                payload: json!({ "type": "project.delete", "projectId": "p1" }),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .expect("RPC must not deadlock when >128 shell events precede the Exit frame")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["deleted"], true);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_done_tx.send(());
+        let _ = session.await;
+        let _ = server.await;
+        // Drain ev_rx just to avoid unused warning.
+        let _ = ev_rx.try_recv();
     }
 }

@@ -1,0 +1,1135 @@
+import Foundation
+
+struct GitRefItem: Identifiable, Hashable, Sendable {
+    var id: String { name }
+    let name: String
+    let current: Bool
+    let isDefault: Bool
+    let isRemote: Bool
+}
+
+struct SlashCommandOption: Identifiable, Hashable, Sendable {
+    enum Kind: String, Sendable {
+        case builtIn
+        case providerCommand
+        case skill
+    }
+    let id: String
+    let command: String       // without leading "/"
+    let description: String
+    let kind: Kind
+    let providerName: String?
+
+    var displayLabel: String { "/\(command)" }
+}
+
+struct LiveDiffPreviewResult: Sendable {
+    let parsed: FfiParsedDiff
+    let baseRef: String?
+    let headRef: String?
+    let title: String
+    let truncated: Bool
+}
+
+enum ChangesSourceMode: String, CaseIterable, Identifiable {
+    case workingTree = "working-tree"
+    case branchRange = "branch-range"
+    case checkpoint = "checkpoint"
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .workingTree: return "Working Tree"
+        case .branchRange: return "Branch"
+        case .checkpoint: return "Checkpoint"
+        }
+    }
+}
+
+extension FfiModelSelectionOptionValue {
+    var descriptor: ThreadModelOptionValue {
+        switch self {
+        case .text(let value): return .text(value)
+        case .bool(let value): return .bool(value)
+        }
+    }
+}
+
+extension ThreadModelOptionDescriptor {
+    var ffi: FfiModelSelectionOption {
+        let ffiValue: FfiModelSelectionOptionValue
+        switch value {
+        case .text(let v): ffiValue = .text(value: v)
+        case .bool(let v): ffiValue = .bool(value: v)
+        }
+        return FfiModelSelectionOption(id: id, value: ffiValue)
+    }
+}
+
+extension FfiThreadModelSelection {
+    var descriptor: ThreadModelSelectionDescriptor {
+        ThreadModelSelectionDescriptor(
+            instanceId: instanceId,
+            provider: provider,
+            model: model,
+            options: options.map { ThreadModelOptionDescriptor(id: $0.id, value: $0.value.descriptor) }
+        )
+    }
+}
+
+extension FfiProviderEntry {
+    var descriptor: ProviderCatalogDescriptor {
+        ProviderCatalogDescriptor(
+            instanceId: instanceId,
+            driver: driver,
+            displayName: displayName,
+            enabled: enabled,
+            models: models.map { model in
+                ProviderModelDescriptor(
+                    slug: model.slug,
+                    name: model.name,
+                    reasoningOptionId: model.reasoningOptionId,
+                    reasoningOptions: model.reasoningOptions.map {
+                        ThreadEffortChoice(id: $0.id, label: $0.label)
+                    },
+                    excludedReasoningOptionIds: model.excludedReasoningOptionIds
+                )
+            }
+        )
+    }
+}
+
+extension ClientStore {
+    // MARK: - Generic RPC Bridge
+
+    func callRpc(
+        _ method: String,
+        payload: [String: Any] = [:],
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> [String: Any] {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let activeEnv = activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let env: String
+        if let explicitEnvironmentId {
+            guard activeEnv == explicitEnvironmentId else {
+                throw CancellationError()
+            }
+            env = explicitEnvironmentId
+        } else {
+            env = activeEnv
+        }
+        let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [])
+        let payloadJson = String(data: payloadData, encoding: .utf8) ?? "{}"
+        let core = self.core
+        let raw: String = try await Task.detached(priority: .userInitiated) {
+            try core.callRpcJson(environmentId: env, method: method, payloadJson: payloadJson)
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        if let explicitEnvironmentId, activeProfile?.environmentId != explicitEnvironmentId {
+            throw CancellationError()
+        }
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+
+    // MARK: - Project CRUD
+
+    func createProject(title: String, workspaceRoot: String, createIfMissing: Bool) async throws {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRoot = workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedRoot.isEmpty else {
+            throw NSError(domain: "ZxczMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Project title and workspace path are required."])
+        }
+        let projectId = "proj:\(UUID().uuidString.lowercased())"
+        let commandId = "cmd:\(UUID().uuidString.lowercased())"
+        _ = try await callRpc("projects.mutate", payload: [
+            "type": "project.create",
+            "commandId": commandId,
+            "projectId": projectId,
+            "title": trimmedTitle,
+            "workspaceRoot": trimmedRoot,
+            "createWorkspaceRootIfMissing": createIfMissing,
+        ])
+    }
+
+    func createNewProject(name: String) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "ZxczMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Project name is required."])
+        }
+        _ = try await callRpc("projects.createNew", payload: ["name": trimmed])
+    }
+
+    func updateProject(projectId: String, title: String? = nil, pinned: Bool? = nil, archived: Bool? = nil) async throws {
+        var payload: [String: Any] = [
+            "type": "project.update",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "projectId": projectId,
+        ]
+        if let title { payload["title"] = title.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let pinned { payload["pinned"] = pinned }
+        if let archived { payload["archived"] = archived }
+        _ = try await callRpc("projects.mutate", payload: payload)
+    }
+
+    func deleteProject(
+        projectId: String,
+        force: Bool = true,
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws {
+        var payload: [String: Any] = [
+            "type": "project.delete",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "projectId": projectId,
+            "force": force,
+        ]
+        if let expectedThreadIds {
+            payload["expectedThreadIds"] = expectedThreadIds
+        }
+        if let snapshotSequence {
+            payload["snapshotSequence"] = NSNumber(value: snapshotSequence)
+        }
+        _ = try await callRpc(
+            "projects.mutate",
+            payload: payload,
+            environmentId: explicitEnvironmentId,
+            on: expectedGeneration
+        )
+    }
+
+    func deleteProjectCompletely(
+        project: FfiProjectRow,
+        runStorageCleanup: Bool,
+        expectedThreadIds: [String]? = nil,
+        snapshotSequence: UInt64? = nil,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws {
+        let targetEnv = explicitEnvironmentId ?? activeProfile?.environmentId
+        let generation = expectedGeneration ?? connectionGeneration
+        try await deleteProject(
+            projectId: project.id,
+            force: true,
+            expectedThreadIds: expectedThreadIds,
+            snapshotSequence: snapshotSequence,
+            environmentId: targetEnv,
+            on: generation
+        )
+        if runStorageCleanup {
+            _ = try? await callRpc(
+                "server.runStorageCleanup",
+                payload: [:],
+                environmentId: targetEnv,
+                on: generation
+            )
+        }
+    }
+
+    // MARK: - Thread CRUD & Runtime/Effort
+
+    func renameThread(_ threadId: String, title: String) async throws {
+        guard let env = activeProfile?.environmentId else { return }
+        let core = self.core
+        try await Task.detached(priority: .userInitiated) {
+            try core.renameThread(environmentId: env, threadId: threadId, title: title)
+        }.value
+    }
+
+    func deleteThread(_ threadId: String) async throws {
+        guard let env = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
+        let core = self.core
+        try await Task.detached(priority: .userInitiated) {
+            try core.deleteThread(environmentId: env, threadId: threadId)
+        }.value
+        guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
+        clearDeletedPrimarySelection(threadId)
+        clearDeletedSecondarySelection(threadId)
+    }
+
+    func snoozeThread(_ threadId: String, until date: Date) async throws {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.snooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "snoozedUntil": iso.string(from: date),
+        ])
+    }
+
+    func unsnoozeThread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.unsnooze",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "reason": "user",
+        ])
+    }
+
+    func markThreadUnread(_ threadId: String) async throws {
+        _ = try await callRpc("orchestration.dispatchCommand", payload: [
+            "type": "thread.mark-unread",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+        ])
+    }
+
+    /// Instantly creates a new thread using server defaults (no modal dialog).
+    /// Users can adjust model, mode, or effort right inside the chat composer.
+    func quickCreateThread(projectId explicitProjectId: String? = nil) {
+        let activeProjectId = selectedThreadId.flatMap { tid in
+            sidebar.threads.first(where: { $0.id == tid })?.projectId
+        }
+        let targetProjectId = explicitProjectId
+            ?? activeProjectId
+            ?? sidebar.projects.first(where: { !$0.archived && !$0.workspaceRoot.isEmpty && $0.title.lowercased() != "no project" })?.id
+            ?? sidebar.projects.first(where: { !$0.archived })?.id
+
+        guard let projectId = targetProjectId else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let enabledProviders = providers.filter { $0.enabled && !$0.models.isEmpty }
+        var chosenProvider = enabledProviders.first
+        var chosenModel = chosenProvider?.models.first
+
+        if hasLoadedServerSettingsForActiveProfile,
+           let defInst = decodedServerSettings.nestedString("defaultModelSelection", key: "instanceId"),
+           let defModel = decodedServerSettings.nestedString("defaultModelSelection", key: "model"),
+           let matchedProvider = enabledProviders.first(where: { $0.instanceId == defInst }),
+           let matchedModel = matchedProvider.models.first(where: { $0.slug == defModel }) {
+            chosenProvider = matchedProvider
+            chosenModel = matchedModel
+        }
+
+        guard let provider = chosenProvider, let model = chosenModel else {
+            showNewThreadSheet = true
+            return
+        }
+
+        let defaultRuntime = preferredDefaultRuntimeMode
+        let generation = connectionGeneration
+
+        Task {
+            do {
+                try await launchNewThread(
+                    on: generation,
+                    projectId: projectId,
+                    title: "New thread",
+                    providerInstanceId: provider.instanceId,
+                    driver: provider.driver,
+                    model: model.slug,
+                    runtimeMode: defaultRuntime,
+                    interactionMode: "default",
+                    initialMessage: nil
+                )
+                showGridMonitor = false
+                mainDestination = .chat
+            } catch {
+                errorBanner = error.localizedDescription
+            }
+        }
+    }
+
+    func reusePromptInActiveComposer(_ text: String, secondary: Bool = false) {
+        if secondary {
+            guard let visit = secondaryComposer.visit else { return }
+            editSecondaryDraft(text, on: visit)
+        } else {
+            guard let visit = composer.visit else { return }
+            editDraft(text, on: visit)
+        }
+    }
+
+    func forkThreadFromResponse(_ responseExcerpt: String, runId: String? = nil, secondary: Bool = false) {
+        let sourceTid = secondary ? secondaryThreadId : selectedThreadId
+        guard let tid = sourceTid,
+              let targetEnv = activeProfile?.environmentId else {
+            return
+        }
+        let sourceTitle = sidebar.threads.first(where: { $0.id == tid })?.title
+            ?? (secondary ? secondaryThread?.title : activeThread?.title)
+            ?? "Thread"
+        let trimmed = responseExcerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = String(trimmed.prefix(2400))
+        let seedPrompt = excerpt.isEmpty
+            ? ""
+            : "Continuing in a forked thread from \"\(sourceTitle)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+        let trimmedRunId = runId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sourcePoint: [String: Any] = trimmedRunId.isEmpty
+            ? ["type": "latest_stable"]
+            : ["type": "run", "runId": trimmedRunId]
+        let newThreadId = UUID().uuidString.lowercased()
+        let generation = connectionGeneration
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "thread.fork",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "sourceThreadId": tid,
+                        "targetThreadId": newThreadId,
+                        "sourcePoint": sourcePoint,
+                        "title": "Fork: \(sourceTitle)",
+                    ],
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                if !seedPrompt.isEmpty {
+                    try? core.saveDraft(environmentId: targetEnv, threadId: newThreadId, text: seedPrompt)
+                }
+                showGridMonitor = false
+                mainDestination = .chat
+                if secondary {
+                    if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil {
+                        if selectedThreadId == nil {
+                            _ = selectThread(newThreadId)
+                        } else if secondaryError == nil || secondaryError?.isEmpty == true {
+                            showPaneError("Forked thread created, but split pane could not switch while disconnected or saving draft.", secondary: true)
+                        }
+                    }
+                } else {
+                    _ = selectThread(newThreadId)
+                }
+            } catch {
+                showPaneError(error.localizedDescription, secondary: secondary)
+            }
+        }
+    }
+
+    func openRelatedThread(_ targetThreadId: String, secondary: Bool) {
+        showGridMonitor = false
+        mainDestination = .chat
+        if secondary {
+            if selectedThreadId == targetThreadId {
+                showPaneError("That thread is already open in the primary pane.", secondary: true)
+                return
+            }
+            if selectSecondaryThread(targetThreadId, allowUnlisted: true) == nil, secondaryThreadId != targetThreadId {
+                if secondaryError == nil || secondaryError?.isEmpty == true {
+                    showPaneError("Unable to open thread in split pane while disconnected or saving draft.", secondary: true)
+                }
+            }
+        } else {
+            if secondaryThreadId == targetThreadId {
+                showPaneError("That thread is already open in the split pane.", secondary: false)
+                return
+            }
+            _ = selectThread(targetThreadId)
+        }
+    }
+
+    @discardableResult
+    func setActiveThreadModelWithEffort(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        reasoningEffort: ReasoningEffortLevel,
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
+    ) -> Task<Void, Never>? {
+        setActiveThreadModelWithEffort(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            effortValue: reasoningEffort.wireValue,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions
+        )
+    }
+
+    @discardableResult
+    func setActiveThreadModelWithEffort(
+        providerInstanceId: String,
+        driver: String,
+        model: String,
+        effortValue: String?,
+        effortOptionId: String? = nil,
+        preservedOptions: [ThreadModelOptionDescriptor] = []
+    ) -> Task<Void, Never>? {
+        guard !isActiveThreadModelSwitchPending else { return nil }
+        return setActiveThreadModel(
+            providerInstanceId: providerInstanceId,
+            driver: driver,
+            model: model,
+            reasoningEffort: effortValue,
+            effortOptionId: effortOptionId,
+            preservedOptions: preservedOptions.map(\.ffi)
+        )
+    }
+
+    // MARK: - Rich Message Dispatch (Attachments + Queue/Steer)
+
+    @discardableResult
+    func submitRichMessage(
+        on visit: ComposerDraftState.Visit,
+        dispatchMode: String,
+        targetRunId: String?,
+        secondary: Bool = false
+    ) -> Task<Void, Never>? {
+        let environmentId = visit.origin.environment
+        guard activeProfile?.environmentId == environmentId else { return nil }
+        guard let session = beginRichSend(on: visit, secondary: secondary) else { return nil }
+        let origin = session.draft.visit.origin
+        let threadId = origin.thread
+        let text = session.draft.text
+        let sendImages = session.images
+        let generation = connectionGeneration
+        return Task {
+            guard self.connectionGeneration == generation,
+                  self.activeProfile?.environmentId == environmentId else {
+                self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                return
+            }
+            do {
+                try await self.flushRichSendDraft(session, secondary: secondary)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else {
+                    self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                    return
+                }
+                let draftCleared = try await self.sendRichMessage(
+                    environmentId: environmentId,
+                    on: generation,
+                    threadId: threadId,
+                    text: text,
+                    images: sendImages,
+                    dispatchMode: dispatchMode,
+                    targetRunId: targetRunId
+                )
+                // Dispatch succeeded (server ACKed); honor the clear for this submission ID even after a reconnect.
+                self.finishRichSend(session, dispatched: true, draftCleared: draftCleared, secondary: secondary)
+            } catch {
+                self.finishRichSend(session, dispatched: false, draftCleared: false, secondary: secondary)
+                if self.connectionGeneration == generation,
+                   self.activeProfile?.environmentId == environmentId,
+                   !(error is CancellationError) {
+                    self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
+                }
+            }
+        }
+    }
+
+    func sendRichMessage(
+        environmentId: String,
+        on generation: UUID,
+        threadId: String,
+        text: String,
+        images: [PendingImageAttachment],
+        dispatchMode: String,
+        targetRunId: String?
+    ) async throws -> Bool {
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
+        }
+        let core = self.core
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try core.prepareRichMessage(
+                environmentId: environmentId,
+                threadId: threadId,
+                text: text
+            )
+        }.value
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
+        }
+        let messageId = "msg:\(UUID().uuidString.lowercased())"
+        let attachJson: String
+        if !images.isEmpty {
+            // Upload image attachments via persistChatAttachments and arbitrary files via signed upload URLs off MainActor.
+            attachJson = try await Task.detached(priority: .userInitiated) {
+                var persistedItems: [[String: Any]] = []
+                let imageOnly = images.filter { $0.kind == .image }
+                let fileOnly = images.filter { $0.kind == .file }
+
+                if !imageOnly.isEmpty {
+                    let payloadJson = try PendingImageAttachment.encodePersistAttachmentsRequestJson(
+                        threadId: threadId,
+                        messageId: messageId,
+                        images: imageOnly
+                    )
+                    let raw = try core.callRpcJson(
+                        environmentId: environmentId,
+                        method: "assets.persistChatAttachments",
+                        payloadJson: payloadJson
+                    )
+                    let extractedJson = try PendingImageAttachment.extractPersistedAttachmentsJson(
+                        from: raw,
+                        expectedCount: imageOnly.count
+                    )
+                    if let data = extractedJson.data(using: .utf8),
+                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                        persistedItems.append(contentsOf: arr)
+                    }
+                }
+
+                for file in fileOnly {
+                    let recordJson = try core.uploadChatAttachment(
+                        environmentId: environmentId,
+                        attachmentType: "file",
+                        name: file.name,
+                        mimeType: file.mimeType,
+                        data: file.data
+                    )
+                    guard let data = recordJson.data(using: .utf8),
+                          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw PendingImageAttachment.UploadResponseError.invalidResponse
+                    }
+                    persistedItems.append(dict)
+                }
+
+                guard let encoded = try? JSONSerialization.data(withJSONObject: persistedItems, options: []),
+                      let finalJson = String(data: encoded, encoding: .utf8) else {
+                    throw PendingImageAttachment.UploadResponseError.invalidResponse
+                }
+                return finalJson
+            }.value
+        } else {
+            attachJson = "[]"
+        }
+
+        guard connectionGeneration == generation,
+              activeProfile?.environmentId == environmentId else {
+            throw CancellationError()
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
+            try core.dispatchPreparedRichMessage(
+                prepared: prepared,
+                messageId: messageId,
+                attachmentsJson: attachJson,
+                dispatchMode: dispatchMode,
+                targetRunId: targetRunId
+            )
+        }.value
+    }
+
+    // MARK: - Workspace Files & Live Git Diff / Branches
+
+    func searchProjectFiles(
+        cwd: String,
+        query: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [String] {
+        let res = try await callRpc(
+            "projects.searchEntries",
+            payload: [
+                "cwd": cwd,
+                "query": query,
+                "limit": 15,
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
+        guard let entries = res["entries"] as? [[String: Any]] else { return [] }
+        return entries.compactMap { $0["path"] as? String }
+    }
+
+    func fetchLiveGitDiff(
+        cwd: String,
+        sourceKind: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> LiveDiffPreviewResult {
+        let res = try await callRpc(
+            "review.getDiffPreview",
+            payload: [
+                "cwd": cwd,
+                "sourceKind": sourceKind,
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
+        let sources = res["sources"] as? [[String: Any]] ?? []
+        let chosen = sources.first(where: { ($0["kind"] as? String) == sourceKind }) ?? sources.first
+        let rawDiff = (chosen?["diff"] as? String) ?? ""
+        let baseRef = chosen?["baseRef"] as? String
+        let headRef = chosen?["headRef"] as? String
+        let title = (chosen?["title"] as? String) ?? (sourceKind == "branch-range" ? "Branch Changes" : "Working Tree")
+        let truncated = (chosen?["truncated"] as? Bool) ?? false
+        let core = self.core
+        let parsed = await Task.detached(priority: .userInitiated) {
+            core.parseUnifiedDiff(rawDiff: rawDiff)
+        }.value
+        return LiveDiffPreviewResult(
+            parsed: parsed,
+            baseRef: baseRef,
+            headRef: headRef,
+            title: title,
+            truncated: truncated
+        )
+    }
+
+    func fetchCheckpointTurns(
+        for threadId: String,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async -> [FfiCheckpointTurn] {
+        if let expectedGeneration, connectionGeneration != expectedGeneration { return [] }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else { return [] }
+        let core = self.core
+        let turns = await Task.detached(priority: .userInitiated) {
+            core.listCheckpointTurns(environmentId: env, threadId: threadId)
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration { return [] }
+        return turns
+    }
+
+    func fetchTurnDiff(
+        threadId: String,
+        fromTurnCount: UInt64,
+        toTurnCount: UInt64,
+        ignoreWhitespace: Bool,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> FfiParsedDiff? {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let core = self.core
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try core.getTurnDiff(
+                environmentId: env,
+                threadId: threadId,
+                fromTurnCount: fromTurnCount,
+                toTurnCount: toTurnCount,
+                ignoreWhitespace: ignoreWhitespace
+            )
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        return parsed
+    }
+
+    func fetchFullThreadDiff(
+        threadId: String,
+        ignoreWhitespace: Bool,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
+    ) async throws -> FfiParsedDiff? {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let core = self.core
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try core.getFullThreadDiffWithOptions(
+                environmentId: env,
+                threadId: threadId,
+                ignoreWhitespace: ignoreWhitespace
+            )
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        return parsed
+    }
+
+    // MARK: - Persisted Per-Thread Scroll Anchor (#282)
+
+    func loadThreadScrollAnchor(for threadId: String?) -> FfiScrollAnchor? {
+        guard let threadId, let env = activeProfile?.environmentId else { return nil }
+        return try? core.loadThreadScrollAnchor(environmentId: env, threadId: threadId)
+    }
+
+    func saveThreadScrollAnchor(for threadId: String?, anchorItemId: String?, pinnedToBottom: Bool) {
+        guard let threadId, let env = activeProfile?.environmentId else { return }
+        let core = self.core
+        Task.detached(priority: .utility) {
+            try? core.saveThreadScrollAnchor(
+                environmentId: env,
+                threadId: threadId,
+                anchorItemId: anchorItemId,
+                pinnedToBottom: pinnedToBottom
+            )
+        }
+    }
+
+    func fetchGitRefs(
+        cwd: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async -> [GitRefItem] {
+        do {
+            let res = try await callRpc(
+                "vcs.listRefs",
+                payload: ["cwd": cwd],
+                environmentId: environmentId,
+                on: generation
+            )
+            guard let refs = res["refs"] as? [[String: Any]] else { return [] }
+            return refs.compactMap { item in
+                guard let name = item["name"] as? String else { return nil }
+                return GitRefItem(
+                    name: name,
+                    current: (item["current"] as? Bool) ?? false,
+                    isDefault: (item["isDefault"] as? Bool) ?? false,
+                    isRemote: (item["isRemote"] as? Bool) ?? false
+                )
+            }
+        } catch {
+            return []
+        }
+    }
+
+    func switchGitRef(
+        cwd: String,
+        refName: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws {
+        _ = try await callRpc(
+            "vcs.switchRef",
+            payload: [
+                "cwd": cwd,
+                "refName": refName,
+            ],
+            environmentId: environmentId,
+            on: generation
+        )
+    }
+
+    func pullGit(
+        cwd: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws {
+        _ = try await callRpc(
+            "vcs.pull",
+            payload: ["cwd": cwd],
+            environmentId: environmentId,
+            on: generation
+        )
+    }
+
+    // MARK: - Server Environment TimeZone (matches Web `server.getConfig -> environment.timeZone`)
+
+    func refreshServerTimeZone(environmentId: String) {
+        let generation = connectionGeneration
+        Task {
+            do {
+                let res = try await callRpc("server.getConfig", payload: [:], environmentId: environmentId, on: generation)
+                guard self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else { return }
+                if let env = res["environment"] as? [String: Any],
+                   let tz = env["timeZone"] as? String,
+                   !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if self.serverTimeZone != trimmed {
+                        self.serverTimeZone = trimmed
+                        self.onServerTimeZoneUpdated?(trimmed)
+                    }
+                }
+            } catch {
+                // Non-fatal: keep existing or fallback timezone.
+            }
+        }
+    }
+
+    // MARK: - Provider Slash Commands & Skills (from server.getConfig)
+
+    func fetchProviderSlashCommands(
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [SlashCommandOption] {
+        let targetEnv = environmentId ?? activeProfile?.environmentId
+        let targetGen = generation ?? connectionGeneration
+        let res = try await callRpc(
+            "server.getConfig",
+            payload: [:],
+            environmentId: targetEnv,
+            on: targetGen
+        )
+        if self.connectionGeneration == targetGen,
+           self.activeProfile?.environmentId == targetEnv,
+           let env = res["environment"] as? [String: Any],
+           let tz = env["timeZone"] as? String,
+           !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.serverTimeZone != trimmed {
+                self.serverTimeZone = trimmed
+                self.onServerTimeZoneUpdated?(trimmed)
+            }
+        }
+        let providers = res["providers"] as? [[String: Any]] ?? []
+        var seen = Set<String>()
+        var result: [SlashCommandOption] = []
+        for p in providers {
+            let pName = (p["displayName"] as? String) ?? (p["provider"] as? String)
+            if let cmds = p["slashCommands"] as? [[String: Any]] {
+                for c in cmds {
+                    guard let rawName = c["name"] as? String else { continue }
+                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    guard !name.isEmpty, seen.insert("cmd:\(name.lowercased())").inserted else { continue }
+                    let desc = (c["description"] as? String)
+                        ?? ((c["input"] as? [String: Any])?["hint"] as? String)
+                        ?? "Run provider command"
+                    result.append(SlashCommandOption(
+                        id: "provider:\(name)",
+                        command: name,
+                        description: desc,
+                        kind: .providerCommand,
+                        providerName: pName
+                    ))
+                }
+            }
+            if let skills = p["skills"] as? [[String: Any]] {
+                for s in skills {
+                    guard let rawName = s["name"] as? String else { continue }
+                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    guard !name.isEmpty, seen.insert("skill:\(name.lowercased())").inserted else { continue }
+                    let desc = (s["description"] as? String) ?? "Use skill"
+                    result.append(SlashCommandOption(
+                        id: "skill:\(name)",
+                        command: name,
+                        description: desc,
+                        kind: .skill,
+                        providerName: pName
+                    ))
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - Queued Runs & Real Slash Commands (#266)
+
+    func cancelQueuedRun(threadId: String, runId: String, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.cancelQueuedRun(environmentId: envId, threadId: threadId, runId: runId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func editQueuedRun(threadId: String, runId: String, text: String, secondary: Bool = false, completed: (() -> Void)? = nil) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.editQueuedRun(environmentId: envId, threadId: threadId, runId: runId, text: text)
+        }) { result in
+            switch result {
+            case .success:
+                completed?()
+            case .failure(let err):
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func reorderQueuedRun(threadId: String, runId: String, beforeRunId: String?, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.reorderQueuedRun(environmentId: envId, threadId: threadId, runId: runId, beforeRunId: beforeRunId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func steerOrStartQueuedRun(threadId: String, queuedRunId: String, targetRunId: String?, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            if let targetRunId, !targetRunId.isEmpty {
+                try core.promoteQueuedRunToSteer(
+                    environmentId: envId,
+                    threadId: threadId,
+                    queuedRunId: queuedRunId,
+                    targetRunId: targetRunId
+                )
+            } else {
+                try core.startQueuedRun(environmentId: envId, threadId: threadId, runId: queuedRunId)
+            }
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    func resumeThreadQueue(threadId: String, secondary: Bool = false) {
+        guard let envId = activeProfile?.environmentId else { return }
+        perform(on: connectionGeneration, { [core] in
+            try core.resumeThreadQueue(environmentId: envId, threadId: threadId)
+        }) { result in
+            if case .failure(let err) = result {
+                self.showPaneError(Self.friendlyError(err), secondary: secondary)
+            }
+        }
+    }
+
+    /// Forks the thread into a side chat opened in the second pane (`/side`, `/btw`).
+    func startSideChat(fromThreadId sourceThreadId: String, prompt: String, secondary: Bool = false) {
+        guard let targetEnv = activeProfile?.environmentId else { return }
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newThreadId = UUID().uuidString.lowercased()
+        let generation = connectionGeneration
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: [
+                        "type": "thread.fork",
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                        "sourceThreadId": sourceThreadId,
+                        "targetThreadId": newThreadId,
+                        "sourcePoint": ["type": "latest_stable"],
+                        "title": "Side chat",
+                        "sideChat": true,
+                    ],
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                if !trimmedPrompt.isEmpty {
+                    _ = try await callRpc(
+                        "orchestration.dispatchCommand",
+                        payload: [
+                            "type": "message.dispatch",
+                            "createdBy": "user",
+                            "creationSource": "web",
+                            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                            "threadId": newThreadId,
+                            "messageId": "msg:\(UUID().uuidString.lowercased())",
+                            "text": trimmedPrompt,
+                            "attachments": [] as [[String: Any]],
+                            "dispatchMode": ["type": "start_immediately"],
+                        ],
+                        environmentId: targetEnv,
+                        on: generation
+                    )
+                    guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                }
+                showGridMonitor = false
+                mainDestination = .chat
+                if selectSecondaryThread(newThreadId, allowUnlisted: true) == nil {
+                    if selectedThreadId == nil {
+                        _ = selectThread(newThreadId)
+                    } else {
+                        showPaneError("Side chat created, but the second pane is busy.", secondary: secondary)
+                    }
+                }
+            } catch {
+                guard connectionGeneration == generation,
+                      activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                showPaneError(Self.friendlyError(error), secondary: secondary)
+            }
+        }
+    }
+
+    /// Dispatches a message with explicit `freshContext` (armed by `/clear`) or custom transformed text (`/audit`).
+    func dispatchCustomMessage(
+        threadId: String,
+        text: String,
+        freshContext: Bool = false,
+        runId: String? = nil,
+        queueIfActive: Bool = false,
+        secondary: Bool = false,
+        onSuccess: (() -> Void)? = nil
+    ) {
+        guard let targetEnv = activeProfile?.environmentId else { return }
+        let generation = connectionGeneration
+        let dispatchMode: [String: Any]
+        if let runId, !runId.isEmpty {
+            if freshContext || queueIfActive {
+                dispatchMode = ["type": "queue_after_active"]
+            } else {
+                dispatchMode = ["type": "steer_active", "targetRunId": runId]
+            }
+        } else {
+            dispatchMode = ["type": "start_immediately"]
+        }
+        var payload: [String: Any] = [
+            "type": "message.dispatch",
+            "createdBy": "user",
+            "creationSource": "web",
+            "commandId": "cmd:\(UUID().uuidString.lowercased())",
+            "threadId": threadId,
+            "messageId": "msg:\(UUID().uuidString.lowercased())",
+            "text": text,
+            "attachments": [] as [[String: Any]],
+            "dispatchMode": dispatchMode,
+        ]
+        if freshContext {
+            payload["freshContext"] = true
+        }
+        Task {
+            do {
+                _ = try await callRpc(
+                    "orchestration.dispatchCommand",
+                    payload: payload,
+                    environmentId: targetEnv,
+                    on: generation
+                )
+                guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
+                onSuccess?()
+            } catch {
+                guard connectionGeneration == generation,
+                      activeProfile?.environmentId == targetEnv,
+                      !(error is CancellationError) else { return }
+                showPaneError(Self.friendlyError(error), secondary: secondary)
+            }
+        }
+    }
+
+    func configuredCrossModelAuditReviewers() -> [(instanceId: String, model: String, optionsSummary: String?)] {
+        guard hasLoadedServerSettingsForActiveProfile,
+              let rawJson = serverSettingsJson,
+              let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reviewers = root["crossModelReviewers"] as? [[String: Any]] else {
+            return []
+        }
+        return reviewers.compactMap { entry in
+            guard let model = entry["model"] as? String, !model.isEmpty else { return nil }
+            let instanceId = (entry["instanceId"] as? String) ?? (entry["provider"] as? String) ?? ""
+            guard !instanceId.isEmpty else { return nil }
+            var optSummary: String?
+            if let opts = entry["options"] as? [[String: Any]], !opts.isEmpty {
+                let parts = opts.compactMap { opt -> String? in
+                    guard let id = opt["id"] as? String, let val = opt["value"] else { return nil }
+                    return "\(id)=\(val)"
+                }
+                if !parts.isEmpty { optSummary = parts.joined(separator: ", ") }
+            }
+            return (instanceId: instanceId, model: model, optionsSummary: optSummary)
+        }
+    }
+}

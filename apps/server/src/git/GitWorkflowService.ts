@@ -64,6 +64,13 @@ export class GitWorkflowService extends Context.Service<
       options?: GitManager.GitLocalStatusOptions,
     ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
     readonly currentBranch: (cwd: string) => Effect.Effect<string | null, GitManagerServiceError>;
+    readonly branchStatus: (cwd: string) => Effect.Effect<
+      {
+        readonly refName: string | null;
+        readonly isRepo: boolean;
+      },
+      GitManagerServiceError
+    >;
     readonly upstreamDivergence: (cwd: string) => Effect.Effect<
       {
         readonly refName: string;
@@ -337,19 +344,13 @@ export const make = Effect.gen(function* () {
     (input: Input) =>
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
-  return GitWorkflowService.of({
-    repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function* (cwd) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
-      if (inspected.kind === "remote-valid") {
-        return inspected.cwd;
-      }
-      if (inspected.kind === "remote-invalid") {
-        return yield* new GitManagerError({
-          operation: "GitWorkflowService.repositoryRoot",
-          cwd,
-          detail: inspected.detail,
-        });
-      }
+  const readRemoteLocalStatus = (cwd: string) =>
+    readRemoteLocalStatusIfRemote(cwd, {
+      capturedServices: capturedRemoteServices,
+    });
+
+  const readNativeRepositoryRoot = Effect.fn("GitWorkflowService.readNativeRepositoryRoot")(
+    function* (cwd: string) {
       return yield* registry.detect({ cwd }).pipe(
         Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
         Effect.mapError(
@@ -362,6 +363,53 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
+    },
+  );
+
+  const readNativeCurrentBranch = Effect.fn("GitWorkflowService.readNativeCurrentBranch")(
+    function* (cwd: string) {
+      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
+        return null;
+      }
+      const result = yield* git.execute({
+        operation: "GitWorkflowService.currentBranch",
+        cwd,
+        args: ["symbolic-ref", "--quiet", "HEAD"],
+        allowNonZeroExit: true,
+        timeoutMs: 5_000,
+      });
+      if (result.exitCode === 0) {
+        return trimAsciiWhitespace(result.stdout).replace(/^refs\/heads\//, "") || null;
+      }
+      if (result.exitCode === 1) return null;
+      return yield* new GitCommandError({
+        operation: "GitWorkflowService.currentBranch",
+        command: "git symbolic-ref",
+        cwd,
+        argumentCount: 3,
+        ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
+        stdoutLength: result.stdout.length,
+        stderrLength: result.stderr.length,
+        detail: "Failed to read the checked-out branch.",
+      });
+    },
+  );
+
+  return GitWorkflowService.of({
+    repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function* (cwd) {
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      if (inspected.kind === "remote-valid") {
+        const remoteLocal = yield* readRemoteLocalStatus(cwd);
+        return remoteLocal?.isRepo ? inspected.cwd : null;
+      }
+      if (inspected.kind === "remote-invalid") {
+        return yield* new GitManagerError({
+          operation: "GitWorkflowService.repositoryRoot",
+          cwd,
+          detail: inspected.detail,
+        });
+      }
+      return yield* readNativeRepositoryRoot(cwd);
     }),
     hasCommit: Effect.fn("GitWorkflowService.hasCommit")(function (input) {
       return ensureGitCommand("GitWorkflowService.hasCommit", input.cwd).pipe(
@@ -397,9 +445,7 @@ export const make = Effect.gen(function* () {
           );
     }),
     status: Effect.fn("GitWorkflowService.status")(function* (input) {
-      const remoteLocal = yield* readRemoteLocalStatusIfRemote(input.cwd, {
-        capturedServices: capturedRemoteServices,
-      });
+      const remoteLocal = yield* readRemoteLocalStatus(input.cwd);
       if (remoteLocal !== null) {
         return {
           ...remoteLocal,
@@ -417,9 +463,7 @@ export const make = Effect.gen(function* () {
       );
     }),
     localStatus: Effect.fn("GitWorkflowService.localStatus")(function* (input, options) {
-      const remoteLocal = yield* readRemoteLocalStatusIfRemote(input.cwd, {
-        capturedServices: capturedRemoteServices,
-      });
+      const remoteLocal = yield* readRemoteLocalStatus(input.cwd);
       if (remoteLocal !== null) {
         return remoteLocal;
       }
@@ -432,36 +476,20 @@ export const make = Effect.gen(function* () {
       );
     }),
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
-      const remoteLocal = yield* readRemoteLocalStatusIfRemote(cwd, {
-        capturedServices: capturedRemoteServices,
-      });
+      const remoteLocal = yield* readRemoteLocalStatus(cwd);
       if (remoteLocal !== null) {
         return remoteLocal.refName;
       }
-      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
-        return null;
+      return yield* readNativeCurrentBranch(cwd);
+    }),
+    branchStatus: Effect.fn("GitWorkflowService.branchStatus")(function* (cwd) {
+      const remoteLocal = yield* readRemoteLocalStatus(cwd);
+      if (remoteLocal !== null) {
+        return { refName: remoteLocal.refName, isRepo: remoteLocal.isRepo };
       }
-      const result = yield* git.execute({
-        operation: "GitWorkflowService.currentBranch",
-        cwd,
-        args: ["symbolic-ref", "--quiet", "HEAD"],
-        allowNonZeroExit: true,
-        timeoutMs: 5_000,
-      });
-      if (result.exitCode === 0) {
-        return trimAsciiWhitespace(result.stdout).replace(/^refs\/heads\//, "") || null;
-      }
-      if (result.exitCode === 1) return null;
-      return yield* new GitCommandError({
-        operation: "GitWorkflowService.currentBranch",
-        command: "git symbolic-ref",
-        cwd,
-        argumentCount: 3,
-        ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
-        stdoutLength: result.stdout.length,
-        stderrLength: result.stderr.length,
-        detail: "Failed to read the checked-out branch.",
-      });
+      const refName = yield* readNativeCurrentBranch(cwd);
+      const isRepo = refName !== null || (yield* readNativeRepositoryRoot(cwd)) !== null;
+      return { refName, isRepo };
     }),
     upstreamDivergence: Effect.fn("GitWorkflowService.upstreamDivergence")(function* (cwd) {
       const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,9 @@ pub mod methods {
     pub const SUBSCRIBE_SERVER_CONFIG: &str = "subscribeServerConfig";
     pub const SERVER_PROBE: &str = "server.probe";
     pub const SERVER_GET_CONFIG: &str = "server.getConfig";
+    pub const SERVER_GET_SETTINGS: &str = "server.getSettings";
+    pub const SERVER_UPDATE_SETTINGS: &str = "server.updateSettings";
+    pub const SERVER_REFRESH_PROVIDERS: &str = "server.refreshProviders";
     pub const SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
     pub const SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
     pub const DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";
@@ -215,6 +219,12 @@ pub struct PendingRuntimeRequestSummary {
     pub id: String,
     pub kind: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_capability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,6 +514,22 @@ pub struct ProjectedTurnItem {
     pub item: Value,
 }
 
+/// Wire shape for `GET /api/orchestration/threads/:threadId/history?cursor=...`
+/// (`OrchestrationV2ThreadHistoryPage`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryPage {
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub items: Vec<ProjectedTurnItem>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more_history: bool,
+    #[serde(default)]
+    pub subagents: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DomainEvent {
@@ -526,8 +552,7 @@ pub enum ThreadStreamItem {
     },
     Event {
         sequence: u64,
-        event_type: String,
-        event: Box<RawValue>,
+        event: DomainEvent,
     },
     UnknownEvent {
         sequence: u64,
@@ -543,8 +568,9 @@ impl ThreadStreamItem {
     pub fn from_raw(raw: Box<RawValue>) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Peek {
-            kind: String,
+        struct Peek<'a> {
+            #[serde(borrow)]
+            kind: Cow<'a, str>,
             #[serde(default)]
             snapshot_sequence: Option<u64>,
             #[serde(default)]
@@ -558,17 +584,12 @@ impl ThreadStreamItem {
             #[serde(default)]
             latest_local_turn_ordinal: Option<i64>,
             #[serde(default)]
-            event: Option<Box<RawValue>>,
+            event: Option<DomainEvent>,
             #[serde(default)]
             event_type: Option<String>,
         }
-        #[derive(Deserialize)]
-        struct EventTypePeek {
-            #[serde(rename = "type")]
-            event_type: String,
-        }
-        let p: Peek = serde_json::from_str(raw.get())?;
-        Ok(match p.kind.as_str() {
+        let p: Peek<'_> = serde_json::from_str(raw.get())?;
+        Ok(match p.kind.as_ref() {
             "synchronized" => Self::Synchronized,
             "snapshot" => Self::Snapshot {
                 snapshot_sequence: p
@@ -585,12 +606,10 @@ impl ThreadStreamItem {
                 let event = p
                     .event
                     .ok_or_else(|| serde::de::Error::missing_field("event"))?;
-                let et: EventTypePeek = serde_json::from_str(event.get())?;
                 Self::Event {
                     sequence: p
                         .sequence
                         .ok_or_else(|| serde::de::Error::missing_field("sequence"))?,
-                    event_type: et.event_type,
                     event,
                 }
             }
@@ -671,6 +690,8 @@ pub struct DispatchMessageCommand {
     pub attachments: Vec<Value>,
     pub dispatch_mode: DispatchMode,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_source: Option<&'static str>,
@@ -686,16 +707,33 @@ impl DispatchMessageCommand {
         text: impl Into<String>,
         dispatch_mode: DispatchMode,
     ) -> Self {
+        Self::with_details(
+            thread_id,
+            format!("msg:{}", uuid::Uuid::new_v4()),
+            text,
+            Vec::new(),
+            dispatch_mode,
+        )
+    }
+
+    pub fn with_details(
+        thread_id: impl Into<String>,
+        message_id: impl Into<String>,
+        text: impl Into<String>,
+        attachments: Vec<Value>,
+        dispatch_mode: DispatchMode,
+    ) -> Self {
         Self {
             command_type: "message.dispatch",
             command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
             thread_id: thread_id.into(),
-            message_id: format!("msg:{}", uuid::Uuid::new_v4()),
+            message_id: message_id.into(),
             text: text.into(),
-            attachments: Vec::new(),
+            attachments,
             dispatch_mode,
+            fresh_context: None,
             created_by: Some("user"),
-            creation_source: Some("desktop"),
+            creation_source: Some("web"),
         }
     }
 }
@@ -778,6 +816,27 @@ impl RespondRuntimeRequestCommand {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissUserInputCommand {
+    #[serde(rename = "type")]
+    pub command_type: &'static str,
+    pub command_id: String,
+    pub thread_id: String,
+    pub request_id: String,
+}
+
+impl DismissUserInputCommand {
+    pub fn new(thread_id: impl Into<String>, request_id: impl Into<String>) -> Self {
+        Self {
+            command_type: "thread.user-input.dismiss",
+            command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+        }
+    }
+}
+
 pub fn thread_simple_command(command_type: &str, thread_id: &str) -> Value {
     serde_json::json!({
         "type": command_type,
@@ -786,13 +845,129 @@ pub fn thread_simple_command(command_type: &str, thread_id: &str) -> Value {
     })
 }
 
+pub fn queued_run_cancel_command(thread_id: &str, run_id: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.cancel",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+    })
+}
+
+pub fn queued_run_edit_command(thread_id: &str, run_id: &str, text: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.edit",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+        "text": text,
+    })
+}
+
+pub fn queued_run_reorder_command(
+    thread_id: &str,
+    run_id: &str,
+    before_run_id: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "type": "queued-run.reorder",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+        "beforeRunId": before_run_id,
+    })
+}
+
+pub fn queued_run_start_command(thread_id: &str, run_id: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.start",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+    })
+}
+
+pub fn queued_message_promote_to_steer_command(
+    thread_id: &str,
+    queued_run_id: &str,
+    target_run_id: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "queued-message.promote-to-steer",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "queuedRunId": queued_run_id,
+        "targetRunId": target_run_id,
+    })
+}
+
+pub fn queue_resume_command(thread_id: &str) -> Value {
+    thread_simple_command("queue.resume", thread_id)
+}
+
+pub fn thread_visit_command(thread_id: &str) -> Value {
+    let visited_at = utc_iso_now();
+    serde_json::json!({
+        "type": "thread.visit",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "visitedAt": visited_at,
+    })
+}
+
+fn utc_iso_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    // Howard Hinnant's civil_from_days algorithm for UTC YYYY-MM-DDTHH:MM:SS.sssZ
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 pub fn thread_snooze_command(thread_id: &str, until_iso: &str) -> Value {
     serde_json::json!({
         "type": "thread.snooze",
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
-        "until": until_iso,
+        "snoozedUntil": until_iso,
     })
+}
+
+pub fn thread_unsnooze_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.unsnooze",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "reason": "user",
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WireModelOptionValue {
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireModelOption {
+    pub id: String,
+    pub value: WireModelOptionValue,
 }
 
 pub fn thread_model_selection_command(
@@ -801,15 +976,103 @@ pub fn thread_model_selection_command(
     driver: &str,
     model: &str,
 ) -> Value {
+    thread_model_selection_with_options_command(
+        thread_id,
+        provider_instance_id,
+        driver,
+        model,
+        None,
+        None,
+        &[],
+    )
+}
+
+pub fn thread_model_selection_with_options_command(
+    thread_id: &str,
+    provider_instance_id: &str,
+    driver: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+    effort_option_id: Option<&str>,
+    existing_options: &[WireModelOption],
+) -> Value {
+    let mut selection = serde_json::json!({
+        "provider": driver,
+        "instanceId": provider_instance_id,
+        "model": model,
+    });
+    let target_option_id = effort_option_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if driver == "claudeAgent" {
+                "effort"
+            } else {
+                "reasoningEffort"
+            }
+        });
+    let next_effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut options: Vec<WireModelOption> = Vec::with_capacity(existing_options.len() + 1);
+    let mut replaced = false;
+    for opt in existing_options {
+        let id = opt.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id == target_option_id {
+            if let Some(effort) = next_effort
+                && !replaced
+            {
+                options.push(WireModelOption {
+                    id: target_option_id.to_string(),
+                    value: WireModelOptionValue::Text(effort.to_string()),
+                });
+                replaced = true;
+            }
+            continue;
+        }
+        options.push(WireModelOption {
+            id: id.to_string(),
+            value: opt.value.clone(),
+        });
+    }
+    if let Some(effort) = next_effort
+        && !replaced
+    {
+        options.push(WireModelOption {
+            id: target_option_id.to_string(),
+            value: WireModelOptionValue::Text(effort.to_string()),
+        });
+    }
+
+    if !options.is_empty()
+        && let Some(map) = selection.as_object_mut()
+    {
+        map.insert("options".to_string(), serde_json::json!(options));
+    }
     serde_json::json!({
         "type": "thread.model-selection.set",
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
-        "modelSelection": {
-            "provider": driver,
-            "instanceId": provider_instance_id,
-            "model": model,
-        },
+        "modelSelection": selection,
+    })
+}
+
+pub fn thread_rename_command(thread_id: &str, title: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.metadata.update",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "title": title,
+    })
+}
+
+pub fn thread_delete_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.delete",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
     })
 }
 
@@ -844,7 +1107,7 @@ pub fn launch_thread_payload(
 ) -> Value {
     let mut obj = serde_json::json!({
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
-        "creationSource": "desktop",
+        "creationSource": "web",
         "projectId": project_id,
         "title": title,
         "generateTitle": title == "New thread",
@@ -874,10 +1137,39 @@ pub fn launch_thread_payload(
 }
 
 pub fn get_full_thread_diff_payload(thread_id: &str, to_turn_count: u64) -> Value {
-    serde_json::json!({
+    get_full_thread_diff_payload_with_options(thread_id, to_turn_count, false)
+}
+
+pub fn get_full_thread_diff_payload_with_options(
+    thread_id: &str,
+    to_turn_count: u64,
+    ignore_whitespace: bool,
+) -> Value {
+    let mut obj = serde_json::json!({
         "threadId": thread_id,
         "toTurnCount": to_turn_count,
-    })
+    });
+    if ignore_whitespace {
+        obj["ignoreWhitespace"] = Value::Bool(true);
+    }
+    obj
+}
+
+pub fn get_turn_diff_payload(
+    thread_id: &str,
+    from_turn_count: u64,
+    to_turn_count: u64,
+    ignore_whitespace: bool,
+) -> Value {
+    let mut obj = serde_json::json!({
+        "threadId": thread_id,
+        "fromTurnCount": from_turn_count,
+        "toTurnCount": to_turn_count,
+    });
+    if ignore_whitespace {
+        obj["ignoreWhitespace"] = Value::Bool(true);
+    }
+    obj
 }
 
 pub fn optimization_proposals_list_payload(
@@ -895,6 +1187,62 @@ pub fn optimization_proposals_list_payload(
         }
     }
     obj
+}
+
+pub const RESPONSE_STREAMING_MODES: &[&str] = &["turn", "paragraph"];
+pub const RUNTIME_MODES: &[&str] = &[
+    "approval-required",
+    "auto-accept-edits",
+    "auto",
+    "full-access",
+];
+pub const AGENT_FEEDBACK_MODES: &[&str] = &["off", "on-request", "auto"];
+
+/// Validates known enum fields in a `server.updateSettings` patch against the contract literals.
+pub fn validate_server_settings_patch(patch: &Value) -> Result<(), String> {
+    let Some(obj) = patch.as_object() else {
+        return Err("Server settings patch must be a JSON object.".to_string());
+    };
+    if let Some(v) = obj.get("responseStreamingMode") {
+        let Some(s) = v.as_str() else {
+            return Err("responseStreamingMode must be a string.".to_string());
+        };
+        if !RESPONSE_STREAMING_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid responseStreamingMode '{s}'; expected one of: {}",
+                RESPONSE_STREAMING_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(v) = obj.get("defaultRuntimeMode") {
+        let Some(s) = v.as_str() else {
+            return Err("defaultRuntimeMode must be a string.".to_string());
+        };
+        if !RUNTIME_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid defaultRuntimeMode '{s}'; expected one of: {}",
+                RUNTIME_MODES.join(", ")
+            ));
+        }
+    }
+    if let Some(af) = obj.get("agentFeedback") {
+        let Some(af_obj) = af.as_object() else {
+            return Err("agentFeedback must be an object.".to_string());
+        };
+        let Some(v) = af_obj.get("mode") else {
+            return Err("agentFeedback.mode is required.".to_string());
+        };
+        let Some(s) = v.as_str() else {
+            return Err("agentFeedback.mode must be a string.".to_string());
+        };
+        if !AGENT_FEEDBACK_MODES.contains(&s) {
+            return Err(format!(
+                "Invalid agentFeedback.mode '{s}'; expected one of: {}",
+                AGENT_FEEDBACK_MODES.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn optimization_proposals_triage_payload(
@@ -924,6 +1272,22 @@ mod tests {
         let json = serde_json::to_string(&input).unwrap();
         assert!(!json.contains("afterSequence"));
         assert!(json.contains("\"requestCompletionMarker\":true"));
+    }
+
+    #[test]
+    fn builds_turn_and_full_thread_diff_payloads_with_whitespace_option() {
+        let turn_plain = get_turn_diff_payload("t-1", 1, 2, false);
+        assert_eq!(turn_plain["threadId"], "t-1");
+        assert_eq!(turn_plain["fromTurnCount"], 1);
+        assert_eq!(turn_plain["toTurnCount"], 2);
+        assert!(turn_plain.get("ignoreWhitespace").is_none());
+
+        let turn_ws = get_turn_diff_payload("t-1", 2, 3, true);
+        assert_eq!(turn_ws["ignoreWhitespace"], true);
+
+        let full_ws = get_full_thread_diff_payload_with_options("t-1", 3, true);
+        assert_eq!(full_ws["toTurnCount"], 3);
+        assert_eq!(full_ws["ignoreWhitespace"], true);
     }
 
     #[test]
@@ -985,5 +1349,242 @@ mod tests {
         let steer_val = serde_json::to_value(&steer).unwrap();
         assert_eq!(steer_val["dispatchMode"]["type"], "steer_active");
         assert_eq!(steer_val["dispatchMode"]["targetRunId"], "run-9");
+    }
+
+    #[test]
+    fn thread_shell_and_commands_preserve_worktree_question_ids_and_attachments() {
+        let shell: ThreadShell = serde_json::from_value(serde_json::json!({
+            "id": "t-wt",
+            "projectId": "p-1",
+            "title": "Feature worktree",
+            "branch": "feat/worktree",
+            "worktreePath": "/repos/app/.worktrees/feat-worktree",
+            "status": "idle"
+        }))
+        .unwrap();
+        assert_eq!(
+            shell.worktree_path.as_deref(),
+            Some("/repos/app/.worktrees/feat-worktree")
+        );
+        assert_eq!(shell.branch.as_deref(), Some("feat/worktree"));
+
+        let mut answers = BTreeMap::new();
+        answers.insert("region".to_string(), serde_json::json!("eu-west-1"));
+        answers.insert("checks".to_string(), serde_json::json!(["lint", "test"]));
+        let reply = RespondRuntimeRequestCommand::user_input("t-wt", "req-1", answers);
+        let reply_val = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply_val["type"], "runtime-request.respond");
+        assert_eq!(reply_val["requestId"], "req-1");
+        assert_eq!(reply_val["answers"]["region"], "eu-west-1");
+        assert_eq!(reply_val["answers"]["checks"], serde_json::json!(["lint", "test"]));
+        assert!(reply_val["answers"].get("answer").is_none());
+
+        let attachment = serde_json::json!({
+            "id": "img_1",
+            "type": "image",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 128
+        });
+        let msg = DispatchMessageCommand::with_details(
+            "t-wt",
+            "msg:1",
+            "inspect this",
+            vec![attachment.clone()],
+            DispatchMode::QueueAfterActive,
+        );
+        let msg_val = serde_json::to_value(&msg).unwrap();
+        assert_eq!(msg_val["threadId"], "t-wt");
+        assert_eq!(msg_val["messageId"], "msg:1");
+        assert_eq!(msg_val["dispatchMode"]["type"], "queue_after_active");
+        assert_eq!(msg_val["attachments"], serde_json::json!([attachment]));
+    }
+
+    #[test]
+    fn dismiss_user_input_command_matches_wire_contract() {
+        let dismiss = DismissUserInputCommand::new("t-wt", "req-9");
+        let val = serde_json::to_value(&dismiss).unwrap();
+        assert_eq!(val["type"], "thread.user-input.dismiss");
+        assert!(val["commandId"].as_str().is_some_and(|id| id.starts_with("cmd:")));
+        assert_eq!(val["threadId"], "t-wt");
+        assert_eq!(val["requestId"], "req-9");
+        assert_eq!(val.as_object().map(serde_json::Map::len), Some(4));
+    }
+
+    #[test]
+    fn model_selection_and_runtime_mode_commands_encode_canonical_options_and_auto_mode() {
+        let existing = vec![
+            WireModelOption {
+                id: "fastMode".into(),
+                value: WireModelOptionValue::Bool(true),
+            },
+            WireModelOption {
+                id: "reasoningEffort".into(),
+                value: WireModelOptionValue::Text("low".into()),
+            },
+            WireModelOption {
+                id: "contextWindow".into(),
+                value: WireModelOptionValue::Text("expanded".into()),
+            },
+        ];
+
+        // Updating effort preserves unrelated boolean and string options in place.
+        let codex = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            Some("high"),
+            Some("reasoningEffort"),
+            &existing,
+        );
+        assert_eq!(codex["type"], "thread.model-selection.set");
+        assert_eq!(codex["modelSelection"]["instanceId"], "codex-work");
+        assert_eq!(codex["modelSelection"]["model"], "gpt-6.3-astra");
+        assert_eq!(
+            codex["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "fastMode", "value": true },
+                { "id": "reasoningEffort", "value": "high" },
+                { "id": "contextWindow", "value": "expanded" }
+            ])
+        );
+
+        // Clearing effort (Auto) removes only the effort option and preserves unrelated boolean/string options.
+        let cleared_with_others = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            None,
+            Some("reasoningEffort"),
+            &existing,
+        );
+        assert_eq!(
+            cleared_with_others["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "fastMode", "value": true },
+                { "id": "contextWindow", "value": "expanded" }
+            ])
+        );
+
+        // Claude defaults to option id "effort" and preserves distinct "max" vs "xhigh".
+        let claude_max = thread_model_selection_with_options_command(
+            "t-1",
+            "claude-main",
+            "claudeAgent",
+            "claude-opus-5-5",
+            Some("max"),
+            None,
+            &[WireModelOption {
+                id: "fastMode".into(),
+                value: WireModelOptionValue::Bool(false),
+            }],
+        );
+        assert_eq!(
+            claude_max["modelSelection"]["options"],
+            serde_json::json!([
+                { "id": "fastMode", "value": false },
+                { "id": "effort", "value": "max" }
+            ])
+        );
+
+        let custom = thread_model_selection_with_options_command(
+            "t-1",
+            "agy-1",
+            "antigravity",
+            "gemini-4-neon",
+            Some("high"),
+            Some("thought_level"),
+            &[],
+        );
+        assert_eq!(
+            custom["modelSelection"]["options"],
+            serde_json::json!([{ "id": "thought_level", "value": "high" }])
+        );
+
+        // Clearing effort when no other options remain omits `options`.
+        let auto_effort = thread_model_selection_with_options_command(
+            "t-1",
+            "codex-work",
+            "codex",
+            "gpt-6.3-astra",
+            None,
+            Some("reasoningEffort"),
+            &[WireModelOption {
+                id: "reasoningEffort".into(),
+                value: WireModelOptionValue::Text("high".into()),
+            }],
+        );
+        assert!(auto_effort["modelSelection"].get("options").is_none());
+
+        let runtime = thread_runtime_mode_command("t-1", "auto");
+        assert_eq!(runtime["type"], "thread.runtime-mode.set");
+        assert_eq!(runtime["runtimeMode"], "auto");
+    }
+
+    #[test]
+    fn validates_server_settings_patch_enums() {
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "turn",
+            "defaultRuntimeMode": "full-access",
+            "agentFeedback": { "mode": "on-request" }
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "paragraph"
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "responseStreamingMode": "character"
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "defaultRuntimeMode": "invalid-mode"
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "agentFeedback": { "mode": "transcript" }
+        })).is_err());
+    }
+
+    #[test]
+    fn builds_valid_snooze_and_unsnooze_commands() {
+        let snooze = thread_snooze_command("t-1", "2026-12-18T09:00:00.000Z");
+        assert_eq!(snooze["type"], "thread.snooze");
+        assert_eq!(snooze["threadId"], "t-1");
+        assert_eq!(snooze["snoozedUntil"], "2026-12-18T09:00:00.000Z");
+        assert!(snooze.get("until").is_none());
+
+        let unsnooze = thread_unsnooze_command("t-1");
+        assert_eq!(unsnooze["type"], "thread.unsnooze");
+        assert_eq!(unsnooze["threadId"], "t-1");
+        assert_eq!(unsnooze["reason"], "user");
+    }
+
+    #[test]
+    fn builds_valid_queued_run_and_steer_commands() {
+        let cancel = queued_run_cancel_command("t-1", "r-q1");
+        assert_eq!(cancel["type"], "queued-run.cancel");
+        assert_eq!(cancel["threadId"], "t-1");
+        assert_eq!(cancel["runId"], "r-q1");
+
+        let edit = queued_run_edit_command("t-1", "r-q1", "updated prompt");
+        assert_eq!(edit["type"], "queued-run.edit");
+        assert_eq!(edit["text"], "updated prompt");
+
+        let reorder = queued_run_reorder_command("t-1", "r-q2", Some("r-q1"));
+        assert_eq!(reorder["type"], "queued-run.reorder");
+        assert_eq!(reorder["beforeRunId"], "r-q1");
+
+        let reorder_end = queued_run_reorder_command("t-1", "r-q1", None);
+        assert!(reorder_end["beforeRunId"].is_null());
+
+        let start = queued_run_start_command("t-1", "r-q1");
+        assert_eq!(start["type"], "queued-run.start");
+
+        let steer = queued_message_promote_to_steer_command("t-1", "r-q1", "r-active");
+        assert_eq!(steer["type"], "queued-message.promote-to-steer");
+        assert_eq!(steer["queuedRunId"], "r-q1");
+        assert_eq!(steer["targetRunId"], "r-active");
+
+        let resume = queue_resume_command("t-1");
+        assert_eq!(resume["type"], "queue.resume");
     }
 }

@@ -1,6 +1,32 @@
+import AppKit
+import CoreFoundation
 import Foundation
+import Observation
+
+private final class ObservationFlag: @unchecked Sendable {
+    var tripped = false
+}
 
 extension FfiArchivedThread: Identifiable {}
+
+private let emptyTurnTelemetry = FfiTurnTelemetry(
+    runningCount: 0,
+    measuredModel: nil,
+    tps: nil,
+    ttftSeconds: nil,
+    cacheHitPercent: nil,
+    turnCostUsd: nil,
+    turnCostCurrency: nil,
+    contextUsedTokens: nil,
+    contextMaxTokens: nil,
+    contextUsedPercent: nil,
+    contextCachedPct: 0,
+    contextCacheWritePct: 0,
+    contextUncachedPct: 0,
+    contextReasoningPct: 0,
+    contextOutputPct: 0,
+    contextOtherPct: 0
+)
 
 private final class Gate: @unchecked Sendable {
     private let entered = AsyncStream<Void>.makeStream()
@@ -21,16 +47,104 @@ private final class Pair: PreparedPairing, @unchecked Sendable {
 private final class Seen: PreparedThreadAction, @unchecked Sendable {
     var thread = ""
 }
+private final class Sent: PreparedMessage, @unchecked Sendable {
+    var environment = ""
+    var thread = ""
+    var text = ""
+    var steerRunId: String?
+}
+private final class RichDraft: PreparedRichMessage, @unchecked Sendable {
+    var environmentId = ""
+    var threadId = ""
+    var text = ""
+    var revision: UInt64 = 0
+}
 private enum CommitFault { case none, before, after }
 
 private final class Core: T3ClientCore, @unchecked Sendable {
     var observers: [ClientObserver] = []
     let proposal = Gate(), slowOpen = Gate()
     var pairing: Gate?
+    var settingsGate: Gate?
+    private var rpcGate: Gate?
+    private var actionGate: Gate?
+    private var sendGate: Gate?
+    private var dispatchGate: Gate?
+    var settingsByEnv: [String: String] = [:]
+    var settingsWrites: [(String, String)] = []
+    private var recordedRpcCalls: [(env: String, method: String, payloadJson: String)] = []
+    private var recordedDispatchedMessages: [(env: String, threadId: String, text: String, attachmentsJson: String, dispatchMode: String)] = []
+    var rpcCalls: [(env: String, method: String, payloadJson: String)] { recordsLock.withLock { recordedRpcCalls } }
+    var dispatchedMessages: [(env: String, threadId: String, text: String, attachmentsJson: String, dispatchMode: String)] {
+        recordsLock.withLock { recordedDispatchedMessages }
+    }
+    func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
+    func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
+    func setSendGate(_ gate: Gate?) { recordsLock.withLock { sendGate = gate } }
+    func setDispatchGate(_ gate: Gate?) { recordsLock.withLock { dispatchGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
     var recordedApprovalTargets: [String] = []
-    var savedDrafts: [String: String] = [:]
+    var recordedDirectAnswers: [(env: String, threadId: String, requestId: String, decision: String)] = []
+    var recordedUserInputResponses: [(env: String, threadId: String, requestId: String, answersJson: String)] = []
+    var recordedUserInputDismissals: [(env: String, threadId: String, requestId: String)] = []
+    private var storedDrafts: [String: String] = [:]
+    private var storedDraftRevisions: [String: UInt64] = [:]
+    private var nextDraftRevision: UInt64 = 0
+    private var recordedDraftSaveCount = 0
+    private var recordedDraftSavesOnMain = 0
+    private var recordedPrepareMessagesOnMain = 0
+    private var draftSaveGate: Gate?
+    private var scriptedDraftSaves: [(gate: Gate?, fail: Bool)] = []
+    private var draftLoadGate: Gate?
+    private var prepareMessageGate: Gate?
+    private var sendDispatchGate: Gate?
+    private var nextSendClearsDraft = true
+    private var nextDraftSaveFails = false
+    private var nextDraftLoadFails = false
+    private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
+    private var recordedThreadEdits: [String] = []
+    private var recordedDiffRequests: [String] = []
+    private var recordedModelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] = []
+    private var recordedRuntimeModeEdits: [(env: String, threadId: String, mode: String)] = []
+    private var recordedInteractionModeEdits: [(env: String, threadId: String, mode: String)] = []
+    private var recordedModelEffortEdits: [(threadId: String, model: String)] = []
+    private var recordedDeletedThreads: [String] = []
+    var actionDispatchError: Error?
+    var dispatchMessageError: Error?
+    var persistAttachmentsResponseOverride: String?
+    var failEmptyDraftSave = false
+    var savedDrafts: [String: String] {
+        get { recordsLock.withLock { storedDrafts } }
+        set { recordsLock.withLock { storedDrafts = newValue } }
+    }
+    var draftSaveCount: Int { recordsLock.withLock { recordedDraftSaveCount } }
+    var draftSavesOnMain: Int { recordsLock.withLock { recordedDraftSavesOnMain } }
+    var prepareMessagesOnMain: Int { recordsLock.withLock { recordedPrepareMessagesOnMain } }
+    var sentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] { recordsLock.withLock { recordedSentMessages } }
+    var threadEdits: [String] { recordsLock.withLock { recordedThreadEdits } }
+    var diffRequests: [String] { recordsLock.withLock { recordedDiffRequests } }
+    var modelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] {
+        recordsLock.withLock { recordedModelEdits }
+    }
+    var runtimeModeEdits: [(env: String, threadId: String, mode: String)] {
+        recordsLock.withLock { recordedRuntimeModeEdits }
+    }
+    var interactionModeEdits: [(env: String, threadId: String, mode: String)] {
+        recordsLock.withLock { recordedInteractionModeEdits }
+    }
+    var modelEffortEdits: [(threadId: String, model: String)] { recordsLock.withLock { recordedModelEffortEdits } }
+    var deletedThreads: [String] { recordsLock.withLock { recordedDeletedThreads } }
+    func setDraftSaveGate(_ gate: Gate?) { recordsLock.withLock { draftSaveGate = gate } }
+    func enqueueDraftSaveStep(gate: Gate?, fail: Bool) {
+        recordsLock.withLock { scriptedDraftSaves.append((gate: gate, fail: fail)) }
+    }
+    func setDraftLoadGate(_ gate: Gate?) { recordsLock.withLock { draftLoadGate = gate } }
+    func setPrepareMessageGate(_ gate: Gate?) { recordsLock.withLock { prepareMessageGate = gate } }
+    func setSendDispatchGate(_ gate: Gate?) { recordsLock.withLock { sendDispatchGate = gate } }
+    func setNextSendClearsDraft(_ clears: Bool) { recordsLock.withLock { nextSendClearsDraft = clears } }
+    func setNextDraftSaveFails(_ fails: Bool) { recordsLock.withLock { nextDraftSaveFails = fails } }
+    func setNextDraftLoadFails(_ fails: Bool) { recordsLock.withLock { nextDraftLoadFails = fails } }
     private let recordsLock = NSLock()
     private var dispatchedVisits: [String] = []
     private var startedExchanges = 0
@@ -48,19 +162,81 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func disconnect() {}
     override func loadDraft(environmentId: String, threadId: String) throws -> String? {
-        savedDrafts["\(environmentId):\(threadId)"]
+        let (gate, shouldFail) = recordsLock.withLock { () -> (Gate?, Bool) in
+            let current = draftLoadGate
+            draftLoadGate = nil
+            let fail = nextDraftLoadFails
+            nextDraftLoadFails = false
+            return (current, fail)
+        }
+        gate?.hold()
+        if shouldFail { throw CocoaError(.fileReadUnknown) }
+        return recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
     }
     override func saveDraft(environmentId: String, threadId: String, text: String) throws {
-        savedDrafts["\(environmentId):\(threadId)"] = text
+        let onMain = Thread.isMainThread
+        let (gate, shouldFail) = recordsLock.withLock { () -> (Gate?, Bool) in
+            if !scriptedDraftSaves.isEmpty {
+                let step = scriptedDraftSaves.removeFirst()
+                return (step.gate, step.fail)
+            }
+            let current = draftSaveGate
+            draftSaveGate = nil
+            let fail = nextDraftSaveFails
+            nextDraftSaveFails = false
+            return (current, fail)
+        }
+        gate?.hold()
+        if shouldFail { throw CocoaError(.fileWriteUnknown) }
+        recordsLock.withLock {
+            let key = "\(environmentId):\(threadId)"
+            if storedDrafts[key] != text {
+                nextDraftRevision &+= 1
+                storedDraftRevisions[key] = nextDraftRevision
+            }
+            storedDrafts[key] = text
+            recordedDraftSaveCount += 1
+            if onMain { recordedDraftSavesOnMain += 1 }
+        }
     }
     override func prepareSecondaryThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         try prepareThreadOpen(environmentId: environmentId, threadId: threadId)
     }
     override func prepareThreadEdit(environmentId: String, threadId: String, edit: FfiThreadEdit) throws -> PreparedThreadAction {
-        guard case .visit = edit else { preconditionFailure("unexpected fixture edit") }
-        let result = Seen(noPointer: .init())
-        result.thread = threadId
-        return result
+        switch edit {
+        case .visit:
+            let result = Seen(noPointer: .init())
+            result.thread = threadId
+            return result
+        case .setModel(let providerInstanceId, let driver, let model, let reasoningEffort, let effortOptionId, let preservedOptions):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedModelEdits.append((environmentId, threadId, providerInstanceId, driver, model, reasoningEffort, effortOptionId, preservedOptions))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        case .setRuntimeMode(let mode):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedRuntimeModeEdits.append((environmentId, threadId, mode))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        case .setInteractionMode(let mode):
+            recordsLock.withLock {
+                recordedThreadEdits.append("\(threadId):\(edit)")
+                recordedInteractionModeEdits.append((environmentId, threadId, mode))
+            }
+            return PreparedThreadAction(noPointer: .init())
+        default:
+            recordsLock.withLock { recordedThreadEdits.append("\(threadId):\(edit)") }
+            return PreparedThreadAction(noPointer: .init())
+        }
+    }
+    override func getFullThreadDiff(environmentId: String, threadId: String) throws -> FfiParsedDiff? {
+        recordsLock.withLock { recordedDiffRequests.append(threadId) }
+        return nil
+    }
+    override func deleteThread(environmentId: String, threadId: String) throws {
+        recordsLock.withLock { recordedDeletedThreads.append("\(environmentId):\(threadId)") }
     }
     override func prepareThreadOpen(environmentId: String, threadId: String?) throws -> PreparedThreadOpen {
         reserved.append(threadId)
@@ -69,8 +245,20 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         result.number = UInt64(reserved.count)
         return result
     }
+    var recordedHistoryPages: [(env: String, threadId: String, cursor: String, secondary: Bool)] = []
+    var historyPageGate: Gate?
+    var historyPageError: Error?
+
     override func openPreparedThread(`open`: PreparedThreadOpen) throws {
         if (open as? Open)?.thread == "slow" { slowOpen.hold() }
+    }
+    override func loadOlderThreadHistory(environmentId: String, threadId: String, cursor: String, secondary: Bool) throws -> Bool {
+        recordsLock.withLock {
+            recordedHistoryPages.append((environmentId, threadId, cursor, secondary))
+        }
+        if let gate = historyPageGate { gate.hold() }
+        if let err = historyPageError { throw err }
+        return true
     }
     override func prepareApproval(environmentId: String, threadId: String, requestId: String, decision: String,
                                   feedback: String?) throws -> PreparedThreadAction {
@@ -78,12 +266,36 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         recordedApprovalTargets.append("\(environmentId):\(threadId):\(requestId)")
         return PreparedThreadAction(noPointer: .init())
     }
+    override func answerPendingRequest(environmentId: String, threadId: String, requestId: String, decision: String, feedback: String?) throws {
+        recordsLock.withLock {
+            recordedDirectAnswers.append((environmentId, threadId, requestId, decision))
+        }
+    }
+    override func prepareUserInputResponse(environmentId: String, threadId: String, requestId: String,
+                                           answersJson: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputResponses.append((environmentId, threadId, requestId, answersJson))
+        return PreparedThreadAction(noPointer: .init())
+    }
+    override func prepareUserInputDismiss(environmentId: String, threadId: String, requestId: String) throws -> PreparedThreadAction {
+        preparedWrites += 1
+        recordedUserInputDismissals.append((environmentId, threadId, requestId))
+        return PreparedThreadAction(noPointer: .init())
+    }
     override func prepareThreadArchive(environmentId: String, threadId: String, archived: Bool) throws -> PreparedThreadAction {
         preparedWrites += 1
         return PreparedThreadAction(noPointer: .init())
     }
     override func dispatchPreparedThreadAction(action: PreparedThreadAction) throws {
-        if let seen = action as? Seen { recordsLock.withLock { dispatchedVisits.append(seen.thread) } }
+        if let seen = action as? Seen {
+            recordsLock.withLock { dispatchedVisits.append(seen.thread) }
+            return
+        }
+        let gate = recordsLock.withLock { actionGate }
+        gate?.hold()
+        if let err = recordsLock.withLock({ actionDispatchError }) {
+            throw err
+        }
     }
     override func inspectServer(url: String, cfClientId: String?, cfClientSecret: String?) throws -> FfiServerDescriptor {
         recordsLock.withLock { startedExchanges += 1 }
@@ -115,6 +327,128 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         proposal.hold()
         return [.init(id: "old", projectId: "same", title: "old", disposition: "new", priority: nil,
                       revision: 1, updatedAt: "", latestSourceKind: nil)]
+    }
+    override func getServerSettingsJson(environmentId: String) throws -> String {
+        settingsGate?.hold()
+        return recordsLock.withLock { settingsByEnv[environmentId] ?? "{}" }
+    }
+    override func updateServerSettingsJson(environmentId: String, patchJson: String) throws -> String {
+        recordsLock.withLock {
+            settingsWrites.append((environmentId, patchJson))
+            settingsByEnv[environmentId] = patchJson
+        }
+        return patchJson
+    }
+    override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
+        precondition(!Thread.isMainThread, "callRpcJson must execute off MainActor")
+        let gate = recordsLock.withLock { () -> Gate? in
+            recordedRpcCalls.append((env: environmentId, method: method, payloadJson: payloadJson))
+            return rpcGate
+        }
+        gate?.hold()
+        if method == "assets.persistChatAttachments" {
+            if let override = recordsLock.withLock({ persistAttachmentsResponseOverride }) {
+                return override
+            }
+            return #"{"attachments":[{"id":"persisted-1","type":"image","name":"secret.png","mimeType":"image/png","sizeBytes":3}]}"#
+        }
+        return "{}"
+    }
+    override func prepareMessage(
+        environmentId: String,
+        threadId: String,
+        text: String,
+        steerRunId: String?
+    ) throws -> PreparedMessage {
+        let onMain = Thread.isMainThread
+        let gate = recordsLock.withLock { () -> Gate? in
+            if onMain { recordedPrepareMessagesOnMain += 1 }
+            let current = prepareMessageGate
+            prepareMessageGate = nil
+            return current
+        }
+        gate?.hold()
+        let saved = recordsLock.withLock { storedDrafts["\(environmentId):\(threadId)"] }
+        guard saved == text else { throw CocoaError(.fileReadCorruptFile) }
+        let msg = Sent(noPointer: .init())
+        msg.environment = environmentId
+        msg.thread = threadId
+        msg.text = text
+        msg.steerRunId = steerRunId
+        return msg
+    }
+    override func sendPreparedMessage(prepared: PreparedMessage) throws -> Bool {
+        let msg = prepared as! Sent
+        let (gate1, gate2) = recordsLock.withLock { () -> (Gate?, Gate?) in
+            let dGate = sendDispatchGate
+            sendDispatchGate = nil
+            return (sendGate, dGate)
+        }
+        gate1?.hold()
+        gate2?.hold()
+        return recordsLock.withLock {
+            recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
+            let clears = nextSendClearsDraft
+            nextSendClearsDraft = true
+            if clears {
+                let key = "\(msg.environment):\(msg.thread)"
+                nextDraftRevision &+= 1
+                storedDraftRevisions[key] = nextDraftRevision
+                storedDrafts[key] = ""
+            }
+            return clears
+        }
+    }
+    override func prepareRichMessage(environmentId: String, threadId: String, text: String) throws -> PreparedRichMessage {
+        // Must never run synchronously on MainActor (SQLite IMMEDIATE transaction can stall the UI).
+        precondition(!Thread.isMainThread, "prepareRichMessage must execute off MainActor")
+        let revision: UInt64 = try recordsLock.withLock {
+            if text.isEmpty { return 0 }
+            let key = "\(environmentId):\(threadId)"
+            guard storedDrafts[key] == text else {
+                throw NSError(domain: "Fixture", code: 409, userInfo: [NSLocalizedDescriptionKey: "The saved draft changed."])
+            }
+            return storedDraftRevisions[key] ?? 0
+        }
+        let prepared = RichDraft(noPointer: .init())
+        prepared.environmentId = environmentId
+        prepared.threadId = threadId
+        prepared.text = text
+        prepared.revision = revision
+        return prepared
+    }
+    override func dispatchPreparedRichMessage(
+        prepared: PreparedRichMessage,
+        messageId: String,
+        attachmentsJson: String,
+        dispatchMode: String,
+        targetRunId: String?
+    ) throws -> Bool {
+        let gate = recordsLock.withLock { dispatchGate }
+        gate?.hold()
+        if let err = recordsLock.withLock({ dispatchMessageError }) {
+            throw err
+        }
+        let draft = prepared as! RichDraft
+        return recordsLock.withLock {
+            recordedDispatchedMessages.append((
+                env: draft.environmentId,
+                threadId: draft.threadId,
+                text: draft.text,
+                attachmentsJson: attachmentsJson,
+                dispatchMode: dispatchMode
+            ))
+            if draft.text.isEmpty { return true }
+            if failEmptyDraftSave { return false }
+            let key = "\(draft.environmentId):\(draft.threadId)"
+            guard storedDrafts[key] == draft.text, (storedDraftRevisions[key] ?? 0) == draft.revision else {
+                return false
+            }
+            nextDraftRevision &+= 1
+            storedDraftRevisions[key] = nextDraftRevision
+            storedDrafts[key] = ""
+            return true
+        }
     }
 }
 
@@ -150,15 +484,18 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     shell.hud.unreadThreadCount = 7
     shell.threads = [.init(id: "same", projectId: "same", title: "A row", status: "", isLiveRun: false,
         isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
-        pendingRequestKind: nil, latestMessagePreview: nil, branch: nil, visibleItemCount: 0, updatedAt: nil)]
+        pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)]
     let request = FfiPendingRequestCard(requestId: "request", threadId: "same", kind: "approval", prompt: nil,
-        reason: nil, responseCapability: "", createdAt: "", options: [])
+        reason: nil, responseCapability: "", dismissible: false, createdAt: "", options: [], questions: [])
     await store.selectThread("same")?.value
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
-        activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
-        rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
-                                  status: "", supportsPlanMode: false, models: [])
+                                  installed: true, version: nil, status: "", authStatus: "unknown", authEmail: nil,
+                                  canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
+                                  supportsPlanMode: false, models: [])
     let quota = FfiQuotaAccount(sourceLabel: "A quota", accountId: "a", driver: "test", email: nil, plan: nil, windows: [])
     let telemetry = FfiHostTelemetry(readAt: "A", cpuPercent: 1, rssBytes: 1, processCount: 1)
     func queue(_ o: ClientObserver, token: String) {
@@ -174,7 +511,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         precondition(store.providers.isEmpty && store.quotaAccounts.isEmpty && store.hostTelemetry == nil)
         precondition(store.activeThread == nil && store.proposals.isEmpty && !store.isLoadingProposals)
         precondition(store.proposalsProjectId == nil)
-        precondition(store.errorBanner == nil && store.threadArchive == nil)
+        precondition(store.errorBanner == nil && store.primaryError == nil && store.threadArchive == nil)
     }
 
     queue(first, token: "current")
@@ -365,8 +702,8 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func row(_ id: String) -> FfiThreadRow {
         .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
               isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-              pendingRequestId: nil, pendingRequestKind: nil, latestMessagePreview: nil,
-              branch: nil, visibleItemCount: 0, updatedAt: nil)
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
     var shell = store.sidebar
     shell.status = .live
@@ -384,15 +721,21 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     store.editDraft("must not cross", on: right)
     store.editSecondaryDraft("must not cross", on: left)
     precondition(store.composer.text == "left draft" && store.secondaryComposer.text == "right draft")
+    // Typing must not synchronously write to SQLite on the main thread.
+    precondition(core.draftSaveCount == 0 && core.draftSavesOnMain == 0)
+    await store.waitForPendingDraftSaves()
     precondition(core.savedDrafts == ["A:left": "left draft", "A:right": "right draft"])
+    precondition(core.draftSavesOnMain == 0)
     precondition(store.selectThread("right") == nil && store.selectSecondaryThread("left") == nil)
 
     func detail(_ id: String, visit: UInt64) -> FfiThreadDetailViewModel {
         let request = FfiPendingRequestCard(requestId: "same-request-id", threadId: id,
-            kind: "approval", prompt: nil, reason: nil, responseCapability: "", createdAt: "", options: [])
+            kind: "approval", prompt: nil, reason: nil, responseCapability: "", dismissible: false,
+            createdAt: "", options: [], questions: [])
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
-            activeRunId: nil, activeRunStatus: nil, modelLabel: nil, runtimeMode: nil, interactionMode: nil,
-            rows: [], pendingRequests: [request], hasMoreHistory: false, historyCursor: nil)
+            activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+            branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+            rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
     let leftDetail = detail("left", visit: store.selectedVisitId!)
     let rightDetail = detail("right", visit: rightId)
@@ -453,7 +796,1744 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.composer.visit == nil && store.secondaryComposer.visit == nil)
 }
 
+@MainActor private func checkSettingsPermissionsAndWorktree() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault), b = try seed("B", in: vault)
+    core.settingsByEnv = [
+        "A": #"{"defaultAutoPull":true}"#,
+        "B": #"{"defaultAutoPull":false}"#,
+    ]
+    let store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obsA = core.observers[0]
+    obsA.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA.onSessionPermissionsUpdated(permissions: ["orchestration:read"])
+    await drainObserver()
+
+    await store.loadServerSettings()?.value
+    precondition(store.hasLoadedServerSettingsForActiveProfile)
+    precondition(store.serverSettingsJson == #"{"defaultAutoPull":true}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 1)
+    // Reloading unchanged settings JSON does not re-decode.
+    await store.loadServerSettings()?.value
+    precondition(store.serverSettingsDecodeCount == 1)
+    // Read-only session must disable and block settings writes.
+    precondition(!store.canWriteServerSettings && !store.canEditServerSettings)
+    precondition(store.serverSettingsWriteDisabledReason?.contains("settings:write") == true)
+    precondition(store.updateServerSettings(patch: ["defaultAutoPull": false]) == nil)
+    precondition(core.settingsWrites.isEmpty)
+
+    // Granting settings:write enables writes to A.
+    obsA.onSessionPermissionsUpdated(permissions: ["orchestration:read", "settings:write"])
+    await drainObserver()
+    precondition(store.canWriteServerSettings && store.canEditServerSettings)
+    await store.updateServerSettings(patch: ["defaultAutoPull": false])?.value
+    precondition(core.settingsWrites.count == 1 && core.settingsWrites[0].0 == "A")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 2)
+
+    // Start a slow settings load on A, then switch to B before it finishes.
+    let slowA = Gate()
+    core.settingsGate = slowA
+    let staleLoad = store.loadServerSettings()!
+    await slowA.waitUntilStarted()
+
+    store.connectProfile(b)
+    let obsB = core.observers[1]
+    // Cache, loading state, and permissions must all clear on server switch.
+    precondition(store.serverSettingsJson == nil)
+    precondition(store.decodedServerSettings == .empty)
+    precondition(!store.hasLoadedServerSettingsForActiveProfile)
+    precondition(!store.isLoadingServerSettings)
+    precondition(store.sessionPermissions == nil)
+    precondition(!store.canEditServerSettings)
+
+    // Releasing A's delayed settings load must not populate B's cache.
+    core.settingsGate = nil
+    slowA.finish()
+    await staleLoad.value
+    precondition(store.serverSettingsJson == nil && !store.hasLoadedServerSettingsForActiveProfile)
+
+    // Writes to B are blocked until B is live, permitted, and has loaded its own settings.
+    let slowB = Gate()
+    core.settingsGate = slowB
+    obsB.onConnectionChanged(state: .live(environmentId: "B", serverVersion: "1.0"))
+    obsB.onSessionPermissionsUpdated(permissions: ["orchestration:read", "settings:write"])
+    await drainObserver()
+    await slowB.waitUntilStarted()
+    precondition(store.updateServerSettings(patch: ["defaultAutoPull": true]) == nil)
+    core.settingsGate = nil
+    slowB.finish()
+    await store.loadServerSettings()?.value
+    precondition(store.hasLoadedServerSettingsForActiveProfile)
+    precondition(store.serverSettingsJson == #"{"defaultAutoPull":false}"#)
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: true) == false)
+    precondition(store.serverSettingsDecodeCount == 3)
+    await store.updateServerSettings(patch: ["defaultAutoPull": true])?.value
+    precondition(core.settingsWrites.count == 2 && core.settingsWrites[1].0 == "B")
+    precondition(store.decodedServerSettings.bool("defaultAutoPull", fallback: false) == true)
+    precondition(store.serverSettingsDecodeCount == 4)
+
+    // Verify worktree path takes precedence over project workspace root for Git/terminal/@search.
+    var shell = store.sidebar
+    shell.status = .live
+    shell.projects = [.init(id: "p1", title: "App", workspaceRoot: "/repos/main", pinned: false, archived: false, activeThreadCount: 2)]
+    shell.threads = [
+        .init(id: "t-wt", projectId: "p1", title: "WT", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: "feat/wt",
+              worktreePath: "/repos/worktrees/feat-wt", visibleItemCount: 0, updatedAt: nil),
+        .init(id: "t-root", projectId: "p1", title: "Root", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: "main",
+              worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+    ]
+    obsB.onSidebarUpdated(view: shell)
+    await drainObserver()
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].id == "p1")
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    let sidebarRebuildsAfterSnapshot = store.sidebarGroupRebuildCount
+    // Re-delivering the identical sidebar snapshot does not rebuild groups.
+    obsB.onSidebarUpdated(view: shell)
+    await drainObserver()
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot)
+    // Filtering rebuilds once; whitespace-equivalent query hits memoized cache.
+    store.searchQuery = "wt"
+    precondition(store.sidebarSections.count == 1 && store.sidebarSections[0].threads.map(\.id) == ["t-wt"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = "  WT  "
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 1)
+    store.searchQuery = ""
+    precondition(store.sidebarSections[0].threads.map(\.id) == ["t-wt", "t-root"])
+    precondition(store.sidebarGroupRebuildCount == sidebarRebuildsAfterSnapshot + 2)
+    precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt")
+    precondition(store.checkoutTarget(for: "t-wt")?.isWorktree == true)
+    precondition(store.workspaceRoot(for: "t-root") == "/repos/main")
+    precondition(store.checkoutTarget(for: "t-root")?.isWorktree == false)
+    precondition(store.workspaceRoot(for: "unknown-thread") == nil)
+
+    // Detail worktreePath overrides sidebar worktreePath.
+    await store.selectThread("t-wt")?.value
+    let wtDetail = FfiThreadDetailViewModel(
+        visitId: store.selectedVisitId!, threadId: "t-wt", title: "WT", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+        branch: "feat/wt-updated", worktreePath: "/repos/worktrees/feat-wt-2", latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    )
+    obsB.onThreadUpdated(view: wtDetail)
+    await drainObserver()
+    precondition(store.workspaceRoot(for: "t-wt") == "/repos/worktrees/feat-wt-2")
+    precondition(store.threadBranch(for: "t-wt") == "feat/wt-updated")
+
+    // Pending attachments stay scoped to t-wt and do not leak to t-root.
+    let visitWt = store.composer.visit!
+    let shot = PendingImageAttachment(id: "img_1", name: "secret.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    precondition(store.appendAttachments([shot], on: visitWt))
+    precondition(store.pendingAttachments(for: visitWt) == [shot])
+    await store.selectThread("t-root")?.value
+    let visitRoot = store.composer.visit!
+    precondition(store.pendingAttachments(for: visitRoot).isEmpty)
+    precondition(!store.appendAttachments([shot], on: visitWt))
+}
+
+@MainActor private func checkRichSendBoundToOriginatingEnvironment() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault), b = try seed("B", in: vault)
+    let store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obsA = core.observers[0]
+    obsA.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+
+    await store.selectThread("t-a")?.value
+    let visitA = store.composer.visit!
+    store.editDraft("secret for A", on: visitA)
+    let secretImage = PendingImageAttachment(id: "img_secret", name: "secret.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    precondition(store.appendAttachments([secretImage], on: visitA))
+
+    // Queue a rich send on A, then switch to profile B before the scheduled Task executes.
+    let queuedSend = store.submitRichMessage(
+        on: visitA,
+        dispatchMode: "start_immediately",
+        targetRunId: nil
+    )!
+    precondition(store.composer.isSending && store.isRichSending())
+    store.connectProfile(b)
+    await queuedSend.value
+    precondition(core.rpcCalls.isEmpty, "queued rich upload must make zero calls after profile switch, got: \(core.rpcCalls)")
+    precondition(core.dispatchedMessages.isEmpty, "queued rich send must not dispatch after profile switch")
+    precondition(store.activeProfile == b && store.errorBanner == nil)
+
+    // Also verify switching profile while A's attachment upload is in flight stops dispatch and never touches B.
+    store.connectProfile(a)
+    let obsA2 = core.observers[2]
+    obsA2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    await store.selectThread("t-a")?.value
+    let visitA2 = store.composer.visit!
+    store.editDraft("in-flight A", on: visitA2)
+    precondition(store.appendAttachments([secretImage], on: visitA2))
+
+    let uploadGate = Gate()
+    core.setRpcGate(uploadGate)
+    let inFlightSend = store.submitRichMessage(
+        on: visitA2,
+        dispatchMode: "start_immediately",
+        targetRunId: nil
+    )!
+    precondition(store.composer.isSending && store.composer.hasPendingSubmission(for: visitA2.origin))
+    await uploadGate.waitUntilStarted()
+    store.connectProfile(b)
+    let obsB = core.observers[3]
+    core.setRpcGate(nil)
+    uploadGate.finish()
+    await inFlightSend.value
+    precondition(core.rpcCalls.count == 1 && core.rpcCalls[0].env == "A")
+    precondition(!core.rpcCalls.contains(where: { $0.env == "B" }))
+    precondition(core.dispatchedMessages.isEmpty, "switching profile mid-upload must abort message dispatch")
+    precondition(store.errorBanner == nil)
+
+    // Normal rich send on B uploads and dispatches explicitly to B and clears the draft/attachments.
+    obsB.onConnectionChanged(state: .live(environmentId: "B", serverVersion: "1.0"))
+    await drainObserver()
+    await store.selectThread("t-b")?.value
+    let visitB = store.composer.visit!
+    store.editDraft("hello B", on: visitB)
+    let okImage = PendingImageAttachment(id: "img_b", name: "b.png", mimeType: "image/png", data: Data([4, 5, 6]))
+    precondition(store.appendAttachments([okImage], on: visitB))
+    await store.submitRichMessage(
+        on: visitB,
+        dispatchMode: "queue_after_active",
+        targetRunId: "run-1"
+    )?.value
+    precondition(core.rpcCalls.count == 2 && core.rpcCalls[1].env == "B" && core.rpcCalls[1].method == "assets.persistChatAttachments")
+    precondition(core.dispatchedMessages.count == 1 && core.dispatchedMessages[0].env == "B" && core.dispatchedMessages[0].threadId == "t-b")
+    precondition(core.dispatchedMessages[0].text == "hello B" && core.dispatchedMessages[0].dispatchMode == "queue_after_active")
+    precondition(store.pendingAttachments(for: visitB).isEmpty && store.composer.text.isEmpty && !store.composer.isSending)
+}
+
+@MainActor private func checkThreadDeltas() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obs = core.observers[0]
+    func sidebarRow(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false, pinned: false,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+              latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    func row(_ pos: UInt64, _ id: String, text: String? = nil, detail: String? = nil, streaming: Bool = false) -> FfiTranscriptRow {
+        let status = streaming ? "streaming" : "completed"
+        return FfiTranscriptRow(
+            position: pos, itemId: id, itemType: "assistant_message", ordinal: Int64(pos) + 1, runId: "run-1",
+            status: status, streaming: streaming, title: nil, text: text,
+            detail: detail, createdAt: "t0", updatedAt: "t0"
+        )
+    }
+    func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
+        .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
+              providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access", interactionMode: "default", branch: "main",
+              worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
+    }
+
+    var shell = store.sidebar; shell.status = .live; shell.threads = [sidebarRow("left"), sidebarRow("right")]
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("left")?.value; await store.selectSecondaryThread("right")?.value
+    let leftVisit = store.selectedVisitId!, rightVisit = UInt64(core.reserved.count)
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Early", .live, 1, 1),
+                                   removedItemIds: [], upserts: [row(0, "early", text: "nope")], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread == nil && store.activeThreadRowIndexCount == 0)
+
+    let leftSnap = FfiThreadDetailViewModel(visitId: leftVisit, threadId: "left", title: "Left", status: .live, sequence: 1,
+        activeRunId: "run-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access",
+        interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 5, telemetry: emptyTurnTelemetry,
+        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
+    let rightSnap = FfiThreadDetailViewModel(visitId: rightVisit, threadId: "right", title: "Right", status: .live, sequence: 1,
+        activeRunId: "run-2", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-b", modelSelection: nil, runtimeMode: "full-access",
+        interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 2, telemetry: emptyTurnTelemetry,
+        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
+    obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
+    await drainObserver()
+    precondition(store.activeThread?.rows.isEmpty == true && store.secondaryThread?.rows.isEmpty == true)
+    precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.secondaryThreadRowIndex(for: "r0") == 0)
+    let l0Box = store.activeThreadRows.rows[0]
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 2, 11),
+        removedItemIds: [], upserts: [row(1, "l1", text: "Second")],
+        textAppends: [.init(position: 0, itemId: "l0", textAppend: " world", detailAppend: "d1", status: "completed", streaming: false, updatedAt: "t2")]))
+    obs.onThreadDelta(delta: .init(visitId: rightVisit, threadId: "right", metadata: meta("Right Updated", .live, 2, 6),
+        removedItemIds: [], upserts: [],
+        textAppends: [.init(position: 0, itemId: "r0", textAppend: " there", detailAppend: nil, status: "completed", streaming: false, updatedAt: "t2")]))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit + 999, threadId: "left", metadata: meta("Stale", .live, 99, 999), removedItemIds: ["l0"], upserts: [], textAppends: []))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "right", metadata: meta("Wrong", .live, 99, 999), removedItemIds: ["l0"], upserts: [], textAppends: []))
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil, removedItemIds: [], upserts: [], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread?.title == "Left Updated" && store.activeThreadRows.count == 2)
+    precondition(store.activeThreadRows.rows[0] === l0Box)
+    precondition(l0Box.row.text == "Hello world" && l0Box.row.detail == "d1")
+    precondition(store.activeThreadRowIndex(for: "l0") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
+    precondition(store.secondaryThread?.title == "Right Updated" && store.secondaryThreadRows.row(for: "r0")?.text == "Hi there")
+
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: nil,
+        removedItemIds: ["l0"], upserts: [row(0, "l-head", text: "Head")], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
+    precondition(store.activeThreadRows.rows.map { $0.row.position } == [0, 1])
+    precondition(store.activeThreadRowIndex(for: "l0") == nil && store.activeThreadRowIndex(for: "l-head") == 0 && store.activeThreadRowIndex(for: "l1") == 1)
+
+    obs.onConnectionChanged(state: .connecting); obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.activeThread?.status == .cached)
+    obs.onThreadDelta(delta: .init(visitId: leftVisit, threadId: "left", metadata: meta("Left Updated", .live, 3, 11),
+        removedItemIds: [], upserts: [], textAppends: []))
+    await drainObserver()
+    precondition(store.activeThread?.status == .live && store.activeThreadRows.rows.map(\.itemId) == ["l-head", "l1"])
+
+    let rowCount = 2_000, tickCount = 200
+    var largeSnap = leftSnap
+    largeSnap.rows = (0..<rowCount).map { (i: Int) -> FfiTranscriptRow in
+        let isLast = i == rowCount - 1
+        return row(UInt64(i), "row-\(i)", text: "Message \(i)", streaming: isLast)
+    }
+    largeSnap.sequence = 10
+    obs.onThreadUpdated(view: largeSnap)
+    await drainObserver()
+    precondition(store.activeThreadRows.count == rowCount && store.activeThreadRowIndex(for: "row-1999") == 1999)
+
+    let lastPos = UInt64(rowCount - 1)
+    let deltas: [FfiThreadDelta] = (0..<tickCount).map { (tick: Int) -> FfiThreadDelta in
+        let seq = UInt64(11 + tick)
+        let chars = UInt64(100 + tick * 8)
+        let append = FfiTranscriptRowTextAppend(
+            position: lastPos, itemId: "row-1999", textAppend: " tok\(tick)",
+            detailAppend: nil, status: "streaming", streaming: true, updatedAt: "t-\(tick)"
+        )
+        return FfiThreadDelta(
+            visitId: leftVisit, threadId: "left",
+            metadata: meta("Left Updated", .live, seq, chars),
+            removedItemIds: [], upserts: [], textAppends: [append]
+        )
+    }
+    let realCore = try T3ClientCore.newInMemory()
+    let firstBox = store.activeThreadRows.rows[0]
+    let tailBox = store.activeThreadRows.rows[rowCount - 1]
+    var durationsMs: [Double] = []
+    durationsMs.reserveCapacity(tickCount)
+    for (tick, delta) in deltas.enumerated() {
+        // Retain the previous displayed rows, tail row value, and thread metadata across each tick.
+        let retainedRows = store.activeThreadRows.rows
+        let retainedTailRow = tailBox.row
+        let retainedThread = store.activeThread
+        let rowsListChanged = ObservationFlag(), firstRowChanged = ObservationFlag(), tailRowChanged = ObservationFlag()
+        let activeThreadChanged = ObservationFlag(), telemetryChanged = ObservationFlag()
+        withObservationTracking { _ = store.activeThreadRows.rows } onChange: { rowsListChanged.tripped = true }
+        withObservationTracking { _ = firstBox.row } onChange: { firstRowChanged.tripped = true }
+        withObservationTracking { _ = tailBox.row } onChange: { tailRowChanged.tripped = true }
+        withObservationTracking { _ = store.activeThread } onChange: { activeThreadChanged.tripped = true }
+        withObservationTracking {
+            _ = store.liveTelemetry.activeSequence
+            _ = store.liveTelemetry.activeLatestRunOutputChars
+            _ = store.liveTelemetry.activeTelemetry
+        } onChange: { telemetryChanged.tripped = true }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        obs.onThreadDelta(delta: delta)
+        await drainObserver()
+        let rendered = realCore.renderMarkdown(itemId: tailBox.itemId, markdown: tailBox.row.text ?? "")
+        durationsMs.append((CFAbsoluteTimeGetCurrent() - start) * 1_000.0)
+
+        precondition(!rendered.isEmpty)
+        precondition(!rowsListChanged.tripped && !firstRowChanged.tripped && tailRowChanged.tripped,
+                     "Streaming delta with metadata must invalidate only the streaming row, not the 2,000-row list")
+        precondition(telemetryChanged.tripped,
+                     "Streaming delta with sequence/output-char updates must notify ThreadLiveTelemetryStore")
+        if tick > 0 {
+            precondition(!activeThreadChanged.tripped,
+                         "Sequence/telemetry-only streaming delta must not invalidate store.activeThread")
+        }
+        precondition(store.activeThreadRows.rows[rowCount - 1] === tailBox)
+        precondition(retainedRows.count == rowCount && retainedTailRow.itemId == "row-1999" && retainedThread != nil)
+    }
+    let sorted = durationsMs.sorted()
+    let avgMs = durationsMs.reduce(0.0, +) / Double(tickCount)
+    let p95Ms = sorted[Int(Double(tickCount - 1) * 0.95)]
+    let maxMs = sorted.last ?? 0.0
+    print(String(format: "ClientStore 2,000-row retained-view + markdown delta ticks (%d ticks): avg=%.4f ms, p95=%.4f ms, max=%.4f ms", tickCount, avgMs, p95Ms, maxMs))
+    precondition(avgMs < 2.0 && p95Ms < 2.0, "Expected ClientStore main-thread delta tick < 2.0 ms on 2,000 rows, got avg=\(avgMs) p95=\(p95Ms)")
+    precondition(tailBox.row.text?.hasSuffix(" tok199") == true && store.activeThread?.sequence == UInt64(10 + tickCount))
+
+    await store.selectThread(nil)?.value
+    precondition(store.activeThreadRows.count == 0 && store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 1)
+    store.disconnect()
+    precondition(store.activeThreadRowIndexCount == 0 && store.secondaryThreadRowIndexCount == 0 && store.secondaryThreadRows.count == 0)
+    precondition(!memory.reads.isEmpty)
+}
+
+@MainActor private func checkUserInputActions() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false, isUnread: false, pinned: false,
+              settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+              latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("primary"), row("secondary")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("primary")?.value
+    await store.selectSecondaryThread("secondary")?.value
+    let primaryVisit = store.selectedVisitId!, secondaryVisit = UInt64(core.reserved.count)
+    let generation = store.connectionGeneration, staleGeneration = UUID()
+    func card(_ id: String, thread: String, cap: String, dismissible: Bool) -> FfiPendingRequestCard {
+        .init(requestId: id, threadId: thread, kind: "user_input", prompt: nil, reason: nil,
+              responseCapability: cap, dismissible: dismissible, createdAt: "", options: [], questions: [])
+    }
+    func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
+        .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
+              providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
+              latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
+    }
+    observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
+        card("req-live", thread: "primary", cap: "live", dismissible: false),
+        card("req-msg", thread: "primary", cap: "message", dismissible: true),
+        card("req-dead", thread: "primary", cap: "not_resumable", dismissible: false),
+    ]))
+    observer.onThreadUpdated(view: detail("secondary", visit: secondaryVisit, requests: [
+        card("req-sec", thread: "secondary", cap: "message", dismissible: true),
+    ]))
+    await drainObserver()
+
+    var finishedCount = 0
+    store.respondUserInput(threadId: "primary", requestId: "req-live", answers: ["region": .text("us-east-1")], on: staleGeneration) { finishedCount += 1 }
+    store.respondUserInput(threadId: "primary", requestId: "req-dead", answers: ["region": .text("us-east-1")], on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-live", on: generation) { finishedCount += 1 }
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: staleGeneration) { finishedCount += 1 }
+    precondition(core.recordedUserInputResponses.isEmpty && core.recordedUserInputDismissals.isEmpty && finishedCount == 4)
+
+    store.respondUserInput(threadId: "primary", requestId: "req-live",
+                           answers: ["region": .text("us-east-1"), "extras": .choices(["Metrics"])], on: generation)
+    store.respondUserInput(threadId: "primary", requestId: "req-msg", answers: ["confirm": .text("Yes")], on: generation)
+    store.dismissUserInput(threadId: "primary", requestId: "req-msg", on: generation)
+    store.respondSecondaryUserInput(threadId: "secondary", requestId: "req-sec", answers: ["confirm": .text("Proceed")], on: generation)
+    store.dismissSecondaryUserInput(threadId: "secondary", requestId: "req-sec", on: generation)
+    await drainObserver()
+
+    precondition(core.recordedUserInputResponses.count == 3)
+    precondition(core.recordedUserInputResponses[0].requestId == "req-live" && core.recordedUserInputResponses[0].answersJson == #"{"extras":["Metrics"],"region":"us-east-1"}"#)
+    precondition(core.recordedUserInputResponses[1].requestId == "req-msg" && core.recordedUserInputResponses[1].answersJson == #"{"confirm":"Yes"}"#)
+    precondition(core.recordedUserInputResponses[2].threadId == "secondary" && core.recordedUserInputResponses[2].requestId == "req-sec")
+    precondition(core.recordedUserInputDismissals.count == 2)
+    precondition(core.recordedUserInputDismissals[0].threadId == "primary" && core.recordedUserInputDismissals[0].requestId == "req-msg")
+    precondition(core.recordedUserInputDismissals[1].threadId == "secondary" && core.recordedUserInputDismissals[1].requestId == "req-sec")
+}
+
+@MainActor private func checkDraftDebounceAndLifecycleFlush() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    // Use a long debounce so only explicit flushes (switch / quit) can persist before waitForPendingDraftSaves.
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        draftDebounceNanoseconds: 5_000_000_000,
+        draftMaxWaitNanoseconds: 5_000_000_000
+    )
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("t1"), row("t2"), row("t3")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    // 1. Typing does not call saveDraft on the main thread; switching threads flushes asynchronously off-main.
+    await store.selectThread("t1")?.value
+    let v1 = store.composer.visit!
+    store.editDraft("typing-1", on: v1)
+    store.editDraft("typing-12", on: v1)
+    precondition(core.draftSaveCount == 0 && core.draftSavesOnMain == 0)
+
+    let switchGate = Gate()
+    core.setDraftSaveGate(switchGate)
+    let switchTask = store.selectThread("t2")!
+    // selectThread must return immediately without blocking the main thread while SQLite is busy.
+    await switchGate.waitUntilStarted()
+    switchGate.finish()
+    await switchTask.value
+    precondition(core.savedDrafts["A:t1"] == "typing-12" && core.draftSavesOnMain == 0)
+    let v2 = store.composer.visit!
+
+    // 2. Pressing Return immediately after typing flushes off-main without blocking the main actor.
+    observer.onThreadUpdated(view: FfiThreadDetailViewModel(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    store.editDraft("send immediately", on: v2)
+    let sendGate = Gate()
+    core.setDraftSaveGate(sendGate)
+    let sendTask = store.sendCurrentMessage(on: v2)!
+    await sendGate.waitUntilStarted()
+    precondition(store.sendCurrentMessage(on: v2) == nil)
+    sendGate.finish()
+    await sendTask.value
+    precondition(core.sentMessages.count == 1 && core.sentMessages[0].thread == "t2" && core.sentMessages[0].text == "send immediately")
+    precondition(core.draftSavesOnMain == 0 && core.savedDrafts["A:t2"] == "" && store.composer.text.isEmpty)
+
+    // 3. Rich send flushes a debounced draft before prepareRichMessage and clears it cleanly even after switching away.
+    await store.selectThread("t1")?.value
+    let v1b = store.composer.visit!
+    precondition(store.composer.text == "typing-12")
+    store.editDraft("sent with image", on: v1b)
+    let image = PendingImageAttachment(id: "img_clear", name: "shot.png", mimeType: "image/png", data: Data([7, 8, 9]))
+    precondition(store.appendAttachments([image], on: v1b))
+    let uploadGate = Gate()
+    core.setRpcGate(uploadGate)
+    let richSend = store.submitRichMessage(
+        on: v1b, dispatchMode: "start_immediately", targetRunId: nil
+    )!
+    await uploadGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    precondition(core.savedDrafts["A:t1"] == "sent with image")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+
+    core.setRpcGate(nil)
+    uploadGate.finish()
+    await richSend.value
+    precondition(core.savedDrafts["A:t1"] == "")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+
+    // 4. Unsaved primary & secondary drafts flush synchronously on NSApplication.willTerminateNotification.
+    let v2b = store.composer.visit!
+    await store.selectSecondaryThread("t3")?.value
+    let v3 = store.secondaryComposer.visit!
+    store.editDraft("before quit primary", on: v2b)
+    store.editSecondaryDraft("before quit secondary", on: v3)
+    precondition(core.savedDrafts["A:t2"] == "" && core.savedDrafts["A:t3"] == nil)
+
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    precondition(core.savedDrafts["A:t2"] == "before quit primary")
+    precondition(core.savedDrafts["A:t3"] == "before quit secondary")
+    precondition(!store.composer.needsSave && !store.secondaryComposer.needsSave)
+    store.disconnect()
+}
+
+@MainActor private func checkSendSelectionAndFailureRaces() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        draftDebounceNanoseconds: 5_000_000_000,
+        draftMaxWaitNanoseconds: 5_000_000_000
+    )
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    func detail(_ id: String, visit: UInt64, runId: String?) -> FfiThreadDetailViewModel {
+        .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1,
+              activeRunId: runId, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+              branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+              rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("t1"), row("t2"), row("t3")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    // 1. Reserve text and steerRunId at Return, lock edits during flush, and run prepareMessage off-main.
+    await store.selectThread("t2")?.value
+    let v2 = store.composer.visit!
+    observer.onThreadUpdated(view: detail("t2", visit: store.selectedVisitId!, runId: "run-steer"))
+    await drainObserver()
+    store.editDraft("steer me", on: v2)
+    let saveGate = Gate()
+    let prepGate = Gate()
+    core.setDraftSaveGate(saveGate)
+    core.setPrepareMessageGate(prepGate)
+    let sendTask = store.sendCurrentMessage(on: v2)!
+    precondition(store.composer.isSending)
+    await saveGate.waitUntilStarted()
+    // Typing and run changes after Return must not alter the reserved submission.
+    store.editDraft("must not sneak into send", on: v2)
+    precondition(store.composer.text == "steer me")
+    observer.onThreadUpdated(view: detail("t2", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    saveGate.finish()
+    await prepGate.waitUntilStarted()
+    precondition(core.prepareMessagesOnMain == 0)
+    prepGate.finish()
+    await sendTask.value
+    precondition(core.sentMessages.count == 1)
+    precondition(core.sentMessages[0].text == "steer me" && core.sentMessages[0].steerRunId == "run-steer")
+    precondition(core.draftSavesOnMain == 0 && core.prepareMessagesOnMain == 0)
+
+    // 2. Keep submission locked during !cleared recovery load so edits cannot be discarded.
+    await store.selectThread("t1")?.value
+    let v1 = store.composer.visit!
+    observer.onThreadUpdated(view: detail("t1", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    store.editDraft("keep locked", on: v1)
+    let recoveryGate = Gate()
+    core.setNextSendClearsDraft(false)
+    core.setDraftLoadGate(recoveryGate)
+    let uncleanedSend = store.sendCurrentMessage(on: v1)!
+    await recoveryGate.waitUntilStarted()
+    precondition(store.composer.isSending)
+    store.editDraft("blocked during recovery", on: v1)
+    precondition(store.composer.text == "keep locked")
+    recoveryGate.finish()
+    await uncleanedSend.value
+    precondition(!store.composer.isSending && store.composer.text == "keep locked" && !store.composer.needsSave)
+    precondition(store.primaryError != nil)
+    store.clearPrimaryError()
+
+    // 3. Re-selecting the already-selected destination cancels an in-flight switch (primary and secondary)
+    //    and displayedSelectedThreadId reflects optimistic selection without snap-back.
+    store.editDraft("stay on t1", on: v1)
+    let primaryGate = Gate()
+    core.setDraftSaveGate(primaryGate)
+    let cancelledPrimary = store.selectThread("t2")!
+    precondition(store.displayedSelectedThreadId == "t2" && store.selectedThreadId == "t1")
+    await primaryGate.waitUntilStarted()
+    precondition(store.selectThread("t1") == nil)
+    precondition(store.displayedSelectedThreadId == "t1")
+    primaryGate.finish()
+    await cancelledPrimary.value
+    precondition(store.selectedThreadId == "t1" && store.displayedSelectedThreadId == "t1" && store.composer.visit?.origin.thread == "t1")
+
+    let secLoadGate = Gate()
+    core.setDraftLoadGate(secLoadGate)
+    let cancelledSecondary = store.selectSecondaryThread("t3")!
+    await secLoadGate.waitUntilStarted()
+    precondition(store.selectSecondaryThread(nil) == nil)
+    secLoadGate.finish()
+    await cancelledSecondary.value
+    precondition(store.secondaryThreadId == nil && store.secondaryComposer.visit == nil)
+
+    // 4. Disconnecting while prepareMessage is in flight aborts before dispatch.
+    store.editDraft("abort before dispatch", on: v1)
+    let abortPrepGate = Gate()
+    core.setPrepareMessageGate(abortPrepGate)
+    let abortedSend = store.sendCurrentMessage(on: v1)!
+    await abortPrepGate.waitUntilStarted()
+    let sentBeforeDisconnect = core.sentMessages.count
+    store.disconnect()
+    abortPrepGate.finish()
+    await abortedSend.value
+    precondition(core.sentMessages.count == sentBeforeDisconnect)
+
+    // 5. Failing draft flush on disconnect surfaces an error AND retains the unsaved draft for recovery.
+    store.connectProfile(a)
+    let observer2 = core.observers[1]
+    observer2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    let v1Fail = store.composer.visit!
+    store.editDraft("unsaved fail on disconnect", on: v1Fail)
+    core.setNextDraftSaveFails(true)
+    store.disconnect()
+    await store.waitForPendingDraftSaves()
+    precondition(store.errorBanner != nil)
+    precondition(core.savedDrafts["A:t1"] == "abort before dispatch")
+
+    store.connectProfile(a)
+    let observer3 = core.observers[2]
+    observer3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer3.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "unsaved fail on disconnect" && store.composer.needsSave)
+    await store.selectThread("t2")?.value
+    precondition(core.savedDrafts["A:t1"] == "unsaved fail on disconnect")
+
+    // 6. Send ACK completing during primary & secondary return switches reloads instead of restoring sent text.
+    await store.selectThread("t1")?.value
+    let vA = store.composer.visit!
+    observer3.onThreadUpdated(view: detail("t1", visit: store.selectedVisitId!, runId: nil))
+    await drainObserver()
+    store.editDraft("already sent from A", on: vA)
+    let ackGate = Gate()
+    core.setSendDispatchGate(ackGate)
+    let sendA = store.sendCurrentMessage(on: vA)!
+    await ackGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    let vB = store.composer.visit!
+
+    let loadAGate = Gate()
+    core.setDraftLoadGate(loadAGate)
+    let returnToA = store.selectThread("t1")!
+    await loadAGate.waitUntilStarted()
+    store.editDraft("edit B during return", on: vB)
+    let bFlushGate = Gate()
+    core.setDraftSaveGate(bFlushGate)
+    loadAGate.finish()
+    await bFlushGate.waitUntilStarted()
+    ackGate.finish()
+    await sendA.value
+    bFlushGate.finish()
+    await returnToA.value
+    precondition(store.selectedThreadId == "t1" && store.composer.text.isEmpty && !store.composer.needsSave)
+    precondition(core.savedDrafts["A:t2"] == "edit B during return")
+
+    // Same stale-ACK race on secondary pane.
+    await store.selectSecondaryThread("t3")?.value
+    let vSecA = store.secondaryComposer.visit!
+    let secVisitId = UInt64(core.reserved.count)
+    observer3.onThreadUpdated(view: detail("t3", visit: secVisitId, runId: nil))
+    await drainObserver()
+    store.editSecondaryDraft("already sent from sec", on: vSecA)
+    let secAckGate = Gate()
+    core.setSendDispatchGate(secAckGate)
+    let sendSec = store.sendSecondaryMessage(on: vSecA)!
+    await secAckGate.waitUntilStarted()
+    await store.selectSecondaryThread("t2")?.value
+    let vSecB = store.secondaryComposer.visit!
+
+    let secLoadAGate = Gate()
+    core.setDraftLoadGate(secLoadAGate)
+    let returnSecToA = store.selectSecondaryThread("t3")!
+    await secLoadAGate.waitUntilStarted()
+    store.editSecondaryDraft("sec B edit during return", on: vSecB)
+    let secBFlushGate = Gate()
+    core.setDraftSaveGate(secBFlushGate)
+    secLoadAGate.finish()
+    await secBFlushGate.waitUntilStarted()
+    secAckGate.finish()
+    await sendSec.value
+    secBFlushGate.finish()
+    await returnSecToA.value
+    precondition(store.secondaryThreadId == "t3" && store.secondaryComposer.text.isEmpty && !store.secondaryComposer.needsSave)
+    precondition(core.savedDrafts["A:t2"] == "sec B edit during return")
+    store.disconnect()
+}
+
+@MainActor private func checkStaleFailurePreservesNewerDraftAndGatesSwitchCommands() async throws {
+    // 1. Stale rev-1 failure callback after rev-2 disconnect must not overwrite retained rev-2 when
+    //    termination drains a gated second write while its main-queue completion is still blocked.
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        draftDebounceNanoseconds: 20_000_000,
+        draftMaxWaitNanoseconds: 30_000_000
+    )
+    store.connectProfile(a)
+    let observer = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "project", title: id, status: "", isLiveRun: false,
+              isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+              pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
+              branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar
+    shell.status = .live
+    shell.threads = [row("t1"), row("t2"), row("t3")]
+    observer.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("t1")?.value
+    let v1 = store.composer.visit!
+    let rev1Gate = Gate()
+    let rev2Gate = Gate()
+    core.enqueueDraftSaveStep(gate: rev1Gate, fail: true)
+    core.enqueueDraftSaveStep(gate: rev2Gate, fail: false)
+
+    store.editDraft("rev 1 stale", on: v1)
+    await rev1Gate.waitUntilStarted()
+
+    store.editDraft("rev 2 latest", on: v1)
+    store.disconnect()
+
+    rev1Gate.finish()
+    await rev2Gate.waitUntilStarted()
+    // Deliver rev 1's failure callback on the main thread while rev 2 is still gated on draftWriterQueue.
+    await drainObserver()
+    precondition(store.errorBanner == nil)
+
+    let savesBeforeQuit = core.draftSaveCount
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+        rev2Gate.finish()
+    }
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    precondition(core.savedDrafts["A:t1"] == "rev 2 latest")
+    precondition(core.draftSaveCount == savesBeforeQuit + 1)
+
+    await drainObserver()
+    precondition(core.savedDrafts["A:t1"] == "rev 2 latest")
+    // Once all in-flight callbacks and retained drafts settle, persisted version tracking must retire.
+    precondition(store.persistedDraftVersionCount == 0)
+
+    // Reconnect and verify rev 2 is loaded cleanly without stale recovery overwriting it,
+    // and editing multiple threads retires persisted versions once idle/disconnected.
+    store.connectProfile(a)
+    let observer2 = core.observers[1]
+    observer2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    observer2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "rev 2 latest" && !store.composer.needsSave)
+    await store.selectThread("t2")?.value
+    store.editDraft("t2 draft", on: store.composer.visit!)
+    await store.selectThread("t3")?.value
+    store.editDraft("t3 draft", on: store.composer.visit!)
+    await store.waitForPendingDraftSaves()
+    precondition(store.persistedDraftVersionCount == 0)
+    store.disconnect()
+    await store.waitForPendingDraftSaves()
+    precondition(store.persistedDraftVersionCount == 0)
+
+    // 2. Commands targeting the primary thread must be gated while selectThread is switching.
+    let gateCore = Core(noPointer: .init())
+    let gateStore = try ClientStore(
+        core: gateCore,
+        credentials: vault,
+        draftDebounceNanoseconds: 5_000_000_000,
+        draftMaxWaitNanoseconds: 5_000_000_000
+    )
+    gateStore.connectProfile(a)
+    let gateObs = gateCore.observers[0]
+    gateObs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "fixture"))
+    gateObs.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await gateStore.selectThread("t1")?.value
+    let t1Visit = gateStore.composer.visit!
+    let approvalCard = FfiPendingRequestCard(
+        requestId: "req-a", threadId: "t1", kind: "approval", prompt: nil, reason: nil,
+        responseCapability: "live", dismissible: false, createdAt: "", options: [], questions: []
+    )
+    let userInputCard = FfiPendingRequestCard(
+        requestId: "req-u", threadId: "t1", kind: "user_input", prompt: nil, reason: nil,
+        responseCapability: "live", dismissible: true, createdAt: "", options: [], questions: []
+    )
+    gateObs.onThreadUpdated(view: FfiThreadDetailViewModel(
+        visitId: gateStore.selectedVisitId!, threadId: "t1", title: "t1", status: .live, sequence: 1,
+        activeRunId: "run-old", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [approvalCard, userInputCard], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    precondition(WorkbenchSession.primary.summary(in: gateStore).status == .attention)
+
+    gateStore.editDraft("flush before switch", on: t1Visit)
+    let switchGate = Gate()
+    gateCore.setDraftSaveGate(switchGate)
+    let switchTask = gateStore.selectThread("t2")!
+    await switchGate.waitUntilStarted()
+
+    precondition(gateStore.isSwitchingPrimaryThread)
+    precondition(gateStore.displayedSelectedThreadId == "t2" && gateStore.selectedThreadId == "t1")
+    precondition(gateStore.actionableSelectedThreadId == nil)
+    precondition(WorkbenchSession.primary.summary(in: gateStore).status == .waiting)
+
+    gateStore.openDiffInspector()
+    precondition(!gateStore.showDiffInspector)
+    gateStore.refreshActiveDiff()
+    gateStore.interruptActiveRun()
+    gateStore.setActiveThreadModel(providerInstanceId: "p", driver: "d", model: "m2")
+    gateStore.setActiveThreadInteractionMode("plan")
+    gateStore.setActiveThreadRuntimeMode("full-access")
+    gateStore.setActiveThreadModelWithEffort(providerInstanceId: "p", driver: "d", model: "m2", reasoningEffort: .high)
+    gateStore.respondApproval(threadId: "t1", requestId: "req-a", decision: "approve", on: gateStore.connectionGeneration)
+    var finishedCallbacks = 0
+    gateStore.respondUserInput(threadId: "t1", requestId: "req-u", answers: ["q": .text("a")], on: gateStore.connectionGeneration) {
+        finishedCallbacks += 1
+    }
+    gateStore.dismissUserInput(threadId: "t1", requestId: "req-u", on: gateStore.connectionGeneration) {
+        finishedCallbacks += 1
+    }
+    precondition(gateStore.selectSecondaryThread("t2") == nil)
+    await drainObserver()
+
+    precondition(finishedCallbacks == 2)
+    precondition(gateCore.threadEdits.isEmpty && gateCore.diffRequests.isEmpty)
+    precondition(gateCore.runtimeModeEdits.isEmpty && gateCore.modelEffortEdits.isEmpty)
+    precondition(gateCore.recordedApprovalTargets.isEmpty && gateCore.recordedUserInputResponses.isEmpty && gateCore.recordedUserInputDismissals.isEmpty)
+
+    switchGate.finish()
+    await switchTask.value
+    precondition(!gateStore.isSwitchingPrimaryThread && gateStore.selectedThreadId == "t2" && gateStore.actionableSelectedThreadId == "t2")
+    gateObs.onThreadUpdated(view: FfiThreadDetailViewModel(
+        visitId: gateStore.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
+        activeRunId: "run-new", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
+        branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+
+    gateStore.openDiffInspector()
+    precondition(gateStore.showDiffInspector)
+    gateStore.setActiveThreadInteractionMode("plan")
+    gateStore.interruptActiveRun()
+    gateStore.refreshActiveDiff()
+    precondition(gateStore.isLoadingDiff)
+    precondition(gateCore.threadEdits.count == 2 && gateCore.threadEdits.allSatisfy { $0.hasPrefix("t2:") })
+
+    // 3. Clicking the existing second session in the sidebar cancels a pending primary selection
+    //    so a late draft load cannot switch a compact window back to Session 1.
+    await gateStore.selectSecondaryThread("t1")?.value
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.secondaryThreadId == "t1")
+    let blockedLoad = Gate()
+    gateCore.setDraftLoadGate(blockedLoad)
+    var compactSession: WorkbenchSession = .primary
+    var selectedSecondCount = 0
+    let pendingPrimaryTask = gateStore.selectSidebarThread("t3", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })!
+    await blockedLoad.waitUntilStarted()
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+
+    let secondSelectionTask = gateStore.selectSidebarThread("t1", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })
+    precondition(secondSelectionTask == nil && compactSession == .secondary && selectedSecondCount == 1)
+    precondition(!gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t2")
+
+    blockedLoad.finish()
+    await pendingPrimaryTask.value
+    await drainObserver()
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.secondaryThreadId == "t1")
+    precondition(compactSession == .secondary && !gateStore.isSwitchingPrimaryThread)
+
+    // 4. Clicking the current second session in the sidebar also cancels an in-flight
+    //    secondary thread switch so the pending secondary thread cannot replace it.
+    let secLoadGate = Gate()
+    gateCore.setDraftLoadGate(secLoadGate)
+    let pendingSecondaryTask = gateStore.selectSecondaryThread("t3")!
+    await secLoadGate.waitUntilStarted()
+    precondition(gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+    precondition(gateStore.secondaryThreadId == "t1")
+
+    let refocusSecondTask = gateStore.selectSidebarThread("t1", onSelectSecondSession: {
+        compactSession = .secondary
+        selectedSecondCount += 1
+    })
+    precondition(refocusSecondTask == nil && selectedSecondCount == 2)
+    precondition(!gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t1")
+
+    secLoadGate.finish()
+    await pendingSecondaryTask.value
+    await drainObserver()
+    precondition(gateStore.secondaryThreadId == "t1" && !gateStore.isSwitchingSecondaryThread)
+
+    // 5. Deleting the old thread while switching to a distinct thread preserves the pending destination,
+    //    whereas deleting the pending destination cancels the switch without clearing the current thread.
+    let deleteRaceLoadGate = Gate()
+    gateCore.setDraftLoadGate(deleteRaceLoadGate)
+    let switchToT3 = gateStore.selectThread("t3")!
+    await deleteRaceLoadGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t2" && gateStore.displayedSelectedThreadId == "t3")
+
+    try await gateStore.deleteThread("t2")
+    precondition(gateCore.deletedThreads == ["A:t2"])
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+
+    deleteRaceLoadGate.finish()
+    await switchToT3.value
+    precondition(gateStore.selectedThreadId == "t3" && !gateStore.isSwitchingPrimaryThread)
+
+    await gateStore.selectSecondaryThread(nil)?.value
+    let deleteDestLoadGate = Gate()
+    gateCore.setDraftLoadGate(deleteDestLoadGate)
+    let switchToDeletedT1 = gateStore.selectThread("t1")!
+    await deleteDestLoadGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t3" && gateStore.displayedSelectedThreadId == "t1")
+
+    try await gateStore.deleteThread("t1")
+    precondition(!gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t3")
+    deleteDestLoadGate.finish()
+    await switchToDeletedT1.value
+    precondition(gateStore.selectedThreadId == "t3" && !gateStore.isSwitchingPrimaryThread)
+
+    // 6. Deleting the current thread during a pending switch invalidates the deleted selection
+    //    immediately so a failed or cancelled switch can never restore the deleted thread (both panes).
+    let failSwitchGate = Gate()
+    gateCore.setDraftLoadGate(failSwitchGate)
+    gateCore.setNextDraftLoadFails(true)
+    let failingPrimarySwitch = gateStore.selectThread("t1")!
+    await failSwitchGate.waitUntilStarted()
+    precondition(gateStore.selectedThreadId == "t3" && gateStore.displayedSelectedThreadId == "t1")
+
+    try await gateStore.deleteThread("t3")
+    precondition(gateStore.selectedThreadId == nil && gateStore.activeThread == nil && gateStore.composer.visit == nil)
+    precondition(gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t1")
+
+    failSwitchGate.finish()
+    await failingPrimarySwitch.value
+    precondition(gateStore.primaryError != nil && !gateStore.isSwitchingPrimaryThread)
+    precondition(gateStore.selectedThreadId == nil && gateStore.displayedSelectedThreadId == nil && gateStore.actionableSelectedThreadId == nil)
+    gateStore.clearPrimaryError()
+
+    // Cancelled primary switch after deleting the old thread also stays empty.
+    await gateStore.selectThread("t1")?.value
+    let cancelSwitchGate = Gate()
+    gateCore.setDraftLoadGate(cancelSwitchGate)
+    let cancelledPrimarySwitch = gateStore.selectThread("t2")!
+    await cancelSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t1")
+    precondition(gateStore.selectedThreadId == nil && gateStore.isSwitchingPrimaryThread && gateStore.displayedSelectedThreadId == "t2")
+    gateStore.cancelPendingPrimarySelection()
+    cancelSwitchGate.finish()
+    await cancelledPrimarySwitch.value
+    precondition(gateStore.selectedThreadId == nil && gateStore.displayedSelectedThreadId == nil && gateStore.actionableSelectedThreadId == nil)
+
+    // Secondary pane: failed switch after deleting the old secondary thread must never restore it.
+    await gateStore.selectThread("t1")?.value
+    await gateStore.selectSecondaryThread("t2")?.value
+    precondition(gateStore.secondaryThreadId == "t2")
+    let failSecSwitchGate = Gate()
+    gateCore.setDraftLoadGate(failSecSwitchGate)
+    gateCore.setNextDraftLoadFails(true)
+    let failingSecSwitch = gateStore.selectSecondaryThread("t3")!
+    await failSecSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t2")
+    precondition(gateStore.secondaryThreadId == nil && gateStore.secondaryThread == nil && gateStore.secondaryComposer.visit == nil)
+    precondition(gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+
+    failSecSwitchGate.finish()
+    await failingSecSwitch.value
+    precondition(gateStore.secondaryError != nil && !gateStore.isSwitchingSecondaryThread)
+    precondition(gateStore.secondaryThreadId == nil && gateStore.displayedSecondaryThreadId == nil)
+
+    // Secondary pane: cancelled switch after deleting the old secondary thread also stays empty.
+    await gateStore.selectSecondaryThread("t2")?.value
+    let cancelSecSwitchGate = Gate()
+    gateCore.setDraftLoadGate(cancelSecSwitchGate)
+    let cancelledSecSwitch = gateStore.selectSecondaryThread("t3")!
+    await cancelSecSwitchGate.waitUntilStarted()
+    try await gateStore.deleteThread("t2")
+    precondition(gateStore.secondaryThreadId == nil && gateStore.isSwitchingSecondaryThread && gateStore.displayedSecondaryThreadId == "t3")
+    gateStore.cancelPendingSecondarySelection()
+    cancelSecSwitchGate.finish()
+    await cancelledSecSwitch.value
+    precondition(gateStore.secondaryThreadId == nil && gateStore.displayedSecondaryThreadId == nil && gateStore.secondaryComposer.visit == nil)
+    // 7. Deleting a selected thread must discard only that origin's attachments, preserving
+    //    unrelated threads' staged attachments in both primary and secondary panes.
+    await gateStore.selectThread("t1")?.value
+    let priVisitA = gateStore.composer.visit!
+    let priShotA = PendingImageAttachment(id: "img_pri_a", name: "a.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    let priShotB = PendingImageAttachment(id: "img_pri_b", name: "b.png", mimeType: "image/png", data: Data([4, 5, 6]))
+    precondition(gateStore.appendAttachments([priShotA], on: priVisitA))
+    await gateStore.selectThread("t2")?.value
+    let priVisitB = gateStore.composer.visit!
+    precondition(gateStore.appendAttachments([priShotB], on: priVisitB))
+    try await gateStore.deleteThread("t2")
+    precondition(gateStore.selectedThreadId == nil && gateStore.pendingAttachments(for: priVisitB).isEmpty)
+    await gateStore.selectThread("t1")?.value
+    let priVisitAReopen = gateStore.composer.visit!
+    precondition(gateStore.pendingAttachments(for: priVisitAReopen) == [priShotA], "deleting t2 must not wipe t1 primary attachments")
+
+    // Same invariant in the secondary pane.
+    await gateStore.selectSecondaryThread("t2")?.value
+    let secVisitA = gateStore.secondaryComposer.visit!
+    let secShotA = PendingImageAttachment(id: "img_sec_a", name: "sa.png", mimeType: "image/png", data: Data([7, 8, 9]))
+    let secShotB = PendingImageAttachment(id: "img_sec_b", name: "sb.png", mimeType: "image/png", data: Data([10, 11, 12]))
+    precondition(gateStore.appendAttachments([secShotA], on: secVisitA, secondary: true))
+    await gateStore.selectSecondaryThread("t3")?.value
+    let secVisitB = gateStore.secondaryComposer.visit!
+    precondition(gateStore.appendAttachments([secShotB], on: secVisitB, secondary: true))
+    try await gateStore.deleteThread("t3")
+    precondition(gateStore.secondaryThreadId == nil && gateStore.pendingAttachments(for: secVisitB, secondary: true).isEmpty)
+    await gateStore.selectSecondaryThread("t2")?.value
+    let secVisitAReopen = gateStore.secondaryComposer.visit!
+    precondition(gateStore.pendingAttachments(for: secVisitAReopen, secondary: true) == [secShotA], "deleting t3 must not wipe t2 secondary attachments")
+    gateStore.disconnect()
+}
+
+@MainActor private func checkComposerStateRichSendAndErrorSurfacing() async throws {
+    let core = Core(noPointer: .init()), memory = MemoryKeychain(), vault = memory.store
+    let a = try seed("A", in: vault), store = try ClientStore(core: core, credentials: vault)
+    store.connectProfile(a)
+    let obs = core.observers[0]
+    func row(_ id: String) -> FfiThreadRow {
+        .init(id: id, projectId: "p1", title: id, status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              visibleItemCount: 0, updatedAt: nil)
+    }
+    var shell = store.sidebar; shell.status = .live; shell.threads = [row("t1"), row("t2"), row("t3")]
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSidebarUpdated(view: shell)
+    await drainObserver()
+
+    await store.selectThread("t1")?.value
+    let visit1 = store.composer.visit!
+    let sel1 = FfiThreadModelSelection(
+        instanceId: "codex-work",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "reasoningEffort", value: .text(value: "high")),
+        ]
+    )
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: sel1.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel1,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    precondition(store.activeThread?.modelSelection == sel1 && store.activeThread?.runtimeMode == "auto")
+    precondition(ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor).level == .high)
+
+    // Delta updates modelSelection and runtimeMode in place, keeping max distinct from xhigh and preserving non-effort options.
+    let sel2 = FfiThreadModelSelection(
+        instanceId: "claude-main",
+        provider: "claudeAgent",
+        model: "claude-opus-5-5",
+        options: [
+            .init(id: "fastMode", value: .bool(value: true)),
+            .init(id: "contextWindow", value: .text(value: "expanded")),
+            .init(id: "effort", value: .text(value: "max")),
+        ]
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 2, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: sel2.instanceId, modelLabel: "claude-opus-5-5", modelSelection: sel2, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.activeThread?.modelSelection == sel2)
+    let resolvedEffort2 = ThreadModelSelectionResolver.effort(from: store.activeThread?.modelSelection?.descriptor)
+    precondition(resolvedEffort2.level == .max && resolvedEffort2.label == "Max")
+    let target2 = ThreadModelSelectionResolver.resolveTarget(selection: sel2.descriptor, providers: [])!
+
+    // Runtime mode ("auto") and effort updates dispatch through PreparedThreadAction, keep max/xhigh distinct, preserve options, and surface errors.
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .max, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .xhigh, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: target2.providerInstanceId, driver: target2.driver, model: target2.model,
+        reasoningEffort: .auto, effortOptionId: target2.effortOptionId, preservedOptions: target2.preservedOptions
+    )?.value
+    precondition(core.runtimeModeEdits.count == 1 && core.runtimeModeEdits[0].mode == "auto")
+    precondition(core.modelEdits.count == 3)
+    precondition(core.modelEdits[0].effort == "max" && core.modelEdits[0].effortOptionId == "effort" && core.modelEdits[0].preservedOptions == sel2.options)
+    precondition(core.modelEdits[1].effort == "xhigh" && core.modelEdits[1].preservedOptions == sel2.options)
+    precondition(core.modelEdits[2].effort == nil && core.modelEdits[2].preservedOptions == sel2.options)
+
+    // Reselecting the already-selected model is a no-op so options are never wiped; switching models dispatches
+    // and disables effort edits until the delayed server update reflects the new model selection.
+    precondition(store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5") == nil)
+    precondition(core.modelEdits.count == 3 && !store.isActiveThreadModelSwitchPending)
+    await store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra")?.value
+    precondition(core.modelEdits.count == 4 && core.modelEdits[3].model == "gpt-6.3-astra" && core.modelEdits[3].preservedOptions.isEmpty)
+    precondition(store.isActiveThreadModelSwitchPending)
+    // Effort edit before the delayed model update arrives must not dispatch a stale selection back to Claude.
+    precondition(store.setActiveThreadModelWithEffort(
+        providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5",
+        reasoningEffort: .high, effortOptionId: "effort"
+    ) == nil)
+    precondition(core.modelEdits.count == 4)
+    // Once the delayed delta reflects codex-work / gpt-6.3-astra, effort editing unlocks again.
+    let sel3 = FfiThreadModelSelection(instanceId: "codex-work", provider: "codex", model: "gpt-6.3-astra", options: [])
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!, threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: sel3.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel3, runtimeMode: "auto",
+            interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending)
+
+    core.actionDispatchError = NSError(domain: "Fixture", code: 500, userInfo: [NSLocalizedDescriptionKey: "policy rejected auto mode"])
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    // Failed model switch immediately releases the pending lock and surfaces the error.
+    await store.selectActiveThreadModel(providerInstanceId: "claude-main", driver: "claudeAgent", model: "claude-opus-5-5")?.value
+    precondition(!store.isActiveThreadModelSwitchPending)
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: "codex-work", driver: "codex", model: "gpt-6.3-astra",
+        reasoningEffort: .high, effortOptionId: "reasoningEffort"
+    )?.value
+    precondition(store.primaryError?.contains("policy rejected auto mode") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    core.actionDispatchError = nil
+
+    // Empty rich send without attachments is rejected by ComposerDraftState.begin.
+    precondition(store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil) == nil)
+
+    // Image-only rich send goes through ComposerDraftState.begin/finish, locks edits & secondary open, and clears images.
+    let img = PendingImageAttachment(id: "img_only", name: "only.png", mimeType: "image/png", data: Data([1, 2]))
+    precondition(store.appendAttachments([img], on: visit1))
+    let gate = Gate()
+    core.setRpcGate(gate)
+    let imgSend = store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)!
+    precondition(store.composer.isSending && store.composer.hasPendingSubmission(for: visit1.origin))
+    store.editDraft("must not edit while sending", on: visit1)
+    precondition(store.composer.text.isEmpty)
+    precondition(!store.removeAttachment(id: img.id, on: visit1))
+    precondition(store.selectSecondaryThread("t1") == nil)
+    await gate.waitUntilStarted()
+    core.setRpcGate(nil)
+    gate.finish()
+    await imgSend.value
+    precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: visit1.origin))
+    precondition(store.pendingAttachments(for: visit1).isEmpty)
+
+    // Failed rich send unlocks draft & attachments, preserves both, and shows primaryError.
+    store.editDraft("retry me", on: visit1)
+    precondition(store.appendAttachments([img], on: visit1))
+    core.dispatchMessageError = NSError(domain: "Fixture", code: 502, userInfo: [NSLocalizedDescriptionKey: "dispatch boom"])
+    await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    precondition(!store.composer.isSending && store.composer.text == "retry me")
+    precondition(store.pendingAttachments(for: visit1) == [img])
+    precondition(store.primaryError?.contains("dispatch boom") == true && store.errorBanner == nil)
+    store.clearPrimaryError()
+    core.dispatchMessageError = nil
+
+    // Successful rich send whose SQLite draft clear fails warns in primaryError; switching away without dismissing clears it while preserving connection errorBanner.
+    core.failEmptyDraftSave = true
+    await store.submitRichMessage(on: visit1, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    core.failEmptyDraftSave = false
+    precondition(!store.composer.isSending && store.pendingAttachments(for: visit1).isEmpty)
+    precondition(store.composer.text == "retry me")
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    store.errorBanner = "Connection degraded"
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil && store.errorBanner == "Connection degraded")
+    store.errorBanner = nil
+    await store.selectThread("t1")?.value
+    let visit1Reopen = store.composer.visit!
+    precondition(store.primaryError == nil && store.composer.text == "retry me")
+
+    // Offscreen draft-clear failure retains the warning by origin until revisit, and navigating away without dismissing clears it.
+    let offscreenGate = Gate()
+    core.setRpcGate(offscreenGate)
+    core.failEmptyDraftSave = true
+    precondition(store.appendAttachments([img], on: visit1Reopen))
+    let offscreenClearSend = store.submitRichMessage(on: visit1Reopen, dispatchMode: "start_immediately", targetRunId: nil)!
+    await offscreenGate.waitUntilStarted()
+    await store.selectThread("t2")?.value
+    core.setRpcGate(nil)
+    offscreenGate.finish()
+    await offscreenClearSend.value
+    core.failEmptyDraftSave = false
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text == "retry me")
+    precondition(store.primaryError?.contains("saved draft could not be cleared") == true && store.errorBanner == nil)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError == nil)
+
+    // Offscreen secondary rich-send failure is retained by origin and shown when returning to that thread.
+    await store.selectSecondaryThread("t2")?.value
+    let secVisit2 = store.secondaryComposer.visit!
+    store.editSecondaryDraft("sec unsent", on: secVisit2)
+    precondition(store.appendAttachments([img], on: secVisit2, secondary: true))
+    let secGate = Gate()
+    core.setRpcGate(secGate)
+    core.dispatchMessageError = NSError(domain: "Fixture", code: 503, userInfo: [NSLocalizedDescriptionKey: "secondary failed offscreen"])
+    let secSend = store.submitRichMessage(on: secVisit2, dispatchMode: "start_immediately", targetRunId: nil, secondary: true)!
+    await secGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setRpcGate(nil)
+    secGate.finish()
+    await secSend.value
+    core.dispatchMessageError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryComposer.text == "sec unsent")
+    precondition(store.secondaryError?.contains("secondary failed offscreen") == true)
+
+    // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
+    let agyProvider = FfiProviderEntry(
+        instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        canAuthenticate: true, canLogout: true, canInstall: false, isDefault: false,
+        supportsPlanMode: true,
+        models: [
+            .init(
+                slug: "gemini-4-neon", name: "Gemini 4 Neon",
+                reasoningOptionId: "thought_level",
+                reasoningOptions: [.init(id: "low", label: "Low"), .init(id: "high", label: "High")],
+                excludedReasoningOptionIds: []
+            ),
+        ]
+    )
+    obs.onConfigUpdated(providers: [agyProvider], quotaAccounts: [])
+    await drainObserver()
+    let agyAutoSel = FfiThreadModelSelection(instanceId: "agy-1", provider: "antigravity", model: "gemini-4-neon", options: [])
+    let agyTarget = ThreadModelSelectionResolver.resolveTarget(selection: agyAutoSel.descriptor, providers: store.providers.map(\.descriptor))!
+    precondition(agyTarget.effortOptionId == "thought_level")
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: agyTarget.providerInstanceId, driver: agyTarget.driver, model: agyTarget.model,
+        effortValue: "high", effortOptionId: agyTarget.effortOptionId, preservedOptions: agyTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effort == "high" && core.modelEdits.last?.effortOptionId == "thought_level")
+
+    // Delayed edit rejection in the secondary pane (/plan) retains the error for the original thread.
+    let secLive = FfiThreadDetailViewModel(
+        visitId: UInt64(core.reserved.count), threadId: "t2", title: "T2", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: "auto",
+        interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    )
+    obs.onThreadUpdated(view: secLive)
+    await drainObserver()
+    store.clearSecondaryError()
+    let secVisitPlan = store.secondaryComposer.visit!
+    let secPlanGate = Gate()
+    core.setActionGate(secPlanGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "plan rejected by server"])
+    let secPlanTask = store.setSecondaryThreadInteractionMode("plan", on: secVisitPlan)!
+    await secPlanGate.waitUntilStarted()
+    await store.selectSecondaryThread("t3")?.value
+    core.setActionGate(nil)
+    secPlanGate.finish()
+    await secPlanTask.value
+    core.actionDispatchError = nil
+    precondition(store.secondaryError == nil)
+    await store.selectSecondaryThread("t2")?.value
+    precondition(store.secondaryError?.contains("plan rejected by server") == true)
+
+    // Delayed primary edit rejection does not pollute the newly selected thread and appears on revisit.
+    store.clearPrimaryError()
+    let priGate = Gate()
+    core.setActionGate(priGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "primary runtime rejected"])
+    let priTask = store.setActiveThreadRuntimeMode("auto")!
+    await priGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    priGate.finish()
+    await priTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError?.contains("primary runtime rejected") == true && store.errorBanner == nil)
+
+    // Offscreen runtime edit failure on t1 must survive a subsequent successful rich send on t1.
+    store.clearPrimaryError()
+    let richRaceVisit = store.composer.visit!
+    store.editDraft("rich race msg", on: richRaceVisit)
+    precondition(store.appendAttachments([img], on: richRaceVisit))
+    let richEditGate = Gate(), richSendGate = Gate()
+    core.setActionGate(richEditGate)
+    core.setRpcGate(richSendGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "edit rejected before rich send"])
+    let richEditTask = store.setActiveThreadRuntimeMode("auto")!
+    let richSendTask = store.submitRichMessage(on: richRaceVisit, dispatchMode: "start_immediately", targetRunId: nil)!
+    await richEditGate.waitUntilStarted()
+    await richSendGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    richEditGate.finish()
+    await richEditTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    core.setRpcGate(nil)
+    richSendGate.finish()
+    await richSendTask.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text.isEmpty && !store.composer.isSending)
+    precondition(store.primaryError?.contains("edit rejected before rich send") == true)
+
+    // Offscreen runtime edit failure on t1 must also survive a subsequent successful plain send on t1.
+    store.clearPrimaryError()
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 3,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let plainRaceVisit = store.composer.visit!
+    store.editDraft("plain race msg", on: plainRaceVisit)
+    let plainEditGate = Gate(), plainSendGate = Gate()
+    core.setActionGate(plainEditGate)
+    core.setSendGate(plainSendGate)
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "edit rejected before plain send"])
+    let plainEditTask = store.setActiveThreadRuntimeMode("auto")!
+    let plainSendTask = store.sendCurrentMessage(on: plainRaceVisit)!
+    await plainEditGate.waitUntilStarted()
+    await plainSendGate.waitUntilStarted()
+    await store.selectThread("t3")?.value
+    core.setActionGate(nil)
+    plainEditGate.finish()
+    await plainEditTask.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError == nil)
+    core.setSendGate(nil)
+    plainSendGate.finish()
+    await plainSendTask.value
+    precondition(store.primaryError == nil)
+    await store.selectThread("t1")?.value
+    precondition(store.composer.text.isEmpty && !store.composer.isSending)
+    precondition(store.primaryError?.contains("edit rejected before plain send") == true)
+
+    // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
+    let codexPersonal = FfiProviderEntry(
+        instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
+        supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
+    )
+    obs.onConfigUpdated(providers: [codexPersonal], quotaAccounts: [])
+    await drainObserver()
+    let canonicalCodex = FfiThreadModelSelection(instanceId: "codex", provider: nil, model: "gpt-5", options: [])
+    let canonicalTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: canonicalCodex.descriptor, providers: store.providers.map(\.descriptor)
+    )!
+    precondition(canonicalTarget.providerInstanceId == "codex" && canonicalTarget.driver == "codex")
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: canonicalTarget.providerInstanceId, driver: canonicalTarget.driver,
+        model: canonicalTarget.model, effortValue: "high",
+        effortOptionId: canonicalTarget.effortOptionId, preservedOptions: canonicalTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.instanceId == "codex" && core.modelEdits.last?.effort == "high")
+
+    // Disconnecting after rich dispatch, reconnecting to the same environment, and reopening t1 before ACK
+    // must still honor the successful clear for the matching submission ID instead of unlocking sent text.
+    store.clearPrimaryError()
+    let reconnectVisit = store.composer.visit!
+    store.editDraft("sent before reconnect", on: reconnectVisit)
+    precondition(store.appendAttachments([img], on: reconnectVisit))
+    let dispatchGate = Gate()
+    core.setDispatchGate(dispatchGate)
+    let reconnectSend = store.submitRichMessage(on: reconnectVisit, dispatchMode: "start_immediately", targetRunId: nil)!
+    await dispatchGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA2 = core.observers.last!
+    obsA2.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA2.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "sent before reconnect")
+    core.setDispatchGate(nil)
+    dispatchGate.finish()
+    await reconnectSend.value
+    precondition(!store.composer.isSending && !store.composer.hasPendingSubmission(for: reconnectVisit.origin))
+    precondition(store.composer.text.isEmpty && store.primaryError == nil && store.errorBanner == nil)
+
+    // Same disconnect -> reconnect -> reopen ordering for plain send also honors the successful draft clear.
+    obsA2.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 4,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let plainReconnectVisit = store.composer.visit!
+    store.editDraft("plain sent before reconnect", on: plainReconnectVisit)
+    let plainReconnectGate = Gate()
+    core.setSendGate(plainReconnectGate)
+    let plainReconnectSend = store.sendCurrentMessage(on: plainReconnectVisit)!
+    await plainReconnectGate.waitUntilStarted()
+    store.disconnect()
+    store.connectProfile(a)
+    let obsA3 = core.observers.last!
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obsA3.onSidebarUpdated(view: shell)
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    precondition(store.composer.isSending && store.composer.text == "plain sent before reconnect")
+    core.setSendGate(nil)
+    plainReconnectGate.finish()
+    await plainReconnectSend.value
+    precondition(!store.composer.isSending && store.composer.text.isEmpty && store.primaryError == nil)
+
+    // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
+    let acpModeProvider = FfiProviderEntry(
+        instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true,
+        installed: true, version: nil, status: "ready", authStatus: "unknown", authEmail: nil,
+        canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
+        supportsPlanMode: false,
+        models: [
+            .init(
+                slug: "mode-only", name: "Mode Only",
+                reasoningOptionId: nil, reasoningOptions: [],
+                excludedReasoningOptionIds: ["variant"]
+            ),
+        ]
+    )
+    obsA3.onConfigUpdated(providers: [acpModeProvider], quotaAccounts: [])
+    await drainObserver()
+    let acpModeSel = FfiThreadModelSelection(
+        instanceId: "acp-1", provider: "acp", model: "mode-only",
+        options: [.init(id: "variant", value: .text(value: "bypassPermissions"))]
+    )
+    let acpTarget = ThreadModelSelectionResolver.resolveTarget(
+        selection: acpModeSel.descriptor, providers: store.providers.map(\.descriptor)
+    )!
+    precondition(acpTarget.effortOptionId == nil && acpTarget.excludedReasoningOptionIds == ["variant"])
+    let acpEffort = ThreadModelSelectionResolver.effort(
+        from: acpModeSel.descriptor,
+        preferredOptionId: acpTarget.effortOptionId,
+        knownChoices: acpTarget.reasoningOptions,
+        excludedOptionIds: acpTarget.excludedReasoningOptionIds
+    )
+    precondition(acpEffort.level == .auto && acpEffort.optionId == nil && !acpEffort.isExplicit)
+    await store.setActiveThreadModelWithEffort(
+        providerInstanceId: acpTarget.providerInstanceId, driver: acpTarget.driver, model: acpTarget.model,
+        effortValue: "high", effortOptionId: acpTarget.effortOptionId, preservedOptions: acpTarget.preservedOptions
+    )?.value
+    precondition(core.modelEdits.last?.effortOptionId == nil)
+    precondition(core.modelEdits.last?.preservedOptions == acpModeSel.options)
+
+    // Sidebar pin/settle/archive rejections on an unselected row surface immediately in errorBanner identifying that thread.
+    var titledShell = shell
+    titledShell.threads = [
+        row("t1"),
+        .init(id: "t2", projectId: "p1", title: "Release prep", status: "idle", isLiveRun: false, isUnread: false,
+              pinned: false, settled: false, archived: false, snoozedUntil: nil, pendingRequestId: nil,
+              pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil, branch: nil, worktreePath: nil,
+              visibleItemCount: 0, updatedAt: nil),
+        row("t3"),
+    ]
+    obsA3.onSidebarUpdated(view: titledShell)
+    await drainObserver()
+    precondition(store.selectedThreadId == "t1" && store.secondaryThreadId == nil)
+    store.errorBanner = nil
+    store.clearPrimaryError()
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "pin rejected"])
+    await store.setThreadPinned("t2", pinned: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("pin rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "settle rejected"])
+    await store.setThreadSettled("t2", settled: true)?.value
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("settle rejected") == true)
+    precondition(store.primaryError == nil)
+
+    store.errorBanner = nil
+    core.actionDispatchError = NSError(domain: "Fixture", code: 403, userInfo: [NSLocalizedDescriptionKey: "archive rejected"])
+    await store.setThreadArchived("t2", archived: true, on: store.connectionGeneration)?.value
+    core.actionDispatchError = nil
+    precondition(store.errorBanner?.contains("Release prep") == true && store.errorBanner?.contains("archive rejected") == true)
+    precondition(store.primaryError == nil)
+    // Sidebar errors were shown immediately, not queued into pendingThreadErrors for t2.
+    await store.selectThread("t2")?.value
+    precondition(store.primaryError == nil)
+
+    // Partial image import failures report an error on the originating visit while still attaching valid files;
+    // stale-visit import results are ignored after switching away.
+    let importVisit2 = store.composer.visit!
+    let validImport = PendingImageAttachment(id: "img_ok", name: "ok.png", mimeType: "image/png", data: Data([1, 2, 3]))
+    let partialImport = AttachmentImportResult(
+        attachments: [validImport],
+        failures: [.init(name: "huge.png", reason: "exceeds the 10 MB limit")]
+    )
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.pendingAttachments(for: importVisit2) == [validImport])
+    precondition(store.primaryError?.contains("huge.png") == true && store.primaryError?.contains("10 MB") == true)
+    await store.selectThread("t3")?.value
+    precondition(store.primaryError == nil)
+    store.applyAttachmentImport(partialImport, on: importVisit2)
+    precondition(store.primaryError == nil && store.pendingAttachments(for: store.composer.visit).isEmpty)
+
+    // Regression 1 (revisit after acknowledged model switch when another client switched to model C):
+    // Switch t3 from A -> B, leave before the delta arrives, let the RPC ACK, revisit t3 with an authoritative
+    // live snapshot showing model C -> pending B entry must clear so effort unlocks and selecting B works again.
+    let selA = FfiThreadModelSelection(instanceId: "codex-work", provider: "codex", model: "model-a", options: [])
+    let selC = FfiThreadModelSelection(instanceId: "claude-main", provider: "claudeAgent", model: "model-c", options: [])
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 10,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: selA.instanceId, modelLabel: "model-a", modelSelection: selA,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let switchGate = Gate()
+    core.setActionGate(switchGate)
+    let switchCountBefore = core.modelEdits.count
+    let switchTask = store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "model-b")!
+    precondition(store.isActiveThreadModelSwitchPending)
+    await switchGate.waitUntilStarted()
+    await store.selectThread("t1")?.value
+    core.setActionGate(nil)
+    switchGate.finish()
+    await switchTask.value
+    // Revisit t3: another client changed it to C while we were away.
+    await store.selectThread("t3")?.value
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 12,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: selC.instanceId, modelLabel: "model-c", modelSelection: selC,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    precondition(!store.isActiveThreadModelSwitchPending, "authoritative live snapshot on revisit must clear acknowledged pending switch")
+    let reselectB = store.selectActiveThreadModel(providerInstanceId: "codex-work", driver: "codex", model: "model-b")
+    precondition(reselectB != nil, "selecting B again must not be suppressed as duplicate after reconciling to C")
+    await reselectB?.value
+    precondition(core.modelEdits.count == switchCountBefore + 2)
+
+    // Regression 2 (invalid / partial attachment upload response must abort dispatch, report error, and retain draft + images):
+    await store.selectThread("t1")?.value
+    store.clearPrimaryError()
+    let badUploadVisit = store.composer.visit!
+    let img2 = PendingImageAttachment(id: "img_2", name: "two.png", mimeType: "image/png", data: Data([4, 5, 6]))
+    store.editDraft("keep me on upload failure", on: badUploadVisit)
+    precondition(store.appendAttachments([img, img2], on: badUploadVisit))
+    let dispatchedBefore = core.dispatchedMessages.count
+    core.persistAttachmentsResponseOverride = #"{"attachments":[{"id":"persisted-1","type":"image"}]}"#
+    await store.submitRichMessage(on: badUploadVisit, dispatchMode: "start_immediately", targetRunId: nil)?.value
+    core.persistAttachmentsResponseOverride = nil
+    precondition(core.dispatchedMessages.count == dispatchedBefore, "partial upload must not dispatch message")
+    precondition(store.composer.text == "keep me on upload failure", "draft must be retained on partial upload")
+    precondition(store.pendingAttachments(for: badUploadVisit).count == 2, "attachments must be retained on partial upload")
+    precondition(store.primaryError?.contains("incomplete") == true)
+
+    // Regression 3 (same-visit attachment import completing while a send is in flight must visibly report an error):
+    store.clearPrimaryError()
+    await store.selectThread("t2")?.value
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 5,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    let importDuringSendVisit = store.composer.visit!
+    store.editDraft("sending now", on: importDuringSendVisit)
+    let sendLockGate = Gate()
+    core.setSendGate(sendLockGate)
+    let lockedSend = store.sendCurrentMessage(on: importDuringSendVisit)!
+    await sendLockGate.waitUntilStarted()
+    let lateImport = PendingImageAttachment(id: "img_late", name: "late.png", mimeType: "image/png", data: Data([7, 8, 9]))
+    store.applyAttachmentImport(
+        AttachmentImportResult(attachments: [lateImport], failures: []),
+        on: importDuringSendVisit
+    )
+    precondition(!store.pendingAttachments(for: importDuringSendVisit).contains(lateImport))
+    precondition(store.primaryError?.contains("late.png") == true && store.primaryError?.contains("currently being sent") == true)
+    core.setSendGate(nil)
+    sendLockGate.finish()
+    await lockedSend.value
+
+    // Regression 4 (transient NotConnected / transport errors in primaryError auto-clear when connection recovers to .live):
+    store.clearPrimaryError()
+    core.actionDispatchError = CoreError.NotConnected
+    await store.setActiveThreadRuntimeMode("auto")?.value
+    core.actionDispatchError = nil
+    precondition(store.primaryError?.contains("Not connected to server") == true)
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.primaryError == nil, "Transient NotConnected primaryError must auto-clear once connection is live")
+
+    // Regression 5 (#262: loadOlderHistory deduplicates in-flight cursor requests and forwards pane & cursor):
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 6,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [],
+        queuedRuns: [], hasMoreHistory: true, historyCursor: "cursor-page-1"
+    ))
+    await drainObserver()
+    let histGate = Gate()
+    core.historyPageGate = histGate
+    let histTask = store.loadOlderHistory(secondary: false)!
+    await histGate.waitUntilStarted()
+    precondition(store.isLoadingOlderHistory, "isLoadingOlderHistory must be true while page request is in flight")
+    precondition(store.loadOlderHistory(secondary: false) == nil, "duplicate in-flight cursor request must be deduplicated")
+    core.historyPageGate = nil
+    histGate.finish()
+    await histTask.value
+    precondition(!store.isLoadingOlderHistory && store.olderHistoryError == nil)
+    precondition(core.recordedHistoryPages.count == 1)
+    precondition(core.recordedHistoryPages[0] == (env: "A", threadId: "t2", cursor: "cursor-page-1", secondary: false))
+
+    // Regression 6 (#269: attention events & answering a pending request without opening the thread):
+    var receivedAttention: [FfiAttentionEvent] = []
+    store.onAttentionEvents = { events, _ in receivedAttention.append(contentsOf: events) }
+    obsA3.onAttentionEvents(events: [
+        .requestPending(
+            threadId: "bg-thread",
+            threadTitle: "Background Task",
+            request: FfiShellPendingRequest(
+                id: "req-bg-1",
+                kind: "command_approval",
+                title: "Approve command",
+                summary: "Run cargo test",
+                responseCapability: "live"
+            )
+        ),
+        .requestResolved(threadId: "bg-thread", requestId: "req-bg-1"),
+    ])
+    await drainObserver()
+    precondition(receivedAttention.count == 2, "expected 2 attention events forwarded")
+    store.answerPendingRequest(threadId: "bg-thread", requestId: "req-bg-1", decision: "approve")
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    precondition(core.recordedDirectAnswers.count == 1)
+    precondition(core.recordedDirectAnswers[0] == (env: "A", threadId: "bg-thread", requestId: "req-bg-1", decision: "approve"))
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
-print("Native connection, selection and durable pairing ownership checks passed.")
+try await checkSettingsPermissionsAndWorktree()
+try await checkRichSendBoundToOriginatingEnvironment()
+try await checkThreadDeltas()
+try await checkUserInputActions()
+try await checkDraftDebounceAndLifecycleFlush()
+try await checkSendSelectionAndFailureRaces()
+try await checkStaleFailurePreservesNewerDraftAndGatesSwitchCommands()
+try await checkComposerStateRichSendAndErrorSurfacing()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state and durable pairing ownership checks passed.")

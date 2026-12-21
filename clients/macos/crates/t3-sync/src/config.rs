@@ -5,9 +5,18 @@ use serde_json::Value;
 use t3_wire::ServerConfigStreamEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelOptionChoice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelView {
     pub slug: String,
     pub name: String,
+    pub reasoning_option_id: Option<String>,
+    pub reasoning_options: Vec<ProviderModelOptionChoice>,
+    pub excluded_reasoning_option_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +25,15 @@ pub struct ProviderCatalogEntry {
     pub driver: String,
     pub display_name: String,
     pub enabled: bool,
+    pub installed: bool,
+    pub version: Option<String>,
     pub status: String,
+    pub auth_status: String,
+    pub auth_email: Option<String>,
+    pub can_authenticate: bool,
+    pub can_logout: bool,
+    pub can_install: bool,
+    pub is_default: bool,
     pub supports_plan_mode: bool,
     pub models: Vec<ProviderModelView>,
 }
@@ -79,7 +96,12 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                if let Some(providers) = val.get("providers").and_then(Value::as_array) {
+                if let Some(providers) = val
+                    .get("payload")
+                    .and_then(|p| p.get("providers"))
+                    .or_else(|| val.get("providers"))
+                    .and_then(Value::as_array)
+                {
                     self.providers_raw = providers.clone();
                     return true;
                 }
@@ -89,7 +111,12 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                let Some(deltas) = val.get("providers").and_then(Value::as_array) else {
+                let Some(deltas) = val
+                    .get("payload")
+                    .and_then(|p| p.get("providers"))
+                    .or_else(|| val.get("providers"))
+                    .and_then(Value::as_array)
+                else {
                     return false;
                 };
                 let prev_by_id: HashMap<String, Value> = self
@@ -106,7 +133,7 @@ impl ServerConfigStore {
                         && let Some(prev) = prev_by_id.get(id)
                         && let Some(obj) = next.as_object_mut()
                     {
-                        for keep_key in ["models", "slashCommands", "skills"] {
+                        for keep_key in ["models", "slashCommands", "skills", "usageLimits", "auth", "setup", "quotaMode"] {
                             if !obj.contains_key(keep_key)
                                 && let Some(prev_val) = prev.get(keep_key)
                             {
@@ -123,9 +150,10 @@ impl ServerConfigStore {
                 let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
                     return false;
                 };
-                if let Some(sources) = val
-                    .get("usageLimitSources")
-                    .or_else(|| val.get("sources"))
+                let container = val.get("payload").unwrap_or(&val);
+                if let Some(sources) = container
+                    .get("sources")
+                    .or_else(|| container.get("usageLimitSources"))
                     .and_then(Value::as_array)
                 {
                     self.usage_sources_raw = sources.clone();
@@ -149,11 +177,45 @@ impl ServerConfigStore {
                     .unwrap_or(&instance_id)
                     .to_string();
                 let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let installed = p.get("installed").and_then(Value::as_bool).unwrap_or(true);
+                let version = p
+                    .get("installedVersion")
+                    .and_then(Value::as_str)
+                    .or_else(|| p.get("version").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let status = p
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let auth = p.get("auth");
+                let auth_status = auth
+                    .and_then(|a| a.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let auth_email = auth
+                    .and_then(|a| a.get("email").or_else(|| a.get("label")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let setup = p.get("setup");
+                let can_authenticate = setup
+                    .and_then(|s| s.get("canAuthenticate"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let can_logout = auth
+                    .and_then(|a| a.get("canLogout"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(can_authenticate);
+                let can_install = setup
+                    .and_then(|s| s.get("canInstall"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_default = instance_id == driver;
                 let supports_plan_mode = p
                     .get("supportsPlanInteractionMode")
                     .and_then(Value::as_bool)
@@ -171,7 +233,18 @@ impl ServerConfigStore {
                                     .and_then(Value::as_str)
                                     .unwrap_or(&slug)
                                     .to_string();
-                                Some(ProviderModelView { slug, name })
+                                let (
+                                    reasoning_option_id,
+                                    reasoning_options,
+                                    excluded_reasoning_option_ids,
+                                ) = extract_reasoning_descriptor(m);
+                                Some(ProviderModelView {
+                                    slug,
+                                    name,
+                                    reasoning_option_id,
+                                    reasoning_options,
+                                    excluded_reasoning_option_ids,
+                                })
                             })
                             .collect()
                     })
@@ -181,7 +254,15 @@ impl ServerConfigStore {
                     driver,
                     display_name,
                     enabled,
+                    installed,
+                    version,
                     status,
+                    auth_status,
+                    auth_email,
+                    can_authenticate,
+                    can_logout,
+                    can_install,
+                    is_default,
                     supports_plan_mode,
                     models,
                 })
@@ -246,6 +327,21 @@ impl ServerConfigStore {
                 .and_then(Value::as_str)
                 .unwrap_or("Provider")
                 .to_string();
+            let auth_obj = p.get("auth");
+            let email = auth_obj
+                .and_then(|a| {
+                    a.get("email")
+                        .or_else(|| a.get("label"))
+                        .or_else(|| a.get("account"))
+                })
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+            let plan = auth_obj
+                .and_then(|a| a.get("plan").or_else(|| a.get("tier")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
             out.push(QuotaAccountView {
                 source_label: display.clone(),
                 account_id: p
@@ -258,13 +354,105 @@ impl ServerConfigStore {
                     .and_then(Value::as_str)
                     .unwrap_or("provider")
                     .to_string(),
-                email: None,
-                plan: None,
+                email,
+                plan,
                 windows,
             });
         }
         out
     }
+}
+
+const REASONING_OPTION_IDS: &[&str] = &[
+    "reasoningEffort",
+    "effort",
+    "reasoning",
+    "variant",
+    "reasoning_effort",
+    "thinking_level",
+    "thought_level",
+];
+
+fn descriptor_role(d: &Value) -> Option<&str> {
+    d.get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_reasoning_descriptor(
+    model: &Value,
+) -> (Option<String>, Vec<ProviderModelOptionChoice>, Vec<String>) {
+    let Some(descriptors) = model
+        .get("capabilities")
+        .and_then(|c| c.get("optionDescriptors"))
+        .and_then(Value::as_array)
+    else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let excluded_ids: Vec<String> = descriptors
+        .iter()
+        .filter_map(|d| {
+            let role = descriptor_role(d)?;
+            if role == "reasoning" {
+                return None;
+            }
+            let id = d.get("id").and_then(Value::as_str)?.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect();
+    let select_descriptors: Vec<&Value> = descriptors
+        .iter()
+        .filter(|d| d.get("type").and_then(Value::as_str) == Some("select"))
+        .collect();
+    let chosen = select_descriptors
+        .iter()
+        .copied()
+        .find(|d| descriptor_role(d) == Some("reasoning"))
+        .or_else(|| {
+            REASONING_OPTION_IDS.iter().find_map(|candidate_id| {
+                select_descriptors.iter().copied().find(|d| {
+                    descriptor_role(d).is_none()
+                        && d.get("id").and_then(Value::as_str) == Some(*candidate_id)
+                })
+            })
+        });
+    let Some(descriptor) = chosen else {
+        return (None, Vec::new(), excluded_ids);
+    };
+    let Some(option_id) = descriptor
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, Vec::new(), excluded_ids);
+    };
+    let choices = descriptor
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let id = opt.get("id").and_then(Value::as_str)?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id);
+                    Some(ProviderModelOptionChoice {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (Some(option_id.to_string()), choices, excluded_ids)
 }
 
 fn extract_windows(val: &Value) -> Vec<QuotaWindowView> {
@@ -390,6 +578,172 @@ mod tests {
     }
 
     #[test]
+    fn extracts_reasoning_descriptor_id_and_choices_including_acp_role() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "agy-1",
+                            "driver": "antigravity",
+                            "displayName": "Antigravity",
+                            "enabled": true,
+                            "status": "ready",
+                            "models": [{
+                                "slug": "gemini-4-neon",
+                                "name": "Gemini 4 Neon",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "thought_level",
+                                        "label": "Thinking",
+                                        "type": "select",
+                                        "role": "reasoning",
+                                        "options": [
+                                            {"id": "low", "label": "Low"},
+                                            {"id": "high", "label": "High"}
+                                        ]
+                                    }]
+                                }
+                            }]
+                        },
+                        {
+                            "instanceId": "codex-1",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "status": "ready",
+                            "models": [{
+                                "slug": "gpt-6.3-astra",
+                                "name": "GPT-6.3 Astra",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "reasoningEffort",
+                                        "label": "Reasoning",
+                                        "type": "select",
+                                        "options": [
+                                            {"id": "low", "label": "Low"},
+                                            {"id": "xhigh", "label": "Extra High"}
+                                        ]
+                                    }]
+                                }
+                            }]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev));
+        let providers = store.providers();
+        assert_eq!(providers.len(), 2);
+        let agy_model = &providers[0].models[0];
+        assert_eq!(agy_model.reasoning_option_id.as_deref(), Some("thought_level"));
+        assert_eq!(
+            agy_model.reasoning_options,
+            vec![
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
+                ProviderModelOptionChoice { id: "high".into(), label: "High".into() },
+            ]
+        );
+        let codex_model = &providers[1].models[0];
+        assert_eq!(codex_model.reasoning_option_id.as_deref(), Some("reasoningEffort"));
+        assert_eq!(
+            codex_model.reasoning_options,
+            vec![
+                ProviderModelOptionChoice { id: "low".into(), label: "Low".into() },
+                ProviderModelOptionChoice { id: "xhigh".into(), label: "Extra High".into() },
+            ]
+        );
+        assert!(agy_model.excluded_reasoning_option_ids.is_empty());
+        assert!(codex_model.excluded_reasoning_option_ids.is_empty());
+    }
+
+    #[test]
+    fn excludes_mode_role_descriptors_from_reasoning_inference() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [{
+                        "instanceId": "acp-1",
+                        "driver": "acp",
+                        "displayName": "ACP Agent",
+                        "enabled": true,
+                        "status": "ready",
+                        "models": [
+                            {
+                                "slug": "mode-only",
+                                "name": "Mode Only",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "variant",
+                                        "label": "Mode",
+                                        "type": "select",
+                                        "role": "mode",
+                                        "options": [
+                                            {"id": "ask", "label": "Ask"},
+                                            {"id": "bypassPermissions", "label": "Bypass Permissions"}
+                                        ]
+                                    }]
+                                }
+                            },
+                            {
+                                "slug": "mode-and-reasoning",
+                                "name": "Mode + Reasoning",
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "variant",
+                                            "label": "Mode",
+                                            "type": "select",
+                                            "role": "mode",
+                                            "options": [{"id": "ask", "label": "Ask"}]
+                                        },
+                                        {
+                                            "id": "thought_level",
+                                            "label": "Thinking",
+                                            "type": "select",
+                                            "role": "reasoning",
+                                            "options": [{"id": "high", "label": "High"}]
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev));
+        let models = &store.providers()[0].models;
+        assert_eq!(models[0].reasoning_option_id, None);
+        assert!(models[0].reasoning_options.is_empty());
+        assert_eq!(models[0].excluded_reasoning_option_ids, vec!["variant".to_string()]);
+        assert_eq!(models[1].reasoning_option_id.as_deref(), Some("thought_level"));
+        assert_eq!(models[1].excluded_reasoning_option_ids, vec!["variant".to_string()]);
+    }
+
+    #[test]
     fn parses_resource_telemetry_snapshot() {
         let val = serde_json::json!({
             "readAt": "2026-12-09T05:00:00Z",
@@ -405,5 +759,278 @@ mod tests {
         assert_eq!(parsed.process_count, 7);
         assert!((parsed.cpu_percent - 14.2).abs() < 0.01);
         assert_eq!(parsed.rss_bytes, 512_000_000);
+    }
+
+    #[test]
+    fn preserves_direct_antigravity_usage_limits_and_auth_across_deltas() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [{
+                        "instanceId": "antigravity_a2",
+                        "driver": "antigravity",
+                        "displayName": "A_ultra",
+                        "enabled": true,
+                        "status": "ready",
+                        "auth": { "label": "user@example.com", "plan": "Google AI Ultra" },
+                        "usageLimits": {
+                            "checkedAt": "2026-12-18T06:00:00Z",
+                            "windows": [
+                                { "id": "gemini-5h", "label": "Gemini Models · 5-hour", "usedPercent": 20.0, "resetsAt": "2026-12-18T07:01:39Z" },
+                                { "id": "gemini-weekly", "label": "Gemini Models · Weekly", "usedPercent": 33.3, "resetsAt": "2026-12-23T03:15:54Z" }
+                            ]
+                        },
+                        "models": [{"slug": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev1 = ServerConfigStreamEvent::from_raw(snap_raw).unwrap();
+        assert!(store.apply_event(&ev1));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].driver, "antigravity");
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+        assert_eq!(store.quota_accounts()[0].plan.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+
+        // Delta omitting usageLimits and auth must preserve them.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [{
+                    "instanceId": "antigravity_a2",
+                    "driver": "antigravity",
+                    "displayName": "A_ultra",
+                    "enabled": true,
+                    "status": "ready"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev2 = ServerConfigStreamEvent::from_raw(delta_raw).unwrap();
+        assert!(store.apply_event(&ev2));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn providers_extract_install_auth_and_default_flags() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "installedVersion": "0.104.0",
+                            "status": "ready",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": { "status": "authenticated", "email": "dev@example.com", "canLogout": true },
+                            "models": []
+                        },
+                        {
+                            "instanceId": "codex_work",
+                            "driver": "codex",
+                            "displayName": "Codex Work",
+                            "enabled": true,
+                            "installed": false,
+                            "version": null,
+                            "status": "warning",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": { "status": "unauthenticated" },
+                            "models": []
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        let providers = store.providers();
+        assert_eq!(providers.len(), 2);
+        assert!(providers[0].is_default);
+        assert!(providers[0].installed);
+        assert_eq!(providers[0].version.as_deref(), Some("0.104.0"));
+        assert_eq!(providers[0].auth_status, "authenticated");
+        assert_eq!(providers[0].auth_email.as_deref(), Some("dev@example.com"));
+        assert!(providers[0].can_authenticate && providers[0].can_logout && providers[0].can_install);
+
+        assert!(!providers[1].is_default);
+        assert!(!providers[1].installed);
+        assert_eq!(providers[1].auth_status, "unauthenticated");
+        assert!(providers[1].can_logout);
+
+        // Delta omitting setup/auth must preserve both.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [
+                    {
+                        "instanceId": "codex_work",
+                        "driver": "codex",
+                        "displayName": "Codex Work",
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(delta_raw).unwrap()));
+        let after = store.providers();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].installed);
+        assert!(after[0].can_install && after[0].can_authenticate);
+        assert_eq!(after[0].auth_status, "unauthenticated");
+    }
+
+    #[test]
+    fn applies_payload_wrapped_provider_statuses_deltas_and_usage_sources() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.14"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "ready",
+                            "models": [{"slug": "gpt-5", "name": "GPT-5"}]
+                        },
+                        {
+                            "instanceId": "antigravity_agy_ultra2",
+                            "driver": "antigravity",
+                            "displayName": "agy_ultra2",
+                            "enabled": false,
+                            "installed": false,
+                            "status": "disabled",
+                            "models": []
+                        }
+                    ],
+                    "usageLimitSources": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        assert_eq!(store.providers().len(), 2);
+
+        // Real server wire format wraps `providers` under `payload` when an instance is removed.
+        let statuses_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "providerStatuses",
+                "payload": {
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "ready",
+                            "models": [{"slug": "gpt-5", "name": "GPT-5"}]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(statuses_raw).unwrap()));
+        let providers = store.providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].instance_id, "codex");
+
+        // Payload-wrapped providerStatusDeltas preserves models and updates status.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "providerStatusDeltas",
+                "payload": {
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": false,
+                            "installed": true,
+                            "status": "disabled"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(delta_raw).unwrap()));
+        let after_delta = store.providers();
+        assert_eq!(after_delta.len(), 1);
+        assert!(!after_delta[0].enabled);
+        assert_eq!(after_delta[0].models.len(), 1);
+
+        // Payload-wrapped usageLimitSourcesUpdated populates quota accounts.
+        let usage_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "usageLimitSourcesUpdated",
+                "payload": {
+                    "sources": [{
+                        "label": "CPA",
+                        "accounts": [{
+                            "id": "acct-1",
+                            "driver": "codex",
+                            "email": "a@example.com",
+                            "usageLimits": {
+                                "windows": [{ "label": "5h", "usedPercent": 25.0, "resetsAt": "2026-12-21T10:00:00Z" }]
+                            }
+                        }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(usage_raw).unwrap()));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows[0].used_percent, 25.0);
     }
 }

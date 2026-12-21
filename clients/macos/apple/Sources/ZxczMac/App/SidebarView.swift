@@ -2,171 +2,918 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     let onSelectSecondSession: () -> Void
+    var onToggleSidebar: (() -> Void)? = nil
 
-    private var filteredThreads: [FfiThreadRow] {
-        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.sidebar.threads.filter { t in
-            if t.archived { return false }
-            if !store.showSettledThreads && t.settled { return false }
-            if q.isEmpty { return true }
-            return t.title.lowercased().contains(q)
-                || (t.branch?.lowercased().contains(q) ?? false)
+    private enum RenameTarget: Identifiable {
+        case project(id: String, title: String)
+        case thread(id: String, title: String)
+        var id: String {
+            switch self {
+            case .project(let id, _): return "proj:\(id)"
+            case .thread(let id, _): return "thread:\(id)"
+            }
+        }
+        var heading: String {
+            switch self {
+            case .project: return "Rename Project"
+            case .thread: return "Rename Thread"
+            }
+        }
+        var title: String {
+            switch self {
+            case .project(_, let t), .thread(_, let t): return t
+            }
         }
     }
 
-    private var threadsByProject: [String: [FfiThreadRow]] {
-        Dictionary(grouping: filteredThreads, by: \.projectId)
+    private enum DeleteTarget: Identifiable {
+        case project(id: String, title: String, expectedThreadIds: [String], snapshotSequence: UInt64, environmentId: String?, connectionGeneration: UUID)
+        case thread(id: String, title: String)
+        var id: String {
+            switch self {
+            case .project(let id, _, _, _, _, _): return "proj:\(id)"
+            case .thread(let id, _): return "thread:\(id)"
+            }
+        }
+        var title: String {
+            switch self {
+            case .project(_, let t, _, _, _, _), .thread(_, let t): return t
+            }
+        }
+    }
+
+    private struct DeleteProjectTarget: Identifiable {
+        let project: FfiProjectRow
+        let expectedThreadIds: [String]
+        let snapshotSequence: UInt64
+        let environmentId: String?
+        let connectionGeneration: UUID
+        var id: String { project.id }
+    }
+
+    @State private var renameTarget: RenameTarget?
+    @State private var deleteTarget: DeleteTarget?
+    @State private var projectToDelete: DeleteProjectTarget?
+    @State private var collapsedProjectIds: Set<String> = []
+    @State private var showInlineFilter: Bool = false
+    @State private var showEnvironmentPopover: Bool = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var visibleProjectSections: [SidebarProjectSection<FfiProjectRow, FfiThreadRow>] {
+        store.sidebarSections.filter { section in
+            let isScratch = section.project.title.lowercased() == "no project"
+                || section.project.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // Hide empty "No project" scratch container to keep the sidebar clean.
+            return !isScratch || !section.threads.isEmpty
+        }
+    }
+
+    private var pinnedThreads: [FfiThreadRow] {
+        store.sidebarSections.flatMap(\.threads).filter(\.pinned)
+    }
+
+    private var attentionCount: Int {
+        Int(store.sidebar.hud.pendingApprovalCount) + Int(store.sidebar.hud.pendingInputCount)
+    }
+
+    private var serverInitials: String {
+        let label = store.activeProfile?.label ?? "ZX"
+        let parts = label.split { !$0.isLetter && !$0.isNumber }
+        if parts.count >= 2 {
+            return String((parts[0].prefix(1) + parts[1].prefix(1))).uppercased()
+        }
+        return String(label.prefix(2)).uppercased()
     }
 
     var body: some View {
-        @Bindable var bindable = store
         let generation = store.connectionGeneration
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "server.rack")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Workspace").font(.headline)
-                    Text(verbatim: store.activeProfile?.label ?? "—")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            // 1. Traffic-light aligned top utility icon strip
+            HStack(spacing: 10) {
+                Spacer().frame(width: 66)
+                if let onToggleSidebar {
+                    sidebarIconButton("sidebar.left", help: "Hide Sidebar", action: onToggleSidebar)
                 }
-                Spacer(minLength: 4)
-                Button {
-                    store.showPairingSheet = true
-                } label: {
-                    Label("Manage Server Connection", systemImage: "link")
-                        .labelStyle(.iconOnly)
-                }
-                .buttonStyle(.borderless)
-                .help("Manage Server Connection")
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            Divider()
-
-            List(selection: Binding(
-                get: { store.selectedThreadId },
-                set: { id in
-                    guard store.connectionGeneration == generation else { return }
-                    if let id, id == store.secondaryThreadId {
-                        onSelectSecondSession()
-                    } else {
-                        store.selectThread(id)
+                sidebarIconButton("magnifyingglass", help: "Filter Threads / Quick Switcher (⌘P)") {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        showInlineFilter.toggle()
+                        if !showInlineFilter { store.searchQuery = "" }
                     }
                 }
-            )) {
-                ForEach(store.sidebar.projects.filter { !$0.archived }, id: \.id) { project in
-                    let projectThreads = threadsByProject[project.id] ?? []
-                    if !projectThreads.isEmpty || store.searchQuery.isEmpty {
-                        Section {
-                            ForEach(projectThreads, id: \.id) { thread in
-                                ThreadSidebarRowView(thread: thread, isInSecondSession: store.secondaryThreadId == thread.id)
-                                    .tag(thread.id)
-                                    .contextMenu {
-                                        if store.secondaryThreadId == thread.id {
-                                            Button("Close Second Session") {
-                                                guard store.connectionGeneration == generation,
-                                                      store.secondaryThreadId == thread.id else { return }
-                                                store.selectSecondaryThread(nil)
-                                            }
-                                        } else {
-                                            Button("Open in Second Session") {
-                                                guard store.connectionGeneration == generation,
-                                                      store.selectedThreadId != thread.id,
-                                                      store.sidebar.threads.contains(where: { $0.id == thread.id && !$0.archived }) else { return }
-                                                store.selectSecondaryThread(thread.id)
-                                                if store.secondaryThreadId == thread.id { onSelectSecondSession() }
-                                            }
-                                            .disabled(store.selectedThreadId == thread.id)
-                                        }
-                                        Divider()
-                                        Button(thread.pinned ? "Unpin" : "Pin") {
-                                            guard store.connectionGeneration == generation else { return }
-                                            store.setThreadPinned(thread.id, pinned: !thread.pinned)
-                                        }
-                                        Button(thread.settled ? "Reopen" : "Settle") {
-                                            guard store.connectionGeneration == generation else { return }
-                                            store.setThreadSettled(thread.id, settled: !thread.settled)
-                                        }
-                                        Divider()
-                                        Button("Archive", role: .destructive) {
-                                            store.setThreadArchived(thread.id, archived: true, on: generation)
-                                        }
-                                    }
+                sidebarIconButton("command", help: "Command Palette (⌘K)") {
+                    store.showCommandPalette = true
+                }
+                sidebarIconButton("sparkles.rectangle.stack", help: "Multi-Model Broadcast (⌥⌘M)") {
+                    store.showMultiModelSheet = true
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            // 2. Primary clean navigation rail
+            VStack(spacing: 2) {
+                navRow(
+                    title: "New thread",
+                    icon: "square.and.pencil",
+                    isActive: false,
+                    trailingText: "⌘N"
+                ) {
+                    store.quickCreateThread()
+                }
+
+                navRow(
+                    title: "Overview",
+                    icon: "square.grid.2x2",
+                    isActive: store.showGridMonitor,
+                    badgeCount: attentionCount
+                ) {
+                    store.showGridMonitor.toggle()
+                }
+
+                navRow(
+                    title: "Pull Requests",
+                    icon: "arrow.triangle.pull",
+                    isActive: !store.showGridMonitor && store.mainDestination == .pullRequests
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .pullRequests
+                }
+
+                navRow(
+                    title: "Issues",
+                    icon: "exclamationmark.circle",
+                    isActive: !store.showGridMonitor && store.mainDestination == .issues
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .issues
+                }
+
+                navRow(
+                    title: "Workflows",
+                    icon: "flowchart",
+                    isActive: !store.showGridMonitor && store.mainDestination == .workflows
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .workflows
+                }
+
+                navRow(
+                    title: "Routines",
+                    icon: "clock",
+                    isActive: !store.showGridMonitor && store.mainDestination == .scheduledTasks
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .scheduledTasks
+                }
+
+                navRow(
+                    title: "Usage",
+                    icon: "chart.pie",
+                    isActive: !store.showGridMonitor && store.mainDestination == .usage,
+                    trailingText: compactQuotaHint
+                ) {
+                    store.showGridMonitor = false
+                    store.mainDestination = .usage
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+
+            if showInlineFilter {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    TextField("Filter threads…", text: Binding(
+                        get: { store.connectionGeneration == generation ? store.searchQuery : "" },
+                        set: { if store.connectionGeneration == generation { store.searchQuery = $0 } }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    if !store.searchQuery.isEmpty {
+                        Button {
+                            store.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+
+            // 3. Pinned + Projects Scroll Area
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if !pinnedThreads.isEmpty {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            Text("Pinned")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 10)
+                                .padding(.bottom, 2)
+                            ForEach(pinnedThreads, id: \.id) { thread in
+                                threadRowButton(thread, generation: generation, indented: false)
                             }
-                        } header: {
-                            HStack {
-                                Text(project.title)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if project.activeThreadCount > 0 {
-                                    Text("\(project.activeThreadCount)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        projectsHeaderRow
+
+                        ForEach(visibleProjectSections) { section in
+                            let project = section.project
+                            let isCollapsed = collapsedProjectIds.contains(project.id)
+                            let isScratch = project.title.lowercased() == "no project" || project.workspaceRoot.isEmpty
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.14)) {
+                                            if isCollapsed {
+                                                collapsedProjectIds.remove(project.id)
+                                            } else {
+                                                collapsedProjectIds.insert(project.id)
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(.quaternary)
+                                                .frame(width: 9)
+                                            Image(systemName: isScratch ? "tray" : (isCollapsed ? "folder.fill" : "folder.fill"))
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(isScratch ? Color.secondary : theme.folderBlue)
+                                            Text(isScratch ? "Scratch" : project.title)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(.primary.opacity(0.92))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if !section.threads.isEmpty {
+                                                Text("\(section.threads.count)")
+                                                    .font(.system(size: 10).monospacedDigit())
+                                                    .foregroundStyle(.quaternary)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        store.quickCreateThread(projectId: project.id)
+                                    } label: {
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .frame(width: 20, height: 20)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("New thread in \(project.title) (instant)")
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .contextMenu {
+                                    Button("New Thread (Instant)") {
+                                        store.quickCreateThread(projectId: project.id)
+                                    }
+                                    Button("New Worktree / Custom Thread…") {
+                                        store.newThreadDefaultProjectId = project.id
+                                        store.showNewThreadSheet = true
+                                    }
+                                    Divider()
+                                    Button("Rename Project…") {
+                                        renameTarget = .project(id: project.id, title: project.title)
+                                    }
+                                    Button(project.pinned ? "Unpin Project" : "Pin Project") {
+                                        Task { try? await store.updateProject(projectId: project.id, pinned: !project.pinned) }
+                                    }
+                                    Divider()
+                                    Button("Archive Project") {
+                                        Task { try? await store.updateProject(projectId: project.id, archived: true) }
+                                    }
+                                    Button("Delete Project…", role: .destructive) {
+                                        guard let snapshotSequence = store.sidebar.snapshotSequence else {
+                                            store.errorBanner = "Waiting for live project snapshot before deleting."
+                                            return
+                                        }
+                                        projectToDelete = DeleteProjectTarget(
+                                            project: project,
+                                            expectedThreadIds: store.sidebar.threads.filter { $0.projectId == project.id }.map(\.id),
+                                            snapshotSequence: snapshotSequence,
+                                            environmentId: store.activeProfile?.environmentId,
+                                            connectionGeneration: store.connectionGeneration
+                                        )
+                                    }
+                                    .disabled(store.sidebar.snapshotSequence == nil)
+                                }
+
+                                if !isCollapsed {
+                                    ForEach(section.threads, id: \.id) { thread in
+                                        threadRowButton(thread, generation: generation, indented: true)
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 12)
             }
-            .listStyle(.sidebar)
-            .searchable(text: Binding(
-                get: { store.connectionGeneration == generation ? store.searchQuery : "" },
-                set: { if store.connectionGeneration == generation { store.searchQuery = $0 } }
-            ), placement: .sidebar, prompt: "Filter threads")
 
-            Divider()
-
-            Button { if store.connectionGeneration == generation { store.openThreadArchive() } } label: {
-                Label("Archived Threads", systemImage: "archivebox")
+            if let release = AppUpdater.shared.availableRelease {
+                Button {
+                    AppUpdater.shared.showUpdateSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.accent)
+                        Text("Update \(release.displayVersion)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.accent.opacity(0.32), lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
             }
-            .buttonStyle(.borderless)
-            .disabled(store.activeProfile == nil)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // 4. Bottom Docked Profile / Server Utility Bar
+            HStack(spacing: 8) {
+                Button {
+                    showEnvironmentPopover.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            Circle()
+                                .fill(theme.bgSubtle)
+                                .frame(width: 24, height: 24)
+                            Text(serverInitials)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: store.activeProfile?.label ?? "No Environment")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                ConnectionDotView(state: store.connectionState)
+                                Text(connectionLabel)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Environment Status & Reconnect")
+                .popover(isPresented: $showEnvironmentPopover, arrowEdge: .top) {
+                    environmentPopover
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    if store.connectionGeneration == generation { store.openThreadArchive() }
+                } label: {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.activeProfile == nil)
+                .help("Archived Threads")
+                .sheet(item: Binding(
+                    get: { store.connectionGeneration == generation ? store.threadArchive : nil },
+                    set: { if store.connectionGeneration == generation { store.threadArchive = $0 } }
+                )) { browser in
+                    ArchivedThreadsSheet(browser: browser)
+                }
+
+                Button {
+                    store.showApprovalsInbox = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(attentionCount > 0 ? Color.orange : Color.secondary)
+                            .frame(width: 24, height: 24)
+                        if attentionCount > 0 {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                                .offset(x: -1, y: 2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Approvals Inbox (⌘⇧A)")
+
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("Settings (⌘,)")
+            }
             .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .sheet(item: Binding(
-                get: { store.connectionGeneration == generation ? store.threadArchive : nil },
-                set: { if store.connectionGeneration == generation { store.threadArchive = $0 } }
-            )) { browser in
-                ArchivedThreadsSheet(browser: browser)
+            .padding(.vertical, 10)
+        }
+        .background(theme.bgSidebar)
+        .tint(theme.accent)
+        .sheet(item: $projectToDelete) { wrapper in
+            let proj = wrapper.project
+            DeleteProjectSheet(project: proj, threadCount: wrapper.expectedThreadIds.count) { runCleanup in
+                try await store.deleteProjectCompletely(
+                    project: proj,
+                    runStorageCleanup: runCleanup,
+                    expectedThreadIds: wrapper.expectedThreadIds,
+                    snapshotSequence: wrapper.snapshotSequence,
+                    environmentId: wrapper.environmentId,
+                    on: wrapper.connectionGeneration
+                )
+            }
+        }
+        .sheet(item: $renameTarget) { target in
+            RenameSheet(heading: target.heading, initialValue: target.title) { newTitle in
+                switch target {
+                case .project(let id, _):
+                    try await store.updateProject(projectId: id, title: newTitle)
+                case .thread(let id, _):
+                    try await store.renameThread(id, title: newTitle)
+                }
+            }
+        }
+        .alert(
+            deleteTarget.map {
+                switch $0 {
+                case .project(_, let title, _, _, _, _): return "Delete project \"\(title)\"?"
+                case .thread(_, let title): return "Delete thread \"\(title)\"?"
+                }
+            } ?? "Delete?",
+            isPresented: Binding(
+                get: { deleteTarget != nil },
+                set: { if !$0 { deleteTarget = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { deleteTarget = nil }
+            Button("Delete", role: .destructive) {
+                guard let target = deleteTarget else { return }
+                deleteTarget = nil
+                Task {
+                    do {
+                        switch target {
+                        case .project(let id, _, let expectedThreadIds, let snapshotSequence, let envId, let gen):
+                            try await store.deleteProject(
+                                projectId: id,
+                                force: true,
+                                expectedThreadIds: expectedThreadIds,
+                                snapshotSequence: snapshotSequence,
+                                environmentId: envId,
+                                on: gen
+                            )
+                        case .thread(let id, _):
+                            try await store.deleteThread(id)
+                        }
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
+            }
+        } message: {
+            if case .project = deleteTarget {
+                Text("This removes the project and its threads from zxcz Code (files on disk are not deleted).")
+            } else {
+                Text("This permanently deletes the thread and its conversation history.")
+            }
+        }
+    }
+
+    // MARK: - Subcomponents
+
+    private var projectsHeaderRow: some View {
+        let settledCount = store.settledActiveThreadCount
+        let settledLabel = settledCount > 0 ? "Settled \(settledCount)" : "Settled"
+        let settledForeground: Color = store.showSettledThreads ? theme.accent : Color.secondary
+        return HStack(spacing: 8) {
+            Text("Projects")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Spacer()
+            if settledCount > 0 || store.showSettledThreads {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        store.showSettledThreads.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: store.showSettledThreads ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.system(size: 10))
+                        Text(settledLabel)
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    }
+                    .foregroundStyle(settledForeground)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        store.showSettledThreads ? theme.accent.opacity(0.14) : Color.clear,
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(store.showSettledThreads ? "Hide settled threads" : "Show settled threads")
+            }
+            Button {
+                store.showNewProjectSheet = true
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.activeProfile == nil)
+            .help("Add Project")
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 2)
+    }
+
+    private func sidebarIconButton(_ systemImage: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func navRow(
+        title: String,
+        icon: String,
+        isActive: Bool,
+        badgeCount: Int = 0,
+        trailingText: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                    .frame(width: 17)
+                Text(title)
+                    .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.80))
+                Spacer(minLength: 4)
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(AppTheme.foxAccent, in: Capsule())
+                } else if let trailingText, !trailingText.isEmpty {
+                    Text(trailingText)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isActive ? theme.bgSubtle : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func threadRowButton(_ thread: FfiThreadRow, generation: UUID, indented: Bool) -> some View {
+        let isSelected = !store.showGridMonitor && store.mainDestination == .chat && store.displayedSelectedThreadId == thread.id
+        return Button {
+            guard store.connectionGeneration == generation else { return }
+            store.showGridMonitor = false
+            store.selectSidebarThread(thread.id, onSelectSecondSession: onSelectSecondSession)
+        } label: {
+            ThreadSidebarRowView(
+                thread: thread,
+                isSelected: isSelected,
+                isInSecondSession: store.secondaryThreadId == thread.id,
+                activeModelLabel: isSelected ? store.liveTelemetry.activeDisplayModelLabel : nil,
+                accent: theme.accent,
+                doneGreen: theme.doneGreen
+            )
+            .padding(.leading, indented ? 20 : 10)
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? theme.bgSubtle : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onDrag {
+            NSItemProvider(object: ThreadDragTransfer.encode(threadId: thread.id) as NSString)
+        }
+        .contextMenu {
+            if store.secondaryThreadId == thread.id {
+                Button("Close Second Session") {
+                    guard store.connectionGeneration == generation,
+                          store.secondaryThreadId == thread.id else { return }
+                    store.selectSecondaryThread(nil)
+                }
+            } else {
+                Button("Open in Second Session") {
+                    guard store.connectionGeneration == generation,
+                          store.selectedThreadId != thread.id,
+                          store.displayedSelectedThreadId != thread.id,
+                          store.sidebar.threads.contains(where: { $0.id == thread.id && !$0.archived }) else { return }
+                    store.selectSecondaryThread(thread.id)
+                    if store.secondaryThreadId == thread.id { onSelectSecondSession() }
+                }
+                .disabled(store.selectedThreadId == thread.id || store.displayedSelectedThreadId == thread.id)
+            }
+            Button("Open in New Window") {
+                openWindow(
+                    id: "thread-window",
+                    value: ThreadWindowRef(
+                        threadId: thread.id,
+                        title: thread.title,
+                        environmentId: store.activeProfile?.environmentId
+                    )
+                )
+            }
+            Divider()
+            Button("Rename…") {
+                renameTarget = .thread(id: thread.id, title: thread.title)
+            }
+            Button(thread.pinned ? "Unpin" : "Pin") {
+                guard store.connectionGeneration == generation else { return }
+                store.setThreadPinned(thread.id, pinned: !thread.pinned)
+            }
+            Button(thread.settled ? "Reopen" : "Settle") {
+                guard store.connectionGeneration == generation else { return }
+                store.setThreadSettled(thread.id, settled: !thread.settled)
+            }
+            Button("Mark as Unread") {
+                Task {
+                    do {
+                        try await store.markThreadUnread(thread.id)
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
+            }
+            if thread.snoozedUntil != nil {
+                Button("Wake Up (Unsnooze)") {
+                    Task {
+                        do {
+                            try await store.unsnoozeThread(thread.id)
+                        } catch {
+                            store.errorBanner = error.localizedDescription
+                        }
+                    }
+                }
+            } else {
+                Menu("Snooze") {
+                    Button("For 1 Hour") {
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3600))
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
+                    }
+                    Button("For 3 Hours") {
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: Date().addingTimeInterval(3 * 3600))
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
+                    }
+                    Button("Until Tomorrow Morning") {
+                        let cal = Calendar.current
+                        let nextDay = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86400)
+                        let morning = cal.date(bySettingHour: 9, minute: 0, second: 0, of: nextDay) ?? nextDay
+                        Task {
+                            do {
+                                try await store.snoozeThread(thread.id, until: morning)
+                            } catch {
+                                store.errorBanner = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Archive") {
+                store.setThreadArchived(thread.id, archived: true, on: generation)
+            }
+            Button("Delete…", role: .destructive) {
+                deleteTarget = .thread(id: thread.id, title: thread.title)
+            }
+        }
+    }
+
+    private var environmentPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ConnectionDotView(state: store.connectionState)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.activeProfile?.label ?? "Not Connected")
+                        .font(.system(size: 13, weight: .semibold))
+                    if let url = store.activeProfile?.url {
+                        Text(url)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 6)
+                Text(connectionLabel)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(theme.bgSubtle, in: Capsule())
+            }
+
+            if let detail = connectionDiagnosticDetail {
+                Text(detail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
             HStack(spacing: 8) {
-                ConnectionDotView(state: store.connectionState)
-                Text(connectionLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Toggle("Settled", isOn: $bindable.showSettledThreads)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
+                Button {
+                    store.reconnectNow()
+                    showEnvironmentPopover = false
+                } label: {
+                    Label("Reconnect Now", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.activeProfile == nil)
+
+                if store.activeProfile != nil {
+                    Button("Disconnect") {
+                        store.disconnect()
+                        showEnvironmentPopover = false
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+
+            if store.profiles.count > 1 {
+                Divider().opacity(0.5)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Switch Environment")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    ForEach(store.profiles, id: \.environmentId) { profile in
+                        let isCurrent = profile.environmentId == store.activeProfile?.environmentId
+                        Button {
+                            if !isCurrent {
+                                store.connectProfile(profile)
+                            }
+                            showEnvironmentPopover = false
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isCurrent ? theme.doneGreen : .secondary)
+                                Text(profile.label)
+                                    .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider().opacity(0.5)
+
+            HStack(spacing: 10) {
+                SettingsLink {
+                    Label("Environments…", systemImage: "network")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .simultaneousGesture(TapGesture().onEnded {
+                    showEnvironmentPopover = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("zxcz.openSettingsSection"),
+                            object: SettingsSection.serverEnvironments.rawValue
+                        )
+                    }
+                })
+
+                Spacer()
+
+                Button {
+                    showEnvironmentPopover = false
+                    store.showPairingSheet = true
+                } label: {
+                    Label("Pair New…", systemImage: "plus")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.accent)
+            }
         }
+        .padding(14)
+        .frame(width: 290)
+        .background(theme.bgApp)
+    }
+
+    private var connectionDiagnosticDetail: String? {
+        switch store.connectionState {
+        case .reconnecting(_, _, let reason) where !reason.isEmpty:
+            return ClientStore.friendlyTransportSummary(reason)
+        case .authRequired(let reason) where !reason.isEmpty:
+            return reason
+        case .cfAccessBlocked(let status):
+            return "Cloudflare Access blocked WebSocket upgrade (HTTP \(status)). Check CF Access token or re-pair."
+        default:
+            return nil
+        }
+    }
+
+    private var compactQuotaHint: String? {
+        if let first = store.quotaAccounts.first, let w = first.windows.first {
+            return "\(Int(w.usedPercent.rounded()))%"
+        }
+        return nil
     }
 
     private var connectionLabel: String {
         switch store.connectionState {
         case .live(_, let version):
-            return "Live · v\(version)"
+            return "v\(version)"
         case .connecting:
-            return "Connecting..."
+            return "Connecting"
         case .handshaking:
-            return "Handshaking..."
+            return "Handshaking"
         case .reconnecting(let attempt, _, _):
-            return "Reconnecting (#\(attempt))..."
+            return "Retry #\(attempt)"
         case .cfAccessBlocked(let status):
-            return "CF Access Blocked (\(status))"
+            return "CF \(status)"
         case .authRequired:
-            return "Sign-in Required"
+            return "Sign in"
         case .disconnected:
             return "Offline"
         }
@@ -175,50 +922,137 @@ struct SidebarView: View {
 
 private struct ThreadSidebarRowView: View {
     let thread: FfiThreadRow
+    let isSelected: Bool
     let isInSecondSession: Bool
+    let activeModelLabel: String?
+    let accent: Color
+    let doneGreen: Color
+
+    private var relativeTime: String? {
+        guard let raw = thread.updatedAt, !raw.isEmpty else { return nil }
+        return Self.formatRelativeTime(raw)
+    }
+
+    private var hasMetadataRow: Bool {
+        thread.isLiveRun
+            || thread.pendingRequestId != nil
+            || (thread.branch?.isEmpty == false)
+            || (activeModelLabel?.isEmpty == false)
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
-            if thread.pendingRequestId != nil {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.caption)
-                    .accessibilityLabel("Needs attention")
-            } else if thread.isLiveRun {
-                ProgressView()
-                    .controlSize(.mini)
-                    .frame(width: 12, height: 12)
-                    .accessibilityLabel("Running")
-            } else if thread.isUnread {
-                Circle()
-                    .fill(.blue)
-                    .frame(width: 6, height: 6)
-            } else if thread.pinned {
-                Image(systemName: "pin.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+        HStack(alignment: .top, spacing: 8) {
+            leadingBadge
+                .frame(width: 14, height: 14)
+                .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(thread.title)
-                    .font(.callout.weight(thread.isUnread ? .semibold : .regular))
-                    .lineLimit(1)
-                if let branch = thread.branch, !branch.isEmpty {
-                    Text(branch)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(thread.title)
+                        .font(.system(size: 12.5, weight: (isSelected || thread.isUnread || thread.isLiveRun) ? .medium : .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(thread.isUnread || thread.isLiveRun ? 0.94 : 0.76))
                         .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isInSecondSession {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    if let rel = relativeTime {
+                        Text(rel)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(thread.isLiveRun ? doneGreen : Color.secondary.opacity(0.65))
+                            .fixedSize()
+                    }
+                }
+
+                if hasMetadataRow {
+                    HStack(spacing: 5) {
+                        if thread.pendingRequestId != nil {
+                            let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
+                            Text(isInput ? "Input" : "Approval")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(AppTheme.foxAccent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
+                                .background(AppTheme.foxAccent.opacity(0.15), in: Capsule())
+                        } else if thread.isLiveRun {
+                            Text("Running")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(doneGreen)
+                        }
+
+                        if let branch = thread.branch, !branch.isEmpty {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 8.5))
+                                Text(branch)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.tertiary)
+                        }
+
+                        if let model = activeModelLabel, !model.isEmpty {
+                            Text("· \(Self.shortModelName(model))")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.quaternary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
                 }
             }
-            Spacer(minLength: 0)
-            if isInSecondSession {
-                Image(systemName: "rectangle.split.2x1")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Open in second session")
-            }
         }
-        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private var leadingBadge: some View {
+        if thread.isLiveRun {
+            LiveRunningPulseDot(color: doneGreen)
+        } else if thread.pendingRequestId != nil {
+            LiveRunningPulseDot(color: AppTheme.foxAccent)
+        } else if thread.snoozedUntil != nil {
+            Image(systemName: "moon.zzz.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+        } else if thread.isUnread {
+            Circle()
+                .fill(Color(hex: 0x38BDF8))
+                .frame(width: 6.5, height: 6.5)
+        } else {
+            Image(systemName: "bubble.left")
+                .font(.system(size: 9.5))
+                .foregroundStyle(isSelected ? accent.opacity(0.85) : Color.secondary.opacity(0.45))
+        }
+    }
+
+    private static func shortModelName(_ raw: String) -> String {
+        let base = raw.split(separator: "/").last.map(String.init) ?? raw
+        return base.replacingOccurrences(of: "-orchestrator", with: "")
+    }
+
+    private static func formatRelativeTime(_ raw: String) -> String? {
+        SystemTimeFormatter.formatSidebarTime(raw)
+    }
+}
+
+/// Static halo dot indicator for running / pending-attention threads (avoids GPU repaints).
+private struct LiveRunningPulseDot: View {
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(color.opacity(0.22))
+                .frame(width: 12, height: 12)
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+        }
     }
 }
 
@@ -228,13 +1062,13 @@ struct ConnectionDotView: View {
     var body: some View {
         Circle()
             .fill(color)
-            .frame(width: 8, height: 8)
+            .frame(width: 6, height: 6)
     }
 
     private var color: Color {
         switch state {
-        case .live: return .green
-        case .connecting, .handshaking, .reconnecting: return .yellow
+        case .live: return Color(hex: 0x34D399)
+        case .connecting, .handshaking, .reconnecting: return .orange
         case .cfAccessBlocked, .authRequired: return .red
         case .disconnected: return .gray
         }
