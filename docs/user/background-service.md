@@ -24,18 +24,19 @@ Guarded updates keep the existing launcher so it can manage probation and rollba
 
 ## Local network access
 
-New services bind to localhost only. Run `zxcz up --lan` (sets `T3CODE_LAN=true` in `service.env`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `zxcz up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `T3CODE_HOST` overrides `T3CODE_LAN`. Hosted `app.t3.codes` always uses T3 Connect.
+New services bind to localhost only. Run `zxcz up --lan` (sets `ZXCZ_LAN=true` in `service.env` and clears any legacy `T3CODE_LAN`) to listen on LAN and Tailscale addresses for direct desktop/mobile connections, or `zxcz up --no-lan` to disable it. Anyone on that network can reach the port (gated by pairing). `ZXCZ_HOST` overrides `ZXCZ_LAN` (legacy `T3CODE_*` equivalents remain supported as fallbacks when `ZXCZ_*` is unset or blank). Hosted `app.t3.codes` always uses T3 Connect.
 
 ## Configure the service environment
 
 Add `KEY=VALUE` entries to `service.env` in your zxcz Code home directory (`~/.t3/service.env` by default). Values are literal (quote spaces or `#`; no shell expansion) and survive installs and updates.
 
 ```dotenv
-T3CODE_PORT=3773
-T3CODE_HOST=127.0.0.1
+ZXCZ_PORT=3773
+ZXCZ_HOST=127.0.0.1
 ```
 
-- `PATH`, `T3CODE_HOME`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
+- `ZXCZ_*` variables take precedence over legacy `T3CODE_*` names (which are still read as fallbacks when the `ZXCZ_*` value is unset or blank).
+- `PATH`, `ZXCZ_HOME` / `T3CODE_HOME`, `ZXCZ_INSTALL_BIN_DIR` / `T3CODE_INSTALL_BIN_DIR`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
 - Run `zxcz service restart` after editing (and `chmod 600 ~/.t3/service.env` if it holds secrets).
 
 ## Platform support
@@ -50,7 +51,7 @@ T3CODE_HOST=127.0.0.1
 
 With systemd, zxcz Code limits the memory, swap, and CPU that agents share, taking the host's cgroup limits into account. If an agent hits the memory limit, run heavy checks one at a time and reduce the number of workers.
 
-To set your own limits, add `T3CODE_AGENT_MEMORY_MAX`, `T3CODE_AGENT_MEMORY_HIGH`, `T3CODE_AGENT_SWAP_MAX`, or `T3CODE_AGENT_CPU_QUOTA` to [the service environment](#configure-the-service-environment). Memory and swap accept byte sizes like `8G` and `512M`. CPU accepts percentages like `250%` (2.5 cores). Use `infinity` to remove a limit zxcz Code sets.
+To set your own limits, add `ZXCZ_AGENT_MEMORY_MAX`, `ZXCZ_AGENT_MEMORY_HIGH`, `ZXCZ_AGENT_SWAP_MAX`, or `ZXCZ_AGENT_CPU_QUOTA` (formerly `T3CODE_AGENT_*`) to [the service environment](#configure-the-service-environment). Memory and swap accept byte sizes like `8G` and `512M`. CPU accepts percentages like `250%` (2.5 cores). Use `infinity` to remove a limit zxcz Code sets.
 
 For additional OOM protection for the server and remote access services, run as your normal user.
 

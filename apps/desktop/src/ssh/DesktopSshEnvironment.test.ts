@@ -1,7 +1,6 @@
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -36,7 +35,7 @@ describe("resolveDesktopSshCliRunner", () => {
 
       assert.deepStrictEqual(
         resolveDesktopSshCliRunner(environment, {
-          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+          T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
         }),
         {
           archiveVersion: "0.0.22",
@@ -47,7 +46,7 @@ describe("resolveDesktopSshCliRunner", () => {
       assert.deepStrictEqual(
         resolveDesktopSshCliRunner(environment, {
           ZXCZ_RELEASE_BASE_URL: "https://mirror.example.com/zxcz",
-          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+          T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
         }),
         {
           archiveVersion: "0.0.22",
@@ -58,7 +57,7 @@ describe("resolveDesktopSshCliRunner", () => {
       assert.deepStrictEqual(
         resolveDesktopSshCliRunner(environment, {
           ZXCZ_RELEASE_BASE_URL: "   ",
-          [CLI_RELEASE_BASE_URL_ENV]: "https://mirror.example.com/t3code",
+          T3CODE_RELEASE_BASE_URL: "https://mirror.example.com/t3code",
         }),
         {
           archiveVersion: "0.0.22",

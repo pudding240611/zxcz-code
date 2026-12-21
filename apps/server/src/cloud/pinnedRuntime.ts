@@ -25,6 +25,7 @@ import {
 } from "@t3tools/shared/cliRelease";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { readServiceUpdateLedger } from "../serviceLauncher.ts";
@@ -721,8 +722,7 @@ export const findPosixLauncher = Effect.fn("cloud.pinned_runtime.find_posix_laun
     const cwd = yield* HostProcess.WorkingDirectory;
     const searchPath = environment["PATH"] ?? "";
     const installBinDir =
-      environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() ||
-      environment["T3CODE_INSTALL_BIN_DIR"]?.trim() ||
+      readZxczEnv(environment, "INSTALL_BIN_DIR")?.trim() ||
       path.join(yield* HostProcess.HomeDirectory, ".local", "bin");
     const candidates = [
       // PATH first, resolved like the shell does: it decides which CLI the user runs. An empty
@@ -794,9 +794,7 @@ const shellLauncherTargets = Effect.fn("cloud.pinned_runtime.shell_launcher_targ
   const launchersFile = path.join(baseDir, PINNED_RUNTIME_DIR, PINNED_RUNTIME_LAUNCHERS_FILE);
   const recorded = yield* readRecordedRuntimeLaunchers(baseDir);
   const installBinDir =
-    environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() ||
-    environment["T3CODE_INSTALL_BIN_DIR"]?.trim() ||
-    path.join(home, ".local", "bin");
+    readZxczEnv(environment, "INSTALL_BIN_DIR")?.trim() || path.join(home, ".local", "bin");
   const found = [
     installBinDir,
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(platform === "win32" ? ";" : ":"),

@@ -112,20 +112,38 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
   );
 
   it.effect.each([
-    { label: "a new service", installed: false, env: "", expected: "T3CODE_LAN=false\n" },
-    // Services installed before T3CODE_LAN existed keep listening on the local network.
+    { label: "a new service", installed: false, env: "", expected: "ZXCZ_LAN=false\n" },
+    // Services installed before ZXCZ_LAN/T3CODE_LAN existed keep listening on the local network.
     { label: "an older service", installed: true, env: "", expected: "" },
     {
-      label: "a set host",
+      label: "a set legacy host",
       installed: false,
       env: "T3CODE_HOST=::\n",
       expected: "T3CODE_HOST=::\n",
     },
     {
+      label: "a set zxcz host",
+      installed: false,
+      env: "ZXCZ_HOST=::\n",
+      expected: "ZXCZ_HOST=::\n",
+    },
+    {
+      label: "an explicit legacy lan setting",
+      installed: false,
+      env: "T3CODE_LAN=true\n",
+      expected: "T3CODE_LAN=true\n",
+    },
+    {
+      label: "an explicit zxcz lan setting",
+      installed: false,
+      env: "ZXCZ_LAN=true\n",
+      expected: "ZXCZ_LAN=true\n",
+    },
+    {
       label: "a quoted multiline value",
       installed: false,
       env: 'CUSTOM="first\nT3CODE_LAN=example\nlast"\n',
-      expected: 'CUSTOM="first\nT3CODE_LAN=example\nlast"\nT3CODE_LAN=false\n',
+      expected: 'CUSTOM="first\nT3CODE_LAN=example\nlast"\nZXCZ_LAN=false\n',
     },
   ])("install keeps $label off the local network only when it is new", (input) =>
     Effect.gen(function* () {

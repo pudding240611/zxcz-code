@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { legacyT3CodeEnvName, zxczEnvName } from "./zxczEnv.ts";
+
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
 const infinity = Schema.Literal("infinity");
@@ -116,22 +118,41 @@ function parseCpuQuota(value: string) {
 }
 
 const overrideParsers = {
-  T3CODE_AGENT_MEMORY_MAX: parseByteLimit,
-  T3CODE_AGENT_MEMORY_HIGH: parseByteLimit,
-  T3CODE_AGENT_SWAP_MAX: parseByteLimit,
-  T3CODE_AGENT_CPU_QUOTA: parseCpuQuota,
-};
+  AGENT_MEMORY_MAX: parseByteLimit,
+  AGENT_MEMORY_HIGH: parseByteLimit,
+  AGENT_SWAP_MAX: parseByteLimit,
+  AGENT_CPU_QUOTA: parseCpuQuota,
+} as const;
+
+type OverrideSuffix = keyof typeof overrideParsers;
+type OverrideEnvName = `ZXCZ_${OverrideSuffix}` | `T3CODE_${OverrideSuffix}`;
 
 export function agentResourceLimits(budget: ResourceBudget, env: NodeJS.ProcessEnv) {
   const { effectiveMemoryBytes, effectiveCpuCores, effectiveSwapBytes, hasSwap } = budget;
-  const overrides: Partial<Record<keyof typeof overrideParsers, number | "infinity">> = {};
-  const invalidOverrides: Partial<Record<keyof typeof overrideParsers, string>> = {};
-  for (const key of Object.keys(overrideParsers) as Array<keyof typeof overrideParsers>) {
-    const value = env[key];
-    if (value === undefined) continue;
-    const parsed = overrideParsers[key](value);
-    if (parsed === undefined) invalidOverrides[key] = value;
-    else overrides[key] = parsed;
+  const parsedOverrides: Partial<Record<OverrideSuffix, number | "infinity">> = {};
+  const overrides: Partial<Record<OverrideEnvName, number | "infinity">> = {};
+  const invalidOverrides: Partial<Record<OverrideEnvName, string>> = {};
+  for (const suffix of Object.keys(overrideParsers) as Array<OverrideSuffix>) {
+    const zxczKey = zxczEnvName(suffix);
+    const legacyKey = legacyT3CodeEnvName(suffix);
+    const zxczValue = env[zxczKey];
+    const legacyValue = env[legacyKey];
+    let sourceKey: OverrideEnvName | undefined;
+    let value: string | undefined;
+    if (zxczValue !== undefined && zxczValue.trim() !== "") {
+      sourceKey = zxczKey;
+      value = zxczValue;
+    } else if (legacyValue !== undefined && legacyValue.trim() !== "") {
+      sourceKey = legacyKey;
+      value = legacyValue;
+    }
+    if (sourceKey === undefined || value === undefined) continue;
+    const parsed = overrideParsers[suffix](value);
+    if (parsed === undefined) invalidOverrides[sourceKey] = value;
+    else {
+      parsedOverrides[suffix] = parsed;
+      overrides[sourceKey] = parsed;
+    }
   }
 
   const reserveBytes =
@@ -141,18 +162,18 @@ export function agentResourceLimits(budget: ResourceBudget, env: NodeJS.ProcessE
   const minimumForAgents =
     effectiveMemoryBytes <= 512 * MiB ? Math.ceil(effectiveMemoryBytes * 0.75) : 512 * MiB;
   const automaticMax = Math.max(minimumForAgents, effectiveMemoryBytes - reserveBytes);
-  const memoryMaxBytes = overrides.T3CODE_AGENT_MEMORY_MAX ?? automaticMax;
+  const memoryMaxBytes = parsedOverrides.AGENT_MEMORY_MAX ?? automaticMax;
   const memorySwapMaxBytes =
-    overrides.T3CODE_AGENT_SWAP_MAX ??
+    parsedOverrides.AGENT_SWAP_MAX ??
     Math.min(GiB, Math.floor(effectiveMemoryBytes * 0.15), effectiveSwapBytes);
   const highCeiling = memoryMaxBytes === "infinity" ? automaticMax : memoryMaxBytes;
   const memoryHighBytes =
-    overrides.T3CODE_AGENT_MEMORY_HIGH ??
+    parsedOverrides.AGENT_MEMORY_HIGH ??
     (hasSwap && memorySwapMaxBytes !== 0 && highCeiling > 0
       ? Math.min(highCeiling - 1, Math.max(512 * MiB, Math.floor(highCeiling * 0.85)))
       : "infinity");
   const cpuQuotaPercent =
-    overrides.T3CODE_AGENT_CPU_QUOTA ?? Math.max(50, Math.round((effectiveCpuCores - 0.5) * 100));
+    parsedOverrides.AGENT_CPU_QUOTA ?? Math.max(50, Math.round((effectiveCpuCores - 0.5) * 100));
 
   return {
     limits: {

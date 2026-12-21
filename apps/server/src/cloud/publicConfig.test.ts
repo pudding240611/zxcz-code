@@ -27,11 +27,30 @@ it.effect("requires an explicit hosted origin for login and agent approval", () 
   Effect.gen(function* () {
     assert.isTrue(Option.isNone(yield* hostedAppUrlConfig.pipe(Config.option)));
     const error = yield* hostedAppUrlRequiredConfig.pipe(Effect.flip);
+    assert.include(error.message, "ZXCZ_HOSTED_APP_URL");
     assert.include(error.message, "T3CODE_HOSTED_APP_URL");
     assert.include(error.message, "disabled");
     assert.equal(
       yield* hostedAppUrlRequiredConfig.pipe(
         provideEnv({ T3CODE_HOSTED_APP_URL: "https://workspace.example/" }),
+      ),
+      "https://workspace.example",
+    );
+    assert.equal(
+      yield* hostedAppUrlRequiredConfig.pipe(
+        provideEnv({
+          ZXCZ_HOSTED_APP_URL: "https://zxcz.example/",
+          T3CODE_HOSTED_APP_URL: "https://workspace.example/",
+        }),
+      ),
+      "https://zxcz.example",
+    );
+    assert.equal(
+      yield* hostedAppUrlRequiredConfig.pipe(
+        provideEnv({
+          ZXCZ_HOSTED_APP_URL: "   ",
+          T3CODE_HOSTED_APP_URL: "https://workspace.example/",
+        }),
       ),
       "https://workspace.example",
     );
@@ -99,3 +118,74 @@ it("product opt-out disables relay tracing with either built-in or runtime crede
     null,
   );
 });
+
+it.effect("prefers nonblank ZXCZ_* cloud config vars and falls back to T3CODE_* when blank", () =>
+  Effect.gen(function* () {
+    assert.equal(
+      yield* makeRelayUrlConfig("https://embedded.example.test").pipe(
+        provideEnv({
+          ZXCZ_RELAY_URL: "https://zxcz-relay.example.test",
+          T3CODE_RELAY_URL: "https://legacy-relay.example.test",
+        }),
+      ),
+      "https://zxcz-relay.example.test",
+    );
+    assert.equal(
+      yield* makeRelayUrlConfig("https://embedded.example.test").pipe(
+        provideEnv({
+          ZXCZ_RELAY_URL: "  ",
+          T3CODE_RELAY_URL: "https://legacy-relay.example.test",
+        }),
+      ),
+      "https://legacy-relay.example.test",
+    );
+    assert.equal(
+      yield* makeRelayUrlConfig("https://embedded.example.test").pipe(
+        provideEnv({ ZXCZ_RELAY_URL: " ", T3CODE_RELAY_URL: "" }),
+      ),
+      "https://embedded.example.test",
+    );
+    assert.isTrue(
+      Result.isFailure(
+        yield* makeRelayUrlConfig("https://embedded.example.test").pipe(
+          provideEnv({
+            ZXCZ_RELAY_URL: "http://insecure.example.test",
+            T3CODE_RELAY_URL: "https://legacy-relay.example.test",
+          }),
+          Effect.result,
+        ),
+      ),
+    );
+
+    const oauth = yield* makeCloudCliOAuthConfig().pipe(
+      provideEnv({
+        ZXCZ_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuenhjei50ZXN0JA==",
+        T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
+        ZXCZ_CLERK_CLI_OAUTH_CLIENT_ID: "  ",
+        T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_legacy",
+      }),
+    );
+    assert.equal(oauth.tokenEndpoint, "https://clerk.zxcz.test/oauth/token");
+    assert.equal(oauth.clientId, "oauth_client_legacy");
+
+    assert.deepEqual(
+      resolveRelayClientTracingConfig(
+        {
+          ZXCZ_TELEMETRY_ENABLED: "true",
+          ZXCZ_RELAY_CLIENT_OTLP_TRACES_URL: "https://zxcz.example.test/v1/traces",
+          T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: "https://legacy.example.test/v1/traces",
+          ZXCZ_RELAY_CLIENT_OTLP_TRACES_DATASET: "  ",
+          T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: "legacy-dataset",
+          ZXCZ_RELAY_CLIENT_OTLP_TRACES_TOKEN: "zxcz-token",
+          T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: "legacy-token",
+        },
+        { tracesUrl: "", tracesDataset: "", tracesToken: "" },
+      ),
+      {
+        tracesUrl: "https://zxcz.example.test/v1/traces",
+        tracesDataset: "legacy-dataset",
+        tracesToken: "zxcz-token",
+      },
+    );
+  }),
+);

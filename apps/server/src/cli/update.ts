@@ -8,13 +8,14 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
-  CLI_RELEASE_BASE_URL_ENV,
   CLI_RELEASE_CHANNELS,
   cliArchivePlatformKey,
   cliReleaseChannelOf,
+  readCliReleaseBaseUrl,
   type CliReleaseChannel,
   type CliArchivePlatformKey,
 } from "@t3tools/shared/cliRelease";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -163,8 +164,7 @@ export const findWindowsShim = Effect.fn("cli.update.find_windows_shim")(functio
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const environment = yield* HostProcess.Environment;
-  const installBinDir =
-    environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() || environment["T3CODE_INSTALL_BIN_DIR"]?.trim();
+  const installBinDir = readZxczEnv(environment, "INSTALL_BIN_DIR")?.trim();
   const candidates = [
     ...(installBinDir ? [installBinDir] : []),
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(";"),
@@ -609,7 +609,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* <R = never>(input
     httpClient,
     platform,
     arch,
-    releaseBaseUrl: mirror?.feedUrl ?? (environment[CLI_RELEASE_BASE_URL_ENV]?.trim() || undefined),
+    releaseBaseUrl: mirror?.feedUrl ?? readCliReleaseBaseUrl(environment),
     requirePublishedRelease: mirror !== undefined,
     validate: Effect.fn("CliUpdate.preflightRuntime")(function* (runtime) {
       targetCapability = yield* runStagedServicePreflight({

@@ -2,6 +2,7 @@ import { connectLoopbackRedirectUri, CONNECT_OAUTH_SCOPES } from "@t3tools/share
 import { clerkFrontendApiUrlFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { readZxczEnv, zxczConfig } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -86,10 +87,11 @@ export function resolveRelayClientTracingConfig(
     return null;
   }
 
-  const tracesUrl = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() || fallback.tracesUrl;
+  const tracesUrl = readZxczEnv(env, "RELAY_CLIENT_OTLP_TRACES_URL")?.trim() || fallback.tracesUrl;
   const tracesDataset =
-    env.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() || fallback.tracesDataset;
-  const tracesToken = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() || fallback.tracesToken;
+    readZxczEnv(env, "RELAY_CLIENT_OTLP_TRACES_DATASET")?.trim() || fallback.tracesDataset;
+  const tracesToken =
+    readZxczEnv(env, "RELAY_CLIENT_OTLP_TRACES_TOKEN")?.trim() || fallback.tracesToken;
   const normalizedTracesUrl = normalizeSecureUrl(tracesUrl);
   return normalizedTracesUrl && tracesDataset && tracesToken
     ? { tracesUrl: normalizedTracesUrl, tracesDataset, tracesToken }
@@ -97,7 +99,7 @@ export function resolveRelayClientTracingConfig(
 }
 
 export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
-  const runtimeConfig = Config.NonEmptyString("T3CODE_RELAY_URL");
+  const runtimeConfig = zxczConfig("RELAY_URL", Config.NonEmptyString);
   return (fallback ? runtimeConfig.pipe(Config.withDefault(fallback)) : runtimeConfig).pipe(
     Config.mapEffect(validateRelayUrl),
   );
@@ -106,7 +108,7 @@ export function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
 export const relayUrlConfig = makeRelayUrlConfig();
 
 /** Explicit hosted client origin. Direct MCP thread links can use their request origin. */
-export const hostedAppUrlConfig = Config.NonEmptyString("T3CODE_HOSTED_APP_URL").pipe(
+export const hostedAppUrlConfig = zxczConfig("HOSTED_APP_URL", Config.NonEmptyString).pipe(
   Config.mapEffect(validateHostedAppUrl),
 );
 
@@ -115,7 +117,7 @@ export class HostedAppConfigurationError extends Schema.TaggedError<HostedAppCon
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "T3 Connect login and hosted agent approval are disabled. Set T3CODE_HOSTED_APP_URL to a valid HTTPS origin (or HTTP loopback origin).";
+    return "T3 Connect login and hosted agent approval are disabled. Set ZXCZ_HOSTED_APP_URL (or T3CODE_HOSTED_APP_URL) to a valid HTTPS origin (or HTTP loopback origin).";
   }
 }
 
@@ -153,8 +155,8 @@ function validateHostedAppUrl(value: string) {
   }
 }
 
-function makePublicValueConfig(name: string, fallback: string) {
-  const runtimeConfig = Config.NonEmptyString(name);
+function makePublicValueConfig(suffix: string, fallback: string) {
+  const runtimeConfig = zxczConfig(suffix, Config.NonEmptyString);
   return (fallback ? runtimeConfig.pipe(Config.withDefault(fallback)) : runtimeConfig).pipe(
     Config.map((value) => value.trim()),
   );
@@ -178,13 +180,10 @@ export function makeCloudCliOAuthConfig({
 } = {}) {
   return Config.all({
     clerkPublishableKey: makePublicValueConfig(
-      "T3CODE_CLERK_PUBLISHABLE_KEY",
+      "CLERK_PUBLISHABLE_KEY",
       clerkPublishableKeyFallback,
     ),
-    clientId: makePublicValueConfig(
-      "T3CODE_CLERK_CLI_OAUTH_CLIENT_ID",
-      clerkCliOAuthClientIdFallback,
-    ),
+    clientId: makePublicValueConfig("CLERK_CLI_OAUTH_CLIENT_ID", clerkCliOAuthClientIdFallback),
   }).pipe(
     Config.mapEffect(({ clerkPublishableKey, clientId }) =>
       Effect.try({
@@ -216,7 +215,7 @@ export function makeCloudCliOAuthConfig({
 export const cloudCliOAuthConfig = makeCloudCliOAuthConfig();
 
 export const hasCloudPublicConfig = Boolean(
-  (normalizeSecureRelayUrl(process.env.T3CODE_RELAY_URL ?? "") ?? buildTimeRelayUrl) &&
-  (process.env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() || buildTimeClerkPublishableKey) &&
-  (process.env.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || buildTimeClerkCliOAuthClientId),
+  (normalizeSecureRelayUrl(readZxczEnv(process.env, "RELAY_URL") ?? "") ?? buildTimeRelayUrl) &&
+  (readZxczEnv(process.env, "CLERK_PUBLISHABLE_KEY")?.trim() || buildTimeClerkPublishableKey) &&
+  (readZxczEnv(process.env, "CLERK_CLI_OAUTH_CLIENT_ID")?.trim() || buildTimeClerkCliOAuthClientId),
 );

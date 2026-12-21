@@ -455,7 +455,11 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     insideService = false,
     hostExecPath = "/usr/bin/t3",
     underSudo = false,
-    serviceInstallBinDir: string | null | undefined = installBinDir,
+    serviceInstallBinDir:
+      | string
+      | null
+      | { readonly zxcz?: string; readonly legacy?: string }
+      | undefined = installBinDir,
   ) =>
     Effect.gen(function* () {
       const paths = pinnedRuntimePaths(path, serviceBaseDir, cliVersion, platform);
@@ -486,7 +490,16 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                 HOME: home,
                 ...(serviceInstallBinDir === undefined || serviceInstallBinDir === null
                   ? {}
-                  : { T3CODE_INSTALL_BIN_DIR: serviceInstallBinDir }),
+                  : typeof serviceInstallBinDir === "string"
+                    ? { T3CODE_INSTALL_BIN_DIR: serviceInstallBinDir }
+                    : {
+                        ...(serviceInstallBinDir.zxcz === undefined
+                          ? {}
+                          : { ZXCZ_INSTALL_BIN_DIR: serviceInstallBinDir.zxcz }),
+                        ...(serviceInstallBinDir.legacy === undefined
+                          ? {}
+                          : { T3CODE_INSTALL_BIN_DIR: serviceInstallBinDir.legacy }),
+                      }),
                 ...(xdgConfigHome === undefined ? {} : { XDG_CONFIG_HOME: xdgConfigHome }),
                 USERPROFILE: home,
                 LOCALAPPDATA: path.join(home, "AppData", "Local"),
@@ -957,6 +970,23 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         const laterCli = yield* makeService("", "1.2.4", undefined, false, undefined, false, "");
         expect((yield* laterCli.status).current).toBe(true);
         expect((yield* laterCli.install()).installBinDir).toBe("/replacement/bin");
+
+        const zxczWinsCli = yield* makeService("", "1.2.4", undefined, false, undefined, false, {
+          zxcz: "/zxcz/bin",
+          legacy: "/legacy/bin",
+        });
+        expect((yield* zxczWinsCli.install()).installBinDir).toBe("/zxcz/bin");
+
+        const blankFallbackCli = yield* makeService(
+          "",
+          "1.2.4",
+          undefined,
+          false,
+          undefined,
+          false,
+          { zxcz: "   ", legacy: "/legacy-fallback/bin" },
+        );
+        expect((yield* blankFallbackCli.install()).installBinDir).toBe("/legacy-fallback/bin");
       }),
   );
 

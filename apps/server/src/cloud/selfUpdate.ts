@@ -8,7 +8,6 @@ import {
   type ServerSelfUpdateResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -21,8 +20,8 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 
 import {
-  CLI_RELEASE_BASE_URL_ENV,
   cliArchivePlatformKey,
+  cliReleaseBaseUrlConfig,
   cliReleaseChannelOf,
   crossesReleaseTrack,
 } from "@t3tools/shared/cliRelease";
@@ -167,9 +166,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const arch = yield* HostProcess.Architecture;
   const httpClient = yield* HttpClient.HttpClient;
   const mirror = managedUpdateMirror(policy.document);
-  const releaseBaseUrl =
-    mirror?.feedUrl ??
-    Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
+  const releaseBaseUrl = mirror?.feedUrl ?? Option.getOrUndefined(yield* cliReleaseBaseUrlConfig);
   const inFlight = yield* Ref.make(false);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);

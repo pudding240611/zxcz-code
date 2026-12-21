@@ -1,6 +1,7 @@
 import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -91,11 +92,28 @@ export const upsertServiceEnv = (
 export const readServiceEnv = Effect.fn("cli.service.read_env")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = (yield* Path.Path).join(baseDir, SERVICE_ENV_FILE);
-  const contents = (yield* fs.exists(path)) ? yield* fs.readFileString(path) : "";
+  const exists = yield* fs.exists(path);
+  const rawBytes = exists ? yield* fs.readFile(path) : undefined;
+  const contents = rawBytes === undefined ? "" : new TextDecoder().decode(rawBytes);
   const entries = Object.entries(NodeUtil.parseEnv(contents)).flatMap(([key, value]) =>
     value === undefined ? [] : [[key, value] as const],
   );
-  return { path, contents, entries: Object.fromEntries(entries) };
+  return { path, exists, rawBytes, contents, entries: Object.fromEntries(entries) };
+});
+
+export const restoreServiceEnv = Effect.fn("cli.service.restore_env")(function* (snapshot: {
+  readonly path: string;
+  readonly exists: boolean;
+  readonly rawBytes: Uint8Array | undefined;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  if (!snapshot.exists || snapshot.rawBytes === undefined) {
+    yield* fs.remove(snapshot.path, { force: true });
+    return;
+  }
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(path.dirname(snapshot.path), { recursive: true });
+  yield* fs.writeFile(snapshot.path, snapshot.rawBytes);
 });
 
 export const writeServiceEnv = Effect.fn("cli.service.write_env")(function* (
@@ -133,10 +151,10 @@ export const reconcileService = Effect.fn("cli.service.reconcile")(function* (op
     return { changed: false, status } satisfies ServiceReconcileResult;
   }
   if (status.supported && !status.installed) {
-    // A new service listens on this machine only, until `t3 up` opens the local network.
+    // A new service listens on this machine only, until `zxcz up` opens the local network.
     const { entries } = yield* readServiceEnv(baseDir);
-    if (entries.T3CODE_LAN === undefined && entries.T3CODE_HOST === undefined) {
-      yield* writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
+    if (readZxczEnv(entries, "LAN") === undefined && readZxczEnv(entries, "HOST") === undefined) {
+      yield* writeServiceEnv(baseDir, { ZXCZ_LAN: "false" });
     }
   }
   if (

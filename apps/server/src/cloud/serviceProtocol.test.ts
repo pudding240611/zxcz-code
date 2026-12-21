@@ -1,5 +1,5 @@
 import { expect, it } from "vite-plus/test";
-import { serviceUnitBaseDirOf } from "./serviceProtocol.ts";
+import { serviceUnitBaseDirOf, serviceUnitInstallBinDirOf } from "./serviceProtocol.ts";
 
 it.each([
   {
@@ -37,4 +37,35 @@ it("keeps reading a Windows task's explicit base directory", () => {
   expect(
     serviceUnitBaseDirOf('<Arguments>__service-launcher "--base-dir" "C:\\example"</Arguments>'),
   ).toBe("C:\\example");
+});
+
+it.each([
+  {
+    name: "systemd",
+    unit: (primary: string | undefined, legacy: string | undefined) =>
+      [
+        "[Service]",
+        ...(primary === undefined ? [] : ['Environment=ZXCZ_INSTALL_BIN_DIR="' + primary + '"']),
+        ...(legacy === undefined ? [] : ['Environment=T3CODE_INSTALL_BIN_DIR="' + legacy + '"']),
+      ].join("\n"),
+  },
+  {
+    name: "launchd",
+    unit: (primary: string | undefined, legacy: string | undefined) =>
+      [
+        "<dict>",
+        ...(primary === undefined
+          ? []
+          : ["<key>ZXCZ_INSTALL_BIN_DIR</key><string>" + primary + "</string>"]),
+        ...(legacy === undefined
+          ? []
+          : ["<key>T3CODE_INSTALL_BIN_DIR</key><string>" + legacy + "</string>"]),
+        "</dict>",
+      ].join("\n"),
+  },
+])("$name prefers nonblank ZXCZ_INSTALL_BIN_DIR and falls back to legacy", ({ unit }) => {
+  expect(serviceUnitInstallBinDirOf(unit(undefined, "/legacy/bin"))).toBe("/legacy/bin");
+  expect(serviceUnitInstallBinDirOf(unit("  ", "/legacy/bin"))).toBe("/legacy/bin");
+  expect(serviceUnitInstallBinDirOf(unit("/zxcz/bin", "/legacy/bin"))).toBe("/zxcz/bin");
+  expect(serviceUnitInstallBinDirOf(unit("  ", " \t "))).toBeUndefined();
 });
