@@ -225,20 +225,42 @@ export function prepareIdleRemoteStopEffect(
   });
 }
 
+const DEFAULT_MAX_CONFIRMED_STOPS = 256;
+
 export class RemoteRoutes {
-  private readonly routes = new Map<ThreadId, RouteEntry | null>();
+  private readonly routes = new Map<ThreadId, RouteEntry>();
+  private readonly knownRemoteThreads = new Set<ThreadId>();
   private readonly pendingStopEntries = new Map<ThreadId, RouteEntry>();
   private readonly confirmedStops = new Map<ThreadId, { readonly ownerRunId: RunId | undefined }>();
   private readonly writers = new Map<
     string,
     { readonly lease: symbol; readonly threadId: ThreadId }
   >();
+  private readonly maxConfirmedStops: number;
   private readonly persistenceWriter: RemoteRoutesPersistenceWriter | undefined;
 
   constructor(options?: RemoteRoutesOptions) {
+    this.maxConfirmedStops = Math.max(
+      1,
+      Math.floor(options?.maxConfirmedStops ?? DEFAULT_MAX_CONFIRMED_STOPS),
+    );
     this.persistenceWriter = options?.persistence
       ? createRemoteRoutesPersistenceWriter(options.persistence, options.onPersistenceError)
       : undefined;
+  }
+
+  private recordConfirmedStop(thread: ThreadId, ownerRunId: RunId | undefined): void {
+    this.confirmedStops.delete(thread);
+    this.confirmedStops.set(thread, { ownerRunId });
+    while (this.confirmedStops.size > this.maxConfirmedStops) {
+      const oldest = this.confirmedStops.keys().next().value;
+      if (oldest === undefined) break;
+      this.confirmedStops.delete(oldest);
+    }
+  }
+
+  get activeRouteCount(): number {
+    return this.routes.size;
   }
 
   flushPersistence(): Promise<void> {
@@ -324,7 +346,7 @@ export class RemoteRoutes {
       const record = this.toPersistedRecord(threadId, entry);
       if (record) records.push(record);
     };
-    for (const [id, active] of this.routes) if (active !== null) consider(id, active);
+    for (const [id, active] of this.routes) consider(id, active);
     for (const [id, pending] of this.pendingStopEntries) consider(id, pending);
     this.persistenceWriter.enqueue(records, released);
   }
@@ -335,7 +357,10 @@ export class RemoteRoutes {
   }
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
-    return entry === undefined ? undefined : entry === null || entry.fenced ? null : entry.proxy;
+    if (entry !== undefined) return entry.fenced ? null : entry.proxy;
+    return this.knownRemoteThreads.has(thread) || this.pendingStopEntries.has(thread)
+      ? null
+      : undefined;
   }
   private fenceEntry(entry: RouteEntry): void {
     if (entry.fenced) return;
@@ -344,10 +369,7 @@ export class RemoteRoutes {
   }
   fenceIfOwned(thread: ThreadId, predicate: (ownerRunId: RunId | undefined) => boolean): boolean {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     if (!entry || !predicate(entry.ownerRunId)) {
       return false;
     }
@@ -355,11 +377,14 @@ export class RemoteRoutes {
     return true;
   }
   hasActiveRoute(thread: ThreadId): boolean {
-    const entry = this.routes.get(thread);
-    return entry !== undefined && entry !== null;
+    return this.routes.has(thread);
   }
   isKnownRemote(thread: ThreadId): boolean {
-    return this.routes.has(thread);
+    return (
+      this.knownRemoteThreads.has(thread) ||
+      this.routes.has(thread) ||
+      this.pendingStopEntries.has(thread)
+    );
   }
   private pruneSettledPendingEntries(): void {
     for (const [thread, pending] of this.pendingStopEntries.entries()) {
@@ -372,7 +397,7 @@ export class RemoteRoutes {
         this.detachStateListener(pending);
         this.pendingStopEntries.delete(thread);
         if (!this.hasActiveRoute(thread)) {
-          this.confirmedStops.set(thread, { ownerRunId: pending.ownerRunId });
+          this.recordConfirmedStop(thread, pending.ownerRunId);
         }
         if (
           pending.binding.access === "write" &&
@@ -386,10 +411,7 @@ export class RemoteRoutes {
   }
   getWriterLockHolder(thread: ThreadId): ThreadId | null {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     if (!entry) return null;
     return this.writers.get(entry.binding.remoteProject)?.threadId ?? null;
   }
@@ -410,10 +432,7 @@ export class RemoteRoutes {
   }
   hasPendingStop(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     return entry !== undefined
       ? Boolean(entry.proxy.hasPendingStopWork?.()) ||
           entry.unconfirmedStop ||
@@ -422,7 +441,7 @@ export class RemoteRoutes {
   }
   retireConfirmedRoute(thread: ThreadId): void {
     const active = this.routes.get(thread);
-    if (active === undefined || active === null) return;
+    if (active === undefined) return;
     if (
       active.stopping !== undefined ||
       active.unconfirmedStop ||
@@ -434,7 +453,8 @@ export class RemoteRoutes {
     this.detachStateListener(active);
     this.fenceEntry(active);
     active.proxy.close();
-    this.routes.set(thread, null);
+    this.knownRemoteThreads.add(thread);
+    this.routes.delete(thread);
     if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
       this.pendingStopEntries.delete(thread);
     }
@@ -447,9 +467,7 @@ export class RemoteRoutes {
     if (active.binding.access === "write") this.persistState(thread);
   }
   markRemote(thread: ThreadId): void {
-    if (!this.routes.has(thread)) {
-      this.routes.set(thread, null);
-    }
+    this.knownRemoteThreads.add(thread);
   }
   private stopRouteEntry(thread: ThreadId, entry: RouteEntry): Promise<RemoteStopResult> {
     this.fenceEntry(entry);
@@ -471,7 +489,7 @@ export class RemoteRoutes {
           const confirmedClean = result.confirmed && !stillPending;
           entry.unconfirmedStop = !confirmedClean;
           if (confirmedClean) {
-            this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
+            this.recordConfirmedStop(thread, entry.ownerRunId);
             if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
               this.pendingStopEntries.delete(thread);
             }
@@ -507,10 +525,7 @@ export class RemoteRoutes {
   }
   async prepareStop(thread: ThreadId): Promise<RemoteStopResult> {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     return entry ? this.stopRouteEntry(thread, entry) : NOOP_STOP_RESULT;
   }
   async prepareStopIfOwned(
@@ -518,10 +533,7 @@ export class RemoteRoutes {
     predicate: (ownerRunId: RunId | undefined) => boolean,
   ): Promise<RemoteOwnedStopResult> {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     if (!entry || !predicate(entry.ownerRunId)) {
       return { ...NOOP_STOP_RESULT, matchedOwner: false };
     }
@@ -537,10 +549,7 @@ export class RemoteRoutes {
   }
   getStopTargetOwnerRunId(thread: ThreadId): RunId | null | undefined {
     this.pruneSettledPendingEntries();
-    const active = this.routes.get(thread);
-    const entry =
-      (active !== undefined && active !== null ? active : undefined) ??
-      this.pendingStopEntries.get(thread);
+    const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     if (!entry) return undefined;
     return entry.ownerRunId ?? null;
   }
@@ -578,7 +587,7 @@ export class RemoteRoutes {
     const target = binding.remoteProject;
     const current = this.routes.get(thread);
     const priorPending = this.pendingStopEntries.get(thread);
-    if (current !== undefined && current !== null) {
+    if (current !== undefined) {
       throw new Error("Remote workspace busy");
     }
     if (
@@ -628,6 +637,7 @@ export class RemoteRoutes {
         if (!entry.released || this.pendingStopEntries.get(thread) === entry) this.persistState();
       });
     }
+    this.knownRemoteThreads.add(thread);
     this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);
     if (binding.access === "write") this.persistState();
@@ -637,7 +647,7 @@ export class RemoteRoutes {
       this.fenceEntry(entry);
       proxy.close();
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
-      if (this.routes.get(thread)?.lease === lease) this.routes.set(thread, null);
+      if (this.routes.get(thread)?.lease === lease) this.routes.delete(thread);
       const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
       if (hasPending || entry.stopping) {
         this.pendingStopEntries.set(thread, entry);
@@ -647,7 +657,7 @@ export class RemoteRoutes {
       // Keep the exclusive writer lock until active/unconfirmed remote work settles cleanly.
       if (!entry.stopping && !hasPending) {
         if (!this.hasActiveRoute(thread)) {
-          this.confirmedStops.set(thread, { ownerRunId: entry.ownerRunId });
+          this.recordConfirmedStop(thread, entry.ownerRunId);
         }
         if (entry.binding.access === "write" && this.writers.get(target)?.lease === lease) {
           this.writers.delete(target);

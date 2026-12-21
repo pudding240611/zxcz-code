@@ -140,6 +140,7 @@ const DEFAULT_STOP_TIMEOUT_MS = 8_000;
 const OBSERVE_BATCH_SIZE = 1;
 const MAX_STOP_TARGETS = 64;
 const MAX_STOP_CONTROL_SESSION_REBUILDS = 2;
+const MAX_TERMINAL_JOBS = 128;
 
 function isValidRemoteJobId(jobId: string): boolean {
   return SAFE_JOB_ID_PATTERN.test(jobId) && !/__WS_/i.test(jobId) && !jobId.includes("\u27e6");
@@ -2392,8 +2393,45 @@ export function createRemoteJobTracker(input: {
   const setJobActive = (id: string, ownerReconcileId?: number) => {
     invalidateInFlightReconcile(ownerReconcileId);
     const epoch = ++currentExecuteEpoch;
+    jobs.delete(id);
     jobs.set(id, "active");
     jobActiveEpoch.set(id, epoch);
+  };
+  const pruneSettledTerminalJobs = () => {
+    const canPruneControlOwnership = inFlightStop === undefined && inFlightReconcile === undefined;
+    let terminalCount = 0;
+    for (const [id, state] of jobs.entries()) {
+      if (state === "terminal" && !contradictedJobIds.has(id)) {
+        terminalCount += 1;
+      }
+    }
+    if (terminalCount > MAX_TERMINAL_JOBS) {
+      for (const [id, state] of jobs.entries()) {
+        if (terminalCount <= MAX_TERMINAL_JOBS) break;
+        if (state === "terminal" && !contradictedJobIds.has(id)) {
+          if (!canPruneControlOwnership && isVerifiedControlJob(id)) continue;
+          jobs.delete(id);
+          jobActiveEpoch.delete(id);
+          ownedJobIds.delete(id);
+          confirmedProjectJobIds.delete(id);
+          terminalCount -= 1;
+        }
+      }
+    }
+    if (canPruneControlOwnership) {
+      for (const id of ownedJobIds) {
+        if (!jobs.has(id) && !contradictedJobIds.has(id)) ownedJobIds.delete(id);
+      }
+      for (const id of confirmedProjectJobIds) {
+        if (!jobs.has(id) && !contradictedJobIds.has(id)) confirmedProjectJobIds.delete(id);
+      }
+    }
+  };
+  const setJobTerminal = (id: string) => {
+    contradictedJobIds.delete(id);
+    jobs.delete(id);
+    jobs.set(id, "terminal");
+    pruneSettledTerminalJobs();
   };
   const markJobContradicted = (id: string, ownerReconcileId?: number) => {
     invalidateInFlightReconcile(ownerReconcileId);
@@ -3388,8 +3426,7 @@ export function createRemoteJobTracker(input: {
           jobs.get(id) !== "active" &&
           (startedAtEpoch === undefined || (jobActiveEpoch.get(id) ?? 0) <= startedAtEpoch)
         ) {
-          contradictedJobIds.delete(id);
-          jobs.set(id, "terminal");
+          setJobTerminal(id);
         }
       } else {
         markUncertainExecute();
@@ -3448,8 +3485,7 @@ export function createRemoteJobTracker(input: {
         ) {
           continue;
         }
-        contradictedJobIds.delete(id);
-        jobs.set(id, "terminal");
+        setJobTerminal(id);
         changed = true;
       }
     }
@@ -3458,17 +3494,25 @@ export function createRemoteJobTracker(input: {
 
   const exportPendingState = (): RemotePendingWorkState => {
     const activeJobIds: string[] = [];
+    const pendingJobIds = new Set<string>(contradictedJobIds);
     for (const [id, state] of jobs.entries()) {
-      if (state === "active") activeJobIds.push(id);
+      if (state === "active") {
+        activeJobIds.push(id);
+        pendingJobIds.add(id);
+      }
     }
+    const pendingOwnedJobIds = Array.from(ownedJobIds).filter((id) => pendingJobIds.has(id));
+    const pendingConfirmedProjectJobIds = Array.from(confirmedProjectJobIds).filter((id) =>
+      pendingJobIds.has(id),
+    );
     const unsettledExecutes = currentInFlightPromises();
     const unsettledMutations = currentInFlightMutations();
     const now = performance.now();
     const exported: RemotePendingWorkState = {
       activeJobIds,
-      ...(ownedJobIds.size > 0 ? { ownedJobIds: Array.from(ownedJobIds) } : {}),
-      ...(confirmedProjectJobIds.size > 0
-        ? { confirmedProjectJobIds: Array.from(confirmedProjectJobIds) }
+      ...(pendingOwnedJobIds.length > 0 ? { ownedJobIds: pendingOwnedJobIds } : {}),
+      ...(pendingConfirmedProjectJobIds.length > 0
+        ? { confirmedProjectJobIds: pendingConfirmedProjectJobIds }
         : {}),
       ...(contradictedJobIds.size > 0
         ? { contradictedJobIds: Array.from(contradictedJobIds) }
@@ -3507,18 +3551,27 @@ export function createRemoteJobTracker(input: {
   const adoptPendingState = (state: RemotePendingWorkState): void => {
     invalidateInFlightReconcile();
     currentExecuteEpoch += 1;
+    const adoptedPendingIds = new Set<string>();
     for (const id of state.activeJobIds) {
       if (isValidRemoteJobId(id) && jobs.get(id) !== "terminal") {
         setJobActive(id);
+        adoptedPendingIds.add(id);
       }
     }
+    for (const contradictedId of state.contradictedJobIds ?? []) {
+      if (isValidRemoteJobId(contradictedId)) {
+        adoptedPendingIds.add(contradictedId);
+      }
+    }
+    const isPendingJob = (id: string) =>
+      adoptedPendingIds.has(id) || jobs.get(id) === "active" || contradictedJobIds.has(id);
     for (const ownedId of state.ownedJobIds ?? []) {
-      if (isValidRemoteJobId(ownedId)) {
+      if (isValidRemoteJobId(ownedId) && isPendingJob(ownedId)) {
         ownedJobIds.add(ownedId);
       }
     }
     for (const confirmedId of state.confirmedProjectJobIds ?? []) {
-      if (isValidRemoteJobId(confirmedId)) {
+      if (isValidRemoteJobId(confirmedId) && isPendingJob(confirmedId)) {
         confirmedProjectJobIds.add(confirmedId);
       }
     }
@@ -3992,8 +4045,7 @@ export function createRemoteJobTracker(input: {
                     evaluatedState === "terminal"
                   ) {
                     if ((jobActiveEpoch.get(jobId) ?? 0) <= observeEpoch) {
-                      contradictedJobIds.delete(jobId);
-                      jobs.set(jobId, "terminal");
+                      setJobTerminal(jobId);
                       confirmedIds.add(jobId);
                       unconfirmedIds.delete(jobId);
                     }
@@ -4076,7 +4128,7 @@ export function createRemoteJobTracker(input: {
                   !stillRunning.has(jobId) &&
                   (jobActiveEpoch.get(jobId) ?? 0) <= recheckEpoch
                 ) {
-                  jobs.set(jobId, "terminal");
+                  setJobTerminal(jobId);
                   confirmedIds.add(jobId);
                   unconfirmedIds.delete(jobId);
                 }
@@ -4570,6 +4622,7 @@ export function createRemoteJobTracker(input: {
       if (!inFlightStop) {
         inFlightStop = executeStop().finally(() => {
           inFlightStop = undefined;
+          pruneSettledTerminalJobs();
           notifyStateChange();
         });
       }
@@ -4586,6 +4639,10 @@ export function createRemoteJobTracker(input: {
       const slot: { readonly id: number; promise?: Promise<RemoteStopResult> } = { id };
       inFlightReconcile = slot;
       const promise = executeStop(true, id).finally(() => {
+        if (inFlightReconcile?.id === id) {
+          inFlightReconcile = undefined;
+        }
+        pruneSettledTerminalJobs();
         notifyStateChange();
       });
       if (inFlightReconcile === slot) {

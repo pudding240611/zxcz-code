@@ -75,6 +75,7 @@ export interface RemoteRoutesPersistence {
 export interface RemoteRoutesOptions {
   readonly persistence?: RemoteRoutesPersistence | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
+  readonly maxConfirmedStops?: number | undefined;
 }
 
 export interface RemoteRoutesPersistenceWriter {

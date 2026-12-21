@@ -1,4 +1,4 @@
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import {
   normalizedBinding,
@@ -1155,5 +1155,182 @@ it("fails closed and redacts irreversibly on outer error envelopes", async () =>
     expect(res.content[0]?.text).not.toMatch(/__WS_/);
   } finally {
     readProxy.close();
+  }
+});
+
+it("bounds finished-thread route entries and confirmed stops while preserving active, pending-stop, and local-fallback markers", async () => {
+  const routes = new RemoteRoutes();
+  const makeStubProxy = (pending = false, confirmStop = true) => ({
+    handle: async () => ({}),
+    close: () => undefined,
+    hasPendingStopWork: () => pending,
+    stopJobs: async () => ({ attempted: true, confirmed: confirmStop, stoppedJobIds: [] }),
+  });
+
+  const activeThread = ThreadId.make("remote-active");
+  const activeProxy = makeStubProxy();
+  const releaseActive = routes.bind(
+    activeThread,
+    { ...binding, remoteProject: "agent:seattle:repo-active" },
+    activeProxy,
+    RunId.make("run-active"),
+  );
+
+  const pendingThread = ThreadId.make("remote-pending");
+  const releasePending = routes.bind(
+    pendingThread,
+    { ...binding, remoteProject: "agent:seattle:repo-pending" },
+    makeStubProxy(true, false),
+    RunId.make("run-pending"),
+  );
+  releasePending();
+  expect((await routes.prepareStop(pendingThread)).confirmed).toBe(false);
+
+  const finishedThreads = Array.from({ length: 300 }, (_, i) => ThreadId.make(`remote-fin-${i}`));
+  for (let i = 0; i < finishedThreads.length; i += 1) {
+    routes.bind(finishedThreads[i]!, binding, makeStubProxy(), RunId.make(`run-fin-${i}`))();
+  }
+
+  expect(routes.activeRouteCount).toBe(1);
+  expect(routes.hasActiveRoute(activeThread)).toBe(true);
+  expect(routes.get(activeThread)).toBe(activeProxy);
+  expect(routes.hasPendingStop(pendingThread)).toBe(true);
+  expect(routes.hasUnconfirmedStop(pendingThread)).toBe(true);
+
+  const retainedConfirmed = finishedThreads.filter((tid) => routes.hasConfirmedStop(tid));
+  expect(retainedConfirmed.length).toBeLessThanOrEqual(256);
+  expect(routes.hasConfirmedStop(finishedThreads[0]!)).toBe(false);
+  expect(routes.hasConfirmedStop(finishedThreads.at(-1)!)).toBe(true);
+
+  // Local-fallback block survives route collection and confirmed-stop eviction for every finished thread.
+  for (const tid of finishedThreads) {
+    expect(routes.isKnownRemote(tid)).toBe(true);
+    expect(routes.get(tid)).toBeNull();
+  }
+  const nativeThread = ThreadId.make("native-unknown");
+  expect(routes.isKnownRemote(nativeThread)).toBe(false);
+  expect(routes.get(nativeThread)).toBeUndefined();
+
+  releaseActive();
+  expect(routes.activeRouteCount).toBe(0);
+  expect(routes.isKnownRemote(activeThread)).toBe(true);
+  expect(routes.get(activeThread)).toBeNull();
+});
+
+it("collects terminal jobs from ownedJobIds pending state without dropping active or contradicted jobs", async () => {
+  let jobSeq = 0;
+  const activeId = "wc_job_active_101";
+  const stopped = new Set<string>();
+  const rpc = (id: number | undefined, result: unknown) =>
+    Response.json({ jsonrpc: "2.0", id, result });
+  const textResult = (text: string) => ({ content: [{ type: "text", text }] });
+  const tools = [
+    {
+      name: "list_project_files",
+      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+    },
+    {
+      name: "run_shell",
+      inputSchema: {
+        type: "object",
+        properties: { project: { type: "string" }, command: { type: "string" } },
+      },
+    },
+    {
+      name: "observe_jobs",
+      inputSchema: { type: "object", properties: { items: { type: "array" } } },
+    },
+    {
+      name: "stop_job",
+      inputSchema: {
+        type: "object",
+        properties: { project: { type: "string" }, job_id: { type: "string" } },
+      },
+    },
+  ];
+  const proxy = await connectWorkspace(binding, "test-token", async (_input, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: {
+        name?: string;
+        arguments?: {
+          command?: string;
+          job_id?: string;
+          items?: ReadonlyArray<{ job_id?: string }>;
+        };
+      };
+    };
+    if (req.method === "initialize") return rpc(req.id, { capabilities: {} });
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") return rpc(req.id, { tools });
+    if (req.params?.name === "run_shell") {
+      const cmd = req.params.arguments?.command ?? "";
+      if (cmd === "stay-active") {
+        return rpc(req.id, textResult(JSON.stringify({ job_id: activeId, status: "running" })));
+      }
+      const id = `wc_job_done_${++jobSeq}`;
+      const status = cmd === "start-then-finish" ? "running" : "completed";
+      return rpc(req.id, textResult(JSON.stringify({ job_id: id, status })));
+    }
+    if (req.params?.name === "observe_jobs") {
+      const jobs = (req.params.arguments?.items ?? []).map((item) => ({
+        job_id: item.job_id,
+        status: item.job_id === activeId && !stopped.has(activeId) ? "running" : "completed",
+      }));
+      return rpc(req.id, textResult(JSON.stringify({ jobs })));
+    }
+    if (req.params?.name === "stop_job") {
+      if (req.params.arguments?.job_id) stopped.add(req.params.arguments.job_id);
+      return rpc(req.id, textResult("stop_effect: requested"));
+    }
+    return rpc(req.id, textResult("ok"));
+  });
+
+  try {
+    for (let i = 0; i < 50; i += 1) {
+      await proxy.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "immediate-done" } },
+      });
+    }
+    for (let i = 0; i < 50; i += 1) {
+      await proxy.handle({
+        method: "tools/call",
+        params: { name: "run_shell", arguments: { command: "start-then-finish" } },
+      });
+      await proxy.handle({
+        method: "tools/call",
+        params: {
+          name: "observe_jobs",
+          arguments: { items: [{ job_id: `wc_job_done_${51 + i}` }] },
+        },
+      });
+    }
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "stay-active" } },
+    });
+
+    const pending = proxy.exportPendingState();
+    expect(pending.activeJobIds).toEqual([activeId]);
+    expect(pending.ownedJobIds).toEqual([activeId]);
+
+    proxy.adoptPendingState({
+      activeJobIds: [],
+      ownedJobIds: ["wc_job_stale_settled", "wc_job_contra_keep"],
+      contradictedJobIds: ["wc_job_contra_keep"],
+      uncertainExecute: false,
+    });
+    expect(proxy.exportPendingState().ownedJobIds).toEqual([activeId, "wc_job_contra_keep"]);
+    expect(proxy.exportPendingState().contradictedJobIds).toEqual(["wc_job_contra_keep"]);
+
+    const stopResult = await proxy.stopJobs();
+    expect(stopResult.confirmed).toBe(true);
+    expect(stopResult.stoppedJobIds).toEqual([activeId, "wc_job_contra_keep"]);
+    expect(proxy.exportPendingState().activeJobIds).toEqual([]);
+    expect(proxy.exportPendingState().ownedJobIds).toBeUndefined();
+  } finally {
+    proxy.close();
   }
 });
