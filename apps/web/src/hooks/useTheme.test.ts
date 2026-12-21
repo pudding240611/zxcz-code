@@ -7,10 +7,10 @@ vi.mock(import("../state/server"), async () => {
 vi.mock(import("../themeBackground"), () => ({ applyThemeBackground: vi.fn() }) as never);
 vi.mock(import("../themeCss"), () => ({ applyThemeCss: vi.fn() }) as never);
 
-const STORAGE_KEY = "t3code:theme";
-const MODE_KEY = "t3code:theme-appearance-mode";
-const LEGACY_KEY = "t3code:theme-follow-system";
-const HALVES_KEY = "t3code:theme-halves:v1";
+const STORAGE_KEY = "zxcz:theme";
+const MODE_KEY = "zxcz:theme-appearance-mode";
+const LEGACY_KEY = "zxcz:theme-follow-system";
+const HALVES_KEY = "zxcz:theme-halves:v1";
 
 function setup(
   options: {
@@ -68,6 +68,7 @@ function setup(
     frames,
     errorLog,
     setDesktopTheme,
+    storage,
     [Symbol.dispose]() {
       vi.unstubAllGlobals();
       errorLog.mockRestore();
@@ -155,5 +156,29 @@ describe("theme startup reads", () => {
     await import("./useTheme");
 
     expect(browser.frames).toHaveLength(0);
+  });
+
+  it("migrates old-only t3code:* theme keys in place on startup", async () => {
+    using browser = setup({
+      storage: {
+        "t3code:theme": "grove",
+        "t3code:theme-appearance-mode": "dark",
+        "t3code:theme-halves:v1": '{"dark":"ember"}',
+      },
+    });
+    const { getThemeSnapshot } = await import("./useTheme");
+
+    expect(getThemeSnapshot()).toMatchObject({
+      theme: "grove",
+      appearanceMode: "dark",
+      resolvedTheme: "dark",
+      themeHalves: { dark: "ember" },
+    });
+    expect(browser.storage.get(STORAGE_KEY)).toBe("grove");
+    expect(browser.storage.get(MODE_KEY)).toBe("dark");
+    expect(browser.storage.get(HALVES_KEY)).toBe('{"dark":"ember"}');
+    expect(browser.storage.has("t3code:theme")).toBe(false);
+    expect(browser.storage.has("t3code:theme-appearance-mode")).toBe(false);
+    expect(browser.storage.has("t3code:theme-halves:v1")).toBe(false);
   });
 });

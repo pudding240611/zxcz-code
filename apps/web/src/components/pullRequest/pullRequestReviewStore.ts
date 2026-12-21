@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "../../lib/storage";
+import { createMigratedZustandStorage } from "../../lib/zxczStorage";
 import { randomUUID } from "../../lib/utils";
 
 export type PendingReviewComment = PullRequestReviewCommentDraft & { readonly id: string };
@@ -97,10 +97,8 @@ export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
         }),
     }),
     {
-      name: "t3code:pull-request-review-drafts:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof localStorage !== "undefined" ? localStorage : undefined),
-      ),
+      name: "zxcz:pull-request-review-drafts:v1",
+      storage: createJSONStorage(() => createMigratedZustandStorage()),
       partialize: ({ drafts, summaries }) => ({ drafts, summaries }),
       merge: (persisted, current) => ({ ...current, ...restoreReviewDrafts(persisted) }),
     },

@@ -4,6 +4,12 @@ import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
 import {
+  matchesStorageKey,
+  readMigratedStorageValue,
+  removeMigratedStorageValue,
+  writeMigratedStorageValue,
+} from "../lib/zxczStorage";
+import {
   applyThemePalette,
   CUSTOM_THEMES_STORAGE_KEY,
   invalidateCustomThemes,
@@ -38,7 +44,8 @@ type ThemeSnapshot = {
 
 type DesktopThemeBridge = Pick<DesktopBridge, "setTheme">;
 
-const STORAGE_KEY = "t3code:theme";
+export const THEME_STORAGE_KEY = "zxcz:theme";
+const STORAGE_KEY = THEME_STORAGE_KEY;
 const MEDIA_QUERY = "(prefers-color-scheme: dark)";
 const DEFAULT_THEME_SNAPSHOT: ThemeSnapshot = {
   theme: "system",
@@ -62,7 +69,9 @@ export function readThemeHalvesRaw(): { light?: string; dark?: string } {
 function readStoredThemeHalves(onReadFailure?: () => void): ThemeHalves | null {
   if (typeof window === "undefined") return null;
   try {
-    return parseThemeHalves(window.localStorage.getItem(THEME_HALVES_STORAGE_KEY));
+    return parseThemeHalves(
+      readMigratedStorageValue(window.localStorage, THEME_HALVES_STORAGE_KEY),
+    );
   } catch {
     onReadFailure?.();
     return null;
@@ -73,7 +82,7 @@ function readStoredThemeHalves(onReadFailure?: () => void): ThemeHalves | null {
 function readStoredThemeHalvesRaw(): { light?: string; dark?: string } {
   try {
     const value: unknown = JSON.parse(
-      window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null",
+      readMigratedStorageValue(window.localStorage, THEME_HALVES_STORAGE_KEY) ?? "null",
     );
     if (value === null || typeof value !== "object") return {};
     const halves: { light?: string; dark?: string } = {};
@@ -148,7 +157,7 @@ function readStoredFollowSystem(theme: Theme, onReadFailure?: () => void): boole
   if (typeof window === "undefined") return theme === "system";
 
   try {
-    const raw = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
+    const raw = readMigratedStorageValue(window.localStorage, THEME_FOLLOW_SYSTEM_STORAGE_KEY);
     if (raw === "true") return true;
     if (raw === "false") return false;
   } catch {
@@ -168,7 +177,7 @@ export function readAppearanceModePreference(
 ): ThemePreferenceMode {
   if (typeof window !== "undefined") {
     try {
-      const raw = window.localStorage.getItem(THEME_APPEARANCE_MODE_STORAGE_KEY);
+      const raw = readMigratedStorageValue(window.localStorage, THEME_APPEARANCE_MODE_STORAGE_KEY);
       if (isThemePreferenceMode(raw)) return raw;
     } catch {
       onReadFailure?.();
@@ -182,7 +191,11 @@ export function readAppearanceModePreference(
 function writeAppearanceModePreference(appearanceMode: ThemePreferenceMode): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(THEME_APPEARANCE_MODE_STORAGE_KEY, appearanceMode);
+    writeMigratedStorageValue(
+      window.localStorage,
+      THEME_APPEARANCE_MODE_STORAGE_KEY,
+      appearanceMode,
+    );
   } catch (cause) {
     throw new ThemeStorageError({
       operation: "write",
@@ -196,7 +209,7 @@ export function readThemePreference(): Theme {
   if (typeof window === "undefined") return DEFAULT_THEME_SNAPSHOT.theme;
   let raw: string | null;
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY);
+    raw = readMigratedStorageValue(window.localStorage, STORAGE_KEY);
   } catch (cause) {
     throw new ThemeStorageError({
       operation: "read",
@@ -213,7 +226,7 @@ export function readThemePreference(): Theme {
 function writeThemePreference(theme: Theme): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, theme);
+    writeMigratedStorageValue(window.localStorage, STORAGE_KEY, theme);
     themeStorageReadFailure = null;
   } catch (cause) {
     throw new ThemeStorageError({
@@ -493,17 +506,20 @@ function handleSystemAppearanceChange() {
 }
 
 function handleStorageChange(e: StorageEvent) {
-  if (e.key === STORAGE_KEY) {
+  if (matchesStorageKey(e.key, STORAGE_KEY)) {
     themeStorageReadFailure = null;
     applyTheme(getStored(), { suppressTransitions: true });
     emitChange();
-  } else if (e.key === THEME_FOLLOW_SYSTEM_STORAGE_KEY) {
+  } else if (matchesStorageKey(e.key, THEME_FOLLOW_SYSTEM_STORAGE_KEY)) {
     applyTheme(getStored(), { suppressTransitions: true });
     emitChange();
-  } else if (e.key === THEME_APPEARANCE_MODE_STORAGE_KEY || e.key === THEME_HALVES_STORAGE_KEY) {
+  } else if (
+    matchesStorageKey(e.key, THEME_APPEARANCE_MODE_STORAGE_KEY) ||
+    matchesStorageKey(e.key, THEME_HALVES_STORAGE_KEY)
+  ) {
     applyTheme(getStored(), { suppressTransitions: true });
     emitChange();
-  } else if (e.key === CUSTOM_THEMES_STORAGE_KEY || e.key === null) {
+  } else if (e.key === null || matchesStorageKey(e.key, CUSTOM_THEMES_STORAGE_KEY)) {
     if (e.key === null) themeStorageReadFailure = null;
     invalidateCustomThemes();
     lastAppliedTheme = null;
@@ -572,14 +588,21 @@ export function setTheme(next: Theme): boolean {
     // Save the current mode first; inferring it from the new theme can switch dark to light.
     pipe(getStored(), readAppearanceModePreference, writeAppearanceModePreference);
     // A whole theme replaces the mix; retain it to restore on a failed preference write.
-    const previousHalvesRaw = window.localStorage.getItem(THEME_HALVES_STORAGE_KEY);
-    window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
+    const previousHalvesRaw = readMigratedStorageValue(
+      window.localStorage,
+      THEME_HALVES_STORAGE_KEY,
+    );
+    removeMigratedStorageValue(window.localStorage, THEME_HALVES_STORAGE_KEY);
     try {
       writeThemePreference(next);
     } catch (cause) {
       if (previousHalvesRaw !== null) {
         try {
-          window.localStorage.setItem(THEME_HALVES_STORAGE_KEY, previousHalvesRaw);
+          writeMigratedStorageValue(
+            window.localStorage,
+            THEME_HALVES_STORAGE_KEY,
+            previousHalvesRaw,
+          );
         } catch {}
       }
       throw cause;
@@ -639,9 +662,13 @@ function setThemeHalf(appearance: ThemeAppearance, themeId: string | null): bool
     if (themeId === null) delete next[appearance];
     else next[appearance] = themeId;
     if (next.light === undefined && next.dark === undefined) {
-      window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
+      removeMigratedStorageValue(window.localStorage, THEME_HALVES_STORAGE_KEY);
     } else {
-      window.localStorage.setItem(THEME_HALVES_STORAGE_KEY, JSON.stringify(next));
+      writeMigratedStorageValue(
+        window.localStorage,
+        THEME_HALVES_STORAGE_KEY,
+        JSON.stringify(next),
+      );
     }
   } catch (cause) {
     const error = new ThemeStorageError({
@@ -664,7 +691,7 @@ function setThemeHalf(appearance: ThemeAppearance, themeId: string | null): bool
 function clearThemeHalves(): boolean {
   if (typeof window === "undefined") return false;
   try {
-    window.localStorage.removeItem(THEME_HALVES_STORAGE_KEY);
+    removeMigratedStorageValue(window.localStorage, THEME_HALVES_STORAGE_KEY);
   } catch (cause) {
     const error = new ThemeStorageError({
       operation: "write",

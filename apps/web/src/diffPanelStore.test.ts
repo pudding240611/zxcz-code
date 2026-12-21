@@ -1,7 +1,9 @@
 import { EnvironmentId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { createMemoryStorage } from "./lib/storage";
 
 import {
   resolveToolCallDiffTarget,
@@ -133,5 +135,32 @@ describe("diffPanelStore", () => {
     store.selectTurnRepository(ref, RunId.make("run-2"), "/work/api");
     store.selectTurnRepository(ref, RunId.make("run-2"), null);
     expect(selection()).not.toHaveProperty("repository");
+  });
+
+  it("migrates old-only t3code:diff-panel-state:v1 in place on hydration", async () => {
+    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+    const storage = createMemoryStorage();
+    const legacyPayload = JSON.stringify({
+      version: 2,
+      state: {
+        byThreadKey: { [scopedThreadKey(ref)]: { kind: "branch", baseRef: "main" } },
+        branchBaseRefByThreadKey: { [scopedThreadKey(ref)]: "main" },
+      },
+    });
+    storage.setItem("t3code:diff-panel-state:v1", legacyPayload);
+    vi.stubGlobal("window", { localStorage: storage });
+    vi.resetModules();
+    try {
+      const migrated = await import("./diffPanelStore");
+      expect(migrated.useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+        kind: "branch",
+        baseRef: "main",
+      });
+      expect(storage.getItem("zxcz:diff-panel-state:v1")).toBe(legacyPayload);
+      expect(storage.getItem("t3code:diff-panel-state:v1")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 });

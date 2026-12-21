@@ -2,7 +2,7 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "./lib/storage";
+import { createMigratedZustandStorage } from "./lib/zxczStorage";
 
 interface WorktreeRepositoryChoiceStore {
   /** Per project, the repositories last chosen for a new worktree thread. */
@@ -37,10 +37,8 @@ const useWorktreeRepositoryChoiceStore = create<WorktreeRepositoryChoiceStore>()
         })),
     }),
     {
-      name: "t3code:worktree-repository-choices:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
+      name: "zxcz:worktree-repository-choices:v1",
+      storage: createJSONStorage(() => createMigratedZustandStorage()),
     },
   ),
 );

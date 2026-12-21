@@ -14,11 +14,31 @@
       (() => {
         const LIGHT_BACKGROUND = "#ffffff";
         const DARK_BACKGROUND = "#000000";
-        const CUSTOM_THEMES_STORAGE_KEY = "t3code:themes:v1";
-        const ENVIRONMENT_THEMES_STORAGE_KEY = "t3code:environment-themes:v1";
-        const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "t3code:theme-follow-system";
-        const THEME_APPEARANCE_MODE_STORAGE_KEY = "t3code:theme-appearance-mode";
-        const THEME_HALVES_STORAGE_KEY = "t3code:theme-halves:v1";
+        const CUSTOM_THEMES_STORAGE_KEY = "zxcz:themes:v1";
+        const ENVIRONMENT_THEMES_STORAGE_KEY = "zxcz:environment-themes:v1";
+        const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "zxcz:theme-follow-system";
+        const THEME_APPEARANCE_MODE_STORAGE_KEY = "zxcz:theme-appearance-mode";
+        const THEME_HALVES_STORAGE_KEY = "zxcz:theme-halves:v1";
+        const THEME_STORAGE_KEY = "zxcz:theme";
+        const readStorageValue = (newKey) => {
+          const current = window.localStorage.getItem(newKey);
+          if (current !== null) return current;
+          if (!newKey.startsWith("zxcz:")) return null;
+          const legacyKey = `t3code:${newKey.slice(5)}`;
+          const legacy = window.localStorage.getItem(legacyKey);
+          if (legacy === null) return null;
+          if (typeof window.localStorage.setItem === "function") {
+            try {
+              window.localStorage.setItem(newKey, legacy);
+              if (typeof window.localStorage.removeItem === "function") {
+                try {
+                  window.localStorage.removeItem(legacyKey);
+                } catch {}
+              }
+            } catch {}
+          }
+          return legacy;
+        };
         const SPLASH_COLORS = {
           light: {
             background: "#ffffff",
@@ -200,7 +220,7 @@
         };
         const findStoredTheme = (storageKey, themeId) => {
           try {
-            const parsed = JSON.parse(window.localStorage.getItem(storageKey) ?? "null");
+            const parsed = JSON.parse(readStorageValue(storageKey) ?? "null");
             if (!Array.isArray(parsed)) return null;
             return (
               parsed.find((value) => isStoredCustomTheme(value) && value.id === themeId) ?? null
@@ -219,7 +239,7 @@
         };
 
         try {
-          const storedTheme = window.localStorage.getItem("t3code:theme");
+          const storedTheme = readStorageValue(THEME_STORAGE_KEY);
           const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
           const LEGACY_THEME_IDS = {
             "t3-chat-dark": "t3-chat",
@@ -250,10 +270,8 @@
           const isThemed = isKnownTheme && themeModes !== null;
           const baseAppearance = customTheme ? customTheme.appearance : "light";
           const systemMode = prefersDark ? "dark" : "light";
-          const storedAppearanceMode = window.localStorage.getItem(
-            THEME_APPEARANCE_MODE_STORAGE_KEY,
-          );
-          const storedFollowSystem = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
+          const storedAppearanceMode = readStorageValue(THEME_APPEARANCE_MODE_STORAGE_KEY);
+          const storedFollowSystem = readStorageValue(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
           const preferenceMode =
             theme === "light" || theme === "dark" ? theme : (legacyMode ?? baseAppearance);
           const appearanceMode = isThemePreferenceMode(storedAppearanceMode)
@@ -272,9 +290,7 @@
           let halfThemeId = null;
           let halfCustomTheme = null;
           try {
-            const halvesRaw = JSON.parse(
-              window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null",
-            );
+            const halvesRaw = JSON.parse(readStorageValue(THEME_HALVES_STORAGE_KEY) ?? "null");
             const candidate = isRecord(halvesRaw) ? halvesRaw[wantedMode] : null;
             if (typeof candidate === "string") {
               const halfId = LEGACY_THEME_IDS[candidate] ?? candidate;
