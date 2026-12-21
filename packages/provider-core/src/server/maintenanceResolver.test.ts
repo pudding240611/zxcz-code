@@ -2962,6 +2962,52 @@ it.layer(
     }),
   );
 
+  it.effect("keeps unrelated version-like directory names distinct in commandPath", () =>
+    Effect.gen(function* () {
+      const tempDir = yield* makeTempDir("t3-command-path-masking");
+      const channelA = NodePath.join(tempDir, "codex-channel-1.2", "bin", "package-tool");
+      const channelB = NodePath.join(tempDir, "codex-channel-3.4", "bin", "package-tool");
+      const releaseA = NodePath.join(
+        tempDir,
+        "releases",
+        "rust-v0.162.1-x86_64-unknown-linux-musl",
+        "bin",
+        "package-tool",
+      );
+      const releaseB = NodePath.join(
+        tempDir,
+        "releases",
+        "rust-v0.163.0-x86_64-unknown-linux-musl",
+        "bin",
+        "package-tool",
+      );
+      for (const binaryPath of [channelA, channelB, releaseA, releaseB]) {
+        writeExecutable(binaryPath);
+      }
+
+      const resolvePath = (binaryPath: string) =>
+        resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
+          binaryPath,
+          env: { PATH: "" },
+        }).pipe(
+          Effect.map((capabilities) => capabilities.commandPath),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
+
+      const channelAPath = yield* resolvePath(channelA);
+      const channelBPath = yield* resolvePath(channelB);
+      expect(channelAPath).toContain("/codex-channel-1.2/bin/package-tool");
+      expect(channelBPath).toContain("/codex-channel-3.4/bin/package-tool");
+      expect(channelAPath).not.toBe(channelBPath);
+
+      const releaseAPath = yield* resolvePath(releaseA);
+      const releaseBPath = yield* resolvePath(releaseB);
+      expect(releaseAPath).toContain("/releases/*/bin/package-tool");
+      expect(releaseBPath).toBe(releaseAPath);
+    }),
+  );
+
   it.effect("starts a fresh read instead of joining the resolution already running", () =>
     Effect.gen(function* () {
       const releaseStale = yield* Deferred.make<void>();

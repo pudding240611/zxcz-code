@@ -19,6 +19,7 @@ const MISSING_CLI_ID = ProviderInstanceId.make("codexMissing");
 const OTHER_BUN_ID = ProviderInstanceId.make("codexOtherBun");
 const UNRELATED_ID = ProviderInstanceId.make("claudeAgent");
 const NO_UPDATER_ID = ProviderInstanceId.make("codexNoUpdater");
+const MANAGED_LOCAL_ID = ProviderInstanceId.make("codexManagedLocal");
 const CODEX = ProviderDriverKind.make("codex");
 const CODEX_PACKAGE = "@openai/codex";
 
@@ -113,6 +114,17 @@ it.effect("waits while another server on the machine replaces the installation i
           commandPath: "/opt/a/.bun/bin/codex",
         }),
       ],
+      // A managed-local instance reports installPath with update: null.
+      [
+        MANAGED_LOCAL_ID,
+        ProviderInstallationGate.launchedInstallation({
+          ...makeManualOnlyProviderMaintenanceCapabilities({
+            provider: CODEX,
+            packageName: null,
+          }),
+          installPath: "/opt/a/.bun/bin/codex",
+        }),
+      ],
     ]);
     yield* thisServer.setInstallationResolver((instanceId) =>
       Effect.succeed(launched.get(instanceId) ?? null),
@@ -139,7 +151,10 @@ it.effect("waits while another server on the machine replaces the installation i
           Effect.sync(() => log.push(instanceId)),
         )
         .pipe(Effect.forkScoped({ startImmediately: true }));
-    const waiting = yield* Effect.forEach([INSTANCE_ID, MISSING_CLI_ID, NO_UPDATER_ID], launch);
+    const waiting = yield* Effect.forEach(
+      [INSTANCE_ID, MISSING_CLI_ID, NO_UPDATER_ID, MANAGED_LOCAL_ID],
+      launch,
+    );
     const unaffected = yield* Effect.forEach([OTHER_BUN_ID, UNRELATED_ID], launch);
     yield* Fiber.joinAll(unaffected);
     yield* TestClock.adjust("1 second");
@@ -150,6 +165,11 @@ it.effect("waits while another server on the machine replaces the installation i
     yield* TestClock.adjust("1 second");
     yield* Fiber.joinAll(waiting);
     assert.strictEqual(log[2], "install finished");
-    assert.sameMembers(log.slice(3), [INSTANCE_ID, MISSING_CLI_ID, NO_UPDATER_ID]);
+    assert.sameMembers(log.slice(3), [
+      INSTANCE_ID,
+      MISSING_CLI_ID,
+      NO_UPDATER_ID,
+      MANAGED_LOCAL_ID,
+    ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

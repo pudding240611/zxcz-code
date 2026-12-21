@@ -1450,6 +1450,59 @@ it.effect("an update waiting on background work closes the runtime at the next i
   }).pipe(Effect.provide(ProviderInstallationGate.layer)),
 );
 
+it.effect(
+  "an update proceeds after the close timeout when a session finalizer never completes",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-update-wedged-finalizer");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const updated = yield* Deferred.make<void>();
+        const update = yield* gate
+          .update([modelSelection.instanceId], Deferred.succeed(updated, undefined))
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust("29 seconds");
+        assert.isFalse(yield* Deferred.isDone(updated));
+
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(update);
+        assert.isTrue(yield* Deferred.isDone(updated));
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+
+        // The timed-out session is pruned from the gate so a follow-up update does not block.
+        yield* gate.update([modelSelection.instanceId], Effect.void);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            hangSessionScopeClose: true,
+            installationGateLayer: Layer.succeed(
+              ProviderInstallationGate.ProviderInstallationGate,
+              gate,
+            ),
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(ProviderInstallationGate.layer)),
+);
+
 it.effect("ProviderSessionManagerV2 opens a duplicate session only once", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

@@ -348,6 +348,7 @@ interface LiveSessionEntry {
   >;
   readonly requestEventPermit: Semaphore.Semaphore;
   readonly scope: Scope.Closeable;
+  readonly closed: Deferred.Deferred<void>;
   /** Increases with every open, so a late release can tell a replacement took its session id. */
   readonly openGeneration: number;
   readonly idleGeneration: number;
@@ -1632,6 +1633,7 @@ export const layerWithOptions = (
       const closeScopeWithin = Effect.fn("ProviderSessionManager.closeScopeWithin")(function* (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
+        closed?: Deferred.Deferred<void>,
       ) {
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
           Effect.exit,
@@ -1645,6 +1647,9 @@ export const layerWithOptions = (
             ...annotations,
             timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
           });
+          if (closed !== undefined) {
+            yield* Deferred.done(closed, Exit.void);
+          }
           yield* Fiber.join(closeFiber).pipe(
             Effect.flatMap((exit) =>
               Exit.isFailure(exit)
@@ -1717,10 +1722,14 @@ export const layerWithOptions = (
                       input.detachedThreadId,
                     );
                   }
-                  const closeExit = yield* closeScopeWithin(entry.scope, {
-                    providerSessionId: input.providerSessionId,
-                    reason: input.reason,
-                  });
+                  const closeExit = yield* closeScopeWithin(
+                    entry.scope,
+                    {
+                      providerSessionId: input.providerSessionId,
+                      reason: input.reason,
+                    },
+                    entry.closed,
+                  );
                   const records = {
                     entry,
                     reason: input.reason,
@@ -3689,10 +3698,14 @@ export const layerWithOptions = (
                           : Effect.void,
                       ),
                       Effect.ensuring(
-                        closeScopeWithin(sessionScope, {
-                          providerSessionId: input.providerSessionId,
-                          reason: "open_failed",
-                        }),
+                        closeScopeWithin(
+                          sessionScope,
+                          {
+                            providerSessionId: input.providerSessionId,
+                            reason: "open_failed",
+                          },
+                          sessionClosed,
+                        ),
                       ),
                     ),
                   ),
@@ -3730,6 +3743,7 @@ export const layerWithOptions = (
                 eventSubscribers,
                 requestEventPermit: yield* Semaphore.make(1),
                 scope: sessionScope,
+                closed: sessionClosed,
                 openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
                 idleGeneration: 0,
                 requestIdleRelease,

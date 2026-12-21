@@ -93,8 +93,10 @@ export const launchedInstallation = (
   if (capabilities.commandPath !== undefined) {
     return installation(capabilities, capabilities.commandPath);
   }
-  const found = capabilities.update !== null || capabilities.installPath !== undefined;
-  return found ? installingIdentity(capabilities) : installation(capabilities, null);
+  if (capabilities.update !== null) {
+    return installingIdentity(capabilities);
+  }
+  return installation(capabilities, capabilities.installPath ?? null);
 };
 
 export const make = (marker: InstallingMarker) => {
@@ -161,10 +163,15 @@ export const make = (marker: InstallingMarker) => {
     // No launch can register another session while all rooms are held. Wake every idle
     // check before waiting, so a busy session doesn't delay teardown of its siblings.
     const drainSessions = Effect.gen(function* () {
-      const sessions = instanceGates.flatMap((gate) => [...gate.sessions]);
-      for (const session of sessions)
+      const sessions = instanceGates.flatMap((gate) =>
+        [...gate.sessions].map((session) => [gate, session] as const),
+      );
+      for (const [, session] of sessions)
         yield* Deferred.succeed(session.requestIdleRelease, undefined);
-      for (const session of sessions) yield* Deferred.await(session.closed);
+      for (const [gate, session] of sessions) {
+        yield* Deferred.await(session.closed);
+        gate.sessions.delete(session);
+      }
     });
     const drained = instanceGates.reduceRight(
       (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),

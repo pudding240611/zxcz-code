@@ -1368,10 +1368,31 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
   };
 });
 
+const PURE_VERSION_SEGMENT = /^v?\d+(?:\.\d+)+(?:[-+_][0-9a-z.-]+)?$/i;
+
+const isVersionFolderSegment = (
+  segment: string,
+  index: number,
+  segments: ReadonlyArray<string>,
+): boolean => {
+  if (PURE_VERSION_SEGMENT.test(segment)) return true;
+  if (!/\d+\.\d+/.test(segment)) return false;
+  const parent = segments[index - 1];
+  const grandparent = segments[index - 2];
+  return (
+    parent === "versions" ||
+    parent === "releases" ||
+    grandparent === "cellar" ||
+    grandparent === "caskroom"
+  );
+};
+
 const maskVersionFolders = (commandPath: string) =>
   commandPath
     .split("/")
-    .map((segment) => (/\d+\.\d+/.test(segment) ? "*" : segment))
+    .map((segment, index, segments) =>
+      isVersionFolderSegment(segment, index, segments) ? "*" : segment,
+    )
     .join("/");
 
 /**
@@ -1390,6 +1411,53 @@ const installationName = Effect.fn("installationName")(function* (
     ? commandPath
     : maskVersionFolders(commandPath);
 });
+
+/** Canonical installation name for a local CLI path without probing updaters. */
+export const resolveProviderCommandPath = Effect.fn("resolveProviderCommandPath")(
+  function* (options: {
+    readonly binaryPath?: string | null;
+    readonly packageName?: string | null;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly provider?: ProviderDriverKind;
+    readonly miseTool?: string;
+  }) {
+    const binaryPath = nonEmptyString(options.binaryPath);
+    if (!binaryPath) return undefined;
+    const env =
+      options.env ??
+      scrubProviderHostEnvironment(options.provider ?? "", yield* HostProcess.Environment);
+    const resolvedCommandPath = yield* resolveCommandPath(binaryPath, { env });
+    if (!resolvedCommandPath) return undefined;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const realCommandPath = yield* fileSystem
+      .realPath(resolvedCommandPath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!realCommandPath) return undefined;
+    if (options.miseTool && isMiseExecutablePath(realCommandPath)) {
+      const commandName = normalizeCommandPath(resolvedCommandPath)
+        .split("/")
+        .at(-1)
+        ?.replace(/\.(?:exe|cmd|bat|ps1)$/, "");
+      if (commandName === options.miseTool) {
+        const misePath = (yield* resolveCommandPath("mise", { env })) ?? realCommandPath;
+        const which = nonEmptyString(yield* runProbe(misePath, ["which", options.miseTool], env));
+        if (which) {
+          const resolvedMiseBinary = yield* fileSystem
+            .realPath(which)
+            .pipe(Effect.orElseSucceed(() => which));
+          return maskVersionFolders(normalizeCommandPath(resolvedMiseBinary));
+        }
+      }
+    }
+    return yield* installationName(options.packageName ?? null, {
+      binaryPath,
+      resolvedCommandPath,
+      realCommandPath,
+      env,
+      platform: yield* HostProcess.Platform,
+    });
+  },
+);
 
 export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
   "resolveProviderMaintenanceCapabilitiesEffect",
