@@ -24,12 +24,36 @@ struct AttachmentImportResult: Equatable, Sendable {
 }
 
 struct PendingImageAttachment: Identifiable, Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case image
+        case file
+    }
+
     static let maxBytes = 10 * 1024 * 1024
+    static let maxFileBytes = 50 * 1024 * 1024
+    static let imageCompressionThresholdBytes = 4 * 1024 * 1024
 
     let id: String
     let name: String
     let mimeType: String
     let data: Data
+    let kind: Kind
+
+    init(
+        id: String,
+        name: String,
+        mimeType: String,
+        data: Data,
+        kind: Kind = .image
+    ) {
+        self.id = id
+        self.name = name
+        self.mimeType = mimeType
+        self.data = data
+        self.kind = kind
+    }
+
+    var isImage: Bool { kind == .image }
 
     var sizeBytes: Int { data.count }
 
@@ -48,6 +72,28 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
         case "webp": return "image/webp"
         case "gif": return "image/gif"
         default: return nil
+        }
+    }
+
+    static func inferredMimeType(forExtension ext: String) -> String {
+        if let imageMime = mimeType(forExtension: ext) {
+            return imageMime
+        }
+        switch ext.lowercased() {
+        case "pdf": return "application/pdf"
+        case "json": return "application/json"
+        case "md", "markdown": return "text/markdown"
+        case "txt", "log", "env", "ini", "toml", "yaml", "yml": return "text/plain"
+        case "csv": return "text/csv"
+        case "html", "htm": return "text/html"
+        case "css": return "text/css"
+        case "js", "mjs", "cjs": return "text/javascript"
+        case "ts", "tsx", "jsx", "swift", "rs", "py", "go", "java", "kt", "c", "h", "cpp", "hpp", "sh", "zsh", "sql":
+            return "text/plain"
+        case "xml", "svg": return "application/xml"
+        case "zip": return "application/zip"
+        case "gz", "tgz": return "application/gzip"
+        default: return "application/octet-stream"
         }
     }
 
@@ -197,6 +243,117 @@ struct PendingImageAttachment: Identifiable, Equatable, Sendable {
             return AttachmentImportResult(attachments: attachments, failures: failures)
         }.value
     }
+
+    /// Imports either a supported image (with optional compression when oversized) or any regular file up to `maxFileBytes`.
+    static func importAnyFileURL(
+        _ url: URL,
+        maxImageBytes: Int = PendingImageAttachment.maxBytes,
+        maxFileBytes: Int = PendingImageAttachment.maxFileBytes
+    ) -> Result<PendingImageAttachment, AttachmentImportFailure> {
+        let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        guard url.isFileURL else {
+            return .failure(.init(name: name, reason: "not a local file URL"))
+        }
+        let isImg = mimeType(forExtension: url.pathExtension) != nil
+        let limit = isImg ? maxImageBytes : maxFileBytes
+
+        if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) {
+            if values.isRegularFile == false {
+                return .failure(.init(name: name, reason: "not a regular file"))
+            }
+            if let fileSize = values.fileSize {
+                if fileSize <= 0 {
+                    return .failure(.init(name: name, reason: "file is empty"))
+                }
+                // Allow oversized compressible images up to 2x limit so compression can attempt to fit them.
+                let hardCap = isImg ? max(limit * 2, limit) : limit
+                if fileSize > hardCap {
+                    return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: limit)) limit"))
+                }
+            }
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .failure(.init(name: name, reason: "file could not be read"))
+        }
+        defer { try? handle.close() }
+        let readCap = isImg ? max(limit * 2, limit) : limit
+        guard let rawData = (try? handle.read(upToCount: readCap + 1)) ?? nil else {
+            return .failure(.init(name: name, reason: "file could not be read"))
+        }
+        if rawData.isEmpty {
+            return .failure(.init(name: name, reason: "file is empty"))
+        }
+        if rawData.count > readCap {
+            return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: limit)) limit"))
+        }
+
+        let cleanId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        if isImg {
+            var finalData = rawData
+            var finalMime = mimeType(forExtension: url.pathExtension) ?? "image/png"
+            #if canImport(AppKit)
+            if finalData.count > imageCompressionThresholdBytes,
+               (finalMime == "image/png" || finalMime == "image/jpeg"),
+               let compressed = compressImageData(finalData, maxBytes: limit) {
+                finalData = compressed.data
+                finalMime = compressed.mimeType
+            }
+            #endif
+            guard finalData.count <= limit else {
+                return .failure(.init(name: name, reason: "exceeds the \(limitLabel(for: limit)) limit"))
+            }
+            return .success(PendingImageAttachment(
+                id: "img_\(cleanId)",
+                name: name,
+                mimeType: finalMime,
+                data: finalData,
+                kind: .image
+            ))
+        } else {
+            let mime = inferredMimeType(forExtension: url.pathExtension)
+            return .success(PendingImageAttachment(
+                id: "file_\(cleanId)",
+                name: name,
+                mimeType: mime,
+                data: rawData,
+                kind: .file
+            ))
+        }
+    }
+
+    static func importAnyFileURLs(
+        _ urls: [URL],
+        maxImageBytes: Int = PendingImageAttachment.maxBytes,
+        maxFileBytes: Int = PendingImageAttachment.maxFileBytes
+    ) async -> AttachmentImportResult {
+        guard !urls.isEmpty else { return AttachmentImportResult(attachments: [], failures: []) }
+        return await Task.detached(priority: .userInitiated) {
+            var attachments: [PendingImageAttachment] = []
+            var failures: [AttachmentImportFailure] = []
+            for url in urls {
+                switch importAnyFileURL(url, maxImageBytes: maxImageBytes, maxFileBytes: maxFileBytes) {
+                case .success(let attachment): attachments.append(attachment)
+                case .failure(let failure): failures.append(failure)
+                }
+            }
+            return AttachmentImportResult(attachments: attachments, failures: failures)
+        }.value
+    }
+
+    #if canImport(AppKit)
+    private static func compressImageData(_ data: Data, maxBytes: Int) -> (data: Data, mimeType: String)? {
+        guard let rep = NSBitmapImageRep(data: data) else { return nil }
+        for quality in [0.82, 0.68, 0.52] {
+            if let jpeg = rep.representation(
+                using: .jpeg,
+                properties: [.compressionFactor: NSNumber(value: quality)]
+            ), jpeg.count < data.count && jpeg.count <= maxBytes {
+                return (jpeg, "image/jpeg")
+            }
+        }
+        return nil
+    }
+    #endif
 
     static func loadFromFileURLs(
         _ urls: [URL],

@@ -57,6 +57,7 @@ fn select_fixture(core: &T3ClientCore, environment: &str) {
         environment_id: environment.into(),
         instance: Arc::new(()),
         handle,
+        auth: None,
         observer_thread: None,
     });
 }

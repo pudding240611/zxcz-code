@@ -907,6 +907,7 @@ struct ActiveSession {
     instance: Arc<()>,
     environment_id: String,
     handle: SupervisorHandle,
+    auth: Option<AuthClient>,
     observer_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1133,6 +1134,7 @@ impl T3ClientCore {
             .load_shell(&environment_id)?
             .map(|entry| entry.snapshot);
 
+        let auth = AuthClient::new(url.clone(), cf_access.clone()).ok();
         let creds = SessionCredentials {
             url,
             expected_environment_id: environment_id.clone(),
@@ -1163,6 +1165,7 @@ impl T3ClientCore {
             instance: Arc::new(()),
             environment_id,
             handle,
+            auth,
             observer_thread: Some(observer_thread),
         });
         Ok(())
@@ -1635,6 +1638,73 @@ impl T3ClientCore {
             .runtime
             .block_on(handle.call_rpc(methods::GET_TURN_DIFF, payload))?;
         checkpoint_diff::parse(&res).map(Some)
+    }
+
+    pub fn upload_chat_attachment(
+        &self,
+        environment_id: String,
+        attachment_type: String,
+        name: String,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        if attachment_type != "image" && attachment_type != "file" {
+            return Err(CoreError::InvalidArgument {
+                message: "attachment_type must be 'image' or 'file'".into(),
+            });
+        }
+        if data.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "attachment data must not be empty".into(),
+            });
+        }
+        let (active_env, handle, auth) = {
+            let guard = self.session.lock().map_err(lock_err)?;
+            let sess = guard.as_ref().ok_or(CoreError::NotConnected)?;
+            let auth = sess.auth.clone().ok_or_else(|| CoreError::Auth {
+                message: "invalid server url for attachment upload".into(),
+            })?;
+            (sess.environment_id.clone(), sess.handle.clone(), auth)
+        };
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let size_bytes = data.len();
+        let create_payload = serde_json::json!({
+            "type": attachment_type,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+        });
+        let created = self
+            .runtime
+            .block_on(handle.call_rpc("attachments.createUploadUrl", create_payload))?;
+        let attachment_id = created
+            .get("attachmentId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Sync {
+                message: "attachments.createUploadUrl response missing attachmentId".into(),
+            })?
+            .to_string();
+        let relative_url = created
+            .get("relativeUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Sync {
+                message: "attachments.createUploadUrl response missing relativeUrl".into(),
+            })?
+            .to_string();
+        self.runtime
+            .block_on(auth.upload_attachment(&relative_url, &mime_type, data))?;
+        let record = serde_json::json!({
+            "type": attachment_type,
+            "id": attachment_id,
+            "name": name,
+            "mimeType": mime_type,
+            "sizeBytes": size_bytes,
+        });
+        Ok(record.to_string())
     }
 
     pub fn get_server_settings_json(&self, environment_id: String) -> Result<String, CoreError> {

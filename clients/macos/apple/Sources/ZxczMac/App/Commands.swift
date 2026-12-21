@@ -175,6 +175,16 @@ struct ZxczMenuCommands: Commands {
             }
             .keyboardShortcut("o", modifiers: [.command, .shift])
             .disabled(store?.actionableSelectedThreadId == nil)
+
+            Button("Export Thread as Markdown…") {
+                guard let store, let thread = store.activeThread else { return }
+                ThreadShareExporter.saveMarkdownWithPanel(
+                    title: thread.title,
+                    branch: store.threadBranch(for: store.selectedThreadId),
+                    rows: store.activeThreadRows.rows.map(\.row)
+                )
+            }
+            .disabled(store?.activeThread == nil)
         }
 
         // MARK: - Edit Menu
