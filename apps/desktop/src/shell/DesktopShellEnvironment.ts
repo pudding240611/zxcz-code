@@ -8,6 +8,12 @@ import {
   setWindowsPath,
   windowsEnvironmentValueCommand,
 } from "@t3tools/shared/shell";
+import {
+  legacyT3CodeEnvName,
+  preferredZxczEnvValue,
+  readZxczEnv,
+  zxczEnvName,
+} from "@t3tools/shared/zxczEnv";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -125,7 +131,9 @@ const LOGIN_SHELL_ENV_NAMES = [
   "ZXCZ_TELEMETRY_ENABLED",
   "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
+  "ZXCZ_FEATURE_FLAGS",
   "T3CODE_FEATURE_FLAGS",
+  "ZXCZ_RELEASE_BASE_URL",
   "T3CODE_RELEASE_BASE_URL",
   "__MISE_DIFF",
   "JAVA_HOME",
@@ -139,6 +147,34 @@ const WINDOWS_PROFILE_ENV_NAMES = [
   "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
 ] as const;
+const WINDOWS_PAIRED_ZXCZ_ENV_SUFFIXES = ["TELEMETRY_ENABLED"] as const;
+const POSIX_PAIRED_ZXCZ_ENV_SUFFIXES = [
+  "TELEMETRY_ENABLED",
+  "FEATURE_FLAGS",
+  "RELEASE_BASE_URL",
+] as const;
+const CACHED_PAIRED_ZXCZ_ENV_SUFFIXES = ["TELEMETRY_ENABLED", "FEATURE_FLAGS"] as const;
+
+const hydratePairedZxczEnv = (
+  target: NodeJS.ProcessEnv,
+  source: Readonly<Record<string, string | null | undefined>>,
+  suffixes: ReadonlyArray<string>,
+): void => {
+  for (const suffix of suffixes) {
+    if (readZxczEnv(target, suffix) !== undefined) continue;
+    const zxczName = zxczEnvName(suffix);
+    const legacyName = legacyT3CodeEnvName(suffix);
+    const value = preferredZxczEnvValue(
+      source[zxczName] ?? undefined,
+      source[legacyName] ?? undefined,
+    );
+    if (value !== undefined) {
+      target[zxczName] = value;
+      target[legacyName] = value;
+    }
+  }
+};
+
 const LOCALE_ENV_NAMES = ["LANG", "LC_ALL", "LC_CTYPE"] as const;
 const ANDROID_SDK_ENV_NAMES = ["ANDROID_HOME", "ANDROID_SDK_ROOT"] as const;
 const FALLBACK_LC_CTYPE = "en_US.UTF-8";
@@ -463,15 +499,10 @@ const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWin
     if (!config.env.FNM_MULTISHELL_PATH && profile.FNM_MULTISHELL_PATH) {
       config.env.FNM_MULTISHELL_PATH = profile.FNM_MULTISHELL_PATH;
     }
-    for (const name of [
-      "ZXCZ_TELEMETRY_ENABLED",
-      "T3CODE_TELEMETRY_ENABLED",
-      "DO_NOT_TRACK",
-    ] as const) {
-      if (!config.env[name] && profile[name]) {
-        config.env[name] = profile[name];
-      }
+    if (!config.env.DO_NOT_TRACK && profile.DO_NOT_TRACK) {
+      config.env.DO_NOT_TRACK = profile.DO_NOT_TRACK;
     }
+    hydratePairedZxczEnv(config.env, profile, WINDOWS_PAIRED_ZXCZ_ENV_SUFFIXES);
     return Boolean(noProfile.PATH && profile.PATH);
   },
 );
@@ -571,16 +602,13 @@ const installPosixEnvironment = Effect.fn("desktop.shellEnvironment.installPosix
       "NODE_EXTRA_CA_CERTS",
       "JAVA_HOME",
       "PNPM_HOME",
-      "ZXCZ_TELEMETRY_ENABLED",
-      "T3CODE_TELEMETRY_ENABLED",
       "DO_NOT_TRACK",
-      "T3CODE_FEATURE_FLAGS",
-      "T3CODE_RELEASE_BASE_URL",
     ] as const) {
       if (!config.env[name] && shellEnvironment[name]) {
         config.env[name] = shellEnvironment[name];
       }
     }
+    hydratePairedZxczEnv(config.env, shellEnvironment, POSIX_PAIRED_ZXCZ_ENV_SUFFIXES);
 
     // The device host picks the Android SDK from ANDROID_HOME before ANDROID_SDK_ROOT,
     // so a profile-only ANDROID_HOME must not shadow an inherited ANDROID_SDK_ROOT.
@@ -669,7 +697,7 @@ const ShellEnvironmentCache = Schema.fromJsonString(
 const encodeCacheKey = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeCache = Schema.decodeUnknownEffect(ShellEnvironmentCache);
 const encodeCache = Schema.encodeEffect(ShellEnvironmentCache);
-const CACHED_ENV_NAMES = [
+const CACHED_UNPAIRED_ENV_NAMES = [
   "PATH",
   "__MISE_DIFF",
   "HOMEBREW_PREFIX",
@@ -680,11 +708,14 @@ const CACHED_ENV_NAMES = [
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "NODE_EXTRA_CA_CERTS",
-  "ZXCZ_TELEMETRY_ENABLED",
-  "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
-  // The server reads its flags once at start, before discovery can finish.
-  "T3CODE_FEATURE_FLAGS",
+] as const;
+const CACHED_ENV_NAMES = [
+  ...CACHED_UNPAIRED_ENV_NAMES,
+  ...CACHED_PAIRED_ZXCZ_ENV_SUFFIXES.flatMap((suffix) => [
+    zxczEnvName(suffix),
+    legacyT3CodeEnvName(suffix),
+  ]),
 ] as const;
 
 /** @public */
@@ -801,7 +832,7 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.flatMap(decodeCache), Effect.option);
       if (Option.isSome(cache) && cache.value.key === key) {
         const cached = Object.fromEntries(
-          CACHED_ENV_NAMES.flatMap((name) => {
+          CACHED_UNPAIRED_ENV_NAMES.flatMap((name) => {
             const value = cache.value.environment[name];
             // mise's metadata must describe the cached PATH entries restored alongside it.
             if (name !== "PATH" && name !== "__MISE_DIFF" && inherited[name] !== undefined)
@@ -819,6 +850,7 @@ export const make = Effect.gen(function* () {
           );
         }
         applyShellEnvironment(baseline, cached, environment.platform);
+        hydratePairedZxczEnv(baseline, cache.value.environment, CACHED_PAIRED_ZXCZ_ENV_SUFFIXES);
         yield* publish(
           Object.fromEntries(
             Object.keys(ShellEnvironmentPatch.fields).map((name) => [name, baseline[name] ?? null]),

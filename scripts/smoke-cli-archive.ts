@@ -169,6 +169,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
           // The archive has a release channel built in, so its events would
           // look like a real new install.
           ZXCZ_TELEMETRY_ENABLED: "false",
+          T3CODE_TELEMETRY_ENABLED: "false",
         },
         extendEnv: false,
       },

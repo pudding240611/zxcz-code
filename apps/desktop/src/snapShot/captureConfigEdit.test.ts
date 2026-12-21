@@ -6,6 +6,7 @@ import {
   niriConfigIncludes,
 } from "./captureConfigEdit.ts";
 import { readKdlNodes } from "./captureConfigKdl.ts";
+import { legacyNiriCaptureBinding } from "./linuxCaptureSession.ts";
 
 const app = "de.zxcz.code";
 const binding = captureConfigBinding("niri", app, "Ctrl+Shift+2");
@@ -66,6 +67,19 @@ describe("Niri capture config edits", () => {
       expect(() => editCaptureConfig(source, "niri", app, "install")).toThrow();
     },
   );
+  it("migrates and removes a legacy com.t3tools.SnapShot Niri binding in place", () => {
+    expect(binding).toContain('"--object-path" "/de/zxcz/code/SnapShot"');
+    expect(binding).toContain('"--method" "de.zxcz.code.SnapShot.Capture"');
+    const legacy = legacyNiriCaptureBinding(app).replace("Ctrl+Shift+2", "Alt+Ctrl+Y");
+    const before = `binds {\n    ${legacy}\n}\n`;
+    expect(niriConfigConflict(before, app, "Ctrl+Alt+Y")).toBe(false);
+    const migrated = editCaptureConfig(before, "niri", app, "install");
+    expect(migrated.shortcut).toBe("Ctrl+Alt+Y");
+    expect(migrated.after).toContain(captureConfigBinding("niri", app, "Ctrl+Alt+Y"));
+    expect(migrated.after).not.toContain("com.t3tools.SnapShot");
+    const removed = editCaptureConfig(before, "niri", app, "remove");
+    expect(removed.after).toBe("binds {\n}\n");
+  });
   it("reads only real top-level include directives", () => {
     expect(
       niriConfigIncludes(

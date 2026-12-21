@@ -11,10 +11,16 @@ class CompileCacheFlushError extends Schema.TaggedError<CompileCacheFlushError>(
   }
 }
 
+const PREPARED_SERVER_CACHE_SYMBOL = Symbol.for("zxcz.preparedServerCache");
+const LEGACY_PREPARED_SERVER_CACHE_SYMBOL = Symbol.for("t3code.preparedServerCache");
+
 // Windows force-kills on quit; persist the cache after startup.
 export const flushCompileCache = Effect.try({
   try: () => {
-    if (!Reflect.get(globalThis, Symbol.for("t3code.preparedServerCache"))) {
+    if (
+      !Reflect.get(globalThis, PREPARED_SERVER_CACHE_SYMBOL) &&
+      !Reflect.get(globalThis, LEGACY_PREPARED_SERVER_CACHE_SYMBOL)
+    ) {
       NodeModule.flushCompileCache();
     }
   },

@@ -132,6 +132,7 @@ function startFixtureServer(webOrigin: string) {
           HOME,
           GH_HOST: HOST,
           GH_ENTERPRISE_TOKEN: "scenario-only-token",
+          ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
           T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
         },
         onLine: (line) => {

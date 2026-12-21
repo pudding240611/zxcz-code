@@ -1,6 +1,7 @@
 import {
   ConnectionTransientError,
   PrimaryConnectionTarget,
+  pullRequestRoutingConnectionKey,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { ConnectionCatalogDocument, Persistence } from "@t3tools/client-runtime/platform";
@@ -327,5 +328,58 @@ describe("browser GitHub routing permissions", () => {
       );
       expect(yield* second.get(entry)).toBe("off");
     }),
+  );
+
+  it.effect(
+    "migrates legacy t3code:github-routing:* permissions in place and forgets both keys",
+    () =>
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make("legacy-env");
+        const entry = {
+          target: new PrimaryConnectionTarget({
+            environmentId,
+            label: "Legacy",
+            httpBaseUrl: "http://localhost:3000",
+            wsBaseUrl: "ws://localhost:3000",
+          }),
+          profile: Option.none(),
+          enabled: true,
+        };
+        const values = new Map<string, string>([
+          [
+            `t3code:github-routing:${environmentId}`,
+            JSON.stringify({
+              environmentId,
+              connectionKey: pullRequestRoutingConnectionKey(entry)!,
+              permission: "read-write",
+            }),
+          ],
+        ]);
+        const localStorage: Storage = {
+          get length() {
+            return values.size;
+          },
+          key: (index) => [...values.keys()][index] ?? null,
+          getItem: (key) => values.get(key) ?? null,
+          setItem: (key, value) => void values.set(key, value),
+          removeItem: (key) => void values.delete(key),
+          clear: () => values.clear(),
+        };
+        const browser = Object.assign(new EventTarget(), { localStorage });
+        const permissions = ConnectionStorage.makeBrowserPullRequestRoutingPermissions(browser);
+
+        const snapshot = Option.getOrThrow(yield* Stream.runHead(permissions.changes));
+        expect(snapshot).toHaveLength(1);
+        expect(yield* permissions.get(entry)).toBe("read-write");
+        expect(values.has(`zxcz:github-routing:${environmentId}`)).toBe(true);
+        expect(values.has(`t3code:github-routing:${environmentId}`)).toBe(false);
+
+        values.set(
+          `t3code:github-routing:${environmentId}`,
+          values.get(`zxcz:github-routing:${environmentId}`)!,
+        );
+        yield* permissions.forget(environmentId);
+        expect(values.size).toBe(0);
+      }),
   );
 });

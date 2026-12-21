@@ -52,15 +52,32 @@ describe("computeHostResourceBudget", () => {
     });
     assert.equal(tight.typecheckConcurrency, 1);
 
-    const overridden = computeHostResourceBudget({
+    const probe = {
       platform: "linux",
       hostTotalMemoryBytes: 8 * GiB,
       processAvailableMemoryBytes: 4 * GiB,
       hostCpuCores: 4,
       readFileSync: () => undefined,
-      env: { T3CODE_TYPECHECK_CONCURRENCY: "3" },
-    });
-    assert.equal(overridden.typecheckConcurrency, 3);
+    } as const;
+    assert.equal(
+      computeHostResourceBudget({ ...probe, env: { T3CODE_TYPECHECK_CONCURRENCY: "3" } })
+        .typecheckConcurrency,
+      3,
+    );
+    assert.equal(
+      computeHostResourceBudget({
+        ...probe,
+        env: { ZXCZ_TYPECHECK_CONCURRENCY: "4", T3CODE_TYPECHECK_CONCURRENCY: "3" },
+      }).typecheckConcurrency,
+      4,
+    );
+    assert.equal(
+      computeHostResourceBudget({
+        ...probe,
+        env: { ZXCZ_TYPECHECK_CONCURRENCY: " \t ", T3CODE_TYPECHECK_CONCURRENCY: "3" },
+      }).typecheckConcurrency,
+      3,
+    );
   });
 
   it("keeps full parallel budgets on unconstrained hosts", () => {

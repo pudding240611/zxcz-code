@@ -95,14 +95,19 @@ export const readManagedPolicyFile = Effect.fn("readManagedPolicyFile")(function
 });
 
 /** Where a configuration profile's managed preferences land on macOS. */
-export const MACOS_MANAGED_PREFERENCES_PATH =
+export const MACOS_MANAGED_PREFERENCES_PATH = "/Library/Managed Preferences/de.zxcz.code.plist";
+/** Previous configuration profile domain kept readable so deployed MDM profiles still apply. */
+export const LEGACY_MACOS_MANAGED_PREFERENCES_PATH =
   "/Library/Managed Preferences/com.t3tools.t3code.plist";
-const WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\T3Tools\\T3Code";
+const WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\zxcz\\Code";
+const LEGACY_WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\T3Tools\\T3Code";
 /**
  * The registry key Group Policy and Intune write to on Windows. It holds either the Group Policy
  * template's values, one per control, or a `Policy` string with the whole policy as JSON.
  */
 export const WINDOWS_POLICY_KEY = `HKLM\\${WINDOWS_POLICY_SUBKEY}`;
+/** Previous registry key kept readable so existing Group Policy and Intune deployments still apply. */
+export const LEGACY_WINDOWS_POLICY_KEY = `HKLM\\${LEGACY_WINDOWS_POLICY_SUBKEY}`;
 
 /** Each value a Group Policy control writes, and where it lands in the document. */
 export const WINDOWS_POLICY_VALUES = {
@@ -498,16 +503,28 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
   knownDrivers: ReadonlyArray<string>,
 ) {
   if (platform === "darwin") {
-    const path = MACOS_MANAGED_PREFERENCES_PATH;
-    const exists = yield* (yield* FileSystem.FileSystem)
-      .exists(path)
-      .pipe(
+    const fs = yield* FileSystem.FileSystem;
+    let path: string | undefined;
+    for (const candidate of [
+      MACOS_MANAGED_PREFERENCES_PATH,
+      LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
+    ]) {
+      const exists = yield* fs.exists(candidate).pipe(
         Effect.mapError(
           (cause) =>
-            new ManagedPolicyFileError({ path, reason: "the profile cannot be checked", cause }),
+            new ManagedPolicyFileError({
+              path: candidate,
+              reason: "the profile cannot be checked",
+              cause,
+            }),
         ),
       );
-    if (!exists) return undefined;
+      if (exists) {
+        path = candidate;
+        break;
+      }
+    }
+    if (path === undefined) return undefined;
     const converted = yield* run(PLUTIL, ["-convert", "json", "-o", "-", path]).pipe(
       Effect.mapError(
         (cause) =>
@@ -520,62 +537,72 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
     return { source: path, document: yield* decodeDocument(path, unwrapForced(converted.stdout)) };
   }
   if (platform === "win32") {
-    const path = WINDOWS_POLICY_KEY;
     const registry = yield* WindowsRegistry;
-    const readKey = (subkey: string) =>
-      registry.readMachineKey(subkey).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ManagedPolicyFileError({
-              path,
-              reason:
-                cause.code === undefined
-                  ? "this zxcz Code install cannot load its registry reader; reinstall zxcz Code"
-                  : `the registry cannot be read (${cause.message})`,
-              cause,
-            }),
-        ),
-      );
-    const refuse = (reason: string) => new ManagedPolicyFileError({ path, reason });
-    const root = yield* readKey(WINDOWS_POLICY_SUBKEY);
-    if (root === undefined) return undefined;
-    const json = root.values.find((value) => value.name.toLowerCase() === "policy");
-    if (json !== undefined) {
-      // Not Configured clears a list policy's values but can leave its empty subkey behind.
-      let templateSettings = root.values.length > 1;
-      for (const subkey of root.subkeys) {
-        if (templateSettings) break;
-        const child = yield* readKey(`${WINDOWS_POLICY_SUBKEY}\\${subkey}`);
-        templateSettings =
-          child !== undefined && (child.values.length > 0 || child.subkeys.length > 0);
-      }
-      if (templateSettings) {
-        return yield* refuse(
-          "it holds both a Policy value and Group Policy settings; deploy the policy one way",
+    const readWindowsPolicyKey = Effect.fnUntraced(function* (rootSubkey: string) {
+      const path = `HKLM\\${rootSubkey}`;
+      const readKey = (subkey: string) =>
+        registry.readMachineKey(subkey).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ManagedPolicyFileError({
+                path,
+                reason:
+                  cause.code === undefined
+                    ? "this zxcz Code install cannot load its registry reader; reinstall zxcz Code"
+                    : `the registry cannot be read (${cause.message})`,
+                cause,
+              }),
+          ),
         );
+      const refuse = (reason: string) => new ManagedPolicyFileError({ path, reason });
+      const root = yield* readKey(rootSubkey);
+      if (root === undefined) return undefined;
+      const json = root.values.find((value) => value.name.toLowerCase() === "policy");
+      if (json !== undefined) {
+        // Not Configured clears a list policy's values but can leave its empty subkey behind.
+        let templateSettings = root.values.length > 1;
+        for (const subkey of root.subkeys) {
+          if (templateSettings) break;
+          const child = yield* readKey(`${rootSubkey}\\${subkey}`);
+          templateSettings =
+            child !== undefined && (child.values.length > 0 || child.subkeys.length > 0);
+        }
+        if (templateSettings) {
+          return yield* refuse(
+            "it holds both a Policy value and Group Policy settings; deploy the policy one way",
+          );
+        }
+        if (json.type !== "REG_SZ")
+          return yield* refuse("its Policy value is not a string (REG_SZ)");
+        return { source: path, document: yield* decodeDocument(path, json.data) };
       }
-      if (json.type !== "REG_SZ") return yield* refuse("its Policy value is not a string (REG_SZ)");
-      return { source: path, document: yield* decodeDocument(path, json.data) };
-    }
-    const values: Array<PolicyRegistryValue> = root.values.map((value) => ({ ...value, key: "" }));
-    for (const subkey of root.subkeys) {
-      // Registry names ignore case.
-      const list = Object.keys(WINDOWS_POLICY_LISTS).find(
-        (name) => name.toLowerCase() === subkey.toLowerCase(),
-      );
-      if (list === undefined) return yield* refuse(`${subkey} is not a zxcz Code policy key`);
-      const checkboxes = yield* readKey(`${WINDOWS_POLICY_SUBKEY}\\${subkey}`);
-      if (checkboxes === undefined) continue;
-      if (checkboxes.subkeys.length > 0) {
-        return yield* refuse(`${subkey}\\${checkboxes.subkeys[0]} is not a zxcz Code policy key`);
+      const values: Array<PolicyRegistryValue> = root.values.map((value) => ({
+        ...value,
+        key: "",
+      }));
+      for (const subkey of root.subkeys) {
+        // Registry names ignore case.
+        const list = Object.keys(WINDOWS_POLICY_LISTS).find(
+          (name) => name.toLowerCase() === subkey.toLowerCase(),
+        );
+        if (list === undefined) return yield* refuse(`${subkey} is not a zxcz Code policy key`);
+        const checkboxes = yield* readKey(`${rootSubkey}\\${subkey}`);
+        if (checkboxes === undefined) continue;
+        if (checkboxes.subkeys.length > 0) {
+          return yield* refuse(`${subkey}\\${checkboxes.subkeys[0]} is not a zxcz Code policy key`);
+        }
+        values.push(...checkboxes.values.map((value) => ({ ...value, key: list })));
       }
-      values.push(...checkboxes.values.map((value) => ({ ...value, key: list })));
-    }
-    const built = windowsPolicyDocument(values, knownDrivers);
-    if ("error" in built) return yield* refuse(built.error);
-    // An empty key, or one holding only policies set to Disabled, sets nothing.
-    if (built.document === undefined) return undefined;
-    return { source: path, document: yield* decodeDocument(path, built.document) };
+      const built = windowsPolicyDocument(values, knownDrivers);
+      if ("error" in built) return yield* refuse(built.error);
+      // An empty key, or one holding only policies set to Disabled, sets nothing.
+      if (built.document === undefined) return undefined;
+      return { source: path, document: yield* decodeDocument(path, built.document) };
+    });
+
+    const primary = yield* readWindowsPolicyKey(WINDOWS_POLICY_SUBKEY);
+    if (primary !== undefined) return primary;
+    return yield* readWindowsPolicyKey(LEGACY_WINDOWS_POLICY_SUBKEY);
   }
   return undefined;
 });

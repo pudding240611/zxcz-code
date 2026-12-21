@@ -14,8 +14,16 @@ const SUPPORTED = ["darwin-arm64", "linux-arm64", "linux-x64", "win32-arm64", "w
 // Well inside launchd's 20 s ExitTimeOut, which SIGKILLs only the launcher and orphans the runtime.
 const TERMINATE_GRACE_MS = 5_000;
 
+function readZxczEnv(suffix) {
+  const primary = process.env[`ZXCZ_${suffix}`];
+  if (primary !== undefined && primary.trim() !== "") return primary;
+  const legacy = process.env[`T3CODE_${suffix}`];
+  if (legacy !== undefined && legacy.trim() !== "") return legacy;
+  return undefined;
+}
+
 function t3Home() {
-  const raw = (process.env.ZXCZ_HOME || "").trim() || (process.env.T3CODE_HOME || "").trim();
+  const raw = (readZxczEnv("HOME") || "").trim();
   if (raw === "") return path.join(os.homedir(), ".t3");
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
@@ -88,7 +96,7 @@ async function install(dir, key) {
   const primaryArchive = `zxcz-${version}-${key}.${ext}`;
   const legacyArchive = `t3-${version}-${key}.${ext}`;
   const base = (
-    process.env.T3CODE_RELEASE_BASE_URL ||
+    readZxczEnv("RELEASE_BASE_URL") ||
     "https://github.com/pudding240611/zxcz-code/releases/download"
   ).replace(/\/+$/, "");
   const sums = await (await get(`${base}/v${version}/SHA256SUMS`)).text();
@@ -200,7 +208,11 @@ async function main() {
   const child = spawn(runtimeExecutable(dir), process.argv.slice(2), {
     stdio: ipc ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
     // The executable lives in the T3 home, so this is how it knows npm launched it.
-    env: { ...process.env, T3CODE_NPM_LAUNCHER_PATH: import.meta.filename },
+    env: {
+      ...process.env,
+      ZXCZ_NPM_LAUNCHER_PATH: import.meta.filename,
+      T3CODE_NPM_LAUNCHER_PATH: import.meta.filename,
+    },
   });
   if (ipc) {
     process.on("message", (message) => child.connected && child.send(message));

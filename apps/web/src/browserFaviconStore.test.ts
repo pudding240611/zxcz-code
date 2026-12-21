@@ -165,4 +165,20 @@ describe("browser favicon store", () => {
     storage.removeItem("key");
     expect(storage.getItem("key")).toBeNull();
   });
+
+  it("migrates old-only t3code:browser-favicons:v1 in place on first read", () => {
+    const store = new Map<string, string>([["t3code:browser-favicons:v1", '{"version":1}']]);
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+        removeItem: (key: string) => store.delete(key),
+      },
+    });
+    const storage = resolveBrowserFaviconStorage();
+
+    expect(storage.getItem("zxcz:browser-favicons:v1")).toBe('{"version":1}');
+    expect(store.get("zxcz:browser-favicons:v1")).toBe('{"version":1}');
+    expect(store.has("t3code:browser-favicons:v1")).toBe(false);
+  });
 });

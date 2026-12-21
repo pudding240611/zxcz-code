@@ -42,4 +42,25 @@ describe("FileExplorerPane", () => {
       }
     },
   );
+
+  it("migrates legacy dot-prefixed t3code.fileExplorerWidth in place for the default storage key", async () => {
+    const newKey = "zxcz:file-explorer-width";
+    const legacyKey = "t3code.fileExplorerWidth";
+    localStorage.removeItem(newKey);
+    localStorage.setItem(legacyKey, "312");
+    try {
+      await using screen = await render(
+        <div style={{ display: "flex", width: 800 }}>
+          <FileExplorerPane resizable>File tree</FileExplorerPane>
+        </div>,
+        { router: false },
+      );
+      await expect.element(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "312");
+      expect(localStorage.getItem(newKey)).toBe("312");
+      expect(localStorage.getItem(legacyKey)).toBeNull();
+    } finally {
+      localStorage.removeItem(newKey);
+      localStorage.removeItem(legacyKey);
+    }
+  });
 });

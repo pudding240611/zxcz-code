@@ -3,7 +3,7 @@ plugins {
   id 'expo-module-gradle-plugin'
 }
 
-group = 'com.t3tools.agentnotifications'
+group = 'de.zxcz.code.agentnotifications'
 version = '0.0.0'
 
 android {

@@ -43,7 +43,7 @@ import {
   prunePinnedRuntimes,
   resolvePinnedRuntimeEntryPath,
 } from "./pinnedRuntime.ts";
-import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { bootServiceProgramOf, bootServiceUnitPaths } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import {
@@ -109,20 +109,20 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
     if (!input.managed && executablePath !== entryPath && executablePath !== realEntryPath) {
       return [];
     }
-    const unitPath = yield* bootServiceUnitPath();
+    const unitPaths = yield* bootServiceUnitPaths();
     // A stopped service's unit still names the launcher runtime it will start.
-    const unit =
-      unitPath === undefined
-        ? Option.none<string>()
-        : yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
-    const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
-    // The unit may name it through another spelling of a symlinked zxcz Code home.
-    const references = Option.isNone(program)
-      ? []
-      : [
+    const references: string[] = [];
+    for (const unitPath of unitPaths) {
+      const unit = yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
+      const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
+      if (Option.isSome(program)) {
+        // The unit may name it through another spelling of a symlinked zxcz Code home.
+        references.push(
           program.value,
           yield* fs.realPath(program.value).pipe(Effect.orElseSucceed(() => program.value)),
-        ];
+        );
+      }
+    }
     const removed = yield* prunePinnedRuntimes({
       baseDir: input.baseDir,
       keep: [packageJson.version],

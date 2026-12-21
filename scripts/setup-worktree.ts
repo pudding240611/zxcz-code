@@ -41,9 +41,13 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   });
 }
 
-const projectRoot = process.env.T3CODE_PROJECT_ROOT;
+const projectRoot = [process.env.ZXCZ_PROJECT_ROOT, process.env.T3CODE_PROJECT_ROOT].find(
+  (value) => value !== undefined && value.trim() !== "",
+);
 if (!projectRoot) {
-  throw new Error("T3CODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
+  throw new Error(
+    "ZXCZ_PROJECT_ROOT (or T3CODE_PROJECT_ROOT) is not set. Run this through the t3.json setup action.",
+  );
 }
 
 // Use the shell for Windows vp shims. Unattended installs need pnpm's confirmation

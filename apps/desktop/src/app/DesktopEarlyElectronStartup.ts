@@ -1,4 +1,5 @@
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -53,9 +54,7 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
 }): string {
-  const t3Home = Option.fromUndefinedOr(
-    trimNonEmpty(input.env.ZXCZ_HOME) ?? trimNonEmpty(input.env.T3CODE_HOME) ?? undefined,
-  );
+  const t3Home = Option.fromUndefinedOr(trimNonEmpty(readZxczEnv(input.env, "HOME")) ?? undefined);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,

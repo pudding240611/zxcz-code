@@ -52,7 +52,7 @@ const serveFakeRelease = Effect.fn("test.serveFakeRelease")(function* (
   executable = `#!/bin/sh
 if [ -n "$T3CODE_TEST_CALLS" ]; then echo "$*|$T3CODE_NPM_LAUNCHER_PATH" >> "$T3CODE_TEST_CALLS"; fi
 if [ "$1" = "--version" ]; then echo "${VERSION}"; exit 0; fi
-echo "stub $* launcher=$T3CODE_NPM_LAUNCHER_PATH"
+echo "stub $* launcher=$T3CODE_NPM_LAUNCHER_PATH zxcz_launcher=$ZXCZ_NPM_LAUNCHER_PATH"
 exit 7
 `,
 ) {
@@ -166,7 +166,11 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           cwd: root,
           env,
         });
-        assert.equal(first.stdout.trim(), `stub serve a b launcher=${launcher}`, first.stderr);
+        assert.equal(
+          first.stdout.trim(),
+          `stub serve a b launcher=${launcher} zxcz_launcher=${launcher}`,
+          first.stderr,
+        );
         assert.equal(first.exitCode, 7);
         assert.deepStrictEqual(
           (yield* fs.readFileString(env.T3CODE_TEST_CALLS)).trim().split("\n"),
@@ -226,6 +230,33 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           assert.deepStrictEqual(await exit, [23, null]);
         });
 
+        for (const [homeDir, overrideEnv] of [
+          [
+            path.join(root, "zxcz-home"),
+            {
+              ZXCZ_HOME: path.join(root, "zxcz-home"),
+              T3CODE_HOME: path.join(root, "ignored-home"),
+              ZXCZ_RELEASE_BASE_URL: release.baseUrl,
+              T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:1",
+            },
+          ],
+          [
+            path.join(root, "blank-fallback-home"),
+            {
+              ZXCZ_HOME: " \t ",
+              T3CODE_HOME: path.join(root, "blank-fallback-home"),
+              ZXCZ_RELEASE_BASE_URL: " \t ",
+              T3CODE_RELEASE_BASE_URL: release.baseUrl,
+            },
+          ],
+        ] as const) {
+          const res = yield* run(process.execPath, [launcher, "--version"], {
+            cwd: root,
+            env: { PATH: (yield* HostProcess.Environment).PATH, ...overrideEnv },
+          });
+          assert.equal(res.exitCode, 0, res.stderr);
+          assert.isTrue(yield* fs.exists(path.join(homeDir, "runtime/versions", VERSION)));
+        }
         const raceHome = path.join(root, "race-home");
         const launch = run(process.execPath, [launcher, "--version"], {
           cwd: root,

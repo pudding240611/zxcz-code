@@ -18,6 +18,8 @@ import {
   BOOT_SERVICE_LAUNCHD_LABEL,
   BOOT_SERVICE_PLIST_FILE,
   BOOT_SERVICE_UNIT_FILE,
+  LEGACY_BOOT_SERVICE_LAUNCHD_LABEL,
+  LEGACY_BOOT_SERVICE_PLIST_FILE,
   LEGACY_BOOT_SERVICE_UNIT_FILE,
   bootServiceBaseDirOf,
 } from "./cloud/bootService.ts";
@@ -122,13 +124,25 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     const homeDir = yield* HostProcess.HomeDirectory;
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* ProcessRunner.ProcessRunner;
+    const launchdCandidates = [
+      { plistFile: BOOT_SERVICE_PLIST_FILE, label: BOOT_SERVICE_LAUNCHD_LABEL },
+      { plistFile: LEGACY_BOOT_SERVICE_PLIST_FILE, label: LEGACY_BOOT_SERVICE_LAUNCHD_LABEL },
+    ] as const;
     const systemdUnitCandidates = [BOOT_SERVICE_UNIT_FILE, LEGACY_BOOT_SERVICE_UNIT_FILE] as const;
     let unitName: string = BOOT_SERVICE_UNIT_FILE;
+    let launchdLabel: string = BOOT_SERVICE_LAUNCHD_LABEL;
     let unitContents: string | undefined;
     if (platform === "darwin") {
-      unitContents = yield* fs.readFileString(
-        NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE),
-      );
+      for (const candidate of launchdCandidates) {
+        const content = yield* fs
+          .readFileString(NodePath.join(homeDir, "Library", "LaunchAgents", candidate.plistFile))
+          .pipe(Effect.option);
+        if (Option.isSome(content)) {
+          launchdLabel = candidate.label;
+          unitContents = content.value;
+          break;
+        }
+      }
     } else {
       for (const candidate of systemdUnitCandidates) {
         const content = yield* fs
@@ -158,15 +172,14 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       runner.run({ command, args, timeout: Duration.seconds(5), maxOutputBytes: 65_536 });
     let loaded: boolean;
     if (platform === "darwin") {
-      loaded =
-        (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
+      loaded = (yield* run("launchctl", ["print", `gui/${uid}/${launchdLabel}`])).code === 0;
       if (!loaded) {
         const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
           disabled.code !== 0 ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => disabled`) ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => true`)
+          disabled.stdout.includes(`"${launchdLabel}" => disabled`) ||
+          disabled.stdout.includes(`"${launchdLabel}" => true`)
         )
           return undefined;
       }

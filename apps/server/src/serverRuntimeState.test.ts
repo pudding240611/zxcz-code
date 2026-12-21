@@ -28,6 +28,7 @@ import * as ServerRuntimeState from "./serverRuntimeState.ts";
 
 const startBesideBootService = Effect.fn("test.startBesideBootService")(function* (input: {
   readonly platform: "darwin" | "linux";
+  readonly legacyUnit?: boolean;
   readonly outputs: Readonly<Record<string, { readonly code: number; readonly stdout?: string }>>;
   readonly unitServesOtherHome?: boolean;
   readonly restartPending?: boolean;
@@ -77,7 +78,12 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   const [unitPath, unit] =
     input.platform === "darwin"
       ? [
-          path.join(root, "Library", "LaunchAgents", "com.t3tools.t3code.service.plist"),
+          path.join(
+            root,
+            "Library",
+            "LaunchAgents",
+            input.legacyUnit ? "com.t3tools.t3code.service.plist" : "de.zxcz.code.service.plist",
+          ),
           renderBootServicePlist(plan, { homeDir: root, environmentPath: "" }),
         ]
       : [
@@ -356,6 +362,17 @@ describe("server ownership", () => {
               "launchctl print": { code: 113 },
               "launchctl print-disabled": {
                 code: 0,
+                stdout: '"de.zxcz.code.service" => false',
+              },
+            },
+          },
+          {
+            platform: "darwin",
+            legacyUnit: true,
+            outputs: {
+              "launchctl print": { code: 113 },
+              "launchctl print-disabled": {
+                code: 0,
                 stdout: '"com.t3tools.t3code.service" => false',
               },
             },
@@ -465,6 +482,17 @@ describe("server ownership", () => {
           },
           {
             platform: "darwin",
+            outputs: {
+              "launchctl print": { code: 113 },
+              "launchctl print-disabled": {
+                code: 0,
+                stdout: '"de.zxcz.code.service" => disabled',
+              },
+            },
+          },
+          {
+            platform: "darwin",
+            legacyUnit: true,
             outputs: {
               "launchctl print": { code: 113 },
               "launchctl print-disabled": {

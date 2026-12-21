@@ -3,6 +3,7 @@
 // AZURE_CLIENT_ID and AZURE_CLIENT_SECRET itself when no --storepass is given.
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -55,7 +56,7 @@ const runJsign = Effect.fn("runJsign")(function* (jsign: string, args: ReadonlyA
 
 export const signWithJsign = Effect.fn("signWithJsign")(function* (file: string) {
   const { jsign, endpoint, account, profile } = yield* Config.all({
-    jsign: Config.String("T3CODE_JSIGN").pipe(Config.withDefault("jsign")),
+    jsign: zxczConfigWithDefault("JSIGN", Config.String, "jsign"),
     endpoint: Config.String("AZURE_TRUSTED_SIGNING_ENDPOINT"),
     account: Config.String("AZURE_TRUSTED_SIGNING_ACCOUNT_NAME"),
     profile: Config.String("AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME"),

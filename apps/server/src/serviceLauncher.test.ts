@@ -192,7 +192,7 @@ it("repoints legacy t3 executables to zxcz across systemd, launchd, and Windows 
       program: ["/Users/dev/.zxcz/runtime/versions/0.1.14-fork.33/t3", "__service-launcher"],
       baseDir: "/Users/dev/.zxcz",
       logPath: "/Users/dev/.zxcz/userdata/logs/boot-service.log",
-      unitPath: "/Users/dev/Library/LaunchAgents/com.t3tools.t3code.service.plist",
+      unitPath: "/Users/dev/Library/LaunchAgents/de.zxcz.code.service.plist",
     },
     { homeDir: "/Users/dev", environmentPath: "/usr/bin" },
   );

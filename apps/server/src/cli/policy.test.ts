@@ -90,8 +90,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) => {
       );
 
       assert.include(
-        yield* fs.readFileString(path.join(home, "out", "macos", "t3code.mobileconfig")),
+        yield* fs.readFileString(path.join(home, "out", "macos", "zxcz.mobileconfig")),
         "Tilde Corp",
+      );
+      assert.include(
+        yield* fs.readFileString(path.join(home, "out", "windows", "zxcz.admx")),
+        "SOFTWARE\\Policies\\zxcz\\Code",
+      );
+      assert.include(
+        yield* fs.readFileString(path.join(home, "out", "windows", "en-US", "zxcz.adml")),
+        "zxcz Code",
       );
     }),
   );

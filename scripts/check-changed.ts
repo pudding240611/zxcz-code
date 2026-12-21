@@ -27,6 +27,7 @@ import {
   installCheckInputs,
 } from "@t3tools/shared/checkChangedInputs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { optionalZxczConfig } from "@t3tools/shared/zxczEnv";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
@@ -292,15 +293,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // Recompute after a passing run so edits made during it are never cached as passing.
   const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
   const fullTestsEnv = Option.getOrElse(
-    yield* Config.option(Config.String("T3CODE_FULL_TESTS")),
+    yield* optionalZxczConfig("FULL_TESTS", Config.String),
     () => "",
   );
   const precommitKnipEnv = Option.getOrElse(
-    yield* Config.option(Config.String("T3CODE_PRECOMMIT_KNIP")),
+    yield* optionalZxczConfig("PRECOMMIT_KNIP", Config.String),
     () => "",
   );
   const typecheckCacheFlag = vitePlusCacheFlag(
-    Option.getOrUndefined(yield* Config.option(Config.String("T3CODE_VP_CACHE"))),
+    Option.getOrUndefined(yield* optionalZxczConfig("VP_CACHE", Config.String)),
   );
   const fullMode = input.full || ci === "true" || fullTestsEnv === "1";
   const coreMode = !fullMode;
@@ -424,7 +425,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   // knip:check cannot be scoped to a package. Any code change can leave a file,
   // export, or dependency unused, so CI always runs it; locally skip by default unless
-  // --full, T3CODE_PRECOMMIT_KNIP=1, or knip config itself changed.
+  // --full, ZXCZ_PRECOMMIT_KNIP=1 (or T3CODE_PRECOMMIT_KNIP=1), or knip config itself changed.
   const hasKnipInputs = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );
@@ -648,7 +649,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   if (!runKnip) {
     summary.push(
       hasKnipInputs
-        ? "  knip skipped locally (pass --full or set T3CODE_PRECOMMIT_KNIP=1; CI runs knip)"
+        ? "  knip skipped locally (pass --full or set ZXCZ_PRECOMMIT_KNIP=1; CI runs knip)"
         : "  knip skipped: no code or manifest changed",
     );
   }
@@ -690,7 +691,7 @@ export const checkChangedCommand = Command.make(
     ),
     full: Flag.Boolean("full").pipe(
       Flag.withDescription(
-        "Include non-core packages, full-repo knip, and browser tests locally (also T3CODE_FULL_TESTS=1 or CI=true).",
+        "Include non-core packages, full-repo knip, and browser tests locally (also ZXCZ_FULL_TESTS=1 or CI=true).",
       ),
       Flag.withDefault(false),
     ),

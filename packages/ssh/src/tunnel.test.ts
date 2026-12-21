@@ -305,6 +305,14 @@ describe("ssh tunnel scripts", () => {
       SshTunnel.buildRemoteT3RunnerScript(ARCHIVE),
       "T3_ARCHIVE_VERSION='1.2.3-preview.20260911.4'",
     );
+    assert.include(
+      SshTunnel.buildRemoteT3RunnerScript(ARCHIVE),
+      "ZXCZ_VERSION=%s; ZXCZ_RELEASE_BASE_URL selects a mirror",
+    );
+    assert.include(
+      SshTunnel.buildRemoteLaunchScript(ARCHIVE),
+      'nohup env ZXCZ_NO_BROWSER=1 T3CODE_NO_BROWSER=1 "$RUNNER_FILE" serve',
+    );
   });
 
   it.each([

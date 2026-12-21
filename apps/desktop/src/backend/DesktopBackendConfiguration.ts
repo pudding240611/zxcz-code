@@ -8,6 +8,7 @@ import {
   isValidDesktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { legacyT3CodeEnvName, readZxczEnv, zxczEnvName } from "@t3tools/shared/zxczEnv";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -77,35 +78,42 @@ const emptyBackendObservabilitySettings: BackendObservabilitySettings = {
   otlpLogsUrl: Option.none(),
 };
 
-const DESKTOP_BACKEND_ENV_NAMES = [
-  "T3CODE_PORT",
-  "T3CODE_MODE",
-  "T3CODE_NO_BROWSER",
-  "T3CODE_HOST",
-  "T3CODE_DESKTOP_WS_URL",
-  "T3CODE_DESKTOP_LAN_HOST",
-  "T3CODE_DESKTOP_HTTPS_ENDPOINTS",
-  "T3CODE_TAILSCALE_SERVE",
-  "T3CODE_TAILSCALE_SERVE_PORT",
+const DESKTOP_BACKEND_ENV_SUFFIXES = [
+  "PORT",
+  "MODE",
+  "NO_BROWSER",
+  "HOST",
+  "DESKTOP_WS_URL",
+  "DESKTOP_LAN_HOST",
+  "DESKTOP_HTTPS_ENDPOINTS",
+  "TAILSCALE_SERVE",
+  "TAILSCALE_SERVE_PORT",
 ] as const;
 
+const DESKTOP_BACKEND_ENV_NAMES = DESKTOP_BACKEND_ENV_SUFFIXES.flatMap((suffix) => [
+  zxczEnvName(suffix),
+  legacyT3CodeEnvName(suffix),
+]);
+
 // Windows forwards these variables into WSL only through WSLENV.
+const WSL_FORWARDED_ZXCZ_ENV_SUFFIXES = [
+  "TELEMETRY_ENABLED",
+  "FEATURE_FLAGS",
+  // Otherwise the WSL server keeps exporting to endpoints from the bootstrap.
+  "OTEL_SDK_DISABLED",
+  "OTLP_HEADERS",
+  "OTLP_PROTOCOL",
+  // Untranslated URLs must override bootstrap endpoints inside WSL, as they do on Windows.
+  "OTLP_TRACES_URL",
+  "OTLP_METRICS_URL",
+  "OTLP_LOGS_URL",
+] as const;
+
 const WSL_FORWARDED_ENV_NAMES = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
-  "ZXCZ_TELEMETRY_ENABLED",
-  "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
-  "T3CODE_FEATURE_FLAGS",
-  // Otherwise the WSL server keeps exporting to endpoints from the bootstrap.
-  "T3CODE_OTEL_SDK_DISABLED",
   "OTEL_SDK_DISABLED",
-  "T3CODE_OTLP_HEADERS",
-  "T3CODE_OTLP_PROTOCOL",
-  // Untranslated T3 URLs must override bootstrap endpoints inside WSL, as they do on Windows.
-  "T3CODE_OTLP_TRACES_URL",
-  "T3CODE_OTLP_METRICS_URL",
-  "T3CODE_OTLP_LOGS_URL",
   "OTEL_EXPORTER_OTLP_ENDPOINT",
   "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
   "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
@@ -131,8 +139,28 @@ const nodeBinDirOf = (nodePath: string): string => {
   return lastSlash > 0 ? nodePath.slice(0, lastSlash) : "/usr/bin";
 };
 
-const backendChildEnvPatch = (): Record<string, string | undefined> =>
-  Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
+const PRIMARY_CHILD_PAIRED_ZXCZ_ENV_SUFFIXES = [
+  ...WSL_FORWARDED_ZXCZ_ENV_SUFFIXES,
+  "RELEASE_BASE_URL",
+] as const;
+
+const backendChildEnvPatch = (
+  env?: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> => {
+  const patch: Record<string, string | undefined> = Object.fromEntries(
+    DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]),
+  );
+  if (env !== undefined) {
+    for (const suffix of PRIMARY_CHILD_PAIRED_ZXCZ_ENV_SUFFIXES) {
+      const value = readZxczEnv(env, suffix);
+      if (value !== undefined) {
+        patch[zxczEnvName(suffix)] = value;
+        patch[legacyT3CodeEnvName(suffix)] = value;
+      }
+    }
+  }
+  return patch;
+};
 
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
@@ -253,8 +281,9 @@ interface SharedBootstrapInput {
   readonly hostScope: string;
 }
 
-// Matches the server's DESKTOP_HOST_SCOPE_ENV.
-const DESKTOP_HOST_SCOPE_ENV = "T3CODE_DESKTOP_HOST_SCOPE";
+// Matches the server's DESKTOP_HOST_SCOPE_ENV (plus the ZXCZ_* twin).
+const DESKTOP_HOST_SCOPE_ZXCZ_ENV = zxczEnvName("DESKTOP_HOST_SCOPE");
+const DESKTOP_HOST_SCOPE_LEGACY_ENV = legacyT3CodeEnvName("DESKTOP_HOST_SCOPE");
 const HOST_SCOPE_FILE_NAME = "desktop-host-scope";
 const HOST_SCOPE_PATTERN = /^[0-9a-f]{32}$/;
 
@@ -541,6 +570,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const hostEnv = yield* HostProcess.Environment;
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -565,6 +595,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       ...buildObservabilityFragment(input.observabilitySettings),
     };
 
+    const cliPath = Option.getOrUndefined(input.cliPath);
     return {
       executablePath: process.execPath,
       // Packaged builds have a separate cache; --require prevents cache settings leaking to provider subprocesses.
@@ -577,11 +608,14 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       entryPath: environment.backendEntryPath,
       cwd: environment.backendCwd,
       env: {
-        ...backendChildEnvPatch(),
+        ...backendChildEnvPatch(hostEnv),
         ELECTRON_RUN_AS_NODE: "1",
+        ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
-        [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+        ZXCZ_CLI_PATH: cliPath,
+        T3CODE_CLI_PATH: cliPath,
+        [DESKTOP_HOST_SCOPE_ZXCZ_ENV]: input.hostScope,
+        [DESKTOP_HOST_SCOPE_LEGACY_ENV]: input.hostScope,
       },
       extendEnv: true,
       bootstrap,
@@ -685,13 +719,26 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
 
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
-  const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope };
-  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ENV];
+  const forwardedEnv: Record<string, string> = {
+    [DESKTOP_HOST_SCOPE_ZXCZ_ENV]: input.hostScope,
+    [DESKTOP_HOST_SCOPE_LEGACY_ENV]: input.hostScope,
+  };
+  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ZXCZ_ENV, DESKTOP_HOST_SCOPE_LEGACY_ENV];
   for (const name of WSL_FORWARDED_ENV_NAMES) {
     const value = env[name];
     if (value !== undefined && value.length > 0) {
       forwardedEnv[name] = value;
       forwardedEnvNames.push(name);
+    }
+  }
+  for (const suffix of WSL_FORWARDED_ZXCZ_ENV_SUFFIXES) {
+    const value = readZxczEnv(env, suffix);
+    if (value !== undefined) {
+      const zxczName = zxczEnvName(suffix);
+      const legacyName = legacyT3CodeEnvName(suffix);
+      forwardedEnv[zxczName] = value;
+      forwardedEnv[legacyName] = value;
+      forwardedEnvNames.push(zxczName, legacyName);
     }
   }
 
@@ -713,7 +760,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       ...forwardedEnv,
       ...(wslEnv !== undefined ? { WSLENV: wslEnv } : {}),
     },
-    // env already excludes T3CODE_HOME; merging the host env would restore it.
+    // env already excludes ZXCZ_HOME / T3CODE_HOME; merging the host env would restore them.
     extendEnv: false,
     bootstrap,
     bootstrapDelivery: "stdin" as const,
@@ -765,7 +812,9 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "--exec",
       "env",
       `PATH=${launchPath}`,
-      ...(preflight.t3Home === null ? [] : [`T3CODE_HOME=${preflight.t3Home}`]),
+      ...(preflight.t3Home === null
+        ? []
+        : [`ZXCZ_HOME=${preflight.t3Home}`, `T3CODE_HOME=${preflight.t3Home}`]),
       ...command,
       "--bootstrap-fd",
       "0",

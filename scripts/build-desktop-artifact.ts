@@ -19,6 +19,7 @@ import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { optionalZxczConfig, readZxczEnv, zxczConfigWithDefault } from "@t3tools/shared/zxczEnv";
 import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import gnomeCaptureBundle from "../apps/desktop/gnome-extension/bundle.json" with { type: "json" };
@@ -1263,22 +1264,22 @@ function normalizePasskeyRpDomain(value: string): string {
 export function resolveMacPasskeySigningConfiguration(
   env: Readonly<Record<string, string | undefined>>,
 ): MacPasskeySigningConfiguration {
-  const teamId = env.T3CODE_APPLE_TEAM_ID?.trim().toUpperCase() ?? "";
+  const teamId = readZxczEnv(env, "APPLE_TEAM_ID")?.trim().toUpperCase() ?? "";
   if (!APPLE_TEAM_ID_PATTERN.test(teamId)) {
     throw new InvalidAppleTeamIdError({ teamId });
   }
 
-  const provisioningProfilePath = env.T3CODE_MACOS_PROVISIONING_PROFILE?.trim() ?? "";
+  const provisioningProfilePath = readZxczEnv(env, "MACOS_PROVISIONING_PROFILE")?.trim() ?? "";
   if (provisioningProfilePath.length === 0) {
     throw new MissingMacPasskeyProvisioningProfileError();
   }
 
-  const configuredRpDomains = env.T3CODE_CLERK_PASSKEY_RP_DOMAINS?.trim();
+  const configuredRpDomains = readZxczEnv(env, "CLERK_PASSKEY_RP_DOMAINS")?.trim();
   let rpDomains: readonly string[];
   if (configuredRpDomains) {
     rpDomains = configuredRpDomains.split(",").map(normalizePasskeyRpDomain);
   } else {
-    const publishableKey = env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
+    const publishableKey = readZxczEnv(env, "CLERK_PUBLISHABLE_KEY")?.trim();
     if (!publishableKey) {
       throw new MissingMacPasskeyDomainConfigurationError();
     }
@@ -1650,18 +1651,18 @@ const AzureTrustedSigningOptionsConfig = Config.all({
 });
 
 const BuildEnvConfig = Config.all({
-  platform: Config.schema(BuildPlatform, "T3CODE_DESKTOP_PLATFORM").pipe(Config.option),
-  target: Config.String("T3CODE_DESKTOP_TARGET").pipe(Config.option),
-  arch: Config.schema(BuildArch, "T3CODE_DESKTOP_ARCH").pipe(Config.option),
-  version: Config.String("T3CODE_DESKTOP_VERSION").pipe(Config.option),
-  outputDir: Config.String("T3CODE_DESKTOP_OUTPUT_DIR").pipe(Config.option),
-  skipBuild: Config.Boolean("T3CODE_DESKTOP_SKIP_BUILD").pipe(Config.withDefault(false)),
-  keepStage: Config.Boolean("T3CODE_DESKTOP_KEEP_STAGE").pipe(Config.withDefault(false)),
-  signed: Config.Boolean("T3CODE_DESKTOP_SIGNED").pipe(Config.withDefault(false)),
-  verbose: Config.Boolean("T3CODE_DESKTOP_VERBOSE").pipe(Config.withDefault(false)),
-  mockUpdates: Config.Boolean("T3CODE_DESKTOP_MOCK_UPDATES").pipe(Config.withDefault(false)),
-  mockUpdateServerPort: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
-  wslRuntime: Config.String("T3CODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
+  platform: optionalZxczConfig("DESKTOP_PLATFORM", (name) => Config.schema(BuildPlatform, name)),
+  target: optionalZxczConfig("DESKTOP_TARGET", Config.String),
+  arch: optionalZxczConfig("DESKTOP_ARCH", (name) => Config.schema(BuildArch, name)),
+  version: optionalZxczConfig("DESKTOP_VERSION", Config.String),
+  outputDir: optionalZxczConfig("DESKTOP_OUTPUT_DIR", Config.String),
+  skipBuild: zxczConfigWithDefault("DESKTOP_SKIP_BUILD", Config.Boolean, false),
+  keepStage: zxczConfigWithDefault("DESKTOP_KEEP_STAGE", Config.Boolean, false),
+  signed: zxczConfigWithDefault("DESKTOP_SIGNED", Config.Boolean, false),
+  verbose: zxczConfigWithDefault("DESKTOP_VERBOSE", Config.Boolean, false),
+  mockUpdates: zxczConfigWithDefault("DESKTOP_MOCK_UPDATES", Config.Boolean, false),
+  mockUpdateServerPort: optionalZxczConfig("DESKTOP_MOCK_UPDATE_SERVER_PORT", Config.String),
+  wslRuntime: optionalZxczConfig("DESKTOP_WSL_RUNTIME", Config.String),
 });
 
 const MockUpdateServerPortSchema = Schema.NumberFromString.check(
@@ -1932,12 +1933,16 @@ const rustTargetIsInstalled = Effect.fn("rustTargetIsInstalled")(function* (targ
 export const preflightLinuxDesktopBuild = Effect.fn("preflightLinuxDesktopBuild")(function* (
   arch: typeof BuildArch.Type = "x64",
 ) {
-  const reuseResourceMonitor = yield* Config.Boolean("T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
-    Config.withDefault(false),
+  const reuseResourceMonitor = yield* zxczConfigWithDefault(
+    "DESKTOP_REUSE_RESOURCE_MONITOR",
+    Config.Boolean,
+    false,
   );
-  const reuseCaptureHelpers = yield* Config.Boolean(
-    "T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS",
-  ).pipe(Config.withDefault(false));
+  const reuseCaptureHelpers = yield* zxczConfigWithDefault(
+    "DESKTOP_REUSE_LINUX_CAPTURE_HELPERS",
+    Config.Boolean,
+    false,
+  );
   const needsRust = !reuseResourceMonitor || !reuseCaptureHelpers;
   const rustTarget = resolveResourceMonitorRustTargets("linux", arch)[0]!;
 
@@ -1973,8 +1978,10 @@ export const preflightMacDesktopBuild = Effect.fn("preflightMacDesktopBuild")(fu
   arch: typeof BuildArch.Type,
 ) {
   const rustTargets = resolveResourceMonitorRustTargets("mac", arch);
-  const reuseResourceMonitor = yield* Config.Boolean("T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
-    Config.withDefault(false),
+  const reuseResourceMonitor = yield* zxczConfigWithDefault(
+    "DESKTOP_REUSE_RESOURCE_MONITOR",
+    Config.Boolean,
+    false,
   );
   const checks = yield* Effect.all(
     {
@@ -2030,9 +2037,11 @@ function windowsVswherePrerequisiteScript(arch: typeof BuildArch.Type): string {
 export const preflightWindowsDesktopBuild = Effect.fn("preflightWindowsDesktopBuild")(
   function* (input: { readonly arch: typeof BuildArch.Type; readonly bundlesWslRuntime: boolean }) {
     const rustTarget = resolveResourceMonitorRustTargets("win", input.arch)[0]!;
-    const reuseResourceMonitor = yield* Config.Boolean(
-      "T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR",
-    ).pipe(Config.withDefault(false));
+    const reuseResourceMonitor = yield* zxczConfigWithDefault(
+      "DESKTOP_REUSE_RESOURCE_MONITOR",
+      Config.Boolean,
+      false,
+    );
     const python = yield* resolvePythonForNodeGyp();
     const checks = yield* Effect.all(
       {
@@ -2221,7 +2230,7 @@ export const copyDirectoryPreservingSymlinks = Effect.fn("copyDirectoryPreservin
 export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBundleIsSelfContained")(
   function* (input: { readonly asarPath: string; readonly verbose: boolean }) {
     // A PR preview's bundle is untrusted and this job may hold signing secrets, so never run it.
-    if (yield* Config.Boolean("T3CODE_DESKTOP_UNTRUSTED_BUNDLE").pipe(Config.withDefault(false))) {
+    if (yield* zxczConfigWithDefault("DESKTOP_UNTRUSTED_BUNDLE", Config.Boolean, false)) {
       yield* Effect.log(
         "[desktop-artifact] Skipped the bundle self-check for an untrusted bundle.",
       );
@@ -2312,8 +2321,10 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
   const path = yield* Path.Path;
   const [rustTarget] = resolveResourceMonitorRustTargets("linux", input.arch);
   // CI skips Rust on helper-cache hits; allow reuse without rebuilding.
-  const reuseHelpers = yield* Config.Boolean("T3CODE_DESKTOP_REUSE_LINUX_CAPTURE_HELPERS").pipe(
-    Config.withDefault(false),
+  const reuseHelpers = yield* zxczConfigWithDefault(
+    "DESKTOP_REUSE_LINUX_CAPTURE_HELPERS",
+    Config.Boolean,
+    false,
   );
   const binaryPath = path.join(
     input.repoRoot,
@@ -2375,8 +2386,10 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
   const manifestPath = path.join(input.repoRoot, "native/resource-monitor/Cargo.toml");
   const executableName = resourceMonitorExecutableName(input.platform);
   const rustTargets = resolveResourceMonitorRustTargets(input.platform, input.arch);
-  const reuseResourceMonitor = yield* Config.Boolean("T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR").pipe(
-    Config.withDefault(false),
+  const reuseResourceMonitor = yield* zxczConfigWithDefault(
+    "DESKTOP_REUSE_RESOURCE_MONITOR",
+    Config.Boolean,
+    false,
   );
   const builtBinaries: string[] = [];
 
@@ -2734,7 +2747,7 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
   fallbackRepository?: string,
 ) {
   const env = yield* Config.all({
-    updateRepository: Config.String("T3CODE_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
+    updateRepository: optionalZxczConfig("DESKTOP_UPDATE_REPOSITORY", Config.String),
     githubRepository: Config.String("GITHUB_REPOSITORY").pipe(Config.option),
   });
   const rawRepo = (

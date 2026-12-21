@@ -25,6 +25,27 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "kwallet6");
   });
 
+  it("prefers ZXCZ_HOME over T3CODE_HOME and falls back when ZXCZ_HOME is whitespace", () => {
+    const seenPaths: Array<string> = [];
+    const read = (env: NodeJS.ProcessEnv) =>
+      resolveEarlyLinuxPasswordStorePreference({
+        env,
+        homeDirectory: "/home/user",
+        joinPath,
+        readFileString: (path) => {
+          seenPaths.push(path);
+          return JSON.stringify({ linuxPasswordStore: "kwallet6" });
+        },
+      });
+
+    assert.equal(read({ ZXCZ_HOME: "/zxcz-home", T3CODE_HOME: "/legacy-home" }), "kwallet6");
+    assert.equal(read({ ZXCZ_HOME: "  \t ", T3CODE_HOME: "/legacy-home" }), "kwallet6");
+    assert.deepEqual(seenPaths, [
+      "/zxcz-home/userdata/desktop-settings.json",
+      "/legacy-home/userdata/desktop-settings.json",
+    ]);
+  });
+
   it("accepts JSONC in the early desktop settings file", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
       env: { T3CODE_HOME: "/home/user/.t3-test" },

@@ -47,8 +47,31 @@ describe("loadRepoEnv", () => {
       T3CODE_CLERK_JWT_TEMPLATE: "template_ci",
       VITE_CLERK_JWT_TEMPLATE: "template_ci",
       EXPO_PUBLIC_CLERK_JWT_TEMPLATE: "template_ci",
+      ZXCZ_RELAY_URL: "https://ci.example.test",
       T3CODE_RELAY_URL: "https://ci.example.test",
       VITE_T3CODE_RELAY_URL: "https://ci.example.test",
+    });
+
+    expect(
+      loadRepoEnv({
+        baseEnv: {
+          ZXCZ_RELAY_URL: "https://zxcz.example.test",
+          T3CODE_RELAY_URL: "https://legacy.example.test",
+        },
+        repoRoot,
+      }),
+    ).toMatchObject({
+      ZXCZ_RELAY_URL: "https://zxcz.example.test",
+      T3CODE_RELAY_URL: "https://zxcz.example.test",
+    });
+    expect(
+      loadRepoEnv({
+        baseEnv: { ZXCZ_RELAY_URL: " \t ", T3CODE_RELAY_URL: "https://legacy.example.test" },
+        repoRoot,
+      }),
+    ).toMatchObject({
+      ZXCZ_RELAY_URL: "https://legacy.example.test",
+      T3CODE_RELAY_URL: "https://legacy.example.test",
     });
   });
 });
