@@ -349,7 +349,7 @@ const nullPath = (
   return undefined;
 };
 
-/** A device configuration profile that installs `document` for `com.t3tools.t3code`. */
+/** A device configuration profile that installs `document` for `de.zxcz.code`. */
 export function macosProfile(
   document: ManagedPolicyDocument,
   uuids: { readonly profile: string; readonly payload: string },
@@ -370,8 +370,8 @@ export function macosProfile(
     PayloadContent: [
       {
         PayloadDisplayName: "zxcz Code policy",
-        PayloadIdentifier: `com.t3tools.t3code.policy.${uuids.payload}`,
-        PayloadType: "com.t3tools.t3code",
+        PayloadIdentifier: `de.zxcz.code.policy.${uuids.payload}`,
+        PayloadType: "de.zxcz.code",
         PayloadUUID: uuids.payload,
         PayloadVersion: 1,
         ...document,
@@ -379,7 +379,7 @@ export function macosProfile(
     ],
     PayloadDescription: "Configures zxcz Code for every user on this Mac.",
     PayloadDisplayName: `zxcz Code policy for ${document.organization}`,
-    PayloadIdentifier: `com.t3tools.t3code.policy`,
+    PayloadIdentifier: `de.zxcz.code.policy`,
     PayloadOrganization: document.organization,
     PayloadScope: "System",
     PayloadType: "Configuration",

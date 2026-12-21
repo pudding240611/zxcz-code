@@ -16,7 +16,8 @@ export const AgentResourceBudgetSummary = Schema.Struct({
 export type AgentResourceBudgetSummary = typeof AgentResourceBudgetSummary.Type;
 
 const CGROUP_ROOT = "/sys/fs/cgroup";
-const AGENT_CGROUP = /^(?:app-t3code\.slice|app-t3code-agents.*\.slice|t3code-.*\.scope)$/;
+const AGENT_CGROUP =
+  /^(?:app-(?:zxcz|t3code)\.slice|app-(?:zxcz|t3code)-agents.*\.slice|(?:zxcz|t3code)-.*\.scope)$/;
 
 const readBytes = (value: string | undefined) => {
   const digits = value?.trim();
