@@ -684,6 +684,8 @@ pub struct DispatchMessageCommand {
     pub attachments: Vec<Value>,
     pub dispatch_mode: DispatchMode,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_source: Option<&'static str>,
@@ -723,6 +725,7 @@ impl DispatchMessageCommand {
             text: text.into(),
             attachments,
             dispatch_mode,
+            fresh_context: None,
             created_by: Some("user"),
             creation_source: Some("web"),
         }
@@ -834,6 +837,66 @@ pub fn thread_simple_command(command_type: &str, thread_id: &str) -> Value {
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "threadId": thread_id,
     })
+}
+
+pub fn queued_run_cancel_command(thread_id: &str, run_id: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.cancel",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+    })
+}
+
+pub fn queued_run_edit_command(thread_id: &str, run_id: &str, text: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.edit",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+        "text": text,
+    })
+}
+
+pub fn queued_run_reorder_command(
+    thread_id: &str,
+    run_id: &str,
+    before_run_id: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "type": "queued-run.reorder",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+        "beforeRunId": before_run_id,
+    })
+}
+
+pub fn queued_run_start_command(thread_id: &str, run_id: &str) -> Value {
+    serde_json::json!({
+        "type": "queued-run.start",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "runId": run_id,
+    })
+}
+
+pub fn queued_message_promote_to_steer_command(
+    thread_id: &str,
+    queued_run_id: &str,
+    target_run_id: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "queued-message.promote-to-steer",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "queuedRunId": queued_run_id,
+        "targetRunId": target_run_id,
+    })
+}
+
+pub fn queue_resume_command(thread_id: &str) -> Value {
+    thread_simple_command("queue.resume", thread_id)
 }
 
 pub fn thread_visit_command(thread_id: &str) -> Value {
@@ -1442,5 +1505,35 @@ mod tests {
         assert_eq!(unsnooze["type"], "thread.unsnooze");
         assert_eq!(unsnooze["threadId"], "t-1");
         assert_eq!(unsnooze["reason"], "user");
+    }
+
+    #[test]
+    fn builds_valid_queued_run_and_steer_commands() {
+        let cancel = queued_run_cancel_command("t-1", "r-q1");
+        assert_eq!(cancel["type"], "queued-run.cancel");
+        assert_eq!(cancel["threadId"], "t-1");
+        assert_eq!(cancel["runId"], "r-q1");
+
+        let edit = queued_run_edit_command("t-1", "r-q1", "updated prompt");
+        assert_eq!(edit["type"], "queued-run.edit");
+        assert_eq!(edit["text"], "updated prompt");
+
+        let reorder = queued_run_reorder_command("t-1", "r-q2", Some("r-q1"));
+        assert_eq!(reorder["type"], "queued-run.reorder");
+        assert_eq!(reorder["beforeRunId"], "r-q1");
+
+        let reorder_end = queued_run_reorder_command("t-1", "r-q1", None);
+        assert!(reorder_end["beforeRunId"].is_null());
+
+        let start = queued_run_start_command("t-1", "r-q1");
+        assert_eq!(start["type"], "queued-run.start");
+
+        let steer = queued_message_promote_to_steer_command("t-1", "r-q1", "r-active");
+        assert_eq!(steer["type"], "queued-message.promote-to-steer");
+        assert_eq!(steer["queuedRunId"], "r-q1");
+        assert_eq!(steer["targetRunId"], "r-active");
+
+        let resume = queue_resume_command("t-1");
+        assert_eq!(resume["type"], "queue.resume");
     }
 }

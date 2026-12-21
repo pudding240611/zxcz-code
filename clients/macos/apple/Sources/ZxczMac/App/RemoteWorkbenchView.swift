@@ -124,6 +124,11 @@ private struct WorkspaceSessionPane: View {
     @State private var popup = ComposerPopupState()
     @State private var composerFocused: Bool = false
     @State private var composerHovered: Bool = false
+    @State private var composerCursorLocation: Int = 0
+    @State private var requestedCursorLocation: Int? = nil
+    @State private var cursorSyncToken: Int = 0
+    @State private var editingQueuedRunId: String? = nil
+    @State private var freshSessionArmed: Bool = false
     @State private var mentionTask: Task<Void, Never>?
     @State private var providerSlashCommands: [SlashCommandOption] = []
     @State private var loadedSlashCommands = false
@@ -274,6 +279,9 @@ private struct WorkspaceSessionPane: View {
             mentionTask = nil
             popup.reset(for: newVisit)
             isDropTargeted = false
+            editingQueuedRunId = nil
+            freshSessionArmed = false
+            composerCursorLocation = (draft.text as NSString).length
         }
         .task(id: transcriptFindKey) {
             let key = transcriptFindKey
@@ -871,7 +879,101 @@ private struct WorkspaceSessionPane: View {
         let filteredSlash = filteredSlashCommands
         let activeMentionResults = popup.visit == visit ? popup.mentionResults : []
         let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(activeMentionResults.count, 6)
+        let queuedRuns = thread?.queuedRuns ?? []
         return VStack(alignment: .leading, spacing: 6) {
+            if !queuedRuns.isEmpty, let tid = threadId {
+                QueuedRunsControlView(
+                    queuedRuns: queuedRuns,
+                    activeRunId: runId,
+                    editingRunId: editingQueuedRunId,
+                    canAct: canAct,
+                    onSteerOrStart: { item in
+                        store.steerOrStartQueuedRun(
+                            threadId: tid,
+                            queuedRunId: item.runId,
+                            targetRunId: item.freshContext ? nil : runId,
+                            secondary: !isPrimary
+                        )
+                    },
+                    onEdit: { item in
+                        beginEditingQueuedRun(item, on: visit)
+                    },
+                    onCancelEdit: {
+                        editingQueuedRunId = nil
+                        setDraftText("", on: visit, moveCaretTo: 0)
+                    },
+                    onReorder: { item, delta in
+                        let ids = queuedRuns.map(\.runId)
+                        guard let idx = ids.firstIndex(of: item.runId),
+                              let beforeId = QueuedRunReorderHelper.beforeRunId(runIds: ids, fromIndex: idx, delta: delta) else {
+                            return
+                        }
+                        store.reorderQueuedRun(threadId: tid, runId: item.runId, beforeRunId: beforeId, secondary: !isPrimary)
+                    },
+                    onCancel: { item in
+                        if editingQueuedRunId == item.runId {
+                            editingQueuedRunId = nil
+                        }
+                        store.cancelQueuedRun(threadId: tid, runId: item.runId, secondary: !isPrimary)
+                    },
+                    onResumeQueue: {
+                        store.resumeThreadQueue(threadId: tid, secondary: !isPrimary)
+                    }
+                )
+            }
+
+            if let editRunId = editingQueuedRunId {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.accent)
+                    Text("Editing queued message")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Spacer()
+                    Button("Cancel") {
+                        editingQueuedRunId = nil
+                        setDraftText("", on: visit, moveCaretTo: 0)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    Button("Save") {
+                        saveEditedQueuedRun(editRunId, on: visit)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !canAct)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.accent.opacity(0.35), lineWidth: 0.7))
+            } else if freshSessionArmed {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.accent)
+                    Text("New session armed (/clear) — next message starts fresh context while keeping history visible.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        freshSessionArmed = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel /clear")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(theme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.accent.opacity(0.3), lineWidth: 0.7))
+            }
+
             if !filteredSlash.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(filteredSlash.prefix(8).enumerated()), id: \.element.id) { idx, item in
@@ -1004,7 +1106,27 @@ private struct WorkspaceSessionPane: View {
                     minHeight: 28,
                     maxHeight: 160,
                     hasActivePopup: activePopupCount > 0,
+                    requestedCursorLocation: requestedCursorLocation,
+                    cursorSyncToken: cursorSyncToken,
                     onSubmit: { send(visit, runId: runId, queueIfActive: false) },
+                    onSteerNextQueued: {
+                        guard canAct, let tid = threadId, let first = (thread?.queuedRuns ?? []).first else { return false }
+                        store.steerOrStartQueuedRun(
+                            threadId: tid,
+                            queuedRunId: first.runId,
+                            targetRunId: first.freshContext ? nil : runId,
+                            secondary: !isPrimary
+                        )
+                        return true
+                    },
+                    onEditLatestQueued: {
+                        guard canAct, let latest = (thread?.queuedRuns ?? []).last(where: \.editable) else { return false }
+                        beginEditingQueuedRun(latest, on: visit)
+                        return true
+                    },
+                    onCursorChange: { loc in
+                        composerCursorLocation = loc
+                    },
                     onPasteImageURLs: { urls in
                         loadImageURLs(urls, on: visit)
                     },
@@ -1322,7 +1444,12 @@ private struct WorkspaceSessionPane: View {
         mentionTask?.cancel()
         mentionTask = nil
         let cwd = store.workspaceRoot(for: visit.origin.thread)
-        let action = popup.updateTriggers(for: text, on: visit, hasWorkspaceRoot: cwd != nil)
+        let action = popup.updateTriggers(
+            for: text,
+            on: visit,
+            hasWorkspaceRoot: cwd != nil,
+            caretUtf16Offset: composerCursorLocation
+        )
         guard let query = action.mentionSearchQuery, let token = action.token, let cwd else {
             return
         }
@@ -1352,42 +1479,85 @@ private struct WorkspaceSessionPane: View {
         }
     }
 
+    private func setDraftText(_ updated: String, on visit: ComposerDraftState.Visit, moveCaretTo caretUtf16: Int? = nil) {
+        if isPrimary { store.editDraft(updated, on: visit) }
+        else { store.editSecondaryDraft(updated, on: visit) }
+        if let caretUtf16 {
+            composerCursorLocation = caretUtf16
+            requestedCursorLocation = caretUtf16
+            cursorSyncToken &+= 1
+        }
+    }
+
+    private func beginEditingQueuedRun(_ item: FfiQueuedRunSummary, on visit: ComposerDraftState.Visit) {
+        guard owns(visit), item.editable else { return }
+        dismissPopups()
+        editingQueuedRunId = item.runId
+        setDraftText(item.text, on: visit, moveCaretTo: (item.text as NSString).length)
+    }
+
+    private func saveEditedQueuedRun(_ runId: String, on visit: ComposerDraftState.Visit) {
+        guard owns(visit), let tid = threadId else { return }
+        let updated = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !updated.isEmpty else { return }
+        store.editQueuedRun(threadId: tid, runId: runId, text: updated, secondary: !isPrimary) {
+            self.editingQueuedRunId = nil
+            self.setDraftText("", on: visit, moveCaretTo: 0)
+        }
+    }
+
     private func applySlashCommand(_ item: SlashCommandOption, on visit: ComposerDraftState.Visit) {
         guard owns(visit) else { return }
+        let range = popup.triggerRangeUtf16
         dismissPopups()
-        // Instant mode toggles for /plan and /build when typed at prompt start
         let current = draft.text
         if current.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
-            if item.command == "plan" {
+            switch item.command {
+            case "plan":
                 if isPrimary { store.setActiveThreadInteractionMode("plan") }
                 else { store.setSecondaryThreadInteractionMode("plan", on: visit) }
-                if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
+                setDraftText("", on: visit, moveCaretTo: 0)
                 return
-            } else if item.command == "build" {
+            case "build":
                 if isPrimary { store.setActiveThreadInteractionMode("default") }
                 else { store.setSecondaryThreadInteractionMode("default", on: visit) }
-                if isPrimary { store.editDraft("", on: visit) } else { store.editSecondaryDraft("", on: visit) }
+                setDraftText("", on: visit, moveCaretTo: 0)
                 return
+            case "clear":
+                freshSessionArmed = true
+                setDraftText("", on: visit, moveCaretTo: 0)
+                return
+            case "model":
+                setDraftText("", on: visit, moveCaretTo: 0)
+                showModelPopover = true
+                return
+            default:
+                break
             }
         }
-        if let slashIdx = current.lastIndex(of: "/") {
+        if let range {
+            let replaced = CaretTriggerReplacement.replace(in: current, utf16Range: range, with: "/\(item.command) ")
+            setDraftText(replaced.text, on: visit, moveCaretTo: replaced.newCaretUtf16)
+        } else if let slashIdx = current.lastIndex(of: "/") {
             let prefix = String(current[..<slashIdx])
             let updated = "\(prefix)/\(item.command) "
-            if isPrimary { store.editDraft(updated, on: visit) }
-            else { store.editSecondaryDraft(updated, on: visit) }
+            setDraftText(updated, on: visit, moveCaretTo: (updated as NSString).length)
         }
     }
 
     private func insertMention(_ path: String, on visit: ComposerDraftState.Visit) {
         guard owns(visit) else { return }
         let current = draft.text
-        if let atIndex = current.lastIndex(of: "@") {
+        let range = popup.triggerRangeUtf16
+        dismissPopups()
+        if let range {
+            let replaced = CaretTriggerReplacement.replace(in: current, utf16Range: range, with: "@\(path) ")
+            setDraftText(replaced.text, on: visit, moveCaretTo: replaced.newCaretUtf16)
+        } else if let atIndex = current.lastIndex(of: "@") {
             let prefix = String(current[..<atIndex])
             let updated = "\(prefix)@\(path) "
-            if isPrimary { store.editDraft(updated, on: visit) }
-            else { store.editSecondaryDraft(updated, on: visit) }
+            setDraftText(updated, on: visit, moveCaretTo: (updated as NSString).length)
         }
-        dismissPopups()
     }
 
     private func owns(_ visit: ComposerDraftState.Visit) -> Bool {
@@ -1395,11 +1565,144 @@ private struct WorkspaceSessionPane: View {
             store.activeProfile?.environmentId == visit.origin.environment
     }
 
+    private func applyModelSlashQuery(_ query: String, on visit: ComposerDraftState.Visit) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            setDraftText("", on: visit, moveCaretTo: 0)
+            showModelPopover = true
+            return
+        }
+        let enabledProviders = store.providers.filter(\.enabled)
+        let pool = enabledProviders.isEmpty ? store.providers : enabledProviders
+        for provider in pool {
+            if let match = provider.models.first(where: {
+                $0.slug.lowercased() == q || $0.name.lowercased() == q
+            }) ?? provider.models.first(where: {
+                $0.slug.lowercased().contains(q) || $0.name.lowercased().contains(q)
+            }) {
+                if isPrimary {
+                    store.selectActiveThreadModel(
+                        providerInstanceId: provider.instanceId,
+                        driver: provider.driver,
+                        model: match.slug
+                    )
+                } else if let tid = threadId, let envId = store.activeProfile?.environmentId {
+                    let gen = store.connectionGeneration
+                    Task {
+                        _ = try? await store.callRpc(
+                            "orchestration.dispatchCommand",
+                            payload: [
+                                "type": "thread.model-selection.set",
+                                "commandId": "cmd:\(UUID().uuidString.lowercased())",
+                                "threadId": tid,
+                                "modelSelection": [
+                                    "instanceId": provider.instanceId,
+                                    "provider": provider.driver,
+                                    "model": match.slug,
+                                ],
+                            ],
+                            environmentId: envId,
+                            on: gen
+                        )
+                    }
+                }
+                setDraftText("", on: visit, moveCaretTo: 0)
+                return
+            }
+        }
+        setDraftText("", on: visit, moveCaretTo: 0)
+        showModelPopover = true
+    }
+
     private func send(_ visit: ComposerDraftState.Visit, runId: String?, queueIfActive: Bool) {
         guard owns(visit), canAct else { return }
         dismissPopups()
         let secondaryPane = !isPrimary
+        if let editRunId = editingQueuedRunId {
+            saveEditedQueuedRun(editRunId, on: visit)
+            return
+        }
         let pendingImages = store.pendingAttachments(for: visit, secondary: secondaryPane)
+
+        if pendingImages.isEmpty, let slashAction = SlashCommandDispatch.parse(draft.text) {
+            switch slashAction {
+            case .sideChat(let prompt):
+                if let tid = threadId {
+                    setDraftText("", on: visit, moveCaretTo: 0)
+                    store.startSideChat(fromThreadId: tid, prompt: prompt, secondary: secondaryPane)
+                }
+                return
+            case .clearFreshSession:
+                freshSessionArmed = true
+                setDraftText("", on: visit, moveCaretTo: 0)
+                return
+            case .model(let query):
+                applyModelSlashQuery(query, on: visit)
+                return
+            case .setInteractionMode(let mode):
+                if isPrimary { store.setActiveThreadInteractionMode(mode) }
+                else { store.setSecondaryThreadInteractionMode(mode, on: visit) }
+                setDraftText("", on: visit, moveCaretTo: 0)
+                return
+            case .audit(let focus):
+                if let tid = threadId {
+                    let reviewers = store.configuredCrossModelAuditReviewers().map {
+                        AuditReviewerTarget(instanceId: $0.instanceId, model: $0.model, optionsSummary: $0.optionsSummary)
+                    }
+                    let auditPrompt = CrossModelAuditPromptBuilder.build(
+                        focus: focus,
+                        currentInstanceId: thread?.providerInstanceId,
+                        currentModel: thread?.modelSelection?.model ?? thread?.modelLabel,
+                        configuredReviewers: reviewers
+                    )
+                    let useFresh = freshSessionArmed
+                    store.dispatchCustomMessage(
+                        threadId: tid,
+                        text: auditPrompt,
+                        freshContext: useFresh,
+                        runId: runId,
+                        queueIfActive: queueIfActive,
+                        secondary: secondaryPane
+                    ) {
+                        self.freshSessionArmed = false
+                        self.setDraftText("", on: visit, moveCaretTo: 0)
+                    }
+                }
+                return
+            case .compact(let text):
+                if let tid = threadId {
+                    store.dispatchCustomMessage(
+                        threadId: tid,
+                        text: text,
+                        freshContext: false,
+                        runId: runId,
+                        queueIfActive: runId != nil,
+                        secondary: secondaryPane
+                    ) {
+                        self.setDraftText("", on: visit, moveCaretTo: 0)
+                    }
+                }
+                return
+            }
+        }
+
+        if freshSessionArmed, pendingImages.isEmpty, let tid = threadId {
+            let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            store.dispatchCustomMessage(
+                threadId: tid,
+                text: text,
+                freshContext: true,
+                runId: runId,
+                queueIfActive: true,
+                secondary: secondaryPane
+            ) {
+                self.freshSessionArmed = false
+                self.setDraftText("", on: visit, moveCaretTo: 0)
+            }
+            return
+        }
+
         // Use the rich path whenever images are attached or user explicitly chose Queue.
         if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
             let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")

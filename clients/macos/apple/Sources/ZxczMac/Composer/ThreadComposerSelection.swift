@@ -274,6 +274,7 @@ struct ComposerPopupState: Equatable {
     private(set) var visit: ComposerDraftState.Visit?
     private(set) var slashQuery: String?
     private(set) var mentionQuery: String?
+    private(set) var triggerRangeUtf16: NSRange?
     private(set) var mentionResults: [String] = []
     private(set) var selectedIndex = 0
     private(set) var mentionToken: UInt64 = 0
@@ -284,7 +285,7 @@ struct ComposerPopupState: Equatable {
     }
 
     mutating func dismiss() {
-        slashQuery = nil; mentionQuery = nil; mentionResults = []; selectedIndex = 0; mentionToken &+= 1
+        slashQuery = nil; mentionQuery = nil; triggerRangeUtf16 = nil; mentionResults = []; selectedIndex = 0; mentionToken &+= 1
     }
 
     mutating func moveSelection(delta: Int, activeCount: Int) {
@@ -292,29 +293,65 @@ struct ComposerPopupState: Equatable {
     }
 
     mutating func updateTriggers(
-        for text: String, on expectedVisit: ComposerDraftState.Visit, hasWorkspaceRoot: Bool
+        for text: String,
+        on expectedVisit: ComposerDraftState.Visit,
+        hasWorkspaceRoot: Bool,
+        caretUtf16Offset: Int? = nil
     ) -> TriggerAction {
         if visit != expectedVisit { reset(for: expectedVisit) }
         selectedIndex = 0
-        if let slashIdx = text.lastIndex(of: "/") {
-            let afterSlash = String(text[text.index(after: slashIdx)...])
-            let validBoundary = slashIdx == text.startIndex || text[text.index(before: slashIdx)].isWhitespace
-            if validBoundary && !afterSlash.contains(" ") && !afterSlash.contains("\n")
-                && !afterSlash.contains("/") && afterSlash.count <= 48 {
-                slashQuery = afterSlash; mentionQuery = nil; mentionResults = []; mentionToken &+= 1
+        let ns = text as NSString
+        let cursor = max(0, min(caretUtf16Offset ?? ns.length, ns.length))
+
+        // Scan backward from caret to start of the whitespace-delimited token.
+        var tokenStart = cursor
+        while tokenStart > 0 {
+            let unit = ns.character(at: tokenStart - 1)
+            if let scalar = UnicodeScalar(unit), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                break
+            }
+            tokenStart -= 1
+        }
+        let tokenRange = NSRange(location: tokenStart, length: cursor - tokenStart)
+        let token = ns.substring(with: tokenRange)
+
+        if token.hasPrefix("/") {
+            let afterSlash = String(token.dropFirst())
+            // Check that the remainder of the current word after the caret also has no second '/'.
+            var wordEnd = cursor
+            while wordEnd < ns.length {
+                let unit = ns.character(at: wordEnd)
+                if let scalar = UnicodeScalar(unit), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    break
+                }
+                wordEnd += 1
+            }
+            let fullWordRest = ns.substring(with: NSRange(location: tokenStart + 1, length: max(0, wordEnd - tokenStart - 1)))
+            if !fullWordRest.contains("/") && !fullWordRest.contains("\\") && afterSlash.count <= 48 {
+                slashQuery = afterSlash
+                mentionQuery = nil
+                triggerRangeUtf16 = tokenRange
+                mentionResults = []
+                mentionToken &+= 1
                 return TriggerAction(mentionSearchQuery: nil, token: nil)
             }
         }
         slashQuery = nil
-        if hasWorkspaceRoot, let atIndex = text.lastIndex(of: "@") {
-            let afterAt = String(text[text.index(after: atIndex)...])
-            let validBoundary = atIndex == text.startIndex || text[text.index(before: atIndex)].isWhitespace
-            if validBoundary && !afterAt.contains(" ") && !afterAt.contains("\n") && afterAt.count <= 64 {
-                mentionQuery = afterAt; mentionResults = []; mentionToken &+= 1
+
+        if hasWorkspaceRoot, token.hasPrefix("@") {
+            let afterAt = String(token.dropFirst())
+            if afterAt.count <= 64 {
+                mentionQuery = afterAt
+                triggerRangeUtf16 = tokenRange
+                mentionResults = []
+                mentionToken &+= 1
                 return TriggerAction(mentionSearchQuery: afterAt, token: mentionToken)
             }
         }
-        mentionQuery = nil; mentionResults = []; mentionToken &+= 1
+        mentionQuery = nil
+        triggerRangeUtf16 = nil
+        mentionResults = []
+        mentionToken &+= 1
         return TriggerAction(mentionSearchQuery: nil, token: nil)
     }
 

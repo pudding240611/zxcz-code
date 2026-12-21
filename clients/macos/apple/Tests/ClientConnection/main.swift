@@ -485,7 +485,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     var detail = FfiThreadDetailViewModel(visitId: store.selectedVisitId!, threadId: "same", title: "A only", status: .empty, sequence: nil,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
+        rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
                                   installed: true, version: nil, status: "", authStatus: "unknown", authEmail: nil,
                                   canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
@@ -729,7 +729,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         return .init(visitId: visit, threadId: id, title: id, status: .live, sequence: nil,
             activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
             branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-            rows: [], pendingRequests: [request], subagents: [], hasMoreHistory: false, historyCursor: nil)
+            rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
     let leftDetail = detail("left", visit: store.selectedVisitId!)
     let rightDetail = detail("right", visit: rightId)
@@ -915,7 +915,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t-wt", title: "WT", status: .live, sequence: 1,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: "feat/wt-updated", worktreePath: "/repos/worktrees/feat-wt-2", latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     )
     obsB.onThreadUpdated(view: wtDetail)
     await drainObserver()
@@ -1032,7 +1032,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func meta(_ title: String, _ status: FfiSyncStatus, _ seq: UInt64?, _ chars: UInt64) -> FfiThreadMetadata {
         .init(title: title, status: status, sequence: seq, activeRunId: "run-1", activeRunStatus: "running",
               providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access", interactionMode: "default", branch: "main",
-              worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
+              worktreePath: nil, latestRunOutputChars: chars, telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
 
     var shell = store.sidebar; shell.status = .live; shell.threads = [sidebarRow("left"), sidebarRow("right")]
@@ -1050,11 +1050,11 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     let leftSnap = FfiThreadDetailViewModel(visitId: leftVisit, threadId: "left", title: "Left", status: .live, sequence: 1,
         activeRunId: "run-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-a", modelSelection: nil, runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 5, telemetry: emptyTurnTelemetry,
-        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
+        rows: [row(0, "l0", text: "Hello", streaming: true)], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     let rightSnap = FfiThreadDetailViewModel(visitId: rightVisit, threadId: "right", title: "Right", status: .live, sequence: 1,
         activeRunId: "run-2", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "model-b", modelSelection: nil, runtimeMode: "full-access",
         interactionMode: "default", branch: "main", worktreePath: nil, latestRunOutputChars: 2, telemetry: emptyTurnTelemetry,
-        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
+        rows: [row(0, "r0", text: "Hi", streaming: true)], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     obs.onThreadUpdated(view: leftSnap); obs.onThreadUpdated(view: rightSnap)
     await drainObserver()
     precondition(store.activeThread?.rows.isEmpty == true && store.secondaryThread?.rows.isEmpty == true)
@@ -1200,7 +1200,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     func detail(_ id: String, visit: UInt64, requests: [FfiPendingRequestCard]) -> FfiThreadDetailViewModel {
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1, activeRunId: nil, activeRunStatus: nil,
               providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil, branch: nil, worktreePath: nil,
-              latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, subagents: [], hasMoreHistory: false, historyCursor: nil)
+              latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: requests, subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
     observer.onThreadUpdated(view: detail("primary", visit: primaryVisit, requests: [
         card("req-live", thread: "primary", cap: "live", dismissible: false),
@@ -1285,7 +1285,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     store.editDraft("send immediately", on: v2)
@@ -1360,7 +1360,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1,
               activeRunId: runId, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
               branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-              rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil)
+              rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
     var shell = store.sidebar
     shell.status = .live
@@ -1644,7 +1644,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: gateStore.selectedVisitId!, threadId: "t1", title: "t1", status: .live, sequence: 1,
         activeRunId: "run-old", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [approvalCard, userInputCard], subagents: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [approvalCard, userInputCard], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     precondition(WorkbenchSession.primary.summary(in: gateStore).status == .attention)
@@ -1691,7 +1691,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: gateStore.selectedVisitId!, threadId: "t2", title: "t2", status: .live, sequence: 1,
         activeRunId: "run-new", activeRunStatus: "running", providerInstanceId: nil, modelLabel: "m1", modelSelection: nil, runtimeMode: nil, interactionMode: "default",
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
 
@@ -1907,7 +1907,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: sel1.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel1,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     precondition(store.activeThread?.modelSelection == sel1 && store.activeThread?.runtimeMode == "auto")
@@ -1930,7 +1930,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             title: "T1", status: .live, sequence: 2, activeRunId: nil, activeRunStatus: nil,
             providerInstanceId: sel2.instanceId, modelLabel: "claude-opus-5-5", modelSelection: sel2, runtimeMode: "auto",
             interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
-            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
         ),
         removedItemIds: [], upserts: [], textAppends: []
     ))
@@ -1981,7 +1981,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
             providerInstanceId: sel3.instanceId, modelLabel: "gpt-6.3-astra", modelSelection: sel3, runtimeMode: "auto",
             interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0,
-            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+            telemetry: emptyTurnTelemetry, pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
         ),
         removedItemIds: [], upserts: [], textAppends: []
     ))
@@ -2124,7 +2124,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: UInt64(core.reserved.count), threadId: "t2", title: "T2", status: .live, sequence: 1,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: "auto",
         interactionMode: "default", branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
-        rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     )
     obs.onThreadUpdated(view: secLive)
     await drainObserver()
@@ -2193,7 +2193,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 3,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     let plainRaceVisit = store.composer.visit!
@@ -2270,7 +2270,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 4,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     let plainReconnectVisit = store.composer.visit!
@@ -2391,7 +2391,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 10,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: selA.instanceId, modelLabel: "model-a", modelSelection: selA,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     let switchGate = Gate()
@@ -2410,7 +2410,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t3", title: "T3", status: .live, sequence: 12,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: selC.instanceId, modelLabel: "model-c", modelSelection: selC,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     precondition(!store.isActiveThreadModelSwitchPending, "authoritative live snapshot on revisit must clear acknowledged pending switch")
@@ -2442,7 +2442,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 5,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
-        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], hasMoreHistory: false, historyCursor: nil
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
     ))
     await drainObserver()
     let importDuringSendVisit = store.composer.visit!
@@ -2478,7 +2478,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
         runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
         latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [],
-        hasMoreHistory: true, historyCursor: "cursor-page-1"
+        queuedRuns: [], hasMoreHistory: true, historyCursor: "cursor-page-1"
     ))
     await drainObserver()
     let histGate = Gate()

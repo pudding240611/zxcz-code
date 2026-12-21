@@ -469,8 +469,8 @@ final class ClientStore {
     }
 
     @discardableResult
-    private func perform<T>(on generation: UUID, _ work: @Sendable @escaping () throws -> T,
-                            ifStale: (() -> Void)? = nil, then finish: @escaping (Result<T, Error>) -> Void) -> Task<Void, Never> {
+    func perform<T>(on generation: UUID, _ work: @Sendable @escaping () throws -> T,
+                    ifStale: (() -> Void)? = nil, then finish: @escaping (Result<T, Error>) -> Void) -> Task<Void, Never> {
         Task {
             guard connectionGeneration == generation else { ifStale?(); return }
             let result = await Self.background(work)
@@ -2416,6 +2416,7 @@ final class ClientStore {
             || previous.worktreePath != next.worktreePath
             || previous.pendingRequests != next.pendingRequests
             || previous.subagents != next.subagents
+            || previous.queuedRuns != next.queuedRuns
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2437,6 +2438,7 @@ final class ClientStore {
         thread.telemetry = meta.telemetry
         thread.pendingRequests = meta.pendingRequests
         thread.subagents = meta.subagents
+        thread.queuedRuns = meta.queuedRuns
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }

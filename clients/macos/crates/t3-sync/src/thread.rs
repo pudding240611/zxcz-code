@@ -93,6 +93,17 @@ pub struct SubagentSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedRunSummary {
+    pub run_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub fresh_context: bool,
+    pub queue_held: bool,
+    pub editable: bool,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMetadata {
     pub title: String,
     pub status: SyncStatus,
@@ -113,6 +124,8 @@ pub struct ThreadMetadata {
     pub pending_requests: Vec<PendingRequestCard>,
     #[serde(default)]
     pub subagents: Vec<SubagentSummary>,
+    #[serde(default)]
+    pub queued_runs: Vec<QueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -188,6 +201,8 @@ pub struct ThreadDetailViewModel {
     pub pending_requests: Vec<PendingRequestCard>,
     #[serde(default)]
     pub subagents: Vec<SubagentSummary>,
+    #[serde(default)]
+    pub queued_runs: Vec<QueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -211,6 +226,7 @@ impl ThreadDetailViewModel {
             telemetry: self.telemetry.clone(),
             pending_requests: self.pending_requests.clone(),
             subagents: self.subagents.clone(),
+            queued_runs: self.queued_runs.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -239,6 +255,7 @@ impl ThreadDetailViewModel {
             self.telemetry = meta.telemetry.clone();
             self.pending_requests = meta.pending_requests.clone();
             self.subagents = meta.subagents.clone();
+            self.queued_runs = meta.queued_runs.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
         }
@@ -1114,6 +1131,7 @@ impl ThreadStore {
                 telemetry: TurnTelemetry::default(),
                 pending_requests: Vec::new(),
                 subagents: Vec::new(),
+                queued_runs: Vec::new(),
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
             };
@@ -1291,6 +1309,8 @@ impl ThreadStore {
             })
             .collect();
 
+        let queued_runs = extract_user_queued_runs(proj);
+
         ThreadMetadata {
             title,
             status: self.status.clone(),
@@ -1308,6 +1328,7 @@ impl ThreadStore {
             telemetry,
             pending_requests,
             subagents,
+            queued_runs,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -1347,10 +1368,89 @@ impl ThreadStore {
             rows,
             pending_requests: meta.pending_requests,
             subagents: meta.subagents,
+            queued_runs: meta.queued_runs,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
     }
+}
+
+/// Port of `getUserQueuedThreadRuns` + `deriveThreadQueueWorkflowState` in
+/// `packages/client-runtime/src/state/threadWorkflows.ts`.
+fn extract_user_queued_runs(proj: &ThreadProjection) -> Vec<QueuedRunSummary> {
+    if !proj
+        .runs
+        .iter()
+        .any(|r| str_field(r, "status") == Some("queued"))
+    {
+        return Vec::new();
+    }
+    let msg_by_id: HashMap<&str, &Value> = proj
+        .messages
+        .iter()
+        .filter_map(|m| Some((str_field(m, "id")?, m)))
+        .collect();
+    let mut entries: Vec<(i64, i64, QueuedRunSummary)> = Vec::new();
+    for run in &proj.runs {
+        if str_field(run, "status") != Some("queued") {
+            continue;
+        }
+        let Some(run_id) = str_field(run, "id") else {
+            continue;
+        };
+        let message_id = str_field(run, "userMessageId").unwrap_or("");
+        let msg = msg_by_id.get(message_id).copied();
+        if let Some(m) = msg
+            && (m.get("delegatedCompletion").is_some_and(|v| !v.is_null())
+                || m.get("notification").is_some_and(|v| !v.is_null()))
+        {
+            continue;
+        }
+        if msg.is_none() && message_id == run_id {
+            // Provider wake synthetic run without a user message.
+            continue;
+        }
+        let text = msg
+            .and_then(|m| str_field(m, "text"))
+            .unwrap_or("")
+            .to_string();
+        let editable = msg
+            .and_then(|m| m.get("context"))
+            .and_then(|c| c.get("guest"))
+            .is_none_or(Value::is_null);
+        let fresh_context = run
+            .get("freshContext")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let queue_held = run
+            .get("queueHeld")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let created_at = msg
+            .and_then(|m| str_field(m, "createdAt"))
+            .or_else(|| str_field(run, "createdAt"))
+            .map(ToString::to_string);
+        let queue_pos = run
+            .get("queuePosition")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let ordinal = run.get("ordinal").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        entries.push((
+            queue_pos,
+            ordinal,
+            QueuedRunSummary {
+                run_id: run_id.to_string(),
+                message_id: message_id.to_string(),
+                text,
+                fresh_context,
+                queue_held,
+                editable,
+                created_at,
+            },
+        ));
+    }
+    entries.sort_by_key(|(pos, ord, _)| (*pos, *ord));
+    entries.into_iter().map(|(_, _, summary)| summary).collect()
 }
 
 fn parse_model_selection(thread: &Value) -> Option<ThreadModelSelection> {
@@ -4124,6 +4224,47 @@ mod tests {
         assert_eq!(after_reconnect.history_cursor.as_deref(), Some("cur-2"));
         assert!(after_reconnect.has_more_history);
         assert_eq!(after_reconnect.subagents.len(), 2);
+    }
+
+    #[test]
+    fn extracts_user_queued_runs_in_queue_order_excluding_automatic_notifications() {
+        let mut store = ThreadStore::new("t-q");
+        let proj = json!({
+            "thread": { "id": "t-q", "title": "Queue Test" },
+            "runs": [
+                { "id": "r-active", "status": "running", "userMessageId": "m-0", "ordinal": 1 },
+                { "id": "r-q2", "status": "queued", "userMessageId": "m-2", "ordinal": 3, "queuePosition": 2, "freshContext": true },
+                { "id": "r-auto", "status": "queued", "userMessageId": "m-auto", "ordinal": 2, "queuePosition": 0 },
+                { "id": "r-wake", "status": "queued", "userMessageId": "r-wake", "ordinal": 4, "queuePosition": 3 },
+                { "id": "r-q1", "status": "queued", "userMessageId": "m-1", "ordinal": 2, "queuePosition": 1, "queueHeld": true }
+            ],
+            "messages": [
+                { "id": "m-0", "role": "user", "text": "active prompt" },
+                { "id": "m-1", "role": "user", "text": "first queued", "createdAt": "2026-12-21T01:00:00Z" },
+                { "id": "m-2", "role": "user", "text": "second queued", "context": { "guest": { "name": "G" } } },
+                { "id": "m-auto", "role": "user", "text": "auto", "delegatedCompletion": { "cohortId": "c1" } }
+            ],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-21T01:00:00Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(proj.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let vm = store.take_snapshot_view();
+        assert_eq!(vm.queued_runs.len(), 2);
+        assert_eq!(vm.queued_runs[0].run_id, "r-q1");
+        assert_eq!(vm.queued_runs[0].text, "first queued");
+        assert!(vm.queued_runs[0].queue_held);
+        assert!(vm.queued_runs[0].editable);
+        assert_eq!(vm.queued_runs[1].run_id, "r-q2");
+        assert!(vm.queued_runs[1].fresh_context);
+        assert!(!vm.queued_runs[1].editable);
     }
 }
 

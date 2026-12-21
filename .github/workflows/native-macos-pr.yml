@@ -84,6 +84,12 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Panels/ProviderSetupLogic.swift \
             Tests/ProviderSetup/main.swift -o "$RUNNER_TEMP/provider-setup-check"
           "$RUNNER_TEMP/provider-setup-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Composer/ComposerDraftState.swift \
+            Sources/ZxczMac/Composer/ThreadComposerSelection.swift \
+            Sources/ZxczMac/Composer/ComposerSlashAndQueueLogic.swift \
+            Sources/ZxczMac/App/RunSpeedTracker.swift \
+            Tests/ComposerSlashAndQueue/main.swift -o "$RUNNER_TEMP/composer-slash-queue-check"
+          "$RUNNER_TEMP/composer-slash-queue-check"
           swiftc -swift-version 5 Sources/ZxczMac/Composer/PendingImageAttachment.swift \
             Sources/ZxczMac/App/RunSpeedTracker.swift \
             Tests/PendingImageAttachment/main.swift -o "$RUNNER_TEMP/pending-attachment-check"
