@@ -641,6 +641,7 @@ private struct WorkspaceSessionPane: View {
                     quotaAccounts: store.quotaAccounts,
                     allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
                     onRefreshProviders: { store.refreshServerProviders() },
+                    onRefreshUsageLimits: { store.refreshUsageLimits(force: false) },
                     onSelect: { provider, model in
                         showModelPopover = false
                         guard owns(visit), canAct else { return }

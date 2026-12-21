@@ -72,11 +72,12 @@ struct UsageDashboardView: View {
 
                 Button {
                     loadUsage(awaitRefresh: true)
+                    store.refreshUsageLimits(force: true)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .controlSize(.small)
-                .disabled(isLoading)
+                .disabled(isLoading && store.isRefreshingQuotaLimits)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -143,16 +144,57 @@ struct UsageDashboardView: View {
                     // Live Provider Quotas
                     if !store.quotaAccounts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Provider Quotas")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], spacing: 12) {
-                                ForEach(Array(store.quotaAccounts.enumerated()), id: \.offset) { _, acct in
-                                    QuotaAccountRingsView(account: acct)
+                            HStack(spacing: 8) {
+                                Text("Provider Quotas")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                if store.isRefreshingQuotaLimits {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Spacer()
+                                Button {
+                                    store.refreshUsageLimits(force: true)
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isRefreshingQuotaLimits)
+                                .help("Refresh provider & CPA quotas")
+                            }
+                            let singleGroupAccounts = store.quotaAccounts.filter {
+                                QuotaWindowFormatter.groupedWindows(for: $0.windows).count <= 1
+                            }
+                            let multiGroupAccounts = store.quotaAccounts.filter {
+                                QuotaWindowFormatter.groupedWindows(for: $0.windows).count > 1
+                            }
+                            if !singleGroupAccounts.isEmpty {
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 270), spacing: 12, alignment: .top)],
+                                    spacing: 12
+                                ) {
+                                    ForEach(Array(singleGroupAccounts.enumerated()), id: \.offset) { _, acct in
+                                        QuotaAccountRingsView(account: acct)
+                                            .padding(14)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                                            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    }
+                                }
+                            }
+                            if !multiGroupAccounts.isEmpty {
+                                VStack(spacing: 12) {
+                                    ForEach(Array(multiGroupAccounts.enumerated()), id: \.offset) { _, acct in
+                                        QuotaAccountRingsView(
+                                            account: acct,
+                                            layoutMultiGroupHorizontally: true
+                                        )
                                         .padding(14)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(maxWidth: .infinity, alignment: .topLeading)
                                         .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                                    }
                                 }
                             }
                         }
@@ -249,13 +291,19 @@ struct UsageDashboardView: View {
             }
         }
         .background(theme.bgApp)
-        .onAppear { loadUsage(awaitRefresh: false) }
+        .onAppear {
+            loadUsage(awaitRefresh: false)
+            store.refreshUsageLimits(force: false)
+        }
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
         }
         .onChange(of: window) { _, _ in loadUsage(awaitRefresh: false) }
-        .onChange(of: store.connectionGeneration) { _, _ in loadUsage(awaitRefresh: false) }
+        .onChange(of: store.connectionGeneration) { _, _ in
+            loadUsage(awaitRefresh: false)
+            store.refreshUsageLimits(force: false)
+        }
     }
 
     private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {

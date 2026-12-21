@@ -314,6 +314,9 @@ final class ClientStore {
     var isLoadingServerSettings: Bool = false
     var serverSettingsError: String?
     var isRefreshingProviders: Bool = false
+    var isRefreshingQuotaLimits: Bool = false
+    @ObservationIgnored private var lastQuotaLimitsRefreshAt: Date?
+    @ObservationIgnored private var quotaLimitsRefreshTask: Task<Void, Never>?
     private(set) var sessionPermissions: Set<String>?
 
     var isLiveConnection: Bool {
@@ -620,6 +623,10 @@ final class ClientStore {
         isLoadingServerSettings = false
         serverSettingsError = nil
         isRefreshingProviders = false
+        isRefreshingQuotaLimits = false
+        lastQuotaLimitsRefreshAt = nil
+        quotaLimitsRefreshTask?.cancel()
+        quotaLimitsRefreshTask = nil
         sessionPermissions = nil
         serverTimeZone = nil
         onServerTimeZoneUpdated?(nil)
@@ -1318,6 +1325,44 @@ final class ClientStore {
             self.isRefreshingProviders = false
             if case .failure(let err) = result {
                 self.serverSettingsError = err.localizedDescription
+            }
+        }
+    }
+
+    /// Triggers a lightweight server-side refresh of CPA & provider quota windows
+    /// (`server.refreshProviders` with `limitsOnly: true`, matching Web's Usage Limits view).
+    func refreshUsageLimits(force: Bool = false) {
+        guard let environmentId = activeProfile?.environmentId, isLiveConnection else { return }
+        if !force {
+            if isRefreshingQuotaLimits { return }
+            if let last = lastQuotaLimitsRefreshAt, Date().timeIntervalSince(last) < 15 {
+                return
+            }
+        }
+        quotaLimitsRefreshTask?.cancel()
+        isRefreshingQuotaLimits = true
+        let generation = connectionGeneration
+        quotaLimitsRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.connectionGeneration == generation,
+                   self.activeProfile?.environmentId == environmentId {
+                    self.isRefreshingQuotaLimits = false
+                }
+            }
+            do {
+                _ = try await self.callRpc(
+                    "server.refreshProviders",
+                    payload: ["limitsOnly": true],
+                    environmentId: environmentId,
+                    on: generation
+                )
+                guard !Task.isCancelled,
+                      self.connectionGeneration == generation,
+                      self.activeProfile?.environmentId == environmentId else { return }
+                self.lastQuotaLimitsRefreshAt = Date()
+            } catch {
+                // Background quota refresh failures are non-fatal; server retains last known snapshots.
             }
         }
     }

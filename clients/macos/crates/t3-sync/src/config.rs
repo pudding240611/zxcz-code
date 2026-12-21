@@ -279,9 +279,19 @@ impl ServerConfigStore {
                 .and_then(Value::as_str)
                 .unwrap_or("Quota Source")
                 .to_string();
-            if let Some(accounts) = src.get("accounts").and_then(Value::as_array) {
+            let accounts = src
+                .get("accounts")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+                .or_else(|| src.get("staleAccounts").and_then(Value::as_array));
+            if let Some(accounts) = accounts {
                 for acct in accounts {
-                    let windows = extract_windows(acct.get("usageLimits").unwrap_or(acct));
+                    let mut windows = extract_windows(acct.get("usageLimits").unwrap_or(acct));
+                    if windows.is_empty()
+                        && let Some(last_known) = acct.get("lastKnownLimits")
+                    {
+                        windows = extract_windows(last_known);
+                    }
                     if windows.is_empty() {
                         continue;
                     }
@@ -307,6 +317,33 @@ impl ServerConfigStore {
                             .get("plan")
                             .and_then(Value::as_str)
                             .map(ToString::to_string),
+                        windows,
+                    });
+                }
+            }
+            if let Some(http_accounts) = src.get("quotaAccounts").and_then(Value::as_array) {
+                for acct in http_accounts {
+                    let windows = extract_windows(acct);
+                    if windows.is_empty() {
+                        continue;
+                    }
+                    out.push(QuotaAccountView {
+                        source_label: source_label.clone(),
+                        account_id: acct
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("account")
+                            .to_string(),
+                        driver: acct
+                            .get("providerInstanceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("http")
+                            .to_string(),
+                        email: acct
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        plan: None,
                         windows,
                     });
                 }
@@ -1032,5 +1069,68 @@ mod tests {
         assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(usage_raw).unwrap()));
         assert_eq!(store.quota_accounts().len(), 1);
         assert_eq!(store.quota_accounts()[0].windows[0].used_percent, 25.0);
+
+        // Falls back to lastKnownLimits, staleAccounts, and HTTP quotaAccounts.
+        let fallback_raw = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "usageLimitSourcesUpdated",
+                "payload": {
+                    "sources": [
+                        {
+                            "label": "CPA Primary",
+                            "accounts": [{
+                                "id": "acct-2",
+                                "driver": "codex",
+                                "email": "b@example.com",
+                                "plan": "ChatGPT Business Subscription",
+                                "usageLimits": {
+                                    "windows": [],
+                                    "unavailable": { "reason": "probeFailed" }
+                                },
+                                "lastKnownLimits": {
+                                    "windows": [{ "label": "5h", "usedPercent": 64.0, "resetsAt": "2026-12-21T11:00:00Z" }]
+                                }
+                            }]
+                        },
+                        {
+                            "label": "CPA Offline",
+                            "error": "timeout",
+                            "accounts": [],
+                            "staleAccounts": [{
+                                "id": "acct-3",
+                                "driver": "claudeAgent",
+                                "email": "c@example.com",
+                                "plan": "Max",
+                                "usageLimits": {
+                                    "windows": [{ "label": "Weekly", "usedPercent": 41.0 }]
+                                }
+                            }]
+                        },
+                        {
+                            "label": "HTTP Quota",
+                            "kind": "http",
+                            "accounts": [],
+                            "quotaAccounts": [{
+                                "id": "http-1",
+                                "label": "Team Pool",
+                                "windows": [{ "label": "Daily", "usedPercent": 15.0 }]
+                            }]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(fallback_raw).unwrap()));
+        let accounts = store.quota_accounts();
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].account_id, "acct-2");
+        assert_eq!(accounts[0].windows[0].used_percent, 64.0);
+        assert_eq!(accounts[1].account_id, "acct-3");
+        assert_eq!(accounts[1].windows[0].used_percent, 41.0);
+        assert_eq!(accounts[2].account_id, "http-1");
+        assert_eq!(accounts[2].windows[0].used_percent, 15.0);
     }
 }
