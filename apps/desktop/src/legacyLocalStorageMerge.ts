@@ -154,8 +154,13 @@ export function mergeLegacyLocalStorage(
       if (current === null && legacyKey !== null) {
         const staleLegacy = storage.getItem(legacyKey);
         if (staleLegacy !== null) {
-          supersededLegacyKey = legacyKey;
-          next = mergeValue(targetKey, importedValue, staleLegacy) ?? importedValue;
+          if (isMergedKey(targetKey)) {
+            next = mergeValue(targetKey, importedValue, staleLegacy);
+            supersededLegacyKey = next !== null ? legacyKey : null;
+          } else {
+            supersededLegacyKey = legacyKey;
+            next = importedValue;
+          }
         } else {
           next = importedValue;
         }

@@ -240,4 +240,27 @@ describe("mergeLegacyLocalStorage", () => {
       assert.equal(storage.getItem("t3code:composer-drafts:v1"), null);
     },
   );
+
+  it("preserves stale target t3code:* mergeable data when imported zxcz:* has an incompatible version", () => {
+    const staleDrafts = drafts(8, "env:target-only", "keep target draft");
+    const incompatibleImported = drafts(9, "env:imported-only", "newer imported draft");
+    const staleStash = JSON.stringify({ version: 1, state: { entries: [{ id: "target-stash" }] } });
+    const incompatibleStash = stash("imported-stash");
+
+    const storage = memoryStorage({
+      "t3code:composer-drafts:v1": staleDrafts,
+      "t3code:prompt-stash:v2": staleStash,
+    });
+
+    const complete = mergeLegacyLocalStorage(storage, {
+      "zxcz:composer-drafts:v1": incompatibleImported,
+      "zxcz:prompt-stash:v2": incompatibleStash,
+    });
+
+    assert.isTrue(complete);
+    assert.equal(storage.getItem("t3code:composer-drafts:v1"), staleDrafts);
+    assert.equal(storage.getItem("zxcz:composer-drafts:v1"), null);
+    assert.equal(storage.getItem("t3code:prompt-stash:v2"), staleStash);
+    assert.equal(storage.getItem("zxcz:prompt-stash:v2"), null);
+  });
 });
