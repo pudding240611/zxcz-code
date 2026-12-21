@@ -1463,7 +1463,7 @@ final class ClientStore {
         if lower.contains("error sending request for url") || lower.contains("http request failed") {
             return "Network request interrupted by proxy or network. Retrying automatically…"
         }
-        return raw
+        return RpcErrorFormatter.friendlyMessage(raw)
     }
 
     static func friendlyError(_ error: Error) -> String {

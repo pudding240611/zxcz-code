@@ -386,17 +386,7 @@ struct DeleteProjectSheet: View {
     }
 
     private static func friendlyError(_ error: Error) -> String {
-        if let coreErr = error as? CoreError {
-            switch coreErr {
-            case .Sync(let msg), .Auth(let msg), .Cache(let msg), .InvalidArgument(let msg), .Internal(let msg):
-                return msg
-            case .NotConnected:
-                return "Not connected to the server."
-            case .CfAccessBlocked(let status):
-                return "Blocked by Cloudflare Access (HTTP \(status))."
-            }
-        }
-        return error.localizedDescription
+        ClientStore.friendlyError(error)
     }
 }
 
