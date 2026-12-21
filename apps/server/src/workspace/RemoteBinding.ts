@@ -245,6 +245,10 @@ export class RemoteRoutes {
     return this.persistenceWriter?.flush() ?? Promise.resolve();
   }
 
+  closePersistence(): void {
+    this.persistenceWriter?.close();
+  }
+
   private toPersistedRecord(
     threadId: ThreadId,
     entry: RouteEntry,
@@ -310,7 +314,7 @@ export class RemoteRoutes {
     };
   }
 
-  private persistState(): void {
+  private persistState(released?: ThreadId): void {
     if (!this.persistenceWriter) return;
     const records: Array<PersistedUnsettledRemoteWorkspace> = [];
     const seen = new Set<ThreadId>();
@@ -322,7 +326,7 @@ export class RemoteRoutes {
     };
     for (const [id, active] of this.routes) if (active !== null) consider(id, active);
     for (const [id, pending] of this.pendingStopEntries) consider(id, pending);
-    this.persistenceWriter.enqueue(records);
+    this.persistenceWriter.enqueue(records, released);
   }
 
   private detachStateListener(entry: RouteEntry): void {
@@ -358,7 +362,6 @@ export class RemoteRoutes {
     return this.routes.has(thread);
   }
   private pruneSettledPendingEntries(): void {
-    let changed = false;
     for (const [thread, pending] of this.pendingStopEntries.entries()) {
       if (
         pending.released &&
@@ -377,11 +380,8 @@ export class RemoteRoutes {
         ) {
           this.writers.delete(pending.binding.remoteProject);
         }
-        changed = true;
+        if (pending.binding.access === "write") this.persistState(thread);
       }
-    }
-    if (changed) {
-      this.persistState();
     }
   }
   getWriterLockHolder(thread: ThreadId): ThreadId | null {
@@ -444,7 +444,7 @@ export class RemoteRoutes {
     ) {
       this.writers.delete(active.binding.remoteProject);
     }
-    this.persistState();
+    if (active.binding.access === "write") this.persistState(thread);
   }
   markRemote(thread: ThreadId): void {
     if (!this.routes.has(thread)) {
@@ -485,7 +485,7 @@ export class RemoteRoutes {
             ) {
               this.writers.delete(entry.binding.remoteProject);
             }
-            this.persistState();
+            if (entry.binding.access === "write") this.persistState(thread);
             return result;
           }
           this.confirmedStops.delete(thread);
@@ -622,12 +622,12 @@ export class RemoteRoutes {
       unconfirmedStop: false,
       unsubscribeStateChange: undefined,
     };
-    entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
-      this.persistState();
-    });
+    if (binding.access === "write") {
+      entry.unsubscribeStateChange = proxy.onStateChange?.(() => this.persistState());
+    }
     this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);
-    this.persistState();
+    if (binding.access === "write") this.persistState();
     return () => {
       if (entry.released) return;
       entry.released = true;
@@ -650,7 +650,8 @@ export class RemoteRoutes {
           this.writers.delete(target);
         }
       }
-      this.persistState();
+      if (binding.access === "write")
+        this.persistState(hasPending || entry.stopping ? undefined : thread);
     };
   }
 }

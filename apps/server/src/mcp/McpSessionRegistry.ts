@@ -253,10 +253,18 @@ const make = Effect.acquireRelease(
     ),
   ),
   (registry) =>
-    Effect.sync(() => {
-      if (activeMcpSessionRegistry === registry) {
-        activeMcpSessionRegistry = undefined;
-      }
+    Effect.gen(function* () {
+      if (activeMcpSessionRegistry === registry) activeMcpSessionRegistry = undefined;
+      const routes = registry.remoteRoutes;
+      if (!routes) return;
+      yield* Effect.promise(() => routes.flushPersistence()).pipe(
+        Effect.interruptible,
+        Effect.timeout("2 seconds"),
+        Effect.catchCause(() =>
+          Effect.logWarning("Remote workspace state flush failed or timed out."),
+        ),
+        Effect.ensuring(Effect.sync(() => routes.closePersistence())),
+      );
     }),
 );
 

@@ -11,6 +11,7 @@ import { makeIsServerInternalPath, remoteWorkspaceStateFile } from "../auth/serv
 import * as ServerConfig from "../config.ts";
 import { RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
 import {
+  createRemoteRoutesPersistenceWriter,
   makeFileBackedRemoteRoutesPersistence,
   RemoteWorkspaceStateCorruptError,
   type PersistedUnsettledRemoteWorkspace,
@@ -56,10 +57,7 @@ const MOCK_TOOLS = [
 }));
 
 const runP = <A>(fn: () => Promise<A>) => Effect.promise(fn);
-const makeGate = () => {
-  let resolve!: () => void;
-  return { promise: new Promise<void>((r) => (resolve = r)), resolve };
-};
+const makeGate = () => Promise.withResolvers<void>();
 
 const setupFixture = Effect.fn("RemotePersistenceTest.setupFixture")(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -257,7 +255,6 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             wrap(entryB, { ...entryB, binding: BINDING_A, projectId: PROJECT_A, cwd: undefined }),
             "duplicate_entry",
           ],
-          ["dup project", wrap(entryB, { ...entryB, threadId: THREAD_A }), "duplicate_entry"],
         ] as const) {
           yield* fs.writeFileString(stateFile, content);
           yield* runP(() => expectCorrupt(() => persistence.load(), reason, label));
@@ -276,12 +273,76 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
       }),
   );
 
+  it.effect("persists the last release when another writer binds during an empty save", () =>
+    Effect.gen(function* () {
+      const base = makeFileBackedRemoteRoutesPersistence(yield* setupFixture());
+      const entered = makeGate();
+      const release = makeGate();
+      const writer = createRemoteRoutesPersistenceWriter({
+        load: base.load,
+        save: async (entries) => {
+          if (entries.length === 0) {
+            entered.resolve();
+            await release.promise;
+          }
+          await base.save(entries);
+        },
+      });
+      const a = {
+        threadId: THREAD_A,
+        binding: BINDING_A,
+        activeJobIds: [],
+        uncertainExecute: true,
+        unconfirmedStop: false,
+      };
+      const b = { ...a, threadId: THREAD_B, binding: BINDING_B };
+      writer.enqueue([a]);
+      yield* runP(writer.flush);
+      writer.enqueue([], THREAD_A);
+      yield* runP(() => entered.promise);
+      writer.enqueue([b]);
+      release.resolve();
+      yield* runP(writer.flush);
+      expect(yield* runP(base.load)).toEqual([b]);
+      writer.enqueue([], THREAD_B);
+      yield* runP(writer.flush);
+      expect(yield* runP(base.load)).toEqual([]);
+    }),
+  );
+
+  it.effect("replaces a prior thread on rebind without resurrecting its old project", () =>
+    Effect.gen(function* () {
+      const base = makeFileBackedRemoteRoutesPersistence(yield* setupFixture());
+      const prior = {
+        threadId: THREAD_A,
+        binding: BINDING_A,
+        activeJobIds: ["wc_job_old"],
+        uncertainExecute: false,
+        unconfirmedStop: true,
+      };
+      yield* runP(() => base.save([prior]));
+      const writer = createRemoteRoutesPersistenceWriter(base);
+      const rebound = {
+        ...prior,
+        binding: BINDING_B,
+        activeJobIds: ["wc_job_new"],
+        unconfirmedStop: false,
+      };
+      writer.enqueue([rebound]);
+      yield* runP(writer.flush);
+      expect(yield* runP(base.load)).toEqual([rebound]);
+      writer.enqueue([], THREAD_A);
+      yield* runP(writer.flush);
+      expect(yield* runP(base.load)).toEqual([]);
+    }),
+  );
+
   it.effect(
     "tracks unsettled lifecycle, preserves prior records across restart, and fails closed on corrupt files",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const { stateDir, stateFile, placeholderA, placeholderB } = yield* setupFixture();
+        const { stateDir, stateFile, placeholderA } = yield* setupFixture();
         const base = makeFileBackedRemoteRoutesPersistence({ stateDir });
         const snapshots: Array<ReadonlyArray<PersistedUnsettledRemoteWorkspace>> = [];
         const runnerA = makeMockRunner("wc_job_persist_a");
@@ -350,17 +411,17 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           unconfirmedStop: true,
         });
 
-        // Restart (write-only): new instance preserves A across B writes/settlement and clean A runs.
+        // A restart does not restore locks. Another thread can write the same project.
         const restarted = new RemoteRoutes({ persistence: base });
         expect(restarted.hasPendingStop(THREAD_A)).toBe(false);
-        const proxyB = yield* connect(BINDING_B, runnerB, {
+        const proxyB = yield* connect(BINDING_A, runnerB, {
           stopTimeoutMs: 1_500,
           mutationRecoveryGraceMs: 1,
           executeRecoveryGraceMs: 1,
         });
-        const releaseB = restarted.bind(THREAD_B, BINDING_B, proxyB, RUN_B, {
-          projectId: PROJECT_B,
-          cwd: placeholderB,
+        const releaseB = restarted.bind(THREAD_B, BINDING_A, proxyB, RUN_B, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
         });
         runnerB.failExecute = true;
         yield* runP(() =>
@@ -396,9 +457,11 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           cwd: placeholderA,
         });
         yield* runP(() => callTool(proxyCleanA, "run_shell", { command: "echo done" }));
-        releaseCleanA();
         yield* flush(restarted);
         expect(yield* load()).toEqual(savedA);
+        releaseCleanA();
+        yield* flush(restarted);
+        expect(yield* load()).toEqual([]);
 
         runnerA.stopTransitionsToStopped = true;
         expect((yield* runP(() => routes.prepareStop(THREAD_A))).confirmed).toBe(true);

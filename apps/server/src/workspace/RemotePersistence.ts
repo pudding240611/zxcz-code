@@ -79,8 +79,12 @@ export interface RemoteRoutesOptions {
 }
 
 export interface RemoteRoutesPersistenceWriter {
-  readonly enqueue: (entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>) => void;
+  readonly enqueue: (
+    entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>,
+    released?: ThreadId,
+  ) => void;
   readonly flush: () => Promise<void>;
+  readonly close: () => void;
 }
 
 const isSafeSegment = (v: string) => SAFE_SEGMENT.test(v) && !v.includes("..");
@@ -131,56 +135,6 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
   );
 }
 
-const unionOpt = (a?: ReadonlyArray<string>, b?: ReadonlyArray<string>) => {
-  const merged = [...new Set([...(a ?? []), ...(b ?? [])])];
-  return merged.length > 0 ? merged : undefined;
-};
-const maxOpt = (a?: number, b?: number) =>
-  a === undefined ? b : b === undefined ? a : Math.max(a, b);
-
-function mergeWithPriorEntries(
-  priorEntries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>,
-  currentEntries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>,
-): ReadonlyArray<PersistedUnsettledRemoteWorkspace> {
-  if (priorEntries.length === 0) return currentEntries;
-  const byThread = new Map(currentEntries.map((entry) => [entry.threadId, entry] as const));
-  const currentProjects = new Set(currentEntries.map((entry) => entry.binding.remoteProject));
-  const carried: Array<PersistedUnsettledRemoteWorkspace> = [];
-  for (const prior of priorEntries) {
-    const curr = byThread.get(prior.threadId);
-    if (curr !== undefined) {
-      if (curr.binding.remoteProject === prior.binding.remoteProject) {
-        const owned = unionOpt(prior.ownedJobIds, curr.ownedJobIds);
-        const confirmed = unionOpt(prior.confirmedProjectJobIds, curr.confirmedProjectJobIds);
-        const contradicted = unionOpt(prior.contradictedJobIds, curr.contradictedJobIds);
-        const execGrace = maxOpt(
-          prior.uncertainExecuteGraceRemainingMs,
-          curr.uncertainExecuteGraceRemainingMs,
-        );
-        const mutGrace = maxOpt(
-          prior.uncertainMutationGraceRemainingMs,
-          curr.uncertainMutationGraceRemainingMs,
-        );
-        byThread.set(prior.threadId, {
-          ...prior,
-          ...curr,
-          activeJobIds: [...new Set([...prior.activeJobIds, ...curr.activeJobIds])],
-          ...(owned ? { ownedJobIds: owned } : {}),
-          ...(confirmed ? { confirmedProjectJobIds: confirmed } : {}),
-          ...(contradicted ? { contradictedJobIds: contradicted } : {}),
-          uncertainExecute: prior.uncertainExecute || curr.uncertainExecute,
-          ...(execGrace !== undefined ? { uncertainExecuteGraceRemainingMs: execGrace } : {}),
-          ...(mutGrace !== undefined ? { uncertainMutationGraceRemainingMs: mutGrace } : {}),
-          unconfirmedStop: prior.unconfirmedStop || curr.unconfirmedStop,
-        });
-      }
-      continue;
-    }
-    if (!currentProjects.has(prior.binding.remoteProject)) carried.push(prior);
-  }
-  return [...carried, ...byThread.values()];
-}
-
 const isCorruptError = Schema.is(RemoteWorkspaceStateCorruptError);
 
 function defaultLogPersistenceError(operation: "load" | "save", error: unknown): void {
@@ -196,72 +150,56 @@ export function createRemoteRoutesPersistenceWriter(
   persistence: RemoteRoutesPersistence,
   onError: (operation: "load" | "save", error: unknown) => void = defaultLogPersistenceError,
 ): RemoteRoutesPersistenceWriter {
-  let priorEntries: ReadonlyArray<PersistedUnsettledRemoteWorkspace> | undefined;
+  let prior: Map<ThreadId, PersistedUnsettledRemoteWorkspace> | undefined;
+  const releases = new Set<ThreadId>();
   let pending: ReadonlyArray<PersistedUnsettledRemoteWorkspace> | undefined;
-  let hasPending = false;
-  let hasEnqueuedNonEmpty = false;
-  let dirtyOnDisk = false;
-  let running = false;
-  const idleWaiters: Array<() => void> = [];
-
-  const scheduleDrain = () => {
-    running = true;
-    // Defer off the current microtask turn so slot acquisition and tool dispatch stay off I/O.
-    setImmediate(() => {
-      void drain();
-    });
-  };
+  let running: Promise<void> | undefined;
+  let closed = false;
 
   const drain = async () => {
     try {
-      while (hasPending) {
-        const snapshot = pending!;
+      // Coalesce synchronous tracker changes before starting filesystem work.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      while (pending !== undefined) {
+        const snapshot = pending;
         pending = undefined;
-        hasPending = false;
-        if (snapshot.length === 0 && !dirtyOnDisk) {
-          hasEnqueuedNonEmpty = false;
-          continue;
-        }
-        if (priorEntries === undefined) {
+        if (!prior) {
           try {
-            priorEntries = await persistence.load();
+            prior = new Map((await persistence.load()).map((entry) => [entry.threadId, entry]));
           } catch (error) {
             onError("load", error);
             continue;
           }
+          if (closed) return;
         }
-        if (snapshot.length > 0) dirtyOnDisk = true;
+        for (const thread of releases) prior.delete(thread);
+        releases.clear();
+        const remaining = new Map(prior);
+        for (const entry of snapshot) remaining.delete(entry.threadId);
         try {
-          await persistence.save(mergeWithPriorEntries(priorEntries, snapshot));
-          if (snapshot.length === 0) {
-            dirtyOnDisk = false;
-            hasEnqueuedNonEmpty = false;
-          }
+          await persistence.save([...remaining.values(), ...snapshot]);
+          prior = remaining;
         } catch (error) {
           onError("save", error);
         }
       }
     } finally {
-      running = false;
-      if (hasPending) scheduleDrain();
-      else for (const resolve of idleWaiters.splice(0)) resolve();
+      running = undefined;
     }
   };
 
   return {
-    enqueue: (entries) => {
-      if (entries.length === 0 && !hasEnqueuedNonEmpty) return;
-      if (entries.length > 0) hasEnqueuedNonEmpty = true;
+    enqueue: (entries, released) => {
+      if (closed) return;
+      if (released !== undefined) releases.add(released);
       pending = entries;
-      hasPending = true;
-      if (!running) scheduleDrain();
+      running ??= drain();
     },
-    flush: () =>
-      !running && !hasPending
-        ? Promise.resolve()
-        : new Promise<void>((resolve) => {
-            idleWaiters.push(resolve);
-          }),
+    flush: () => running ?? Promise.resolve(),
+    close: () => {
+      closed = true;
+      pending = undefined;
+    },
   };
 }
 
@@ -298,14 +236,12 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
         throw corrupt("invalid_schema", error);
       }
       const seenThreads = new Set<ThreadId>();
-      const seenProjects = new Set<string>();
       for (const entry of entries) {
         if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
-        if (seenThreads.has(entry.threadId) || seenProjects.has(entry.binding.remoteProject)) {
+        if (seenThreads.has(entry.threadId)) {
           throw corrupt("duplicate_entry");
         }
         seenThreads.add(entry.threadId);
-        seenProjects.add(entry.binding.remoteProject);
       }
       return entries;
     },
