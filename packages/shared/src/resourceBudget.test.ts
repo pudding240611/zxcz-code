@@ -223,6 +223,47 @@ describe("agentResourceLimits", () => {
     }),
   );
 
+  it.effect("prefers nonblank ZXCZ_AGENT_* overrides and falls back when blank", () =>
+    Effect.gen(function* () {
+      const budget = yield* probe();
+      const { limits, overrides, invalidOverrides } = agentResourceLimits(budget, {
+        ZXCZ_AGENT_MEMORY_MAX: "4G",
+        T3CODE_AGENT_MEMORY_MAX: "8G",
+        ZXCZ_AGENT_MEMORY_HIGH: "  ",
+        T3CODE_AGENT_MEMORY_HIGH: "3G",
+        ZXCZ_AGENT_SWAP_MAX: "256M",
+        T3CODE_AGENT_SWAP_MAX: "0",
+        ZXCZ_AGENT_CPU_QUOTA: "",
+        T3CODE_AGENT_CPU_QUOTA: "175%",
+      });
+      assert.deepEqual(invalidOverrides, {});
+      assert.deepEqual(overrides, {
+        ZXCZ_AGENT_MEMORY_MAX: 4 * GiB,
+        T3CODE_AGENT_MEMORY_HIGH: 3 * GiB,
+        ZXCZ_AGENT_SWAP_MAX: 256 * MiB,
+        T3CODE_AGENT_CPU_QUOTA: 175,
+      });
+      assert.deepEqual(limits, {
+        effectiveCpuCores: 4,
+        memoryMaxBytes: 4 * GiB,
+        memoryHighBytes: 3 * GiB,
+        memorySwapMaxBytes: 256 * MiB,
+        cpuQuotaPercent: 175,
+      });
+
+      const invalidPrimary = agentResourceLimits(budget, {
+        ZXCZ_AGENT_MEMORY_MAX: "8GB",
+        T3CODE_AGENT_MEMORY_MAX: "4G",
+      });
+      assert.equal(
+        invalidPrimary.limits.memoryMaxBytes,
+        agentResourceLimits(budget, {}).limits.memoryMaxBytes,
+      );
+      assert.deepEqual(invalidPrimary.overrides, {});
+      assert.deepEqual(invalidPrimary.invalidOverrides, { ZXCZ_AGENT_MEMORY_MAX: "8GB" });
+    }),
+  );
+
   it.effect("ignores malformed or out-of-range overrides", () =>
     Effect.gen(function* () {
       const budget = yield* probe();

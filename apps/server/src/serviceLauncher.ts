@@ -10,6 +10,7 @@ import * as NodeUtil from "node:util";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
 import type {
@@ -387,7 +388,9 @@ const MANAGED_SERVICE_ENV_NAMES = new Set([
   "PATH",
   "ZXCZ_HOME",
   "T3CODE_HOME",
-  "T3_BOOT_SERVICE_UNIT",
+  "ZXCZ_INSTALL_BIN_DIR",
+  "T3CODE_INSTALL_BIN_DIR",
+  SERVICE_UNIT_ENV,
   SERVICE_LAUNCHER_CONTEXT_ENV,
 ]);
 
@@ -403,12 +406,23 @@ export async function readServiceEnvironment(
     if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return environment;
     throw cause;
   }
-  for (const [name, value] of Object.entries(NodeUtil.parseEnv(contents))) {
-    if (
-      /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) &&
-      !MANAGED_SERVICE_ENV_NAMES.has(name.toUpperCase())
-    ) {
-      environment[name] = value;
+  const parsedEntries = Object.entries(NodeUtil.parseEnv(contents)).filter(
+    ([name]) =>
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !MANAGED_SERVICE_ENV_NAMES.has(name.toUpperCase()),
+  );
+  const fileEnv: Record<string, string | undefined> = Object.fromEntries(parsedEntries);
+  for (const [name, value] of parsedEntries) {
+    environment[name] = value;
+  }
+  // Ensure a non-blank service.env entry is not shadowed by an inherited counterpart.
+  for (const [name, value] of parsedEntries) {
+    if (value === undefined || value.trim() === "") continue;
+    if (name.startsWith("ZXCZ_")) {
+      const legacyName = `T3CODE_${name.slice("ZXCZ_".length)}`;
+      if (!Object.hasOwn(fileEnv, legacyName)) delete environment[legacyName];
+    } else if (name.startsWith("T3CODE_")) {
+      const zxczName = `ZXCZ_${name.slice("T3CODE_".length)}`;
+      if (!Object.hasOwn(fileEnv, zxczName)) delete environment[zxczName];
     }
   }
   return environment;
@@ -2602,13 +2616,11 @@ export interface LauncherOptions {
 export async function main(options: LauncherOptions = {}): Promise<void> {
   const nonBlank = (value: string | undefined) =>
     value !== undefined && value.trim() !== "" ? value : undefined;
-  const baseDir =
-    nonBlank(options.baseDir) ??
-    nonBlank(process.env.ZXCZ_HOME) ??
-    nonBlank(process.env.T3CODE_HOME);
+  const baseDir = nonBlank(options.baseDir) ?? readZxczEnv(process.env, "HOME");
   if (baseDir === undefined) {
     throw new Error("ZXCZ_HOME (or T3CODE_HOME) is required by the zxcz Code service launcher.");
   }
+  const installBinDir = readZxczEnv(process.env, "INSTALL_BIN_DIR")?.trim() || undefined;
   const output =
     options.logFile === undefined ? undefined : NodeFS.openSync(options.logFile, "a", 0o600);
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
@@ -2623,6 +2635,12 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
       ...process.env,
       ZXCZ_HOME: baseDir,
       T3CODE_HOME: baseDir,
+      ...(installBinDir === undefined
+        ? {}
+        : {
+            ZXCZ_INSTALL_BIN_DIR: installBinDir,
+            T3CODE_INSTALL_BIN_DIR: installBinDir,
+          }),
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const environment = await readServiceEnvironment(baseDir, managerEnvironment);

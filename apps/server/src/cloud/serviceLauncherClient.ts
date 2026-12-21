@@ -1,5 +1,6 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -207,8 +208,7 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
     const target = { ...targetPaths, entryPath: targetEntry };
     const recorded = yield* readRecordedRuntimeLaunchers(input.baseDir);
     const installBinDir =
-      environment["ZXCZ_INSTALL_BIN_DIR"]?.trim() ||
-      environment["T3CODE_INSTALL_BIN_DIR"]?.trim() ||
+      readZxczEnv(environment, "INSTALL_BIN_DIR")?.trim() ||
       (environment["HOME"] ? path.join(environment["HOME"], ".local", "bin") : undefined);
     if (platform === "win32") {
       const directories = (environment["PATH"] ?? environment["Path"] ?? "").split(";");

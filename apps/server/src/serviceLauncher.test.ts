@@ -526,6 +526,8 @@ setInterval(() => {}, 1_000);
             "zxcz_home=/bad",
             "T3CODE_HOME=/bad",
             "t3code_home=/bad",
+            "ZXCZ_INSTALL_BIN_DIR=/bad",
+            "T3CODE_INSTALL_BIN_DIR=/bad",
             "T3_BOOT_SERVICE_UNIT=bad",
             "t3_boot_service_unit=bad",
             "T3_SERVICE_LAUNCHER_CONTEXT=bad",
@@ -539,6 +541,27 @@ setInterval(() => {}, 1_000);
           MULTILINE: "first\nsecond",
           EMPTY: "",
         });
+
+        yield* fs.writeFileString(
+          path.join(root, SERVICE_ENV_FILE),
+          ["ZXCZ_PORT=5678", "T3CODE_LAN=true"].join("\n"),
+        );
+        assert.deepEqual(
+          yield* Effect.promise(() =>
+            readServiceEnvironment(root, {
+              ...inherited,
+              ZXCZ_LAN: "false",
+            }),
+          ),
+          {
+            PATH: "inherited-path",
+            T3CODE_HOME: root,
+            T3_BOOT_SERVICE_UNIT: "managed-unit",
+            T3_SERVICE_LAUNCHER_CONTEXT: "managed-context",
+            ZXCZ_PORT: "5678",
+            T3CODE_LAN: "true",
+          },
+        );
       }),
   );
 

@@ -202,29 +202,33 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 
 it.layer(NodeServices.layer)("server self update", (it) => {
   it.effect.each([
-    [undefined, "https://github.com/pudding240611/zxcz-code/releases/download"],
-    ["https://mirror.example/t3/", "https://mirror.example/t3"],
-  ] as const)(
-    "checks and installs a fork archive with T3CODE_RELEASE_BASE_URL=%s",
-    ([override, baseUrl]) =>
-      Effect.gen(function* () {
-        const targetVersion = "0.1.14-fork.6";
-        const { selfUpdate, urls, order } = yield* makeHarness({ targetVersion });
-        expect((yield* selfUpdate.update({ targetVersion })).updateId).toBe("launcher-id");
-        expect(urls).toEqual([
-          `${baseUrl}/v${targetVersion}/SHA256SUMS`,
-          `${baseUrl}/v${targetVersion}/t3-${targetVersion}-linux-x64.tar.gz`,
-        ]);
-        expect(order).toEqual(["download", "extract", "preflight", "accept"]);
-      }).pipe(
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromEnv({
-              env: override === undefined ? {} : { T3CODE_RELEASE_BASE_URL: override },
-            }),
-          ),
-        ),
-      ),
+    [{}, "https://github.com/pudding240611/zxcz-code/releases/download"],
+    [{ T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/" }, "https://mirror.example/t3"],
+    [
+      {
+        ZXCZ_RELEASE_BASE_URL: "https://mirror.example/zxcz/",
+        T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/",
+      },
+      "https://mirror.example/zxcz",
+    ],
+    [
+      {
+        ZXCZ_RELEASE_BASE_URL: "   ",
+        T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/",
+      },
+      "https://mirror.example/t3",
+    ],
+  ] as const)("checks and installs a fork archive with release base url env %o", ([env, baseUrl]) =>
+    Effect.gen(function* () {
+      const targetVersion = "0.1.14-fork.6";
+      const { selfUpdate, urls, order } = yield* makeHarness({ targetVersion });
+      expect((yield* selfUpdate.update({ targetVersion })).updateId).toBe("launcher-id");
+      expect(urls).toEqual([
+        `${baseUrl}/v${targetVersion}/SHA256SUMS`,
+        `${baseUrl}/v${targetVersion}/t3-${targetVersion}-linux-x64.tar.gz`,
+      ]);
+      expect(order).toEqual(["download", "extract", "preflight", "accept"]);
+    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
   );
 
   it.effect.each([

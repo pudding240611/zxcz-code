@@ -1,6 +1,7 @@
 import { CLI_INSTALL_SCRIPT_BASE_URL } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { pathSetupCommand, resolveCommandPath } from "@t3tools/shared/shell";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -70,9 +71,7 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
   }
   // Absolute, so the PATH hint never adds a folder that changes with the working directory.
   const binDir = path.resolve(
-    environment.ZXCZ_INSTALL_BIN_DIR?.trim() ||
-      environment.T3CODE_INSTALL_BIN_DIR?.trim() ||
-      path.join(home, ".local", "bin"),
+    readZxczEnv(environment, "INSTALL_BIN_DIR")?.trim() || path.join(home, ".local", "bin"),
   );
   const name = windows ? "zxcz.cmd" : "zxcz";
   const legacyName = windows ? "t3.cmd" : "t3";

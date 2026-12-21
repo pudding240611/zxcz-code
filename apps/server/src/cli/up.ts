@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { optionalZxczConfig } from "@t3tools/shared/zxczEnv";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
@@ -42,9 +43,22 @@ interface Setup {
   /** T3 Connect revoked the link; `t3 connect` links again. */
   readonly connectRevoked: boolean;
   readonly lan: boolean;
-  /** An installed service with no T3CODE_LAN or T3CODE_HOST keeps the old default: on. */
+  /** An installed service with no ZXCZ_LAN/T3CODE_LAN or ZXCZ_HOST/T3CODE_HOST keeps the old default: on. */
   readonly lanFromOldDefault: boolean;
   readonly host: string | undefined;
+  readonly hostVariable: "ZXCZ_HOST" | "T3CODE_HOST" | undefined;
+}
+
+function readHostOverride(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly variable: "ZXCZ_HOST" | "T3CODE_HOST"; readonly value: string } | undefined {
+  if (env.ZXCZ_HOST !== undefined && env.ZXCZ_HOST.trim() !== "") {
+    return { variable: "ZXCZ_HOST", value: env.ZXCZ_HOST };
+  }
+  if (env.T3CODE_HOST !== undefined && env.T3CODE_HOST.trim() !== "") {
+    return { variable: "T3CODE_HOST", value: env.T3CODE_HOST };
+  }
+  return undefined;
 }
 
 /**
@@ -65,9 +79,10 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
   const service = yield* (yield* BootService.BootService).status;
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
-  const lan = yield* Config.Boolean("T3CODE_LAN")
-    .pipe(Config.option)
-    .parse(ConfigProvider.fromEnv({ env: entries }));
+  const lan = yield* optionalZxczConfig("LAN", Config.Boolean).parse(
+    ConfigProvider.fromEnv({ env: entries }),
+  );
+  const hostOverride = readHostOverride(entries);
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const connectRevoked =
     hasCloudPublicConfig && Option.isSome(yield* secrets.get(CLOUD_LINK_REVOKED));
@@ -86,8 +101,9 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
     connect,
     connectRevoked,
     lan: Option.getOrElse(lan, () => servesThisHome),
-    lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.T3CODE_HOST === undefined,
-    host: entries.T3CODE_HOST,
+    lanFromOldDefault: Option.isNone(lan) && servesThisHome && hostOverride === undefined,
+    host: hostOverride?.value,
+    hostVariable: hostOverride?.variable,
   } satisfies Setup;
 });
 
@@ -177,7 +193,7 @@ const formatSetup = (setup: Setup, hints: Hints) => {
     [
       "Local network",
       setup.host !== undefined
-        ? `overridden · T3CODE_HOST=${setup.host}`
+        ? `overridden · ${setup.hostVariable ?? "ZXCZ_HOST"}=${setup.host}`
         : setup.lanFromOldDefault
           ? "on · kept from an older install"
           : setup.lan
@@ -292,7 +308,9 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     if (current.connect || before.connectRevoked) {
       yield* disconnectCloud({ clearAuthorization: false });
     }
-    if (current.lan) yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
+    if (current.lan) {
+      yield* CliService.writeServiceEnv(baseDir, { ZXCZ_LAN: "false", T3CODE_LAN: undefined });
+    }
     return yield* Console.log(formatNextSteps(routes, false, hints));
   }
   const { installedVersion } = before.service;
@@ -337,15 +355,23 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     !routes.connect && (current.connect || before.connectRevoked)
       ? (yield* disconnectCloud({ clearAuthorization: false })).status === "failed"
       : false;
-  const previousLan = (yield* CliService.readServiceEnv(baseDir)).entries.T3CODE_LAN;
-  // Also with no service manager: the file records the choice that `t3 status` shows.
-  yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: String(routes.lan) });
+  const previousEntries = (yield* CliService.readServiceEnv(baseDir)).entries;
+  const previousZxczLan = previousEntries.ZXCZ_LAN;
+  const previousLegacyLan = previousEntries.T3CODE_LAN;
+  // Also with no service manager: the file records the choice that `zxcz status` shows.
+  yield* CliService.writeServiceEnv(baseDir, {
+    ZXCZ_LAN: String(routes.lan),
+    T3CODE_LAN: undefined,
+  });
   // When the service step fails, an installed service still runs with the old
   // value, so the file goes back to match it.
   // A new T3 Connect link is undone too, with any tunnel the failed start saved, so a
   // rerun sees it as a change and restarts. The sign-in stays.
   const restoreServiceEnv = before.service.installed
-    ? CliService.writeServiceEnv(baseDir, { T3CODE_LAN: previousLan }).pipe(
+    ? CliService.writeServiceEnv(baseDir, {
+        ZXCZ_LAN: previousZxczLan,
+        T3CODE_LAN: previousLegacyLan,
+      }).pipe(
         Effect.andThen(
           !routes.connect || current.connect
             ? Effect.void
@@ -362,22 +388,22 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     : Effect.void;
   if (before.host !== undefined) {
     yield* Console.warn(
-      `T3CODE_HOST=${before.host} in service.env overrides the network choice. Remove it to apply it.`,
+      `${before.hostVariable ?? "ZXCZ_HOST"}=${before.host} in service.env overrides the network choice. Remove it to apply it.`,
     );
   }
 
   const printServeCommand = Effect.fn(function* (reason: string) {
     const { command } = yield* resolveHostCliCommand("serve", [
       ...baseDirArgs,
-      // Explicit either way, so a T3CODE_LAN in the shell cannot override the choice.
+      // Explicit either way, so a ZXCZ_LAN / T3CODE_LAN in the shell cannot override the choice.
       routes.lan ? "--lan" : "--no-lan",
     ]);
     yield* Console.log(`${reason} Keep this command running:\n  ${command}`);
     // A host wins over --lan and --no-lan, as it does in service.env.
-    const shellHost = (yield* HostProcess.Environment).T3CODE_HOST;
+    const shellHost = readHostOverride(yield* HostProcess.Environment);
     if (shellHost !== undefined) {
       yield* Console.warn(
-        `T3CODE_HOST=${shellHost} in this shell overrides that choice. Unset it before you run the command.`,
+        `${shellHost.variable}=${shellHost.value} in this shell overrides that choice. Unset it before you run the command.`,
       );
     }
   });

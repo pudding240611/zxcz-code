@@ -64,7 +64,7 @@ export const disabledServiceTask = (taskXml: string): string =>
     ? taskXml
     : taskXml.replace("  </Settings>", "    <Enabled>false</Enabled>\n  </Settings>");
 
-export function serviceUnitEnvironmentValueOf(
+function serviceUnitEnvironmentValueOf(
   contents: string,
   name: "ZXCZ_HOME" | "T3CODE_HOME" | "ZXCZ_INSTALL_BIN_DIR" | "T3CODE_INSTALL_BIN_DIR",
 ): string | undefined {
@@ -82,6 +82,13 @@ export function serviceUnitBaseDirOf(contents: string): string | undefined {
   if (unix !== undefined) return unix;
   const task = /<Arguments>[^<]* "--base-dir" "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
+}
+
+export function serviceUnitInstallBinDirOf(contents: string): string | undefined {
+  return preferredZxczEnvValue(
+    serviceUnitEnvironmentValueOf(contents, "ZXCZ_INSTALL_BIN_DIR"),
+    serviceUnitEnvironmentValueOf(contents, "T3CODE_INSTALL_BIN_DIR"),
+  )?.trim();
 }
 
 /**

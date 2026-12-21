@@ -1,15 +1,23 @@
 import type { ExecutionEnvironmentPlatform } from "@t3tools/contracts";
+import * as Config from "effect/Config";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { compareSemverVersions } from "./semver.ts";
+import { type EnvRecord, optionalZxczConfig, readZxczEnv } from "./zxczEnv.ts";
 
 const CLI_RELEASE_REPOSITORY = "pudding240611/zxcz-code";
 export const CLI_INSTALL_SCRIPT_BASE_URL = `https://raw.githubusercontent.com/${CLI_RELEASE_REPOSITORY}/HEAD/scripts`;
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
-export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
 const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+
+export const readCliReleaseBaseUrl = (env: EnvRecord): string | undefined =>
+  readZxczEnv(env, "RELEASE_BASE_URL")?.trim() || undefined;
+
+export const cliReleaseBaseUrlConfig = optionalZxczConfig("RELEASE_BASE_URL", Config.String).pipe(
+  Config.map(Option.map((value) => value.trim())),
+);
 
 export function desktopReleasePageUrl(repository: string | undefined): string {
   const segments = repository?.trim().split("/");
