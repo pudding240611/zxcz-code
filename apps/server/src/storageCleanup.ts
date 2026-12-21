@@ -131,7 +131,7 @@ const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
 // Reclaim idle Antigravity brain/*/scratch build/temp caches after 6 hours of inactivity.
-export const ANTIGRAVITY_SCRATCH_IDLE_MS = 6 * 60 * 60 * 1_000;
+const ANTIGRAVITY_SCRATCH_IDLE_MS = 6 * 60 * 60 * 1_000;
 const ANTIGRAVITY_CONVERSATION_SUFFIXES = [
   ".db",
   ".db-wal",

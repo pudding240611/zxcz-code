@@ -5571,7 +5571,8 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
         yield* fs.writeFileString(`${convRoot}/${nativeId}.db`, "sqlite-bytes");
         yield* fs.writeFileString(`${convRoot}/${nativeId}.db-wal`, "wal-bytes");
         yield* fs.writeFileString(`${annRoot}/${nativeId}.pbtxt`, "annotation");
-        const mtime = new Date(Date.now() - ageSec * 1000);
+        const nowMs = yield* Clock.currentTimeMillis;
+        const mtime = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - ageSec * 1000));
         for (const p of [`${targetDir}/lib.a`, targetDir, `${scratchDir}/target`, scratchDir]) {
           yield* fs.utimes(p, mtime, mtime);
         }
@@ -5674,7 +5675,8 @@ describe("workflow, default cap, symlink normalization, and temporary branch cle
             yield* fs.makeTempDirectoryScoped({ prefix: "outside-scratch-" }),
           );
           yield* fs.writeFileString(`${outside}/important.txt`, "keep");
-          const oldDate = new Date(Date.now() - 24 * 3600 * 1000);
+          const nowMs = yield* Clock.currentTimeMillis;
+          const oldDate = DateTime.toDateUtc(DateTime.makeUnsafe(nowMs - 24 * 3600 * 1000));
           yield* fs.utimes(`${outside}/important.txt`, oldDate, oldDate);
           yield* fs.utimes(outside, oldDate, oldDate);
 
