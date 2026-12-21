@@ -112,6 +112,7 @@ import {
   presentProviderStarting,
   deriveThreadStructureRuntime,
   limitRecoveryOwnsSnooze,
+  resolveThreadRemoteStopStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveWorkflowOpening,
@@ -421,7 +422,11 @@ import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
-import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
+import {
+  branchMismatchBannerItem,
+  extensionStatusBannerItem,
+  remoteStopBannerItem,
+} from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
@@ -2617,6 +2622,9 @@ export default function ChatView(props: ChatViewProps) {
     activeBranchMismatchKey,
     attentionNow,
     workNow,
+    canForceStop,
+    isForceStopping,
+    forceStopThread,
     childInputNow,
     goalNow,
     handleSwitchCheckoutToThread,
@@ -2781,6 +2789,23 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
+  const activeRemoteStopStatus = resolveThreadRemoteStopStatus(
+    serverProjection === null ? undefined : (serverProjection.thread.remoteStopStatus ?? null),
+    activeThreadShell?.remoteStopStatus,
+  );
+  const remoteStopLockHolderRef =
+    activeRemoteStopStatus?.state === "remote_state_unknown" &&
+    activeRemoteStopStatus.writerLockHolderThreadId != null &&
+    activeThread != null &&
+    activeRemoteStopStatus.writerLockHolderThreadId !== activeThread.id
+      ? scopeThreadRef(environmentId, activeRemoteStopStatus.writerLockHolderThreadId)
+      : null;
+  const remoteStopLockHolderThread = useQuietThreadShell(remoteStopLockHolderRef);
+  const handleRetryRemoteStop = () => {
+    if (!activeThread || activeRemoteStopStatus?.state !== "remote_state_unknown") return;
+    void forceStopThread(activeThread.id, activeRemoteStopStatus.runId ?? undefined);
+  };
+  const handleRetryRemoteStopStable = useStableCallback(handleRetryRemoteStop);
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
@@ -2853,6 +2878,20 @@ export default function ChatView(props: ChatViewProps) {
             ),
           ]
         : [];
+    const remoteStopBanner = activeThread
+      ? remoteStopBannerItem(
+          {
+            threadId: activeThread.id,
+            status: activeRemoteStopStatus,
+            writerLockHolderTitle: remoteStopLockHolderThread?.title ?? null,
+            canRetry: canForceStop,
+            retrying: isForceStopping,
+            onRetry: handleRetryRemoteStopStable,
+          },
+          messages,
+        )
+      : null;
+    const remoteStopItems = remoteStopBanner === null ? [] : [remoteStopBanner];
     const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const extensionStatusBanner = extensionStatusBannerItem(
       deriveProviderExtensionStatuses(serverProjection),
@@ -2875,6 +2914,7 @@ export default function ChatView(props: ChatViewProps) {
       : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
+        ...remoteStopItems,
         ...feedbackBannerItems,
         ...fallbackItems,
         ...limitRecoveryItems,
@@ -2887,6 +2927,7 @@ export default function ChatView(props: ChatViewProps) {
       ];
     }
     return [
+      ...remoteStopItems,
       ...feedbackBannerItems,
       ...fallbackItems,
       ...limitRecoveryItems,
@@ -3015,8 +3056,15 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
-        if (!canInterruptRunningThread) return false;
-        if (!event.repeat) void onInterruptStable();
+        if (canInterruptRunningThread) {
+          if (!event.repeat) void onInterruptStable();
+          return;
+        }
+        if (activeRemoteStopStatus?.state === "remote_state_unknown" && canForceStop) {
+          if (!event.repeat) handleRetryRemoteStop();
+          return;
+        }
+        return false;
       },
     },
     fallback: (command) => {

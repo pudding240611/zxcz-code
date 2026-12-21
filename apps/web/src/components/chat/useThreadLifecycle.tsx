@@ -757,6 +757,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     // A Stop that went unanswered needs the user; one in progress is the thread's work.
     attentionNow: runStop?.state === "unresponsive" ? runStopNow : childInputNow,
     workNow: runStop?.state === "stopping" ? runStopNow : backgroundWorkNow,
+    canForceStop: forceStop.canForceStop,
+    isForceStopping: activeThread != null && forceStop.stoppingThreadId === activeThread.id,
+    forceStopThread: forceStop.forceStopThread,
     childInputNow,
     goalNow,
     handleSwitchCheckoutToThread,

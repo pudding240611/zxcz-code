@@ -14,7 +14,13 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
-import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  useChildThreadInputs,
+  useThreadReportedModelSelection,
+  useThreadShell,
+} from "../../state/entities";
+import { RemoteStopNoticeCard } from "./RemoteStopNoticeCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
 import { useAppActive } from "../../lib/appState";
@@ -46,6 +52,7 @@ import {
 import type {
   EnvironmentId,
   MessageId,
+  OrchestrationV2RemoteStopStatus,
   RuntimeRequestId,
   ScopedThreadRef,
   ServerConfig as T3ServerConfig,
@@ -68,8 +75,10 @@ import {
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
   limitRecoveryOwnsSnooze,
+  presentForceStopOutcome,
   presentPendingBackgroundWork,
   presentProviderGoal,
+  resolveThreadRemoteStopStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveSubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -401,6 +410,9 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+const NO_REMOTE_STOP_STATUS_ATOM = Atom.make<OrchestrationV2RemoteStopStatus | null | undefined>(
+  undefined,
+).pipe(Atom.withLabel("mobile-thread-remote-stop-status:empty"));
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -587,6 +599,22 @@ function ThreadDetailBody(
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
       ? null
       : anyRunStop;
+  const detailRemoteStopStatus = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? NO_REMOTE_STOP_STATUS_ATOM
+      : environmentThreadDetails.remoteStopStatusAtom(props.selectedThreadDetailRef),
+  );
+  const remoteStopStatus = resolveThreadRemoteStopStatus(
+    detailRemoteStopStatus,
+    props.selectedThread.remoteStopStatus,
+  );
+  const remoteStopLockHolderRef =
+    remoteStopStatus?.state === "remote_state_unknown" &&
+    remoteStopStatus.writerLockHolderThreadId != null &&
+    remoteStopStatus.writerLockHolderThreadId !== props.selectedThread.id
+      ? scopeThreadRef(props.environmentId, remoteStopStatus.writerLockHolderThreadId)
+      : null;
+  const remoteStopLockHolderTitle = useThreadShell(remoteStopLockHolderRef)?.title ?? null;
   const forceStopThread = useAtomCommand(orchestrationEnvironment.forceStopThread, {
     reportFailure: false,
   });
@@ -597,6 +625,7 @@ function ThreadDetailBody(
   // The run that ignored Stop, so a confirmation left open cannot hit a newer run.
   const forceStop = async (runId: RunId | undefined) => {
     const threadKey = selectedThreadKey;
+    if (!canForceStop || forceStoppingKey === threadKey) return;
     setForceStoppingKey(threadKey);
     const result = await forceStopThread({
       environmentId: props.environmentId,
@@ -610,18 +639,23 @@ function ThreadDetailBody(
       if (!isAtomCommandInterrupted(result)) Dialog.alert(gt("Could not force stop the agent"));
       return;
     }
-    const others = result.value.sharedWithThreadIds.length;
-    if (result.value.outcome === "releasing") {
-      Dialog.alert(gt("Turn stopped; the agent is still shutting down"));
-    }
-    if (result.value.outcome === "shared") {
-      Dialog.alert(
-        gt("Turn stopped; the agent process kept running"),
-        gt(
-          "{count, plural, =0 {It is shared with other working threads. Stop those to free it.} one {It is shared with {count} working thread. Stop that thread to free it.} other {It is shared with {count} working threads. Stop those to free it.}}",
-          { count: others },
-        ),
-      );
+    const holderId = result.value.remoteStop?.writerLockHolderThreadId ?? null;
+    const writerLockHolderTitle =
+      holderId !== null && holderId !== props.selectedThread.id
+        ? (appAtomRegistry.get(
+            environmentThreadShells.threadShellAtom(scopeThreadRef(props.environmentId, holderId)),
+          )?.title ?? null)
+        : null;
+    const notice = presentForceStopOutcome(
+      {
+        threadId: props.selectedThread.id,
+        result: result.value,
+        writerLockHolderTitle,
+      },
+      m,
+    );
+    if (notice !== null) {
+      Dialog.alert(notice.title, notice.description);
     }
   };
   const statusRequest = props.statusRequests[selectedThreadKey] ?? null;
@@ -1744,6 +1778,16 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
+                    {props.draftMode ? null : (
+                      <RemoteStopNoticeCard
+                        threadId={props.selectedThread.id}
+                        status={remoteStopStatus}
+                        writerLockHolderTitle={remoteStopLockHolderTitle}
+                        canRetry={canForceStop}
+                        retrying={forceStoppingKey === selectedThreadKey}
+                        onRetry={() => void forceStop(remoteStopStatus?.runId ?? undefined)}
+                      />
+                    )}
                     <UsageLimitRecoveryCard
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}

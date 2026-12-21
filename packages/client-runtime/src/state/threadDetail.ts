@@ -1,6 +1,7 @@
 import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2RemoteStopStatus,
   OrchestrationV2TurnItem,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
@@ -176,6 +177,9 @@ function toThreadStructure(
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
 const sameAppThread = Schema.toEquivalence(OrchestrationV2AppThread);
 const sameMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
+const sameRemoteStopStatus = Schema.toEquivalence(
+  Schema.UndefinedOr(Schema.NullOr(OrchestrationV2RemoteStopStatus)),
+);
 
 // Overlays previous's structure on next, so the fields the strip functions
 // remove are exactly the ones ignored here.
@@ -492,6 +496,18 @@ export function createEnvironmentThreadDetailAtoms<E>(
       return stop;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-run-stop:${key}`));
   });
+  const remoteStopStatusAtomFamily = Atom.family((key: string) => {
+    let previous: OrchestrationV2RemoteStopStatus | null | undefined = undefined;
+    return Atom.make((get) => {
+      const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
+      const next = projection === null ? undefined : (projection.thread.remoteStopStatus ?? null);
+      if (previous !== undefined && next !== undefined && sameRemoteStopStatus(previous, next)) {
+        return previous;
+      }
+      previous = next;
+      return next;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-remote-stop-status:${key}`));
+  });
   const queuedCountAtomFamily = Atom.family((key: string) => {
     let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> | null = null;
     let count = 0;
@@ -658,6 +674,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
     queueWorkflowAtom: (ref: ScopedThreadRef) => queueWorkflowAtomFamily(threadKey(ref)),
     queuedCountAtom: (ref: ScopedThreadRef) => queuedCountAtomFamily(threadKey(ref)),
     runStopAtom: (ref: ScopedThreadRef) => runStopAtomFamily(threadKey(ref)),
+    remoteStopStatusAtom: (ref: ScopedThreadRef) => remoteStopStatusAtomFamily(threadKey(ref)),
     turnSubagentsAtom: (ref: ScopedThreadRef) => turnSubagentsAtomFamily(threadKey(ref)),
     checkpointSummariesAtom: (ref: ScopedThreadRef) =>
       checkpointSummariesAtomFamily(threadKey(ref)),

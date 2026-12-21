@@ -58,6 +58,7 @@ import {
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
+  type OrchestrationV2RemoteStopStatus,
   SourceControlProviderKind,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   resolveEnvironmentMachineKind,
@@ -91,10 +92,12 @@ import {
   ShieldCheckIcon,
   SquarePenIcon,
   TextSearchIcon,
+  TriangleAlertIcon,
   UserPlusIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import { useForceStopThread } from "./chat/useForceStopThread";
 import { parseAuditCommand } from "@t3tools/shared/crossModelAudit";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
@@ -111,6 +114,7 @@ import {
 } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
 import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
@@ -136,7 +140,7 @@ import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesys
 import { projectEnvironment } from "../state/projects";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
-import { threadEnvironment } from "../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -217,6 +221,7 @@ import {
   buildBrowseGroups,
   buildRootGroups,
   buildLinkedThreadActionItems,
+  buildRetryRemoteStopActionItem,
   buildCommandPaletteRows,
   enumerateCommandPaletteItems,
   newThreadNoProjectIndex,
@@ -314,6 +319,9 @@ import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
 const NEW_THREAD_IN_GROUP = "projects";
+const NO_REMOTE_STOP_STATUS_ATOM = Atom.make<OrchestrationV2RemoteStopStatus | null | undefined>(
+  undefined,
+).pipe(Atom.withLabel("web-command-palette-remote-stop-status:empty"));
 
 /** The submenu an open intent starts in; its groups resolve while rendering. */
 function openIntentView(
@@ -543,6 +551,16 @@ function OpenCommandPaletteDialog(props: {
   );
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
+  );
+  const activeThreadForceStop = useForceStopThread(
+    activeThread?.environmentId ?? ("" as EnvironmentId),
+  );
+  const activeThreadRef =
+    activeThread != null ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null;
+  const activeThreadDetailRemoteStopStatus = useAtomValue(
+    activeThreadRef === null
+      ? NO_REMOTE_STOP_STATUS_ATOM
+      : environmentThreadDetails.remoteStopStatusAtom(activeThreadRef),
   );
   const activeThreadReferenceCopyTarget =
     referenceThreadRef === null || (pathname === "/pull-requests" && !openPanelPullRequestUrl)
@@ -1579,7 +1597,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
-    activeThread !== null &&
+    activeThread != null &&
     threadPullRequestLinkMode(activeThreadServerConfig?.environment.capabilities) !== "unsupported"
   ) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
@@ -1608,7 +1626,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread !== null && canShareActiveThreadWithGuest) {
+  if (activeThread != null && canShareActiveThreadWithGuest) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
       kind: "action",
@@ -1622,8 +1640,21 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread !== null) {
+  if (activeThread != null) {
     const thread = activeThread;
+    const retryRemoteStopItem = buildRetryRemoteStopActionItem(
+      {
+        activeThread: thread,
+        detailRemoteStopStatus: activeThreadDetailRemoteStopStatus,
+        canForceStop: activeThreadForceStop.canForceStop,
+        icon: <TriangleAlertIcon className={ITEM_ICON_CLASS} />,
+        forceStopThread: activeThreadForceStop.forceStopThread,
+      },
+      messages,
+    );
+    if (retryRemoteStopItem !== null) {
+      actionItems.push(retryRemoteStopItem);
+    }
     actionItems.push({
       kind: "action",
       value: "action:restart-agent-session",

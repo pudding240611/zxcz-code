@@ -34,10 +34,13 @@ import {
   formatModelSelectionEffort,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
+  presentForceStopOutcome,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
+  presentUnconfirmedRemoteStop,
   readSelectedEffortValue,
+  resolveThreadRemoteStopStatus,
   threadRuntimeHasInterruptibleRun,
 } from "./threadExecution.ts";
 
@@ -959,5 +962,139 @@ describe("presentPendingBackgroundWork", () => {
       },
     ]);
     expect(presentation?.items[0]?.label).toBe("mv a.ts b.ts\ncat > b.ts <<'EOF'\nexport {};\nEOF");
+  });
+});
+
+describe("unconfirmed remote stop presentation", () => {
+  const threadId = ThreadId.make("thread:main");
+  const holderThreadId = ThreadId.make("thread:holder");
+  const runId = RunId.make("run:remote-1");
+
+  it("shows only remote_state_unknown and formats lock holder and detail", () => {
+    expect(presentUnconfirmedRemoteStop({ threadId, status: null })).toBeNull();
+    expect(
+      presentUnconfirmedRemoteStop({ threadId, status: { state: "stop_accepted" } }),
+    ).toBeNull();
+    expect(
+      presentUnconfirmedRemoteStop({
+        threadId,
+        status: { state: "remote_terminal_confirmed", runId },
+      }),
+    ).toBeNull();
+
+    expect(
+      presentUnconfirmedRemoteStop({
+        threadId,
+        status: { state: "remote_state_unknown", runId, detail: "  runner timed out  " },
+      }),
+    ).toMatchObject({
+      runId,
+      title: "Remote job not confirmed stopped",
+      summary: "The remote job may still be running and holding the workspace.",
+      detail: "runner timed out",
+      writerLockHolderThreadId: null,
+      retryLabel: "Retry stop",
+      retryingLabel: "Retrying stop...",
+    });
+
+    expect(
+      presentUnconfirmedRemoteStop({
+        threadId,
+        status: {
+          state: "remote_state_unknown",
+          writerLockHolderThreadId: threadId,
+          needsAttention: true,
+        },
+      }),
+    ).toMatchObject({
+      summary: "The remote job may still be running. Writer lock held by this thread.",
+      writerLockHolderThreadId: threadId,
+      needsAttention: true,
+    });
+
+    expect(
+      presentUnconfirmedRemoteStop({
+        threadId,
+        status: { state: "remote_state_unknown", writerLockHolderThreadId: holderThreadId },
+        writerLockHolderTitle: "Fix build",
+      }),
+    ).toMatchObject({
+      summary: "The remote job may still be running. Writer lock held by Fix build.",
+      writerLockHolderThreadId: holderThreadId,
+    });
+
+    expect(
+      presentUnconfirmedRemoteStop({
+        threadId,
+        status: { state: "remote_state_unknown", writerLockHolderThreadId: holderThreadId },
+      }),
+    ).toMatchObject({
+      summary: `The remote job may still be running. Writer lock held by ${holderThreadId}.`,
+    });
+  });
+
+  it("distinguishes remote_state_unknown from local releasing and shared outcomes", () => {
+    expect(
+      presentForceStopOutcome({
+        threadId,
+        result: { outcome: "killed", sharedWithThreadIds: [] },
+      }),
+    ).toBeNull();
+    expect(
+      presentForceStopOutcome({
+        threadId,
+        result: { outcome: "releasing", sharedWithThreadIds: [] },
+      }),
+    ).toEqual({
+      tone: "info",
+      title: "Turn stopped; the agent is still shutting down",
+    });
+    expect(
+      presentForceStopOutcome({
+        threadId,
+        result: { outcome: "shared", sharedWithThreadIds: [holderThreadId] },
+      }),
+    ).toEqual({
+      tone: "info",
+      title: "Turn stopped; the agent process kept running",
+      description: "It is shared with 1 working thread. Stop that thread to free it.",
+    });
+    expect(
+      presentForceStopOutcome({
+        threadId,
+        result: {
+          outcome: "remote_state_unknown",
+          sharedWithThreadIds: [],
+          remoteStop: {
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId,
+            writerLockHolderThreadId: holderThreadId,
+            detail: "Remote runner unreachable.",
+            updatedAt: "2026-07-28T10:00:00.000Z",
+          },
+        },
+        writerLockHolderTitle: "Deploy service",
+      }),
+    ).toEqual({
+      tone: "warning",
+      title: "Remote job not confirmed stopped",
+      description:
+        "The remote job may still be running. Writer lock held by Deploy service. Remote runner unreachable.",
+    });
+  });
+
+  it("prefers authoritative detail remoteStopStatus over stale shell status", () => {
+    const unknown = {
+      state: "remote_state_unknown" as const,
+      updatedAt: "2026-07-28T10:00:00.000Z",
+    };
+    const confirmed = {
+      state: "remote_terminal_confirmed" as const,
+      updatedAt: "2026-07-28T10:01:00.000Z",
+    };
+    expect(resolveThreadRemoteStopStatus(undefined, unknown)).toBe(unknown);
+    expect(resolveThreadRemoteStopStatus(confirmed, unknown)).toBe(confirmed);
+    expect(resolveThreadRemoteStopStatus(null, unknown)).toBeNull();
   });
 });

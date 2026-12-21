@@ -1,11 +1,13 @@
 import { msg } from "gt-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { presentForceStopOutcome } from "@t3tools/client-runtime/state/thread-execution";
 import { m } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { useState } from "react";
 
-import { useServerConfigs } from "../../state/entities";
+import { readThreadShell, useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import {
   isAtomCommandInterrupted,
@@ -43,23 +45,20 @@ export function useForceStopThread(environmentId: EnvironmentId) {
       });
       return;
     }
-    const others = result.value.sharedWithThreadIds.length;
-    if (result.value.outcome === "releasing") {
+    const holderId = result.value.remoteStop?.writerLockHolderThreadId ?? null;
+    const writerLockHolderTitle =
+      holderId !== null && holderId !== threadId
+        ? (readThreadShell(scopeThreadRef(environmentId, holderId))?.title ?? null)
+        : null;
+    const notice = presentForceStopOutcome(
+      { threadId, result: result.value, writerLockHolderTitle },
+      m,
+    );
+    if (notice !== null) {
       toastManager.add({
-        type: "info",
-        title: m(msg("Turn stopped; the agent is still shutting down")),
-      });
-    }
-    if (result.value.outcome === "shared") {
-      toastManager.add({
-        type: "info",
-        title: m(msg("Turn stopped; the agent process kept running")),
-        description: m(
-          msg(
-            "{others, plural, =0 {It is shared with other working threads. Stop those to free it.} one {It is shared with {others} working thread. Stop that thread to free it.} other {It is shared with {others} working threads. Stop those to free it.}}",
-            { others },
-          ),
-        ),
+        type: notice.tone,
+        title: notice.title,
+        ...(notice.description === undefined ? {} : { description: notice.description }),
       });
     }
   };
