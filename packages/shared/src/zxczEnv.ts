@@ -32,7 +32,7 @@ export function readZxczEnv(env: EnvRecord, suffix: string): string | undefined 
 }
 
 /** Blank values count as unset; a nonblank key is parsed directly so invalid values fail. */
-export function zxczConfigName<A>(
+function zxczConfigName<A>(
   zxczName: string,
   legacyName: string,
   makeConfig: (name: string) => Config.Config<A>,

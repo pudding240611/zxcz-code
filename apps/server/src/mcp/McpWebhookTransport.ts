@@ -12,7 +12,6 @@ import * as Schema from "effect/Schema";
  * against a local receiver. Comma-separated host names or addresses; unset denies them all.
  */
 export const ALLOWED_HOSTS_ENV = "ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS";
-export const LEGACY_ALLOWED_HOSTS_ENV = "T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS";
 
 export const allowedHosts = zxczConfigWithDefault(
   "MCP_WEBHOOK_ALLOWED_HOSTS",
