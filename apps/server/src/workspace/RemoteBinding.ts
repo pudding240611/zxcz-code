@@ -623,7 +623,10 @@ export class RemoteRoutes {
       unsubscribeStateChange: undefined,
     };
     if (binding.access === "write") {
-      entry.unsubscribeStateChange = proxy.onStateChange?.(() => this.persistState());
+      entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
+        if (entry.released) this.pruneSettledPendingEntries();
+        if (!entry.released || this.pendingStopEntries.get(thread) === entry) this.persistState();
+      });
     }
     this.confirmedStops.delete(thread);
     this.routes.set(thread, entry);

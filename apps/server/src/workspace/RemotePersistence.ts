@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Async atomic state persistence (O_EXCL + fsync + rename) and symlink-safe lstat validation for RemoteRoutes.
-import type * as NodeFS from "node:fs";
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Async atomic persistence and its Promise backoff run at the filesystem boundary, outside an Effect runtime.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -155,32 +154,47 @@ export function createRemoteRoutesPersistenceWriter(
   let pending: ReadonlyArray<PersistedUnsettledRemoteWorkspace> | undefined;
   let running: Promise<void> | undefined;
   let closed = false;
+  let wakeRetry: (() => void) | undefined;
+
+  const close = () => {
+    closed = true;
+    pending = undefined;
+    releases.clear();
+    wakeRetry?.();
+  };
 
   const drain = async () => {
     try {
       // Coalesce synchronous tracker changes before starting filesystem work.
       await new Promise<void>((resolve) => setImmediate(resolve));
+      let retryMs = 100;
       while (pending !== undefined) {
-        const snapshot = pending;
-        pending = undefined;
-        if (!prior) {
-          try {
-            prior = new Map((await persistence.load()).map((entry) => [entry.threadId, entry]));
-          } catch (error) {
-            onError("load", error);
-            continue;
-          }
-          if (closed) return;
-        }
-        for (const thread of releases) prior.delete(thread);
-        releases.clear();
-        const remaining = new Map(prior);
-        for (const entry of snapshot) remaining.delete(entry.threadId);
         try {
+          if (!prior) {
+            prior = new Map((await persistence.load()).map((entry) => [entry.threadId, entry]));
+            if (closed) return;
+          }
+          const snapshot = pending;
+          for (const thread of releases) prior.delete(thread);
+          releases.clear();
+          const remaining = new Map(prior);
+          for (const entry of snapshot) remaining.delete(entry.threadId);
           await persistence.save([...remaining.values(), ...snapshot]);
           prior = remaining;
+          if (pending === snapshot && releases.size === 0) pending = undefined;
+          retryMs = 100;
         } catch (error) {
-          onError("save", error);
+          onError(prior ? "save" : "load", error);
+          if (closed || isCorruptError(error)) return close();
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, retryMs);
+            wakeRetry = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          wakeRetry = undefined;
+          retryMs = Math.min(30_000, retryMs * 2);
         }
       }
     } finally {
@@ -195,11 +209,11 @@ export function createRemoteRoutesPersistenceWriter(
       pending = entries;
       running ??= drain();
     },
-    flush: () => running ?? Promise.resolve(),
-    close: () => {
-      closed = true;
-      pending = undefined;
+    flush: () => {
+      wakeRetry?.();
+      return running ?? Promise.resolve();
     },
+    close,
   };
 }
 
@@ -216,37 +230,37 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
       ...(cause !== undefined ? { cause } : {}),
     });
 
+  const readValidatedState: RemoteRoutesPersistence["load"] = async () => {
+    let raw: string;
+    try {
+      const stat = await NodeFSP.lstat(stateFilePath);
+      if (!stat.isFile()) throw corrupt("invalid_file_type");
+      raw = await NodeFSP.readFile(stateFilePath, "utf8");
+    } catch (error) {
+      if (isCorruptError(error)) throw error;
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+      throw corrupt("read_failed", error);
+    }
+    let entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>;
+    try {
+      entries = decodePersistedFile(raw).entries;
+    } catch (error) {
+      throw corrupt("invalid_schema", error);
+    }
+    const seenThreads = new Set<ThreadId>();
+    for (const entry of entries) {
+      if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
+      if (seenThreads.has(entry.threadId)) throw corrupt("duplicate_entry");
+      seenThreads.add(entry.threadId);
+    }
+    return entries;
+  };
+
   return {
-    load: async () => {
-      let stat: NodeFS.Stats;
-      let raw: string;
-      try {
-        stat = await NodeFSP.lstat(stateFilePath);
-        if (!stat.isFile()) throw corrupt("invalid_file_type");
-        raw = await NodeFSP.readFile(stateFilePath, "utf8");
-      } catch (error) {
-        if (isCorruptError(error)) throw error;
-        if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
-        throw corrupt("read_failed", error);
-      }
-      let entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>;
-      try {
-        entries = decodePersistedFile(raw).entries;
-      } catch (error) {
-        throw corrupt("invalid_schema", error);
-      }
-      const seenThreads = new Set<ThreadId>();
-      for (const entry of entries) {
-        if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
-        if (seenThreads.has(entry.threadId)) {
-          throw corrupt("duplicate_entry");
-        }
-        seenThreads.add(entry.threadId);
-      }
-      return entries;
-    },
+    load: readValidatedState,
     save: async (entries) => {
       if (entries.length === 0) {
+        await readValidatedState();
         await NodeFSP.rm(stateFilePath, { force: true });
         return;
       }
@@ -260,6 +274,7 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
         await handle.sync();
         await handle.close();
         handle = undefined;
+        await readValidatedState();
         await NodeFSP.rename(tempPath, stateFilePath);
       } catch (error) {
         await handle?.close().catch(() => undefined);

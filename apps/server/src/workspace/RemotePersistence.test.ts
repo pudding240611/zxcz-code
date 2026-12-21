@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { expect } from "vite-plus/test";
+import { expect, it as test, vi } from "vite-plus/test";
 
 import { makeIsServerInternalPath, remoteWorkspaceStateFile } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
@@ -168,7 +168,90 @@ const expectCorrupt = async (fn: () => Promise<unknown>, reason: string, label: 
   expect((caught as RemoteWorkspaceStateCorruptError).reason, label).toBe(reason);
 };
 
+const unsettled = {
+  threadId: THREAD_A,
+  binding: BINDING_A,
+  activeJobIds: [],
+  uncertainExecute: true,
+  unconfirmedStop: false,
+};
+
+test("retries the dirty snapshot after backoff without another state change", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate"] });
+  try {
+    const save = vi.fn().mockRejectedValueOnce(new Error("disk full")).mockResolvedValue(undefined);
+    const writer = createRemoteRoutesPersistenceWriter({ load: async () => [], save }, vi.fn());
+    writer.enqueue([unsettled]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(save).toHaveBeenCalledTimes(1);
+    await vi.runOnlyPendingTimersAsync();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(save).toHaveBeenLastCalledWith([unsettled]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    save.mockRejectedValueOnce(new Error("disk full"));
+    writer.enqueue([], THREAD_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(save).toHaveBeenCalledTimes(3);
+    await writer.flush();
+    expect(save).toHaveBeenCalledTimes(4);
+    expect(save).toHaveBeenLastCalledWith([]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
+  it.effect(
+    "removes a released route when its last pending work settles without another route call",
+    () =>
+      Effect.gen(function* () {
+        const base = makeFileBackedRemoteRoutesPersistence(yield* setupFixture());
+        yield* runP(() => base.save([unsettled]));
+        const routes = new RemoteRoutes({ persistence: base });
+        let pending = true;
+        const listeners = new Set<() => void>();
+        const release = routes.bind(THREAD_A, BINDING_A, {
+          handle: async () => undefined,
+          close: () => {},
+          hasPendingStopWork: () => pending,
+          onStateChange: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        });
+        release();
+        pending = false;
+        for (const listener of listeners) listener();
+        yield* runP(() => routes.flushPersistence());
+        expect(yield* runP(base.load)).toEqual([]);
+        expect(routes.hasConfirmedStop(THREAD_A)).toBe(true);
+        expect(listeners.size).toBe(0);
+      }),
+  );
+
+  it.effect("stops writing after a previously valid file becomes corrupt", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir, stateFile } = yield* setupFixture();
+      const errors: unknown[] = [];
+      const writer = createRemoteRoutesPersistenceWriter(
+        makeFileBackedRemoteRoutesPersistence({ stateDir }),
+        (_, error) => errors.push(error),
+      );
+      writer.enqueue([unsettled]);
+      yield* runP(writer.flush);
+      yield* fs.writeFileString(stateFile, "{broken");
+      writer.enqueue([{ ...unsettled, unconfirmedStop: true }]);
+      yield* runP(writer.flush);
+      writer.enqueue([], THREAD_A);
+      yield* runP(writer.flush);
+      expect(errors).toEqual([expect.objectContaining({ reason: "invalid_schema" })]);
+      expect(yield* fs.readFileString(stateFile)).toBe("{broken");
+    }),
+  );
+
   it.effect(
     "round-trips entries, replaces atomically, protects paths, and fails closed on corrupt files",
     () =>
@@ -265,6 +348,9 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         yield* fs.remove(stateFile, { force: true });
         yield* fs.symlink(external, stateFile);
         yield* runP(() => expectCorrupt(() => persistence.load(), "invalid_file_type", "symlink"));
+        yield* runP(() =>
+          expectCorrupt(() => persistence.save([]), "invalid_file_type", "symlink"),
+        );
 
         yield* fs.remove(stateFile, { force: true });
         yield* fs.makeDirectory(stateFile, { recursive: true });
@@ -288,13 +374,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           await base.save(entries);
         },
       });
-      const a = {
-        threadId: THREAD_A,
-        binding: BINDING_A,
-        activeJobIds: [],
-        uncertainExecute: true,
-        unconfirmedStop: false,
-      };
+      const a = unsettled;
       const b = { ...a, threadId: THREAD_B, binding: BINDING_B };
       writer.enqueue([a]);
       yield* runP(writer.flush);
@@ -572,6 +652,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         yield* runP(() => callTool(proxyB, "run_shell", { command: "echo done" }));
         yield* runP(() => routes.flushPersistence());
         expect(errors).toEqual([{ op: "save", error: expect.any(Error) }]);
+        expect(saveCount).toBe(4);
       }),
   );
 });
