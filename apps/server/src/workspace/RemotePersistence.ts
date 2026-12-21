@@ -6,10 +6,18 @@ import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { remoteWorkspaceStateFile } from "../auth/serverInternalPaths.ts";
+import {
+  connectWorkspace,
+  type ConnectWorkspaceOptions,
+  type RemoteWorkspaceProxy,
+} from "./RemotePolicy.ts";
 
 const SAFE_PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const SAFE_JOB_ID = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
+const MAX_TOKEN_FILE_BYTES = 4096;
+const DEFAULT_PERSISTED_CONNECT_TIMEOUT_MS = 5_000;
 
 export class RemoteWorkspaceStateCorruptError extends Schema.TaggedError<RemoteWorkspaceStateCorruptError>()(
   "RemoteWorkspaceStateCorruptError",
@@ -72,13 +80,19 @@ export interface RemoteRoutesPersistence {
   readonly save: (entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>) => Promise<void>;
 }
 
+export type PersistedRemoteWorkspaceConnector = (
+  entry: PersistedUnsettledRemoteWorkspace,
+) => Promise<RemoteWorkspaceProxy>;
+
 export interface RemoteRoutesOptions {
   readonly persistence?: RemoteRoutesPersistence | undefined;
+  readonly connectPersisted?: PersistedRemoteWorkspaceConnector | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
   readonly maxConfirmedStops?: number | undefined;
 }
 
 export interface RemoteRoutesPersistenceWriter {
+  readonly seedLoaded: (entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>) => void;
   readonly enqueue: (
     entries: ReadonlyArray<PersistedUnsettledRemoteWorkspace>,
     released?: ThreadId,
@@ -91,6 +105,24 @@ const isSafeSegment = (v: string) => SAFE_SEGMENT.test(v) && !v.includes("..");
 const isValidJobId = (id: string) =>
   SAFE_JOB_ID.test(id) && !/__WS_/i.test(id) && !id.includes("\u27e6");
 const isValidGraceMs = (v: number | undefined) => v === undefined || (Number.isFinite(v) && v >= 0);
+
+function isValidPlaceholderPath(cwd: string | undefined, projectId: string): boolean {
+  if (
+    typeof cwd !== "string" ||
+    !SAFE_PROJECT_ID.test(projectId) ||
+    !cwd.startsWith("/") ||
+    /[\0\\]/.test(cwd)
+  ) {
+    return false;
+  }
+  const segs = cwd.split("/");
+  return (
+    segs.length >= 3 &&
+    segs.slice(1).every((s) => s.length > 0 && s !== "." && s !== "..") &&
+    segs.at(-2) === ".zxcz-remote" &&
+    segs.at(-1) === projectId
+  );
+}
 
 function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolean {
   const { binding } = entry;
@@ -109,16 +141,7 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
   if (entry.projectId !== undefined && !SAFE_PROJECT_ID.test(entry.projectId)) return false;
   if (entry.cwd !== undefined) {
     const pid = entry.projectId ?? NodePath.basename(entry.cwd);
-    const segs = entry.cwd.split("/");
-    if (
-      !SAFE_PROJECT_ID.test(pid) ||
-      !entry.cwd.startsWith("/") ||
-      /[\0\\]/.test(entry.cwd) ||
-      segs.length < 3 ||
-      !segs.slice(1).every((s) => s.length > 0 && s !== "." && s !== "..") ||
-      segs.at(-2) !== ".zxcz-remote" ||
-      segs.at(-1) !== pid
-    ) {
+    if (!isValidPlaceholderPath(entry.cwd, pid)) {
       return false;
     }
   }
@@ -137,7 +160,7 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
 
 const isCorruptError = Schema.is(RemoteWorkspaceStateCorruptError);
 
-function defaultLogPersistenceError(operation: "load" | "save", error: unknown): void {
+export function defaultLogPersistenceError(operation: "load" | "save", error: unknown): void {
   const detail = isCorruptError(error)
     ? error.reason
     : typeof (error as NodeJS.ErrnoException | undefined)?.code === "string"
@@ -204,6 +227,10 @@ export function createRemoteRoutesPersistenceWriter(
   };
 
   return {
+    seedLoaded: (entries) => {
+      if (closed || prior !== undefined) return;
+      prior = new Map(entries.map((entry) => [entry.threadId, entry]));
+    },
     enqueue: (entries, released) => {
       if (closed) return;
       if (released !== undefined) releases.add(released);
@@ -249,10 +276,14 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
       throw corrupt("invalid_schema", error);
     }
     const seenThreads = new Set<ThreadId>();
+    const seenProjects = new Set<string>();
     for (const entry of entries) {
       if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
-      if (seenThreads.has(entry.threadId)) throw corrupt("duplicate_entry");
+      if (seenThreads.has(entry.threadId) || seenProjects.has(entry.binding.remoteProject)) {
+        throw corrupt("duplicate_entry");
+      }
       seenThreads.add(entry.threadId);
+      seenProjects.add(entry.binding.remoteProject);
     }
     return entries;
   };
@@ -283,5 +314,73 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
         throw error;
       }
     },
+  };
+}
+
+async function readValidatedRemoteTokenFile(
+  secretsDir: string,
+  cwd: string,
+  projectId?: ProjectId,
+): Promise<string> {
+  const pid = projectId ?? NodePath.basename(cwd);
+  if (!isValidPlaceholderPath(cwd, pid)) throw new Error("Invalid remote placeholder path.");
+  const [dirStat, parentStat] = await Promise.all([
+    NodeFSP.lstat(cwd),
+    NodeFSP.lstat(NodePath.dirname(cwd)),
+  ]);
+  if (
+    !dirStat.isDirectory() ||
+    !parentStat.isDirectory() ||
+    (dirStat.mode & 0o222) !== 0 ||
+    (await NodeFSP.realpath(cwd)) !== cwd ||
+    (await NodeFSP.readdir(cwd)).length > 0
+  ) {
+    throw new Error("Remote placeholder validation failed.");
+  }
+  const tokenName = `workspace-${pid}.token`;
+  const file = NodePath.join(secretsDir, tokenName);
+  const stat = await NodeFSP.lstat(file);
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (
+    !stat.isFile() ||
+    (stat.mode & 0o077) !== 0 ||
+    stat.size <= 0 ||
+    stat.size > MAX_TOKEN_FILE_BYTES ||
+    (uid !== undefined && stat.uid !== uid)
+  ) {
+    throw new Error("Remote token validation failed.");
+  }
+  const [realSecrets, realToken] = await Promise.all([
+    NodeFSP.realpath(secretsDir),
+    NodeFSP.realpath(file),
+  ]);
+  if (realToken !== NodePath.join(realSecrets, tokenName)) throw new Error("Token path escaped.");
+  const token = (await NodeFSP.readFile(file, "utf8")).trim();
+  if (!SAFE_TOKEN.test(token)) throw new Error("Invalid remote token.");
+  return token;
+}
+
+export function makeFileBackedRemoteRoutesOptions(input: {
+  readonly stateDir: string;
+  readonly secretsDir: string;
+  readonly transport?: typeof fetch | undefined;
+  readonly connectOptions?: ConnectWorkspaceOptions | undefined;
+  readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
+}): RemoteRoutesOptions {
+  return {
+    persistence: makeFileBackedRemoteRoutesPersistence({ stateDir: input.stateDir }),
+    connectPersisted: async (entry) => {
+      if (!entry.cwd) throw new Error("Persisted remote workspace is missing placeholder cwd.");
+      const token = await readValidatedRemoteTokenFile(
+        input.secretsDir,
+        entry.cwd,
+        entry.projectId,
+      );
+      return connectWorkspace(entry.binding, token, input.transport, {
+        requestTimeoutMs: DEFAULT_PERSISTED_CONNECT_TIMEOUT_MS,
+        ...input.connectOptions,
+      });
+    },
+    ...(input.onPersistenceError ? { onPersistenceError: input.onPersistenceError } : {}),
   };
 }

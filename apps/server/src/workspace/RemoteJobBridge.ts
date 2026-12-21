@@ -3977,10 +3977,14 @@ export function createRemoteJobTracker(input: {
         if (actionableIds.length === 0) {
           return { hasStopTool: true, newlyDiscoveredIds: [] };
         }
+        const stopFailedIds = new Set<string>();
         for (const jobId of observeOnly ? [] : actionableIds) {
-          if (!hasBudget()) break;
+          if (!hasBudget()) {
+            stopFailedIds.add(jobId);
+            continue;
+          }
           try {
-            await input.sendControl(
+            const stopRes = await input.sendControl(
               "tools/call",
               {
                 name: "stop_job",
@@ -3992,7 +3996,14 @@ export function createRemoteJobTracker(input: {
               boundedTimeoutMs(4_000),
               stopControlOptions,
             );
+            if (
+              isControlMcpResultFailure(stopRes) ||
+              evaluateMcpResultObservedJobStatesDetailed(stopRes, []).hasEnvelopeFailure
+            ) {
+              stopFailedIds.add(jobId);
+            }
           } catch {
+            stopFailedIds.add(jobId);
             // Observe below decides which jobs are actually terminal.
           }
         }
@@ -4079,7 +4090,7 @@ export function createRemoteJobTracker(input: {
         }
 
         const canConfirmByAbsence = (id: string): boolean =>
-          absenceEligibleIds.has(id) && !contradictedJobIds.has(id);
+          absenceEligibleIds.has(id) && !contradictedJobIds.has(id) && !stopFailedIds.has(id);
         const newlyDiscoveredIds: string[] = [];
         const newlyDiscoveredSet = new Set<string>();
         const actionableIdSet = new Set(actionableIds);

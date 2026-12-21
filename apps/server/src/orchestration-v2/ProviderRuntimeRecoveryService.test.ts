@@ -24,7 +24,9 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { RemoteRoutes } from "../workspace/RemoteBinding.ts";
 
 it.effect("expires orphaned runtime requests before command readiness", () => {
   const threadId = ThreadId.make("thread_recovery_requests");
@@ -1699,4 +1701,128 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     );
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
+});
+
+it.effect("reconciles persisted remote workspaces on startup and updates remoteStopStatus", () => {
+  const threadId = ThreadId.make("thread_recovery_remote_persisted");
+  const runId = RunId.make("run_recovery_remote_persisted");
+  const entry = {
+    threadId,
+    ownerRunId: runId,
+    activeJobIds: ["wc_job_rec_1"],
+    ownedJobIds: ["wc_job_rec_1"],
+    uncertainExecute: false,
+    unconfirmedStop: false,
+    binding: {
+      workspaceKind: "remote" as const,
+      backend: "mcp" as const,
+      mcpEndpoint: "http://127.0.0.1:18480/mcp" as const,
+      remoteProject: "agent:seattle:recovery-repo",
+      runnerId: "seattle",
+      access: "write" as const,
+    },
+  };
+  const runPass = (confirmed: boolean) => {
+    let saved: ReadonlyArray<unknown> = [];
+    let event:
+      | Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]["events"][number]
+      | undefined;
+    const routes = new RemoteRoutes({
+      persistence: {
+        load: async () => [entry],
+        save: async (e) => {
+          saved = e;
+        },
+      },
+      connectPersisted: async () => ({
+        handle: async () => undefined,
+        close: () => undefined,
+        reconcilePendingWork: async () => ({
+          attempted: true,
+          confirmed,
+          stoppedJobIds: confirmed ? ["wc_job_rec_1"] : [],
+          ...(confirmed ? {} : { detail: "still running" }),
+        }),
+      }),
+    });
+    const projection = {
+      thread: {
+        id: threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        remoteStopStatus: {
+          state: "stop_accepted",
+          needsAttention: false,
+          runId,
+          writerLockHolderThreadId: threadId,
+          detail: null,
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      },
+      runs: [],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ remoteRoutes: routes }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              event = input.events[0];
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      yield* Effect.promise(() => routes.flushPersistence());
+      return { routes, event, saved };
+    }).pipe(Effect.provide(layer));
+  };
+
+  return Effect.gen(function* () {
+    const running = yield* runPass(false);
+    assert.equal(running.routes.getWriterLockHolder(threadId), threadId);
+    assert.deepEqual(
+      running.event?.type === "thread.remote-stop-updated"
+        ? [
+            running.event.payload.state,
+            running.event.payload.needsAttention,
+            running.event.payload.writerLockHolderThreadId,
+          ]
+        : null,
+      ["remote_state_unknown", true, threadId],
+    );
+    const settled = yield* runPass(true);
+    assert.equal(settled.routes.getWriterLockHolder(threadId), null);
+    assert.deepEqual(settled.saved, []);
+    assert.deepEqual(
+      settled.event?.type === "thread.remote-stop-updated"
+        ? [
+            settled.event.payload.state,
+            settled.event.payload.needsAttention,
+            settled.event.payload.writerLockHolderThreadId,
+          ]
+        : null,
+      ["remote_terminal_confirmed", false, null],
+    );
+  });
 });

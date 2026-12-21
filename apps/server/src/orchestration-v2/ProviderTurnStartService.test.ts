@@ -4398,3 +4398,79 @@ effectIt.effect.each([
     });
   },
 );
+
+effectIt.effect(
+  "reconciles persisted remote writer locks before granting bind in ProviderTurnStartService",
+  () =>
+    Effect.gen(function* () {
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18480/mcp",
+        remoteProject: "agent:fixture:project",
+        runnerId: "fixture",
+        access: "write",
+      };
+      const priorThreadId = ThreadId.make("thread:persisted-writer");
+      let settled = false;
+      const reconcilePendingWork = vi.fn(async () => ({
+        attempted: true,
+        confirmed: settled,
+        stoppedJobIds: settled ? ["wc_job_persisted"] : [],
+        ...(settled
+          ? {}
+          : { detail: "Remote workspace still has active remote job(s): wc_job_persisted." }),
+      }));
+      const stopJobs = vi.fn(async () => ({
+        attempted: true,
+        confirmed: false,
+        stoppedJobIds: [],
+      }));
+      const routes = new RemoteBinding.RemoteRoutes({
+        persistence: {
+          load: async () => [
+            {
+              threadId: priorThreadId,
+              binding,
+              ownerRunId: RunId.make("run:persisted-writer"),
+              activeJobIds: ["wc_job_persisted"],
+              ownedJobIds: ["wc_job_persisted"],
+              uncertainExecute: false,
+              unconfirmedStop: false,
+            },
+          ],
+          save: async () => undefined,
+        },
+        connectPersisted: async () => ({
+          handle: async () => undefined,
+          close: () => undefined,
+          reconcilePendingWork,
+          stopJobs,
+        }),
+      });
+      yield* Effect.promise(() => routes.loadPersistedState());
+      const runStart = (text: string) =>
+        makeLocalCommandHarness({
+          text,
+          workspaceRoot: "/fixture/.zxcz-remote/project-native-account-command",
+          remoteFixture: { routes, binding },
+        });
+      const blocked = runStart("Continue on another thread");
+      yield* blocked.start;
+      expect(reconcilePendingWork).toHaveBeenCalledTimes(1);
+      expect(stopJobs).not.toHaveBeenCalled();
+      expect(blocked.open).not.toHaveBeenCalled();
+      expect(JSON.stringify(blocked.projection().turnItems)).toContain("wc_job_persisted");
+      expect(routes.getWriterLockHolder(priorThreadId)).toBe(priorThreadId);
+
+      settled = true;
+      const allowed = runStart("Retry after terminal confirmation");
+      yield* allowed.start;
+      expect(reconcilePendingWork).toHaveBeenCalledTimes(2);
+      expect(stopJobs).not.toHaveBeenCalled();
+      expect(routes.getWriterLockHolder(priorThreadId)).toBeNull();
+      expect(JSON.stringify(allowed.projection().turnItems)).toContain(
+        "Remote workspace unavailable",
+      );
+    }),
+);
