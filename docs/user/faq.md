@@ -65,7 +65,7 @@ No. zxcz Code focuses on frontier coding agents.
 
 No. Code and prompts go directly from your machine to your chosen provider. With T3 Connect, traffic travels over a Cloudflare tunnel (`cloudflared` on your machine); T3's relay coordinates the link without proxying your HTTP/WebSocket sessions.
 
-If the operator configures an analytics host and key, zxcz Code can send basic product usage events (provider, model, token totals—no prompts or file contents). Disable with `T3CODE_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1`. See [Product usage data](./telemetry.md).
+If the operator configures an analytics host and key, zxcz Code can send basic product usage events (provider, model, token totals—no prompts or file contents). Disable with `ZXCZ_TELEMETRY_ENABLED=false` (legacy `T3CODE_TELEMETRY_ENABLED` still works as a fallback) or `DO_NOT_TRACK=1`. See [Product usage data](./telemetry.md).
 
 ## Worktrees are eating my disk. How do I clean them up?
 

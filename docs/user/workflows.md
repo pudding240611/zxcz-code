@@ -12,7 +12,7 @@ Turn on **Settings → Labs → Workflows** on the server that will run them (or
 
 Place `.ts` files in the `workflows` folder of the server’s zxcz Code home. The home defaults to `~/.t3`; if the server starts with `ZXCZ_HOME` or `--base-dir`, use that home. Set `ZXCZ_WORKFLOWS` on the server to override the default with another directory or one definition file. The server watches the path and reloads valid edits.
 
-For the three `ZXCZ_*` workflow and proposal variables in this guide, the corresponding `T3CODE_*` alias is used when the new value is unset or blank.
+For the `ZXCZ_*` workflow and proposal variables in this guide, the corresponding `T3CODE_*` alias is used when the new value is unset or blank.
 
 - **With an agent (recommended)**: Copy the [`t3-workflows` skill](https://github.com/pudding240611/zxcz-code/blob/main/skills/t3-workflows/SKILL.md) into your agent's skills folder (e.g. `~/.claude/skills/` or `~/.agents/skills/`) and describe what you want.
 - **Directly**: Edit files in the workflows folder or use **Definitions** on the Workflows page (**Open workflows** in the command palette; saving/deleting in the app requires terminal access).
@@ -94,7 +94,7 @@ zxcz radar scan --project your-project-id --fetch
 
 Install the [OpenSWE `muse-bot`](https://github.com/OpenSWE/muse-bot) CLI on the environment's server and sign in there. Set these variables for the server process as needed.
 
-- `T3CODE_MUSE_BOT_BINARY` points to the executable if it is outside the server's PATH.
+- `ZXCZ_MUSE_BOT_BINARY` points to the executable if it is outside the server's PATH.
 - `MUSE_COOKIES` points to the CLI's saved cookie file if you use a custom location.
 - `MUSE_VM_ID` selects the Muse VM to collect from.
 - `MUSE_NO_AUTO_LOGIN=1` keeps unattended pulls from opening a login prompt. The collector already sets this for its subprocesses.

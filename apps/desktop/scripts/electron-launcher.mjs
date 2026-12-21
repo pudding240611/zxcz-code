@@ -106,25 +106,46 @@ function shellSingleQuote(value) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+function preferredEnv(environment, suffix) {
+  const preferred = environment[`ZXCZ_${suffix}`];
+  if (typeof preferred === "string" && preferred.trim().length > 0) return preferred;
+  const legacy = environment[`T3CODE_${suffix}`];
+  return typeof legacy === "string" && legacy.trim().length > 0 ? legacy : undefined;
+}
+
+const DEV_ENV_SUFFIXES = [
+  "PORT",
+  "HOME",
+  "COMMIT_HASH",
+  "OTLP_TRACES_URL",
+  "OTLP_EXPORT_INTERVAL_MS",
+  "OTLP_HEADERS",
+  "OTLP_PROTOCOL",
+];
+
 export function makeDevelopmentEnvironmentScript(environment) {
-  const envEntries = [
-    ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
-    ["T3CODE_PORT", environment.T3CODE_PORT],
-    ["T3CODE_HOME", environment.T3CODE_HOME],
-    ["T3CODE_COMMIT_HASH", environment.T3CODE_COMMIT_HASH],
-    ["T3CODE_OTLP_TRACES_URL", environment.T3CODE_OTLP_TRACES_URL],
-    ["T3CODE_OTLP_EXPORT_INTERVAL_MS", environment.T3CODE_OTLP_EXPORT_INTERVAL_MS],
-    ["T3CODE_OTLP_HEADERS", environment.T3CODE_OTLP_HEADERS],
-    ["T3CODE_OTLP_PROTOCOL", environment.T3CODE_OTLP_PROTOCOL],
-    ["T3CODE_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
+  const lines = [];
+  if (
+    typeof environment.VITE_DEV_SERVER_URL === "string" &&
+    environment.VITE_DEV_SERVER_URL.trim().length > 0
+  ) {
+    lines.push(
+      `if [ -z "\${VITE_DEV_SERVER_URL:-}" ]; then export VITE_DEV_SERVER_URL=${shellSingleQuote(environment.VITE_DEV_SERVER_URL)}; fi`,
+    );
+  }
+  const pairedEntries = [
+    ...DEV_ENV_SUFFIXES.map((suffix) => [suffix, preferredEnv(environment, suffix)]),
+    ["DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
-  return [
-    ...envEntries.map(
-      ([name, value]) =>
-        `if [ -z "\${${name}:-}" ]; then export ${name}=${shellSingleQuote(value)}; fi`,
-    ),
-    "",
-  ].join("\n");
+  for (const [suffix, value] of pairedEntries) {
+    const zxczName = `ZXCZ_${suffix}`;
+    const legacyName = `T3CODE_${suffix}`;
+    const quoted = shellSingleQuote(value);
+    lines.push(
+      `if [ -z "\${${zxczName}:-}" ] && [ -z "\${${legacyName}:-}" ]; then export ${zxczName}=${quoted} ${legacyName}=${quoted}; fi`,
+    );
+  }
+  return [...lines, ""].join("\n");
 }
 
 export function makeDevelopmentLauncherScript({

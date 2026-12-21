@@ -8,7 +8,7 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 ## Command line
 
-Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/zxcz-code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `T3CODE_VERSION` to pin that release. The native CLI command is `zxcz`.
+Start from the [source checkout](../../README.md) to run the fork on a computer or VPS. For a packaged installation, choose a zxcz Code [release](https://github.com/pudding240611/zxcz-code/releases) that contains a native archive for your platform and `SHA256SUMS`, then run `sh scripts/install.sh` or `./scripts/install.ps1` from this repository. Use `ZXCZ_VERSION` (legacy `T3CODE_VERSION` still works as a fallback) to pin that release. The native CLI command is `zxcz`.
 
 | Task                          | Command                                                                   |
 | ----------------------------- | ------------------------------------------------------------------------- |
@@ -77,22 +77,24 @@ Open **Settings → Providers** (web or desktop), select the environment, and en
 If a working CLI times out during zxcz Code's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
 
 ```bash
-T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 zxcz serve
+ZXCZ_CODEX_PROBE_TIMEOUT_MS=60000 ZXCZ_CLAUDE_PROBE_TIMEOUT_MS=60000 zxcz serve
 ```
 
-| Provider     | Environment variable                   |
-| ------------ | -------------------------------------- |
-| Codex        | `T3CODE_CODEX_PROBE_TIMEOUT_MS`        |
-| Claude       | `T3CODE_CLAUDE_PROBE_TIMEOUT_MS`       |
-| Cursor       | `T3CODE_CURSOR_PROBE_TIMEOUT_MS`       |
-| Antigravity  | `T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
-| Grok         | `T3CODE_GROK_PROBE_TIMEOUT_MS`         |
-| Kiro         | `T3CODE_KIRO_PROBE_TIMEOUT_MS`         |
-| fx           | `T3CODE_FX_PROBE_TIMEOUT_MS`           |
-| Pi           | `T3CODE_PI_PROBE_TIMEOUT_MS`           |
-| Muse Code    | `T3CODE_MUSE_PROBE_TIMEOUT_MS`         |
-| OpenCode     | `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`     |
-| ACP Registry | `T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
+| Provider     | Environment variable                 |
+| ------------ | ------------------------------------ |
+| Codex        | `ZXCZ_CODEX_PROBE_TIMEOUT_MS`        |
+| Claude       | `ZXCZ_CLAUDE_PROBE_TIMEOUT_MS`       |
+| Cursor       | `ZXCZ_CURSOR_PROBE_TIMEOUT_MS`       |
+| Antigravity  | `ZXCZ_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
+| Grok         | `ZXCZ_GROK_PROBE_TIMEOUT_MS`         |
+| Kiro         | `ZXCZ_KIRO_PROBE_TIMEOUT_MS`         |
+| fx           | `ZXCZ_FX_PROBE_TIMEOUT_MS`           |
+| Pi           | `ZXCZ_PI_PROBE_TIMEOUT_MS`           |
+| Muse Code    | `ZXCZ_MUSE_PROBE_TIMEOUT_MS`         |
+| OpenCode     | `ZXCZ_OPENCODE_PROBE_TIMEOUT_MS`     |
+| ACP Registry | `ZXCZ_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
+
+Legacy `T3CODE_*_PROBE_TIMEOUT_MS` names continue to work as fallbacks when the corresponding `ZXCZ_*` variable is unset or blank.
 
 ## Next steps
 

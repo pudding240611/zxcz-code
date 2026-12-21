@@ -26,7 +26,7 @@ T3 Connect could not reach the host's tunnel (host is asleep/offline, zxcz Code 
 
 ## The tunnel works, but zxcz Code does not answer
 
-The tunnel is up, but zxcz Code didn't respond on `127.0.0.1` (crashed, starting up, port changed, or `T3CODE_HOST` bound only a non-loopback IP).
+The tunnel is up, but zxcz Code didn't respond on `127.0.0.1` (crashed, starting up, port changed, or `ZXCZ_HOST` / legacy `T3CODE_HOST` bound only a non-loopback IP).
 
 Restart zxcz Code on the host (`zxcz service restart` for a background service) and run `zxcz connect status`.
 
