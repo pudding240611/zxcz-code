@@ -45,6 +45,8 @@ struct TranscriptTableView: View, Equatable {
     private let isLoadingOlderHistory: Bool
     private let olderHistoryError: String?
     private let onLoadOlderHistory: (() -> Void)?
+    private let initialScrollAnchor: FfiScrollAnchor?
+    private let onScrollAnchorChanged: ((String?, Bool) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var prefs = MacPreferences.shared
@@ -66,7 +68,9 @@ struct TranscriptTableView: View, Equatable {
         hasMoreHistory: Bool = false,
         isLoadingOlderHistory: Bool = false,
         olderHistoryError: String? = nil,
-        onLoadOlderHistory: (() -> Void)? = nil
+        onLoadOlderHistory: (() -> Void)? = nil,
+        initialScrollAnchor: FfiScrollAnchor? = nil,
+        onScrollAnchorChanged: ((String?, Bool) -> Void)? = nil
     ) {
         self.rowStore = rowStore
         self.staticRows = nil
@@ -84,6 +88,8 @@ struct TranscriptTableView: View, Equatable {
         self.isLoadingOlderHistory = isLoadingOlderHistory
         self.olderHistoryError = olderHistoryError
         self.onLoadOlderHistory = onLoadOlderHistory
+        self.initialScrollAnchor = initialScrollAnchor
+        self.onScrollAnchorChanged = onScrollAnchorChanged
     }
 
     init(
@@ -95,7 +101,9 @@ struct TranscriptTableView: View, Equatable {
         hasMoreHistory: Bool = false,
         isLoadingOlderHistory: Bool = false,
         olderHistoryError: String? = nil,
-        onLoadOlderHistory: (() -> Void)? = nil
+        onLoadOlderHistory: (() -> Void)? = nil,
+        initialScrollAnchor: FfiScrollAnchor? = nil,
+        onScrollAnchorChanged: ((String?, Bool) -> Void)? = nil
     ) {
         self.rowStore = nil
         self.staticRows = rows
@@ -113,6 +121,8 @@ struct TranscriptTableView: View, Equatable {
         self.isLoadingOlderHistory = isLoadingOlderHistory
         self.olderHistoryError = olderHistoryError
         self.onLoadOlderHistory = onLoadOlderHistory
+        self.initialScrollAnchor = initialScrollAnchor
+        self.onScrollAnchorChanged = onScrollAnchorChanged
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -153,6 +163,8 @@ struct TranscriptTableView: View, Equatable {
                 isLoadingOlderHistory: isLoadingOlderHistory,
                 olderHistoryError: olderHistoryError,
                 onLoadOlderHistory: onLoadOlderHistory,
+                initialScrollAnchor: initialScrollAnchor,
+                onScrollAnchorChanged: onScrollAnchorChanged,
                 onPinnedChange: { isPinnedToBottom = $0 },
                 onNearTopChange: { isNearTop = $0 }
             )
@@ -258,6 +270,8 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let isLoadingOlderHistory: Bool
     let olderHistoryError: String?
     let onLoadOlderHistory: (() -> Void)?
+    let initialScrollAnchor: FfiScrollAnchor?
+    let onScrollAnchorChanged: ((String?, Bool) -> Void)?
     let onPinnedChange: (Bool) -> Void
     let onNearTopChange: (Bool) -> Void
 
@@ -279,6 +293,8 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         isLoadingOlderHistory: Bool,
         olderHistoryError: String?,
         onLoadOlderHistory: (() -> Void)?,
+        initialScrollAnchor: FfiScrollAnchor?,
+        onScrollAnchorChanged: ((String?, Bool) -> Void)?,
         onPinnedChange: @escaping (Bool) -> Void,
         onNearTopChange: @escaping (Bool) -> Void
     ) {
@@ -299,6 +315,8 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         self.isLoadingOlderHistory = isLoadingOlderHistory
         self.olderHistoryError = olderHistoryError
         self.onLoadOlderHistory = onLoadOlderHistory
+        self.initialScrollAnchor = initialScrollAnchor
+        self.onScrollAnchorChanged = onScrollAnchorChanged
         self.onPinnedChange = onPinnedChange
         self.onNearTopChange = onNearTopChange
     }
@@ -321,6 +339,8 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.isLoadingOlderHistory = isLoadingOlderHistory
         coord.olderHistoryError = olderHistoryError
         coord.onLoadOlderHistory = onLoadOlderHistory
+        coord.initialScrollAnchor = initialScrollAnchor
+        coord.onScrollAnchorChanged = onScrollAnchorChanged
         coord.onNearTopChange = onNearTopChange
         return coord
     }
@@ -365,6 +385,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.isLoadingOlderHistory = isLoadingOlderHistory
         coord.olderHistoryError = olderHistoryError
         coord.onLoadOlderHistory = onLoadOlderHistory
+        coord.onScrollAnchorChanged = onScrollAnchorChanged
         coord.onNearTopChange = onNearTopChange
         applyCurrentSource(to: coord)
         coord.updateHighlightedRowId(highlightedRowId)
@@ -713,6 +734,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private var lastScrollMovedUp = false
     private var lastReportedPinned = true
     private var lastScrollToLatestToken = 0
+    var initialScrollAnchor: FfiScrollAnchor?
+    var onScrollAnchorChanged: ((String?, Bool) -> Void)?
+    private var didConsumeInitialScrollAnchor = false
+    private var scrollAnchorSaveWorkItem: DispatchWorkItem?
+    private var lastPersistedAnchorItemId: String?
+    private var lastPersistedPinnedToBottom: Bool?
 
     init(
         style: TranscriptRenderStyle,
@@ -978,7 +1005,12 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
 
         if changes == .noChange && !styleChanged {
             if !tailFollow.hasInitializedScroll && !entries.isEmpty {
-                withProgrammaticScroll { scrollToBottomImmediate(); tailFollow.markInitialScrollDone() }
+                withProgrammaticScroll {
+                    if !applyInitialPersistedScrollAnchorIfNeeded() {
+                        scrollToBottomImmediate()
+                    }
+                    tailFollow.markInitialScrollDone()
+                }
             }
             return
         }
@@ -1033,7 +1065,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 lastRemovedIndexes = IndexSet(); lastInsertedIndexes = IndexSet(); lastReloadedIndexes = IndexSet()
                 tableView.reloadData()
                 if (isThreadSwitch || wasPinned || !tailFollow.hasInitializedScroll) && !nextEntries.isEmpty {
-                    scrollToBottomImmediate()
+                    if !applyInitialPersistedScrollAnchorIfNeeded() {
+                        scrollToBottomImmediate()
+                    }
                     tailFollow.markInitialScrollDone()
                 } else if !wasPinned && !nextEntries.isEmpty {
                     restoreVisibleItemScrollAnchor(itemAnchor)
@@ -1377,6 +1411,45 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
            olderHistoryError == nil {
             onLoadOlderHistory?()
         }
+        if !isProgrammaticScroll && !entries.isEmpty {
+            scheduleScrollAnchorPersistence()
+        }
+    }
+
+    private func applyInitialPersistedScrollAnchorIfNeeded() -> Bool {
+        guard !didConsumeInitialScrollAnchor else { return false }
+        didConsumeInitialScrollAnchor = true
+        guard let anchor = initialScrollAnchor,
+              !anchor.pinnedToBottom,
+              let targetItemId = anchor.anchorItemId,
+              !targetItemId.isEmpty else {
+            return false
+        }
+        guard let rowIndex = entries.firstIndex(where: { $0.itemId == targetItemId }) else {
+            return false
+        }
+        tailFollow.unpinForRestoredAnchor()
+        restoreVisibleScrollAnchor(ScrollAnchor(row: rowIndex, offsetFromClipTop: 0))
+        reportPinnedIfNeeded(false)
+        return true
+    }
+
+    private func scheduleScrollAnchorPersistence() {
+        guard onScrollAnchorChanged != nil else { return }
+        scrollAnchorSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.entries.isEmpty else { return }
+            let pinned = self.tailFollow.isPinnedToBottom
+            let anchorId = pinned ? nil : self.captureVisibleItemScrollAnchor()?.itemId
+            if anchorId == self.lastPersistedAnchorItemId && pinned == self.lastPersistedPinnedToBottom {
+                return
+            }
+            self.lastPersistedAnchorItemId = anchorId
+            self.lastPersistedPinnedToBottom = pinned
+            self.onScrollAnchorChanged?(anchorId, pinned)
+        }
+        scrollAnchorSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private func reportNearTopIfNeeded(_ nearTop: Bool) {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use t3_wire::{ShellSnapshot, ThreadProjection};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DEFAULT_MAX_CACHED_THREADS: usize = 64;
 const THREAD_LRU_TOUCH_THROTTLE_MS: i64 = 15_000;
 
@@ -72,6 +72,13 @@ pub struct CachedThreadEntry {
     pub history_cursor: Option<String>,
     pub latest_local_turn_ordinal: Option<i64>,
     pub saved_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadScrollAnchor {
+    pub anchor_item_id: Option<String>,
+    pub pinned_to_bottom: bool,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +183,19 @@ impl CacheStore {
                      PRAGMA user_version = 2;",
                 )?;
             }
+            if version < 3 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS thread_scroll_anchors (
+                        environment_id TEXT NOT NULL,
+                        thread_id TEXT NOT NULL,
+                        anchor_item_id TEXT,
+                        pinned_to_bottom INTEGER NOT NULL DEFAULT 1,
+                        updated_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY (environment_id, thread_id)
+                    );
+                    PRAGMA user_version = 3;",
+                )?;
+            }
             tx.commit()?;
         }
 
@@ -246,6 +266,10 @@ impl CacheStore {
         )?;
         tx.execute(
             "DELETE FROM thread_drafts WHERE environment_id = ?1",
+            params![environment_id],
+        )?;
+        tx.execute(
+            "DELETE FROM thread_scroll_anchors WHERE environment_id = ?1",
             params![environment_id],
         )?;
         tx.commit()?;
@@ -562,6 +586,54 @@ impl CacheStore {
             updated_at_ms,
         }))
     }
+
+    pub fn save_scroll_anchor(
+        &mut self,
+        environment_id: &str,
+        thread_id: &str,
+        anchor_item_id: Option<&str>,
+        pinned_to_bottom: bool,
+    ) -> Result<(), CacheError> {
+        let now = now_millis();
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO thread_scroll_anchors (environment_id, thread_id, anchor_item_id, pinned_to_bottom, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(environment_id, thread_id) DO UPDATE SET
+               anchor_item_id = excluded.anchor_item_id,
+               pinned_to_bottom = excluded.pinned_to_bottom,
+               updated_at_ms = excluded.updated_at_ms",
+        )?;
+        stmt.execute(params![
+            environment_id,
+            thread_id,
+            anchor_item_id,
+            if pinned_to_bottom { 1_i64 } else { 0_i64 },
+            now,
+        ])?;
+        Ok(())
+    }
+
+    pub fn load_scroll_anchor(
+        &self,
+        environment_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<ThreadScrollAnchor>, CacheError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT anchor_item_id, pinned_to_bottom, updated_at_ms
+             FROM thread_scroll_anchors
+             WHERE environment_id = ?1 AND thread_id = ?2",
+        )?;
+        let row: Option<(Option<String>, i64, i64)> = stmt
+            .query_row(params![environment_id, thread_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        Ok(row.map(|(anchor_item_id, pinned, updated_at_ms)| ThreadScrollAnchor {
+            anchor_item_id,
+            pinned_to_bottom: pinned != 0,
+            updated_at_ms,
+        }))
+    }
 }
 
 fn now_millis() -> i64 {
@@ -712,5 +784,20 @@ mod tests {
         );
         cache.save_draft("env-1", "t2", "").unwrap();
         assert!(cache.load_draft("env-1", "t2").unwrap().is_none());
+
+        cache
+            .save_scroll_anchor("env-1", "t2", Some("item-42"), false)
+            .unwrap();
+        let anchor = cache.load_scroll_anchor("env-1", "t2").unwrap().unwrap();
+        assert_eq!(anchor.anchor_item_id.as_deref(), Some("item-42"));
+        assert!(!anchor.pinned_to_bottom);
+
+        cache.save_scroll_anchor("env-1", "t2", None, true).unwrap();
+        let pinned = cache.load_scroll_anchor("env-1", "t2").unwrap().unwrap();
+        assert!(pinned.anchor_item_id.is_none());
+        assert!(pinned.pinned_to_bottom);
+
+        cache.delete_profile("env-1").unwrap();
+        assert!(cache.load_scroll_anchor("env-1", "t2").unwrap().is_none());
     }
 }

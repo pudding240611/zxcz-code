@@ -42,6 +42,7 @@ struct ZxczMacApp: App {
                 if let icon = Bundle.main.image(forResource: "AppIcon") {
                     NSApplication.shared.applicationIconImage = icon
                 }
+                NSWindow.allowsAutomaticWindowTabbing = true
                 ModernScrollbarsManager.shared.installIfNeeded()
                 AppUpdater.shared.checkInBackgroundIfDue()
                 if case .idle = startup.phase { await openLocalCache() }
@@ -163,16 +164,45 @@ struct ZxczMacApp: App {
 private struct MainContentView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     @State private var compactSession: WorkbenchSession = .primary
     @State private var showSidebar: Bool = true
     @State private var commandBridge = WorkbenchCommandBridge()
     @State private var threadHistory = ThreadNavigationHistory()
     @State private var pendingHistoryTargetId: String? = nil
     @SceneStorage("zxcz.lastSelectedThreadId") private var savedThreadId: String = ""
+    @SceneStorage("zxcz.lastSecondaryThreadId") private var savedSecondaryThreadId: String = ""
     @SceneStorage("zxcz.lastMainDestination") private var savedDestinationRaw: String = ""
+    @SceneStorage("zxcz.lastShowSidebar") private var savedShowSidebar: Bool = true
+    @SceneStorage("zxcz.lastShowGridMonitor") private var savedShowGridMonitor: Bool = false
     @State private var didRestoreScene = false
+    @State private var didRestoreLayoutPrefs = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
+    private var windowTitleMetadata: WindowTitleFormatter.Metadata {
+        let destLabel: String? = {
+            switch store.mainDestination {
+            case .chat: return nil
+            case .usage: return "Usage & Quotas"
+            case .pullRequests: return "Pull Requests"
+            case .issues: return "Issues"
+            case .workflows: return "Workflows"
+            case .scheduledTasks: return "Scheduled Tasks"
+            }
+        }()
+        let threadRow = store.selectedThreadId.flatMap { store.threadsById[$0] }
+        let projectTitle = threadRow.flatMap { row in
+            store.sidebar.projects.first(where: { $0.id == row.projectId })?.title
+        }
+        return WindowTitleFormatter.format(
+            threadTitle: store.activeThread?.title ?? threadRow?.title,
+            projectTitle: projectTitle,
+            branch: store.threadBranch(for: store.selectedThreadId) ?? threadRow?.branch,
+            destinationLabel: destLabel,
+            isGridMonitor: store.showGridMonitor
+        )
+    }
 
     private var orderedSidebarThreadIds: [String] {
         let pinnedIds = store.sidebarSections.flatMap(\.threads).filter(\.pinned).map(\.id)
@@ -326,7 +356,19 @@ private struct MainContentView: View {
             },
             stopActiveRun: { store.interruptActiveRun() },
             hasActiveRun: store.activeThread?.activeRunId != nil,
-            hasActionableThread: isLive && activeId != nil
+            hasActionableThread: isLive && activeId != nil,
+            openThreadInNewWindow: {
+                guard let tid = store.selectedThreadId else { return }
+                let title = store.activeThread?.title ?? store.threadsById[tid]?.title ?? "Thread"
+                openWindow(
+                    id: "thread-window",
+                    value: ThreadWindowRef(
+                        threadId: tid,
+                        title: title,
+                        environmentId: store.activeProfile?.environmentId
+                    )
+                )
+            }
         )
     }
 
@@ -437,6 +479,11 @@ private struct MainContentView: View {
             MultiModelSendSheet().environment(store)
         }
         .onAppear {
+            if !didRestoreLayoutPrefs {
+                didRestoreLayoutPrefs = true
+                showSidebar = savedShowSidebar
+                store.showGridMonitor = savedShowGridMonitor
+            }
             restoreSceneStateIfNeeded()
             if let current = store.selectedThreadId {
                 threadHistory.record(current)
@@ -455,6 +502,15 @@ private struct MainContentView: View {
                 }
             }
         }
+        .onChange(of: store.secondaryThreadId) { _, newValue in
+            savedSecondaryThreadId = newValue ?? ""
+        }
+        .onChange(of: showSidebar) { _, newValue in
+            savedShowSidebar = newValue
+        }
+        .onChange(of: store.showGridMonitor) { _, newValue in
+            savedShowGridMonitor = newValue
+        }
         .onChange(of: store.connectionGeneration) { _, _ in
             threadHistory.reset()
             pendingHistoryTargetId = nil
@@ -462,6 +518,8 @@ private struct MainContentView: View {
         .onChange(of: store.mainDestination) { _, newDest in
             savedDestinationRaw = newDest.rawValue
         }
+        .navigationTitle(windowTitleMetadata.title)
+        .navigationSubtitle(windowTitleMetadata.subtitle)
         .focusedSceneValue(\.workbenchActions, focusedActions)
         .id(store.connectionGeneration)
     }
@@ -472,11 +530,17 @@ private struct MainContentView: View {
            let dest = MainDestination(rawValue: savedDestinationRaw) {
             store.mainDestination = dest
         }
+        let nonArchivedIds = Set(store.sidebar.threads.filter { !$0.archived }.map(\.id))
         if store.selectedThreadId == nil,
            !savedThreadId.isEmpty,
-           store.sidebar.threads.contains(where: { $0.id == savedThreadId && !$0.archived }) {
+           nonArchivedIds.contains(savedThreadId) {
             didRestoreScene = true
-            store.selectThread(savedThreadId)
+            _ = store.selectThread(savedThreadId)
+            if !savedSecondaryThreadId.isEmpty,
+               savedSecondaryThreadId != savedThreadId,
+               nonArchivedIds.contains(savedSecondaryThreadId) {
+                _ = store.selectSecondaryThread(savedSecondaryThreadId)
+            }
         } else if store.selectedThreadId != nil {
             didRestoreScene = true
         }
@@ -574,7 +638,17 @@ private struct DedicatedThreadWindowView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(theme.canvasBorder, lineWidth: 0.9))
         .padding(8)
         .background(theme.bgShell)
-        .navigationTitle(ref.title)
+        .navigationTitle(windowStore?.activeThread?.title ?? ref.title)
+        .navigationSubtitle({
+            guard let windowStore else { return "" }
+            let row = windowStore.threadsById[ref.threadId]
+            let proj = row.flatMap { r in windowStore.sidebar.projects.first(where: { $0.id == r.projectId })?.title }
+            return WindowTitleFormatter.format(
+                threadTitle: windowStore.activeThread?.title ?? ref.title,
+                projectTitle: proj,
+                branch: windowStore.threadBranch(for: ref.threadId) ?? row?.branch
+            ).subtitle
+        }())
         .focusedSceneValue(\.workbenchActions, dedicatedFocusedActions)
         .task(id: "\(ref.environmentId ?? ""):\(ref.threadId)") {
             await openIsolatedStore()

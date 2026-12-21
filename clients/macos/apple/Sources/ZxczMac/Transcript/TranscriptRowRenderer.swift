@@ -1505,6 +1505,7 @@ struct TranscriptTailFollowState: Equatable {
     }
 
     @discardableResult mutating func pinToBottom() -> Bool { let c = !isPinnedToBottom; isPinnedToBottom = true; return c }
+    mutating func unpinForRestoredAnchor() { isPinnedToBottom = false; hasInitializedScroll = true }
     mutating func markInitialScrollDone() { hasInitializedScroll = true }
     mutating func resetForThreadSwitch() { isPinnedToBottom = true; hasInitializedScroll = false }
 }

@@ -83,6 +83,9 @@ enum ZxczMenuShortcutCatalog {
         .init(id: "go.section.issues", menu: "Go", title: "Issues", key: "4", modifiers: [.command, .control]),
         .init(id: "go.section.workflows", menu: "Go", title: "Workflows", key: "5", modifiers: [.command, .control]),
         .init(id: "go.section.scheduledTasks", menu: "Go", title: "Scheduled Tasks", key: "6", modifiers: [.command, .control]),
+
+        // Window menu
+        .init(id: "window.openThreadWindow", menu: "Window", title: "Open Primary Thread in New Window / Tab", key: "t", modifiers: [.command, .shift]),
     ]
 
     static func duplicateGroups() -> [[MenuShortcutDescriptor]] {
@@ -240,5 +243,44 @@ enum ReasoningEffortCycler {
             return 0
         }
         return (currentIndex + 1) % count
+    }
+}
+
+/// Pure helper formatting macOS window title and subtitle (`project › branch`) for Mission Control & Window tabs.
+enum WindowTitleFormatter {
+    struct Metadata: Equatable, Sendable {
+        let title: String
+        let subtitle: String
+    }
+
+    static func format(
+        threadTitle: String?,
+        projectTitle: String?,
+        branch: String?,
+        destinationLabel: String? = nil,
+        isGridMonitor: Bool = false
+    ) -> Metadata {
+        if isGridMonitor {
+            return Metadata(title: "Grid Monitor", subtitle: "zxcz Code")
+        }
+        if let destinationLabel, !destinationLabel.isEmpty {
+            return Metadata(title: destinationLabel, subtitle: "zxcz Code")
+        }
+        let cleanTitle = threadTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = cleanTitle.isEmpty ? "zxcz Code" : cleanTitle
+
+        let cleanProject = projectTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let subtitle: String
+        if !cleanProject.isEmpty && !cleanBranch.isEmpty {
+            subtitle = "\(cleanProject) › \(cleanBranch)"
+        } else if !cleanProject.isEmpty {
+            subtitle = cleanProject
+        } else if !cleanBranch.isEmpty {
+            subtitle = cleanBranch
+        } else {
+            subtitle = ""
+        }
+        return Metadata(title: title, subtitle: subtitle)
     }
 }
