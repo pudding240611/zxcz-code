@@ -22,6 +22,7 @@ import {
   probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { resolveProviderCommandPath } from "@t3tools/provider-core/server/maintenanceResolver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   type ProviderDriverCreateInput,
@@ -41,11 +42,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
+  const mergedEnvironment = yield* mergeProviderInstanceEnvironment("codex", input.environment);
   const runtime = yield* makeCodexManagedRuntime({
     instanceId,
     enabled,
     config,
-    environment: yield* mergeProviderInstanceEnvironment("codex", input.environment),
+    environment: mergedEnvironment,
   });
   const continuationIdentity = codexContinuationIdentity(runtime.homeLayout);
   const stamp = withInstanceIdentity({
@@ -216,7 +218,32 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.provideService(Path.Path, path),
   );
   const snapshot = yield* makeManagedServerProvider({
-    resolveMaintenance: () => Effect.succeed({ provider: DRIVER, packageName: null, update: null }),
+    resolveMaintenance: () =>
+      runtime.installation.state.pipe(
+        Effect.flatMap((state) => {
+          if (state.source !== "local" || !state.executablePath) {
+            return Effect.succeed({ provider: DRIVER, packageName: null, update: null });
+          }
+          const executablePath = state.executablePath;
+          return resolveProviderCommandPath({
+            binaryPath: executablePath,
+            packageName: "@openai/codex",
+            env: mergedEnvironment,
+            provider: DRIVER,
+            miseTool: "codex",
+          }).pipe(
+            Effect.map((commandPath) => ({
+              provider: DRIVER,
+              packageName: null,
+              update: null,
+              ...(commandPath !== undefined ? { installPath: executablePath, commandPath } : {}),
+            })),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+        }),
+      ),
     getSettings: host.settings.get,
     streamSettings: host.settings.changes,
     haveSettingsChanged: () => false,

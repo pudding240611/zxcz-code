@@ -7,7 +7,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -46,6 +52,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
+import * as ProviderInstallationGate from "../ProviderInstallationGate.ts";
+import { fileInstallingMarker } from "../providerMaintenanceCommandCoordinator.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-codex-driver-maintenance-",
@@ -209,6 +217,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
               managedDirectory: "unused-managed-installation",
               resolve: () => Effect.succeed(executable),
               acquire,
+              state: Effect.succeed({
+                driver: ProviderDriverKind.make("codex"),
+                operationId: null,
+                phase: "idle",
+                downloadedBytes: 0,
+                totalBytes: null,
+                version: executable.version,
+                installedVersion: executable.version,
+                source: executable.source,
+                executablePath: executable.executablePath,
+                canRemove: false,
+                message: null,
+              }),
             }),
           ),
           Effect.provideService(
@@ -994,5 +1015,116 @@ it.layer(layerTest)("CodexDriver", (it) => {
 
       yield* Queue.take(probes);
     }),
+  );
+
+  it.effect(
+    "waits on another server's installing marker when managed Codex uses the same local executable",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs
+          .makeTempDirectoryScoped({ prefix: "t3-codex-managed-local-marker-" })
+          .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+        const sharedHome = NodePath.join(tempDir, "codex-home");
+        const binaryPath = NodePath.join(
+          sharedHome,
+          "packages",
+          "standalone",
+          "releases",
+          "0.165.0",
+          "codex",
+        );
+        yield* fs.makeDirectory(NodePath.dirname(binaryPath), { recursive: true });
+        yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
+        yield* fs.chmod(binaryPath, 0o755);
+
+        const serverAId = ProviderInstanceId.make("codex-server-a");
+        const serverBId = ProviderInstanceId.make("codex-managed-server-b");
+        const serverAInstance = yield* CodexDriver.create({
+          instanceId: serverAId,
+          displayName: "Codex A",
+          enabled: false,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), binaryPath, homePath: sharedHome },
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+        const installation = yield* CodexInstallation.CodexInstallation;
+        const serverBInstance = yield* CodexDriver.create({
+          instanceId: serverBId,
+          displayName: "Codex B",
+          enabled: false,
+          environment: [],
+          config: { ...CodexDriver.defaultConfig(), setupMode: "managed", homePath: sharedHome },
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+          Effect.provideService(
+            CodexInstallation.CodexInstallation,
+            CodexInstallation.CodexInstallation.of({
+              ...installation,
+              managedDirectory: "unused-managed-installation",
+              state: Effect.succeed({
+                driver: ProviderDriverKind.make("codex"),
+                operationId: null,
+                phase: "succeeded",
+                downloadedBytes: 0,
+                totalBytes: null,
+                version: "0.165.0",
+                installedVersion: "0.165.0",
+                source: "local",
+                executablePath: binaryPath,
+                canRemove: false,
+                message: null,
+              }),
+            }),
+          ),
+        );
+
+        const serverACapabilities = yield* serverAInstance.snapshot.resolveMaintenance();
+        const serverBCapabilities = yield* serverBInstance.snapshot.resolveMaintenance();
+        expect(serverACapabilities.update).not.toBeNull();
+        expect(serverBCapabilities.update).toBeNull();
+        expect(serverBCapabilities.commandPath).toBe(serverACapabilities.commandPath);
+
+        const marker = fileInstallingMarker(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-marker-" }),
+        );
+        const serverAGate = ProviderInstallationGate.make(marker);
+        const serverBGate = ProviderInstallationGate.make(marker);
+        yield* serverBGate.setInstallationResolver(() =>
+          serverBInstance.snapshot
+            .resolveMaintenance()
+            .pipe(Effect.map(ProviderInstallationGate.launchedInstallation)),
+        );
+
+        const installing = yield* Deferred.make<void>();
+        const finishInstall = yield* Deferred.make<void>();
+        const log: Array<string> = [];
+        const update = yield* serverAGate
+          .update(
+            [serverAId],
+            Deferred.succeed(installing, undefined).pipe(
+              Effect.andThen(Deferred.await(finishInstall)),
+              Effect.andThen(Effect.sync(() => log.push("server-a-updated"))),
+            ),
+            ProviderInstallationGate.installingIdentity(serverACapabilities),
+          )
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Deferred.await(installing);
+
+        const launch = yield* serverBGate
+          .execute(
+            serverBId,
+            Effect.sync(() => log.push("server-b-launched")),
+          )
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        expect(log).toEqual([]);
+
+        yield* Deferred.succeed(finishInstall, undefined);
+        yield* Fiber.join(update);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(launch);
+        expect(log).toEqual(["server-a-updated", "server-b-launched"]);
+      }),
+    { skip: windowsHost },
   );
 });

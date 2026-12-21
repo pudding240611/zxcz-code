@@ -1290,6 +1290,7 @@ describe("providerMaintenanceRunner", () => {
 
   it.effect("holds every instance that shares the updated installation", () => {
     const CODEX_WORK_INSTANCE_ID = ProviderInstanceId.make("codex_work");
+    const localAccount = ProviderInstanceId.make("codex_local_account");
     const updateStarted = Deferred.makeUnsafe<void>();
     const log: Array<string> = [];
     return Effect.gen(function* () {
@@ -1297,12 +1298,21 @@ describe("providerMaintenanceRunner", () => {
         [
           baseProvider,
           { ...baseProvider, instanceId: CODEX_WORK_INSTANCE_ID },
+          { ...baseProvider, instanceId: localAccount },
           baseOpenCodeProvider,
         ],
         { installedVersionAfterUpdate: "1.0.0" },
       );
       // OpenCode installs into the same npm prefix, so it shares the lock key but not the package.
-      const updater = yield* makeTestRunner(registry);
+      const updater = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: (instanceId, provider) =>
+          Effect.succeed({
+            ...lifecycleFor(provider),
+            ...(instanceId === localAccount ? { update: null } : {}),
+            ...(instanceId === CODEX_WORK_INSTANCE_ID ? {} : { installPath: "/bin/codex" }),
+          }),
+      });
       const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
 
       const update = yield* updater.updateProvider(CODEX_DRIVER).pipe(Effect.forkScoped);
@@ -1311,6 +1321,12 @@ describe("providerMaintenanceRunner", () => {
         .execute(
           CODEX_WORK_INSTANCE_ID,
           Effect.sync(() => log.push("shared installation ran")),
+        )
+        .pipe(Effect.forkScoped);
+      const sharedByPath = yield* gate
+        .execute(
+          localAccount,
+          Effect.sync(() => log.push("shared installPath ran")),
         )
         .pipe(Effect.forkScoped);
       const other = yield* gate
@@ -1322,13 +1338,12 @@ describe("providerMaintenanceRunner", () => {
       yield* TestClock.adjust("1 minute");
       yield* Fiber.join(update);
       yield* Fiber.join(shared);
+      yield* Fiber.join(sharedByPath);
       yield* Fiber.join(other);
 
-      assert.deepStrictEqual(log, [
-        "other driver ran",
-        "update command exited",
-        "shared installation ran",
-      ]);
+      assert.strictEqual(log[0], "other driver ran");
+      assert.strictEqual(log[1], "update command exited");
+      assert.sameMembers(log.slice(2), ["shared installation ran", "shared installPath ran"]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

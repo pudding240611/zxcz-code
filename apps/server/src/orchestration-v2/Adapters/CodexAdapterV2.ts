@@ -2298,6 +2298,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     instanceId: adapterOptions.instanceId,
     driver: CODEX_PROVIDER,
     checksVersionAtHandshake: adapterOptions.compatibility !== undefined,
+    requiresInstallationWhileRunning: true,
     getCapabilities: Effect.fn("CodexAdapterV2.getCapabilities")(function () {
       return Effect.succeed(CodexProviderCapabilitiesV2);
     }),
@@ -3178,8 +3179,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return updated;
           });
 
-        const clearRunningCommandItem = (nativeTurnId: string, nativeItemId: string) =>
+        interface ToolCompletion {
+          readonly node: OrchestrationV2ExecutionNode;
+          readonly turnItem: OrchestrationV2TurnItem;
+          readonly sessionScoped?: boolean;
+        }
+        // A run checks pending work as soon as its final event arrives, but the process
+        // must stay alive through delivery. Late results can reuse a settled item's id.
+        const undeliveredResults = new Set<OrchestrationV2TurnItem>();
+        const queueToolCompletion = ({ node, turnItem, sessionScoped }: ToolCompletion) => {
+          const rejected = Queue.offerAllUnsafe(events, [
+            { type: "node.updated", driver: CODEX_PROVIDER, node },
+            {
+              type: "turn_item.updated",
+              driver: CODEX_PROVIDER,
+              turnItem,
+              ...(sessionScoped ? { sessionScoped: true } : {}),
+            },
+          ]);
+          if (rejected.length === 0) undeliveredResults.add(turnItem);
+        };
+
+        const clearRunningCommandItem = (
+          nativeTurnId: string,
+          nativeItemId: string,
+          completion?: ToolCompletion,
+        ) =>
           Ref.modify(runningCommandItemsByTurn, (current) => {
+            if (completion) queueToolCompletion(completion);
             const items = current.get(nativeTurnId);
             if (items === undefined || !items.has(nativeItemId)) {
               return [items === undefined || items.size === 0, current] as const;
@@ -3202,12 +3229,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const pendingMcpAppCaptures = yield* Ref.make(
           new Map<string, ReadonlyMap<string, PendingMcpAppCapture>>(),
         );
-        const takePendingMcpAppCapture = (nativeTurnId: string, nativeItemId: string) =>
+        const takePendingMcpAppCapture = (
+          nativeTurnId: string,
+          nativeItemId: string,
+          completion?: ToolCompletion,
+        ) =>
           Ref.modify(pendingMcpAppCaptures, (current) => {
             const captures = current.get(nativeTurnId);
             if (captures === undefined || !captures.has(nativeItemId)) {
               return [false, current] as const;
             }
+            if (completion) queueToolCompletion(completion);
             const remaining = new Map(captures);
             remaining.delete(nativeItemId);
             const updated = new Map(current);
@@ -3225,8 +3257,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return updated;
           });
 
-        const clearRunningDynamicTool = (nativeTurnId: string, nativeItemId: string) =>
+        const clearRunningDynamicTool = (
+          nativeTurnId: string,
+          nativeItemId: string,
+          completion?: ToolCompletion,
+        ) =>
           Ref.update(runningDynamicToolsByTurn, (current) => {
+            if (completion) queueToolCompletion(completion);
             const items = current.get(nativeTurnId);
             if (items === undefined || !items.has(nativeItemId)) {
               return current;
@@ -3249,6 +3286,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (commands !== undefined && commands.size > 0) {
               return true;
             }
+            const tools = (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId);
             if ((yield* Ref.get(pendingMcpAppCaptures)).has(nativeTurnId)) {
               return true;
             }
@@ -3256,7 +3294,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (images !== undefined && (images.running.size > 0 || images.saved.size > 0)) {
               return true;
             }
-            const tools = (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId);
             if (tools === undefined) {
               return false;
             }
@@ -5019,6 +5056,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const started = yield* Deferred.make<void>();
           const fiber = yield* Deferred.await(started).pipe(
             Effect.andThen(captureMcpAppItem(context, nativeTurnId, item, resourceUri)),
+            Effect.onError(() => takePendingMcpAppCapture(nativeTurnId, item.id)),
             Effect.forkIn(scope, { startImmediately: true }),
           );
           yield* Ref.update(pendingMcpAppCaptures, (current) => {
@@ -5029,6 +5067,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             );
             return updated;
           });
+          yield* clearRunningDynamicTool(nativeTurnId, item.id);
           yield* Deferred.succeed(started, undefined);
         });
 
@@ -5078,19 +5117,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     )
                   : undefined;
               const artifacts = yield* buildDynamicToolArtifacts(context, item);
-              // Clear before emitting; ingestion rechecks pending work after each event.
-              if (!(yield* takePendingMcpAppCapture(nativeTurnId, item.id))) {
-                if (reference !== undefined) {
-                  const filePath = resolveAttachmentPathById({
-                    attachmentsDir: serverConfig.attachmentsDir,
-                    attachmentId: reference.attachmentId,
-                  });
-                  if (filePath !== null) {
-                    yield* fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore);
-                  }
-                }
-                return;
-              }
               const turnItem =
                 reference === undefined || artifacts.turnItem.type !== "dynamic_tool"
                   ? artifacts.turnItem
@@ -5104,16 +5130,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                             : item.result,
                       },
                     };
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem,
-              });
+              if (
+                !(yield* takePendingMcpAppCapture(nativeTurnId, item.id, {
+                  node: artifacts.node,
+                  turnItem,
+                }))
+              ) {
+                if (reference !== undefined) {
+                  const filePath = resolveAttachmentPathById({
+                    attachmentsDir: serverConfig.attachmentsDir,
+                    attachmentId: reference.attachmentId,
+                  });
+                  if (filePath !== null) {
+                    yield* fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore);
+                  }
+                }
+                return;
+              }
               if ((yield* Ref.get(settledTurns)).has(nativeTurnId)) {
                 yield* releaseSettledTurnIfIdle(nativeTurnId);
               }
@@ -5125,19 +5158,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const captures = (yield* Ref.get(pendingMcpAppCaptures)).get(nativeTurnId);
             if (captures === undefined) return;
             for (const { item, fiber } of captures.values()) {
-              if (!(yield* takePendingMcpAppCapture(nativeTurnId, item.id))) continue;
-              yield* Fiber.interrupt(fiber);
               const artifacts = yield* buildDynamicToolArtifacts(context, item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
+              if (yield* takePendingMcpAppCapture(nativeTurnId, item.id, artifacts)) {
+                yield* Fiber.interrupt(fiber);
+              }
             }
           },
         );
@@ -6285,7 +6309,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (payload.item.type === "commandExecution") {
               // Other tools can retain the context after thread closure.
               if (context.closedCommandItemIds?.has(payload.item.id)) return;
-              const turnDrained = yield* clearRunningCommandItem(payload.turnId, payload.item.id);
               const userStopped = yield* Ref.modify(userStoppedCommandItemIds, (current) => {
                 const updated = new Set(current);
                 return [updated.delete(payload.item.id), updated] as const;
@@ -6307,19 +6330,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 },
               );
               const artifacts = yield* buildCommandExecutionArtifacts(context, payload.item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-                ...(settledUnknown ? { sessionScoped: true } : {}),
-              });
-              if (settled) {
+              const item = payload.item;
+              // Untracking can let an update close this dispatch fiber. Hand the wake to
+              // the server queue before accepting an interruption.
+              yield* Effect.gen(function* () {
+                const turnDrained = yield* clearRunningCommandItem(payload.turnId, item.id, {
+                  ...artifacts,
+                  sessionScoped: settledUnknown,
+                });
                 if (
+                  settled &&
                   context.subagent === null &&
                   continuationRequests !== undefined &&
                   !userStopped &&
@@ -6329,12 +6349,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     offeredContinuationItemsByTurn,
                     (current) => {
                       const items = current.get(payload.turnId);
-                      if (items !== undefined && items.has(payload.item.id)) {
+                      if (items !== undefined && items.has(item.id)) {
                         return [true, current] as const;
                       }
                       const updated = new Map(current);
                       const updatedItems = new Set(items ?? []);
-                      updatedItems.add(payload.item.id);
+                      updatedItems.add(item.id);
                       updated.set(payload.turnId, updatedItems);
                       return [false, updated] as const;
                     },
@@ -6346,51 +6366,51 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       driver: CODEX_PROVIDER,
                       // Codex starts a new turn from this text, so nothing is buffered.
                       delivery: "message_text",
-                      detail: codexBackgroundCommandDetail(payload.item),
+                      detail: codexBackgroundCommandDetail(item),
                       notification: {
                         ...backgroundWorkNotification([
                           {
                             kind: "command",
-                            label: payload.item.command,
+                            label: item.command,
                             outcome:
-                              payload.item.exitCode === 0
+                              item.exitCode === 0
                                 ? "completed"
-                                : payload.item.exitCode == null
+                                : item.exitCode == null
                                   ? "unknown"
                                   : "failed",
-                            exitCode: payload.item.exitCode ?? undefined,
+                            exitCode: item.exitCode ?? undefined,
                           },
                         ]),
-                        detail: payload.item.command,
+                        detail: item.command,
                       },
                     });
                   }
                 }
-                if (turnDrained) {
+                if (settled && turnDrained) {
                   yield* releaseSettledTurnIfIdle(payload.turnId);
                 }
-              }
+              }).pipe(Effect.uninterruptible);
               return;
             }
 
             if (payload.item.type === "mcpToolCall" || payload.item.type === "dynamicToolCall") {
-              yield* clearRunningDynamicTool(payload.turnId, payload.item.id);
-              const appResourceUri = codexMcpAppResourceUri(payload.item);
-              if (appResourceUri !== undefined && payload.item.type === "mcpToolCall") {
-                yield* captureMcpApp(context, payload.turnId, payload.item, appResourceUri);
+              const item = payload.item;
+              const appResourceUri = codexMcpAppResourceUri(item);
+              if (appResourceUri !== undefined && item.type === "mcpToolCall") {
+                yield* captureMcpApp(context, payload.turnId, item, appResourceUri).pipe(
+                  Effect.uninterruptible,
+                );
                 return;
               }
-              const artifacts = yield* buildDynamicToolArtifacts(context, payload.item);
-              yield* emitProviderEvent({
-                type: "node.updated",
-                driver: CODEX_PROVIDER,
-                node: artifacts.node,
-              });
-              yield* emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CODEX_PROVIDER,
-                turnItem: artifacts.turnItem,
-              });
+              yield* buildDynamicToolArtifacts(context, item).pipe(
+                Effect.onExit((exit) =>
+                  clearRunningDynamicTool(
+                    payload.turnId,
+                    item.id,
+                    Exit.isSuccess(exit) ? exit.value : undefined,
+                  ),
+                ),
+              );
               if (settled) {
                 yield* releaseSettledTurnIfIdle(payload.turnId);
               }
@@ -8940,6 +8960,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return withStartupPhase(session);
           },
           events: Stream.fromEffectRepeat(Queue.take(events)),
+          onTurnItemDelivered: (item) => {
+            undeliveredResults.delete(item);
+          },
           canReuseContextUsage: canReuseCodexContextUsage,
           normalizeThreadLoadModelSelection: normalizeCodexThreadLoadModelSelection,
           // Exec sessions, background terminals and subagents all live in the app-server process.
@@ -8967,6 +8990,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return true;
               }
             }
+            if (undeliveredResults.size > 0) return true;
             return false;
           }),
           // Untraced: the run's event stream calls this once per provider event.
