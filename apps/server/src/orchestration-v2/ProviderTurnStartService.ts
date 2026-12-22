@@ -69,6 +69,7 @@ import {
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as RetiredWebCodexGuard from "../workspace/RetiredWebCodexGuard.ts";
 import * as EventSink from "./EventSink.ts";
+import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
@@ -1895,12 +1896,28 @@ export const layer: Layer.Layer<
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
+      const followUp = resumeSource ?? run;
+      const opensThread =
+        followUp.ordinal === 1 &&
+        !projection.attempts.some(
+          (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
+        );
+      const promptMessage = withMessageReferences(providerMessage, session, opensThread);
+      // Keep the item ID in the handoff so the next turn knows the retry delivered it.
+      const historyWithPromptReference = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
+        promptMessage.text === providerMessage.text
+          ? items
+          : items.map((item) =>
+              item.type === "user_message" && item.messageId === providerMessage.id
+                ? { ...item, text: promptMessage.text }
+                : item,
+            );
       const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
         attempt,
         attempts: projection.attempts,
-        providerMessage,
+        providerMessage: promptMessage,
         manualResume,
-        supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
+        session,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
@@ -2148,7 +2165,7 @@ export const layer: Layer.Layer<
                       to: missedRuns.at(-1)!.ordinal,
                     },
                     strategy: "delta_since_target_last_seen",
-                    items: missedItems,
+                    items: historyWithPromptReference(missedItems),
                     runs: projection.runs,
                     createdAt: yield* DateTime.now,
                   }),
@@ -2206,16 +2223,18 @@ export const layer: Layer.Layer<
                     projection.thread,
                   )
                 : []),
-              ...history.filter((item) =>
-                item.runId === null
-                  ? boundary === 0
-                  : projection.runs.some(
-                      (source) =>
-                        source.id === item.runId &&
-                        source.ordinal >= boundary &&
-                        source.ordinal < run.ordinal &&
-                        source.status !== "rolled_back",
-                    ),
+              ...historyWithPromptReference(
+                history.filter((item) =>
+                  item.runId === null
+                    ? boundary === 0
+                    : projection.runs.some(
+                        (source) =>
+                          source.id === item.runId &&
+                          source.ordinal >= boundary &&
+                          source.ordinal < run.ordinal &&
+                          source.status !== "rolled_back",
+                      ),
+                ),
               ),
             ],
             createdAt,
@@ -2960,22 +2979,38 @@ export const layer: Layer.Layer<
       }
       let turnUserText = userText;
       let lastDelegatedMessageText = providerMessage.text;
+      let lastDelegatedTaskIds = providerMessage.delegatedCompletion?.taskIds;
+      const sameDelegatedTaskIds = (
+        left: ReadonlyArray<string> | undefined,
+        right: ReadonlyArray<string> | undefined,
+      ) =>
+        left === right ||
+        (left !== undefined &&
+          right !== undefined &&
+          left.length === right.length &&
+          left.every((taskId, index) => taskId === right[index]));
       const applyDelegatedCompletionMessage = (
         currentMessage: typeof providerMessage | undefined,
       ) => {
-        if (currentMessage === undefined || currentMessage.text === lastDelegatedMessageText) {
+        if (
+          currentMessage === undefined ||
+          (currentMessage.text === lastDelegatedMessageText &&
+            sameDelegatedTaskIds(currentMessage.delegatedCompletion?.taskIds, lastDelegatedTaskIds))
+        ) {
           return turnUserText;
         }
         lastDelegatedMessageText = currentMessage.text;
+        lastDelegatedTaskIds = currentMessage.delegatedCompletion?.taskIds;
+        const referencedMessage = withMessageReferences(currentMessage, session, opensThread);
         const refreshedMessageText = withMessageSenderNote(
-          currentMessage,
+          referencedMessage,
           projectComposerContextForProvider({
-            text: currentMessage.text,
-            records: currentMessage.context?.records ?? [],
+            text: referencedMessage.text,
+            records: referencedMessage.context?.records ?? [],
           }),
         );
         turnUserText =
-          run.outputSchema === undefined || goalCommand || isProviderCommand(currentMessage)
+          run.outputSchema === undefined || goalCommand || isProviderCommand(referencedMessage)
             ? refreshedMessageText
             : `${refreshedMessageText}\n\n${outputInstructions(run.outputSchema)}`;
         return turnUserText;

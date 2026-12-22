@@ -124,6 +124,58 @@ describe("Codex App Server child process termination", () => {
       assert.equal(error.message, "Codex App Server process exited with code 1");
     }),
   );
+
+  it.effect("preserves signal and stderr when the process exits from a signal", () =>
+    Effect.gen(function* () {
+      const cause = PlatformError.systemError({
+        _tag: "Unknown",
+        module: "ChildProcess",
+        method: "exitCode",
+        cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+      });
+      const error = yield* makeTerminationError(
+        {
+          pid: ChildProcessSpawner.ProcessId(56),
+          exitCode: Effect.fail(cause),
+        },
+        Effect.succeed("Error: codex crashed: out of memory\n"),
+      );
+
+      assert.instanceOf(error, CodexError.CodexAppServerProcessExitedError);
+      assert.isUndefined(error.code);
+      assert.equal(error.signal, "SIGKILL");
+      assert.equal(error.pid, ChildProcessSpawner.ProcessId(56));
+      assert.equal(error.stderr, "Error: codex crashed: out of memory");
+      assert.strictEqual(error.cause, cause);
+      assert.equal(
+        error.message,
+        "Codex App Server process exited after signal SIGKILL: Error: codex crashed: out of memory",
+      );
+    }),
+  );
+
+  it.effect("keeps transport error for non-signal exit status failures", () =>
+    Effect.gen(function* () {
+      const cause = PlatformError.systemError({
+        _tag: "Unknown",
+        module: "ChildProcess",
+        method: "exitCode",
+        cause: new Error("waitpid failed"),
+      });
+      const error = yield* makeTerminationError(
+        {
+          pid: ChildProcessSpawner.ProcessId(58),
+          exitCode: Effect.fail(cause),
+        },
+        Effect.succeed("Error: ignored\n"),
+      );
+
+      assert.instanceOf(error, CodexError.CodexAppServerTransportError);
+      assert.equal(error.operation, "read-process-exit-status");
+      assert.equal(error.pid, ChildProcessSpawner.ProcessId(58));
+      assert.strictEqual(error.cause, cause);
+    }),
+  );
 });
 
 describe("Codex App Server stderr excerpt", () => {
