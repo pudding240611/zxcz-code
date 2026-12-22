@@ -435,16 +435,20 @@ struct TerminalDrawerView: View {
         }
         persistCurrentTabs()
         Task {
-            _ = try? await store.callRpc(
-                "terminal.close",
-                payload: [
-                    "threadId": targetThreadId,
-                    "terminalId": closedTerminalId,
-                    "deleteHistory": true,
-                ],
-                environmentId: env,
-                on: generation
-            )
+            do {
+                try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.closeTerminal(
+                        environmentId: activeEnv,
+                        threadId: targetThreadId,
+                        terminalId: closedTerminalId,
+                        deleteHistory: true
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                store.errorBanner = "Failed to close terminal: \(ClientStore.friendlyError(error))"
+            }
         }
     }
 
@@ -630,11 +634,13 @@ private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unche
         core.closeStream(streamId: streamId)
     }
 
-    func callRpc(
+    func writeTerminal(
         environmentId: String,
-        method: String,
-        payloadJson: String
-    ) async throws -> String {
+        threadId: String,
+        terminalId: String,
+        data: String,
+        expectedPid: Int
+    ) async throws -> Bool {
         let store = self.store
         let generation = self.generation
         let valid = await MainActor.run {
@@ -644,11 +650,13 @@ private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unche
             throw CancellationError()
         }
         let core = self.core
-        let raw = try await Task.detached(priority: .userInitiated) {
-            try core.callRpcJson(
+        let delivered = try await Task.detached(priority: .userInitiated) {
+            try core.writeTerminal(
                 environmentId: environmentId,
-                method: method,
-                payloadJson: payloadJson
+                threadId: threadId,
+                terminalId: terminalId,
+                data: data,
+                expectedPid: Int64(expectedPid)
             )
         }.value
         let stillValid = await MainActor.run {
@@ -657,7 +665,36 @@ private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unche
         guard stillValid else {
             throw CancellationError()
         }
-        return raw
+        return delivered
+    }
+
+    func clearTerminal(
+        environmentId: String,
+        threadId: String,
+        terminalId: String
+    ) async throws {
+        let store = self.store
+        let generation = self.generation
+        let valid = await MainActor.run {
+            store.connectionGeneration == generation && store.activeProfile?.environmentId == environmentId
+        }
+        guard valid else {
+            throw CancellationError()
+        }
+        let core = self.core
+        try await Task.detached(priority: .userInitiated) {
+            try core.clearTerminal(
+                environmentId: environmentId,
+                threadId: threadId,
+                terminalId: terminalId
+            )
+        }.value
+        let stillValid = await MainActor.run {
+            store.connectionGeneration == generation && store.activeProfile?.environmentId == environmentId
+        }
+        guard stillValid else {
+            throw CancellationError()
+        }
     }
 }
 

@@ -137,48 +137,6 @@ extension ClientStore {
         return result
     }
 
-    // MARK: - Generic RPC Bridge (being replaced by typed core calls in #260)
-
-    func callRpc(
-        _ method: String,
-        payload: [String: Any] = [:],
-        environmentId explicitEnvironmentId: String? = nil,
-        on expectedGeneration: UUID? = nil
-    ) async throws -> [String: Any] {
-        if let expectedGeneration, connectionGeneration != expectedGeneration {
-            throw CancellationError()
-        }
-        guard let activeEnv = activeProfile?.environmentId else {
-            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
-        }
-        let env: String
-        if let explicitEnvironmentId {
-            guard activeEnv == explicitEnvironmentId else {
-                throw CancellationError()
-            }
-            env = explicitEnvironmentId
-        } else {
-            env = activeEnv
-        }
-        let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [])
-        let payloadJson = String(data: payloadData, encoding: .utf8) ?? "{}"
-        let core = self.core
-        let raw: String = try await Task.detached(priority: .userInitiated) {
-            try core.callRpcJson(environmentId: env, method: method, payloadJson: payloadJson)
-        }.value
-        if let expectedGeneration, connectionGeneration != expectedGeneration {
-            throw CancellationError()
-        }
-        if let explicitEnvironmentId, activeProfile?.environmentId != explicitEnvironmentId {
-            throw CancellationError()
-        }
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
-        }
-        return obj
-    }
-
     // MARK: - Project CRUD
 
     func createProject(title: String, workspaceRoot: String, createIfMissing: Bool) async throws {
@@ -587,9 +545,8 @@ extension ClientStore {
                         messageId: messageId,
                         images: imageOnly
                     )
-                    let raw = try core.callRpcJson(
+                    let raw = try core.persistChatAttachments(
                         environmentId: environmentId,
-                        method: "assets.persistChatAttachments",
                         payloadJson: payloadJson
                     )
                     let extractedJson = try PendingImageAttachment.extractPersistedAttachmentsJson(

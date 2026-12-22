@@ -7,6 +7,7 @@ pub mod phase2;
 mod thread_edit;
 mod typed_rpc;
 mod typed_rpc_b;
+mod typed_rpc_c;
 pub use thread_edit::FfiThreadEdit;
 pub use typed_rpc::{
     FfiFilesystemBrowseResult, FfiFilesystemEntry, FfiGitRef, FfiLaunchWorkspaceStrategy,
@@ -1897,26 +1898,6 @@ impl T3ClientCore {
             .runtime
             .block_on(handle.call_rpc(methods::SERVER_REFRESH_PROVIDERS, serde_json::json!({})))?;
         Ok(())
-    }
-
-    pub fn call_rpc_json(
-        &self,
-        environment_id: String,
-        method: String,
-        payload_json: String,
-    ) -> Result<String, CoreError> {
-        let (active_env, handle) = self.active_env_and_handle()?;
-        if active_env != environment_id {
-            return Err(CoreError::NotConnected);
-        }
-        self.runtime
-            .block_on(handle.call_rpc_json(&method, &payload_json))
-            .map_err(|err| match err {
-                SyncError::Json(e) => CoreError::InvalidArgument {
-                    message: e.to_string(),
-                },
-                other => other.into(),
-            })
     }
 
     pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {

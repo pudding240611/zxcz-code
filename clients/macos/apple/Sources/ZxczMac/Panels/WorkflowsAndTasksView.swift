@@ -27,6 +27,7 @@ struct WorkflowsView: View {
     @State private var streamController = ManagedStreamController()
     @State private var cachedDetailsByRunId: [String: (updatedAt: String, steps: [WorkflowStepNode], threadId: String?)] = [:]
     @State private var detailTasks: [String: Task<Void, Never>] = [:]
+    @State private var actionError: String?
 
     private var filteredItems: [WorkflowItem] {
         switch statusFilter {
@@ -77,6 +78,21 @@ struct WorkflowsView: View {
             .background(theme.bgHeader)
 
             Divider().opacity(0.6)
+
+            if let actionError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(actionError).font(.caption).lineLimit(2)
+                    Spacer()
+                    Button { self.actionError = nil } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.1))
+            }
 
             if streamController.isLoading && items.isEmpty {
                 ProgressView("Loading workflows…")
@@ -133,13 +149,18 @@ struct WorkflowsView: View {
                                         Button("Cancel", role: .destructive) {
                                             let env = store.activeProfile?.environmentId
                                             let gen = store.connectionGeneration
+                                            let runId = wf.id
+                                            actionError = nil
                                             Task {
-                                                _ = try? await store.callRpc(
-                                                    "workflows.cancel",
-                                                    payload: ["runId": wf.id],
-                                                    environmentId: env,
-                                                    on: gen
-                                                )
+                                                do {
+                                                    try await store.runTypedCore(environmentId: env, on: gen) { core, activeEnv in
+                                                        try core.cancelWorkflowRun(environmentId: activeEnv, runId: runId)
+                                                    }
+                                                } catch is CancellationError {
+                                                    return
+                                                } catch {
+                                                    actionError = "Failed to cancel workflow: \(ClientStore.friendlyError(error))"
+                                                }
                                             }
                                         }
                                         .buttonStyle(.bordered)
@@ -394,14 +415,20 @@ struct WorkflowsView: View {
                       store.activeProfile?.environmentId == env else {
                     return
                 }
-                guard let detail = try? await store.callRpc(
-                    "workflows.get",
-                    payload: ["runId": runId],
-                    environmentId: env,
-                    on: generation
-                ) else {
+                let detailRaw: String
+                do {
+                    detailRaw = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                        try core.getWorkflowRun(environmentId: activeEnv, runId: runId)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if store.connectionGeneration == generation, store.activeProfile?.environmentId == env {
+                        actionError = "Failed to load workflow steps: \(ClientStore.friendlyError(error))"
+                    }
                     return
                 }
+                let detail = (detailRaw.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
                 guard !Task.isCancelled,
                       store.connectionGeneration == generation,
                       store.activeProfile?.environmentId == env else {
@@ -458,6 +485,7 @@ struct ScheduledTasksView: View {
     @State private var streamController = ManagedStreamController()
     @State private var showNewTaskSheet = false
     @State private var editingTask: TaskItem? = nil
+    @State private var actionError: String?
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
     private var isLive: Bool {
@@ -493,6 +521,21 @@ struct ScheduledTasksView: View {
 
             Divider().opacity(0.6)
 
+            if let actionError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(actionError).font(.caption).lineLimit(2)
+                    Spacer()
+                    Button { self.actionError = nil } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.1))
+            }
+
             if streamController.isLoading && items.isEmpty {
                 ProgressView("Loading scheduled tasks…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -510,11 +553,18 @@ struct ScheduledTasksView: View {
                                 Toggle("", isOn: Binding(
                                     get: { task.enabled },
                                     set: { newValue in
+                                        let taskId = task.id
+                                        actionError = nil
                                         Task {
-                                            _ = try? await store.callRpc("scheduledTasks.setEnabled", payload: [
-                                                "id": task.id,
-                                                "enabled": newValue,
-                                            ])
+                                            do {
+                                                try await store.runTypedCore { core, env in
+                                                    try core.setScheduledTaskEnabled(environmentId: env, taskId: taskId, enabled: newValue)
+                                                }
+                                            } catch is CancellationError {
+                                                return
+                                            } catch {
+                                                actionError = "Failed to update task: \(ClientStore.friendlyError(error))"
+                                            }
                                         }
                                     }
                                 ))
@@ -549,15 +599,35 @@ struct ScheduledTasksView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 Button("Run Now") {
+                                    let taskId = task.id
+                                    actionError = nil
                                     Task {
-                                        _ = try? await store.callRpc("scheduledTasks.runNow", payload: ["id": task.id])
+                                        do {
+                                            try await store.runTypedCore { core, env in
+                                                try core.runScheduledTaskNow(environmentId: env, taskId: taskId)
+                                            }
+                                        } catch is CancellationError {
+                                            return
+                                        } catch {
+                                            actionError = "Failed to run task: \(ClientStore.friendlyError(error))"
+                                        }
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 Button(role: .destructive) {
+                                    let taskId = task.id
+                                    actionError = nil
                                     Task {
-                                        _ = try? await store.callRpc("scheduledTasks.delete", payload: ["id": task.id])
+                                        do {
+                                            try await store.runTypedCore { core, env in
+                                                try core.deleteScheduledTask(environmentId: env, taskId: taskId)
+                                            }
+                                        } catch is CancellationError {
+                                            return
+                                        } catch {
+                                            actionError = "Failed to delete task: \(ClientStore.friendlyError(error))"
+                                        }
                                     }
                                 } label: {
                                     Image(systemName: "trash")
@@ -906,9 +976,17 @@ private struct ScheduledTaskEditorSheet: View {
             payload["id"] = existing.id
             payload["requireExisting"] = true
         }
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: payload),
+              let payloadJson = String(data: payloadData, encoding: .utf8) else {
+            errorMsg = "Could not encode scheduled task payload."
+            isSaving = false
+            return
+        }
         Task {
             do {
-                _ = try await store.callRpc("scheduledTasks.upsert", payload: payload, environmentId: env, on: generation)
+                try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.upsertScheduledTask(environmentId: activeEnv, payloadJson: payloadJson)
+                }
                 dismiss()
             } catch {
                 errorMsg = error.localizedDescription
