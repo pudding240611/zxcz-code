@@ -548,43 +548,59 @@ struct ProviderAuthSheet: View {
     }
 
     private func startInstall() {
-        runProviderRpc("provider.install.start", payload: ["instanceId": provider.instanceId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerInstallStart(environmentId: env, instanceId: instanceId)
+        }) { raw in
             if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
         }
     }
 
     private func cancelInstall() {
         guard let opId = installState?.operationId else { return }
-        runProviderRpc("provider.install.cancel", payload: ["instanceId": provider.instanceId, "operationId": opId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerInstallCancel(environmentId: env, instanceId: instanceId, operationId: opId)
+        }) { raw in
             if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
         }
     }
 
     private func performUninstall() {
-        runProviderRpc("provider.install.remove", payload: ["instanceId": provider.instanceId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerInstallRemove(environmentId: env, instanceId: instanceId)
+        }) { raw in
             if let next = ProviderInstallStateModel.from(dict: raw) { installState = next }
             store.refreshServerProviders()
         }
     }
 
     private func startAuth(methodId: String?) {
-        var payload: [String: Any] = ["instanceId": provider.instanceId, "callbackMode": "client"]
-        if let methodId, !methodId.isEmpty { payload["methodId"] = methodId }
-        runProviderRpc("provider.auth.start", payload: payload) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthStart(environmentId: env, instanceId: instanceId, methodId: methodId)
+        }) { raw in
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
 
     private func respondAuth(flowId: String, interactionId: String, response: [String: Any]) {
-        runProviderRpc(
-            "provider.auth.respond",
-            payload: [
-                "instanceId": provider.instanceId,
-                "flowId": flowId,
-                "interactionId": interactionId,
-                "response": response,
-            ]
-        ) { raw in
+        guard let data = try? JSONSerialization.data(withJSONObject: response),
+              let responseJson = String(data: data, encoding: .utf8) else {
+            actionError = "Could not encode provider auth response."
+            return
+        }
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthRespond(
+                environmentId: env,
+                instanceId: instanceId,
+                flowId: flowId,
+                interactionId: interactionId,
+                responseJson: responseJson
+            )
+        }) { raw in
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
@@ -592,14 +608,15 @@ struct ProviderAuthSheet: View {
     private func completeAuth(flowId: String, callbackUrl: String) {
         let trimmed = callbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        runProviderRpc(
-            "provider.auth.complete",
-            payload: [
-                "instanceId": provider.instanceId,
-                "flowId": flowId,
-                "callbackUrl": trimmed,
-            ]
-        ) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthComplete(
+                environmentId: env,
+                instanceId: instanceId,
+                flowId: flowId,
+                callbackUrl: trimmed
+            )
+        }) { raw in
             callbackUrlInput = ""
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
@@ -608,28 +625,36 @@ struct ProviderAuthSheet: View {
 
     private func cancelAuth() {
         guard let flowId = authState?.flowId else { return }
-        runProviderRpc("provider.auth.cancel", payload: ["instanceId": provider.instanceId, "flowId": flowId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthCancel(environmentId: env, instanceId: instanceId, flowId: flowId)
+        }) { raw in
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
 
     private func performLogout() {
-        runProviderRpc("provider.auth.logout", payload: ["instanceId": provider.instanceId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthLogout(environmentId: env, instanceId: instanceId)
+        }) { raw in
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
 
     private func removeAuthMethod(methodId: String) {
-        runProviderRpc("provider.auth.removeMethod", payload: ["instanceId": provider.instanceId, "methodId": methodId]) { raw in
+        let instanceId = provider.instanceId
+        runTypedProviderAction({ core, env in
+            try core.providerAuthRemoveMethod(environmentId: env, instanceId: instanceId, methodId: methodId)
+        }) { raw in
             if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
 
-    private func runProviderRpc(
-        _ method: String,
-        payload: [String: Any],
+    private func runTypedProviderAction(
+        _ work: @escaping @Sendable (T3ClientCore, String) throws -> String,
         onSuccess: @escaping ([String: Any]) -> Void
     ) {
         let targetEnv = store.activeProfile?.environmentId
@@ -638,10 +663,11 @@ struct ProviderAuthSheet: View {
         actionError = nil
         Task {
             do {
-                let result = try await store.callRpc(method, payload: payload, environmentId: targetEnv, on: gen)
+                let rawJson = try await store.runTypedCore(environmentId: targetEnv, on: gen, work)
                 guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
                 isBusy = false
-                onSuccess(result)
+                let dict = (rawJson.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+                onSuccess(dict)
             } catch {
                 guard store.connectionGeneration == gen,
                       store.activeProfile?.environmentId == targetEnv,
@@ -819,11 +845,19 @@ struct AddProviderInstanceSheet: View {
             displayName: displayName.isEmpty ? trimmedId : displayName,
             enabled: enabled
         )
+        let mutationObj = payload["providerInstanceMutation"] ?? [:]
+        guard let mutationData = try? JSONSerialization.data(withJSONObject: mutationObj),
+              let mutationJson = String(data: mutationData, encoding: .utf8) else {
+            errorMessage = "Could not encode provider instance settings."
+            return
+        }
         isSubmitting = true
         errorMessage = nil
         Task {
             do {
-                _ = try await store.callRpc("server.updateSettings", payload: payload, environmentId: targetEnv, on: gen)
+                try await store.runTypedCore(environmentId: targetEnv, on: gen) { core, env in
+                    try core.mutateProviderInstanceSettings(environmentId: env, mutationJson: mutationJson)
+                }
                 guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
                 isSubmitting = false
                 store.loadServerSettings()

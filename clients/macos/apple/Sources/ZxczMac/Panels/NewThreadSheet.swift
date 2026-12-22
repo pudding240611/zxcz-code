@@ -292,7 +292,7 @@ struct NewThreadSheet: View {
                         let trimmedBranch = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
                         strategy = .worktree(baseRef: baseRef, branch: trimmedBranch.isEmpty ? nil : trimmedBranch)
                     } else {
-                        strategy = .existingWorktree(worktreePath: existingWorktreePath)
+                        strategy = .existingWorktree(worktreePath: existingWorktreePath, branch: nil)
                     }
                     let targetProjectId = projectId
                     let targetInstanceId = provider.instanceId

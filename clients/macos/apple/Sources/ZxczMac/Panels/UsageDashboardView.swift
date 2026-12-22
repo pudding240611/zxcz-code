@@ -343,22 +343,19 @@ struct UsageDashboardView: View {
 
         loadTask = Task {
             do {
-                let res = try await store.callRpc(
-                    "server.getUsageSummary",
-                    payload: [
-                        "sinceDay": sinceDay,
-                        "untilDay": untilDay,
-                        "timeZone": tz,
-                        "awaitRefresh": shouldAwaitRefresh,
-                        "provisional": false,
-                    ],
-                    environmentId: envId,
-                    on: gen
-                )
+                let res = try await store.runTypedCore(environmentId: envId, on: gen) { core, activeEnv in
+                    try core.getUsageSummary(
+                        environmentId: activeEnv,
+                        sinceDay: sinceDay,
+                        untilDay: untilDay,
+                        timeZone: tz,
+                        awaitRefresh: shouldAwaitRefresh,
+                        provisional: false
+                    )
+                }
                 guard !Task.isCancelled,
                       store.connectionGeneration == gen,
                       store.activeProfile?.environmentId == envId else { return }
-                let buckets = res["buckets"] as? [[String: Any]] ?? []
                 var byModel: [String: (provider: String, model: String, inp: Int64, out: Int64, cache: Int64, cost: Double, save: Double, sess: Int)] = [:]
                 var byDay: [String: (cost: Double, tokens: Int64)] = [:]
                 var sumCost = 0.0
@@ -366,48 +363,32 @@ struct UsageDashboardView: View {
                 var sumTokens: Int64 = 0
                 var sumSessions = 0
 
-                for b in buckets {
-                    let day = (b["day"] as? String) ?? ""
-                    let provider = (b["provider"] as? String) ?? "unknown"
-                    let model = (b["model"] as? String) ?? "unknown"
-                    let cost = (b["costUsd"] as? NSNumber)?.doubleValue ?? 0
-                    let savings = (b["cacheSavingsUsd"] as? NSNumber)?.doubleValue ?? 0
-                    let sess = (b["sessions"] as? NSNumber)?.intValue ?? 0
-                    let totals = b["totals"] as? [String: Any] ?? [:]
-                    let uncached = (totals["uncachedInputTokens"] as? NSNumber)?.int64Value ?? 0
-                    let cached = (totals["cachedInputTokens"] as? NSNumber)?.int64Value ?? 0
-                    let cacheCreate = (totals["cacheCreationTokens"] as? NSNumber)?.int64Value ?? 0
-                    let out = (totals["outputTokens"] as? NSNumber)?.int64Value ?? 0
-                    let inp = uncached + cacheCreate
-                    let toks = uncached + cached + cacheCreate + out
+                for b in res.buckets {
+                    let inp = b.uncachedInputTokens + b.cacheCreationTokens
+                    let toks = b.uncachedInputTokens + b.cachedInputTokens + b.cacheCreationTokens + b.outputTokens
+                    let sess = Int(b.sessions)
 
-                    sumCost += cost
-                    sumSavings += savings
+                    sumCost += b.costUsd
+                    sumSavings += b.cacheSavingsUsd
                     sumTokens += toks
                     sumSessions += sess
 
-                    let key = "\(provider)::\(model)"
-                    var cur = byModel[key] ?? (provider, model, 0, 0, 0, 0, 0, 0)
-                    cur.inp += inp; cur.out += out; cur.cache += cached
-                    cur.cost += cost; cur.save += savings; cur.sess += sess
+                    let key = "\(b.provider)::\(b.model)"
+                    var cur = byModel[key] ?? (b.provider, b.model, 0, 0, 0, 0, 0, 0)
+                    cur.inp += inp; cur.out += b.outputTokens; cur.cache += b.cachedInputTokens
+                    cur.cost += b.costUsd; cur.save += b.cacheSavingsUsd; cur.sess += sess
                     byModel[key] = cur
 
-                    if !day.isEmpty {
-                        var d = byDay[day] ?? (0, 0)
-                        d.cost += cost; d.tokens += toks
-                        byDay[day] = d
+                    if !b.day.isEmpty {
+                        var d = byDay[b.day] ?? (0, 0)
+                        d.cost += b.costUsd; d.tokens += toks
+                        byDay[b.day] = d
                     }
                 }
 
                 // Prefer deduplicated session counts from `sources` when present.
-                if let sources = res["sources"] as? [[String: Any]], !sources.isEmpty {
-                    let srcSessions = sources.reduce(0) { acc, s in
-                        let distinct = (s["distinctSessions"] as? NSNumber)?.intValue
-                            ?? (s["sessions"] as? NSNumber)?.intValue
-                            ?? 0
-                        return acc + distinct
-                    }
-                    if srcSessions > 0 { sumSessions = srcSessions }
+                if res.distinctSessions > 0 {
+                    sumSessions = Int(res.distinctSessions)
                 }
 
                 totalCost = sumCost

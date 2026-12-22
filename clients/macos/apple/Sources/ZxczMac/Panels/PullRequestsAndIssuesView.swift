@@ -284,58 +284,39 @@ struct PullRequestsView: View {
     private func loadPRs() {
         isLoading = true
         errorMsg = nil
-        var payload: [String: Any] = ["state": stateFilter, "limit": 50]
+        let targetState = stateFilter
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty { payload["query"] = q }
+        let optionalQuery = q.isEmpty ? nil : q
 
         Task {
             do {
-                let res = try await store.callRpc("pullRequests.list", payload: payload)
-                let rawEntries = (res["entries"] as? [[String: Any]])
-                    ?? (res["pullRequests"] as? [[String: Any]])
-                    ?? (res["items"] as? [[String: Any]])
-                    ?? []
-                items = rawEntries.compactMap { entry in
-                    let summary = (entry["summary"] as? [String: Any]) ?? entry
-                    guard let number = (summary["number"] as? NSNumber)?.intValue,
-                          let title = summary["title"] as? String,
-                          let url = summary["url"] as? String else { return nil }
-                    let repoLabel: String
-                    if let repoStr = entry["repository"] as? String, !repoStr.isEmpty {
-                        repoLabel = repoStr
-                    } else if let repo = entry["repository"] as? [String: Any],
-                              let owner = repo["owner"] as? String,
-                              let name = repo["name"] as? String {
-                        repoLabel = "\(owner)/\(name)"
-                    } else {
-                        repoLabel = (entry["projectTitle"] as? String) ?? ""
-                    }
-                    let authorObj = summary["author"] as? [String: Any]
-                    let author = (authorObj?["login"] as? String) ?? (authorObj?["name"] as? String)
-                    return PRItem(
-                        id: "\(url)#\(number)",
-                        projectId: (entry["projectId"] as? String) ?? "",
-                        host: (entry["host"] as? String) ?? "github.com",
-                        number: number,
-                        title: title,
-                        url: url,
-                        state: (summary["state"] as? String) ?? "open",
-                        isDraft: (summary["isDraft"] as? Bool) ?? false,
-                        headBranch: (summary["headBranch"] as? String) ?? "",
-                        baseBranch: (summary["baseBranch"] as? String) ?? "",
-                        author: author,
-                        additions: (summary["additions"] as? NSNumber)?.intValue ?? 0,
-                        deletions: (summary["deletions"] as? NSNumber)?.intValue ?? 0,
-                        checksState: summary["checksState"] as? String,
-                        repoLabel: repoLabel
+                let res = try await store.runTypedCore { core, env in
+                    try core.listPullRequests(environmentId: env, state: targetState, query: optionalQuery, limit: 50)
+                }
+                items = res.items.map { item in
+                    PRItem(
+                        id: "\(item.url)#\(item.number)",
+                        projectId: item.projectId,
+                        host: item.host,
+                        number: Int(item.number),
+                        title: item.title,
+                        url: item.url,
+                        state: item.state,
+                        isDraft: item.isDraft,
+                        headBranch: item.headBranch,
+                        baseBranch: item.baseBranch,
+                        author: item.author,
+                        additions: Int(item.additions),
+                        deletions: Int(item.deletions),
+                        checksState: item.checksState,
+                        repoLabel: item.repoLabel
                     )
                 }
                 if selectedId == nil, let first = items.first {
                     selectedId = first.id
                     loadPRDetail(first)
                 }
-                if items.isEmpty, let errs = res["errors"] as? [[String: Any]], let first = errs.first,
-                   let msg = first["message"] as? String {
+                if items.isEmpty, let msg = res.firstError {
                     errorMsg = msg
                 }
             } catch {
@@ -351,26 +332,40 @@ struct PullRequestsView: View {
         detailBody = nil
         detailChecks = []
         actionNotice = nil
-        let refPayload: [String: Any] = [
-            "projectId": pr.projectId,
-            "host": pr.host,
-            "repository": pr.repoLabel,
-            "number": pr.number,
-        ]
+        let number = UInt32(max(pr.number, 0))
         Task {
-            if let detail = try? await store.callRpc("pullRequests.detail", payload: refPayload) {
-                detailBody = (detail["body"] as? String) ?? ((detail["pullRequest"] as? [String: Any])?["body"] as? String)
-            }
-            if let checksRes = try? await store.callRpc("pullRequests.checks", payload: refPayload),
-               let checks = (checksRes["checks"] as? [[String: Any]]) ?? (checksRes["runs"] as? [[String: Any]]) {
-                detailChecks = checks.compactMap { c in
-                    guard let name = (c["name"] as? String) ?? (c["context"] as? String) else { return nil }
-                    return PRCheckItem(
-                        name: name,
-                        status: (c["status"] as? String) ?? (c["state"] as? String) ?? "pending",
-                        conclusion: c["conclusion"] as? String
+            var errors: [String] = []
+            do {
+                detailBody = try await store.runTypedCore { core, env in
+                    try core.getPullRequestDetail(
+                        environmentId: env,
+                        projectId: pr.projectId,
+                        host: pr.host,
+                        repository: pr.repoLabel,
+                        number: number
                     )
                 }
+            } catch {
+                errors.append("Failed to load PR description: \(ClientStore.friendlyError(error))")
+            }
+            do {
+                let checks = try await store.runTypedCore { core, env in
+                    try core.getPullRequestChecks(
+                        environmentId: env,
+                        projectId: pr.projectId,
+                        host: pr.host,
+                        repository: pr.repoLabel,
+                        number: number
+                    )
+                }
+                detailChecks = checks.map { c in
+                    PRCheckItem(name: c.name, status: c.status, conclusion: c.conclusion)
+                }
+            } catch {
+                errors.append("Failed to load PR checks: \(ClientStore.friendlyError(error))")
+            }
+            if !errors.isEmpty {
+                actionNotice = errors.joined(separator: " · ")
             }
             isLoadingDetail = false
         }
@@ -387,54 +382,45 @@ struct PullRequestsView: View {
         let env = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         let runtimeMode = store.preferredDefaultRuntimeMode
+        let workspaceRoot = project.workspaceRoot
         isRunningAction = true
         actionNotice = "Checking out PR #\(pr.number) into a worktree…"
         Task {
             do {
-                let prep = try await store.callRpc(
-                    "git.preparePullRequestThread",
-                    payload: [
-                        "cwd": project.workspaceRoot,
-                        "reference": pr.url,
-                        "mode": "worktree",
-                    ],
-                    environmentId: env,
-                    on: generation
-                )
-                let isOnPrHead = (prep["isOnPullRequestHead"] as? Bool) ?? true
-                guard isOnPrHead else {
+                let prep = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.preparePullRequestThread(
+                        environmentId: activeEnv,
+                        cwd: workspaceRoot,
+                        reference: pr.url,
+                        mode: "worktree"
+                    )
+                }
+                guard prep.isOnPullRequestHead else {
                     actionNotice = "Checkout aborted: existing worktree has unmerged local commits/changes and is not on PR #\(pr.number) head."
                     isRunningAction = false
                     return
                 }
-                guard let wtPath = prep["worktreePath"] as? String, !wtPath.isEmpty else {
+                guard let wtPath = prep.worktreePath, !wtPath.isEmpty else {
                     actionNotice = "Checkout failed: server did not return a worktree path for PR #\(pr.number)."
                     isRunningAction = false
                     return
                 }
-                let branch = (prep["branch"] as? String) ?? pr.headBranch
-                let strategy: [String: Any] = ["type": "existing_worktree", "worktreePath": wtPath, "branch": branch]
-                let launched = try await store.callRpc(
-                    "orchestration.launchThread",
-                    payload: [
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "creationSource": "web",
-                        "projectId": pr.projectId,
-                        "title": "PR #\(pr.number): \(pr.title)",
-                        "generateTitle": false,
-                        "modelSelection": [
-                            "provider": provider.driver,
-                            "instanceId": provider.instanceId,
-                            "model": model.slug,
-                        ],
-                        "runtimeMode": runtimeMode,
-                        "interactionMode": "default",
-                        "workspaceStrategy": strategy,
-                    ],
-                    environmentId: env,
-                    on: generation
-                )
-                if let newTid = (launched["threadId"] as? String) ?? ((launched["thread"] as? [String: Any])?["id"] as? String),
+                let branch = prep.branch ?? pr.headBranch
+                let newTid = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.launchThreadWithStrategy(
+                        environmentId: activeEnv,
+                        projectId: pr.projectId,
+                        title: "PR #\(pr.number): \(pr.title)",
+                        providerInstanceId: provider.instanceId,
+                        driver: provider.driver,
+                        model: model.slug,
+                        runtimeMode: runtimeMode,
+                        interactionMode: "default",
+                        strategy: .existingWorktree(worktreePath: wtPath, branch: branch),
+                        initialMessage: nil
+                    )
+                }
+                if let newTid,
                    store.connectionGeneration == generation,
                    store.activeProfile?.environmentId == env {
                     store.showGridMonitor = false
@@ -696,48 +682,37 @@ struct IssuesView: View {
     private func loadIssues() {
         isLoading = true
         errorMsg = nil
-        var payload: [String: Any] = ["state": stateFilter, "limit": 50]
+        let targetState = stateFilter
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty { payload["query"] = q }
+        let optionalQuery = q.isEmpty ? nil : q
 
         Task {
             do {
-                let res = try await store.callRpc("issues.list", payload: payload)
-                let rawEntries = (res["entries"] as? [[String: Any]])
-                    ?? (res["issues"] as? [[String: Any]])
-                    ?? (res["items"] as? [[String: Any]])
-                    ?? []
-                items = rawEntries.compactMap { entry in
-                    let summary = (entry["summary"] as? [String: Any]) ?? entry
-                    guard let displayKey = summary["displayKey"] as? String,
-                          let title = summary["title"] as? String,
-                          let url = summary["url"] as? String else { return nil }
-                    let authorObj = summary["author"] as? [String: Any]
-                    let author = (authorObj?["login"] as? String) ?? (authorObj?["name"] as? String)
-                    let labelObjs = summary["labels"] as? [[String: Any]] ?? []
-                    let labels = labelObjs.compactMap { $0["name"] as? String }
-                    return IssueItem(
-                        id: "\(url)#\(displayKey)",
-                        projectId: (entry["projectId"] as? String) ?? "",
-                        host: (summary["host"] as? String) ?? "github.com",
-                        key: (summary["key"] as? String) ?? displayKey,
-                        displayKey: displayKey,
-                        title: title,
-                        url: url,
-                        state: (summary["state"] as? String) ?? "open",
-                        scope: (summary["scope"] as? String) ?? (entry["projectTitle"] as? String) ?? "",
-                        tracker: (summary["tracker"] as? String) ?? "github",
-                        author: author,
-                        commentCount: (summary["commentCount"] as? NSNumber)?.intValue ?? 0,
-                        labels: labels
+                let res = try await store.runTypedCore { core, env in
+                    try core.listIssues(environmentId: env, state: targetState, query: optionalQuery, limit: 50)
+                }
+                items = res.items.map { item in
+                    IssueItem(
+                        id: "\(item.url)#\(item.displayKey)",
+                        projectId: item.projectId,
+                        host: item.host,
+                        key: item.key,
+                        displayKey: item.displayKey,
+                        title: item.title,
+                        url: item.url,
+                        state: item.state,
+                        scope: item.scope,
+                        tracker: item.tracker,
+                        author: item.author,
+                        commentCount: Int(item.commentCount),
+                        labels: item.labels
                     )
                 }
                 if selectedId == nil, let first = items.first {
                     selectedId = first.id
                     loadIssueDetail(first)
                 }
-                if items.isEmpty, let errs = res["errors"] as? [[String: Any]], let first = errs.first,
-                   let msg = first["message"] as? String {
+                if items.isEmpty, let msg = res.firstError {
                     errorMsg = msg
                 }
             } catch {
@@ -752,15 +727,19 @@ struct IssuesView: View {
         detailBody = nil
         actionNotice = nil
         Task {
-            var payload: [String: Any] = [
-                "tracker": issue.tracker,
-                "host": issue.host,
-                "scope": issue.scope,
-                "key": issue.key,
-            ]
-            if !issue.projectId.isEmpty { payload["projectId"] = issue.projectId }
-            if let res = try? await store.callRpc("issues.detail", payload: payload) {
-                detailBody = (res["body"] as? String) ?? ((res["issue"] as? [String: Any])?["body"] as? String)
+            do {
+                detailBody = try await store.runTypedCore { core, env in
+                    try core.getIssueDetail(
+                        environmentId: env,
+                        tracker: issue.tracker,
+                        host: issue.host,
+                        scope: issue.scope,
+                        key: issue.key,
+                        projectId: issue.projectId.isEmpty ? nil : issue.projectId
+                    )
+                }
+            } catch {
+                actionNotice = "Failed to load issue details: \(ClientStore.friendlyError(error))"
             }
             isLoadingDetail = false
         }

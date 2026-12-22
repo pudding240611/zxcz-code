@@ -258,12 +258,15 @@ extension ClientStore {
             on: generation
         )
         if runStorageCleanup {
-            _ = try? await callRpc(
-                "server.runStorageCleanup",
-                payload: [:],
-                environmentId: targetEnv,
-                on: generation
-            )
+            do {
+                try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
+                    try core.runStorageCleanup(environmentId: env)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                errorBanner = "Project deleted, but storage cleanup failed: \(Self.friendlyError(error))"
+            }
         }
     }
 
@@ -848,18 +851,14 @@ extension ClientStore {
         let generation = connectionGeneration
         Task {
             do {
-                let res = try await callRpc("server.getConfig", payload: [:], environmentId: environmentId, on: generation)
+                let overview = try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+                    try core.getServerConfigOverview(environmentId: env)
+                }
                 guard self.connectionGeneration == generation,
                       self.activeProfile?.environmentId == environmentId else { return }
-                if let env = res["environment"] as? [String: Any],
-                   let tz = env["timeZone"] as? String,
-                   !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if self.serverTimeZone != trimmed {
-                        self.serverTimeZone = trimmed
-                        self.onServerTimeZoneUpdated?(trimmed)
-                    }
+                if let tz = overview.timeZone, !tz.isEmpty, self.serverTimeZone != tz {
+                    self.serverTimeZone = tz
+                    self.onServerTimeZoneUpdated?(tz)
                 }
             } catch {
                 // Non-fatal: keep existing or fallback timezone.
@@ -875,63 +874,25 @@ extension ClientStore {
     ) async throws -> [SlashCommandOption] {
         let targetEnv = environmentId ?? activeProfile?.environmentId
         let targetGen = generation ?? connectionGeneration
-        let res = try await callRpc(
-            "server.getConfig",
-            payload: [:],
-            environmentId: targetEnv,
-            on: targetGen
-        )
+        let overview = try await runTypedCore(environmentId: targetEnv, on: targetGen) { core, env in
+            try core.getServerConfigOverview(environmentId: env)
+        }
         if self.connectionGeneration == targetGen,
            self.activeProfile?.environmentId == targetEnv,
-           let env = res["environment"] as? [String: Any],
-           let tz = env["timeZone"] as? String,
-           !tz.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            let trimmed = tz.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.serverTimeZone != trimmed {
-                self.serverTimeZone = trimmed
-                self.onServerTimeZoneUpdated?(trimmed)
-            }
+           let tz = overview.timeZone, !tz.isEmpty,
+           self.serverTimeZone != tz {
+            self.serverTimeZone = tz
+            self.onServerTimeZoneUpdated?(tz)
         }
-        let providers = res["providers"] as? [[String: Any]] ?? []
-        var seen = Set<String>()
-        var result: [SlashCommandOption] = []
-        for p in providers {
-            let pName = (p["displayName"] as? String) ?? (p["provider"] as? String)
-            if let cmds = p["slashCommands"] as? [[String: Any]] {
-                for c in cmds {
-                    guard let rawName = c["name"] as? String else { continue }
-                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                    guard !name.isEmpty, seen.insert("cmd:\(name.lowercased())").inserted else { continue }
-                    let desc = (c["description"] as? String)
-                        ?? ((c["input"] as? [String: Any])?["hint"] as? String)
-                        ?? "Run provider command"
-                    result.append(SlashCommandOption(
-                        id: "provider:\(name)",
-                        command: name,
-                        description: desc,
-                        kind: .providerCommand,
-                        providerName: pName
-                    ))
-                }
-            }
-            if let skills = p["skills"] as? [[String: Any]] {
-                for s in skills {
-                    guard let rawName = s["name"] as? String else { continue }
-                    let name = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                    guard !name.isEmpty, seen.insert("skill:\(name.lowercased())").inserted else { continue }
-                    let desc = (s["description"] as? String) ?? "Use skill"
-                    result.append(SlashCommandOption(
-                        id: "skill:\(name)",
-                        command: name,
-                        description: desc,
-                        kind: .skill,
-                        providerName: pName
-                    ))
-                }
-            }
+        return overview.commandsAndSkills.map { item in
+            SlashCommandOption(
+                id: item.isSkill ? "skill:\(item.name)" : "provider:\(item.name)",
+                command: item.name,
+                description: item.description,
+                kind: item.isSkill ? .skill : .providerCommand,
+                providerName: item.providerName
+            )
         }
-        return result
     }
 
     // MARK: - Queued Runs & Real Slash Commands (#266)

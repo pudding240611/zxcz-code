@@ -6,11 +6,17 @@ pub use pairing::{FfiPairedSession, PreparedPairing};
 pub mod phase2;
 mod thread_edit;
 mod typed_rpc;
+mod typed_rpc_b;
 pub use thread_edit::FfiThreadEdit;
 pub use typed_rpc::{
     FfiFilesystemBrowseResult, FfiFilesystemEntry, FfiGitRef, FfiLaunchWorkspaceStrategy,
     FfiProjectContentMatch, FfiProjectEntry, FfiProjectFileRead, FfiThreadFamilyMember,
     FfiThreadSearchMatch,
+};
+pub use typed_rpc_b::{
+    FfiAcpRegistryProvider, FfiIssueSummary, FfiIssuesListResult, FfiPreparedPullRequestThread,
+    FfiProviderSlashCommandItem, FfiPullRequestCheck, FfiPullRequestSummary,
+    FfiPullRequestsListResult, FfiServerConfigOverview, FfiUsageBucket, FfiUsageSummaryResult,
 };
 
 use std::sync::{Arc, Mutex};

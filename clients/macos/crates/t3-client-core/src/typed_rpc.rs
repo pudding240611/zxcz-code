@@ -80,6 +80,7 @@ pub enum FfiLaunchWorkspaceStrategy {
     },
     ExistingWorktree {
         worktree_path: String,
+        branch: Option<String>,
     },
 }
 
@@ -427,9 +428,16 @@ impl T3ClientCore {
                     }),
                 }
             }
-            FfiLaunchWorkspaceStrategy::ExistingWorktree { worktree_path } => {
-                LaunchWorkspaceStrategyWire::ExistingWorktree { worktree_path }
-            }
+            FfiLaunchWorkspaceStrategy::ExistingWorktree {
+                worktree_path,
+                branch,
+            } => LaunchWorkspaceStrategyWire::ExistingWorktree {
+                worktree_path,
+                branch: branch.and_then(|b| {
+                    let t = b.trim().to_string();
+                    (!t.is_empty()).then_some(t)
+                }),
+            },
         };
         let initial = initial_message.and_then(|msg| {
             let trimmed = msg.trim().to_string();

@@ -1424,12 +1424,9 @@ final class ClientStore {
                 }
             }
             do {
-                _ = try await self.callRpc(
-                    "server.refreshProviders",
-                    payload: ["limitsOnly": true],
-                    environmentId: environmentId,
-                    on: generation
-                )
+                try await self.runTypedCore(environmentId: environmentId, on: generation) { core, env in
+                    try core.refreshProvidersWithOptions(environmentId: env, limitsOnly: true)
+                }
                 guard !Task.isCancelled,
                       self.connectionGeneration == generation,
                       self.activeProfile?.environmentId == environmentId else { return }

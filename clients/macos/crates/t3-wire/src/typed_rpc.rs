@@ -302,6 +302,8 @@ pub enum LaunchWorkspaceStrategyWire {
     ExistingWorktree {
         #[serde(rename = "worktreePath")]
         worktree_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
 }
 
@@ -418,6 +420,7 @@ mod tests {
 
         let existing = LaunchWorkspaceStrategyWire::ExistingWorktree {
             worktree_path: "/wt/1".into(),
+            branch: None,
         };
         let ev = serde_json::to_value(&existing).unwrap();
         assert_eq!(ev["type"], "existing_worktree");

@@ -1,5 +1,6 @@
 pub use serde;
 pub mod typed_rpc;
+pub mod typed_rpc_b;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
