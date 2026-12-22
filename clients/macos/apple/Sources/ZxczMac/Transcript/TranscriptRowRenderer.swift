@@ -1672,6 +1672,8 @@ enum TranscriptRowRenderer {
         row.itemType == "dynamic_tool" || row.itemType == "command_execution"
     }
 
+    private static let workStepOutputMarker = "\n\n── Output ──\n"
+
     static func workStepBodyText(
         for row: FfiTranscriptRow,
         hydrated: FfiTurnItemDetail?,
@@ -1681,7 +1683,7 @@ enum TranscriptRowRenderer {
         let rawDetail = (hydrated?.detail ?? row.detail)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var combined: String
         if !rawText.isEmpty && !rawDetail.isEmpty && rawText != rawDetail {
-            combined = "\(rawText)\n\n\(rawDetail)"
+            combined = "\(rawText)\(workStepOutputMarker)\(rawDetail)"
         } else if !rawText.isEmpty {
             combined = rawText
         } else {
@@ -1691,7 +1693,7 @@ enum TranscriptRowRenderer {
             if combined.isEmpty {
                 return "Loading…"
             } else if rawDetail.isEmpty && workStepNeedsHydration(row) {
-                combined += "\n\nLoading output…"
+                combined += "\(workStepOutputMarker)Loading output…"
             }
         }
         if combined.count > 12_000 {
@@ -1700,48 +1702,237 @@ enum TranscriptRowRenderer {
         return combined
     }
 
+    private static func inferCodeLanguage(fromPath path: String) -> String? {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "json", "jsonc", "jsonl": return "json"
+        case "ts", "tsx", "js", "jsx", "mjs", "cjs": return "typescript"
+        case "swift": return "swift"
+        case "rs": return "rust"
+        case "py": return "python"
+        case "sh", "bash", "zsh", "fish": return "bash"
+        case "yml", "yaml", "toml": return "yaml"
+        case "sql": return "sql"
+        case "diff", "patch": return "diff"
+        case "go", "c", "h", "cpp", "hpp", "java", "kt", "css": return ext
+        default: return nil
+        }
+    }
+
+    private static func applyParagraphStyle(_ attr: NSMutableAttributedString, lineSpacing: CGFloat) {
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = lineSpacing
+        para.lineBreakMode = .byWordWrapping
+        attr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attr.length))
+    }
+
+    private static func highlightCodeChunk(
+        _ code: String,
+        language: String?,
+        style: TranscriptRenderStyle,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> NSAttributedString {
+        let scheme: ColorScheme = style.isDark ? .dark : .light
+        let highlighted = NSMutableAttributedString(
+            attributedString: CodeSyntaxHighlighter.highlightNSAttributed(
+                code,
+                language: language,
+                colorScheme: scheme,
+                fontSize: fontSize,
+                lineHeight: nil,
+                cacheable: false
+            )
+        )
+        applyParagraphStyle(highlighted, lineSpacing: lineSpacing)
+        return highlighted
+    }
+
+    private static func parseFileChangeHeader(_ line: String) -> (verb: String, path: String)? {
+        for verb in ["CREATE", "EDIT", "UPDATE", "OVERWRITE", "REPLACE", "WRITE", "DELETE"] {
+            let prefix = verb + " "
+            if line.hasPrefix(prefix) {
+                let path = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if !path.isEmpty { return (verb, path) }
+            }
+        }
+        return nil
+    }
+
+    private static func highlightStructuredToolSection(
+        _ section: String,
+        style: TranscriptRenderStyle,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> NSAttributedString {
+        let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            return highlightCodeChunk(section, language: "json", style: style, fontSize: fontSize, lineSpacing: lineSpacing)
+        }
+
+        let lines = section.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        let hasFileHeaders = lines.contains { parseFileChangeHeader($0) != nil }
+        if hasFileHeaders {
+            let result = NSMutableAttributedString()
+            let boldMono = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold)
+            var idx = 0
+            while idx < lines.count {
+                if let header = parseFileChangeHeader(lines[idx]) {
+                    if result.length > 0 {
+                        result.append(NSAttributedString(string: "\n"))
+                    }
+                    let badgeColor: NSColor = switch header.verb {
+                    case "CREATE", "WRITE": .systemGreen
+                    case "DELETE": .systemRed
+                    default: style.accentNSColor
+                    }
+                    result.append(NSAttributedString(
+                        string: header.verb + " ",
+                        attributes: [.font: boldMono, .foregroundColor: badgeColor]
+                    ))
+                    result.append(NSAttributedString(
+                        string: header.path,
+                        attributes: [.font: boldMono, .foregroundColor: NSColor.labelColor]
+                    ))
+                    idx += 1
+                    var bodyLines: [String] = []
+                    while idx < lines.count, parseFileChangeHeader(lines[idx]) == nil {
+                        bodyLines.append(lines[idx])
+                        idx += 1
+                    }
+                    while bodyLines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+                        bodyLines.removeLast()
+                    }
+                    if !bodyLines.isEmpty {
+                        let bodyStr = bodyLines.joined(separator: "\n")
+                        let looksLikeDiff = bodyLines.contains { $0.hasPrefix("+ ") || $0.hasPrefix("- ") || $0.hasPrefix("@@ ") }
+                        let lang = looksLikeDiff ? "diff" : inferCodeLanguage(fromPath: header.path)
+                        result.append(NSAttributedString(string: "\n"))
+                        result.append(highlightCodeChunk(bodyStr, language: lang, style: style, fontSize: fontSize, lineSpacing: lineSpacing))
+                    }
+                } else {
+                    if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+                    result.append(highlightCodeChunk(lines[idx], language: nil, style: style, fontSize: fontSize, lineSpacing: lineSpacing))
+                    idx += 1
+                }
+            }
+            applyParagraphStyle(result, lineSpacing: lineSpacing)
+            return result
+        }
+
+        // Key-value argument lines (e.g. `command pnpm ...`, `path src/app.ts`, or `key\n{...}`).
+        let monoFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let result = NSMutableAttributedString()
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            if result.length > 0 { result.append(NSAttributedString(string: "\n")) }
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("{") || trimmedLine.hasPrefix("[") {
+                let rest = lines[idx...].joined(separator: "\n")
+                result.append(highlightCodeChunk(rest, language: "json", style: style, fontSize: fontSize, lineSpacing: lineSpacing))
+                break
+            }
+            if let spIdx = line.firstIndex(of: " "), spIdx > line.startIndex {
+                let key = String(line[..<spIdx])
+                let isSimpleKey = key.count <= 32 && key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+                if isSimpleKey {
+                    let val = String(line[line.index(after: spIdx)...])
+                    result.append(NSAttributedString(
+                        string: key + " ",
+                        attributes: [.font: monoFont, .foregroundColor: NSColor.secondaryLabelColor]
+                    ))
+                    let valLang: String? = (key == "command" || key == "cmd" || key == "script")
+                        ? "bash"
+                        : ((val.hasPrefix("{") || val.hasPrefix("[")) ? "json" : nil)
+                    if let valLang {
+                        result.append(highlightCodeChunk(val, language: valLang, style: style, fontSize: fontSize, lineSpacing: lineSpacing))
+                    } else {
+                        result.append(NSAttributedString(
+                            string: val,
+                            attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]
+                        ))
+                    }
+                    idx += 1
+                    continue
+                }
+            }
+            result.append(NSAttributedString(
+                string: line,
+                attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]
+            ))
+            idx += 1
+        }
+        applyParagraphStyle(result, lineSpacing: lineSpacing)
+        return result
+    }
+
     static func workStepAttributedBody(
         for row: FfiTranscriptRow,
         bodyText: String,
         style: TranscriptRenderStyle
     ) -> NSAttributedString {
-        let isReasoning = row.itemType == "reasoning"
-        let font: NSFont = isReasoning
-            ? .systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1.5, 11), weight: .regular)
-            : .monospacedSystemFont(ofSize: max(CGFloat(style.codeFontSize) - 0.5, 10.5), weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 3
-        para.lineBreakMode = .byWordWrapping
-        let baseColor: NSColor = isReasoning ? .secondaryLabelColor : .labelColor
-        let attr = NSMutableAttributedString(
-            string: bodyText,
-            attributes: [.font: font, .foregroundColor: baseColor, .paragraphStyle: para]
-        )
-        // Match Web's ToolCallBody styling: dim leading argument key names (e.g. `command `).
-        if row.itemType == "dynamic_tool" {
-            let ns = bodyText as NSString
-            var lineStart = 0
-            while lineStart < ns.length {
-                let lineRange = ns.lineRange(for: NSRange(location: lineStart, length: 0))
-                let line = ns.substring(with: lineRange)
-                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    break
+        let lineSpacing: CGFloat = 3
+        if row.itemType == "reasoning" {
+            let font = NSFont.systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1.5, 11), weight: .regular)
+            return styledText(bodyText, font: font, color: .secondaryLabelColor, lineSpacing: lineSpacing)
+        }
+
+        let monoSize = max(CGFloat(style.codeFontSize) - 0.5, 10.5)
+        let monoFont = NSFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
+
+        if row.itemType == "todo_list" {
+            let out = NSMutableAttributedString()
+            let lines = bodyText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+            for (idx, line) in lines.enumerated() {
+                if idx > 0 { out.append(NSAttributedString(string: "\n")) }
+                if line.hasPrefix("[x] ") {
+                    out.append(NSAttributedString(string: "✓ ", attributes: [.font: monoFont, .foregroundColor: NSColor.systemGreen]))
+                    out.append(NSAttributedString(string: String(line.dropFirst(4)), attributes: [.font: monoFont, .foregroundColor: NSColor.secondaryLabelColor]))
+                } else if line.hasPrefix("[~] ") {
+                    out.append(NSAttributedString(string: "◉ ", attributes: [.font: monoFont, .foregroundColor: style.accentNSColor]))
+                    out.append(NSAttributedString(string: String(line.dropFirst(4)), attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]))
+                } else if line.hasPrefix("[ ] ") {
+                    out.append(NSAttributedString(string: "○ ", attributes: [.font: monoFont, .foregroundColor: NSColor.tertiaryLabelColor]))
+                    out.append(NSAttributedString(string: String(line.dropFirst(4)), attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]))
+                } else {
+                    out.append(NSAttributedString(string: line, attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]))
                 }
-                if let spIdx = line.firstIndex(of: " "), spIdx > line.startIndex {
-                    let key = String(line[..<spIdx])
-                    let isSimpleKey = key.count <= 32 && key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
-                    if isSimpleKey {
-                        attr.addAttribute(
-                            .foregroundColor,
-                            value: NSColor.secondaryLabelColor,
-                            range: NSRange(location: lineRange.location, length: (key as NSString).length)
-                        )
-                    }
-                }
-                lineStart = NSMaxRange(lineRange)
+            }
+            applyParagraphStyle(out, lineSpacing: lineSpacing)
+            return out
+        }
+
+        if row.itemType == "file_change" {
+            return highlightCodeChunk(bodyText, language: "diff", style: style, fontSize: monoSize, lineSpacing: lineSpacing)
+        }
+
+        let parts = bodyText.components(separatedBy: workStepOutputMarker)
+        let primary = parts[0]
+        let output = parts.count > 1 ? parts.dropFirst().joined(separator: "\n\n") : nil
+
+        let out = NSMutableAttributedString()
+        if row.itemType == "command_execution" {
+            out.append(highlightCodeChunk(primary, language: "bash", style: style, fontSize: monoSize, lineSpacing: lineSpacing))
+        } else if row.itemType == "dynamic_tool" || row.itemType == "mcp_tool" {
+            out.append(highlightStructuredToolSection(primary, style: style, fontSize: monoSize, lineSpacing: lineSpacing))
+        } else {
+            out.append(NSAttributedString(string: primary, attributes: [.font: monoFont, .foregroundColor: NSColor.labelColor]))
+        }
+
+        if let output, !output.isEmpty {
+            let labelFont = NSFont.systemFont(ofSize: max(monoSize - 1, 9.5), weight: .semibold)
+            out.append(NSAttributedString(string: "\n\n", attributes: [.font: monoFont]))
+            out.append(NSAttributedString(string: "OUTPUT\n", attributes: [.font: labelFont, .foregroundColor: NSColor.tertiaryLabelColor]))
+            let trimmedOut = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedOut.hasPrefix("{") || trimmedOut.hasPrefix("[") {
+                out.append(highlightCodeChunk(output, language: "json", style: style, fontSize: monoSize, lineSpacing: lineSpacing))
+            } else {
+                out.append(NSAttributedString(string: output, attributes: [.font: monoFont, .foregroundColor: NSColor.secondaryLabelColor]))
             }
         }
-        return attr
+        applyParagraphStyle(out, lineSpacing: lineSpacing)
+        return out
     }
 
     static func workStepRowHeight(
