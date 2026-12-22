@@ -1532,6 +1532,27 @@ function makeLocalCommandHarness(input: {
                     cause: input.historyReadFailureAfterFallback,
                   }),
                 ),
+          getHandoffItems: (id, runIds) =>
+            getThreadRecords(
+              id,
+              ["turnItems"],
+              runIds === undefined ? undefined : { turnItemRunIds: runIds },
+            ).pipe(
+              Effect.map((records) =>
+                records.turnItems.filter(
+                  (item) => runIds === undefined || runIds.includes(item.runId),
+                ),
+              ),
+            ),
+          sumTurnStartHistory: () =>
+            input.sideChat !== undefined || input.previousTurn !== undefined
+              ? Effect.succeed(0)
+              : Effect.fail(
+                  new ProjectionStore.ProjectionStoreReadError({
+                    threadId,
+                    cause: input.historyReadFailureAfterFallback,
+                  }),
+                ),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
