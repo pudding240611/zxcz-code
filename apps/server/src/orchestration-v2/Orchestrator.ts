@@ -197,6 +197,7 @@ import {
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectLeaseRecovery from "./EffectLeaseRecovery.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1789,7 +1790,7 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
-  const orchestratorScope = yield* Effect.scope;
+  const leaseReleaseScheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler();
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -18097,23 +18098,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const forkOutboxLeaseRelease = (
     effectId: string,
     release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>,
+    operation = "inline-release",
   ) =>
-    release.pipe(
-      Effect.retry(
-        Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
-      ),
-      Effect.catchCause((releaseCause) =>
-        Cause.hasInterruptsOnly(releaseCause)
-          ? Effect.void
-          : Effect.logError("Failed to release inline outbox lease in background", {
-              effectId,
-              cause: Cause.pretty(releaseCause),
-            }),
-      ),
-      Effect.asVoid,
-      Effect.forkIn(orchestratorScope),
-      Effect.asVoid,
-    );
+    leaseReleaseScheduler.schedule({
+      effectId,
+      operation,
+      release,
+    });
 
   const REMOTE_WORKSPACE_STOP_MAX_ATTEMPTS = 5;
   const remoteWorkspaceStopRetryDelayMs = (attemptCount: number) =>
@@ -18208,6 +18199,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return;
           }
           if (existing.value.status === "running") {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            if (existing.value.leaseExpiresAt != null && existing.value.leaseExpiresAt <= nowIso) {
+              yield* effectOutbox.reclaimExpiredLeases.pipe(Effect.mapError(mapOutboxError));
+              continue;
+            }
             yield* restore(
               effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError)),
             );
@@ -18246,7 +18242,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 matchedOwner: false,
               });
 
-        const stopExit = yield* Effect.exit(restore(stopWork));
+        const stopExit = yield* Effect.exit(
+          restore(
+            EffectLeaseRecovery.withLeaseRenewal({
+              renew: effectOutbox.renewLease({ effectId, workerId }),
+              effectId,
+              leaseDurationMs: EffectOutbox.DEFAULT_EFFECT_LEASE_DURATION_MS,
+              run: stopWork,
+            }),
+          ),
+        );
         if (Exit.isFailure(stopExit)) {
           const interrupted = Cause.hasInterruptsOnly(stopExit.cause);
           const errorMessage = interrupted
@@ -19644,29 +19649,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: "thread.stop",
           cause,
         });
-      // If both inline settlement and its immediate fallback fail during a DB outage, keep trying
-      // in the background until the DB recovers or the server shuts down so a running lease cannot
-      // permanently block later thread effects.
       const forkLeaseRelease = (release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>) =>
-        release.pipe(
-          Effect.retry(
-            Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
-          ),
-          Effect.catchCause((releaseCause) =>
-            Cause.hasInterruptsOnly(releaseCause)
-              ? Effect.void
-              : Effect.logError(
-                  "Failed to release inline delegated-tasks.stop lease in background",
-                  {
-                    effectId,
-                    cause: Cause.pretty(releaseCause),
-                  },
-                ),
-          ),
-          Effect.asVoid,
-          Effect.forkIn(orchestratorScope),
-          Effect.asVoid,
-        );
+        forkOutboxLeaseRelease(effectId, release, "inline-delegated-tasks.stop");
       const rethrowModeRefusal = Effect.fnUntraced(function* (
         refusal: NonNullable<
           Extract<
@@ -19726,6 +19710,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               return;
             }
             if (existing.value.status === "running") {
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              if (
+                existing.value.leaseExpiresAt != null &&
+                existing.value.leaseExpiresAt <= nowIso
+              ) {
+                yield* effectOutbox.reclaimExpiredLeases.pipe(Effect.mapError(mapOutboxError));
+                continue;
+              }
               yield* restore(
                 effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError)),
               );
@@ -19790,9 +19782,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 };
           const exit = yield* Effect.exit(
             restore(
-              effectiveLimit === undefined
-                ? run(progress)
-                : Effect.provideService(run(progress), DispatchModeLimit, effectiveLimit),
+              EffectLeaseRecovery.withLeaseRenewal({
+                renew: effectOutbox.renewLease({ effectId, workerId }),
+                effectId,
+                leaseDurationMs: EffectOutbox.DEFAULT_EFFECT_LEASE_DURATION_MS,
+                run:
+                  effectiveLimit === undefined
+                    ? run(progress)
+                    : Effect.provideService(run(progress), DispatchModeLimit, effectiveLimit),
+              }),
             ),
           );
 
