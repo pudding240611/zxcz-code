@@ -344,3 +344,57 @@ it.effect("does not follow redirects when asking a linked environment for client
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("refuses client pairing when the peer link session is revoked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const linkToken = yield* linkTokenOf(a);
+      const sessions = yield* b.auth.listSessions();
+      expect(sessions).toHaveLength(1);
+      const linkSession = sessions[0]!;
+      yield* b.auth.revokeSession(linkSession.sessionId);
+
+      // Even if a request already authenticated before revocation, issuer.issue re-checks the session.
+      const issuer = Context.get(
+        yield* Layer.build(
+          PeerClientPairing.layerIssuer.pipe(
+            Layer.provide(Layer.succeed(EnvironmentAuth.EnvironmentAuth, b.auth)),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, b.settings)),
+          ),
+        ),
+        PeerClientPairing.PeerClientPairingIssuer,
+      );
+      const clientError = yield* Effect.flip(
+        issuer.issue(
+          {
+            sessionId: linkSession.sessionId,
+            label: "Laptop",
+            access: "full-access",
+            peerLink: true,
+          },
+          { scopes: AuthStandardClientScopes, clientLabel: "Phone" },
+        ),
+      );
+      expect(clientError._tag).toBe("ServerAuthInvalidCredentialError");
+
+      const linkError = yield* Effect.flip(
+        issuer.issue(
+          {
+            sessionId: linkSession.sessionId,
+            label: "Laptop",
+            access: "full-access",
+            peerLink: true,
+          },
+          { scopes: [], clientLabel: "Phone", link: { access: "auto" } },
+        ),
+      );
+      expect(linkError._tag).toBe("ServerAuthInvalidCredentialError");
+
+      expect(yield* askBox(b, linkToken)).toBe(401);
+      expect(yield* b.auth.listPairingLinks()).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

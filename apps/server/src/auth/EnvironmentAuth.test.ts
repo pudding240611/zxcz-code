@@ -1311,5 +1311,50 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           expect(retried.token_type).toBe("DPoP");
         }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
+
+    it.effect("refuses pairing issuance when the caller session is revoked concurrently", () =>
+      Effect.gen(function* () {
+        const revokeEntered = yield* Deferred.make<void>();
+        const releaseRevoke = yield* Deferred.make<void>();
+        const sessions = yield* SessionStore.SessionStore;
+        const serverAuth = yield* EnvironmentAuth.make.pipe(
+          Effect.provideService(SessionStore.SessionStore, {
+            ...sessions,
+            revoke: (sessionId) =>
+              Deferred.succeed(revokeEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseRevoke)),
+                Effect.andThen(sessions.revoke(sessionId)),
+              ),
+          }),
+          Effect.provide(
+            Layer.merge(
+              ManagedPolicy.layerTest(),
+              ServerSecretStore.layer.pipe(Layer.provideMerge(layerServerConfig())),
+            ),
+          ),
+        );
+
+        const caller = yield* serverAuth.issueSession({
+          scopes: AuthAdministrativeClientScopes,
+          label: "Caller",
+        });
+
+        const revokeFiber = yield* Effect.forkChild(serverAuth.revokeSession(caller.sessionId));
+        yield* Deferred.await(revokeEntered);
+
+        const issueFiber = yield* Effect.forkChild(
+          Effect.flip(
+            serverAuth.issuePairingCredential({ label: "Should fail" }, caller.sessionId),
+          ),
+        );
+        yield* Effect.yieldNow;
+
+        yield* Deferred.succeed(releaseRevoke, undefined);
+        expect(yield* Fiber.join(revokeFiber)).toBe(true);
+        const error = yield* Fiber.join(issueFiber);
+        expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(yield* serverAuth.listPairingLinks()).toEqual([]);
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
   },
 );

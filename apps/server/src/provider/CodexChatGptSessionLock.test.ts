@@ -73,3 +73,50 @@ it.live("releases the cross-process lease when the operation is interrupted", ()
     }),
   ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+const probeSqlite = (directory: string) =>
+  Effect.promise(async () => {
+    const { stdout } = await execFile(process.execPath, [
+      "-e",
+      `
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1]);
+    try {
+      db.exec("BEGIN EXCLUSIVE");
+      db.exec("ROLLBACK");
+      process.stdout.write("acquired");
+    } catch (error) {
+      if (String(error.errstr || error.message).toLowerCase().includes("locked")) process.stdout.write("blocked");
+      else { console.error(error); process.exitCode = 1; }
+    } finally {
+      db.close();
+    }
+  `,
+      NodePath.join(directory, "session.bin.sqlite"),
+    ]);
+    return stdout;
+  });
+
+it.live("holds an OS SQLite exclusive lock and passes assertHeld/reacquire to lock tasks", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const result = yield* withChatGptSessionLock(
+        directory,
+        "session",
+        instanceId,
+        (assertHeld, reacquire) =>
+          Effect.gen(function* () {
+            yield* assertHeld;
+            const sqliteStatus = yield* probeSqlite(directory);
+            const reacquireBeforeLoss = yield* reacquire.pipe(Effect.flip);
+            assert.strictEqual(reacquireBeforeLoss.operation, "credential-lock");
+            return sqliteStatus;
+          }),
+      );
+      assert.strictEqual(result, "blocked");
+      assert.strictEqual(yield* probeSqlite(directory), "acquired");
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
