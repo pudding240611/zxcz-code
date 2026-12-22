@@ -309,8 +309,8 @@ export interface EffectOutboxV2Shape {
     readonly reason: string;
   }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   readonly signalCancellations: (effectIds: ReadonlyArray<string>) => Effect.Effect<void>;
-  readonly awaitCancellation: (effectId: string) => Effect.Effect<void>;
-  readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
+  readonly awaitCancellation: (effectId: string, attemptCount?: number) => Effect.Effect<void>;
+  readonly clearCancellation: (effectId: string, attemptCount?: number) => Effect.Effect<void>;
   /** Resolves once the effect is neither pending nor running, or right away when it does not exist. */
   readonly awaitSettled: (effectId: string) => Effect.Effect<void, EffectOutboxError>;
   /** Resolves once the effect is no longer running (including after retry requeues it to pending). */
@@ -418,7 +418,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const available = yield* Queue.dropping<void>(64);
-    const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
+    const cancellationSignals = new Map<string, Map<number | undefined, Deferred.Deferred<void>>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
     const notRunningSignals = new Map<string, Deferred.Deferred<void>>();
     const signalNotRunning = (effectIds: ReadonlyArray<string>) =>
@@ -504,12 +504,35 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
       `;
 
-    const cancellationSignal = (effectId: string) => {
-      const existing = cancellationSignals.get(effectId);
+    const registerCancellationSignal = (effectId: string, attemptCount?: number) => {
+      let byAttempt = cancellationSignals.get(effectId);
+      if (byAttempt === undefined) {
+        byAttempt = new Map();
+        cancellationSignals.set(effectId, byAttempt);
+      }
+      const created = Deferred.makeUnsafe<void>();
+      byAttempt.set(attemptCount, created);
+      return created;
+    };
+
+    const cancellationSignal = (effectId: string, attemptCount?: number) => {
+      let byAttempt = cancellationSignals.get(effectId);
+      if (byAttempt === undefined) {
+        byAttempt = new Map();
+        cancellationSignals.set(effectId, byAttempt);
+      }
+      const existing = byAttempt.get(attemptCount);
       if (existing !== undefined) return existing;
       const created = Deferred.makeUnsafe<void>();
-      cancellationSignals.set(effectId, created);
+      byAttempt.set(attemptCount, created);
       return created;
+    };
+
+    const deleteCancellationSignal = (effectId: string, attemptCount?: number) => {
+      const byAttempt = cancellationSignals.get(effectId);
+      if (byAttempt === undefined) return;
+      byAttempt.delete(attemptCount);
+      if (byAttempt.size === 0) cancellationSignals.delete(effectId);
     };
 
     const decodeRows = (operation: string, rows: ReadonlyArray<EffectRow>) =>
@@ -684,18 +707,24 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         yield* Effect.forEach(
           effectIds,
           (effectId) => {
-            const signal = cancellationSignals.get(effectId);
-            return signal === undefined ? Effect.void : Deferred.succeed(signal, undefined);
+            const byAttempt = cancellationSignals.get(effectId);
+            if (byAttempt === undefined) return Effect.void;
+            return Effect.forEach(
+              byAttempt.values(),
+              (signal) => Deferred.succeed(signal, undefined),
+              { discard: true },
+            );
           },
           { discard: true },
         );
         yield* signalSettled(effectIds);
         if (effectIds.length > 0) yield* notifyAvailable(effectIds.length);
       }),
-      awaitCancellation: (effectId) => Deferred.await(cancellationSignal(effectId)),
-      clearCancellation: (effectId) =>
+      awaitCancellation: (effectId, attemptCount) =>
+        Deferred.await(cancellationSignal(effectId, attemptCount)),
+      clearCancellation: (effectId, attemptCount) =>
         Effect.sync(() => {
-          cancellationSignals.delete(effectId);
+          deleteCancellationSignal(effectId, attemptCount);
         }),
       awaitSettled: Effect.fn("EffectOutbox.awaitSettled")(function* (effectId) {
         // Registered before the read, so a settle right after it still resolves.
@@ -775,9 +804,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
         if (expired.length === 0) return { requeued: 0, cancelled: 0, failed: 0 };
 
-        const { cancelledIds, requeuedIds, failedIds } = yield* sql.withTransaction(
+        const { cancelledRows, requeuedRows, failedRows } = yield* sql.withTransaction(
           Effect.gen(function* () {
-            const cancelledRows = yield* sql<{ readonly effect_id: string }>`
+            const cancelledRows = yield* sql<{
+              readonly effect_id: string;
+              readonly attempt_count: number;
+            }>`
               UPDATE orchestration_v2_effect_outbox
               SET
                 status = 'cancelled',
@@ -790,9 +822,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 AND lease_expires_at IS NOT NULL
                 AND lease_expires_at <= ${nowIso}
                 AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
-              RETURNING effect_id
+              RETURNING effect_id, attempt_count
             `;
-            const requeuedRows = yield* sql<{ readonly effect_id: string }>`
+            const requeuedRows = yield* sql<{
+              readonly effect_id: string;
+              readonly attempt_count: number;
+            }>`
               UPDATE orchestration_v2_effect_outbox
               SET
                 status = 'pending',
@@ -805,9 +840,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 AND lease_expires_at IS NOT NULL
                 AND lease_expires_at <= ${nowIso}
                 AND effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)}
-              RETURNING effect_id
+              RETURNING effect_id, attempt_count
             `;
-            const failedRows = yield* sql<{ readonly effect_id: string }>`
+            const failedRows = yield* sql<{
+              readonly effect_id: string;
+              readonly attempt_count: number;
+            }>`
               UPDATE orchestration_v2_effect_outbox
               SET
                 status = 'failed',
@@ -820,41 +858,44 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 AND lease_expires_at IS NOT NULL
                 AND lease_expires_at <= ${nowIso}
                 AND effect_type NOT IN ${sql.in(KNOWN_EFFECT_TYPES)}
-              RETURNING effect_id
+              RETURNING effect_id, attempt_count
             `;
             return {
-              cancelledIds: cancelledRows.map(({ effect_id }) => effect_id),
-              requeuedIds: requeuedRows.map(({ effect_id }) => effect_id),
-              failedIds: failedRows.map(({ effect_id }) => effect_id),
+              cancelledRows,
+              requeuedRows,
+              failedRows,
             };
           }),
         );
 
-        const terminatedIds = [...cancelledIds, ...failedIds];
-        if (terminatedIds.length > 0) {
+        const terminatedRows = [...cancelledRows, ...failedRows];
+        const terminatedIds = terminatedRows.map(({ effect_id }) => effect_id);
+        const requeuedIds = requeuedRows.map(({ effect_id }) => effect_id);
+        if (terminatedRows.length > 0) {
           yield* service.signalCancellations(terminatedIds);
-          for (const effectId of terminatedIds) {
-            cancellationSignals.delete(effectId);
+          for (const row of terminatedRows) {
+            deleteCancellationSignal(row.effect_id, row.attempt_count);
+            deleteCancellationSignal(row.effect_id, undefined);
           }
         }
-        if (requeuedIds.length > 0) {
-          for (const effectId of requeuedIds) {
-            cancellationSignals.delete(effectId);
+        if (requeuedRows.length > 0) {
+          for (const row of requeuedRows) {
+            deleteCancellationSignal(row.effect_id, row.attempt_count);
           }
           yield* signalNotRunning(requeuedIds);
           yield* notifyAvailable(requeuedIds.length);
         }
-        if (cancelledIds.length > 0 || requeuedIds.length > 0 || failedIds.length > 0) {
+        if (cancelledRows.length > 0 || requeuedRows.length > 0 || failedRows.length > 0) {
           yield* Effect.logWarning("Reclaimed expired orchestration effect leases", {
-            requeued: requeuedIds.length,
-            cancelled: cancelledIds.length,
-            failed: failedIds.length,
+            requeued: requeuedRows.length,
+            cancelled: cancelledRows.length,
+            failed: failedRows.length,
           });
         }
         return {
-          requeued: requeuedIds.length,
-          cancelled: cancelledIds.length,
-          failed: failedIds.length,
+          requeued: requeuedRows.length,
+          cancelled: cancelledRows.length,
+          failed: failedRows.length,
         };
       }).pipe(
         Effect.mapError(
@@ -905,7 +946,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             if (row === undefined) return Option.none();
             const decoded = yield* Effect.result(rowToEffect(row));
             if (Result.isSuccess(decoded)) {
-              cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
+              registerCancellationSignal(row.effect_id, row.attempt_count);
               return Option.some(decoded.success);
             }
             // Left running, an unreadable row would block every later effect on its thread.
@@ -951,7 +992,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const row = rows[0];
           if (row === undefined) return Option.none();
           const effect = yield* rowToEffect(row);
-          cancellationSignals.set(effectId, Deferred.makeUnsafe<void>());
+          registerCancellationSignal(effectId, row.attempt_count);
           return Option.some(effect);
         },
         (effect, { effectId }) =>
@@ -1044,7 +1085,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       succeed: Effect.fn("EffectOutbox.succeed")(
         function* ({ effectId, workerId, attemptCount }) {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql<{
+            readonly effect_id: string;
+            readonly attempt_count: number;
+          }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'succeeded',
@@ -1057,10 +1101,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND status = 'running'
               AND lease_owner = ${workerId}
               AND ${attemptCountPredicate(attemptCount)}
-            RETURNING effect_id
+            RETURNING effect_id, attempt_count
           `;
           if (rows.length === 1) {
-            cancellationSignals.delete(effectId);
+            deleteCancellationSignal(effectId, rows[0]!.attempt_count);
             yield* signalSettled([effectId]);
             yield* notifyAvailable();
           }
@@ -1082,7 +1126,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           );
           const rows =
             request === undefined
-              ? yield* sql<{ readonly effect_id: string }>`
+              ? yield* sql<{
+                  readonly effect_id: string;
+                  readonly attempt_count: number;
+                }>`
                   UPDATE orchestration_v2_effect_outbox
                   SET
                     status = 'pending',
@@ -1095,9 +1142,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     AND status = 'running'
                     AND lease_owner = ${workerId}
                     AND ${attemptCountPredicate(attemptCount)}
-                  RETURNING effect_id
+                  RETURNING effect_id, attempt_count
                 `
-              : yield* sql<{ readonly effect_id: string }>`
+              : yield* sql<{
+                  readonly effect_id: string;
+                  readonly attempt_count: number;
+                }>`
                   UPDATE orchestration_v2_effect_outbox
                   SET
                     status = 'pending',
@@ -1111,10 +1161,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     AND status = 'running'
                     AND lease_owner = ${workerId}
                     AND ${attemptCountPredicate(attemptCount)}
-                  RETURNING effect_id
+                  RETURNING effect_id, attempt_count
                 `;
           if (rows.length === 1) {
-            cancellationSignals.delete(effectId);
+            deleteCancellationSignal(effectId, rows[0]!.attempt_count);
             yield* signalNotRunning([effectId]);
             yield* notifyAvailable();
           }
@@ -1132,7 +1182,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const now = DateTime.formatIso(yield* DateTime.now);
           const rows =
             request === undefined
-              ? yield* sql<{ readonly effect_id: string }>`
+              ? yield* sql<{
+                  readonly effect_id: string;
+                  readonly attempt_count: number;
+                }>`
                   UPDATE orchestration_v2_effect_outbox
                   SET
                     status = 'failed',
@@ -1145,9 +1198,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     AND status = 'running'
                     AND lease_owner = ${workerId}
                     AND ${attemptCountPredicate(attemptCount)}
-                  RETURNING effect_id
+                  RETURNING effect_id, attempt_count
                 `
-              : yield* sql<{ readonly effect_id: string }>`
+              : yield* sql<{
+                  readonly effect_id: string;
+                  readonly attempt_count: number;
+                }>`
                   UPDATE orchestration_v2_effect_outbox
                   SET
                     status = 'failed',
@@ -1161,10 +1217,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     AND status = 'running'
                     AND lease_owner = ${workerId}
                     AND ${attemptCountPredicate(attemptCount)}
-                  RETURNING effect_id
+                  RETURNING effect_id, attempt_count
                 `;
           if (rows.length === 1) {
-            cancellationSignals.delete(effectId);
+            deleteCancellationSignal(effectId, rows[0]!.attempt_count);
             yield* signalSettled([effectId]);
             yield* notifyAvailable();
           }

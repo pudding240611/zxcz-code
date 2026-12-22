@@ -1744,6 +1744,114 @@ it.effect(
 );
 
 it.effect(
+  "preserves a replacement claim's cancellation signal after a stale expired attempt finishes",
+  () =>
+    Effect.gen(function* () {
+      const realOutbox = yield* EffectOutbox.EffectOutboxV2;
+      const renewBlocked = yield* Ref.make(true);
+      const threadId = ThreadId.make("thread:worker-cancel-fence");
+      const effectId = "effect:worker-cancel-fence:1";
+      yield* realOutbox.enqueue([
+        {
+          id: effectId,
+          commandId: CommandId.make("cmd:worker-cancel-fence"),
+          threadId,
+          request: { type: "terminal.cleanup" },
+        },
+      ]);
+
+      const attempt1Started = yield* Deferred.make<void>();
+      const releaseAttempt1 = yield* Deferred.make<void>();
+      const attempt2Started = yield* Deferred.make<void>();
+      const attempt2Interrupted = yield* Deferred.make<void>();
+
+      const flakyOutbox: EffectOutbox.EffectOutboxV2Shape = {
+        ...realOutbox,
+        renewLease: (input) =>
+          Ref.get(renewBlocked).pipe(
+            Effect.flatMap((blocked) =>
+              blocked
+                ? Effect.fail(
+                    new EffectOutbox.EffectOutboxError({
+                      operation: "renew-lease",
+                      effectId: input.effectId,
+                      cause: new Error("temporary DB outage during renewal"),
+                    }),
+                  )
+                : realOutbox.renewLease(input),
+            ),
+          ),
+      };
+
+      const workerLayer = EffectWorker.layerWithOptions({
+        workerId: "same-worker-cancel",
+        leaseDurationMs: 1_000,
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, flakyOutbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: (effect) =>
+                  effect.attemptCount === 1
+                    ? Deferred.succeed(attempt1Started, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseAttempt1)),
+                      )
+                    : Deferred.succeed(attempt2Started, undefined).pipe(
+                        Effect.andThen(
+                          Effect.never.pipe(
+                            Effect.onInterrupt(() =>
+                              Deferred.succeed(attempt2Interrupted, undefined).pipe(Effect.asVoid),
+                            ),
+                          ),
+                        ),
+                      ),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const attempt1Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt1Started);
+
+        yield* TestClock.adjust(Duration.millis(1_000));
+        yield* Ref.set(renewBlocked, false);
+        const attempt2Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt2Started);
+
+        // Stale attempt 1 exits after attempt 2 armed its cancellation waiter.
+        yield* Deferred.succeed(releaseAttempt1, undefined);
+        const attempt1Exit = yield* Fiber.await(attempt1Fiber);
+        assert.isTrue(Exit.isFailure(attempt1Exit));
+
+        // Cancelling the unsettled effect must still interrupt attempt 2's active executor.
+        const cancelledIds = yield* realOutbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["terminal.cleanup"],
+          reason: "thread deleted",
+        });
+        assert.deepEqual(cancelledIds, [effectId]);
+        yield* realOutbox.signalCancellations(cancelledIds);
+
+        const waitInterrupted = yield* Deferred.await(attempt2Interrupted).pipe(
+          Effect.timeoutOption(Duration.millis(500)),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust(Duration.millis(500));
+        assert.isTrue(Option.isSome(yield* Fiber.join(waitInterrupted)));
+        assert.isTrue(yield* Fiber.join(attempt2Fiber));
+        assert.strictEqual(Option.getOrThrow(yield* realOutbox.get(effectId)).status, "cancelled");
+      }).pipe(Effect.provide(workerLayer));
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect(
   "does not spin an idle daemon when an expired running row has an unknown effect_type",
   () =>
     Effect.gen(function* () {

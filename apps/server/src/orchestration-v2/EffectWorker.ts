@@ -1149,7 +1149,7 @@ export const layerWithOptions = (
           const effect = claimed.value;
           // Arm cancellation before rereading durable state to close the read-to-registration race.
           const cancellation = outbox
-            .awaitCancellation(effect.id)
+            .awaitCancellation(effect.id, effect.attemptCount)
             .pipe(Effect.as("cancelled" as const));
           const cancelledBeforeExecution = yield* Effect.gen(function* () {
             const claimedAt = DateTime.toEpochMillis(yield* DateTime.now);
@@ -1166,7 +1166,7 @@ export const layerWithOptions = (
             );
             // Recheck durable cancellation after registering the Deferred; cancellation may have committed after claim.
             if (yield* wasCancelled(effect.id)) {
-              yield* outbox.clearCancellation(effect.id);
+              yield* outbox.clearCancellation(effect.id, effect.attemptCount);
               return true;
             }
             return false;
@@ -1212,7 +1212,7 @@ export const layerWithOptions = (
               leaseDurationMs,
               run: Effect.raceFirst(execution, cancellation),
             }),
-          ).pipe(Effect.ensuring(outbox.clearCancellation(effect.id)));
+          ).pipe(Effect.ensuring(outbox.clearCancellation(effect.id, effect.attemptCount)));
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
           }
