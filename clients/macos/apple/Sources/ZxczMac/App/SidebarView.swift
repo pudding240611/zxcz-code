@@ -933,9 +933,14 @@ private struct ThreadSidebarRowView: View {
         return Self.formatRelativeTime(raw)
     }
 
+    private var hasUnconfirmedRemoteStop: Bool {
+        thread.remoteStopStatus?.state == "remote_state_unknown"
+    }
+
     private var hasMetadataRow: Bool {
         thread.isLiveRun
             || thread.pendingRequestId != nil
+            || hasUnconfirmedRemoteStop
             || (thread.branch?.isEmpty == false)
             || (activeModelLabel?.isEmpty == false)
     }
@@ -971,7 +976,14 @@ private struct ThreadSidebarRowView: View {
 
                 if hasMetadataRow {
                     HStack(spacing: 5) {
-                        if thread.pendingRequestId != nil {
+                        if hasUnconfirmedRemoteStop {
+                            Text("Stop unconfirmed")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
+                                .background(Color.orange.opacity(0.16), in: Capsule())
+                        } else if thread.pendingRequestId != nil {
                             let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
                             Text(isInput ? "Input" : "Approval")
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -1011,7 +1023,11 @@ private struct ThreadSidebarRowView: View {
 
     @ViewBuilder
     private var leadingBadge: some View {
-        if thread.isLiveRun {
+        if hasUnconfirmedRemoteStop {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+        } else if thread.isLiveRun {
             LiveRunningPulseDot(color: doneGreen)
         } else if thread.pendingRequestId != nil {
             LiveRunningPulseDot(color: AppTheme.foxAccent)

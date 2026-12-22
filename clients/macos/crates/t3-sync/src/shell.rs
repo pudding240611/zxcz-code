@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use t3_wire::{ProjectShell, ShellSnapshot, ShellStreamItem, ThreadShell};
+use t3_wire::{ProjectShell, RemoteStopStatus, ShellSnapshot, ShellStreamItem, ThreadShell};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncStatus {
@@ -72,6 +72,8 @@ pub struct SidebarThreadRow {
     pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub remote_stop_status: Option<RemoteStopStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +516,7 @@ impl ShellStore {
                 worktree_path: t.worktree_path.clone(),
                 visible_item_count: t.visible_item_count,
                 updated_at: t.updated_at.clone(),
+                remote_stop_status: t.remote_stop_status.clone(),
             });
         }
 
@@ -687,6 +690,7 @@ mod tests {
             last_visited_at: None,
             deleted_at: None,
             last_error: None,
+            remote_stop_status: None,
             tags: Vec::new(),
             extra: BTreeMap::new(),
         }

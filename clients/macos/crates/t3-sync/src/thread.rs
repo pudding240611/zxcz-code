@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use t3_wire::{DomainEvent, ProjectedTurnItem, ThreadHistoryPage, ThreadProjection, ThreadStreamItem};
+use t3_wire::{
+    DomainEvent, ProjectedTurnItem, RemoteStopStatus, ThreadHistoryPage, ThreadProjection,
+    ThreadStreamItem,
+};
 
 use crate::shell::SyncStatus;
 use crate::telemetry::{TurnTelemetry, derive_turn_telemetry};
@@ -133,6 +136,8 @@ pub struct ThreadMetadata {
     pub subagents: Vec<SubagentSummary>,
     #[serde(default)]
     pub queued_runs: Vec<QueuedRunSummary>,
+    #[serde(default)]
+    pub remote_stop_status: Option<RemoteStopStatus>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -210,6 +215,8 @@ pub struct ThreadDetailViewModel {
     pub subagents: Vec<SubagentSummary>,
     #[serde(default)]
     pub queued_runs: Vec<QueuedRunSummary>,
+    #[serde(default)]
+    pub remote_stop_status: Option<RemoteStopStatus>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -234,6 +241,7 @@ impl ThreadDetailViewModel {
             pending_requests: self.pending_requests.clone(),
             subagents: self.subagents.clone(),
             queued_runs: self.queued_runs.clone(),
+            remote_stop_status: self.remote_stop_status.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -263,6 +271,7 @@ impl ThreadDetailViewModel {
             self.pending_requests = meta.pending_requests.clone();
             self.subagents = meta.subagents.clone();
             self.queued_runs = meta.queued_runs.clone();
+            self.remote_stop_status = meta.remote_stop_status.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
         }
@@ -1199,6 +1208,7 @@ impl ThreadStore {
                 pending_requests: Vec::new(),
                 subagents: Vec::new(),
                 queued_runs: Vec::new(),
+                remote_stop_status: None,
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
             };
@@ -1377,6 +1387,11 @@ impl ThreadStore {
             .collect();
 
         let queued_runs = extract_user_queued_runs(proj);
+        let remote_stop_status = proj
+            .thread
+            .get("remoteStopStatus")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<RemoteStopStatus>(v.clone()).ok());
 
         ThreadMetadata {
             title,
@@ -1396,6 +1411,7 @@ impl ThreadStore {
             pending_requests,
             subagents,
             queued_runs,
+            remote_stop_status,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -1436,6 +1452,7 @@ impl ThreadStore {
             pending_requests: meta.pending_requests,
             subagents: meta.subagents,
             queued_runs: meta.queued_runs,
+            remote_stop_status: meta.remote_stop_status,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -2687,6 +2704,12 @@ fn apply_domain_event_tracked(
             }
             true
         }
+        "thread.remote-stop-updated" => {
+            if let Some(thread_obj) = projection.thread.as_object_mut() {
+                thread_obj.insert("remoteStopStatus".to_string(), take_payload(event));
+            }
+            true
+        }
         "run.created" | "run.updated" => {
             let mut run = take_payload(event);
             let run_id = str_field(&run, "id").unwrap_or("").to_string();
@@ -3663,6 +3686,82 @@ mod tests {
         );
         assert_eq!(proj.updated_at, "2026-12-09T00:00:00Z");
         assert_eq!(proj.thread["lastVisitedAt"], "2026-12-09T01:00:00Z");
+    }
+
+    #[test]
+    fn applies_remote_stop_updated_event_and_projects_metadata() {
+        let mut store = ThreadStore::new("t1");
+        let snapshot_raw = serde_json::value::RawValue::from_string(
+            serde_json::to_string(&empty_projection("t1")).unwrap(),
+        )
+        .unwrap();
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: snapshot_raw,
+                has_more_history: false,
+                history_cursor: None,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        assert!(store.view_model().remote_stop_status.is_none());
+
+        let delta = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event: DomainEvent {
+                    event_type: "thread.remote-stop-updated".to_string(),
+                    thread_id: "t1".to_string(),
+                    occurred_at: "2026-12-21T10:00:00Z".to_string(),
+                    payload: json!({
+                        "state": "remote_state_unknown",
+                        "needsAttention": true,
+                        "runId": "run-42",
+                        "writerLockHolderThreadId": "t-holder",
+                        "detail": "Runner unreachable after stop_job.",
+                        "updatedAt": "2026-12-21T10:00:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(delta.changed);
+        let vm = store.view_model();
+        let status = vm.remote_stop_status.expect("remote_stop_status");
+        assert_eq!(status.state, "remote_state_unknown");
+        assert_eq!(status.needs_attention, Some(true));
+        assert_eq!(status.run_id.as_deref(), Some("run-42"));
+        assert_eq!(
+            status.writer_lock_holder_thread_id.as_deref(),
+            Some("t-holder")
+        );
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("Runner unreachable after stop_job.")
+        );
+
+        let cleared = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 3,
+                event: DomainEvent {
+                    event_type: "thread.remote-stop-updated".to_string(),
+                    thread_id: "t1".to_string(),
+                    occurred_at: "2026-12-21T10:01:00Z".to_string(),
+                    payload: json!({
+                        "state": "remote_terminal_confirmed",
+                        "needsAttention": false,
+                        "runId": "run-42",
+                        "writerLockHolderThreadId": null,
+                        "detail": null,
+                        "updatedAt": "2026-12-21T10:01:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(cleared.changed);
+        let vm2 = store.view_model();
+        let status2 = vm2.remote_stop_status.expect("confirmed status");
+        assert_eq!(status2.state, "remote_terminal_confirmed");
+        assert_eq!(status2.needs_attention, Some(false));
     }
 
     #[test]
