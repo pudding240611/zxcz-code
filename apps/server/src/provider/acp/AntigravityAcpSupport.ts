@@ -8,6 +8,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -57,6 +58,8 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   readonly clientCapabilities?: AcpSessionRuntime.AcpSessionRuntimeOptions["clientCapabilities"];
   /** Conversational sessions only; helpers and probes leave the system prompt untouched. */
   readonly sessionSystemPromptAppend?: string;
+  /** Client MCP servers whose tools the model sees directly instead of via `call_mcp_tool`. */
+  readonly eagerMcpServers?: ReadonlyArray<string>;
   readonly authMethod?: AntigravityAuthMethod;
 }
 
@@ -77,6 +80,8 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
 export const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
 // `agy acp` 1.5.0 steers a running turn with the next prompt; the 1.4 harness queues it.
 const PROMPT_STEERING_RELEASE = [1, 5, 0] as const;
+// `agy` 1.5.26 lazy-loads client MCP servers via `call_mcp_tool` unless `_meta` names them eager.
+const EAGER_MCP_SERVERS_RELEASE = [1, 5, 26] as const;
 
 export const antigravitySteersWithPrompt = (
   initializeResult: EffectAcpSchema.InitializeResponse,
@@ -105,11 +110,32 @@ export const antigravityAppendsSystemPrompt = (
 export function antigravitySessionMeta(
   initializeResult: EffectAcpSchema.InitializeResponse,
   systemPromptAppend?: string,
+  eagerMcpServers: ReadonlyArray<string> = [],
 ): EffectAcpSchema.NewSessionRequest["_meta"] | undefined {
-  return systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
-    ? { antigravity: { systemPrompt: { append: systemPromptAppend } } }
-    : undefined;
+  const version = parseAntigravityVersion(initializeResult.agentInfo?.version);
+  const antigravity = {
+    ...(systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
+      ? { systemPrompt: { append: systemPromptAppend } }
+      : {}),
+    ...(eagerMcpServers.length > 0 &&
+    version !== undefined &&
+    compareVersions(version, EAGER_MCP_SERVERS_RELEASE) >= 0
+      ? { eagerMcpServers: [...eagerMcpServers] }
+      : {}),
+  };
+  return Object.keys(antigravity).length > 0 ? { antigravity } : undefined;
 }
+
+// agy 1.5.29 dropped `oauth-business`; its Google sign-in now offers Gemini Enterprise itself.
+export const antigravityAuthMethodId = (
+  authMethod: AntigravityAuthMethod,
+  initializeResult: EffectAcpSchema.InitializeResponse,
+) =>
+  authMethod === "oauth-business" &&
+  initializeResult.authMethods !== undefined &&
+  !initializeResult.authMethods.some((method) => method.id === authMethod)
+    ? "oauth-personal"
+    : authMethod;
 
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
   input: AntigravityAcpRuntimeInput,
@@ -121,13 +147,18 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   const context = yield* Layer.build(
     AcpSessionRuntime.layer({
       ...input,
-      authMethodId: input.authMethod ?? "oauth-personal",
+      authMethodId: (initializeResult) =>
+        antigravityAuthMethodId(input.authMethod ?? "oauth-personal", initializeResult),
       authenticateEagerly: true,
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
       clientInfo: { name: "antigravity-cli", title: "Antigravity", version: "0.0.0" },
       sessionMeta: (initializeResult) =>
-        antigravitySessionMeta(initializeResult, input.sessionSystemPromptAppend),
+        antigravitySessionMeta(
+          initializeResult,
+          input.sessionSystemPromptAppend,
+          input.eagerMcpServers,
+        ),
       clientCapabilities: {
         ...input.clientCapabilities,
         // Advertising writes swaps the agent's diff edits for whole-file client_edit_file.
@@ -605,6 +636,26 @@ const decodeAntigravityMcpConfig = Schema.decodeEffect(
 const isSafeMcpServerSegment = (name: string) =>
   name.length > 0 && name !== "." && name !== ".." && !name.includes("/") && !name.includes("\\");
 
+const PROFILE_MCP_EARLY_POLL_DELAYS: ReadonlyArray<Duration.Duration> = [
+  Duration.millis(25),
+  Duration.millis(50),
+  Duration.millis(75),
+  Duration.millis(100),
+  Duration.millis(125),
+  Duration.millis(125),
+];
+const PROFILE_MCP_STEADY_POLL_DELAY = Duration.millis(250);
+
+// Poll shortly after session setup so fast servers do not sit through a full steady tick,
+// while staying aligned to 250ms/500ms boundaries before settling to the 250ms cadence.
+export const antigravityProfileMcpPollSchedule = Schedule.spaced(
+  PROFILE_MCP_STEADY_POLL_DELAY,
+).pipe(
+  Schedule.modifyDelay(({ attempt, duration }) =>
+    Effect.succeed(PROFILE_MCP_EARLY_POLL_DELAYS[attempt - 1] ?? duration),
+  ),
+);
+
 /**
  * agy loads `config/mcp_config.json` servers after the session starts, so a prompt sent right away
  * misses their tools, and delegated tasks start a new agy process every turn. agy rewrites
@@ -629,7 +680,7 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
       );
     yield* Effect.forEach(names, loaded).pipe(
       Effect.repeat({
-        schedule: Schedule.spaced("100 millis"),
+        schedule: antigravityProfileMcpPollSchedule,
         while: (ready) => !ready.every(Boolean),
       }),
       Effect.timeoutOption("5 seconds"),

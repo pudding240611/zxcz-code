@@ -104,6 +104,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
         HOME: cwd,
         USERPROFILE: cwd,
         TMPDIR: path.join(cwd, "tmp"),
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
       });
       expect(command.options.env?.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
       expect(command.options.env?.Gemini_home).toBeUndefined();
