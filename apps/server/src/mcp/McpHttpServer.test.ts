@@ -1790,38 +1790,27 @@ it.effect(
       Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-remote-orch-test-" })),
       Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
-    const registerTestTools = Layer.effectDiscard(
-      Effect.gen(function* () {
-        const server = yield* McpServer.McpServer;
-        yield* server.addTool({
-          tool: new McpSchema.Tool({
-            name: "orchestrator_capabilities",
-            description: "List remote-compatible orchestration capabilities.",
-            inputSchema: { type: "object", properties: {} },
-          }),
-          annotations: Context.empty(),
-          handle: () =>
-            Effect.succeed(
-              new McpSchema.CallToolResult({
-                content: [{ type: "text", text: "capabilities-ok" }],
-                structuredContent: { remote: true },
-              }),
-            ),
-        });
-        yield* server.addTool({
-          tool: new McpSchema.Tool({
-            name: "environment_links",
-            description: "Must stay hidden from remote threads.",
-            inputSchema: { type: "object", properties: {} },
-          }),
-          annotations: Context.empty(),
-          handle: () =>
-            Effect.succeed(
-              new McpSchema.CallToolResult({
-                content: [{ type: "text", text: "should-not-run" }],
-              }),
-            ),
-        });
+    const RemoteTestToolkit = Toolkit.make(
+      Tool.make("orchestrator_capabilities", {
+        description: "List remote-compatible orchestration capabilities.",
+        parameters: Schema.Struct({}),
+        success: Schema.Struct({ remote: Schema.Boolean }),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+      }),
+      Tool.make("environment_links", {
+        description: "Must stay hidden from remote threads.",
+        parameters: Schema.Struct({}),
+        success: Schema.Struct({ ok: Schema.Boolean }),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+      }),
+    );
+    const registerTestTools = McpHttpServer.toolkitRegistration(
+      RemoteTestToolkit,
+      McpToolAccess.toLayer(RemoteTestToolkit, {
+        orchestrator_capabilities: McpToolAccess.reads(() => Effect.succeed({ remote: true })),
+        environment_links: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
       }),
     );
     return Effect.scoped(
@@ -1904,7 +1893,6 @@ it.effect(
           jsonrpc: "2.0",
           id: 2,
           result: {
-            content: [{ type: "text", text: "capabilities-ok" }],
             structuredContent: { remote: true },
           },
         });
