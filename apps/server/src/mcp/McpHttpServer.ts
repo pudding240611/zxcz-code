@@ -395,8 +395,9 @@ interface McpServerRef {
   current: McpServer.McpServer["Service"] | undefined;
 }
 
-const makeMcpAuthMiddleware = (serverRef: McpServerRef) =>
-  Effect.gen(function* () {
+const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
+  serverRef: McpServerRef,
+) {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -726,7 +727,7 @@ const makeMcpAuthMiddleware = (serverRef: McpServerRef) =>
               Effect.result,
             );
           if (outcome._tag === "Success") {
-            const callResult = outcome.value;
+            const callResult = outcome.success;
             return HttpServerResponse.jsonUnsafe(
               {
                 jsonrpc: "2.0",
@@ -863,7 +864,7 @@ const makeMcpAuthMiddleware = (serverRef: McpServerRef) =>
       ),
     );
   }) satisfies McpAuthMiddleware;
-}).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
+});
 
 const makeMcpAuthMiddlewareLayer = (serverRef: McpServerRef) =>
   HttpRouter.middleware<{

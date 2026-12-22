@@ -108,13 +108,13 @@ const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]
 const execute = new Set(["run_shell", "run_process"]);
 const jobControl = new Set(["observe_jobs", "stop_job"]);
 
-export const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [
+const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [
   ...read,
   ...edit,
   ...execute,
   ...jobControl,
 ];
-export const REMOTE_ORCHESTRATION_TOOL_NAMES: ReadonlyArray<string> = [
+const REMOTE_ORCHESTRATION_TOOL_NAMES: ReadonlyArray<string> = [
   "orchestrator_capabilities",
   "delegate_task",
   "task_status",

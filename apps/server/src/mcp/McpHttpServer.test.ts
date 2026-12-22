@@ -1799,6 +1799,7 @@ it.effect(
             description: "List remote-compatible orchestration capabilities.",
             inputSchema: { type: "object", properties: {} },
           }),
+          annotations: Context.empty(),
           handle: () =>
             Effect.succeed(
               new McpSchema.CallToolResult({
@@ -1813,6 +1814,7 @@ it.effect(
             description: "Must stay hidden from remote threads.",
             inputSchema: { type: "object", properties: {} },
           }),
+          annotations: Context.empty(),
           handle: () =>
             Effect.succeed(
               new McpSchema.CallToolResult({
@@ -1871,7 +1873,7 @@ it.effect(
           providerInstanceId: ProviderInstanceId.make("antigravity"),
           remoteWorkspace: true,
         });
-        expect(issued.config.capabilities.has("orchestration")).toBe(true);
+        expect(issued.config.capabilities?.has("orchestration")).toBe(true);
         const rpc = (body: Record<string, unknown>) =>
           httpClient.post("/mcp", {
             headers: { authorization: issued.config.authorizationHeader },
