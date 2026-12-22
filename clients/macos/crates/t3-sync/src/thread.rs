@@ -1239,12 +1239,25 @@ impl ThreadStore {
                     .map(ToString::to_string)
             });
 
-        let active_run = proj.runs.iter().rev().find(|r| {
-            matches!(
-                str_field(r, "status"),
-                Some("preparing" | "queued" | "starting" | "running" | "waiting")
-            )
-        });
+        let active_run = proj
+            .runs
+            .iter()
+            .rev()
+            .find(|r| matches!(str_field(r, "status"), Some("running")))
+            .or_else(|| {
+                proj.runs.iter().rev().find(|r| {
+                    matches!(
+                        str_field(r, "status"),
+                        Some("starting" | "preparing" | "waiting")
+                    )
+                })
+            })
+            .or_else(|| {
+                proj.runs
+                    .iter()
+                    .rev()
+                    .find(|r| matches!(str_field(r, "status"), Some("queued")))
+            });
         let active_run_id = active_run
             .and_then(|r| str_field(r, "id"))
             .map(ToString::to_string);
@@ -4733,6 +4746,8 @@ mod tests {
             })
             .unwrap();
         let vm = store.take_snapshot_view();
+        assert_eq!(vm.active_run_id.as_deref(), Some("r-active"));
+        assert_eq!(vm.active_run_status.as_deref(), Some("running"));
         assert_eq!(vm.queued_runs.len(), 2);
         assert_eq!(vm.queued_runs[0].run_id, "r-q1");
         assert_eq!(vm.queued_runs[0].text, "first queued");
@@ -4741,6 +4756,36 @@ mod tests {
         assert_eq!(vm.queued_runs[1].run_id, "r-q2");
         assert!(vm.queued_runs[1].fresh_context);
         assert!(!vm.queued_runs[1].editable);
+    }
+
+    #[test]
+    fn active_run_falls_back_to_queued_only_when_no_running_run_exists() {
+        let mut store = ThreadStore::new("t-q-only");
+        let proj = json!({
+            "thread": { "id": "t-q-only", "title": "Queued Only" },
+            "runs": [
+                { "id": "r-8", "status": "completed", "userMessageId": "m-8", "ordinal": 8 },
+                { "id": "r-9", "status": "queued", "userMessageId": "m-9", "ordinal": 9, "queueHeld": true }
+            ],
+            "messages": [
+                { "id": "m-8", "role": "user", "text": "done" },
+                { "id": "m-9", "role": "user", "text": "held queued" }
+            ],
+            "visibleTurnItems": [],
+            "updatedAt": "2026-12-22T07:38:11Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(proj.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        let vm = store.take_snapshot_view();
+        assert_eq!(vm.active_run_id.as_deref(), Some("r-9"));
+        assert_eq!(vm.active_run_status.as_deref(), Some("queued"));
     }
 
     #[test]

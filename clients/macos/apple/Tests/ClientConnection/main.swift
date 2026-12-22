@@ -1416,9 +1416,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
               pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil, latestMessagePreview: nil,
               branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil)
     }
-    func detail(_ id: String, visit: UInt64, runId: String?) -> FfiThreadDetailViewModel {
+    func detail(_ id: String, visit: UInt64, runId: String?, runStatus: String? = nil) -> FfiThreadDetailViewModel {
         .init(visitId: visit, threadId: id, title: id, status: .live, sequence: 1,
-              activeRunId: runId, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
+              activeRunId: runId, activeRunStatus: runStatus ?? (runId == nil ? nil : "running"), providerInstanceId: nil, modelLabel: nil, modelSelection: nil, runtimeMode: nil, interactionMode: nil,
               branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
               rows: [], pendingRequests: [], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     }
@@ -1455,6 +1455,16 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(core.sentMessages.count == 1)
     precondition(core.sentMessages[0].text == "steer me" && core.sentMessages[0].steerRunId == "run-steer")
     precondition(core.draftSavesOnMain == 0 && core.prepareMessagesOnMain == 0)
+
+    // 1b. A queued (non-running) active run must never be targeted by steer_active.
+    observer.onThreadUpdated(view: detail("t2", visit: store.selectedVisitId!, runId: "run-queued-9", runStatus: "queued"))
+    await drainObserver()
+    precondition(store.activeThread?.activeRunId == "run-queued-9")
+    precondition(store.activeThread?.steerableRunId == nil)
+    store.editDraft("follow up while queued", on: v2)
+    await store.sendCurrentMessage(on: v2)?.value
+    precondition(core.sentMessages.count == 2)
+    precondition(core.sentMessages[1].text == "follow up while queued" && core.sentMessages[1].steerRunId == nil)
 
     // 2. Keep submission locked during !cleared recovery load so edits cannot be discarded.
     await store.selectThread("t1")?.value
