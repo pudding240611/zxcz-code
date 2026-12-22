@@ -251,9 +251,15 @@ final class ClientStore {
     var isActiveThreadModelSwitchPending: Bool {
         composer.visit.map { pendingModelSwitches[$0.origin] != nil } ?? false
     }
+    struct LoadedCheckpointDiff: Sendable {
+        let parsed: FfiParsedDiff
+        let notice: DiffNoticeMetadata
+    }
+
     private var secondaryVisitId: UInt64?
-    private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
-    var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value }
+    private var secondaryDiffState = ThreadDiffState<LoadedCheckpointDiff>()
+    var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value?.parsed }
+    var secondaryDiffNotice: DiffNoticeMetadata { secondaryDiffState.value?.notice ?? .none }
     var isLoadingSecondaryDiff: Bool { secondaryDiffState.isLoading }
 
     var showPairingSheet = false {
@@ -277,8 +283,9 @@ final class ClientStore {
     var controlCenterTab: ControlCenterTab = .quota
     var mainDestination: MainDestination = .chat
 
-    private var diff = ThreadDiffState<FfiParsedDiff>()
-    var activeDiff: FfiParsedDiff? { diff.value }
+    private var diff = ThreadDiffState<LoadedCheckpointDiff>()
+    var activeDiff: FfiParsedDiff? { diff.value?.parsed }
+    var activeDiffNotice: DiffNoticeMetadata { diff.value?.notice ?? .none }
     var isLoadingDiff: Bool { diff.isLoading }
 
     var proposals: [FfiOptimizationProposal] = []
@@ -305,6 +312,7 @@ final class ClientStore {
     var errorBanner: String?
     var diffError: String?
     var secondaryDiffError: String?
+    private(set) var retryingRemoteStopThreadIds: Set<String> = []
     private(set) var serverSettingsCache = ServerSettingsCache()
     var serverSettingsJson: String? { serverSettingsCache.rawJson }
     var decodedServerSettings: DecodedServerSettings { serverSettingsCache.decoded }
@@ -615,6 +623,7 @@ final class ClientStore {
         errorBanner = nil
         diffError = nil
         secondaryDiffError = nil
+        retryingRemoteStopThreadIds.removeAll()
         if serverSettingsCache.rawJson != nil || serverSettingsCache.decoded != .empty {
             serverSettingsCache.clear()
         }
@@ -1220,15 +1229,72 @@ final class ClientStore {
         showDiffInspector = true
     }
 
-    func refreshActiveDiff() {
+    nonisolated static func loadCheckpointOrPreviewDiff(
+        core: T3ClientCore,
+        environmentId: String,
+        threadId: String,
+        workspaceRoot: String?,
+        ignoreWhitespace: Bool = false
+    ) throws -> LoadedCheckpointDiff? {
+        do {
+            let parsed: FfiParsedDiff?
+            if ignoreWhitespace {
+                parsed = try core.getFullThreadDiffWithOptions(
+                    environmentId: environmentId,
+                    threadId: threadId,
+                    ignoreWhitespace: true
+                )
+            } else {
+                parsed = try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+            }
+            guard let parsed else { return nil }
+            return LoadedCheckpointDiff(
+                parsed: parsed,
+                notice: DiffNoticeMetadata(
+                    truncated: parsed.truncated,
+                    incomplete: false,
+                    fallbackPreviewTitle: nil
+                )
+            )
+        } catch {
+            let trimmedRoot = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmedRoot.isEmpty,
+                  CheckpointDiffFallback.isEligible(errorMessage: error.localizedDescription) else {
+                throw error
+            }
+            let preview = try core.getDiffPreview(
+                environmentId: environmentId,
+                cwd: trimmedRoot,
+                sourceKind: "working-tree",
+                ignoreWhitespace: ignoreWhitespace
+            )
+            return LoadedCheckpointDiff(
+                parsed: preview.parsed,
+                notice: DiffNoticeMetadata(
+                    truncated: preview.truncated || preview.parsed.truncated,
+                    incomplete: preview.incomplete,
+                    fallbackPreviewTitle: preview.title
+                )
+            )
+        }
+    }
+
+    @discardableResult
+    func refreshActiveDiff() -> Task<Void, Never>? {
         diffError = nil
         guard let threadId = actionableSelectedThreadId, let environmentId = activeProfile?.environmentId else {
             diff.reset()
-            return
+            return nil
         }
+        let workspaceRoot = self.workspaceRoot(for: threadId)
         let request = diff.begin()
-        perform(on: connectionGeneration, { [core] in
-            try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+        return perform(on: connectionGeneration, { [core] in
+            try Self.loadCheckpointOrPreviewDiff(
+                core: core,
+                environmentId: environmentId,
+                threadId: threadId,
+                workspaceRoot: workspaceRoot
+            )
         }) { result in
             if let message = self.diff.finish(request, result) {
                 self.diffError = Self.friendlyDiffError(message)
@@ -1236,13 +1302,20 @@ final class ClientStore {
         }
     }
 
-    func refreshSecondaryDiff() {
+    @discardableResult
+    func refreshSecondaryDiff() -> Task<Void, Never>? {
         secondaryDiffError = nil
         guard canActInSecondary, let visit = secondaryComposer.visit,
-              secondaryThread?.threadId == visit.origin.thread, secondaryThread?.status == .live else { return }
+              secondaryThread?.threadId == visit.origin.thread, secondaryThread?.status == .live else { return nil }
+        let workspaceRoot = self.workspaceRoot(for: visit.origin.thread)
         let request = secondaryDiffState.begin()
-        perform(on: connectionGeneration, { [core] in
-            try core.getFullThreadDiff(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+        return perform(on: connectionGeneration, { [core] in
+            try Self.loadCheckpointOrPreviewDiff(
+                core: core,
+                environmentId: visit.origin.environment,
+                threadId: visit.origin.thread,
+                workspaceRoot: workspaceRoot
+            )
         }) { result in
             if let message = self.secondaryDiffState.finish(request, result) {
                 self.secondaryDiffError = Self.friendlyDiffError(message)
@@ -2053,20 +2126,107 @@ final class ClientStore {
         }
     }
 
-    func interruptActiveRun() {
+    @discardableResult
+    func interruptActiveRun() -> Task<Void, Never>? {
         guard let threadId = actionableSelectedThreadId,
               activeThread?.threadId == threadId,
-              let runId = activeThread?.activeRunId else { return }
-        edit(threadId, .interrupt(runId: runId))
+              let runId = activeThread?.activeRunId else { return nil }
+        return edit(threadId, .interrupt(runId: runId))
     }
 
-    func interruptSecondaryRun(on visit: ComposerDraftState.Visit?, runId: String) {
+    @discardableResult
+    func interruptSecondaryRun(on visit: ComposerDraftState.Visit?, runId: String) -> Task<Void, Never>? {
         guard let visit, secondaryComposer.visit == visit, canActInSecondary,
               let thread = secondaryThread, thread.status == .live,
-              thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return }
-        dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
+              thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return nil }
+        return dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: visit.origin.thread, edit: .interrupt(runId: runId))
         }
+    }
+
+    func isRetryingRemoteStop(threadId: String) -> Bool {
+        retryingRemoteStopThreadIds.contains(threadId)
+    }
+
+    func unconfirmedRemoteStopPresentation(
+        for threadId: String,
+        detail: FfiThreadDetailViewModel?
+    ) -> UnconfirmedRemoteStopPresentation? {
+        let shellRow = sidebar.threads.first(where: { $0.id == threadId })
+        let detailLoaded = detail?.threadId == threadId && detail?.status != .empty
+        let detailInfo = detailLoaded ? detail?.remoteStopStatus.map(Self.remoteStopInfo) : nil
+        let shellInfo = shellRow?.remoteStopStatus.map(Self.remoteStopInfo)
+        let resolved = RemoteStopPresentation.resolveStatus(
+            detailLoaded: detailLoaded,
+            detailStatus: detailInfo,
+            shellStatus: shellInfo
+        )
+        let holderId = resolved?.writerLockHolderThreadId
+        let holderTitle = holderId.flatMap { id in
+            sidebar.threads.first(where: { $0.id == id })?.title
+        }
+        return RemoteStopPresentation.presentUnconfirmedRemoteStop(
+            threadId: threadId,
+            status: resolved,
+            writerLockHolderTitle: holderTitle
+        )
+    }
+
+    func forceStopThread(threadId: String, runId: String?, secondary: Bool = false) {
+        guard isLiveConnection,
+              let environment = activeProfile?.environmentId,
+              !retryingRemoteStopThreadIds.contains(threadId) else { return }
+        let generation = connectionGeneration
+        retryingRemoteStopThreadIds.insert(threadId)
+        let core = self.core
+        let origin = ComposerDraftState.Origin(environment: environment, thread: threadId)
+        Task { [weak self] in
+            let result: Result<FfiForceStopThreadResult, Error> = await Task.detached {
+                do {
+                    return .success(
+                        try core.forceStopThread(
+                            environmentId: environment,
+                            threadId: threadId,
+                            runId: runId
+                        )
+                    )
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.retryingRemoteStopThreadIds.remove(threadId)
+            guard self.connectionGeneration == generation else { return }
+            switch result {
+            case .success(let outcome):
+                let remoteInfo = outcome.remoteStop.map(Self.remoteStopInfo)
+                let holderId = remoteInfo?.writerLockHolderThreadId
+                let holderTitle = holderId.flatMap { id in
+                    id == threadId ? nil : self.sidebar.threads.first(where: { $0.id == id })?.title
+                }
+                if let notice = RemoteStopPresentation.presentForceStopOutcome(
+                    threadId: threadId,
+                    outcome: outcome.outcome,
+                    sharedWithThreadIds: outcome.sharedWithThreadIds,
+                    remoteStop: remoteInfo,
+                    writerLockHolderTitle: holderTitle
+                ) {
+                    self.reportThreadError(notice.bannerMessage, for: origin, secondary: secondary)
+                }
+            case .failure(let error):
+                self.reportThreadError(Self.friendlyError(error), for: origin, secondary: secondary)
+            }
+        }
+    }
+
+    private static func remoteStopInfo(_ status: FfiRemoteStopStatus) -> RemoteStopStatusInfo {
+        RemoteStopStatusInfo(
+            state: status.state,
+            needsAttention: status.needsAttention,
+            runId: status.runId,
+            writerLockHolderThreadId: status.writerLockHolderThreadId,
+            detail: status.detail
+        )
     }
 
     @discardableResult
@@ -2485,6 +2645,7 @@ final class ClientStore {
             || previous.pendingRequests != next.pendingRequests
             || previous.subagents != next.subagents
             || previous.queuedRuns != next.queuedRuns
+            || previous.remoteStopStatus != next.remoteStopStatus
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2507,6 +2668,7 @@ final class ClientStore {
         thread.pendingRequests = meta.pendingRequests
         thread.subagents = meta.subagents
         thread.queuedRuns = meta.queuedRuns
+        thread.remoteStopStatus = meta.remoteStopStatus
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }

@@ -34,6 +34,7 @@ struct DiffInspectorView: View {
                 workspaceRoot: store.workspaceRoot(for: store.selectedThreadId),
                 initialBranch: store.threadBranch(for: store.selectedThreadId),
                 checkpointDiff: store.activeDiff,
+                checkpointNotice: store.activeDiffNotice,
                 isLoadingCheckpoint: store.isLoadingDiff,
                 canRefresh: store.actionableSelectedThreadId != nil,
                 checkpointErrorMessage: store.diffError,
@@ -63,6 +64,7 @@ struct InlineThreadChanges: View {
     let workspaceRoot: String?
     let initialBranch: String?
     let checkpointDiff: FfiParsedDiff?
+    var checkpointNotice: DiffNoticeMetadata = .none
     let isLoadingCheckpoint: Bool
     let canRefresh: Bool
     let checkpointErrorMessage: String?
@@ -75,6 +77,7 @@ struct InlineThreadChanges: View {
     @State private var didApplyInitialScope = false
     @State private var checkpointTurns: [FfiCheckpointTurn] = []
     @State private var scopedTurnDiff: FfiParsedDiff?
+    @State private var scopedTurnNotice: DiffNoticeMetadata = .none
     @State private var isLoadingTurnDiff = false
     @State private var turnDiffError: String?
     @State private var turnDiffTask: Task<Void, Never>?
@@ -122,6 +125,29 @@ struct InlineThreadChanges: View {
         return isLoadingCheckpoint
     }
 
+    private var activeNotice: DiffNoticeMetadata {
+        if scope.isLiveGit {
+            guard let live = controller.liveDiff else { return .none }
+            return DiffNoticeMetadata(
+                truncated: live.truncated || live.parsed.truncated,
+                incomplete: live.incomplete,
+                fallbackPreviewTitle: nil
+            )
+        }
+        if usesCustomCheckpointFetch {
+            return DiffNoticeMetadata(
+                truncated: scopedTurnNotice.truncated || (scopedTurnDiff?.truncated == true),
+                incomplete: scopedTurnNotice.incomplete,
+                fallbackPreviewTitle: scopedTurnNotice.fallbackPreviewTitle
+            )
+        }
+        return DiffNoticeMetadata(
+            truncated: checkpointNotice.truncated || (checkpointDiff?.truncated == true),
+            incomplete: checkpointNotice.incomplete,
+            fallbackPreviewTitle: checkpointNotice.fallbackPreviewTitle
+        )
+    }
+
     private var activeError: String? {
         if scope.isLiveGit {
             return controller.liveError
@@ -142,6 +168,22 @@ struct InlineThreadChanges: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if let bannerMessage = activeNotice.bannerMessage, !activeLoading {
+                Divider().opacity(0.45)
+                HStack(spacing: 8) {
+                    Image(systemName: activeNotice.hasWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                    Text(bannerMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(activeNotice.hasWarning ? Color.orange.opacity(0.08) : theme.bgSubtle)
+            }
             Divider().opacity(0.6)
             if activeLoading {
                 ProgressView("Loading changes…")
@@ -178,6 +220,19 @@ struct InlineThreadChanges: View {
                     Label("Changes Unavailable", systemImage: "doc.text.magnifyingglass")
                 } description: {
                     Text(errorMessage)
+                } actions: {
+                    if canRefresh {
+                        Button("Retry", action: triggerRefresh)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let emptyWarning = activeNotice.emptyStateMessage {
+                ContentUnavailableView {
+                    Label(activeNotice.badgeLabel ?? "Partial Diff", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(emptyWarning)
                 } actions: {
                     if canRefresh {
                         Button("Retry", action: triggerRefresh)
@@ -249,12 +304,11 @@ struct InlineThreadChanges: View {
             triggerRefresh()
         }
         .onChange(of: hideWhitespace) { _, _ in
-            if !scope.isLiveGit {
-                triggerRefresh()
-            }
+            triggerRefresh()
         }
         .onChange(of: threadId) { _, _ in
             scopedTurnDiff = nil
+            scopedTurnNotice = .none
             turnDiffError = nil
             checkpointTurns = []
             loadCheckpointTurns()
@@ -306,10 +360,10 @@ struct InlineThreadChanges: View {
                     .foregroundStyle(.secondary)
                 Text("+\(diff.totalAdditions)").foregroundStyle(.green)
                 Text("-\(diff.totalDeletions)").foregroundStyle(.red)
-                if diff.truncated || (controller.liveDiff?.truncated == true && scope.isLiveGit) {
-                    Label("Partial", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                        .help("This diff is truncated.")
+                if let badge = activeNotice.badgeLabel {
+                    Label(badge, systemImage: activeNotice.hasWarning ? "exclamationmark.triangle" : "eye")
+                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                        .help(activeNotice.bannerMessage ?? badge)
                 }
             }
 
@@ -650,10 +704,12 @@ struct InlineThreadChanges: View {
             guard workspaceRoot != nil else { return }
             let envId = store.activeProfile?.environmentId
             let generation = store.connectionGeneration
+            let ignoreWS = hideWhitespace
             controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind in
                 try await store.fetchLiveGitDiff(
                     cwd: cwd,
                     sourceKind: sourceKind,
+                    ignoreWhitespace: ignoreWS,
                     environmentId: envId,
                     on: generation
                 )
@@ -688,6 +744,7 @@ struct InlineThreadChanges: View {
                 checkpointTurns = turns
 
                 let parsed: FfiParsedDiff?
+                let notice: DiffNoticeMetadata
                 if let range = requestedScope.turnRange(availableTurns: turns.map(\.turnCount)) {
                     parsed = try await store.fetchTurnDiff(
                         threadId: tid,
@@ -697,16 +754,24 @@ struct InlineThreadChanges: View {
                         environmentId: envId,
                         on: generation
                     )
+                    notice = DiffNoticeMetadata(
+                        truncated: parsed?.truncated == true,
+                        incomplete: false,
+                        fallbackPreviewTitle: nil
+                    )
                 } else {
-                    parsed = try await store.fetchFullThreadDiff(
+                    let loaded = try await store.fetchFullThreadDiff(
                         threadId: tid,
                         ignoreWhitespace: ignoreWS,
                         environmentId: envId,
                         on: generation
                     )
+                    parsed = loaded?.parsed
+                    notice = loaded?.notice ?? .none
                 }
                 guard !Task.isCancelled, store.connectionGeneration == generation, scope == requestedScope else { return }
                 scopedTurnDiff = parsed
+                scopedTurnNotice = notice
                 isLoadingTurnDiff = false
             } catch is CancellationError {
                 isLoadingTurnDiff = false
@@ -714,6 +779,7 @@ struct InlineThreadChanges: View {
                 guard !Task.isCancelled, store.connectionGeneration == generation, scope == requestedScope else { return }
                 turnDiffError = error.localizedDescription
                 scopedTurnDiff = nil
+                scopedTurnNotice = .none
                 isLoadingTurnDiff = false
             }
         }

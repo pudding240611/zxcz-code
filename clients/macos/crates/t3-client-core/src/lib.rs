@@ -31,6 +31,7 @@ use t3_sync::{
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
+    ReviewDiffPreviewInput, ReviewDiffPreviewResult,
     get_full_thread_diff_payload_with_options, get_turn_diff_payload, launch_thread_payload,
     optimization_proposals_list_payload, optimization_proposals_triage_payload,
     queue_resume_command, queued_message_promote_to_steer_command, queued_run_cancel_command,
@@ -263,6 +264,46 @@ impl From<AttentionEvent> for FfiAttentionEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRemoteStopStatus {
+    pub state: String,
+    pub needs_attention: bool,
+    pub run_id: Option<String>,
+    pub writer_lock_holder_thread_id: Option<String>,
+    pub detail: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<t3_wire::RemoteStopStatus> for FfiRemoteStopStatus {
+    fn from(s: t3_wire::RemoteStopStatus) -> Self {
+        Self {
+            state: s.state,
+            needs_attention: s.needs_attention.unwrap_or(false),
+            run_id: s.run_id,
+            writer_lock_holder_thread_id: s.writer_lock_holder_thread_id,
+            detail: s.detail,
+            updated_at: s.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiForceStopThreadResult {
+    pub outcome: String,
+    pub shared_with_thread_ids: Vec<String>,
+    pub remote_stop: Option<FfiRemoteStopStatus>,
+}
+
+impl From<t3_wire::ForceStopThreadResult> for FfiForceStopThreadResult {
+    fn from(r: t3_wire::ForceStopThreadResult) -> Self {
+        Self {
+            outcome: r.outcome,
+            shared_with_thread_ids: r.shared_with_thread_ids,
+            remote_stop: r.remote_stop.map(Into::into),
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiThreadRow {
     pub id: String,
@@ -283,6 +324,8 @@ pub struct FfiThreadRow {
     pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<SidebarThreadRow> for FfiThreadRow {
@@ -306,6 +349,7 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             worktree_path: t.worktree_path,
             visible_item_count: t.visible_item_count,
             updated_at: t.updated_at,
+            remote_stop_status: t.remote_stop_status.map(Into::into),
         }
     }
 }
@@ -651,6 +695,62 @@ pub struct FfiCheckpointTurn {
     pub prompt_preview: Option<String>,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiReviewDiffPreview {
+    pub parsed: FfiParsedDiff,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub title: String,
+    pub source_kind: String,
+    pub truncated: bool,
+    pub incomplete: bool,
+}
+
+fn build_review_diff_preview(
+    result: ReviewDiffPreviewResult,
+    preferred_source_kind: Option<&str>,
+) -> FfiReviewDiffPreview {
+    let chosen = preferred_source_kind
+        .and_then(|wanted| result.sources.iter().find(|s| s.kind == wanted))
+        .or_else(|| result.sources.first());
+    let fallback_kind = preferred_source_kind.unwrap_or("working-tree");
+    let fallback_title = if fallback_kind == "branch-range" {
+        "Branch Changes"
+    } else {
+        "Working Tree"
+    };
+    let incomplete = result.incomplete.unwrap_or(false);
+    match chosen {
+        Some(source) => {
+            let mut parsed = FfiParsedDiff::from(t3_render::parse_unified_diff(&source.diff));
+            let truncated = source.truncated || parsed.truncated;
+            parsed.truncated = truncated;
+            FfiReviewDiffPreview {
+                parsed,
+                base_ref: source.base_ref.clone(),
+                head_ref: source.head_ref.clone(),
+                title: if source.title.trim().is_empty() {
+                    fallback_title.to_string()
+                } else {
+                    source.title.clone()
+                },
+                source_kind: source.kind.clone(),
+                truncated,
+                incomplete,
+            }
+        }
+        None => FfiReviewDiffPreview {
+            parsed: FfiParsedDiff::from(t3_render::parse_unified_diff("")),
+            base_ref: None,
+            head_ref: None,
+            title: fallback_title.to_string(),
+            source_kind: fallback_kind.to_string(),
+            truncated: false,
+            incomplete,
+        },
+    }
+}
+
 impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
     fn from(value: CheckpointTurnSummary) -> Self {
         Self {
@@ -716,6 +816,8 @@ pub struct FfiThreadDetailViewModel {
     pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
@@ -741,6 +843,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             subagents: vm.subagents.into_iter().map(Into::into).collect(),
             queued_runs: vm.queued_runs.into_iter().map(Into::into).collect(),
+            remote_stop_status: vm.remote_stop_status.map(Into::into),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -768,6 +871,8 @@ pub struct FfiThreadMetadata {
     pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<ThreadMetadata> for FfiThreadMetadata {
@@ -790,6 +895,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
             subagents: meta.subagents.into_iter().map(Into::into).collect(),
             queued_runs: meta.queued_runs.into_iter().map(Into::into).collect(),
+            remote_stop_status: meta.remote_stop_status.map(Into::into),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -1640,6 +1746,38 @@ impl T3ClientCore {
         checkpoint_diff::parse(&res).map(Some)
     }
 
+    pub fn get_diff_preview(
+        &self,
+        environment_id: String,
+        cwd: String,
+        source_kind: Option<String>,
+        ignore_whitespace: bool,
+    ) -> Result<FfiReviewDiffPreview, CoreError> {
+        let trimmed_cwd = cwd.trim();
+        if trimmed_cwd.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "cwd must not be empty".into(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let preferred_kind = source_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let input = ReviewDiffPreviewInput {
+            cwd: trimmed_cwd.to_string(),
+            base_ref: None,
+            ignore_whitespace: ignore_whitespace.then_some(true),
+            source_kind: preferred_kind.clone(),
+        };
+        let result = self.runtime.block_on(handle.get_diff_preview(input))?;
+        Ok(build_review_diff_preview(result, preferred_kind.as_deref()))
+    }
+
     pub fn upload_chat_attachment(
         &self,
         environment_id: String,
@@ -1771,6 +1909,22 @@ impl T3ClientCore {
 
     pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {
         FfiParsedDiff::from(t3_render::parse_unified_diff(&raw_diff))
+    }
+
+    pub fn force_stop_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> Result<FfiForceStopThreadResult, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let result = self
+            .runtime
+            .block_on(handle.force_stop_thread(&thread_id, run_id.as_deref()))?;
+        Ok(result.into())
     }
 
     pub fn rename_thread(
@@ -2851,7 +3005,7 @@ mod tests {
             runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
             latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
             rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
-            has_more_history: false, history_cursor: None,
+            remote_stop_status: None, has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
             environment_id: "env-1".into(), server_version: "1.2.3".into(),
@@ -3019,7 +3173,8 @@ mod tests {
                 runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
-                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(), has_more_history: false, history_cursor: None,
+                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(),
+                remote_stop_status: None, has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {
@@ -3158,5 +3313,68 @@ mod tests {
         assert!(!drained.iter().any(|(id, _)| id == "t-0" || id == "t-19" || id == "t-21"));
         assert!(drained.iter().any(|(id, seq)| id == "t-20" && *seq == 999));
         assert_eq!(drained.last().map(|(id, _)| id.as_str()), Some("t-new"));
+    }
+
+    #[test]
+    fn build_review_diff_preview_surfaces_truncation_and_incomplete_flags() {
+        let raw = serde_json::json!({
+            "cwd": "/remote/repo",
+            "generatedAt": "2026-12-22T01:30:00.000Z",
+            "incomplete": true,
+            "sources": [
+                {
+                    "id": "wt",
+                    "kind": "working-tree",
+                    "title": "Working Tree",
+                    "baseRef": null,
+                    "headRef": "main",
+                    "diff": "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                    "diffHash": "h1",
+                    "truncated": true
+                },
+                {
+                    "id": "br",
+                    "kind": "branch-range",
+                    "title": "Branch Changes",
+                    "baseRef": "origin/main",
+                    "headRef": "feat/remote",
+                    "diff": "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-x\n+y\n\n[truncated]",
+                    "diffHash": "h2",
+                    "truncated": false
+                }
+            ]
+        });
+        let result: ReviewDiffPreviewResult = serde_json::from_value(raw).unwrap();
+
+        let wt = build_review_diff_preview(result.clone(), Some("working-tree"));
+        assert_eq!(wt.source_kind, "working-tree");
+        assert_eq!(wt.title, "Working Tree");
+        assert_eq!(wt.head_ref.as_deref(), Some("main"));
+        assert!(wt.truncated);
+        assert!(wt.parsed.truncated);
+        assert!(wt.incomplete);
+        assert_eq!(wt.parsed.files.len(), 1);
+        assert_eq!(wt.parsed.total_additions, 1);
+
+        // Even when server `truncated` is false, parser `[truncated]` marker propagates.
+        let br = build_review_diff_preview(result, Some("branch-range"));
+        assert_eq!(br.source_kind, "branch-range");
+        assert_eq!(br.base_ref.as_deref(), Some("origin/main"));
+        assert_eq!(br.head_ref.as_deref(), Some("feat/remote"));
+        assert!(br.truncated);
+        assert!(br.parsed.truncated);
+        assert!(br.incomplete);
+
+        // Empty sources still preserve `incomplete: true` so UI can warn instead of showing "No Changes".
+        let empty: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/remote/repo",
+            "incomplete": true,
+            "sources": []
+        }))
+        .unwrap();
+        let preview = build_review_diff_preview(empty, Some("working-tree"));
+        assert!(preview.parsed.files.is_empty());
+        assert!(!preview.truncated);
+        assert!(preview.incomplete);
     }
 }

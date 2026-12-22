@@ -25,6 +25,7 @@ pub mod methods {
     pub const SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
     pub const SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
     pub const DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";
+    pub const FORCE_STOP_THREAD: &str = "orchestration.forceStopThread";
     pub const LAUNCH_THREAD: &str = "orchestration.launchThread";
     pub const GET_TURN_ITEM: &str = "orchestration.getTurnItem";
     pub const GET_THREAD_FAMILY: &str = "orchestration.getThreadFamily";
@@ -33,6 +34,7 @@ pub mod methods {
     pub const GET_OLDER_SETTLED_THREADS: &str = "orchestration.getOlderSettledThreads";
     pub const GET_TURN_DIFF: &str = "orchestration.getTurnDiff";
     pub const GET_FULL_THREAD_DIFF: &str = "orchestration.getFullThreadDiff";
+    pub const REVIEW_GET_DIFF_PREVIEW: &str = "review.getDiffPreview";
     pub const SUBSCRIBE_COMMAND_OUTPUT: &str = "orchestration.subscribeCommandOutput";
     pub const SUBSCRIBE_VCS_STATUS: &str = "subscribeVcsStatus";
     pub const ATTACHMENTS_CREATE_UPLOAD_URL: &str = "attachments.createUploadUrl";
@@ -241,6 +243,40 @@ pub struct LatestVisibleMessageSummary {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStopStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_attention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_lock_holder_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceStopThreadInput {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceStopThreadResult {
+    pub outcome: String,
+    #[serde(default)]
+    pub shared_with_thread_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_stop: Option<RemoteStopStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
@@ -299,6 +335,8 @@ pub struct ThreadShell {
     pub deleted_at: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_stop_status: Option<RemoteStopStatus>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -1173,6 +1211,56 @@ pub fn get_turn_diff_payload(
     obj
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewInput {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewSource {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub diff_hash: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches_deferred: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewResult {
+    pub cwd: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub sources: Vec<ReviewDiffPreviewSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_token: Option<String>,
+}
+
 pub fn optimization_proposals_list_payload(
     project_id: &str,
     disposition: Option<&str>,
@@ -1587,5 +1675,100 @@ mod tests {
 
         let resume = queue_resume_command("t-1");
         assert_eq!(resume["type"], "queue.resume");
+    }
+
+    #[test]
+    fn parses_remote_stop_status_and_force_stop_payloads() {
+        let input = ForceStopThreadInput {
+            thread_id: "thread-1".into(),
+            run_id: Some("run-9".into()),
+        };
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(encoded["threadId"], "thread-1");
+        assert_eq!(encoded["runId"], "run-9");
+
+        let input_no_run = ForceStopThreadInput {
+            thread_id: "thread-1".into(),
+            run_id: None,
+        };
+        let encoded_no_run = serde_json::to_value(&input_no_run).unwrap();
+        assert!(encoded_no_run.get("runId").is_none());
+
+        let result: ForceStopThreadResult = serde_json::from_value(serde_json::json!({
+            "outcome": "remote_state_unknown",
+            "sharedWithThreadIds": [],
+            "remoteStop": {
+                "state": "remote_state_unknown",
+                "needsAttention": true,
+                "runId": "run-9",
+                "writerLockHolderThreadId": "thread-holder",
+                "detail": "Runner timed out confirming stop_job.",
+                "updatedAt": "2026-12-21T10:00:00Z"
+            }
+        }))
+        .unwrap();
+        assert_eq!(result.outcome, "remote_state_unknown");
+        let status = result.remote_stop.expect("remoteStop");
+        assert_eq!(status.state, "remote_state_unknown");
+        assert_eq!(status.needs_attention, Some(true));
+        assert_eq!(status.run_id.as_deref(), Some("run-9"));
+        assert_eq!(
+            status.writer_lock_holder_thread_id.as_deref(),
+            Some("thread-holder")
+        );
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("Runner timed out confirming stop_job.")
+        );
+    }
+
+    #[test]
+    fn parses_review_diff_preview_input_and_result() {
+        let input = ReviewDiffPreviewInput {
+            cwd: "/workspace/repo".into(),
+            base_ref: None,
+            ignore_whitespace: Some(true),
+            source_kind: Some("working-tree".into()),
+        };
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(encoded["cwd"], "/workspace/repo");
+        assert!(encoded.get("baseRef").is_none());
+        assert_eq!(encoded["ignoreWhitespace"], true);
+        assert_eq!(encoded["sourceKind"], "working-tree");
+
+        let result: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/workspace/repo",
+            "generatedAt": "2026-12-22T01:00:00.000Z",
+            "incomplete": true,
+            "completionToken": "tok-1",
+            "sources": [
+                {
+                    "id": "working-tree",
+                    "kind": "working-tree",
+                    "title": "Working Tree",
+                    "baseRef": null,
+                    "headRef": "feat/remote",
+                    "diff": "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                    "diffHash": "abc123",
+                    "truncated": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(result.cwd, "/workspace/repo");
+        assert_eq!(result.incomplete, Some(true));
+        assert_eq!(result.completion_token.as_deref(), Some("tok-1"));
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].kind, "working-tree");
+        assert_eq!(result.sources[0].head_ref.as_deref(), Some("feat/remote"));
+        assert!(result.sources[0].truncated);
+
+        let minimal: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/workspace/repo",
+            "sources": []
+        }))
+        .unwrap();
+        assert_eq!(minimal.incomplete, None);
+        assert!(minimal.sources.is_empty());
     }
 }

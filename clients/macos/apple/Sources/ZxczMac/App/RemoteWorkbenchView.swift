@@ -173,6 +173,7 @@ private struct WorkspaceSessionPane: View {
     private var threadId: String? { isPrimary ? store.selectedThreadId : store.secondaryThreadId }
     private var draft: ComposerDraftState { isPrimary ? store.composer : store.secondaryComposer }
     private var diff: FfiParsedDiff? { isPrimary ? store.activeDiff : store.secondaryDiff }
+    private var diffNotice: DiffNoticeMetadata { isPrimary ? store.activeDiffNotice : store.secondaryDiffNotice }
     private var diffError: String? { isPrimary ? store.diffError : store.secondaryDiffError }
     private var isLoadingDiff: Bool { isPrimary ? store.isLoadingDiff : store.isLoadingSecondaryDiff }
 
@@ -864,6 +865,7 @@ private struct WorkspaceSessionPane: View {
                     workspaceRoot: resolvedWorkspaceRoot,
                     initialBranch: store.threadBranch(for: threadId),
                     checkpointDiff: diff,
+                    checkpointNotice: diffNotice,
                     isLoadingCheckpoint: isLoadingDiff,
                     canRefresh: canAct,
                     checkpointErrorMessage: diffError,
@@ -1002,7 +1004,40 @@ private struct WorkspaceSessionPane: View {
         let activeMentionResults = popup.visit == visit ? popup.mentionResults : []
         let activePopupCount = !filteredSlash.isEmpty ? min(filteredSlash.count, 8) : min(activeMentionResults.count, 6)
         let queuedRuns = thread?.queuedRuns ?? []
+        let remoteStop = threadId.flatMap { store.unconfirmedRemoteStopPresentation(for: $0, detail: thread) }
         return VStack(alignment: .leading, spacing: 6) {
+            if let remoteStop, let tid = threadId {
+                let retrying = store.isRetryingRemoteStop(threadId: tid)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(remoteStop.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text(remoteStop.fullDescription)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    if store.isLiveConnection {
+                        Button(retrying ? remoteStop.retryingLabel : remoteStop.retryLabel) {
+                            store.forceStopThread(threadId: tid, runId: remoteStop.runId, secondary: !isPrimary)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(retrying)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.7))
+            }
+
             if !queuedRuns.isEmpty, let tid = threadId {
                 QueuedRunsControlView(
                     queuedRuns: queuedRuns,
