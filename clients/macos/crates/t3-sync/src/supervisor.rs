@@ -361,6 +361,15 @@ impl SupervisorHandle {
         Ok(serde_json::from_value(res)?)
     }
 
+    pub async fn get_diff_preview(
+        &self,
+        input: t3_wire::ReviewDiffPreviewInput,
+    ) -> Result<t3_wire::ReviewDiffPreviewResult, SyncError> {
+        let payload = serde_json::to_value(&input)?;
+        let res = self.call_rpc(methods::REVIEW_GET_DIFF_PREVIEW, payload).await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
     pub async fn call_rpc(&self, method: &str, payload: Value) -> Result<Value, SyncError> {
         let deadline = Instant::now() + rpc_timeout_for(method);
         let mut shutdown = self.shutdown_signal();

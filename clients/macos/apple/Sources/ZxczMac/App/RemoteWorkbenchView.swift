@@ -173,6 +173,7 @@ private struct WorkspaceSessionPane: View {
     private var threadId: String? { isPrimary ? store.selectedThreadId : store.secondaryThreadId }
     private var draft: ComposerDraftState { isPrimary ? store.composer : store.secondaryComposer }
     private var diff: FfiParsedDiff? { isPrimary ? store.activeDiff : store.secondaryDiff }
+    private var diffNotice: DiffNoticeMetadata { isPrimary ? store.activeDiffNotice : store.secondaryDiffNotice }
     private var diffError: String? { isPrimary ? store.diffError : store.secondaryDiffError }
     private var isLoadingDiff: Bool { isPrimary ? store.isLoadingDiff : store.isLoadingSecondaryDiff }
 
@@ -864,6 +865,7 @@ private struct WorkspaceSessionPane: View {
                     workspaceRoot: resolvedWorkspaceRoot,
                     initialBranch: store.threadBranch(for: threadId),
                     checkpointDiff: diff,
+                    checkpointNotice: diffNotice,
                     isLoadingCheckpoint: isLoadingDiff,
                     canRefresh: canAct,
                     checkpointErrorMessage: diffError,

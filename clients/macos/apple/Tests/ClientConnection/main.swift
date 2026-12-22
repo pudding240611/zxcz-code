@@ -105,6 +105,12 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var recordedSentMessages: [(env: String, thread: String, text: String, steerRunId: String?)] = []
     private var recordedThreadEdits: [String] = []
     private var recordedDiffRequests: [String] = []
+    private var recordedDiffPreviewRequests: [(env: String, cwd: String, sourceKind: String?, ignoreWhitespace: Bool)] = []
+    var fullThreadDiffError: Error?
+    var diffPreviewResponse: FfiReviewDiffPreview?
+    var diffPreviewRequests: [(env: String, cwd: String, sourceKind: String?, ignoreWhitespace: Bool)] {
+        recordsLock.withLock { recordedDiffPreviewRequests }
+    }
     private var recordedModelEdits: [(env: String, threadId: String, instanceId: String, driver: String, model: String, effort: String?, effortOptionId: String?, preservedOptions: [FfiModelSelectionOption])] = []
     private var recordedRuntimeModeEdits: [(env: String, threadId: String, mode: String)] = []
     private var recordedInteractionModeEdits: [(env: String, threadId: String, mode: String)] = []
@@ -250,7 +256,32 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     }
     override func getFullThreadDiff(environmentId: String, threadId: String) throws -> FfiParsedDiff? {
         recordsLock.withLock { recordedDiffRequests.append(threadId) }
+        if let err = recordsLock.withLock({ fullThreadDiffError }) {
+            throw err
+        }
         return nil
+    }
+    override func getDiffPreview(
+        environmentId: String,
+        cwd: String,
+        sourceKind: String?,
+        ignoreWhitespace: Bool
+    ) throws -> FfiReviewDiffPreview {
+        precondition(!Thread.isMainThread, "getDiffPreview must execute off MainActor")
+        let response = recordsLock.withLock { () -> FfiReviewDiffPreview? in
+            recordedDiffPreviewRequests.append((env: environmentId, cwd: cwd, sourceKind: sourceKind, ignoreWhitespace: ignoreWhitespace))
+            return diffPreviewResponse
+        }
+        if let response { return response }
+        return FfiReviewDiffPreview(
+            parsed: FfiParsedDiff(files: [], totalAdditions: 0, totalDeletions: 0, truncated: false),
+            baseRef: nil,
+            headRef: nil,
+            title: "Working Tree",
+            sourceKind: sourceKind ?? "working-tree",
+            truncated: false,
+            incomplete: false
+        )
     }
     override func deleteThread(environmentId: String, threadId: String) throws {
         recordsLock.withLock { recordedDeletedThreads.append("\(environmentId):\(threadId)") }
@@ -2611,6 +2642,127 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(core.forceStops[0] == (env: "A", threadId: "t2", runId: "run-stuck"))
     precondition(store.primaryError?.contains("Remote job not confirmed stopped") == true, "remote_state_unknown outcome must surface warning notice")
     precondition(store.primaryError?.contains("Release Pipeline") == true, "warning notice must include writer-lock holder title")
+
+    // Regression 8 (#208: rejected run.interrupt preserves live run + pending approval badges; remote diff fallback surfaces truncated + incomplete):
+    store.clearPrimaryError()
+    store.clearSecondaryError()
+    let pendingPrimaryReq = FfiPendingRequestCard(
+        requestId: "req-primary-1", threadId: "t2", kind: "command_approval",
+        prompt: "Approve deploy", reason: "Run deploy script", responseCapability: "live",
+        dismissible: false, createdAt: "2026-12-22T01:00:00Z", options: ["approve", "deny"], questions: []
+    )
+    let pendingSecondaryReq = FfiPendingRequestCard(
+        requestId: "req-secondary-1", threadId: "t-sec", kind: "command_approval",
+        prompt: "Approve migration", reason: "Run db migrate", responseCapability: "live",
+        dismissible: false, createdAt: "2026-12-22T01:00:00Z", options: ["approve", "deny"], questions: []
+    )
+    obsA3.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live,
+        snapshotSequence: 11,
+        generation: 11,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 2)
+        ],
+        threads: [
+            .init(
+                id: "t2", projectId: "p1", title: "T2", status: "running", isLiveRun: true,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: "req-primary-1", pendingRequestKind: "command_approval", pendingRequest: nil,
+                latestMessagePreview: nil, branch: "main", worktreePath: "/remote/workspace", visibleItemCount: 0, updatedAt: nil
+            ),
+            .init(
+                id: "t-sec", projectId: "p1", title: "Secondary", status: "running", isLiveRun: true,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: "req-secondary-1", pendingRequestKind: "command_approval", pendingRequest: nil,
+                latestMessagePreview: nil, branch: "feat/sec", worktreePath: "/remote/workspace-sec", visibleItemCount: 0, updatedAt: nil
+            ),
+        ],
+        hud: FfiHudSummary(activeRunCount: 2, pendingApprovalCount: 2, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectSecondaryThread("t-sec")?.value
+    let secVisitId = UInt64(core.reserved.count)
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 8,
+        activeRunId: "run-primary-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: "main", worktreePath: "/remote/workspace",
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [pendingPrimaryReq],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    obsA3.onThreadUpdated(view: .init(
+        visitId: secVisitId, threadId: "t-sec", title: "Secondary", status: .live, sequence: 3,
+        activeRunId: "run-secondary-1", activeRunStatus: "running", providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: "feat/sec", worktreePath: "/remote/workspace-sec",
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [pendingSecondaryReq],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+
+    core.actionDispatchError = CoreError.Sync(message: "Remote runner failed to confirm stop_job for run run-primary-1")
+    await store.interruptActiveRun()?.value
+    core.actionDispatchError = nil
+    precondition(store.activeThread?.activeRunId == "run-primary-1", "rejected interrupt must keep primary activeRunId")
+    precondition(store.activeThread?.activeRunStatus == "running", "rejected interrupt must keep primary activeRunStatus")
+    precondition(store.activeThread?.pendingRequests.map(\.requestId) == ["req-primary-1"], "rejected interrupt must preserve primary pending approval badges")
+    precondition(store.primaryError?.contains("stop_job") == true, "rejected primary interrupt must surface clear error banner")
+    precondition(store.secondaryError == nil, "rejected primary interrupt must not pollute secondary error")
+    // A subsequent live connection heartbeat must not dismiss a non-transient stop failure.
+    obsA3.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    await drainObserver()
+    precondition(store.primaryError?.contains("stop_job") == true, "non-transient stop error must survive live connection update")
+
+    core.actionDispatchError = CoreError.Sync(message: "Remote runner failed to confirm stop_job for run run-secondary-1")
+    await store.interruptSecondaryRun(on: store.secondaryComposer.visit, runId: "run-secondary-1")?.value
+    core.actionDispatchError = nil
+    precondition(store.secondaryThread?.activeRunId == "run-secondary-1", "rejected interrupt must keep secondary activeRunId")
+    precondition(store.secondaryThread?.activeRunStatus == "running", "rejected interrupt must keep secondary activeRunStatus")
+    precondition(store.secondaryThread?.pendingRequests.map(\.requestId) == ["req-secondary-1"], "rejected interrupt must preserve secondary pending approval badges")
+    precondition(store.secondaryError?.contains("stop_job") == true, "rejected secondary interrupt must surface clear error banner")
+
+    // Remote workspace fallback from getFullThreadDiff -> review.getDiffPreview on both primary & secondary panes.
+    let previewDiff = FfiParsedDiff(
+        files: [
+            FfiDiffFile(
+                path: "src/remote.rs",
+                oldPath: nil,
+                additions: 1,
+                deletions: 0,
+                isBinary: false,
+                hunks: [
+                    FfiDiffHunk(
+                        header: "@@ -1 +1 @@",
+                        oldStart: 1,
+                        newStart: 1,
+                        lines: [FfiDiffLine(kind: .added, oldLine: nil, newLine: 1, text: "hello")]
+                    )
+                ],
+                repository: nil
+            )
+        ],
+        totalAdditions: 1,
+        totalDeletions: 0,
+        truncated: true
+    )
+    core.fullThreadDiffError = CoreError.Sync(message: "OrchestrationGetFullThreadDiffError: checkpoint diff unsupported for remote workspace")
+    core.diffPreviewResponse = FfiReviewDiffPreview(
+        parsed: previewDiff,
+        baseRef: nil,
+        headRef: "main",
+        title: "Working Tree",
+        sourceKind: "working-tree",
+        truncated: true,
+        incomplete: true
+    )
+    await store.refreshActiveDiff()?.value
+    await store.refreshSecondaryDiff()?.value
+    core.fullThreadDiffError = nil
+    core.diffPreviewResponse = nil
+    precondition(store.diffError == nil && store.activeDiff?.files.count == 1, "primary diff must fall back to review.getDiffPreview")
+    precondition(store.activeDiffNotice.truncated && store.activeDiffNotice.incomplete && store.activeDiffNotice.fallbackPreviewTitle == "Working Tree")
+    precondition(store.secondaryDiffError == nil && store.secondaryDiff?.files.count == 1, "secondary diff must fall back to review.getDiffPreview")
+    precondition(store.secondaryDiffNotice.truncated && store.secondaryDiffNotice.incomplete && store.secondaryDiffNotice.fallbackPreviewTitle == "Working Tree")
+    precondition(core.diffPreviewRequests.count == 2)
+    precondition(core.diffPreviewRequests[0].cwd == "/remote/workspace" && core.diffPreviewRequests[1].cwd == "/remote/workspace-sec")
 }
 
 try await check()

@@ -29,6 +29,7 @@ struct LiveDiffPreviewResult: Sendable {
     let headRef: String?
     let title: String
     let truncated: Bool
+    let incomplete: Bool
 }
 
 enum ChangesSourceMode: String, CaseIterable, Identifiable {
@@ -651,35 +652,47 @@ extension ClientStore {
     func fetchLiveGitDiff(
         cwd: String,
         sourceKind: String,
-        environmentId: String? = nil,
-        on generation: UUID? = nil
+        ignoreWhitespace: Bool = false,
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil
     ) async throws -> LiveDiffPreviewResult {
-        let res = try await callRpc(
-            "review.getDiffPreview",
-            payload: [
-                "cwd": cwd,
-                "sourceKind": sourceKind,
-            ],
-            environmentId: environmentId,
-            on: generation
-        )
-        let sources = res["sources"] as? [[String: Any]] ?? []
-        let chosen = sources.first(where: { ($0["kind"] as? String) == sourceKind }) ?? sources.first
-        let rawDiff = (chosen?["diff"] as? String) ?? ""
-        let baseRef = chosen?["baseRef"] as? String
-        let headRef = chosen?["headRef"] as? String
-        let title = (chosen?["title"] as? String) ?? (sourceKind == "branch-range" ? "Branch Changes" : "Working Tree")
-        let truncated = (chosen?["truncated"] as? Bool) ?? false
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let activeEnv = activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let env: String
+        if let explicitEnvironmentId {
+            guard activeEnv == explicitEnvironmentId else {
+                throw CancellationError()
+            }
+            env = explicitEnvironmentId
+        } else {
+            env = activeEnv
+        }
         let core = self.core
-        let parsed = await Task.detached(priority: .userInitiated) {
-            core.parseUnifiedDiff(rawDiff: rawDiff)
+        let preview = try await Task.detached(priority: .userInitiated) {
+            try core.getDiffPreview(
+                environmentId: env,
+                cwd: cwd,
+                sourceKind: sourceKind,
+                ignoreWhitespace: ignoreWhitespace
+            )
         }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        if let explicitEnvironmentId, activeProfile?.environmentId != explicitEnvironmentId {
+            throw CancellationError()
+        }
         return LiveDiffPreviewResult(
-            parsed: parsed,
-            baseRef: baseRef,
-            headRef: headRef,
-            title: title,
-            truncated: truncated
+            parsed: preview.parsed,
+            baseRef: preview.baseRef,
+            headRef: preview.headRef,
+            title: preview.title,
+            truncated: preview.truncated || preview.parsed.truncated,
+            incomplete: preview.incomplete
         )
     }
 
@@ -733,25 +746,28 @@ extension ClientStore {
         ignoreWhitespace: Bool,
         environmentId explicitEnvironmentId: String? = nil,
         on expectedGeneration: UUID? = nil
-    ) async throws -> FfiParsedDiff? {
+    ) async throws -> LoadedCheckpointDiff? {
         if let expectedGeneration, connectionGeneration != expectedGeneration {
             throw CancellationError()
         }
         guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else {
             throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
         }
+        let workspaceRoot = self.workspaceRoot(for: threadId)
         let core = self.core
-        let parsed = try await Task.detached(priority: .userInitiated) {
-            try core.getFullThreadDiffWithOptions(
+        let loaded = try await Task.detached(priority: .userInitiated) {
+            try Self.loadCheckpointOrPreviewDiff(
+                core: core,
                 environmentId: env,
                 threadId: threadId,
+                workspaceRoot: workspaceRoot,
                 ignoreWhitespace: ignoreWhitespace
             )
         }.value
         if let expectedGeneration, connectionGeneration != expectedGeneration {
             throw CancellationError()
         }
-        return parsed
+        return loaded
     }
 
     // MARK: - Persisted Per-Thread Scroll Anchor (#282)

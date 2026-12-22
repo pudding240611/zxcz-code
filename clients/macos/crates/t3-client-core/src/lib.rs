@@ -31,6 +31,7 @@ use t3_sync::{
 use t3_wire::methods;
 use t3_wire::{
     DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
+    ReviewDiffPreviewInput, ReviewDiffPreviewResult,
     get_full_thread_diff_payload_with_options, get_turn_diff_payload, launch_thread_payload,
     optimization_proposals_list_payload, optimization_proposals_triage_payload,
     queue_resume_command, queued_message_promote_to_steer_command, queued_run_cancel_command,
@@ -692,6 +693,62 @@ pub struct FfiCheckpointTurn {
     pub turn_count: u64,
     pub run_id: String,
     pub prompt_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiReviewDiffPreview {
+    pub parsed: FfiParsedDiff,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub title: String,
+    pub source_kind: String,
+    pub truncated: bool,
+    pub incomplete: bool,
+}
+
+fn build_review_diff_preview(
+    result: ReviewDiffPreviewResult,
+    preferred_source_kind: Option<&str>,
+) -> FfiReviewDiffPreview {
+    let chosen = preferred_source_kind
+        .and_then(|wanted| result.sources.iter().find(|s| s.kind == wanted))
+        .or_else(|| result.sources.first());
+    let fallback_kind = preferred_source_kind.unwrap_or("working-tree");
+    let fallback_title = if fallback_kind == "branch-range" {
+        "Branch Changes"
+    } else {
+        "Working Tree"
+    };
+    let incomplete = result.incomplete.unwrap_or(false);
+    match chosen {
+        Some(source) => {
+            let mut parsed = FfiParsedDiff::from(t3_render::parse_unified_diff(&source.diff));
+            let truncated = source.truncated || parsed.truncated;
+            parsed.truncated = truncated;
+            FfiReviewDiffPreview {
+                parsed,
+                base_ref: source.base_ref.clone(),
+                head_ref: source.head_ref.clone(),
+                title: if source.title.trim().is_empty() {
+                    fallback_title.to_string()
+                } else {
+                    source.title.clone()
+                },
+                source_kind: source.kind.clone(),
+                truncated,
+                incomplete,
+            }
+        }
+        None => FfiReviewDiffPreview {
+            parsed: FfiParsedDiff::from(t3_render::parse_unified_diff("")),
+            base_ref: None,
+            head_ref: None,
+            title: fallback_title.to_string(),
+            source_kind: fallback_kind.to_string(),
+            truncated: false,
+            incomplete,
+        },
+    }
 }
 
 impl From<CheckpointTurnSummary> for FfiCheckpointTurn {
@@ -1687,6 +1744,38 @@ impl T3ClientCore {
             .runtime
             .block_on(handle.call_rpc(methods::GET_TURN_DIFF, payload))?;
         checkpoint_diff::parse(&res).map(Some)
+    }
+
+    pub fn get_diff_preview(
+        &self,
+        environment_id: String,
+        cwd: String,
+        source_kind: Option<String>,
+        ignore_whitespace: bool,
+    ) -> Result<FfiReviewDiffPreview, CoreError> {
+        let trimmed_cwd = cwd.trim();
+        if trimmed_cwd.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "cwd must not be empty".into(),
+            });
+        }
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let preferred_kind = source_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let input = ReviewDiffPreviewInput {
+            cwd: trimmed_cwd.to_string(),
+            base_ref: None,
+            ignore_whitespace: ignore_whitespace.then_some(true),
+            source_kind: preferred_kind.clone(),
+        };
+        let result = self.runtime.block_on(handle.get_diff_preview(input))?;
+        Ok(build_review_diff_preview(result, preferred_kind.as_deref()))
     }
 
     pub fn upload_chat_attachment(
@@ -3224,5 +3313,68 @@ mod tests {
         assert!(!drained.iter().any(|(id, _)| id == "t-0" || id == "t-19" || id == "t-21"));
         assert!(drained.iter().any(|(id, seq)| id == "t-20" && *seq == 999));
         assert_eq!(drained.last().map(|(id, _)| id.as_str()), Some("t-new"));
+    }
+
+    #[test]
+    fn build_review_diff_preview_surfaces_truncation_and_incomplete_flags() {
+        let raw = serde_json::json!({
+            "cwd": "/remote/repo",
+            "generatedAt": "2026-12-22T01:30:00.000Z",
+            "incomplete": true,
+            "sources": [
+                {
+                    "id": "wt",
+                    "kind": "working-tree",
+                    "title": "Working Tree",
+                    "baseRef": null,
+                    "headRef": "main",
+                    "diff": "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                    "diffHash": "h1",
+                    "truncated": true
+                },
+                {
+                    "id": "br",
+                    "kind": "branch-range",
+                    "title": "Branch Changes",
+                    "baseRef": "origin/main",
+                    "headRef": "feat/remote",
+                    "diff": "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-x\n+y\n\n[truncated]",
+                    "diffHash": "h2",
+                    "truncated": false
+                }
+            ]
+        });
+        let result: ReviewDiffPreviewResult = serde_json::from_value(raw).unwrap();
+
+        let wt = build_review_diff_preview(result.clone(), Some("working-tree"));
+        assert_eq!(wt.source_kind, "working-tree");
+        assert_eq!(wt.title, "Working Tree");
+        assert_eq!(wt.head_ref.as_deref(), Some("main"));
+        assert!(wt.truncated);
+        assert!(wt.parsed.truncated);
+        assert!(wt.incomplete);
+        assert_eq!(wt.parsed.files.len(), 1);
+        assert_eq!(wt.parsed.total_additions, 1);
+
+        // Even when server `truncated` is false, parser `[truncated]` marker propagates.
+        let br = build_review_diff_preview(result, Some("branch-range"));
+        assert_eq!(br.source_kind, "branch-range");
+        assert_eq!(br.base_ref.as_deref(), Some("origin/main"));
+        assert_eq!(br.head_ref.as_deref(), Some("feat/remote"));
+        assert!(br.truncated);
+        assert!(br.parsed.truncated);
+        assert!(br.incomplete);
+
+        // Empty sources still preserve `incomplete: true` so UI can warn instead of showing "No Changes".
+        let empty: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/remote/repo",
+            "incomplete": true,
+            "sources": []
+        }))
+        .unwrap();
+        let preview = build_review_diff_preview(empty, Some("working-tree"));
+        assert!(preview.parsed.files.is_empty());
+        assert!(!preview.truncated);
+        assert!(preview.incomplete);
     }
 }
