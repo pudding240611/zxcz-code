@@ -1793,14 +1793,12 @@ it.effect(
     const RemoteTestToolkit = Toolkit.make(
       Tool.make("orchestrator_capabilities", {
         description: "List remote-compatible orchestration capabilities.",
-        parameters: Schema.Struct({}),
         success: Schema.Struct({ remote: Schema.Boolean }),
         failure: OrchestratorMcpFailure,
         failureMode: "return",
       }),
       Tool.make("environment_links", {
         description: "Must stay hidden from remote threads.",
-        parameters: Schema.Struct({}),
         success: Schema.Struct({ ok: Schema.Boolean }),
         failure: OrchestratorMcpFailure,
         failureMode: "return",
