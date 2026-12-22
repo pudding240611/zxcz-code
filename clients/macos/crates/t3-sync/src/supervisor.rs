@@ -347,6 +347,20 @@ impl SupervisorHandle {
         self.call_rpc(methods::DISPATCH_COMMAND, command).await
     }
 
+    pub async fn force_stop_thread(
+        &self,
+        thread_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<t3_wire::ForceStopThreadResult, SyncError> {
+        let input = t3_wire::ForceStopThreadInput {
+            thread_id: thread_id.to_string(),
+            run_id: run_id.map(ToString::to_string),
+        };
+        let payload = serde_json::to_value(&input)?;
+        let res = self.call_rpc(methods::FORCE_STOP_THREAD, payload).await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
     pub async fn call_rpc(&self, method: &str, payload: Value) -> Result<Value, SyncError> {
         let deadline = Instant::now() + rpc_timeout_for(method);
         let mut shutdown = self.shutdown_signal();

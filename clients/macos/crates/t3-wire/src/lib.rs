@@ -25,6 +25,7 @@ pub mod methods {
     pub const SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
     pub const SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
     pub const DISPATCH_COMMAND: &str = "orchestration.dispatchCommand";
+    pub const FORCE_STOP_THREAD: &str = "orchestration.forceStopThread";
     pub const LAUNCH_THREAD: &str = "orchestration.launchThread";
     pub const GET_TURN_ITEM: &str = "orchestration.getTurnItem";
     pub const GET_THREAD_FAMILY: &str = "orchestration.getThreadFamily";
@@ -241,6 +242,40 @@ pub struct LatestVisibleMessageSummary {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStopStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_attention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_lock_holder_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceStopThreadInput {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceStopThreadResult {
+    pub outcome: String,
+    #[serde(default)]
+    pub shared_with_thread_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_stop: Option<RemoteStopStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
@@ -299,6 +334,8 @@ pub struct ThreadShell {
     pub deleted_at: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_stop_status: Option<RemoteStopStatus>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -1587,5 +1624,50 @@ mod tests {
 
         let resume = queue_resume_command("t-1");
         assert_eq!(resume["type"], "queue.resume");
+    }
+
+    #[test]
+    fn parses_remote_stop_status_and_force_stop_payloads() {
+        let input = ForceStopThreadInput {
+            thread_id: "thread-1".into(),
+            run_id: Some("run-9".into()),
+        };
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(encoded["threadId"], "thread-1");
+        assert_eq!(encoded["runId"], "run-9");
+
+        let input_no_run = ForceStopThreadInput {
+            thread_id: "thread-1".into(),
+            run_id: None,
+        };
+        let encoded_no_run = serde_json::to_value(&input_no_run).unwrap();
+        assert!(encoded_no_run.get("runId").is_none());
+
+        let result: ForceStopThreadResult = serde_json::from_value(serde_json::json!({
+            "outcome": "remote_state_unknown",
+            "sharedWithThreadIds": [],
+            "remoteStop": {
+                "state": "remote_state_unknown",
+                "needsAttention": true,
+                "runId": "run-9",
+                "writerLockHolderThreadId": "thread-holder",
+                "detail": "Runner timed out confirming stop_job.",
+                "updatedAt": "2026-12-21T10:00:00Z"
+            }
+        }))
+        .unwrap();
+        assert_eq!(result.outcome, "remote_state_unknown");
+        let status = result.remote_stop.expect("remoteStop");
+        assert_eq!(status.state, "remote_state_unknown");
+        assert_eq!(status.needs_attention, Some(true));
+        assert_eq!(status.run_id.as_deref(), Some("run-9"));
+        assert_eq!(
+            status.writer_lock_holder_thread_id.as_deref(),
+            Some("thread-holder")
+        );
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("Runner timed out confirming stop_job.")
+        );
     }
 }
