@@ -19,7 +19,8 @@ enum TranscriptLayoutMetrics {
     static let subagentDrawerPaddingH: CGFloat = 12, subagentDrawerPaddingV: CGFloat = 10, subagentDrawerMaxHeight: CGFloat = 260, subagentOpenButtonHeight: CGFloat = 26
     static let noticeCollapsedHeight: CGFloat = 26, noticeCardPaddingH: CGFloat = 10, noticeCardPaddingV: CGFloat = 7
     static let workGroupHeaderHeight: CGFloat = 28, workGroupLivePreviewHeight: CGFloat = 22, workGroupDrawerGap: CGFloat = 4
-    static let workGroupStepRowHeight: CGFloat = 26, workGroupExpandedMaxHeight: CGFloat = 320, workGroupExpandedPaddingV: CGFloat = 4
+    static let workGroupStepRowHeight: CGFloat = 26, workGroupExpandedMaxHeight: CGFloat = 320, workGroupExpandedWithDetailMaxHeight: CGFloat = 440, workGroupExpandedPaddingV: CGFloat = 4
+    static let workGroupStepBodyLeading: CGFloat = 24, workGroupStepBodyPaddingH: CGFloat = 10, workGroupStepBodyPaddingV: CGFloat = 7, workGroupStepBodyGap: CGFloat = 4, workGroupStepBodyBottomPad: CGFloat = 6
     static let checkpointHeight: CGFloat = 20
     static let errorCardPadding: CGFloat = 11, errorIconColumnWidth: CGFloat = 24, errorTitleHeight: CGFloat = 17, errorBodyGap: CGFloat = 4
 
@@ -1613,13 +1614,190 @@ enum TranscriptRowRenderer {
     }
 
     static func previewLine(for row: FfiTranscriptRow, maxCharacters: Int = 240) -> String? {
-        if let text = row.text, let first = firstNonEmptyLine(of: text, maxCharacters: maxCharacters) {
+        if let text = row.text, let first = meaningfulPreviewLine(of: text, maxCharacters: maxCharacters) {
             return first
         }
-        if let detail = row.detail, let first = firstNonEmptyLine(of: detail, maxCharacters: maxCharacters) {
+        if let detail = row.detail, let first = meaningfulPreviewLine(of: detail, maxCharacters: maxCharacters) {
             return first
         }
         return nil
+    }
+
+    private static func meaningfulPreviewLine(of text: String, maxCharacters: Int) -> String? {
+        guard let first = firstNonEmptyLine(of: text, maxCharacters: maxCharacters) else { return nil }
+        if first != "{" && first != "[" { return first }
+        // Legacy cached dynamic_tool rows may still hold pretty-printed JSON starting with `{`.
+        // Skip the opening brace line so inline previews never render a lone `{`.
+        var idx = text.startIndex
+        let end = text.endIndex
+        var scanned = 0
+        while idx < end, scanned < 512 {
+            while idx < end, text[idx].isWhitespace || text[idx].isNewline {
+                text.formIndex(after: &idx)
+                scanned += 1
+            }
+            guard idx < end else { return nil }
+            let lineStart = idx
+            var lastNonSpace = idx
+            var count = 0
+            while idx < end, !text[idx].isNewline {
+                if !text[idx].isWhitespace {
+                    lastNonSpace = text.index(after: idx)
+                }
+                text.formIndex(after: &idx)
+                scanned += 1
+                count += 1
+                if count >= maxCharacters { break }
+            }
+            if lastNonSpace > lineStart {
+                let candidate = String(text[lineStart..<lastNonSpace])
+                if candidate != "{" && candidate != "[" && candidate != "}" && candidate != "]" {
+                    let cleaned = candidate
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ","))
+                        .replacingOccurrences(of: "\"", with: "")
+                    if !cleaned.isEmpty { return cleaned }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func workStepCanExpand(_ row: FfiTranscriptRow) -> Bool {
+        if let t = row.text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if let d = row.detail, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return row.itemType == "dynamic_tool" || row.itemType == "command_execution"
+    }
+
+    static func workStepNeedsHydration(_ row: FfiTranscriptRow) -> Bool {
+        row.itemType == "dynamic_tool" || row.itemType == "command_execution"
+    }
+
+    static func workStepBodyText(
+        for row: FfiTranscriptRow,
+        hydrated: FfiTurnItemDetail?,
+        isLoading: Bool
+    ) -> String {
+        let rawText = (hydrated?.text ?? row.text)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawDetail = (hydrated?.detail ?? row.detail)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var combined: String
+        if !rawText.isEmpty && !rawDetail.isEmpty && rawText != rawDetail {
+            combined = "\(rawText)\n\n\(rawDetail)"
+        } else if !rawText.isEmpty {
+            combined = rawText
+        } else {
+            combined = rawDetail
+        }
+        if isLoading {
+            if combined.isEmpty {
+                return "Loading…"
+            } else if rawDetail.isEmpty && workStepNeedsHydration(row) {
+                combined += "\n\nLoading output…"
+            }
+        }
+        if combined.count > 12_000 {
+            combined = String(combined.prefix(12_000)) + "\n… (truncated)"
+        }
+        return combined
+    }
+
+    static func workStepAttributedBody(
+        for row: FfiTranscriptRow,
+        bodyText: String,
+        style: TranscriptRenderStyle
+    ) -> NSAttributedString {
+        let isReasoning = row.itemType == "reasoning"
+        let font: NSFont = isReasoning
+            ? .systemFont(ofSize: max(CGFloat(style.proseFontSize) - 1.5, 11), weight: .regular)
+            : .monospacedSystemFont(ofSize: max(CGFloat(style.codeFontSize) - 0.5, 10.5), weight: .regular)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 3
+        para.lineBreakMode = .byWordWrapping
+        let baseColor: NSColor = isReasoning ? .secondaryLabelColor : .labelColor
+        let attr = NSMutableAttributedString(
+            string: bodyText,
+            attributes: [.font: font, .foregroundColor: baseColor, .paragraphStyle: para]
+        )
+        // Match Web's ToolCallBody styling: dim leading argument key names (e.g. `command `).
+        if row.itemType == "dynamic_tool" {
+            let ns = bodyText as NSString
+            var lineStart = 0
+            while lineStart < ns.length {
+                let lineRange = ns.lineRange(for: NSRange(location: lineStart, length: 0))
+                let line = ns.substring(with: lineRange)
+                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    break
+                }
+                if let spIdx = line.firstIndex(of: " "), spIdx > line.startIndex {
+                    let key = String(line[..<spIdx])
+                    let isSimpleKey = key.count <= 32 && key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+                    if isSimpleKey {
+                        attr.addAttribute(
+                            .foregroundColor,
+                            value: NSColor.secondaryLabelColor,
+                            range: NSRange(location: lineRange.location, length: (key as NSString).length)
+                        )
+                    }
+                }
+                lineStart = NSMaxRange(lineRange)
+            }
+        }
+        return attr
+    }
+
+    static func workStepRowHeight(
+        for row: FfiTranscriptRow,
+        contentWidth: CGFloat,
+        style: TranscriptRenderStyle,
+        isExpanded: Bool,
+        hydrated: FfiTurnItemDetail?,
+        isLoading: Bool
+    ) -> CGFloat {
+        let M = TranscriptLayoutMetrics.self
+        guard isExpanded else { return M.workGroupStepRowHeight }
+        let body = workStepBodyText(for: row, hydrated: hydrated, isLoading: isLoading)
+        guard !body.isEmpty else { return M.workGroupStepRowHeight }
+        let scrollW = max(80, contentWidth - 18)
+        let stepW = max(40, scrollW - 10)
+        let textW = max(60, stepW - M.workGroupStepBodyLeading - M.workGroupStepBodyPaddingH * 2 - 22)
+        let attr = workStepAttributedBody(for: row, bodyText: body, style: style)
+        let textH = measureAttributedHeight(attr, width: textW)
+        let cardH = max(28, textH + M.workGroupStepBodyPaddingV * 2)
+        return M.workGroupStepRowHeight + M.workGroupStepBodyGap + cardH + M.workGroupStepBodyBottomPad
+    }
+
+    static func workGroupExactHeight(
+        entry: TranscriptRowEntry,
+        contentWidth: CGFloat,
+        style: TranscriptRenderStyle,
+        expanded: Bool,
+        expandedStepIds: Set<String>,
+        hydratedDetails: [String: FfiTurnItemDetail],
+        loadingStepIds: Set<String>
+    ) -> CGFloat {
+        let M = TranscriptLayoutMetrics.self
+        let wg = entry.workGroup
+        let headerH = (wg?.isWorking == true && wg?.latestPreview != nil && !expanded)
+            ? (M.workGroupHeaderHeight + M.workGroupLivePreviewHeight)
+            : M.workGroupHeaderHeight
+        guard expanded, let wg else { return headerH }
+        var hasExpandedStep = false
+        var totalStepsH: CGFloat = 0
+        for step in wg.rows {
+            let stepExp = expandedStepIds.contains(step.itemId)
+            if stepExp { hasExpandedStep = true }
+            totalStepsH += workStepRowHeight(
+                for: step,
+                contentWidth: contentWidth,
+                style: style,
+                isExpanded: stepExp,
+                hydrated: hydratedDetails[step.itemId],
+                isLoading: loadingStepIds.contains(step.itemId)
+            )
+        }
+        let natural = totalStepsH + M.workGroupExpandedPaddingV * 2
+        let maxH = hasExpandedStep ? M.workGroupExpandedWithDetailMaxHeight : M.workGroupExpandedMaxHeight
+        let bodyH = min(maxH, max(M.workGroupStepRowHeight + M.workGroupExpandedPaddingV * 2, natural))
+        return headerH + M.workGroupDrawerGap + bodyH
     }
 
     static func lineCount(of text: String) -> Int {
