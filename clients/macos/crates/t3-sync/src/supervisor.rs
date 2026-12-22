@@ -181,6 +181,7 @@ pub enum SupervisorEvent {
         providers: Vec<ProviderCatalogEntry>,
         quota_accounts: Vec<QuotaAccountView>,
     },
+    KeybindingsUpdated(Vec<crate::config::ResolvedKeybindingRuleView>),
     SessionPermissionsUpdated(Vec<String>),
     TelemetryUpdated(HostResourceTelemetryView),
     AttentionEvents(Vec<AttentionEvent>),
@@ -761,7 +762,11 @@ async fn run_supervisor(
                     })
                     .await;
 
-                // Keep serverConfig stream drained and emit live provider/quota updates.
+                let _ = ev_tx
+                    .send(SupervisorEvent::KeybindingsUpdated(config_store.keybindings()))
+                    .await;
+
+                // Keep serverConfig stream drained and emit live provider/quota/keybinding updates.
                 let cfg_ev_tx = ev_tx.clone();
                 let cfg_task = tokio::spawn(async move {
                     while let Some(res) = cfg_stream.next().await {
@@ -770,12 +775,36 @@ async fn run_supervisor(
                                 if let Ok(ev) = ServerConfigStreamEvent::from_raw(raw)
                                     && config_store.apply_event(&ev)
                                 {
-                                    let _ = cfg_ev_tx
-                                        .send(SupervisorEvent::ConfigUpdated {
-                                            providers: config_store.providers(),
-                                            quota_accounts: config_store.quota_accounts(),
-                                        })
-                                        .await;
+                                    match ev {
+                                        ServerConfigStreamEvent::KeybindingsUpdated { .. } => {
+                                            let _ = cfg_ev_tx
+                                                .send(SupervisorEvent::KeybindingsUpdated(
+                                                    config_store.keybindings(),
+                                                ))
+                                                .await;
+                                        }
+                                        ServerConfigStreamEvent::Snapshot { .. } => {
+                                            let _ = cfg_ev_tx
+                                                .send(SupervisorEvent::ConfigUpdated {
+                                                    providers: config_store.providers(),
+                                                    quota_accounts: config_store.quota_accounts(),
+                                                })
+                                                .await;
+                                            let _ = cfg_ev_tx
+                                                .send(SupervisorEvent::KeybindingsUpdated(
+                                                    config_store.keybindings(),
+                                                ))
+                                                .await;
+                                        }
+                                        _ => {
+                                            let _ = cfg_ev_tx
+                                                .send(SupervisorEvent::ConfigUpdated {
+                                                    providers: config_store.providers(),
+                                                    quota_accounts: config_store.quota_accounts(),
+                                                })
+                                                .await;
+                                        }
+                                    }
                                 }
                             }
                             Err(_) => break,

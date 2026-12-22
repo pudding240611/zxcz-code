@@ -23,10 +23,11 @@ use t3_render::RenderCache;
 use t3_sync::{
     AttentionEvent, CachedThreadSeed, CheckpointTurnSummary, ConnectionState, HudSummary,
     ModelSelectionOption, ModelSelectionOptionValue, PendingQuestion, PendingQuestionOption,
-    PendingRequestCard, QueuedRunSummary, SessionCredentials, ShellPendingRequest,
-    SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary, SupervisorEvent,
-    SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel, ThreadMetadata,
-    ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend, spawn_supervisor,
+    PendingRequestCard, QueuedRunSummary, ResolvedKeybindingRuleView, SessionCredentials,
+    ShellPendingRequest, SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary,
+    SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
+    ThreadMetadata, ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
+    spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
@@ -986,6 +987,33 @@ impl From<ServerProfile> for FfiServerProfile {
 }
 
 /// Callback interface implemented by Swift (MainActor-bridged on the Swift side).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiResolvedKeybinding {
+    pub command: String,
+    pub key: String,
+    pub meta_key: bool,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub mod_key: bool,
+    pub matches_menu_context: bool,
+}
+
+impl From<ResolvedKeybindingRuleView> for FfiResolvedKeybinding {
+    fn from(value: ResolvedKeybindingRuleView) -> Self {
+        Self {
+            command: value.command,
+            key: value.key,
+            meta_key: value.meta_key,
+            ctrl_key: value.ctrl_key,
+            shift_key: value.shift_key,
+            alt_key: value.alt_key,
+            mod_key: value.mod_key,
+            matches_menu_context: value.matches_menu_context,
+        }
+    }
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientObserver: Send + Sync {
     fn on_connection_changed(&self, state: FfiConnectionState);
@@ -1003,6 +1031,7 @@ pub trait ClientObserver: Send + Sync {
         providers: Vec<FfiProviderEntry>,
         quota_accounts: Vec<FfiQuotaAccount>,
     );
+    fn on_keybindings_updated(&self, keybindings: Vec<FfiResolvedKeybinding>);
     fn on_session_permissions_updated(&self, permissions: Vec<String>);
     fn on_telemetry_updated(&self, telemetry: FfiHostTelemetry);
     fn on_attention_events(&self, events: Vec<FfiAttentionEvent>);
@@ -2634,6 +2663,9 @@ fn spawn_observer_delivery(
                             quota_accounts.into_iter().map(Into::into).collect(),
                         );
                     }
+                    SupervisorEvent::KeybindingsUpdated(rules) => {
+                        observer.on_keybindings_updated(rules.into_iter().map(Into::into).collect());
+                    }
                     SupervisorEvent::SessionPermissionsUpdated(permissions) => {
                         observer.on_session_permissions_updated(permissions);
                     }
@@ -2811,6 +2843,7 @@ mod tests {
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
             fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_keybindings_updated(&self, _: Vec<FfiResolvedKeybinding>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
             fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
@@ -2865,6 +2898,7 @@ mod tests {
             fn on_thread_updated(&self, _: FfiThreadDetailViewModel) {}
             fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_keybindings_updated(&self, _: Vec<FfiResolvedKeybinding>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
             fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
@@ -2976,6 +3010,7 @@ mod tests {
             fn on_thread_updated(&self, view: FfiThreadDetailViewModel) { let _ = self.1.send(view.visit_id); }
             fn on_thread_delta(&self, _: FfiThreadDelta) {}
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_keybindings_updated(&self, _: Vec<FfiResolvedKeybinding>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
             fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}
@@ -3129,6 +3164,7 @@ mod tests {
                 let _ = self.delta_tx.send(());
             }
             fn on_config_updated(&self, _: Vec<FfiProviderEntry>, _: Vec<FfiQuotaAccount>) {}
+            fn on_keybindings_updated(&self, _: Vec<FfiResolvedKeybinding>) {}
             fn on_session_permissions_updated(&self, _: Vec<String>) {}
             fn on_telemetry_updated(&self, _: FfiHostTelemetry) {}
             fn on_attention_events(&self, _: Vec<FfiAttentionEvent>) {}

@@ -102,13 +102,60 @@ extension FocusedValues {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func optionalKeyboardShortcut(_ shortcut: KeyboardShortcut?) -> some View {
+        if let shortcut {
+            self.keyboardShortcut(shortcut)
+        } else {
+            self
+        }
+    }
+}
+
+private extension ResolvedMenuBinding {
+    var swiftUIShortcut: KeyboardShortcut? {
+        guard let activeKey else { return nil }
+        guard let equivalent = Self.keyEquivalent(for: activeKey) else { return nil }
+        var eventModifiers: EventModifiers = []
+        if activeModifiers.contains(.command) { eventModifiers.insert(.command) }
+        if activeModifiers.contains(.shift) { eventModifiers.insert(.shift) }
+        if activeModifiers.contains(.option) { eventModifiers.insert(.option) }
+        if activeModifiers.contains(.control) { eventModifiers.insert(.control) }
+        return KeyboardShortcut(equivalent, modifiers: eventModifiers)
+    }
+
+    private static func keyEquivalent(for key: String) -> KeyEquivalent? {
+        switch key.lowercased() {
+        case " ", "space": return .space
+        case "escape": return .escape
+        case "return", "enter": return .return
+        case "tab": return .tab
+        case "delete", "backspace": return .delete
+        case "arrowup": return .upArrow
+        case "arrowdown": return .downArrow
+        case "arrowleft": return .leftArrow
+        case "arrowright": return .rightArrow
+        default:
+            guard key.count == 1, let ch = key.first else { return nil }
+            return KeyEquivalent(ch)
+        }
+    }
+}
+
 /// Complete macOS menu bar (`App / File / Edit / View / Thread / Go / Window / Help`)
-/// with Web-aligned, conflict-free shortcuts.
+/// with Web-aligned, conflict-free shortcuts synced from server keybindings.
 struct ZxczMenuCommands: Commands {
     let store: ClientStore?
     @FocusedValue(\.workbenchActions) private var actions
 
+    private static let fallbackBindingsById = MenuShortcutResolver.resolveById(serverRules: [])
     private var hasStore: Bool { store != nil }
+
+    private func menuShortcut(for id: String) -> KeyboardShortcut? {
+        let binding = store?.resolvedMenuBindingsById[id] ?? Self.fallbackBindingsById[id]
+        return binding?.swiftUIShortcut
+    }
 
     var body: some Commands {
         // MARK: - App Menu
@@ -122,13 +169,13 @@ struct ZxczMenuCommands: Commands {
             Button("Connect / Pair Server…") {
                 store?.showPairingSheet = true
             }
-            .keyboardShortcut(",", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "app.pair"))
             .disabled(!hasStore)
 
             Button("Reconnect Now") {
                 store?.reconnectNow()
             }
-            .keyboardShortcut("r", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "app.reconnect"))
             .disabled(!hasStore)
         }
 
@@ -137,19 +184,19 @@ struct ZxczMenuCommands: Commands {
             Button("New Thread") {
                 store?.quickCreateThread()
             }
-            .keyboardShortcut("n", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "file.newThread"))
             .disabled(!hasStore)
 
             Button("New Worktree / Custom Thread…") {
                 store?.showNewThreadSheet = true
             }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "file.newCustomThread"))
             .disabled(!hasStore)
 
             Button("New Project…") {
                 store?.showNewProjectSheet = true
             }
-            .keyboardShortcut("n", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(menuShortcut(for: "file.newProject"))
             .disabled(!hasStore)
 
             Divider()
@@ -157,7 +204,7 @@ struct ZxczMenuCommands: Commands {
             Button("Multi-Model Broadcast…") {
                 store?.showMultiModelSheet = true
             }
-            .keyboardShortcut("m", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(menuShortcut(for: "file.multiModel"))
             .disabled(!hasStore)
 
             Button("Quick Prompt Panel…") {
@@ -165,7 +212,7 @@ struct ZxczMenuCommands: Commands {
                     QuickPromptPanelController.shared.toggle(store: store)
                 }
             }
-            .keyboardShortcut("j", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "file.quickPrompt"))
             .disabled(!hasStore)
 
             Divider()
@@ -173,7 +220,7 @@ struct ZxczMenuCommands: Commands {
             Button("Open Primary Thread in Browser") {
                 store?.openSelectedThreadInBrowser()
             }
-            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "file.openInBrowser"))
             .disabled(store?.actionableSelectedThreadId == nil)
 
             Button("Export Thread as Markdown…") {
@@ -200,19 +247,19 @@ struct ZxczMenuCommands: Commands {
                     store?.showTranscriptFind = true
                 }
             }
-            .keyboardShortcut("f", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "edit.find"))
             .disabled(!(actions?.canFind ?? (store?.selectedThreadId != nil)))
 
             Button("Find Next") {
                 actions?.findNext?()
             }
-            .keyboardShortcut("g", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "edit.findNext"))
             .disabled(!(actions?.canNavigateFindMatches ?? false))
 
             Button("Find Previous") {
                 actions?.findPrevious?()
             }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "edit.findPrevious"))
             .disabled(!(actions?.canNavigateFindMatches ?? false))
         }
 
@@ -221,19 +268,19 @@ struct ZxczMenuCommands: Commands {
             Button("Toggle Sidebar") {
                 actions?.toggleSidebar?()
             }
-            .keyboardShortcut("b", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "view.toggleSidebar"))
             .disabled(actions?.toggleSidebar == nil)
 
             Button("Toggle Terminal Drawer") {
                 actions?.toggleTerminal?()
             }
-            .keyboardShortcut("j", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "view.toggleTerminal"))
             .disabled(!(actions?.canToggleTerminal ?? false))
 
             Button("Inspect Primary Thread Diff") {
                 store?.openDiffInspector()
             }
-            .keyboardShortcut("d", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "view.inspectDiff"))
             .disabled(store?.actionableSelectedThreadId == nil)
 
             Divider()
@@ -258,25 +305,25 @@ struct ZxczMenuCommands: Commands {
             Button("Toggle 2×2 Grid Monitor") {
                 store?.showGridMonitor.toggle()
             }
-            .keyboardShortcut("g", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(menuShortcut(for: "view.gridMonitor"))
             .disabled(!hasStore)
 
             Button("Command Palette…") {
                 store?.showCommandPalette = true
             }
-            .keyboardShortcut("k", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "view.commandPalette"))
             .disabled(!hasStore)
 
             Button("Personal Command Center…") {
                 store?.openControlCenter(.quota)
             }
-            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "view.controlCenter"))
             .disabled(!hasStore)
 
             Button("Approvals & Input Inbox…") {
                 store?.showApprovalsInbox = true
             }
-            .keyboardShortcut("a", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "view.approvalsInbox"))
             .disabled(!hasStore)
         }
 
@@ -285,13 +332,13 @@ struct ZxczMenuCommands: Commands {
             Button("Select Model…") {
                 actions?.toggleModelPicker?()
             }
-            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "thread.selectModel"))
             .disabled(!(actions?.canToggleModelPicker ?? false))
 
             Button("Cycle Reasoning Effort") {
                 actions?.cycleReasoningEffort?()
             }
-            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "thread.cycleEffort"))
             .disabled(!(actions?.canCycleReasoningEffort ?? false))
 
             Button(actions?.isPlanMode == true ? "Switch to Build Mode" : "Switch to Plan Mode") {
@@ -304,13 +351,13 @@ struct ZxczMenuCommands: Commands {
             Button(actions?.isActiveThreadSettled == true ? "Unsettle Thread" : "Settle Thread") {
                 actions?.toggleSettleThread?()
             }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "thread.toggleSettle"))
             .disabled(!(actions?.hasActionableThread ?? false))
 
             Button(actions?.isActiveThreadPinned == true ? "Unpin Thread" : "Pin Thread") {
                 actions?.togglePinThread?()
             }
-            .keyboardShortcut("p", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "thread.togglePin"))
             .disabled(!(actions?.hasActionableThread ?? false))
 
             Button("Archive Thread") {
@@ -328,7 +375,7 @@ struct ZxczMenuCommands: Commands {
             Button("Stop Active Run") {
                 actions?.stopActiveRun?()
             }
-            .keyboardShortcut(".", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "thread.stopRun"))
             .disabled(!(actions?.hasActiveRun ?? false))
         }
 
@@ -337,7 +384,7 @@ struct ZxczMenuCommands: Commands {
             Button("Quick Switcher (Search Threads)…") {
                 store?.showQuickSwitcher = true
             }
-            .keyboardShortcut("p", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "go.quickSwitcher"))
             .disabled(!hasStore)
 
             Divider()
@@ -345,25 +392,25 @@ struct ZxczMenuCommands: Commands {
             Button("Back") {
                 actions?.goBack?()
             }
-            .keyboardShortcut("[", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "go.back"))
             .disabled(!(actions?.canGoBack ?? false))
 
             Button("Forward") {
                 actions?.goForward?()
             }
-            .keyboardShortcut("]", modifiers: .command)
+            .optionalKeyboardShortcut(menuShortcut(for: "go.forward"))
             .disabled(!(actions?.canGoForward ?? false))
 
             Button("Previous Thread") {
                 actions?.selectPreviousThread?()
             }
-            .keyboardShortcut("[", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.previousThread"))
             .disabled((actions?.jumpThreadTitles.isEmpty ?? true))
 
             Button("Next Thread") {
                 actions?.selectNextThread?()
             }
-            .keyboardShortcut("]", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.nextThread"))
             .disabled((actions?.jumpThreadTitles.isEmpty ?? true))
 
             Divider()
@@ -375,7 +422,7 @@ struct ZxczMenuCommands: Commands {
                 Button(label) {
                     actions?.jumpToThread?(index)
                 }
-                .keyboardShortcut(KeyEquivalent(Character("\(index)")), modifiers: .command)
+                .optionalKeyboardShortcut(menuShortcut(for: "go.thread\(index)"))
                 .disabled(!hasThread)
             }
 
@@ -385,42 +432,42 @@ struct ZxczMenuCommands: Commands {
                 store?.showGridMonitor = false
                 store?.mainDestination = .chat
             }
-            .keyboardShortcut("1", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.chat"))
             .disabled(!hasStore)
 
             Button("Usage & Quotas") {
                 store?.showGridMonitor = false
                 store?.mainDestination = .usage
             }
-            .keyboardShortcut("2", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.usage"))
             .disabled(!hasStore)
 
             Button("Pull Requests") {
                 store?.showGridMonitor = false
                 store?.mainDestination = .pullRequests
             }
-            .keyboardShortcut("3", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.pullRequests"))
             .disabled(!hasStore)
 
             Button("Issues") {
                 store?.showGridMonitor = false
                 store?.mainDestination = .issues
             }
-            .keyboardShortcut("4", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.issues"))
             .disabled(!hasStore)
 
             Button("Workflows") {
                 store?.showGridMonitor = false
                 store?.mainDestination = .workflows
             }
-            .keyboardShortcut("5", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.workflows"))
             .disabled(!hasStore)
 
             Button("Scheduled Tasks") {
                 store?.showGridMonitor = false
                 store?.mainDestination = .scheduledTasks
             }
-            .keyboardShortcut("6", modifiers: [.command, .control])
+            .optionalKeyboardShortcut(menuShortcut(for: "go.section.scheduledTasks"))
             .disabled(!hasStore)
         }
 
@@ -431,7 +478,7 @@ struct ZxczMenuCommands: Commands {
             Button("Open Primary Thread in New Window / Tab") {
                 actions?.openThreadInNewWindow?()
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(menuShortcut(for: "window.openThreadWindow"))
             .disabled(actions?.openThreadInNewWindow == nil || store?.selectedThreadId == nil)
 
             Button("Close Second Session") {

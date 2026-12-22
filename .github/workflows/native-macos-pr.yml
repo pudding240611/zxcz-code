@@ -168,7 +168,8 @@ jobs:
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
             "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
-            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/RemoteStopPresentation.swift" \
+            "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/MenuNavigationState.swift" \
+            "$s/App/RemoteStopPresentation.swift" \
             "$s/App/RpcErrorFormatter.swift" "$s/App/SidebarGrouping.swift" \
             "$s/App/ThreadRowDeltaStore.swift" "$s/App/ThreadRowDeltaStore+FFI.swift" \
             "$s/App/WorkbenchSession.swift" \

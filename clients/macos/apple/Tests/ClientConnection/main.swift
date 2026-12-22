@@ -2763,6 +2763,41 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.secondaryDiffNotice.truncated && store.secondaryDiffNotice.incomplete && store.secondaryDiffNotice.fallbackPreviewTitle == "Working Tree")
     precondition(core.diffPreviewRequests.count == 2)
     precondition(core.diffPreviewRequests[0].cwd == "/remote/workspace" && core.diffPreviewRequests[1].cwd == "/remote/workspace-sec")
+
+    // Regression 9 (#278: server keybindings update menu shortcuts live and reset to defaults on disconnect):
+    precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.displayShortcut == "⌘J")
+    obsA3.onKeybindingsUpdated(keybindings: [
+        FfiResolvedKeybinding(
+            command: "terminal.toggle",
+            key: "`",
+            metaKey: false,
+            ctrlKey: true,
+            shiftKey: false,
+            altKey: false,
+            modKey: false,
+            matchesMenuContext: true
+        ),
+        FfiResolvedKeybinding(
+            command: "commandPalette.toggle",
+            key: "k",
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: true,
+            altKey: false,
+            modKey: true,
+            matchesMenuContext: true
+        ),
+    ])
+    await drainObserver()
+    precondition(store.serverKeybindings.count == 2, "serverKeybindings must record received server rules")
+    precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.displayShortcut == "⌃`", "terminal.toggle must reflect server override")
+    precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.isServerOverride == true)
+    precondition(store.resolvedMenuBindingsById["view.commandPalette"]?.displayShortcut == "⇧⌘K", "commandPalette.toggle must reflect server override")
+    precondition(MenuShortcutResolver.duplicateGroups(in: store.resolvedMenuBindings).isEmpty, "live server keybindings must remain duplicate-free")
+
+    store.disconnect()
+    precondition(store.serverKeybindings.isEmpty, "disconnect must clear server keybindings")
+    precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.displayShortcut == "⌘J", "disconnect must restore default menu shortcuts")
 }
 
 try await check()
