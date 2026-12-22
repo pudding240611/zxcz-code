@@ -40,6 +40,7 @@ struct TranscriptTableView: View, Equatable {
     private let onReusePrompt: ((String) -> Void)?
     private let onForkResponse: ((String, String?) -> Void)?
     private let onOpenChildThread: ((String) -> Void)?
+    private let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
     private let formatTimestamp: ((String?) -> String?)?
     private let hasMoreHistory: Bool
     private let isLoadingOlderHistory: Bool
@@ -64,6 +65,7 @@ struct TranscriptTableView: View, Equatable {
         onReusePrompt: ((String) -> Void)? = nil,
         onForkResponse: ((String, String?) -> Void)? = nil,
         onOpenChildThread: ((String) -> Void)? = nil,
+        onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)? = nil,
         formatTimestamp: ((String?) -> String?)? = nil,
         hasMoreHistory: Bool = false,
         isLoadingOlderHistory: Bool = false,
@@ -83,6 +85,7 @@ struct TranscriptTableView: View, Equatable {
         self.onReusePrompt = onReusePrompt
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
+        self.onFetchStepDetail = onFetchStepDetail
         self.formatTimestamp = formatTimestamp
         self.hasMoreHistory = hasMoreHistory
         self.isLoadingOlderHistory = isLoadingOlderHistory
@@ -116,6 +119,7 @@ struct TranscriptTableView: View, Equatable {
         self.onReusePrompt = nil
         self.onForkResponse = nil
         self.onOpenChildThread = nil
+        self.onFetchStepDetail = nil
         self.formatTimestamp = nil
         self.hasMoreHistory = hasMoreHistory
         self.isLoadingOlderHistory = isLoadingOlderHistory
@@ -158,6 +162,7 @@ struct TranscriptTableView: View, Equatable {
                 onReusePrompt: onReusePrompt,
                 onForkResponse: onForkResponse,
                 onOpenChildThread: onOpenChildThread,
+                onFetchStepDetail: onFetchStepDetail,
                 formatTimestamp: formatTimestamp,
                 hasMoreHistory: hasMoreHistory,
                 isLoadingOlderHistory: isLoadingOlderHistory,
@@ -265,6 +270,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let onReusePrompt: ((String) -> Void)?
     let onForkResponse: ((String, String?) -> Void)?
     let onOpenChildThread: ((String) -> Void)?
+    let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
     let formatTimestamp: ((String?) -> String?)?
     let hasMoreHistory: Bool
     let isLoadingOlderHistory: Bool
@@ -288,6 +294,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         onReusePrompt: ((String) -> Void)?,
         onForkResponse: ((String, String?) -> Void)?,
         onOpenChildThread: ((String) -> Void)?,
+        onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?,
         formatTimestamp: ((String?) -> String?)?,
         hasMoreHistory: Bool,
         isLoadingOlderHistory: Bool,
@@ -310,6 +317,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         self.onReusePrompt = onReusePrompt
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
+        self.onFetchStepDetail = onFetchStepDetail
         self.formatTimestamp = formatTimestamp
         self.hasMoreHistory = hasMoreHistory
         self.isLoadingOlderHistory = isLoadingOlderHistory
@@ -334,6 +342,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.onReusePrompt = onReusePrompt
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
+        coord.onFetchStepDetail = onFetchStepDetail
         coord.formatTimestamp = formatTimestamp
         coord.hasMoreHistory = hasMoreHistory
         coord.isLoadingOlderHistory = isLoadingOlderHistory
@@ -380,6 +389,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         coord.onReusePrompt = onReusePrompt
         coord.onForkResponse = onForkResponse
         coord.onOpenChildThread = onOpenChildThread
+        coord.onFetchStepDetail = onFetchStepDetail
         coord.formatTimestamp = formatTimestamp
         coord.hasMoreHistory = hasMoreHistory
         coord.isLoadingOlderHistory = isLoadingOlderHistory
@@ -665,6 +675,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     var onReusePrompt: ((String) -> Void)?
     var onForkResponse: ((String, String?) -> Void)?
     var onOpenChildThread: ((String) -> Void)?
+    var onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
     var formatTimestamp: ((String?) -> String?)?
     var hasMoreHistory: Bool = false
     var isLoadingOlderHistory: Bool = false
@@ -716,6 +727,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private var sessionFallbackSegments: [String: (style: TranscriptRenderStyle, segments: [TranscriptAssistantSegment])] = [:]
     private var lastExactHeightByItemId: [String: CGFloat] = [:]
     private var expandedOverrides: [String: Bool] = [:]
+    private(set) var expandedWorkStepIds = Set<String>()
+    private var hydratedStepDetails: [String: FfiTurnItemDetail] = [:]
+    private var loadingStepIds = Set<String>()
     private var stickyExpandedThinkingIds: Set<String> = []
     private var pendingInitialApply: (source: PendingApplySource, style: TranscriptRenderStyle)?
     private var pendingRefinementItemIds: Set<String> = []
@@ -1040,6 +1054,9 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                         activeAnimatedScrolls = 0
                         tailFollow.resetForThreadSwitch()
                         expandedOverrides.removeAll(keepingCapacity: true)
+                        expandedWorkStepIds.removeAll(keepingCapacity: true)
+                        hydratedStepDetails.removeAll(keepingCapacity: true)
+                        loadingStepIds.removeAll(keepingCapacity: true)
                         stickyExpandedThinkingIds.removeAll(keepingCapacity: true)
                         for entry in nextEntries where entry.row.itemType == "reasoning" && entry.row.streaming {
                             stickyExpandedThinkingIds.insert(entry.itemId)
@@ -1366,6 +1383,62 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         }
     }
 
+    func toggleWorkStepExpanded(groupId: String, stepItemId: String) {
+        let nowExpanded: Bool
+        if expandedWorkStepIds.contains(stepItemId) {
+            expandedWorkStepIds.remove(stepItemId)
+            nowExpanded = false
+        } else {
+            expandedWorkStepIds.insert(stepItemId)
+            nowExpanded = true
+        }
+        refreshWorkGroupLayout(groupId: groupId)
+
+        guard nowExpanded,
+              hydratedStepDetails[stepItemId] == nil,
+              !loadingStepIds.contains(stepItemId),
+              let onFetchStepDetail,
+              let groupEntry = entries.first(where: { $0.itemId == groupId }),
+              let stepRow = groupEntry.workGroup?.rows.first(where: { $0.itemId == stepItemId }),
+              TranscriptRowRenderer.workStepNeedsHydration(stepRow) else {
+            return
+        }
+
+        loadingStepIds.insert(stepItemId)
+        refreshWorkGroupLayout(groupId: groupId)
+        let expectedGen = sessionGeneration
+        Task { @MainActor [weak self] in
+            let fetched = await onFetchStepDetail(stepItemId)
+            guard let self, self.sessionGeneration == expectedGen else { return }
+            self.loadingStepIds.remove(stepItemId)
+            if let fetched {
+                self.hydratedStepDetails[stepItemId] = fetched
+            }
+            self.refreshWorkGroupLayout(groupId: groupId)
+        }
+    }
+
+    private func refreshWorkGroupLayout(groupId: String) {
+        guard let idx = entries.firstIndex(where: { $0.itemId == groupId }) else { return }
+        heightCache.invalidate(itemId: groupId)
+        lastExactHeightByItemId.removeValue(forKey: groupId)
+        guard let tableView, tableView.numberOfColumns > 0 else { return }
+        let wasPinned = tailFollow.isPinnedToBottom
+        let prevDocH = tableView.frame.height
+        withProgrammaticScroll {
+            let set = IndexSet(integer: idx)
+            withoutAnimation {
+                reconfigureMountedCellsAndNoteHeights(set, in: tableView)
+            }
+            if wasPinned {
+                scrollToBottomImmediate()
+            } else {
+                tableView.tile()
+                recheckPinnedAfterClamp(docShrankOrViewportGrew: tableView.frame.height < prevDocH - 0.5)
+            }
+        }
+    }
+
     @objc func clipViewBoundsDidChange(_ notification: Notification) {
         guard let scrollView, let docView = scrollView.documentView else { return }
         let curMinY = scrollView.contentView.bounds.minY
@@ -1473,13 +1546,26 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         if isInTransientLiveResize {
             return TranscriptRowRenderer.estimateHeight(entry: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         }
+        let kind = TranscriptRowKind.classify(entry.row)
+        if kind == .workGroup {
+            let exact = TranscriptRowRenderer.workGroupExactHeight(
+                entry: entry,
+                contentWidth: width,
+                style: style,
+                expanded: expanded,
+                expandedStepIds: expandedWorkStepIds,
+                hydratedDetails: hydratedStepDetails,
+                loadingStepIds: loadingStepIds
+            )
+            lastExactHeightByItemId[entry.itemId] = exact
+            return exact
+        }
         let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
         if let cached = heightCache.height(for: key) {
             lastExactHeightByItemId[entry.itemId] = cached
             return cached
         }
 
-        let kind = TranscriptRowKind.classify(entry.row)
         if kind == .assistant {
             if renderCache.hasPreparedContent(for: entry, style: style, expanded: expanded) {
                 let exact = TranscriptRowRenderer.computeExactHeight(
@@ -1522,7 +1608,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         let prepared = renderCache.hasPreparedContent(for: entry, style: style, expanded: expanded)
         if !prepared {
             scheduleAsyncPreparation(for: entry, expanded: expanded)
-        } else if !isInTransientLiveResize {
+        } else if !isInTransientLiveResize && TranscriptRowKind.classify(item) != .workGroup {
             let key = TranscriptRowRenderer.cacheKey(for: entry, contentWidth: width, style: style, expanded: expanded, showAssistantActionBar: showAssistantActionBar)
             if heightCache.peek(for: key) == nil {
                 let currentRect = tableView.rect(ofRow: row)
@@ -1621,7 +1707,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 style: style,
                 expanded: expanded,
                 highlightedRowId: highlightedRowId,
-                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+                expandedStepIds: expandedWorkStepIds,
+                hydratedDetails: hydratedStepDetails,
+                loadingStepIds: loadingStepIds,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) },
+                onToggleStep: { [weak self] gid, sid in self?.toggleWorkStepExpanded(groupId: gid, stepItemId: sid) }
             )
             cell.applySearchHighlight(false, style: style)
             return cell
@@ -2053,7 +2143,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
                 style: style,
                 expanded: expanded,
                 highlightedRowId: highlightedRowId,
-                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) }
+                expandedStepIds: expandedWorkStepIds,
+                hydratedDetails: hydratedStepDetails,
+                loadingStepIds: loadingStepIds,
+                onToggleExpand: { [weak self] in self?.toggleExpanded(itemId: $0) },
+                onToggleStep: { [weak self] gid, sid in self?.toggleWorkStepExpanded(groupId: gid, stepItemId: sid) }
             )
             cell.applySearchHighlight(false, style: style)
             return true

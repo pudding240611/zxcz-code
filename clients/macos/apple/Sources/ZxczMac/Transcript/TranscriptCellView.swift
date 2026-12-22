@@ -1575,25 +1575,82 @@ final class TranscriptNoticeCellView: TranscriptBaseCellView {
 
 private final class TranscriptWorkStepRowView: NSView {
     override var isFlipped: Bool { true }
+    private let headerBg = TranscriptFlippedView()
+    private let headerButton = NSButton()
     private let statusIcon = TranscriptBaseCellView.makeSymbolView()
     private let stepIcon = TranscriptBaseCellView.makeSymbolView()
     private let titleLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11.5, weight: .medium), color: .labelColor, lineBreakMode: .byTruncatingMiddle)
     private let previewLabel = TranscriptBaseCellView.makeLabel(font: .systemFont(ofSize: 11.5, weight: .regular), color: .tertiaryLabelColor)
+    private let chevronView = TranscriptBaseCellView.makeSymbolView()
+
+    private let bodyCard = TranscriptFlippedView()
+    private let bodyTextView = TranscriptBaseCellView.makeProseTextView()
+    private let copyButton = NSButton()
+
+    private var itemId = ""
     private var hasPreview = false
+    private var canExpand = false
+    private var isStepExpanded = false
+    private var copyPayload = ""
+    private var onToggle: ((String) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        ([statusIcon, stepIcon, titleLabel, previewLabel] as [NSView]).forEach { addSubview($0) }
+        addSubview(headerBg)
+        ([statusIcon, stepIcon, titleLabel, previewLabel, chevronView] as [NSView]).forEach { headerBg.addSubview($0) }
+        headerButton.isBordered = false
+        headerButton.title = ""
+        headerButton.target = self
+        headerButton.action = #selector(handleToggle)
+        headerBg.addSubview(headerButton)
+
+        bodyCard.isHidden = true
+        bodyTextView.textContainer?.lineBreakMode = .byWordWrapping
+        copyButton.isBordered = false
+        copyButton.imagePosition = .imageOnly
+        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy")
+        copyButton.contentTintColor = .tertiaryLabelColor
+        copyButton.toolTip = "Copy"
+        copyButton.target = self
+        copyButton.action = #selector(handleCopy)
+        bodyCard.addSubview(bodyTextView)
+        bodyCard.addSubview(copyButton)
+        addSubview(bodyCard)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
-    func configure(row: FfiTranscriptRow, style: TranscriptRenderStyle, isHighlighted: Bool) {
+    func configure(
+        row: FfiTranscriptRow,
+        style: TranscriptRenderStyle,
+        isHighlighted: Bool,
+        isExpanded: Bool,
+        hydratedDetail: FfiTurnItemDetail?,
+        isLoading: Bool,
+        onToggle: ((String) -> Void)?
+    ) {
+        self.itemId = row.itemId
+        self.onToggle = onToggle
+        self.canExpand = TranscriptRowRenderer.workStepCanExpand(row)
+        self.isStepExpanded = isExpanded && canExpand
+
         if isHighlighted {
-            TranscriptBaseCellView.styleLayer(self, bg: style.accentNSColor.withAlphaComponent(0.12), border: style.accentNSColor.withAlphaComponent(0.65), borderWidth: 1.0, radius: 6, isDark: style.isDark)
+            TranscriptBaseCellView.styleLayer(headerBg, bg: style.accentNSColor.withAlphaComponent(0.12), border: style.accentNSColor.withAlphaComponent(0.65), borderWidth: 1.0, radius: 6, isDark: style.isDark)
         } else {
-            TranscriptBaseCellView.styleLayer(self, bg: nil, isDark: style.isDark)
+            TranscriptBaseCellView.styleLayer(headerBg, bg: nil, isDark: style.isDark)
+        }
+
+        headerButton.isEnabled = canExpand
+        chevronView.isHidden = !canExpand
+        if canExpand {
+            TranscriptBaseCellView.setSymbol(
+                chevronView,
+                name: isStepExpanded ? "chevron.down" : "chevron.right",
+                size: 8.5,
+                weight: .semibold,
+                color: .tertiaryLabelColor
+            )
         }
 
         if row.itemType == "reasoning" {
@@ -1602,7 +1659,7 @@ private final class TranscriptWorkStepRowView: NSView {
             titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
             titleLabel.textColor = .secondaryLabelColor
             titleLabel.stringValue = row.streaming ? "Thinking…" : "Thought"
-            let preview = TranscriptRowRenderer.previewLine(for: row, maxCharacters: 180) ?? ""
+            let preview = isStepExpanded ? "" : (TranscriptRowRenderer.previewLine(for: row, maxCharacters: 180) ?? "")
             hasPreview = !preview.isEmpty
             previewLabel.stringValue = preview
             previewLabel.isHidden = !hasPreview
@@ -1621,7 +1678,7 @@ private final class TranscriptWorkStepRowView: NSView {
             titleLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
             titleLabel.textColor = .labelColor
             titleLabel.stringValue = app.label
-            let preview = TranscriptRowRenderer.previewLine(for: row, maxCharacters: 140)
+            let preview = isStepExpanded ? nil : TranscriptRowRenderer.previewLine(for: row, maxCharacters: 140)
             if let preview, !preview.isEmpty, preview != app.label {
                 hasPreview = true
                 previewLabel.stringValue = preview
@@ -1632,26 +1689,83 @@ private final class TranscriptWorkStepRowView: NSView {
                 previewLabel.isHidden = true
             }
         }
+        headerButton.setAccessibilityLabel(titleLabel.stringValue)
+
+        if isStepExpanded {
+            let body = TranscriptRowRenderer.workStepBodyText(for: row, hydrated: hydratedDetail, isLoading: isLoading)
+            copyPayload = body
+            if body.isEmpty {
+                bodyCard.isHidden = true
+            } else {
+                bodyCard.isHidden = false
+                let surfaceBg = style.isDark ? NSColor(white: 1, alpha: 0.035) : NSColor(white: 0, alpha: 0.03)
+                let borderCol = NSColor.separatorColor.withAlphaComponent(style.isDark ? 0.28 : 0.22)
+                TranscriptBaseCellView.styleLayer(bodyCard, bg: surfaceBg, border: borderCol, borderWidth: 0.75, radius: 7, isDark: style.isDark)
+                let attr = TranscriptRowRenderer.workStepAttributedBody(for: row, bodyText: body, style: style)
+                bodyTextView.textStorage?.setAttributedString(attr)
+                copyButton.isHidden = isLoading && body == "Loading…"
+            }
+        } else {
+            copyPayload = ""
+            bodyCard.isHidden = true
+        }
         needsLayout = true
+    }
+
+    @objc private func handleToggle() {
+        guard canExpand else { return }
+        onToggle?(itemId)
+    }
+
+    @objc private func handleCopy() {
+        guard !copyPayload.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(copyPayload, forType: .string)
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+        copyButton.contentTintColor = .systemGreen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy")
+            self?.copyButton.contentTintColor = .tertiaryLabelColor
+        }
     }
 
     override func layout() {
         super.layout()
-        let h = bounds.height
+        let M = TranscriptLayoutMetrics.self
+        let headerH = M.workGroupStepRowHeight
+        headerBg.frame = NSRect(x: 0, y: 0, width: bounds.width, height: headerH)
+        headerButton.frame = headerBg.bounds
+
         var x: CGFloat = 6
-        statusIcon.frame = NSRect(x: x, y: floor((h - 12) / 2), width: 12, height: 12); x += 18
+        statusIcon.frame = NSRect(x: x, y: floor((headerH - 12) / 2), width: 12, height: 12); x += 18
         if !stepIcon.isHidden {
-            stepIcon.frame = NSRect(x: x, y: floor((h - 12) / 2), width: 13, height: 12); x += 18
+            stepIcon.frame = NSRect(x: x, y: floor((headerH - 12) / 2), width: 13, height: 12); x += 18
         }
-        let maxRight = bounds.width - 8
+        let maxRight = canExpand ? (bounds.width - 22) : (bounds.width - 8)
+        if canExpand {
+            chevronView.frame = NSRect(x: bounds.width - 16, y: floor((headerH - 10) / 2), width: 10, height: 10)
+        }
         titleLabel.sizeToFit()
         let maxTitleW = hasPreview ? min(titleLabel.frame.width, max(80, (maxRight - x) * 0.58)) : max(40, maxRight - x)
-        titleLabel.frame = NSRect(x: x, y: floor((h - titleLabel.frame.height) / 2), width: maxTitleW, height: titleLabel.frame.height)
+        titleLabel.frame = NSRect(x: x, y: floor((headerH - titleLabel.frame.height) / 2), width: maxTitleW, height: titleLabel.frame.height)
         x = titleLabel.frame.maxX + 8
         if hasPreview && x < maxRight - 20 {
-            previewLabel.frame = NSRect(x: x, y: floor((h - 15) / 2), width: maxRight - x, height: 15)
+            previewLabel.frame = NSRect(x: x, y: floor((headerH - 15) / 2), width: maxRight - x, height: 15)
         } else {
             previewLabel.frame = .zero
+        }
+
+        if isStepExpanded && !bodyCard.isHidden {
+            let cardX = M.workGroupStepBodyLeading
+            let cardY = headerH + M.workGroupStepBodyGap
+            let cardW = max(60, bounds.width - cardX - 4)
+            let cardH = max(28, bounds.height - cardY - M.workGroupStepBodyBottomPad)
+            bodyCard.frame = NSRect(x: cardX, y: cardY, width: cardW, height: cardH)
+            let textW = max(40, cardW - M.workGroupStepBodyPaddingH * 2 - 22)
+            let textH = max(14, cardH - M.workGroupStepBodyPaddingV * 2)
+            bodyTextView.frame = NSRect(x: M.workGroupStepBodyPaddingH, y: M.workGroupStepBodyPaddingV, width: textW, height: textH)
+            bodyTextView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
+            copyButton.frame = NSRect(x: max(6, cardW - 24), y: 5, width: 18, height: 18)
         }
     }
 }
@@ -1672,7 +1786,13 @@ final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
     private var groupId = "", expanded = false, showLivePreview = false
     private var stepCount = 0
     private var lastGroupId: String?
+    private var currentRows: [FfiTranscriptRow] = []
+    private var currentStyle: TranscriptRenderStyle?
+    private var currentExpandedStepIds: Set<String> = []
+    private var currentHydratedDetails: [String: FfiTurnItemDetail] = [:]
+    private var currentLoadingStepIds: Set<String> = []
     private var onToggleExpand: ((String) -> Void)?
+    private var onToggleStep: ((String, String) -> Void)?
 
     var drawerClipHeightForTesting: CGFloat { drawerScroll.contentView.bounds.height }
     var drawerAllowsVerticalScrollForTesting: Bool { drawerScroll.allowVerticalScroll }
@@ -1697,6 +1817,11 @@ final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
         super.prepareForReuse()
         lastGroupId = nil
         onToggleExpand = nil
+        onToggleStep = nil
+        currentRows = []
+        currentExpandedStepIds = []
+        currentHydratedDetails = [:]
+        currentLoadingStepIds = []
         drawerScroll.contentView.scroll(to: .zero)
         drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
     }
@@ -1706,13 +1831,23 @@ final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
         style: TranscriptRenderStyle,
         expanded: Bool,
         highlightedRowId: ExactItemID?,
-        onToggleExpand: @escaping (String) -> Void
+        expandedStepIds: Set<String> = [],
+        hydratedDetails: [String: FfiTurnItemDetail] = [:],
+        loadingStepIds: Set<String> = [],
+        onToggleExpand: @escaping (String) -> Void,
+        onToggleStep: ((String, String) -> Void)? = nil
     ) {
         guard let info = entry.workGroup else { return }
         groupId = info.groupId
         self.expanded = expanded
         self.onToggleExpand = onToggleExpand
+        self.onToggleStep = onToggleStep
         stepCount = info.rows.count
+        currentRows = info.rows
+        currentStyle = style
+        currentExpandedStepIds = expandedStepIds
+        currentHydratedDetails = hydratedDetails
+        currentLoadingStepIds = loadingStepIds
 
         if lastGroupId != info.groupId {
             lastGroupId = info.groupId
@@ -1762,10 +1897,21 @@ final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
                 drawerDoc.addSubview(v)
                 stepViews.append(v)
             }
+            let gid = info.groupId
             for (idx, step) in info.rows.enumerated() {
                 let v = stepViews[idx]
                 v.isHidden = false
-                v.configure(row: step, style: style, isHighlighted: highlightedRowId == ExactItemID(step.itemId))
+                v.configure(
+                    row: step,
+                    style: style,
+                    isHighlighted: highlightedRowId == ExactItemID(step.itemId),
+                    isExpanded: expandedStepIds.contains(step.itemId),
+                    hydratedDetail: hydratedDetails[step.itemId],
+                    isLoading: loadingStepIds.contains(step.itemId),
+                    onToggle: { [weak self] stepId in
+                        self?.onToggleStep?(gid, stepId)
+                    }
+                )
             }
             if stepViews.count > info.rows.count {
                 for idx in info.rows.count..<stepViews.count {
@@ -1818,14 +1964,34 @@ final class TranscriptWorkGroupCellView: TranscriptBaseCellView {
             let scrollW = max(80, content.width - 18)
             drawerScroll.frame = NSRect(x: scrollX, y: drawerY, width: scrollW, height: drawerH)
 
-            let naturalH = CGFloat(max(1, stepCount)) * M.workGroupStepRowHeight + M.workGroupExpandedPaddingV * 2
+            var y: CGFloat = M.workGroupExpandedPaddingV
+            let stepW = max(40, scrollW - 10)
+            for idx in 0..<stepCount where idx < stepViews.count {
+                let rowH: CGFloat
+                if idx < currentRows.count, let style = currentStyle {
+                    let step = currentRows[idx]
+                    rowH = TranscriptRowRenderer.workStepRowHeight(
+                        for: step,
+                        contentWidth: content.width,
+                        style: style,
+                        isExpanded: currentExpandedStepIds.contains(step.itemId),
+                        hydrated: currentHydratedDetails[step.itemId],
+                        isLoading: currentLoadingStepIds.contains(step.itemId)
+                    )
+                } else {
+                    rowH = M.workGroupStepRowHeight
+                }
+                stepViews[idx].frame = NSRect(x: 0, y: y, width: stepW, height: rowH)
+                y += rowH
+            }
+            let naturalH = max(M.workGroupStepRowHeight + M.workGroupExpandedPaddingV * 2, y + M.workGroupExpandedPaddingV)
             let docH = max(drawerH, naturalH)
             drawerDoc.frame = NSRect(x: 0, y: 0, width: scrollW, height: docH)
             drawerScroll.allowVerticalScroll = naturalH > drawerH + 1
-
-            for idx in 0..<stepCount where idx < stepViews.count {
-                let y = M.workGroupExpandedPaddingV + CGFloat(idx) * M.workGroupStepRowHeight
-                stepViews[idx].frame = NSRect(x: 0, y: y, width: max(40, scrollW - 10), height: M.workGroupStepRowHeight)
+            let maxScrollY = max(0, docH - drawerH)
+            if drawerScroll.contentView.bounds.minY > maxScrollY {
+                drawerScroll.contentView.scroll(to: NSPoint(x: 0, y: maxScrollY))
+                drawerScroll.reflectScrolledClipView(drawerScroll.contentView)
             }
         }
     }

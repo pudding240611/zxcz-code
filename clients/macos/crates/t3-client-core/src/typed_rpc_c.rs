@@ -1,9 +1,17 @@
 use serde_json::Value;
 use t3_wire::typed_rpc_c::{
-    PersistChatAttachmentsInput, PersistChatAttachmentsResult, ScheduledTaskIdInput,
-    ScheduledTaskSetEnabledInput, ScheduledTaskUpsertInput, TerminalClearInput, TerminalCloseInput,
-    TerminalWriteInput, WorkflowRunIdInput, rpc_methods_c,
+    GetTurnItemInput, GetTurnItemResult, PersistChatAttachmentsInput,
+    PersistChatAttachmentsResult, ScheduledTaskIdInput, ScheduledTaskSetEnabledInput,
+    ScheduledTaskUpsertInput, TerminalClearInput, TerminalCloseInput, TerminalWriteInput,
+    WorkflowRunIdInput, rpc_methods_c,
 };
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTurnItemDetail {
+    pub item_id: String,
+    pub text: Option<String>,
+    pub detail: Option<String>,
+}
 
 use crate::{CoreError, T3ClientCore};
 
@@ -168,5 +176,33 @@ impl T3ClientCore {
         serde_json::to_string(&res).map_err(|e| CoreError::Internal {
             message: e.to_string(),
         })
+    }
+
+    // MARK: - Turn Item Detail Hydration
+
+    pub fn get_turn_item_detail(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        item_id: String,
+    ) -> Result<Option<FfiTurnItemDetail>, CoreError> {
+        let input = GetTurnItemInput {
+            thread_id,
+            item_id: item_id.clone(),
+        };
+        let res: GetTurnItemResult = self.call_typed_rpc(
+            &environment_id,
+            t3_wire::methods::GET_TURN_ITEM,
+            &input,
+        )?;
+        let Some(item) = res.item else {
+            return Ok(None);
+        };
+        let (text, detail) = t3_sync::project_turn_item_detail(&item);
+        Ok(Some(FfiTurnItemDetail {
+            item_id,
+            text,
+            detail,
+        }))
     }
 }

@@ -1691,6 +1691,282 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn extract_mcp_text_blocks(value: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                let text = extract_mcp_text_blocks(item, depth + 1)?;
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            Some(parts.join("\n"))
+        }
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = map.get("text").and_then(Value::as_str)
+            {
+                return Some(text.to_string());
+            }
+            if map.get("type").and_then(Value::as_str) == Some("image") {
+                return Some("[image]".to_string());
+            }
+            if map.get("type").and_then(Value::as_str) == Some("resource_link")
+                && let Some(uri) = map.get("uri").and_then(Value::as_str)
+            {
+                return Some(uri.to_string());
+            }
+            if map.get("type").and_then(Value::as_str) == Some("resource")
+                && let Some(resource) = map.get("resource").and_then(Value::as_object)
+            {
+                if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                    return Some(text.to_string());
+                }
+                if let Some(uri) = resource.get("uri").and_then(Value::as_str) {
+                    return Some(uri.to_string());
+                }
+            }
+            let keys: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "isError" && *k != "is_error")
+                .collect();
+            if keys.len() == 1 && keys[0] == "content" {
+                return map
+                    .get("content")
+                    .and_then(|v| extract_mcp_text_blocks(v, depth + 1));
+            }
+            if keys.len() == 2
+                && keys.contains(&"content")
+                && keys.contains(&"structuredContent")
+            {
+                let text = map
+                    .get("content")
+                    .and_then(|v| extract_mcp_text_blocks(v, depth + 1));
+                if let Some(t) = text
+                    && !t.trim().is_empty()
+                {
+                    return Some(t);
+                }
+                return map
+                    .get("structuredContent")
+                    .and_then(|v| serde_json::to_string_pretty(v).ok());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn format_pretty_json_if_valid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Ok(pretty) = serde_json::to_string_pretty(&parsed)
+    {
+        return pretty;
+    }
+    raw.to_string()
+}
+
+fn format_diff_pair(old_text: &str, new_text: &str) -> String {
+    let mut lines = Vec::new();
+    for line in old_text.lines() {
+        lines.push(format!("- {line}"));
+    }
+    for line in new_text.lines() {
+        lines.push(format!("+ {line}"));
+    }
+    lines.join("\n")
+}
+
+fn format_file_changes_array(items: &[Value]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(items.len());
+    for entry in items {
+        let map = entry.as_object()?;
+        let path = first_string_by_keys(
+            map,
+            &["path", "filePath", "file_path", "relativePath", "targetFile", "target_file"],
+        )?;
+        let kind = first_string_by_keys(map, &["kind", "action", "operation", "op", "type"])
+            .unwrap_or("edit")
+            .to_ascii_uppercase();
+        let mut section = vec![format!("{kind} {path}")];
+
+        if let Some(patch) = first_string_by_keys(map, &["patch", "diff", "unifiedDiff"]) {
+            section.push(patch.trim_end().to_string());
+        } else if let Some(content) = first_string_by_keys(map, &["content", "contents", "text", "newContent"]) {
+            section.push(content.trim_end().to_string());
+        } else if let (Some(old_s), Some(new_s)) = (
+            first_string_by_keys(map, &["oldString", "old_string", "oldText", "old_text", "search"]),
+            first_string_by_keys(map, &["newString", "new_string", "newText", "new_text", "replace"]),
+        ) {
+            section.push(format_diff_pair(old_s, new_s));
+        } else if let Some(edits) = map.get("edits").and_then(Value::as_array) {
+            for edit in edits {
+                if let Some(em) = edit.as_object() {
+                    if let (Some(old_s), Some(new_s)) = (
+                        first_string_by_keys(em, &["oldString", "old_string", "oldText", "old_text", "search"]),
+                        first_string_by_keys(em, &["newString", "new_string", "newText", "new_text", "replace"]),
+                    ) {
+                        section.push(format_diff_pair(old_s, new_s));
+                    } else if let Some(text) = first_string_by_keys(em, &["newText", "text", "content"]) {
+                        section.push(text.trim_end().to_string());
+                    }
+                }
+            }
+        }
+        blocks.push(section.join("\n"));
+    }
+    Some(blocks.join("\n\n"))
+}
+
+fn format_file_list_array(items: &[Value]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(items.len());
+    for entry in items {
+        if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(s.to_string());
+            continue;
+        }
+        let map = entry.as_object()?;
+        let path = first_string_by_keys(
+            map,
+            &["path", "filePath", "file_path", "relativePath", "fileName", "filename"],
+        )?;
+        let start = map
+            .get("startLine")
+            .or_else(|| map.get("start_line"))
+            .or_else(|| map.get("offset"))
+            .and_then(Value::as_u64);
+        let end = map
+            .get("endLine")
+            .or_else(|| map.get("end_line"))
+            .and_then(Value::as_u64);
+        match (start, end) {
+            (Some(s), Some(e)) => lines.push(format!("{path} (L{s}-L{e})")),
+            (Some(s), None) => lines.push(format!("{path} (L{s}+)")),
+            _ => lines.push(path.to_string()),
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+fn format_dynamic_tool_input(value: &Value, max_chars: usize) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            if map.get("truncated").and_then(Value::as_bool) == Some(true)
+                && let Some(summary) = map
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(truncate_chars(summary, max_chars));
+            }
+            let mut lines = Vec::with_capacity(map.len());
+            for (key, val) in map {
+                if matches!(key.as_str(), "changes" | "edits")
+                    && let Some(arr) = val.as_array()
+                    && let Some(formatted) = format_file_changes_array(arr)
+                {
+                    lines.push(formatted);
+                    continue;
+                }
+                if matches!(key.as_str(), "files" | "paths")
+                    && let Some(arr) = val.as_array()
+                    && let Some(formatted) = format_file_list_array(arr)
+                {
+                    lines.push(formatted);
+                    continue;
+                }
+                let rendered = match val {
+                    Value::String(s) if !s.is_empty() => format_pretty_json_if_valid(s),
+                    Value::Object(_) | Value::Array(_) => {
+                        let compact = serde_json::to_string(val).unwrap_or_default();
+                        if compact.len() <= 140 {
+                            compact
+                        } else {
+                            serde_json::to_string_pretty(val).unwrap_or(compact)
+                        }
+                    }
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
+                if rendered.contains('\n') {
+                    lines.push(format!("{key}\n{rendered}"));
+                } else {
+                    lines.push(format!("{key} {rendered}"));
+                }
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&lines.join("\n\n"), max_chars))
+            }
+        }
+        other => format_json_preview(other, max_chars),
+    }
+}
+
+fn format_dynamic_tool_output(value: &Value, max_chars: usize) -> Option<String> {
+    let target = if let Some(map) = value.as_object()
+        && map.contains_key("__mcpApp")
+        && let Some(result) = map.get("result")
+    {
+        result
+    } else {
+        value
+    };
+    if let Some(text) = extract_mcp_text_blocks(target, 0) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let formatted = format_pretty_json_if_valid(trimmed);
+            return Some(truncate_chars(&formatted, max_chars));
+        }
+    }
+    format_json_preview(target, max_chars)
+}
+
+pub fn project_turn_item_detail(item: &Value) -> (Option<String>, Option<String>) {
+    let item_type = str_field(item, "type").unwrap_or("unknown");
+    let text = projected_text(item, item_type).map(Cow::into_owned);
+    let mut detail = projected_detail(item, item_type).map(Cow::into_owned);
+    if item_type == "command_execution"
+        && let Some(code) = item.get("exitCode").and_then(Value::as_i64)
+        && code != 0
+    {
+        let suffix = format!("exit {code}");
+        match &mut detail {
+            Some(existing) if !existing.trim().is_empty() => {
+                if !existing.contains(&suffix) {
+                    existing.push_str("\n\n");
+                    existing.push_str(&suffix);
+                }
+            }
+            _ => detail = Some(suffix),
+        }
+    }
+    (text, detail)
+}
+
 fn format_json_preview(value: &Value, max_chars: usize) -> Option<String> {
     match value {
         Value::Null => None,
@@ -2106,7 +2382,7 @@ fn projected_text<'a>(item: &'a Value, item_type: &str) -> Option<Cow<'a, str>> 
         "subagent" => str_field(item, "prompt").map(Cow::Borrowed),
         "dynamic_tool" => item
             .get("input")
-            .and_then(|v| format_json_preview(v, 8_192))
+            .and_then(|v| format_dynamic_tool_input(v, 8_192))
             .map(Cow::Owned)
             .or_else(|| str_field(item, "viewedImagePath").map(Cow::Borrowed)),
         "file_change" => {
@@ -2199,7 +2475,7 @@ fn projected_detail<'a>(item: &'a Value, item_type: &str) -> Option<Cow<'a, str>
             .map(Cow::Borrowed),
         "dynamic_tool" => item
             .get("output")
-            .and_then(|v| format_json_preview(v, 16_384))
+            .and_then(|v| format_dynamic_tool_output(v, 16_384))
             .map(Cow::Owned),
         "file_search" => item
             .get("results")
@@ -4131,6 +4407,40 @@ mod tests {
         assert_eq!(rows[1].title.as_deref(), Some("Listed zxcz Code threads"));
         assert_eq!(rows[2].title.as_deref(), Some("Read /home/dev/app.ts"));
         assert_eq!(rows[3].title.as_deref(), Some("Run mcp_workspace_tool_search"));
+        assert_eq!(rows[3].text.as_deref(), Some("query threads"));
+
+        let fetched = json!({
+            "id": "d-shell",
+            "type": "dynamic_tool",
+            "toolName": "mcp_workspace_run_shell",
+            "input": { "command": "pnpm test && pnpm build" },
+            "output": { "content": [{ "type": "text", "text": "All 42 tests passed." }] }
+        });
+        let (hydrated_text, hydrated_detail) = project_turn_item_detail(&fetched);
+        assert_eq!(hydrated_text.as_deref(), Some("command pnpm test && pnpm build"));
+        assert_eq!(hydrated_detail.as_deref(), Some("All 42 tests passed."));
+
+        let edit_files = json!({
+            "id": "d-edit",
+            "type": "dynamic_tool",
+            "toolName": "mcp_workspace_edit_project_files",
+            "input": {
+                "changes": [
+                    {
+                        "kind": "create",
+                        "path": "apps/worker/package.json",
+                        "content": "{\n  \"name\": \"worker\"\n}\n"
+                    }
+                ]
+            },
+            "output": { "content": [{ "type": "text", "text": "{\"applied\":1}" }] }
+        });
+        let (edit_text, edit_detail) = project_turn_item_detail(&edit_files);
+        assert_eq!(
+            edit_text.as_deref(),
+            Some("CREATE apps/worker/package.json\n{\n  \"name\": \"worker\"\n}")
+        );
+        assert_eq!(edit_detail.as_deref(), Some("{\n  \"applied\": 1\n}"));
     }
 
     #[test]

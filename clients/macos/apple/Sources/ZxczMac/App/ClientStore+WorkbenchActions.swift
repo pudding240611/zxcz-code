@@ -734,6 +734,22 @@ extension ClientStore {
         return loaded
     }
 
+    func fetchTurnItemDetail(
+        threadId: String,
+        itemId: String,
+        environmentId explicitEnvironmentId: String? = nil
+    ) async -> FfiTurnItemDetail? {
+        guard let env = explicitEnvironmentId ?? activeProfile?.environmentId else { return nil }
+        let core = self.core
+        return await Task.detached(priority: .userInitiated) {
+            try? core.getTurnItemDetail(
+                environmentId: env,
+                threadId: threadId,
+                itemId: itemId
+            )
+        }.value
+    }
+
     // MARK: - Persisted Per-Thread Scroll Anchor (#282)
 
     func loadThreadScrollAnchor(for threadId: String?) -> FfiScrollAnchor? {

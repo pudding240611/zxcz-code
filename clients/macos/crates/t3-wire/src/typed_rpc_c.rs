@@ -107,6 +107,23 @@ pub struct PersistChatAttachmentsResult {
     pub attachments: Vec<Value>,
 }
 
+// ---------------------------------------------------------------------------
+// Turn Item Detail (`orchestration.getTurnItem`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTurnItemInput {
+    pub thread_id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetTurnItemResult {
+    pub item: Option<Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +179,13 @@ mod tests {
         .unwrap();
         assert_eq!(persist_in.attachments.len(), 1);
         assert_eq!(persist_in.attachments[0].attachment_type, "image");
+
+        let gti = GetTurnItemInput {
+            thread_id: "t1".into(),
+            item_id: "item-9".into(),
+        };
+        let gv = serde_json::to_value(&gti).unwrap();
+        assert_eq!(gv["threadId"], "t1");
+        assert_eq!(gv["itemId"], "item-9");
     }
 }

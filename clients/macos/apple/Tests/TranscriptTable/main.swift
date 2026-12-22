@@ -1694,6 +1694,57 @@ private func runWorkGroupSubagentAndHighlightCheck(
     let groupedModels = TranscriptWorkGroupInfo.buildEntries(from: modelRows, isThreadRunLive: false)
     check(groupedModels.count == 5 && groupedModels.last?.row.itemType == "assistant_message",
           "Model-based buildEntries must also omit mid-turn and trailing checkpoints")
+
+    // Regression: legacy pretty-printed JSON text must not produce a lone `{` inline preview,
+    // and expanding an individual work step inside a work group must grow row height and hydrate detail.
+    let legacyJsonRow = makeRow(
+        position: 200,
+        id: "mcp-shell-1",
+        type: "dynamic_tool",
+        title: "Run mcp_workspace_run_shell",
+        text: "{\n  \"command\": \"pnpm test && pnpm build\"\n}"
+    )
+    let inlinePreview = TranscriptRowRenderer.previewLine(for: legacyJsonRow, maxCharacters: 140) ?? ""
+    check(inlinePreview != "{" && inlinePreview.contains("pnpm test"),
+          "Inline preview for JSON dynamic_tool must skip lone `{` (got: \(inlinePreview))")
+
+    let smallGroupRows: [FfiTranscriptRow] = [
+        makeRow(position: 0, id: "sg-u1", type: "user_message", text: "Run build"),
+        makeRow(position: 1, id: "sg-mcp-1", type: "dynamic_tool", title: "Run mcp_workspace_run_shell", text: "command pnpm test"),
+        makeRow(position: 2, id: "sg-a1", type: "assistant_message", text: "Passed."),
+    ]
+    let smallCoord = TranscriptTableCoordinator(
+        style: baseStyle,
+        renderMarkdown: renderMd,
+        heightCache: TranscriptHeightCache(),
+        renderCache: TranscriptRenderCache()
+    )
+    smallCoord.groupWorkItems = true
+    var fetchedIds: [String] = []
+    smallCoord.onFetchStepDetail = { itemId in
+        fetchedIds.append(itemId)
+        return FfiTurnItemDetail(
+            itemId: itemId,
+            text: "command pnpm test",
+            detail: "All 42 tests passed\nBuild succeeded in 1.4s"
+        )
+    }
+    smallCoord.attach(tableView: table, scrollView: scroll)
+    smallCoord.apply(rows: smallGroupRows, style: baseStyle)
+    smallCoord.drainPreparations()
+    let smallGroupId = smallCoord.entries[1].itemId
+    smallCoord.toggleExpanded(itemId: smallGroupId)
+    let collapsedStepGroupH = smallCoord.tableView(table, heightOfRow: 1)
+    smallCoord.toggleWorkStepExpanded(groupId: smallGroupId, stepItemId: "sg-mcp-1")
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    let expandedStepGroupH = smallCoord.tableView(table, heightOfRow: 1)
+    check(fetchedIds == ["sg-mcp-1"], "Expanding dynamic_tool step must invoke onFetchStepDetail once (got \(fetchedIds))")
+    check(expandedStepGroupH > collapsedStepGroupH + 20,
+          "Expanding a step inside a work group must grow the work group height (before=\(collapsedStepGroupH), after=\(expandedStepGroupH))")
+    smallCoord.toggleWorkStepExpanded(groupId: smallGroupId, stepItemId: "sg-mcp-1")
+    let recollapsedStepGroupH = smallCoord.tableView(table, heightOfRow: 1)
+    check(abs(recollapsedStepGroupH - collapsedStepGroupH) < 0.5,
+          "Collapsing the step must restore exact original work group height")
     _ = (openedChildId, forkedText, reusedText)
 }
 

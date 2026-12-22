@@ -828,6 +828,9 @@ private struct WorkspaceSessionPane: View {
                     onOpenChildThread: { childThreadId in
                         store.openRelatedThread(childThreadId, secondary: !isPrimary)
                     },
+                    onFetchStepDetail: { itemId in
+                        await store.fetchTurnItemDetail(threadId: thread.threadId, itemId: itemId)
+                    },
                     formatTimestamp: { raw in
                         SystemTimeFormatter.formatClock(raw)
                     },
