@@ -172,6 +172,9 @@ final class ClientStore {
     var sidebarGroupRebuildCount: UInt64 { sidebarGroupCache.rebuildCount }
     var providers: [FfiProviderEntry] = []
     var quotaAccounts: [FfiQuotaAccount] = []
+    private(set) var serverKeybindings: [FfiResolvedKeybinding] = []
+    private(set) var resolvedMenuBindings: [ResolvedMenuBinding] = MenuShortcutResolver.resolve(serverRules: [])
+    private(set) var resolvedMenuBindingsById: [String: ResolvedMenuBinding] = MenuShortcutResolver.resolveById(serverRules: [])
     var hostTelemetry: FfiHostTelemetry?
     let liveTelemetry = ThreadLiveTelemetryStore()
 
@@ -583,6 +586,10 @@ final class ClientStore {
         }
         providers = []
         quotaAccounts = []
+        serverKeybindings = []
+        let defaultBindings = MenuShortcutResolver.resolve(serverRules: [])
+        resolvedMenuBindings = defaultBindings
+        resolvedMenuBindingsById = Dictionary(uniqueKeysWithValues: defaultBindings.map { ($0.id, $0) })
         hostTelemetry = nil
         selectedThreadId = nil
         pendingSelectedThreadId = nil
@@ -2678,6 +2685,25 @@ final class ClientStore {
         self.quotaAccounts = quotaAccounts
     }
 
+    fileprivate func handleKeybindingsUpdated(_ keybindings: [FfiResolvedKeybinding]) {
+        self.serverKeybindings = keybindings
+        let inputs = keybindings.map {
+            ServerKeybindingRuleInput(
+                command: $0.command,
+                key: $0.key,
+                metaKey: $0.metaKey,
+                ctrlKey: $0.ctrlKey,
+                shiftKey: $0.shiftKey,
+                altKey: $0.altKey,
+                modKey: $0.modKey,
+                matchesMenuContext: $0.matchesMenuContext
+            )
+        }
+        let resolved = MenuShortcutResolver.resolve(serverRules: inputs)
+        self.resolvedMenuBindings = resolved
+        self.resolvedMenuBindingsById = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
+    }
+
     fileprivate func handleSessionPermissionsUpdated(_ permissions: [String]) {
         self.sessionPermissions = Set(permissions)
     }
@@ -2741,6 +2767,9 @@ private final class ObserverBridge: ClientObserver, @unchecked Sendable {
     }
     func onConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         deliver { $0.handleConfigUpdated(providers: providers, quotaAccounts: quotaAccounts) }
+    }
+    func onKeybindingsUpdated(keybindings: [FfiResolvedKeybinding]) {
+        deliver { $0.handleKeybindingsUpdated(keybindings) }
     }
     func onSessionPermissionsUpdated(permissions: [String]) {
         deliver { $0.handleSessionPermissionsUpdated(permissions) }

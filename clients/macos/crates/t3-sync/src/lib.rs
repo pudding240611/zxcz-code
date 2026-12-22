@@ -6,7 +6,8 @@ pub mod thread;
 
 pub use config::{
     HostResourceTelemetryView, ProviderCatalogEntry, ProviderModelOptionChoice, ProviderModelView,
-    QuotaAccountView, QuotaWindowView, ServerConfigStore, parse_resource_telemetry,
+    QuotaAccountView, QuotaWindowView, ResolvedKeybindingRuleView, ServerConfigStore,
+    parse_resource_telemetry,
 };
 pub use telemetry::{TurnTelemetry, derive_turn_telemetry};
 pub use shell::{

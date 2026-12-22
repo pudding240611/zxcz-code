@@ -54,6 +54,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case serverProviders
     case serverSkillsMcp
     case serverProjects
+    case serverKeybindings
     case serverEnvironments
 
     var id: Self { self }
@@ -67,6 +68,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverProviders: "Providers"
         case .serverSkillsMcp: "Skills & MCP"
         case .serverProjects: "Projects & Worktrees"
+        case .serverKeybindings: "Keybindings"
         case .serverEnvironments: "Environments & Access"
         }
     }
@@ -80,13 +82,14 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverProviders: "cpu"
         case .serverSkillsMcp: "puzzlepiece.extension"
         case .serverProjects: "folder.badge.gearshape"
+        case .serverKeybindings: "keyboard"
         case .serverEnvironments: "network"
         }
     }
 
     static var macSections: [SettingsSection] { [.macAppearance, .macGeneralChat] }
     static var serverSections: [SettingsSection] {
-        [.serverGeneral, .serverThreads, .serverProviders, .serverSkillsMcp, .serverProjects, .serverEnvironments]
+        [.serverGeneral, .serverThreads, .serverProviders, .serverSkillsMcp, .serverProjects, .serverKeybindings, .serverEnvironments]
     }
 }
 
@@ -389,6 +392,8 @@ struct SettingsView: View {
                     serverSkillsMcpPane
                 case .serverProjects:
                     serverProjectsPane
+                case .serverKeybindings:
+                    KeybindingsPane()
                 case .serverEnvironments:
                     serverEnvironmentsPane
                 }

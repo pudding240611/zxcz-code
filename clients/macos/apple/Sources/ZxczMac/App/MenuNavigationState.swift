@@ -14,6 +14,23 @@ struct MenuShortcutDescriptor: Equatable, Hashable, Sendable {
     let title: String
     let key: String
     let modifiers: Set<Modifier>
+    let serverCommand: String?
+
+    init(
+        id: String,
+        menu: String,
+        title: String,
+        key: String,
+        modifiers: Set<Modifier>,
+        serverCommand: String? = nil
+    ) {
+        self.id = id
+        self.menu = menu
+        self.title = title
+        self.key = key
+        self.modifiers = modifiers
+        self.serverCommand = serverCommand
+    }
 
     struct Signature: Hashable, Sendable {
         let key: String
@@ -22,6 +39,43 @@ struct MenuShortcutDescriptor: Equatable, Hashable, Sendable {
 
     var signature: Signature {
         Signature(key: key.lowercased(), modifiers: modifiers)
+    }
+}
+
+/// Platform-neutral input matching a server `ResolvedKeybindingRule`.
+struct ServerKeybindingRuleInput: Equatable, Sendable {
+    let command: String
+    let key: String
+    let metaKey: Bool
+    let ctrlKey: Bool
+    let shiftKey: Bool
+    let altKey: Bool
+    let modKey: Bool
+    let matchesMenuContext: Bool
+}
+
+/// Effective macOS menu bar shortcut after overlaying server keybindings on catalog defaults.
+struct ResolvedMenuBinding: Equatable, Sendable, Identifiable {
+    let descriptor: MenuShortcutDescriptor
+    let activeKey: String?
+    let activeModifiers: Set<MenuShortcutDescriptor.Modifier>
+    let isServerOverride: Bool
+    let isConflictUnassigned: Bool
+
+    var id: String { descriptor.id }
+
+    var activeSignature: MenuShortcutDescriptor.Signature? {
+        guard let activeKey else { return nil }
+        return MenuShortcutDescriptor.Signature(key: activeKey.lowercased(), modifiers: activeModifiers)
+    }
+
+    var displayShortcut: String? {
+        guard let activeKey else { return nil }
+        return MenuShortcutResolver.formatShortcut(key: activeKey, modifiers: activeModifiers)
+    }
+
+    var defaultDisplayShortcut: String {
+        MenuShortcutResolver.formatShortcut(key: descriptor.key, modifiers: descriptor.modifiers)
     }
 }
 
@@ -34,51 +88,51 @@ enum ZxczMenuShortcutCatalog {
         .init(id: "app.reconnect", menu: "App", title: "Reconnect Now", key: "r", modifiers: [.command]),
 
         // File menu
-        .init(id: "file.newThread", menu: "File", title: "New Thread", key: "n", modifiers: [.command]),
-        .init(id: "file.newCustomThread", menu: "File", title: "New Worktree / Custom Thread…", key: "n", modifiers: [.command, .shift]),
-        .init(id: "file.newProject", menu: "File", title: "New Project…", key: "n", modifiers: [.command, .option]),
+        .init(id: "file.newThread", menu: "File", title: "New Thread", key: "n", modifiers: [.command], serverCommand: "chat.new"),
+        .init(id: "file.newCustomThread", menu: "File", title: "New Worktree / Custom Thread…", key: "n", modifiers: [.command, .shift], serverCommand: "chat.newLocal"),
+        .init(id: "file.newProject", menu: "File", title: "New Project…", key: "n", modifiers: [.command, .option], serverCommand: "chat.newWithoutProject"),
         .init(id: "file.multiModel", menu: "File", title: "Multi-Model Broadcast…", key: "m", modifiers: [.command, .option]),
         .init(id: "file.quickPrompt", menu: "File", title: "Quick Prompt Panel…", key: "j", modifiers: [.command, .shift]),
         .init(id: "file.openInBrowser", menu: "File", title: "Open Primary Thread in Browser", key: "o", modifiers: [.command, .shift]),
 
         // Edit menu
-        .init(id: "edit.find", menu: "Edit", title: "Find in Conversation…", key: "f", modifiers: [.command]),
+        .init(id: "edit.find", menu: "Edit", title: "Find in Conversation…", key: "f", modifiers: [.command], serverCommand: "chat.find"),
         .init(id: "edit.findNext", menu: "Edit", title: "Find Next", key: "g", modifiers: [.command]),
         .init(id: "edit.findPrevious", menu: "Edit", title: "Find Previous", key: "g", modifiers: [.command, .shift]),
 
         // View menu
-        .init(id: "view.toggleSidebar", menu: "View", title: "Toggle Sidebar", key: "b", modifiers: [.command]),
-        .init(id: "view.toggleTerminal", menu: "View", title: "Toggle Terminal Drawer", key: "j", modifiers: [.command]),
-        .init(id: "view.inspectDiff", menu: "View", title: "Inspect Primary Thread Diff", key: "d", modifiers: [.command]),
+        .init(id: "view.toggleSidebar", menu: "View", title: "Toggle Sidebar", key: "b", modifiers: [.command], serverCommand: "sidebar.toggle"),
+        .init(id: "view.toggleTerminal", menu: "View", title: "Toggle Terminal Drawer", key: "j", modifiers: [.command], serverCommand: "terminal.toggle"),
+        .init(id: "view.inspectDiff", menu: "View", title: "Inspect Primary Thread Diff", key: "d", modifiers: [.command], serverCommand: "diff.toggle"),
         .init(id: "view.gridMonitor", menu: "View", title: "Toggle 2×2 Grid Monitor", key: "g", modifiers: [.command, .option]),
-        .init(id: "view.commandPalette", menu: "View", title: "Command Palette…", key: "k", modifiers: [.command]),
+        .init(id: "view.commandPalette", menu: "View", title: "Command Palette…", key: "k", modifiers: [.command], serverCommand: "commandPalette.toggle"),
         .init(id: "view.controlCenter", menu: "View", title: "Personal Command Center…", key: "d", modifiers: [.command, .shift]),
         .init(id: "view.approvalsInbox", menu: "View", title: "Approvals & Input Inbox…", key: "a", modifiers: [.command, .shift]),
 
         // Thread menu
-        .init(id: "thread.selectModel", menu: "Thread", title: "Select Model…", key: "m", modifiers: [.command, .shift]),
-        .init(id: "thread.cycleEffort", menu: "Thread", title: "Cycle Reasoning Effort", key: "e", modifiers: [.command, .shift]),
-        .init(id: "thread.toggleSettle", menu: "Thread", title: "Settle / Unsettle Thread", key: "s", modifiers: [.command, .shift]),
-        .init(id: "thread.togglePin", menu: "Thread", title: "Pin / Unpin Thread", key: "p", modifiers: [.command, .shift]),
-        .init(id: "thread.stopRun", menu: "Thread", title: "Stop Active Run", key: ".", modifiers: [.command]),
+        .init(id: "thread.selectModel", menu: "Thread", title: "Select Model…", key: "m", modifiers: [.command, .shift], serverCommand: "modelPicker.toggle"),
+        .init(id: "thread.cycleEffort", menu: "Thread", title: "Cycle Reasoning Effort", key: "e", modifiers: [.command, .shift], serverCommand: "composer.effort"),
+        .init(id: "thread.toggleSettle", menu: "Thread", title: "Settle / Unsettle Thread", key: "s", modifiers: [.command, .shift], serverCommand: "thread.settle"),
+        .init(id: "thread.togglePin", menu: "Thread", title: "Pin / Unpin Thread", key: "p", modifiers: [.command, .shift], serverCommand: "thread.pin"),
+        .init(id: "thread.stopRun", menu: "Thread", title: "Stop Active Run", key: ".", modifiers: [.command], serverCommand: "thread.stop"),
 
         // Go menu
-        .init(id: "go.quickSwitcher", menu: "Go", title: "Quick Switcher (Search Threads)…", key: "p", modifiers: [.command]),
-        .init(id: "go.back", menu: "Go", title: "Back", key: "[", modifiers: [.command]),
-        .init(id: "go.forward", menu: "Go", title: "Forward", key: "]", modifiers: [.command]),
-        .init(id: "go.previousThread", menu: "Go", title: "Previous Thread", key: "[", modifiers: [.command, .shift]),
-        .init(id: "go.nextThread", menu: "Go", title: "Next Thread", key: "]", modifiers: [.command, .shift]),
-        .init(id: "go.thread1", menu: "Go", title: "Jump to Thread 1", key: "1", modifiers: [.command]),
-        .init(id: "go.thread2", menu: "Go", title: "Jump to Thread 2", key: "2", modifiers: [.command]),
-        .init(id: "go.thread3", menu: "Go", title: "Jump to Thread 3", key: "3", modifiers: [.command]),
-        .init(id: "go.thread4", menu: "Go", title: "Jump to Thread 4", key: "4", modifiers: [.command]),
-        .init(id: "go.thread5", menu: "Go", title: "Jump to Thread 5", key: "5", modifiers: [.command]),
-        .init(id: "go.thread6", menu: "Go", title: "Jump to Thread 6", key: "6", modifiers: [.command]),
-        .init(id: "go.thread7", menu: "Go", title: "Jump to Thread 7", key: "7", modifiers: [.command]),
-        .init(id: "go.thread8", menu: "Go", title: "Jump to Thread 8", key: "8", modifiers: [.command]),
-        .init(id: "go.thread9", menu: "Go", title: "Jump to Thread 9", key: "9", modifiers: [.command]),
+        .init(id: "go.quickSwitcher", menu: "Go", title: "Quick Switcher (Search Threads)…", key: "p", modifiers: [.command], serverCommand: "filePicker.toggle"),
+        .init(id: "go.back", menu: "Go", title: "Back", key: "[", modifiers: [.command], serverCommand: "navigation.back"),
+        .init(id: "go.forward", menu: "Go", title: "Forward", key: "]", modifiers: [.command], serverCommand: "navigation.forward"),
+        .init(id: "go.previousThread", menu: "Go", title: "Previous Thread", key: "[", modifiers: [.command, .shift], serverCommand: "thread.previous"),
+        .init(id: "go.nextThread", menu: "Go", title: "Next Thread", key: "]", modifiers: [.command, .shift], serverCommand: "thread.next"),
+        .init(id: "go.thread1", menu: "Go", title: "Jump to Thread 1", key: "1", modifiers: [.command], serverCommand: "thread.jump.1"),
+        .init(id: "go.thread2", menu: "Go", title: "Jump to Thread 2", key: "2", modifiers: [.command], serverCommand: "thread.jump.2"),
+        .init(id: "go.thread3", menu: "Go", title: "Jump to Thread 3", key: "3", modifiers: [.command], serverCommand: "thread.jump.3"),
+        .init(id: "go.thread4", menu: "Go", title: "Jump to Thread 4", key: "4", modifiers: [.command], serverCommand: "thread.jump.4"),
+        .init(id: "go.thread5", menu: "Go", title: "Jump to Thread 5", key: "5", modifiers: [.command], serverCommand: "thread.jump.5"),
+        .init(id: "go.thread6", menu: "Go", title: "Jump to Thread 6", key: "6", modifiers: [.command], serverCommand: "thread.jump.6"),
+        .init(id: "go.thread7", menu: "Go", title: "Jump to Thread 7", key: "7", modifiers: [.command], serverCommand: "thread.jump.7"),
+        .init(id: "go.thread8", menu: "Go", title: "Jump to Thread 8", key: "8", modifiers: [.command], serverCommand: "thread.jump.8"),
+        .init(id: "go.thread9", menu: "Go", title: "Jump to Thread 9", key: "9", modifiers: [.command], serverCommand: "thread.jump.9"),
         .init(id: "go.section.chat", menu: "Go", title: "Chat", key: "1", modifiers: [.command, .control]),
-        .init(id: "go.section.usage", menu: "Go", title: "Usage & Quotas", key: "2", modifiers: [.command, .control]),
+        .init(id: "go.section.usage", menu: "Go", title: "Usage & Quotas", key: "2", modifiers: [.command, .control], serverCommand: "usage.open"),
         .init(id: "go.section.pullRequests", menu: "Go", title: "Pull Requests", key: "3", modifiers: [.command, .control]),
         .init(id: "go.section.issues", menu: "Go", title: "Issues", key: "4", modifiers: [.command, .control]),
         .init(id: "go.section.workflows", menu: "Go", title: "Workflows", key: "5", modifiers: [.command, .control]),
@@ -94,6 +148,160 @@ enum ZxczMenuShortcutCatalog {
             grouped[binding.signature, default: []].append(binding)
         }
         return grouped.values.filter { $0.count > 1 }
+    }
+}
+
+/// Resolves server `ResolvedKeybindingRule` entries onto the macOS menu bar catalog while
+/// preserving web last-wins precedence and guaranteeing zero duplicate menu shortcuts.
+enum MenuShortcutResolver {
+    private static let allowedSpecialKeys: Set<String> = [
+        " ", "space", "escape", "return", "enter", "tab", "delete", "backspace",
+        "arrowup", "arrowdown", "arrowleft", "arrowright",
+    ]
+
+    private static let catalogByServerCommand: [String: MenuShortcutDescriptor] = {
+        var map: [String: MenuShortcutDescriptor] = [:]
+        for descriptor in ZxczMenuShortcutCatalog.allBindings {
+            if let command = descriptor.serverCommand {
+                map[command] = descriptor
+            }
+        }
+        return map
+    }()
+
+    static func normalizedMenuKey(_ rawKey: String) -> String? {
+        if rawKey == " " { return " " }
+        let lower = rawKey.lowercased()
+        if lower == "space" { return " " }
+        if allowedSpecialKeys.contains(lower) {
+            return lower == "enter" ? "return" : (lower == "backspace" ? "delete" : lower)
+        }
+        guard lower.count == 1, let scalar = lower.unicodeScalars.first, scalar.isASCII else {
+            return nil
+        }
+        let c = Character(scalar)
+        if c.isLetter || c.isNumber || "[],./;'-=`\\".contains(c) {
+            return lower
+        }
+        return nil
+    }
+
+    static func menuModifiers(from rule: ServerKeybindingRuleInput) -> Set<MenuShortcutDescriptor.Modifier>? {
+        var mods: Set<MenuShortcutDescriptor.Modifier> = []
+        if rule.modKey || rule.metaKey { mods.insert(.command) }
+        if rule.ctrlKey { mods.insert(.control) }
+        if rule.altKey { mods.insert(.option) }
+        if rule.shiftKey { mods.insert(.shift) }
+        // Require at least one primary command/control/option modifier for global macOS menu shortcuts.
+        guard !mods.isDisjoint(with: [.command, .control, .option]) else {
+            return nil
+        }
+        return mods
+    }
+
+    static func resolve(serverRules: [ServerKeybindingRuleInput]) -> [ResolvedMenuBinding] {
+        // Pass 1: Mirror web `effectiveShortcutsForCommand` reverse scan so later server rules win.
+        var claimedServerChords: Set<MenuShortcutDescriptor.Signature> = []
+        var serverOverrideByMenuId: [String: MenuShortcutDescriptor.Signature] = [:]
+        var claimedMenuChords: Set<MenuShortcutDescriptor.Signature> = []
+
+        for rule in serverRules.reversed() {
+            guard rule.matchesMenuContext else { continue }
+            guard let normalizedKey = normalizedMenuKey(rule.key),
+                  let modifiers = menuModifiers(from: rule) else {
+                continue
+            }
+            let sig = MenuShortcutDescriptor.Signature(key: normalizedKey, modifiers: modifiers)
+            if !claimedServerChords.insert(sig).inserted {
+                continue
+            }
+            guard let descriptor = catalogByServerCommand[rule.command],
+                  serverOverrideByMenuId[descriptor.id] == nil else {
+                continue
+            }
+            if claimedMenuChords.insert(sig).inserted {
+                serverOverrideByMenuId[descriptor.id] = sig
+            }
+        }
+
+        // Pass 2: Assign resolved server overrides, then conflict-free macOS defaults for everything else.
+        var resolved: [ResolvedMenuBinding] = []
+        resolved.reserveCapacity(ZxczMenuShortcutCatalog.allBindings.count)
+        for descriptor in ZxczMenuShortcutCatalog.allBindings {
+            if let overrideSig = serverOverrideByMenuId[descriptor.id] {
+                let differsFromDefault = overrideSig != descriptor.signature
+                resolved.append(
+                    ResolvedMenuBinding(
+                        descriptor: descriptor,
+                        activeKey: overrideSig.key,
+                        activeModifiers: overrideSig.modifiers,
+                        isServerOverride: differsFromDefault,
+                        isConflictUnassigned: false
+                    )
+                )
+            } else if claimedMenuChords.insert(descriptor.signature).inserted {
+                resolved.append(
+                    ResolvedMenuBinding(
+                        descriptor: descriptor,
+                        activeKey: descriptor.key,
+                        activeModifiers: descriptor.modifiers,
+                        isServerOverride: false,
+                        isConflictUnassigned: false
+                    )
+                )
+            } else {
+                resolved.append(
+                    ResolvedMenuBinding(
+                        descriptor: descriptor,
+                        activeKey: nil,
+                        activeModifiers: [],
+                        isServerOverride: false,
+                        isConflictUnassigned: true
+                    )
+                )
+            }
+        }
+        return resolved
+    }
+
+    static func resolveById(serverRules: [ServerKeybindingRuleInput]) -> [String: ResolvedMenuBinding] {
+        Dictionary(uniqueKeysWithValues: resolve(serverRules: serverRules).map { ($0.id, $0) })
+    }
+
+    static func duplicateGroups(in bindings: [ResolvedMenuBinding]) -> [[ResolvedMenuBinding]] {
+        var grouped: [MenuShortcutDescriptor.Signature: [ResolvedMenuBinding]] = [:]
+        for binding in bindings {
+            if let sig = binding.activeSignature {
+                grouped[sig, default: []].append(binding)
+            }
+        }
+        return grouped.values.filter { $0.count > 1 }
+    }
+
+    static func formatShortcut(key: String, modifiers: Set<MenuShortcutDescriptor.Modifier>) -> String {
+        var parts = ""
+        if modifiers.contains(.control) { parts += "⌃" }
+        if modifiers.contains(.option) { parts += "⌥" }
+        if modifiers.contains(.shift) { parts += "⇧" }
+        if modifiers.contains(.command) { parts += "⌘" }
+        parts += formatKeyLabel(key)
+        return parts
+    }
+
+    static func formatKeyLabel(_ key: String) -> String {
+        switch key.lowercased() {
+        case " ", "space": return "Space"
+        case "escape": return "Esc"
+        case "return", "enter": return "↩"
+        case "tab": return "⇥"
+        case "delete", "backspace": return "⌫"
+        case "arrowup": return "↑"
+        case "arrowdown": return "↓"
+        case "arrowleft": return "←"
+        case "arrowright": return "→"
+        default:
+            return key.count == 1 ? key.uppercased() : key.capitalized
+        }
     }
 }
 

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use t3_client_core::{
     ClientObserver, FfiAttentionEvent, FfiConnectionState, FfiHostTelemetry, FfiProviderEntry,
-    FfiQuotaAccount, FfiSidebarViewModel, FfiSyncStatus, FfiThreadDelta, FfiThreadDetailViewModel,
-    T3ClientCore,
+    FfiQuotaAccount, FfiResolvedKeybinding, FfiSidebarViewModel, FfiSyncStatus, FfiThreadDelta,
+    FfiThreadDetailViewModel, T3ClientCore,
 };
 
 #[derive(Default)]
@@ -126,6 +126,8 @@ impl ClientObserver for RecordingObserver {
         guard.quota_accounts = quota_accounts;
         cv.notify_all();
     }
+
+    fn on_keybindings_updated(&self, _keybindings: Vec<FfiResolvedKeybinding>) {}
 
     fn on_session_permissions_updated(&self, _permissions: Vec<String>) {}
 

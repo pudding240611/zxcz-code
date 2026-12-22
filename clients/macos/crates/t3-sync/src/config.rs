@@ -63,10 +63,23 @@ pub struct HostResourceTelemetryView {
     pub process_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedKeybindingRuleView {
+    pub command: String,
+    pub key: String,
+    pub meta_key: bool,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub mod_key: bool,
+    pub matches_menu_context: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ServerConfigStore {
     providers_raw: Vec<Value>,
     usage_sources_raw: Vec<Value>,
+    keybindings_raw: Vec<Value>,
 }
 
 impl ServerConfigStore {
@@ -89,6 +102,13 @@ impl ServerConfigStore {
                     .and_then(Value::as_array)
                 {
                     self.usage_sources_raw = sources.clone();
+                }
+                if let Some(keybindings) = val
+                    .get("config")
+                    .and_then(|c| c.get("keybindings"))
+                    .and_then(Value::as_array)
+                {
+                    self.keybindings_raw = keybindings.clone();
                 }
                 true
             }
@@ -157,6 +177,20 @@ impl ServerConfigStore {
                     .and_then(Value::as_array)
                 {
                     self.usage_sources_raw = sources.clone();
+                    return true;
+                }
+                false
+            }
+            ServerConfigStreamEvent::KeybindingsUpdated { raw } => {
+                let Ok(val) = serde_json::from_str::<Value>(raw.get()) else {
+                    return false;
+                };
+                let container = val.get("payload").unwrap_or(&val);
+                if let Some(keybindings) = container
+                    .get("keybindings")
+                    .and_then(Value::as_array)
+                {
+                    self.keybindings_raw = keybindings.clone();
                     return true;
                 }
                 false
@@ -397,6 +431,76 @@ impl ServerConfigStore {
             });
         }
         out
+    }
+
+    pub fn keybindings(&self) -> Vec<ResolvedKeybindingRuleView> {
+        self.keybindings_raw
+            .iter()
+            .filter_map(|rule| {
+                let command = rule
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                let shortcut = rule.get("shortcut")?;
+                let key = shortcut
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                let meta_key = shortcut.get("metaKey").and_then(Value::as_bool).unwrap_or(false);
+                let ctrl_key = shortcut.get("ctrlKey").and_then(Value::as_bool).unwrap_or(false);
+                let shift_key = shortcut.get("shiftKey").and_then(Value::as_bool).unwrap_or(false);
+                let alt_key = shortcut.get("altKey").and_then(Value::as_bool).unwrap_or(false);
+                let mod_key = shortcut.get("modKey").and_then(Value::as_bool).unwrap_or(false);
+                let matches_menu_context = rule
+                    .get("whenAst")
+                    .map(|ast| evaluate_macos_menu_when_ast(ast, 0))
+                    .unwrap_or(true);
+                Some(ResolvedKeybindingRuleView {
+                    command,
+                    key,
+                    meta_key,
+                    ctrl_key,
+                    shift_key,
+                    alt_key,
+                    mod_key,
+                    matches_menu_context,
+                })
+            })
+            .collect()
+    }
+}
+
+fn evaluate_macos_menu_when_ast(node: &Value, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match node.get("type").and_then(Value::as_str) {
+        Some("identifier") => match node.get("name").and_then(Value::as_str) {
+            Some("true") | Some("isMac") | Some("isDesktop") => true,
+            _ => false,
+        },
+        Some("not") => node
+            .get("node")
+            .map(|inner| !evaluate_macos_menu_when_ast(inner, depth + 1))
+            .unwrap_or(false),
+        Some("and") => match (node.get("left"), node.get("right")) {
+            (Some(left), Some(right)) => {
+                evaluate_macos_menu_when_ast(left, depth + 1)
+                    && evaluate_macos_menu_when_ast(right, depth + 1)
+            }
+            _ => false,
+        },
+        Some("or") => match (node.get("left"), node.get("right")) {
+            (Some(left), Some(right)) => {
+                evaluate_macos_menu_when_ast(left, depth + 1)
+                    || evaluate_macos_menu_when_ast(right, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1132,5 +1236,127 @@ mod tests {
         assert_eq!(accounts[1].windows[0].used_percent, 41.0);
         assert_eq!(accounts[2].account_id, "http-1");
         assert_eq!(accounts[2].windows[0].used_percent, 15.0);
+    }
+
+    #[test]
+    fn parses_keybindings_from_snapshot_and_live_updates_with_when_context() {
+        let mut store = ServerConfigStore::default();
+        let snap = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "env-1",
+                        "label": "Test",
+                        "platform": { "os": "linux", "arch": "x64" },
+                        "serverVersion": "1.0.0"
+                    },
+                    "keybindings": [
+                        {
+                            "command": "terminal.toggle",
+                            "shortcut": {
+                                "key": "j",
+                                "metaKey": false,
+                                "ctrlKey": false,
+                                "shiftKey": false,
+                                "altKey": false,
+                                "modKey": true
+                            }
+                        },
+                        {
+                            "command": "terminal.split",
+                            "shortcut": {
+                                "key": "d",
+                                "metaKey": false,
+                                "ctrlKey": false,
+                                "shiftKey": false,
+                                "altKey": false,
+                                "modKey": true
+                            },
+                            "whenAst": { "type": "identifier", "name": "terminalFocus" }
+                        },
+                        {
+                            "command": "diff.toggle",
+                            "shortcut": {
+                                "key": "d",
+                                "metaKey": false,
+                                "ctrlKey": false,
+                                "shiftKey": false,
+                                "altKey": false,
+                                "modKey": true
+                            },
+                            "whenAst": {
+                                "type": "not",
+                                "node": { "type": "identifier", "name": "terminalFocus" }
+                            }
+                        },
+                        {
+                            "command": "terminal.previous",
+                            "shortcut": {
+                                "key": "[",
+                                "metaKey": false,
+                                "ctrlKey": true,
+                                "shiftKey": false,
+                                "altKey": true,
+                                "modKey": false
+                            },
+                            "whenAst": {
+                                "type": "and",
+                                "left": { "type": "identifier", "name": "isMac" },
+                                "right": {
+                                    "type": "not",
+                                    "node": { "type": "identifier", "name": "isMac" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap).unwrap()));
+        let rules = store.keybindings();
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].command, "terminal.toggle");
+        assert!(rules[0].mod_key && rules[0].matches_menu_context);
+        assert_eq!(rules[1].command, "terminal.split");
+        assert!(!rules[1].matches_menu_context);
+        assert_eq!(rules[2].command, "diff.toggle");
+        assert!(rules[2].matches_menu_context);
+        assert_eq!(rules[3].command, "terminal.previous");
+        assert!(!rules[3].matches_menu_context);
+
+        let update = RawValue::from_string(
+            serde_json::json!({
+                "version": 1,
+                "type": "keybindingsUpdated",
+                "payload": {
+                    "keybindings": [
+                        {
+                            "command": "commandPalette.toggle",
+                            "shortcut": {
+                                "key": "p",
+                                "metaKey": false,
+                                "ctrlKey": false,
+                                "shiftKey": true,
+                                "altKey": false,
+                                "modKey": true
+                            }
+                        }
+                    ],
+                    "issues": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(update).unwrap()));
+        let updated = store.keybindings();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].command, "commandPalette.toggle");
+        assert_eq!(updated[0].key, "p");
+        assert!(updated[0].mod_key && updated[0].shift_key && updated[0].matches_menu_context);
     }
 }

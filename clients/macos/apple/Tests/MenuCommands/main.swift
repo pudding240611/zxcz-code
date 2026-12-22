@@ -141,4 +141,43 @@ do {
     check(empty.title == "zxcz Code" && empty.subtitle == "", "Fallback app title")
 }
 
+// 6. Verify MenuShortcutResolver (#278: server keybinding overlay, last-wins precedence, and conflict safety).
+do {
+    let defaults = MenuShortcutResolver.resolve(serverRules: [])
+    check(MenuShortcutResolver.duplicateGroups(in: defaults).isEmpty, "Defaults must have zero duplicates")
+    let defaultMap = Dictionary(uniqueKeysWithValues: defaults.map { ($0.id, $0) })
+    check(defaultMap["view.toggleTerminal"]?.displayShortcut == "⌘J", "Default toggle terminal is ⌘J")
+    check(defaultMap["view.toggleTerminal"]?.isServerOverride == false, "Default is not marked as override")
+
+    // Server override remaps terminal.toggle -> ⌘⇧T, ignores non-menu-context terminalFocus rule,
+    // and rejects bare single-character keys without modifiers.
+    let customRules: [ServerKeybindingRuleInput] = [
+        .init(command: "terminal.toggle", key: "j", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, modKey: true, matchesMenuContext: true),
+        .init(command: "terminal.toggle", key: "t", metaKey: false, ctrlKey: false, shiftKey: true, altKey: false, modKey: true, matchesMenuContext: true),
+        .init(command: "diff.toggle", key: "d", metaKey: false, ctrlKey: false, shiftKey: true, altKey: false, modKey: true, matchesMenuContext: false),
+        .init(command: "sidebar.toggle", key: "x", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, modKey: false, matchesMenuContext: true),
+    ]
+    let resolved = MenuShortcutResolver.resolve(serverRules: customRules)
+    check(MenuShortcutResolver.duplicateGroups(in: resolved).isEmpty, "Resolved bindings must never duplicate shortcuts")
+    let byId = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
+    check(byId["view.toggleTerminal"]?.displayShortcut == "⇧⌘T", "Last matching server rule should win for terminal.toggle")
+    check(byId["view.toggleTerminal"]?.isServerOverride == true, "Remapped terminal.toggle must be marked as server override")
+    // window.openThreadWindow's default ⌘⇧T was claimed by terminal.toggle -> unassigned cleanly instead of colliding.
+    check(byId["window.openThreadWindow"]?.activeKey == nil, "Conflicting default must be unassigned")
+    check(byId["window.openThreadWindow"]?.isConflictUnassigned == true, "Conflict flag must be set")
+    // diff.toggle's non-menu-context rule was ignored -> stays default ⌘D.
+    check(byId["view.inspectDiff"]?.displayShortcut == "⌘D", "Non-menu-context rule must not override menu shortcut")
+    // sidebar.toggle's bare 'x' without modifiers was rejected -> stays default ⌘B.
+    check(byId["view.toggleSidebar"]?.displayShortcut == "⌘B", "Bare single-letter key must be rejected")
+
+    // Swapping two server-mapped shortcuts (terminal.toggle <-> commandPalette.toggle) succeeds without conflict.
+    let swapped = MenuShortcutResolver.resolveById(serverRules: [
+        .init(command: "terminal.toggle", key: "k", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, modKey: true, matchesMenuContext: true),
+        .init(command: "commandPalette.toggle", key: "j", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, modKey: true, matchesMenuContext: true),
+    ])
+    check(swapped["view.toggleTerminal"]?.displayShortcut == "⌘K", "Swapped terminal.toggle -> ⌘K")
+    check(swapped["view.commandPalette"]?.displayShortcut == "⌘J", "Swapped commandPalette.toggle -> ⌘J")
+    check(MenuShortcutResolver.duplicateGroups(in: Array(swapped.values)).isEmpty, "Swapped shortcuts must have zero duplicates")
+}
+
 print("MenuCommands tests passed.")
