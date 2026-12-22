@@ -263,6 +263,46 @@ impl From<AttentionEvent> for FfiAttentionEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRemoteStopStatus {
+    pub state: String,
+    pub needs_attention: bool,
+    pub run_id: Option<String>,
+    pub writer_lock_holder_thread_id: Option<String>,
+    pub detail: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<t3_wire::RemoteStopStatus> for FfiRemoteStopStatus {
+    fn from(s: t3_wire::RemoteStopStatus) -> Self {
+        Self {
+            state: s.state,
+            needs_attention: s.needs_attention.unwrap_or(false),
+            run_id: s.run_id,
+            writer_lock_holder_thread_id: s.writer_lock_holder_thread_id,
+            detail: s.detail,
+            updated_at: s.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiForceStopThreadResult {
+    pub outcome: String,
+    pub shared_with_thread_ids: Vec<String>,
+    pub remote_stop: Option<FfiRemoteStopStatus>,
+}
+
+impl From<t3_wire::ForceStopThreadResult> for FfiForceStopThreadResult {
+    fn from(r: t3_wire::ForceStopThreadResult) -> Self {
+        Self {
+            outcome: r.outcome,
+            shared_with_thread_ids: r.shared_with_thread_ids,
+            remote_stop: r.remote_stop.map(Into::into),
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiThreadRow {
     pub id: String,
@@ -283,6 +323,8 @@ pub struct FfiThreadRow {
     pub worktree_path: Option<String>,
     pub visible_item_count: u64,
     pub updated_at: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<SidebarThreadRow> for FfiThreadRow {
@@ -306,6 +348,7 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             worktree_path: t.worktree_path,
             visible_item_count: t.visible_item_count,
             updated_at: t.updated_at,
+            remote_stop_status: t.remote_stop_status.map(Into::into),
         }
     }
 }
@@ -716,6 +759,8 @@ pub struct FfiThreadDetailViewModel {
     pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
@@ -741,6 +786,7 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             pending_requests: vm.pending_requests.into_iter().map(Into::into).collect(),
             subagents: vm.subagents.into_iter().map(Into::into).collect(),
             queued_runs: vm.queued_runs.into_iter().map(Into::into).collect(),
+            remote_stop_status: vm.remote_stop_status.map(Into::into),
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -768,6 +814,8 @@ pub struct FfiThreadMetadata {
     pub queued_runs: Vec<FfiQueuedRunSummary>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+    #[uniffi(default = None)]
+    pub remote_stop_status: Option<FfiRemoteStopStatus>,
 }
 
 impl From<ThreadMetadata> for FfiThreadMetadata {
@@ -790,6 +838,7 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             pending_requests: meta.pending_requests.into_iter().map(Into::into).collect(),
             subagents: meta.subagents.into_iter().map(Into::into).collect(),
             queued_runs: meta.queued_runs.into_iter().map(Into::into).collect(),
+            remote_stop_status: meta.remote_stop_status.map(Into::into),
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -1771,6 +1820,22 @@ impl T3ClientCore {
 
     pub fn parse_unified_diff(&self, raw_diff: String) -> FfiParsedDiff {
         FfiParsedDiff::from(t3_render::parse_unified_diff(&raw_diff))
+    }
+
+    pub fn force_stop_thread(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: Option<String>,
+    ) -> Result<FfiForceStopThreadResult, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let result = self
+            .runtime
+            .block_on(handle.force_stop_thread(&thread_id, run_id.as_deref()))?;
+        Ok(result.into())
     }
 
     pub fn rename_thread(
@@ -2851,7 +2916,7 @@ mod tests {
             runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
             latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
             rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
-            has_more_history: false, history_cursor: None,
+            remote_stop_status: None, has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
             environment_id: "env-1".into(), server_version: "1.2.3".into(),
@@ -3019,7 +3084,8 @@ mod tests {
                 runtime_mode: Some("auto".into()), interaction_mode: None,
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
-                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(), has_more_history: false, history_cursor: None,
+                pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(),
+                remote_stop_status: None, has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {

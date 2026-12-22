@@ -110,6 +110,23 @@ private final class Core: T3ClientCore, @unchecked Sendable {
     private var recordedInteractionModeEdits: [(env: String, threadId: String, mode: String)] = []
     private var recordedModelEffortEdits: [(threadId: String, model: String)] = []
     private var recordedDeletedThreads: [String] = []
+    private var recordedForceStops: [(env: String, threadId: String, runId: String?)] = []
+    var forceStopResponse: FfiForceStopThreadResult = FfiForceStopThreadResult(
+        outcome: "remote_state_unknown",
+        sharedWithThreadIds: [],
+        remoteStop: FfiRemoteStopStatus(
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId: "run-stuck",
+            writerLockHolderThreadId: "holder-thread",
+            detail: "Runner stop_job timed out.",
+            updatedAt: "2026-12-22T01:00:00Z"
+        )
+    )
+    var forceStopGate: Gate?
+    var forceStops: [(env: String, threadId: String, runId: String?)] {
+        recordsLock.withLock { recordedForceStops }
+    }
     var actionDispatchError: Error?
     var dispatchMessageError: Error?
     var persistAttachmentsResponseOverride: String?
@@ -338,6 +355,15 @@ private final class Core: T3ClientCore, @unchecked Sendable {
             settingsByEnv[environmentId] = patchJson
         }
         return patchJson
+    }
+    override func forceStopThread(environmentId: String, threadId: String, runId: String?) throws -> FfiForceStopThreadResult {
+        precondition(!Thread.isMainThread, "forceStopThread must execute off MainActor")
+        let (gate, response) = recordsLock.withLock { () -> (Gate?, FfiForceStopThreadResult) in
+            recordedForceStops.append((env: environmentId, threadId: threadId, runId: runId))
+            return (forceStopGate, forceStopResponse)
+        }
+        gate?.hold()
+        return response
     }
     override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
         precondition(!Thread.isMainThread, "callRpcJson must execute off MainActor")
@@ -2523,6 +2549,68 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     try? await Task.sleep(nanoseconds: 50_000_000)
     precondition(core.recordedDirectAnswers.count == 1)
     precondition(core.recordedDirectAnswers[0] == (env: "A", threadId: "bg-thread", requestId: "req-bg-1", decision: "approve"))
+
+    // Regression 7 (#235: unconfirmed remote stop banner resolves writer-lock holder title and retries via forceStopThread):
+    obsA3.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live,
+        snapshotSequence: 10,
+        generation: 10,
+        projects: [],
+        threads: [
+            .init(
+                id: "t2", projectId: "p1", title: "T2", status: "idle", isLiveRun: false,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil
+            ),
+            .init(
+                id: "holder-thread", projectId: "p1", title: "Release Pipeline", status: "running", isLiveRun: true,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil
+            ),
+        ],
+        hud: FfiHudSummary(activeRunCount: 1, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    obsA3.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t2", title: "T2", status: .live, sequence: 7,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: nil, modelLabel: nil, modelSelection: nil,
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [], subagents: [],
+        queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        remoteStopStatus: FfiRemoteStopStatus(
+            state: "remote_state_unknown",
+            needsAttention: true,
+            runId: "run-stuck",
+            writerLockHolderThreadId: "holder-thread",
+            detail: "Runner stop_job timed out.",
+            updatedAt: "2026-12-22T01:00:00Z"
+        )
+    ))
+    await drainObserver()
+    let remoteStopUI = store.unconfirmedRemoteStopPresentation(for: "t2", detail: store.activeThread)
+    precondition(remoteStopUI != nil, "unconfirmed remote stop must be presented")
+    precondition(remoteStopUI?.title == "Remote job not confirmed stopped")
+    precondition(remoteStopUI?.summary.contains("Release Pipeline") == true, "writer lock holder title must be resolved from sidebar")
+    precondition(remoteStopUI?.runId == "run-stuck")
+
+    store.clearPrimaryError()
+    let stopGate = Gate()
+    core.forceStopGate = stopGate
+    store.forceStopThread(threadId: "t2", runId: remoteStopUI?.runId)
+    await stopGate.waitUntilStarted()
+    precondition(store.isRetryingRemoteStop(threadId: "t2"), "retrying state must be active while forceStopThread is in flight")
+    store.forceStopThread(threadId: "t2", runId: remoteStopUI?.runId) // deduplicated while in flight
+    core.forceStopGate = nil
+    stopGate.finish()
+    for _ in 0..<20 where store.isRetryingRemoteStop(threadId: "t2") {
+        try? await Task.sleep(nanoseconds: 25_000_000)
+    }
+    precondition(!store.isRetryingRemoteStop(threadId: "t2"), "retrying state must clear after forceStopThread completes")
+    precondition(core.forceStops.count == 1, "duplicate in-flight forceStopThread must be deduplicated")
+    precondition(core.forceStops[0] == (env: "A", threadId: "t2", runId: "run-stuck"))
+    precondition(store.primaryError?.contains("Remote job not confirmed stopped") == true, "remote_state_unknown outcome must surface warning notice")
+    precondition(store.primaryError?.contains("Release Pipeline") == true, "warning notice must include writer-lock holder title")
 }
 
 try await check()

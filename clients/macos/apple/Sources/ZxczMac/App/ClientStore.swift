@@ -305,6 +305,7 @@ final class ClientStore {
     var errorBanner: String?
     var diffError: String?
     var secondaryDiffError: String?
+    private(set) var retryingRemoteStopThreadIds: Set<String> = []
     private(set) var serverSettingsCache = ServerSettingsCache()
     var serverSettingsJson: String? { serverSettingsCache.rawJson }
     var decodedServerSettings: DecodedServerSettings { serverSettingsCache.decoded }
@@ -615,6 +616,7 @@ final class ClientStore {
         errorBanner = nil
         diffError = nil
         secondaryDiffError = nil
+        retryingRemoteStopThreadIds.removeAll()
         if serverSettingsCache.rawJson != nil || serverSettingsCache.decoded != .empty {
             serverSettingsCache.clear()
         }
@@ -2069,6 +2071,91 @@ final class ClientStore {
         }
     }
 
+    func isRetryingRemoteStop(threadId: String) -> Bool {
+        retryingRemoteStopThreadIds.contains(threadId)
+    }
+
+    func unconfirmedRemoteStopPresentation(
+        for threadId: String,
+        detail: FfiThreadDetailViewModel?
+    ) -> UnconfirmedRemoteStopPresentation? {
+        let shellRow = sidebar.threads.first(where: { $0.id == threadId })
+        let detailLoaded = detail?.threadId == threadId && detail?.status != .empty
+        let detailInfo = detailLoaded ? detail?.remoteStopStatus.map(Self.remoteStopInfo) : nil
+        let shellInfo = shellRow?.remoteStopStatus.map(Self.remoteStopInfo)
+        let resolved = RemoteStopPresentation.resolveStatus(
+            detailLoaded: detailLoaded,
+            detailStatus: detailInfo,
+            shellStatus: shellInfo
+        )
+        let holderId = resolved?.writerLockHolderThreadId
+        let holderTitle = holderId.flatMap { id in
+            sidebar.threads.first(where: { $0.id == id })?.title
+        }
+        return RemoteStopPresentation.presentUnconfirmedRemoteStop(
+            threadId: threadId,
+            status: resolved,
+            writerLockHolderTitle: holderTitle
+        )
+    }
+
+    func forceStopThread(threadId: String, runId: String?, secondary: Bool = false) {
+        guard isLiveConnection,
+              let environment = activeProfile?.environmentId,
+              !retryingRemoteStopThreadIds.contains(threadId) else { return }
+        let generation = connectionGeneration
+        retryingRemoteStopThreadIds.insert(threadId)
+        let core = self.core
+        let origin = ComposerDraftState.Origin(environment: environment, thread: threadId)
+        Task { [weak self] in
+            let result: Result<FfiForceStopThreadResult, Error> = await Task.detached {
+                do {
+                    return .success(
+                        try core.forceStopThread(
+                            environmentId: environment,
+                            threadId: threadId,
+                            runId: runId
+                        )
+                    )
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.retryingRemoteStopThreadIds.remove(threadId)
+            guard self.connectionGeneration == generation else { return }
+            switch result {
+            case .success(let outcome):
+                let remoteInfo = outcome.remoteStop.map(Self.remoteStopInfo)
+                let holderId = remoteInfo?.writerLockHolderThreadId
+                let holderTitle = holderId.flatMap { id in
+                    id == threadId ? nil : self.sidebar.threads.first(where: { $0.id == id })?.title
+                }
+                if let notice = RemoteStopPresentation.presentForceStopOutcome(
+                    threadId: threadId,
+                    outcome: outcome.outcome,
+                    sharedWithThreadIds: outcome.sharedWithThreadIds,
+                    remoteStop: remoteInfo,
+                    writerLockHolderTitle: holderTitle
+                ) {
+                    self.reportThreadError(notice.bannerMessage, for: origin, secondary: secondary)
+                }
+            case .failure(let error):
+                self.reportThreadError(Self.friendlyError(error), for: origin, secondary: secondary)
+            }
+        }
+    }
+
+    private static func remoteStopInfo(_ status: FfiRemoteStopStatus) -> RemoteStopStatusInfo {
+        RemoteStopStatusInfo(
+            state: status.state,
+            needsAttention: status.needsAttention,
+            runId: status.runId,
+            writerLockHolderThreadId: status.writerLockHolderThreadId,
+            detail: status.detail
+        )
+    }
+
     @discardableResult
     private func dispatch(
         on generation: UUID,
@@ -2485,6 +2572,7 @@ final class ClientStore {
             || previous.pendingRequests != next.pendingRequests
             || previous.subagents != next.subagents
             || previous.queuedRuns != next.queuedRuns
+            || previous.remoteStopStatus != next.remoteStopStatus
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2507,6 +2595,7 @@ final class ClientStore {
         thread.pendingRequests = meta.pendingRequests
         thread.subagents = meta.subagents
         thread.queuedRuns = meta.queuedRuns
+        thread.remoteStopStatus = meta.remoteStopStatus
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }
