@@ -107,10 +107,7 @@ import {
   RemoteRoutes,
   unavailable,
 } from "../workspace/RemoteBinding.ts";
-import {
-  isRemoteWriteTool,
-  REMOTE_ORCHESTRATION_TOOL_SET,
-} from "../workspace/RemotePolicy.ts";
+import { isRemoteWriteTool, REMOTE_ORCHESTRATION_TOOL_SET } from "../workspace/RemotePolicy.ts";
 import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
@@ -693,10 +690,7 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           mcpServer !== undefined
         ) {
           const rawArgs = callParams?.arguments;
-          if (
-            rawArgs !== undefined &&
-            (!Predicate.isObject(rawArgs) || Array.isArray(rawArgs))
-          ) {
+          if (rawArgs !== undefined && (!Predicate.isObject(rawArgs) || Array.isArray(rawArgs))) {
             return HttpServerResponse.jsonUnsafe(
               {
                 jsonrpc: "2.0",
