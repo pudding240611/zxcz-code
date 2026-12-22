@@ -23,6 +23,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import {
+  DEFAULT_T3_HOME,
   checkPortAvailabilityOnHosts,
   createDevRunnerEnv,
   findFirstAvailableOffset,
@@ -704,9 +705,41 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         assert.equal(yield* homeFor("~someone/t3-dev"), path.resolve("~someone/t3-dev"));
         assert.equal(yield* homeFor("relative/t3-dev"), path.resolve("relative/t3-dev"));
         assert.equal(yield* homeFor("/tmp/t3-dev"), path.resolve("/tmp/t3-dev"));
-        // An explicit ~/.t3 would put state in the live userdata; leaving it implicit selects ~/.t3/dev.
+        // An explicit ~/.t3 or ~/.zxcz would put state in the live userdata; leaving it implicit selects dev/.
         assert.equal(yield* homeFor("~/.t3"), undefined);
         assert.equal(yield* homeFor("/home/dev/.t3/"), undefined);
+        assert.equal(yield* homeFor("~/.zxcz"), undefined);
+        assert.equal(yield* homeFor("/home/dev/.zxcz/"), undefined);
+      }),
+    );
+
+    it.effect("resolves DEFAULT_T3_HOME via Plan B", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-devrunner-planb-" });
+
+        const fresh = path.join(root, "fresh");
+        yield* fs.makeDirectory(fresh, { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, fresh)),
+          path.join(fresh, ".zxcz"),
+        );
+
+        const legacy = path.join(root, "legacy");
+        yield* fs.makeDirectory(path.join(legacy, ".t3"), { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, legacy)),
+          path.join(legacy, ".t3"),
+        );
+
+        const both = path.join(root, "both");
+        yield* fs.makeDirectory(path.join(both, ".t3"), { recursive: true });
+        yield* fs.makeDirectory(path.join(both, ".zxcz"), { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, both)),
+          path.join(both, ".zxcz"),
+        );
       }),
     );
 
@@ -1080,7 +1113,22 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
 
           assert.deepStrictEqual(yield* spawnedArgs(false), []);
           const [seedArgs] = yield* spawnedArgs(undefined);
-          assert.includeMembers([...(seedArgs ?? [])], ["--base-dir", path.join(root, ".t3")]);
+          assert.includeMembers(
+            [...(seedArgs ?? [])],
+            [
+              "--base-dir",
+              path.join(root, ".t3"),
+              "--source",
+              path.join(home, ".t3", "userdata", "statev2.sqlite"),
+            ],
+          );
+
+          // When ~/.zxcz/userdata/statev2.sqlite also exists, prefer it over ~/.t3.
+          const zxczSource = path.join(home, ".zxcz", "userdata", "statev2.sqlite");
+          NodeFS.mkdirSync(path.dirname(zxczSource), { recursive: true });
+          NodeFS.writeFileSync(zxczSource, "");
+          const [zxczSeedArgs] = yield* spawnedArgs(undefined);
+          assert.includeMembers([...(zxczSeedArgs ?? [])], ["--source", zxczSource]);
 
           // Either database means the worktree already has data.
           for (const name of ["state.sqlite", "statev2.sqlite"]) {

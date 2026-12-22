@@ -90,4 +90,22 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
         assert.equal(aliasError._tag, "SqliteStateSharedHomeMutationError");
       }),
   );
+
+  it.effect("refuses mutating either ~/.zxcz or ~/.t3 by default", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-planb-" });
+      for (const dirName of [".zxcz", ".t3"]) {
+        const sharedDir = path.join(home, dirName);
+        yield* createFixtureDatabase(sharedDir);
+        const error = yield* runSqliteState({
+          operation: "exec",
+          baseDir: sharedDir,
+          sql: "DELETE FROM fixtures",
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+        assert.equal(error._tag, "SqliteStateSharedHomeMutationError");
+      }
+    }),
+  );
 });

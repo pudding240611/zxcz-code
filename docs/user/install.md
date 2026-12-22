@@ -20,7 +20,7 @@ Start from the [source checkout](../../README.md) to run the fork on a computer 
 | Reclaim database space        | `zxcz doctor` ([Details](./background-service.md#reclaim-database-space)) |
 | Uninstall                     | `zxcz uninstall`                                                          |
 
-If `zxcz` reports a server is already running, connect with `zxcz pair` or pass a separate `--base-dir`. Run `zxcz --help` for all commands.
+If `zxcz` reports a server is already running, connect with `zxcz pair` or pass a separate `--base-dir`. New installs store data in `~/.zxcz` by default; existing `~/.t3` installs stay in place unless overridden with `ZXCZ_HOME` / `T3CODE_HOME` or `--base-dir`. Run `zxcz --help` for all commands.
 
 ### Intel Macs
 

@@ -24,7 +24,14 @@ function readZxczEnv(suffix) {
 
 function t3Home() {
   const raw = (readZxczEnv("HOME") || "").trim();
-  if (raw === "") return path.join(os.homedir(), ".t3");
+  if (raw === "") {
+    const home = os.homedir();
+    const zxczDir = path.join(home, ".zxcz");
+    if (fs.existsSync(zxczDir)) return zxczDir;
+    const legacyDir = path.join(home, ".t3");
+    if (fs.existsSync(legacyDir)) return legacyDir;
+    return zxczDir;
+  }
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
   return path.resolve(raw);

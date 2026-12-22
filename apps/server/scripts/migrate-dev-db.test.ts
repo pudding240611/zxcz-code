@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -649,5 +650,41 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
       ).pipe(Effect.flip);
       assert.equal(error._tag, "MigrateDevDbSharedHomeError");
     }),
+  );
+
+  it.effect(
+    "resolves default sharedHome via Plan B and refuses rebuilding either ~/.zxcz or ~/.t3",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-planb-" });
+        const dest = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-planb-dest-" });
+
+        const freshError = yield* runMigrateDevDb({
+          baseDir: dest,
+          projects: 5,
+          threadsPerProject: 10,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+        assert.equal(freshError._tag, "MigrateDevDbSourceMissingError");
+        if (freshError._tag === "MigrateDevDbSourceMissingError") {
+          assert.equal(
+            freshError.sourcePath,
+            path.join(home, ".zxcz", "userdata", "statev2.sqlite"),
+          );
+        }
+
+        for (const dirName of [".t3", ".zxcz"]) {
+          const sharedDir = path.join(home, dirName);
+          const sharedSource = yield* createFixtureSource(sharedDir);
+          const refused = yield* runMigrateDevDb({
+            baseDir: sharedDir,
+            source: sharedSource,
+            projects: 5,
+            threadsPerProject: 10,
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+          assert.equal(refused._tag, "MigrateDevDbSharedHomeError");
+        }
+      }),
   );
 });

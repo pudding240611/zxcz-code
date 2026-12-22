@@ -137,3 +137,78 @@ it.effect.each([
     expect(result.output).toContain("This host is ready for zxcz Code's browser.");
   }),
 );
+
+it.effect.each([
+  { label: "fresh home defaults to ~/.zxcz", existing: [], expectedHome: "/home/me/.zxcz" },
+  {
+    label: "legacy-only home stays on ~/.t3",
+    existing: ["/home/me/.t3"],
+    expectedHome: "/home/me/.t3",
+  },
+  {
+    label: "both homes prefer ~/.zxcz",
+    existing: ["/home/me/.t3", "/home/me/.zxcz"],
+    expectedHome: "/home/me/.zxcz",
+  },
+])("t3 browser setup under sudo resolves Plan B home: $label", ({ existing, expectedHome }) =>
+  Effect.gen(function* () {
+    const expectedRoot = `${expectedHome}/tools/chrome-headless-shell`;
+    const present = new Set([
+      ...existing,
+      USERNS_RESTRICTION,
+      `${expectedRoot}/linux64/154/chrome-headless-shell`,
+    ]);
+    const directories = new Map([
+      [expectedRoot, ["linux64"]],
+      [`${expectedRoot}/linux64`, ["154"]],
+    ]);
+    const fileSystem = FileSystem.makeNoop({
+      exists: (candidate) => Effect.succeed(present.has(candidate)),
+      readFileString: (candidate) =>
+        candidate === USERNS_RESTRICTION
+          ? Effect.succeed("0\n")
+          : Effect.fail(notFound("readFileString", candidate)),
+      readDirectory: (candidate) =>
+        directories.has(candidate)
+          ? Effect.succeed(directories.get(candidate)!)
+          : Effect.fail(notFound("readDirectory", candidate)),
+    });
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        const { command: name } = command as unknown as { readonly command: string };
+        const out =
+          name === "getent"
+            ? "me:x:1000:1000::/home/me:/bin/bash\n"
+            : name === "fc-match"
+              ? "/usr/share/fonts/sans.ttf"
+              : "";
+        const bytes = Stream.make(new TextEncoder().encode(out));
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          stdout: bytes,
+          stderr: Stream.empty,
+          all: bytes,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+      }),
+    );
+    const output = yield* Effect.gen(function* () {
+      yield* Command.runWith(browserCommand, { version: packageJson.version })(["setup"]);
+      return (yield* TestConsole.logLines).join("\n");
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.UserId, 0),
+      Effect.provideService(HostProcess.Environment, { SUDO_USER: "me" }),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, Layer.fresh(TestConsole.layer))),
+    );
+    expect(output).toContain("This host is ready for zxcz Code's browser.");
+  }),
+);

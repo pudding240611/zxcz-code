@@ -8,7 +8,7 @@
 #   ZXCZ_CHANNEL           release train to follow: stable, nightly, or preview
 #                          (default: stable; preview is a maintainers' test train)
 #   ZXCZ_VERSION           exact version to install (overrides ZXCZ_CHANNEL)
-#   ZXCZ_HOME              zxcz home directory (default: ~/.t3)
+#   ZXCZ_HOME              zxcz home directory (default: ~/.zxcz, or ~/.t3 if present)
 #   ZXCZ_INSTALL_BIN_DIR   where the `zxcz` command goes (default: ~/.local/bin)
 #   ZXCZ_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #
@@ -30,7 +30,15 @@ has_value "$base_url" || base_url="${T3CODE_RELEASE_BASE_URL:-}"
 has_value "$base_url" || base_url="https://github.com/${repo}/releases/download"
 t3_home="${ZXCZ_HOME:-}"
 has_value "$t3_home" || t3_home="${T3CODE_HOME:-}"
-has_value "$t3_home" || t3_home="$HOME/.t3"
+if ! has_value "$t3_home"; then
+  if [ -e "$HOME/.zxcz" ]; then
+    t3_home="$HOME/.zxcz"
+  elif [ -e "$HOME/.t3" ]; then
+    t3_home="$HOME/.t3"
+  else
+    t3_home="$HOME/.zxcz"
+  fi
+fi
 case "$t3_home" in
   /*) ;;
   *)

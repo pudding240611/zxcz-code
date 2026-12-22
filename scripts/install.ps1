@@ -7,7 +7,7 @@
 #   ZXCZ_CHANNEL           release train to follow: stable, nightly, or preview
 #                          (default: stable; preview is a maintainers' test train)
 #   ZXCZ_VERSION           exact version to install (overrides ZXCZ_CHANNEL)
-#   ZXCZ_HOME              zxcz home directory (default: ~\.t3)
+#   ZXCZ_HOME              zxcz home directory (default: ~\.zxcz, or ~\.t3 if present)
 #   ZXCZ_INSTALL_BIN_DIR   where zxcz.cmd is linked (default: ~\.local\bin)
 #   ZXCZ_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #
@@ -24,7 +24,16 @@ function Get-PreferredEnv([string] $primary, [string] $legacy, [string] $default
 
 $repo = "pudding240611/zxcz-code"
 $baseUrl = (Get-PreferredEnv $env:ZXCZ_RELEASE_BASE_URL $env:T3CODE_RELEASE_BASE_URL "https://github.com/$repo/releases/download").TrimEnd("/")
-$t3Home = Get-PreferredEnv $env:ZXCZ_HOME $env:T3CODE_HOME (Join-Path $HOME ".t3")
+$defaultZxczHome = Join-Path $HOME ".zxcz"
+$defaultLegacyHome = Join-Path $HOME ".t3"
+$defaultHome = if (Test-Path -LiteralPath $defaultZxczHome) {
+  $defaultZxczHome
+} elseif (Test-Path -LiteralPath $defaultLegacyHome) {
+  $defaultLegacyHome
+} else {
+  $defaultZxczHome
+}
+$t3Home = Get-PreferredEnv $env:ZXCZ_HOME $env:T3CODE_HOME $defaultHome
 $binDir = Get-PreferredEnv $env:ZXCZ_INSTALL_BIN_DIR $env:T3CODE_INSTALL_BIN_DIR (Join-Path $HOME ".local\bin")
 # Absolute, so PATH never gets a folder that changes with the working directory.
 $binDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($binDir)

@@ -44,6 +44,7 @@ export const resolveEarlyLinuxElectronOptionsFromProcess = (
     env: process.env,
     homeDirectory,
     joinPath: NodePath.posix.join,
+    pathExists: NodeFS.existsSync,
     readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
   });
 
@@ -81,6 +82,7 @@ export const make = Effect.gen(function* () {
         env: process.env,
         homeDirectory,
         joinPath: NodePath.posix.join,
+        pathExists: NodeFS.existsSync,
         commandLine: Electron.app.commandLine,
         readFileString: (path) => NodeFS.readFileSync(path, "utf8"),
         writeFileString: (path, value) => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Fallback existence check when FileSystem is not in context.
+import * as NodeFS from "node:fs";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -69,9 +70,24 @@ function sharedBackendTargetHost(host: string | undefined): string {
   return "127.0.0.1";
 }
 
-export const DEFAULT_T3_HOME = Effect.map(Effect.service(Path.Path), (path) =>
-  path.join(NodeOS.homedir(), ".t3"),
-);
+export const DEFAULT_T3_HOME = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const exists = (target: string) =>
+    Option.isSome(fsOption)
+      ? fsOption.value.exists(target).pipe(Effect.orElseSucceed(() => false))
+      : Effect.sync(() => NodeFS.existsSync(target));
+  const zxczDir = path.join(home, ".zxcz");
+  if (yield* exists(zxczDir)) {
+    return zxczDir;
+  }
+  const legacyDir = path.join(home, ".t3");
+  if (yield* exists(legacyDir)) {
+    return legacyDir;
+  }
+  return zxczDir;
+});
 
 const MODE_ARGS = {
   dev: [
@@ -668,7 +684,10 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
         );
       }
     }
-    const source = path.join(yield* HostProcess.HomeDirectory, ".t3", "userdata", "statev2.sqlite");
+    const homeDir = yield* HostProcess.HomeDirectory;
+    const zxczSource = path.join(homeDir, ".zxcz", "userdata", "statev2.sqlite");
+    const legacySource = path.join(homeDir, ".t3", "userdata", "statev2.sqlite");
+    const source = (yield* exists(zxczSource)) ? zxczSource : legacySource;
     // A V1 state.sqlite counts as data too: the server imports it only while
     // statev2.sqlite is missing, so seeding would hide it.
     if (
@@ -1069,7 +1088,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   seed: Flag.Boolean("seed").pipe(
     Flag.withDescription(
-      "Seed an empty worktree database from ~/.t3 on first start (read-only, via migrate-dev-db) if the source is at most 500 MiB. On by default; --no-seed or ZXCZ_DEV_SEED=0 skips it.",
+      "Seed an empty worktree database from ~/.zxcz (or ~/.t3) on first start (read-only, via migrate-dev-db) if the source is at most 500 MiB. On by default; --no-seed or ZXCZ_DEV_SEED=0 skips it.",
     ),
     Flag.withFallbackConfig(optionalZxczBooleanConfig("DEV_SEED")),
   ),

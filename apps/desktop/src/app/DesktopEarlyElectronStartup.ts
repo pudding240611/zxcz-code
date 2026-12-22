@@ -21,6 +21,7 @@ interface EarlyDesktopSettingsInput {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
   readonly readFileString: (path: string) => string;
+  readonly pathExists?: (path: string) => boolean;
 }
 
 type EarlyLinuxElectronOptionsInput = EarlyDesktopSettingsInput;
@@ -53,12 +54,14 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
+  readonly pathExists?: (path: string) => boolean;
 }): string {
   const t3Home = Option.fromUndefinedOr(trimNonEmpty(readZxczEnv(input.env, "HOME")) ?? undefined);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,
     t3Home,
+    ...(input.pathExists === undefined ? {} : { pathExists: input.pathExists }),
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,

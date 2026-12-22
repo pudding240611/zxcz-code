@@ -1,3 +1,4 @@
+import * as NodePathLayer from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -17,6 +18,7 @@ import {
   hydratePosixHome,
   refreshPathFromLoginShell,
   refreshWindowsPath,
+  resolveBaseDir,
 } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
@@ -284,4 +286,51 @@ effectIt.effect("adds a directory an installer wrote to the registry after launc
 
     assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
   }),
+);
+
+effectIt.effect(
+  "resolveBaseDir defaults fresh installs to ~/.zxcz, keeps existing ~/.t3, and honors explicit paths",
+  () =>
+    Effect.gen(function* () {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-resolve-base-dir-"));
+      try {
+        const resolveWithFs = (home: string, raw?: string) =>
+          resolveBaseDir(raw).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provide(NodeServices.layer),
+          );
+        const resolveWithoutFs = (home: string, raw?: string) =>
+          resolveBaseDir(raw).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provide(NodePathLayer.layer),
+          );
+
+        const freshHome = NodePath.join(root, "fresh");
+        NodeFS.mkdirSync(freshHome, { recursive: true });
+        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
+          assert.equal(yield* resolve(freshHome, undefined), NodePath.join(freshHome, ".zxcz"));
+          assert.equal(yield* resolve(freshHome, "   "), NodePath.join(freshHome, ".zxcz"));
+        }
+
+        const legacyHome = NodePath.join(root, "legacy");
+        NodeFS.mkdirSync(NodePath.join(legacyHome, ".t3"), { recursive: true });
+        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
+          assert.equal(yield* resolve(legacyHome, undefined), NodePath.join(legacyHome, ".t3"));
+        }
+        assert.isFalse(NodeFS.existsSync(NodePath.join(legacyHome, ".zxcz")));
+
+        const bothHome = NodePath.join(root, "both");
+        NodeFS.mkdirSync(NodePath.join(bothHome, ".t3"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(bothHome, ".zxcz"), { recursive: true });
+        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
+          assert.equal(yield* resolve(bothHome, undefined), NodePath.join(bothHome, ".zxcz"));
+          assert.equal(
+            yield* resolve(legacyHome, "~/custom-home"),
+            NodePath.join(legacyHome, "custom-home"),
+          );
+        }
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
 );

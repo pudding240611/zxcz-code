@@ -2,7 +2,6 @@
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeOS from "node:os";
 import * as NodeURL from "node:url";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import * as Console from "effect/Console";
@@ -35,7 +34,7 @@ export class MigrateDevDbSharedHomeError extends Schema.TaggedError<MigrateDevDb
   {},
 ) {
   override get message(): string {
-    return "Refusing to rebuild the shared ~/.t3 database. Use an isolated --base-dir.";
+    return "Refusing to rebuild the shared ~/.zxcz or ~/.t3 database. Use an isolated --base-dir.";
   }
 }
 
@@ -131,6 +130,37 @@ interface KeptProject {
   readonly title: string;
   readonly threads: number;
 }
+
+const resolveDefaultSharedHome = Effect.fn("resolveMigrateDevDbSharedHome")(function* (
+  override: string | undefined,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (override !== undefined) {
+    return path.resolve(override);
+  }
+  const home = yield* HostProcess.HomeDirectory;
+  const zxczHome = path.resolve(path.join(home, ".zxcz"));
+  if (yield* fs.exists(zxczHome).pipe(Effect.orElseSucceed(() => false))) {
+    return zxczHome;
+  }
+  const legacyHome = path.resolve(path.join(home, ".t3"));
+  if (yield* fs.exists(legacyHome).pipe(Effect.orElseSucceed(() => false))) {
+    return legacyHome;
+  }
+  return zxczHome;
+});
+
+const protectedSharedHomes = Effect.fn("protectedMigrateDevDbSharedHomes")(function* (
+  override: string | undefined,
+) {
+  const path = yield* Path.Path;
+  if (override !== undefined) {
+    return [path.resolve(override)] as const;
+  }
+  const home = yield* HostProcess.HomeDirectory;
+  return [path.resolve(path.join(home, ".zxcz")), path.resolve(path.join(home, ".t3"))] as const;
+});
 
 const removeDatabaseFiles = Effect.fn("removeDatabaseFiles")(function* (databasePath: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -391,22 +421,24 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
       Effect.map((info) => Option.map(info.ino, (ino) => `${info.dev}:${ino}`)),
       Effect.orElseSucceed(() => Option.none<string>()),
     );
-  const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
-  const liveDatabase = path.join(sharedHome, "userdata", "statev2.sqlite");
-  const [target, live] = yield* Effect.all([resolve(databasePath), resolve(liveDatabase)]);
+  const target = yield* resolve(databasePath);
   const targetIdentity = yield* identity(target);
-  const liveIdentities = yield* Effect.forEach(
-    [liveDatabase, `${liveDatabase}-wal`, `${liveDatabase}-shm`],
-    identity,
-  );
-  if (
-    comparable(target) === comparable(live) ||
-    (Option.isSome(targetIdentity) &&
-      liveIdentities.some(
-        (candidate) => Option.isSome(candidate) && candidate.value === targetIdentity.value,
-      ))
-  ) {
-    return yield* new MigrateDevDbSharedHomeError();
+  for (const sharedHome of yield* protectedSharedHomes(options.sharedHome)) {
+    const liveDatabase = path.join(sharedHome, "userdata", "statev2.sqlite");
+    const live = yield* resolve(liveDatabase);
+    const liveIdentities = yield* Effect.forEach(
+      [liveDatabase, `${liveDatabase}-wal`, `${liveDatabase}-shm`],
+      identity,
+    );
+    if (
+      comparable(target) === comparable(live) ||
+      (Option.isSome(targetIdentity) &&
+        liveIdentities.some(
+          (candidate) => Option.isSome(candidate) && candidate.value === targetIdentity.value,
+        ))
+    ) {
+      return yield* new MigrateDevDbSharedHomeError();
+    }
   }
   // Beside the real file, where a running server keeps its runtime state.
   yield* ensureNotInUse(target);
@@ -613,7 +645,7 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".t3"));
+  const sharedHome = yield* resolveDefaultSharedHome(options.sharedHome);
   const sourcePath = path.resolve(
     input.source ?? path.join(sharedHome, "userdata", "statev2.sqlite"),
   );
@@ -632,12 +664,14 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   if (!(yield* fs.exists(sourcePath))) {
     return yield* new MigrateDevDbSourceMissingError({ sourcePath });
   }
-  const [canonicalBaseDir, canonicalSharedHome] = yield* Effect.all([
-    fs.realPath(baseDir).pipe(Effect.orElseSucceed(() => baseDir)),
-    fs.realPath(sharedHome).pipe(Effect.orElseSucceed(() => sharedHome)),
-  ]);
-  if (canonicalBaseDir === canonicalSharedHome) {
-    return yield* new MigrateDevDbSharedHomeError();
+  const canonicalBaseDir = yield* fs.realPath(baseDir).pipe(Effect.orElseSucceed(() => baseDir));
+  for (const protectedHome of yield* protectedSharedHomes(options.sharedHome)) {
+    const canonicalSharedHome = yield* fs
+      .realPath(protectedHome)
+      .pipe(Effect.orElseSucceed(() => protectedHome));
+    if (canonicalBaseDir === canonicalSharedHome) {
+      return yield* new MigrateDevDbSharedHomeError();
+    }
   }
   // Both destination and snapshot are deleted below; reject sources resolving to either.
   const canonicalSourcePath = yield* fs
@@ -760,7 +794,9 @@ export const migrateDevDbCommand = Command.make(
     ),
     source: Flag.String("source").pipe(
       Flag.optional,
-      Flag.withDescription("Source database. Defaults to ~/.t3/userdata/statev2.sqlite."),
+      Flag.withDescription(
+        "Source database. Defaults to ~/.zxcz/userdata/statev2.sqlite (or ~/.t3 if present).",
+      ),
     ),
     dropResumable: Flag.String("drop-resumable").pipe(
       Flag.optional,

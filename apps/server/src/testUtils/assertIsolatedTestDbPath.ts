@@ -42,6 +42,7 @@ export async function assertIsolatedTestDbPath(
   filename: string,
   options: {
     readonly fixtureRoot?: string;
+    readonly homeDir?: string;
     readonly liveUserdata?: string;
     readonly processTmpDir?: string;
   } = {},
@@ -50,24 +51,38 @@ export async function assertIsolatedTestDbPath(
   if (filename === "" || filename.startsWith("file:") || filename.split(/[\\/]/u).includes("..")) {
     throw new Error("Use a plain, normalized test database path.");
   }
-  const live = NodePath.resolve(
-    options.liveUserdata ?? NodePath.join(NodeOS.homedir(), ".t3", "userdata"),
-  );
-  const [resolved, liveResolved] = await Promise.all([
+  const homeDir = options.homeDir ?? NodeOS.homedir();
+  const liveCandidates =
+    options.liveUserdata !== undefined
+      ? [NodePath.resolve(options.liveUserdata)]
+      : [
+          NodePath.resolve(NodePath.join(homeDir, ".zxcz", "userdata")),
+          NodePath.resolve(NodePath.join(homeDir, ".t3", "userdata")),
+        ];
+  const [resolved, ...liveResolvedList] = await Promise.all([
     realLocation(NodePath.resolve(filename)),
-    realLocation(live),
+    ...liveCandidates.map((live) => realLocation(live)),
   ]);
-  if (within(live, resolved) || within(liveResolved, resolved)) {
-    const processTmpDir = options.processTmpDir ?? process.env.TMPDIR;
-    const resolvedTmpDir = processTmpDir
-      ? await realLocation(pathFrom(process.cwd(), processTmpDir))
-      : undefined;
-    if (
-      resolvedTmpDir === undefined ||
-      !within(NodePath.join(liveResolved, "antigravity-tmp"), resolvedTmpDir, { strict: true }) ||
-      !within(resolvedTmpDir, resolved, { strict: true })
-    ) {
-      throw new Error("Test database resolves inside live zxcz Code userdata.");
+  const processTmpDir = options.processTmpDir ?? process.env.TMPDIR;
+  let resolvedTmpDir: string | undefined;
+  let resolvedTmpDirLoaded = false;
+  for (let index = 0; index < liveCandidates.length; index += 1) {
+    const live = liveCandidates[index]!;
+    const liveResolved = liveResolvedList[index]!;
+    if (within(live, resolved) || within(liveResolved, resolved)) {
+      if (!resolvedTmpDirLoaded) {
+        resolvedTmpDir = processTmpDir
+          ? await realLocation(pathFrom(process.cwd(), processTmpDir))
+          : undefined;
+        resolvedTmpDirLoaded = true;
+      }
+      if (
+        resolvedTmpDir === undefined ||
+        !within(NodePath.join(liveResolved, "antigravity-tmp"), resolvedTmpDir, { strict: true }) ||
+        !within(resolvedTmpDir, resolved, { strict: true })
+      ) {
+        throw new Error("Test database resolves inside live zxcz Code userdata.");
+      }
     }
   }
   if (

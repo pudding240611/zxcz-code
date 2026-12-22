@@ -98,6 +98,92 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home
       await NodeFSP.rm(temporaryRoot, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    { label: "fresh home defaults to ~/.zxcz", create: [], expectedDir: ".zxcz" },
+    { label: "legacy-only home stays on ~/.t3", create: [".t3"], expectedDir: ".t3" },
+    { label: "both homes prefer ~/.zxcz", create: [".t3", ".zxcz"], expectedDir: ".zxcz" },
+  ])("default home resolution ($label)", async ({ create, expectedDir }) => {
+    const root = await NodeFSP.realpath(
+      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-planb-")),
+    );
+    const version = "1.2.3";
+    let server: NodeHttp.Server | undefined;
+    try {
+      for (const dir of create) {
+        await NodeFSP.mkdir(NodePath.join(root, dir), { recursive: true });
+      }
+      const binDir = NodePath.join(root, "bin");
+      const target = NodePath.join(root, expectedDir, "runtime/versions", version);
+      let releaseBaseUrl = "http://127.0.0.1:1";
+      if (create.length === 0) {
+        const stem = `zxcz-${version}-linux-${HostProcess.Architecture.defaultValue()}`;
+        const archiveName = `${stem}.tar.gz`;
+        const pkgDir = NodePath.join(root, "pkg");
+        await NodeFSP.mkdir(NodePath.join(pkgDir, stem), { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(pkgDir, stem, "zxcz"), "#!/bin/sh\necho ok\n", {
+          mode: 0o755,
+        });
+        const archivePath = NodePath.join(pkgDir, archiveName);
+        NodeChildProcess.execFileSync("tar", ["-czf", archivePath, "-C", pkgDir, stem]);
+        const archive = await NodeFSP.readFile(archivePath);
+        const digest = NodeCrypto.createHash("sha256").update(archive).digest("hex");
+        server = NodeHttp.createServer((req, res) =>
+          res.end(req.url?.endsWith("/SHA256SUMS") ? `${digest}  ${archiveName}\n` : archive),
+        );
+        await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected TCP listener");
+        releaseBaseUrl = `http://127.0.0.1:${address.port}`;
+      } else {
+        await NodeFSP.mkdir(target, { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), `${version}\n`);
+        await NodeFSP.writeFile(NodePath.join(target, "zxcz"), "#!/bin/sh\necho ok\n", {
+          mode: 0o755,
+        });
+      }
+      const { status, output } = await new Promise<{ status: number | null; output: string }>(
+        (resolve, reject) => {
+          const child = NodeChildProcess.spawn(
+            "sh",
+            [NodePath.resolve(import.meta.dirname, "install.sh")],
+            {
+              cwd: root,
+              env: {
+                ...process.env,
+                HOME: root,
+                ZXCZ_HOME: "",
+                T3CODE_HOME: "",
+                ZXCZ_VERSION: version,
+                T3CODE_VERSION: "",
+                ZXCZ_INSTALL_BIN_DIR: binDir,
+                ZXCZ_RELEASE_BASE_URL: releaseBaseUrl,
+              },
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+          let out = "";
+          child.stdout.on("data", (c: Buffer) => (out += c.toString()));
+          child.stderr.on("data", (c: Buffer) => (out += c.toString()));
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ status: code, output: out }));
+        },
+      );
+      expect(status, output).toBe(0);
+      if (expectedDir === ".t3") {
+        await expect(NodeFSP.access(NodePath.join(root, ".zxcz"))).rejects.toThrow();
+      }
+      expect(await NodeFSP.readFile(NodePath.join(binDir, "zxcz"), "utf8")).toBe(
+        launcherScript(NodePath.join(target, "zxcz")),
+      );
+    } finally {
+      if (server) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 // regression: #22490

@@ -6,16 +6,16 @@ Run zxcz Code as a background user service on Linux, macOS, or Windows so your h
 
 Install the `zxcz` CLI first ([Command line](./install.md#command-line)), then run these commands on the host machine:
 
-| Task                                    | Command                                                     |
-| --------------------------------------- | ----------------------------------------------------------- |
-| Set up access from other devices        | `zxcz up`                                                   |
-| Check how other devices reach it        | `zxcz status`                                               |
-| Install and start (or repair)           | `zxcz service install`                                      |
-| Check status and log path               | `zxcz service status`                                       |
-| Update to a newer release               | `zxcz update`                                               |
-| Restart                                 | `zxcz service restart`                                      |
-| Stop and remove from startup            | `zxcz service uninstall`                                    |
-| Remove service, launcher, and downloads | `zxcz uninstall` (keeps `~/.t3/userdata` and `service.env`) |
+| Task                                    | Command                                                                       |
+| --------------------------------------- | ----------------------------------------------------------------------------- |
+| Set up access from other devices        | `zxcz up`                                                                     |
+| Check how other devices reach it        | `zxcz status`                                                                 |
+| Install and start (or repair)           | `zxcz service install`                                                        |
+| Check status and log path               | `zxcz service status`                                                         |
+| Update to a newer release               | `zxcz update`                                                                 |
+| Restart                                 | `zxcz service restart`                                                        |
+| Stop and remove from startup            | `zxcz service uninstall`                                                      |
+| Remove service, launcher, and downloads | `zxcz uninstall` (keeps `userdata` and `service.env` in `~/.zxcz` or `~/.t3`) |
 
 - Pairing codes are never written to logs; run `zxcz pair` or `zxcz up` on the host to connect a device.
 - `zxcz update` asks before restarting (pass `--yes` in scripts). Pin a version with `zxcz update 0.0.42`, switch tracks with `--channel nightly`, or downgrade with `--allow-downgrade`.
@@ -28,7 +28,7 @@ New services bind to localhost only. Run `zxcz up --lan` (sets `ZXCZ_LAN=true` i
 
 ## Configure the service environment
 
-Add `KEY=VALUE` entries to `service.env` in your zxcz Code home directory (`~/.t3/service.env` by default). Values are literal (quote spaces or `#`; no shell expansion) and survive installs and updates.
+Add `KEY=VALUE` entries to `service.env` in your zxcz Code home directory (`~/.zxcz/service.env` for new installs; existing `~/.t3` installs stay in place at `~/.t3/service.env`). Values are literal (quote spaces or `#`; no shell expansion) and survive installs and updates.
 
 ```dotenv
 ZXCZ_PORT=3773
@@ -37,7 +37,7 @@ ZXCZ_HOST=127.0.0.1
 
 - `ZXCZ_*` variables take precedence over legacy `T3CODE_*` names (which are still read as fallbacks when the `ZXCZ_*` value is unset or blank).
 - `PATH`, `ZXCZ_HOME` / `T3CODE_HOME`, `ZXCZ_INSTALL_BIN_DIR` / `T3CODE_INSTALL_BIN_DIR`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
-- Run `zxcz service restart` after editing (and `chmod 600 ~/.t3/service.env` if it holds secrets).
+- Run `zxcz service restart` after editing (and `chmod 600 ~/.zxcz/service.env` — or `~/.t3/service.env` on existing installs — if it holds secrets).
 
 ## Platform support
 
