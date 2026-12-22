@@ -210,6 +210,7 @@ enum ControlMsg {
         payload: Value,
         reply: oneshot::Sender<Result<Value, SyncError>>,
     },
+    #[allow(dead_code)]
     CallRpcRawJson {
         deadline: Instant,
         method: String,
@@ -400,6 +401,7 @@ impl SupervisorHandle {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     pub async fn call_rpc_json(&self, method: &str, payload_json: &str) -> Result<String, SyncError> {
         let _: Box<RawValue> = serde_json::from_str(payload_json)?;
         let deadline = Instant::now() + rpc_timeout_for(method);

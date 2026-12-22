@@ -119,26 +119,18 @@ struct ThreadFamilySheet: View {
         errorMsg = nil
         Task {
             do {
-                let res = try await store.callRpc("orchestration.getThreadFamily", payload: ["threadId": threadId])
-                let rawThreads = (res["threads"] as? [[String: Any]])
-                    ?? (res["members"] as? [[String: Any]])
-                    ?? (res["family"] as? [[String: Any]])
-                    ?? []
-                nodes = rawThreads.compactMap { t in
-                    guard let id = (t["id"] as? String) ?? (t["threadId"] as? String) else { return nil }
-                    let title = (t["title"] as? String) ?? "Thread"
-                    let status = (t["status"] as? String) ?? "idle"
-                    let lineage = t["lineage"] as? [String: Any]
-                    let rel = (lineage?["relationshipToParent"] as? String) ?? (t["relationship"] as? String)
-                    let ms = t["modelSelection"] as? [String: Any]
-                    let model = ms?["model"] as? String
-                    return ThreadFamilyNode(
-                        id: id,
-                        title: title,
-                        status: status,
-                        relationship: rel,
-                        model: model,
-                        isCurrent: id == threadId
+                let targetThreadId = threadId
+                let members = try await store.runTypedCore { core, env in
+                    try core.getThreadFamily(environmentId: env, threadId: targetThreadId)
+                }
+                nodes = members.map { m in
+                    ThreadFamilyNode(
+                        id: m.id,
+                        title: m.title,
+                        status: m.status,
+                        relationship: m.relationship,
+                        model: m.model,
+                        isCurrent: m.id == targetThreadId
                     )
                 }
             } catch {

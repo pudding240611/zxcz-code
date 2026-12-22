@@ -1331,14 +1331,17 @@ struct SettingsView: View {
         let instanceId = provider.instanceId
         deletingProviderIds.insert(instanceId)
         let payload = ProviderInstanceSlug.buildRemoveMutationPayload(instanceId: instanceId)
+        let mutationObj = payload["providerInstanceMutation"] ?? [:]
+        guard let mutationData = try? JSONSerialization.data(withJSONObject: mutationObj),
+              let mutationJson = String(data: mutationData, encoding: .utf8) else {
+            deletingProviderIds.remove(instanceId)
+            return
+        }
         Task {
             do {
-                _ = try await store.callRpc(
-                    "server.updateSettings",
-                    payload: payload,
-                    environmentId: targetEnv,
-                    on: gen
-                )
+                try await store.runTypedCore(environmentId: targetEnv, on: gen) { core, env in
+                    try core.mutateProviderInstanceSettings(environmentId: env, mutationJson: mutationJson)
+                }
                 guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
                 deletingProviderIds.remove(instanceId)
                 expandedProviderIds.remove(instanceId)
@@ -1443,17 +1446,13 @@ struct SettingsView: View {
         ]
         if let usageAccess { mutation["usageAccess"] = usageAccess }
         if let quotaMode { mutation["quotaMode"] = quotaMode }
+        guard let mutationData = try? JSONSerialization.data(withJSONObject: mutation),
+              let mutationJson = String(data: mutationData, encoding: .utf8) else { return }
         Task {
             do {
-                _ = try await store.callRpc(
-                    "server.updateSettings",
-                    payload: [
-                        "patch": [:] as [String: Any],
-                        "providerInstanceMutation": mutation,
-                    ],
-                    environmentId: targetEnv,
-                    on: gen
-                )
+                try await store.runTypedCore(environmentId: targetEnv, on: gen) { core, env in
+                    try core.mutateProviderInstanceSettings(environmentId: env, mutationJson: mutationJson)
+                }
                 guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
                 store.loadServerSettings()
                 store.refreshServerProviders()
@@ -1473,31 +1472,26 @@ struct SettingsView: View {
         let gen = store.connectionGeneration
         Task {
             do {
-                let rawSettings = try await store.callRpc(
-                    "server.getSettings",
-                    payload: [:],
-                    environmentId: targetEnv,
-                    on: gen
-                )
+                let rawJson = try await store.runTypedCore(environmentId: targetEnv, on: gen) { core, env in
+                    try core.getServerSettingsJson(environmentId: env)
+                }
+                let rawSettings = (rawJson.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
                 let existingInstances = rawSettings["providerInstances"] as? [String: Any] ?? [:]
                 var instance = existingInstances[provider.instanceId] as? [String: Any] ?? [:]
                 if (instance["driver"] as? String)?.isEmpty ?? true {
                     instance["driver"] = provider.driver
                 }
                 instance["enabled"] = enabled
-                _ = try await store.callRpc(
-                    "server.updateSettings",
-                    payload: [
-                        "patch": [:] as [String: Any],
-                        "providerInstanceMutation": [
-                            "operation": "upsert",
-                            "instanceId": provider.instanceId,
-                            "instance": instance,
-                        ],
-                    ],
-                    environmentId: targetEnv,
-                    on: gen
-                )
+                let mutation: [String: Any] = [
+                    "operation": "upsert",
+                    "instanceId": provider.instanceId,
+                    "instance": instance,
+                ]
+                let mutationData = try JSONSerialization.data(withJSONObject: mutation)
+                let mutationJson = String(data: mutationData, encoding: .utf8) ?? "{}"
+                try await store.runTypedCore(environmentId: targetEnv, on: gen) { core, env in
+                    try core.mutateProviderInstanceSettings(environmentId: env, mutationJson: mutationJson)
+                }
                 guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else { return }
                 store.loadServerSettings()
                 store.refreshServerProviders()
@@ -1656,34 +1650,23 @@ struct SettingsView: View {
             if let project = targetProject {
                 for inst in acpInstances {
                     do {
-                        let res = try await store.callRpc(
-                            "server.listAcpRegistryProviders",
-                            payload: [
-                                "instanceId": inst.instanceId,
-                                "projectId": project.id,
-                            ],
-                            environmentId: env,
-                            on: generation
-                        )
+                        let acpList = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                            try core.listAcpRegistryProviders(
+                                environmentId: activeEnv,
+                                instanceId: inst.instanceId,
+                                projectId: project.id
+                            )
+                        }
                         guard store.connectionGeneration == generation,
                               store.activeProfile?.environmentId == env else {
                             return
                         }
-                        let rawList = res["providers"] as? [[String: Any]] ?? []
-                        for dict in rawList {
-                            guard let providerId = (dict["providerId"] as? String) ?? (dict["id"] as? String) else {
-                                continue
-                            }
-                            let current = dict["current"] as? [String: Any]
-                            let required = (dict["required"] as? Bool) ?? false
-                            let enabled = current != nil
-                            let apiType = current?["apiType"] as? String
-                            let status = apiType ?? (required ? "required · unconfigured" : "unconfigured")
-                            let rowId = acpInstances.count > 1 ? "\(inst.instanceId):\(providerId)" : providerId
+                        for item in acpList {
+                            let rowId = acpInstances.count > 1 ? "\(inst.instanceId):\(item.providerId)" : item.providerId
                             let displayName = acpInstances.count > 1
-                                ? "\(inst.displayName) · \(providerId)"
-                                : ((dict["displayName"] as? String) ?? (dict["name"] as? String) ?? providerId)
-                            loadedProviders.append((id: rowId, name: displayName, enabled: enabled, status: status))
+                                ? "\(inst.displayName) · \(item.providerId)"
+                                : item.displayName
+                            loadedProviders.append((id: rowId, name: displayName, enabled: item.enabled, status: item.status))
                         }
                     } catch is CancellationError {
                         return
@@ -2021,7 +2004,9 @@ struct SettingsView: View {
         Task {
             defer { isRunningStorageCleanup = false }
             do {
-                _ = try await store.callRpc("server.runStorageCleanup", payload: [:])
+                try await store.runTypedCore { core, env in
+                    try core.runStorageCleanup(environmentId: env)
+                }
                 storageCleanupMessage = "Cleanup completed successfully."
             } catch {
                 storageCleanupMessage = "Cleanup failed: \(error.localizedDescription)"

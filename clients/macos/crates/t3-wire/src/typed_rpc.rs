@@ -1,0 +1,489 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub mod rpc_methods {
+    pub const PROJECTS_MUTATE: &str = "projects.mutate";
+    pub const PROJECTS_CREATE_NEW: &str = "projects.createNew";
+    pub const PROJECTS_SEARCH_ENTRIES: &str = "projects.searchEntries";
+    pub const PROJECTS_LIST_ENTRIES: &str = "projects.listEntries";
+    pub const PROJECTS_READ_FILE: &str = "projects.readFile";
+    pub const PROJECTS_SEARCH_CONTENTS: &str = "projects.searchContents";
+    pub const FILESYSTEM_BROWSE: &str = "filesystem.browse";
+    pub const VCS_LIST_REFS: &str = "vcs.listRefs";
+    pub const VCS_SWITCH_REF: &str = "vcs.switchRef";
+    pub const VCS_PULL: &str = "vcs.pull";
+}
+
+// MARK: - Projects & Filesystem
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateCommand {
+    #[serde(rename = "type")]
+    pub command_type: String,
+    pub command_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub create_workspace_root_if_missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUpdateCommand {
+    #[serde(rename = "type")]
+    pub command_type: String,
+    pub command_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDeleteCommand {
+    #[serde(rename = "type")]
+    pub command_type: String,
+    pub command_id: String,
+    pub project_id: String,
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_thread_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateNewInput {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSearchEntriesInput {
+    pub cwd: String,
+    pub query: String,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListEntriesInput {
+    pub cwd: String,
+    pub directory_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEntryWire {
+    pub path: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEntriesResult {
+    #[serde(default)]
+    pub entries: Vec<ProjectEntryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReadFileInput {
+    pub cwd: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReadFileResult {
+    #[serde(default)]
+    pub contents: String,
+    #[serde(default)]
+    pub byte_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSearchContentsInput {
+    pub cwd: String,
+    pub query: String,
+    pub limit: u32,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContentMatchWire {
+    #[serde(default, alias = "relativePath")]
+    pub path: String,
+    #[serde(default, alias = "lineNumber")]
+    pub line: u32,
+    #[serde(default, alias = "text", alias = "preview", alias = "lineText")]
+    pub line_content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSearchContentsResult {
+    #[serde(default)]
+    pub matches: Vec<ProjectContentMatchWire>,
+    #[serde(default)]
+    pub results: Vec<ProjectContentMatchWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseInput {
+    pub partial_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseEntryWire {
+    pub name: String,
+    pub full_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseResult {
+    #[serde(default)]
+    pub parent_path: String,
+    #[serde(default)]
+    pub entries: Vec<FilesystemBrowseEntryWire>,
+}
+
+// MARK: - VCS
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsListRefsInput {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsRefWire {
+    pub name: String,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_remote: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsListRefsResult {
+    #[serde(default)]
+    pub refs: Vec<VcsRefWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsSwitchRefInput {
+    pub cwd: String,
+    pub ref_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsPullInput {
+    pub cwd: String,
+}
+
+// MARK: - Orchestration (search, family, launch with workspace strategy, fork, custom dispatch)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchThreadsInput {
+    pub query: String,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchMatchWire {
+    pub thread_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub snippet: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchThreadSummaryWire {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchThreadsResult {
+    #[serde(default)]
+    pub matches: Vec<ThreadSearchMatchWire>,
+    #[serde(default)]
+    pub threads: Vec<ThreadSearchThreadSummaryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetThreadFamilyInput {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFamilyLineageWire {
+    #[serde(default)]
+    pub relationship_to_parent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFamilyModelWire {
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFamilyMemberWire {
+    #[serde(default, alias = "threadId")]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub lineage: Option<ThreadFamilyLineageWire>,
+    #[serde(default)]
+    pub relationship: Option<String>,
+    #[serde(default)]
+    pub model_selection: Option<ThreadFamilyModelWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetThreadFamilyResult {
+    #[serde(default)]
+    pub threads: Vec<ThreadFamilyMemberWire>,
+    #[serde(default)]
+    pub members: Vec<ThreadFamilyMemberWire>,
+    #[serde(default)]
+    pub family: Vec<ThreadFamilyMemberWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LaunchWorkspaceStrategyWire {
+    Root,
+    Worktree {
+        #[serde(rename = "baseRef")]
+        base_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+    ExistingWorktree {
+        #[serde(rename = "worktreePath")]
+        worktree_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchThreadModelSelectionWire {
+    pub provider: String,
+    pub instance_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchInitialMessageWire {
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchThreadInputWire {
+    pub command_id: String,
+    pub creation_source: String,
+    pub project_id: String,
+    pub title: String,
+    pub generate_title: bool,
+    pub model_selection: LaunchThreadModelSelectionWire,
+    pub runtime_mode: String,
+    pub interaction_mode: String,
+    pub workspace_strategy: LaunchWorkspaceStrategyWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_message: Option<LaunchInitialMessageWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchThreadResultWire {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub thread: Option<ThreadSearchThreadSummaryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ForkSourcePointWire {
+    LatestStable,
+    Run {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkCommand {
+    #[serde(rename = "type")]
+    pub command_type: String,
+    pub created_by: String,
+    pub creation_source: String,
+    pub command_id: String,
+    pub source_thread_id: String,
+    pub target_thread_id: String,
+    pub source_point: ForkSourcePointWire,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomDispatchMessageCommand {
+    #[serde(rename = "type")]
+    pub command_type: String,
+    pub created_by: String,
+    pub creation_source: String,
+    pub command_id: String,
+    pub thread_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+    pub dispatch_mode: crate::DispatchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_context: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_project_vcs_and_orchestration_commands() {
+        let create = ProjectCreateCommand {
+            command_type: "project.create".into(),
+            command_id: "cmd:1".into(),
+            project_id: "proj:1".into(),
+            title: "Demo".into(),
+            workspace_root: "/repo".into(),
+            create_workspace_root_if_missing: true,
+        };
+        let v = serde_json::to_value(&create).unwrap();
+        assert_eq!(v["type"], "project.create");
+        assert_eq!(v["createWorkspaceRootIfMissing"], true);
+
+        let wt = LaunchWorkspaceStrategyWire::Worktree {
+            base_ref: "main".into(),
+            branch: Some("feat/x".into()),
+        };
+        let wv = serde_json::to_value(&wt).unwrap();
+        assert_eq!(wv["type"], "worktree");
+        assert_eq!(wv["baseRef"], "main");
+        assert_eq!(wv["branch"], "feat/x");
+
+        let existing = LaunchWorkspaceStrategyWire::ExistingWorktree {
+            worktree_path: "/wt/1".into(),
+            branch: None,
+        };
+        let ev = serde_json::to_value(&existing).unwrap();
+        assert_eq!(ev["type"], "existing_worktree");
+        assert_eq!(ev["worktreePath"], "/wt/1");
+
+        let fork = ThreadForkCommand {
+            command_type: "thread.fork".into(),
+            created_by: "user".into(),
+            creation_source: "web".into(),
+            command_id: "cmd:2".into(),
+            source_thread_id: "t1".into(),
+            target_thread_id: "t2".into(),
+            source_point: ForkSourcePointWire::Run {
+                run_id: "run-5".into(),
+            },
+            title: "Fork: T1".into(),
+            side_chat: Some(true),
+        };
+        let fv = serde_json::to_value(&fork).unwrap();
+        assert_eq!(fv["sourcePoint"]["type"], "run");
+        assert_eq!(fv["sourcePoint"]["runId"], "run-5");
+        assert_eq!(fv["sideChat"], true);
+    }
+
+    #[test]
+    fn deserializes_entries_refs_search_and_family_results() {
+        let entries: ProjectEntriesResult = serde_json::from_value(serde_json::json!({
+            "entries": [{ "path": "src/main.rs", "kind": "file" }]
+        }))
+        .unwrap();
+        assert_eq!(entries.entries.len(), 1);
+        assert_eq!(entries.entries[0].path, "src/main.rs");
+
+        let refs: VcsListRefsResult = serde_json::from_value(serde_json::json!({
+            "refs": [{ "name": "main", "current": true, "isDefault": true, "isRemote": false }]
+        }))
+        .unwrap();
+        assert!(refs.refs[0].current && refs.refs[0].is_default && !refs.refs[0].is_remote);
+
+        let search: SearchThreadsResult = serde_json::from_value(serde_json::json!({
+            "matches": [{ "threadId": "t1", "projectId": "p1", "snippet": "hello", "source": "message" }],
+            "threads": [{ "id": "t1", "title": "Intro" }]
+        }))
+        .unwrap();
+        assert_eq!(search.matches[0].thread_id, "t1");
+        assert_eq!(search.threads[0].title, "Intro");
+
+        let family: GetThreadFamilyResult = serde_json::from_value(serde_json::json!({
+            "threads": [{
+                "id": "t2",
+                "title": "Forked",
+                "status": "idle",
+                "lineage": { "relationshipToParent": "fork" },
+                "modelSelection": { "model": "gpt-5" }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            family.threads[0]
+                .lineage
+                .as_ref()
+                .and_then(|l| l.relationship_to_parent.as_deref()),
+            Some("fork")
+        );
+    }
+}

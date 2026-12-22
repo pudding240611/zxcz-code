@@ -386,28 +386,21 @@ struct WorkspaceFileBrowserView: View {
         isLoadingEntries = true
         entriesError = nil
         isRemoteWorkspaceBlocked = false
-        // Always include `directoryPath` (even "" for root!): on the server, omitting
-        // `directoryPath` triggers a full recursive index dump of the entire repository,
-        // which causes severe lag and duplicate folder names at root level.
-        let payload: [String: Any] = [
-            "cwd": cwd,
-            "directoryPath": dir,
-        ]
+        let targetCwd = cwd
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
         loadDirTask = Task {
             do {
-                let res = try await store.callRpc("projects.listEntries", payload: payload, environmentId: envId, on: gen)
+                let raw = try await store.runTypedCore(environmentId: envId, on: gen) { core, env in
+                    try core.listProjectEntries(environmentId: env, cwd: targetCwd, directoryPath: dir)
+                }
                 guard !Task.isCancelled else { return }
-                let raw = res["entries"] as? [[String: Any]] ?? []
                 var seenPaths = Set<String>()
                 seenPaths.reserveCapacity(raw.count)
                 let mapped: [EntryItem] = raw.compactMap { item in
-                    guard let path = item["path"] as? String, !path.isEmpty else { return nil }
-                    guard seenPaths.insert(path).inserted else { return nil }
-                    let kind = (item["kind"] as? String) ?? "file"
-                    let name = (path as NSString).lastPathComponent
-                    return EntryItem(path: path, name: name, isDirectory: kind == "directory")
+                    guard !item.path.isEmpty, seenPaths.insert(item.path).inserted else { return nil }
+                    let name = (item.path as NSString).lastPathComponent
+                    return EntryItem(path: item.path, name: name, isDirectory: item.kind == "directory")
                 }
                 entries = mapped.sorted { a, b in
                     if a.isDirectory != b.isDirectory { return a.isDirectory }
@@ -449,20 +442,15 @@ struct WorkspaceFileBrowserView: View {
         let language = ext.isEmpty ? nil : ext
         let scheme = colorScheme
         let fontSize = CGFloat(prefs.codeFontSize)
+        let targetCwd = cwd
         openFileTask = Task {
             do {
-                let res = try await store.callRpc(
-                    "projects.readFile",
-                    payload: [
-                        "cwd": cwd,
-                        "relativePath": relativePath,
-                    ],
-                    environmentId: envId,
-                    on: gen
-                )
+                let res = try await store.runTypedCore(environmentId: envId, on: gen) { core, env in
+                    try core.readProjectFile(environmentId: env, cwd: targetCwd, relativePath: relativePath)
+                }
                 guard !Task.isCancelled else { return }
-                let text = (res["contents"] as? String) ?? ""
-                let byteLen = (res["byteLength"] as? NSNumber)?.intValue ?? text.utf8.count
+                let text = res.contents
+                let byteLen = Int(res.byteLength)
                 let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
                     let preview = Self.truncateUTF8Preview(text, maxBytes: 120_000)
                     var lineStarts: [Int] = [0]
@@ -515,34 +503,34 @@ struct WorkspaceFileBrowserView: View {
         isSearching = true
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
+        let targetCwd = cwd
         searchTask = Task {
             do {
-                let res = try await store.callRpc(
-                    "projects.searchContents",
-                    payload: [
-                        "cwd": cwd,
-                        "query": q,
-                        "limit": 60,
-                        "caseSensitive": false,
-                        "wholeWord": false,
-                        "useRegex": false,
-                    ],
-                    environmentId: envId,
-                    on: gen
-                )
+                let raw = try await store.runTypedCore(environmentId: envId, on: gen) { core, env in
+                    try core.searchProjectContents(
+                        environmentId: env,
+                        cwd: targetCwd,
+                        query: q,
+                        limit: 60,
+                        caseSensitive: false,
+                        wholeWord: false,
+                        useRegex: false
+                    )
+                }
                 guard !Task.isCancelled else { return }
-                let raw = (res["matches"] as? [[String: Any]]) ?? (res["results"] as? [[String: Any]]) ?? []
-                searchHits = raw.compactMap { item in
-                    guard let path = (item["path"] as? String) ?? (item["relativePath"] as? String) else { return nil }
-                    let line = (item["line"] as? NSNumber)?.intValue ?? (item["lineNumber"] as? NSNumber)?.intValue ?? 1
-                    let preview = (item["lineContent"] as? String) ?? (item["text"] as? String) ?? (item["preview"] as? String) ?? (item["lineText"] as? String) ?? ""
-                    return SearchHit(path: path, line: line, preview: preview.trimmingCharacters(in: .whitespaces))
+                searchHits = raw.map { item in
+                    SearchHit(
+                        path: item.path,
+                        line: Int(item.line),
+                        preview: item.lineContent.trimmingCharacters(in: .whitespaces)
+                    )
                 }
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 searchHits = []
+                entriesError = Self.extractReadableRpcMessage(ClientStore.friendlyError(error))
             }
             if !Task.isCancelled {
                 isSearching = false

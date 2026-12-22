@@ -266,16 +266,13 @@ struct NewProjectSheet: View {
         Task {
             defer { isBrowsing = false }
             do {
-                let res = try await store.callRpc("filesystem.browse", payload: ["partialPath": target])
-                if let parent = res["parentPath"] as? String, !parent.isEmpty {
-                    browsePath = parent.hasSuffix("/") ? parent : parent + "/"
+                let res = try await store.runTypedCore { core, env in
+                    try core.browseFilesystem(environmentId: env, partialPath: target)
                 }
-                let rawEntries = (res["entries"] as? [[String: Any]]) ?? []
-                browseEntries = rawEntries.compactMap { item in
-                    guard let name = item["name"] as? String,
-                          let fullPath = item["fullPath"] as? String else { return nil }
-                    return FolderEntry(name: name, fullPath: fullPath)
+                if !res.parentPath.isEmpty {
+                    browsePath = res.parentPath.hasSuffix("/") ? res.parentPath : res.parentPath + "/"
                 }
+                browseEntries = res.entries.map { FolderEntry(name: $0.name, fullPath: $0.fullPath) }
             } catch {
                 browseError = error.localizedDescription
                 browseEntries = []

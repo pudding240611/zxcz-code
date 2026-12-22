@@ -157,49 +157,72 @@ private final class FakeTerminalTransport: TerminalStreamTransport, @unchecked S
         waiter?.finish()
     }
 
-    func callRpc(
+    func writeTerminal(
         environmentId: String,
-        method: String,
-        payloadJson: String
-    ) async throws -> String {
+        threadId: String,
+        terminalId: String,
+        data: String,
+        expectedPid: Int
+    ) async throws -> Bool {
+        let payload: [String: Any] = [
+            "threadId": threadId,
+            "terminalId": terminalId,
+            "data": data,
+            "expectedPid": expectedPid,
+        ]
+        let payloadJson = (try? JSONSerialization.data(withJSONObject: payload))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         let gate: AsyncGate? = lock.withLock {
             recordedRpcCalls.append(
-                RpcCall(environmentId: environmentId, method: method, payloadJson: payloadJson)
+                RpcCall(environmentId: environmentId, method: "terminal.write", payloadJson: payloadJson)
             )
-            return rpcGateByMethod.removeValue(forKey: method)
+            return rpcGateByMethod.removeValue(forKey: "terminal.write")
         }
         if let gate {
             await gate.pause()
         }
 
-        if method == "terminal.write" {
-            let obj = (try? JSONSerialization.jsonObject(with: Data(payloadJson.utf8)) as? [String: Any]) ?? [:]
-            let terminalId = (obj["terminalId"] as? String) ?? ""
-            let data = (obj["data"] as? String) ?? ""
-            let expectedPid = TerminalSessionController.parsePositivePid(obj["expectedPid"])
-            let accepted: Bool = lock.withLock {
-                if let currentPid = currentPidByTerminal[terminalId] {
-                    guard let expectedPid, expectedPid == currentPid else {
-                        return false
-                    }
-                    deliveredWriteLog.append(
-                        DeliveredWrite(terminalId: terminalId, pid: currentPid, data: data)
-                    )
-                    return true
+        let accepted: Bool = lock.withLock {
+            if let currentPid = currentPidByTerminal[terminalId] {
+                guard expectedPid == currentPid else {
+                    return false
                 }
-                guard let expectedPid else { return false }
                 deliveredWriteLog.append(
-                    DeliveredWrite(terminalId: terminalId, pid: expectedPid, data: data)
+                    DeliveredWrite(terminalId: terminalId, pid: currentPid, data: data)
                 )
                 return true
             }
-            if !accepted {
-                throw FakeTerminalProcessChangedError()
-            }
-            return "true"
+            deliveredWriteLog.append(
+                DeliveredWrite(terminalId: terminalId, pid: expectedPid, data: data)
+            )
+            return true
         }
+        if !accepted {
+            throw FakeTerminalProcessChangedError()
+        }
+        return true
+    }
 
-        return "{}"
+    func clearTerminal(
+        environmentId: String,
+        threadId: String,
+        terminalId: String
+    ) async throws {
+        let payload: [String: Any] = [
+            "threadId": threadId,
+            "terminalId": terminalId,
+        ]
+        let payloadJson = (try? JSONSerialization.data(withJSONObject: payload))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let gate: AsyncGate? = lock.withLock {
+            recordedRpcCalls.append(
+                RpcCall(environmentId: environmentId, method: "terminal.clear", payloadJson: payloadJson)
+            )
+            return rpcGateByMethod.removeValue(forKey: "terminal.clear")
+        }
+        if let gate {
+            await gate.pause()
+        }
     }
 }
 

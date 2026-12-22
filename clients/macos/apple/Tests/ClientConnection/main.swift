@@ -396,20 +396,17 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         gate?.hold()
         return response
     }
-    override func callRpcJson(environmentId: String, method: String, payloadJson: String) throws -> String {
-        precondition(!Thread.isMainThread, "callRpcJson must execute off MainActor")
+    override func persistChatAttachments(environmentId: String, payloadJson: String) throws -> String {
+        precondition(!Thread.isMainThread, "persistChatAttachments must execute off MainActor")
         let gate = recordsLock.withLock { () -> Gate? in
-            recordedRpcCalls.append((env: environmentId, method: method, payloadJson: payloadJson))
+            recordedRpcCalls.append((env: environmentId, method: "assets.persistChatAttachments", payloadJson: payloadJson))
             return rpcGate
         }
         gate?.hold()
-        if method == "assets.persistChatAttachments" {
-            if let override = recordsLock.withLock({ persistAttachmentsResponseOverride }) {
-                return override
-            }
-            return #"{"attachments":[{"id":"persisted-1","type":"image","name":"secret.png","mimeType":"image/png","sizeBytes":3}]}"#
+        if let override = recordsLock.withLock({ persistAttachmentsResponseOverride }) {
+            return override
         }
-        return "{}"
+        return #"{"attachments":[{"id":"persisted-1","type":"image","name":"secret.png","mimeType":"image/png","sizeBytes":3}]}"#
     }
     override func prepareMessage(
         environmentId: String,

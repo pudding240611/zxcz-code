@@ -357,18 +357,15 @@ private struct GridThreadCard: View {
         let generation = store.connectionGeneration
         Task {
             do {
-                _ = try await store.callRpc(
-                    "orchestration.dispatchCommand",
-                    payload: [
-                        "type": "runtime-request.respond",
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "threadId": threadId,
-                        "requestId": requestId,
-                        "decision": "accept",
-                    ],
-                    environmentId: env,
-                    on: generation
-                )
+                try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.answerPendingRequest(
+                        environmentId: activeEnv,
+                        threadId: threadId,
+                        requestId: requestId,
+                        decision: "accept",
+                        feedback: nil
+                    )
+                }
                 statusNote = "Approved."
             } catch {
                 statusNote = error.localizedDescription
@@ -384,30 +381,22 @@ private struct GridThreadCard: View {
         let targetThreadId = thread.id
         let env = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
-        let dispatchMode: [String: Any] = thread.isLiveRun
-            ? ["type": "queue_after_active"]
-            : ["type": "start_immediately"]
+        let modeName = thread.isLiveRun ? "queue_after_active" : "start_immediately"
         isSending = true
         statusNote = nil
         Task {
             defer { isSending = false }
             do {
-                _ = try await store.callRpc(
-                    "orchestration.dispatchCommand",
-                    payload: [
-                        "type": "message.dispatch",
-                        "createdBy": "user",
-                        "creationSource": "web",
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "threadId": targetThreadId,
-                        "messageId": "msg:\(UUID().uuidString.lowercased())",
-                        "text": trimmed,
-                        "attachments": [],
-                        "dispatchMode": dispatchMode,
-                    ],
-                    environmentId: env,
-                    on: generation
-                )
+                try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.dispatchCustomMessage(
+                        environmentId: activeEnv,
+                        threadId: targetThreadId,
+                        text: trimmed,
+                        dispatchMode: modeName,
+                        targetRunId: nil,
+                        freshContext: false
+                    )
+                }
                 guard store.connectionGeneration == generation,
                       store.activeProfile?.environmentId == env else {
                     return

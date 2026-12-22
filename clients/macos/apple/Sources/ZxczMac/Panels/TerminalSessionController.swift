@@ -12,11 +12,19 @@ protocol TerminalStreamTransport: Sendable {
 
     func closeStream(streamId: UInt64)
 
-    func callRpc(
+    func writeTerminal(
         environmentId: String,
-        method: String,
-        payloadJson: String
-    ) async throws -> String
+        threadId: String,
+        terminalId: String,
+        data: String,
+        expectedPid: Int
+    ) async throws -> Bool
+
+    func clearTerminal(
+        environmentId: String,
+        threadId: String,
+        terminalId: String
+    ) async throws
 }
 
 struct TerminalSelectionKey: Hashable, Sendable {
@@ -533,15 +541,6 @@ final class TerminalSessionController {
             return nil
         }
         let capturedTerminalId = terminalId
-        let payload: [String: Any] = [
-            "threadId": capturedThreadId,
-            "terminalId": capturedTerminalId,
-        ]
-        guard let encoded = try? JSONSerialization.data(withJSONObject: payload),
-              let payloadJson = String(data: encoded, encoding: .utf8) else {
-            actionError = "Clear failed: could not encode terminal request."
-            return nil
-        }
         actionError = nil
 
         return Task { @MainActor [weak self] in
@@ -561,10 +560,10 @@ final class TerminalSessionController {
             }
 
             do {
-                _ = try await capturedTransport.callRpc(
+                try await capturedTransport.clearTerminal(
                     environmentId: capturedEnvId,
-                    method: "terminal.clear",
-                    payloadJson: payloadJson
+                    threadId: capturedThreadId,
+                    terminalId: capturedTerminalId
                 )
                 if self.activeToken == capturedToken,
                    self.verifiedPid == capturedPid {
@@ -600,17 +599,6 @@ final class TerminalSessionController {
             return nil
         }
         let capturedTerminalId = terminalId
-        let payload: [String: Any] = [
-            "threadId": capturedThreadId,
-            "terminalId": capturedTerminalId,
-            "data": data,
-            "expectedPid": capturedPid,
-        ]
-        guard let encoded = try? JSONSerialization.data(withJSONObject: payload),
-              let payloadJson = String(data: encoded, encoding: .utf8) else {
-            actionError = "\(actionLabel) failed: could not encode terminal request."
-            return nil
-        }
         actionError = nil
 
         return Task { @MainActor [weak self] in
@@ -630,12 +618,14 @@ final class TerminalSessionController {
             }
 
             do {
-                let response = try await capturedTransport.callRpc(
+                let delivered = try await capturedTransport.writeTerminal(
                     environmentId: capturedEnvId,
-                    method: "terminal.write",
-                    payloadJson: payloadJson
+                    threadId: capturedThreadId,
+                    terminalId: capturedTerminalId,
+                    data: data,
+                    expectedPid: capturedPid
                 )
-                if response.trimmingCharacters(in: .whitespacesAndNewlines) == "false" {
+                if !delivered {
                     self.actionError = "\(actionLabel) was not delivered because the terminal process is no longer running."
                 }
             } catch {

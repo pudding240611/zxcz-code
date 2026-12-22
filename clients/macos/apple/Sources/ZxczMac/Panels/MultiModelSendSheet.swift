@@ -241,43 +241,33 @@ struct MultiModelSendSheet: View {
                     baseRef = branch
                 }
             }
-            let strategy: [String: Any] = shouldIsolateWorktrees
-                ? ["type": "worktree", "baseRef": baseRef]
-                : ["type": "root"]
+            let strategy: FfiLaunchWorkspaceStrategy = shouldIsolateWorktrees
+                ? .worktree(baseRef: baseRef, branch: nil)
+                : .root
 
             var createdIds: [String] = []
             var failedTargets: Set<MultiModelTarget> = []
             var failures: [String] = []
 
             for target in targets {
-                let payload: [String: Any] = [
-                    "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                    "creationSource": "web",
-                    "projectId": capturedProjectId,
-                    "title": "[\(target.modelName)] \(String(trimmed.prefix(48)))",
-                    "generateTitle": true,
-                    "modelSelection": [
-                        "provider": target.driver,
-                        "instanceId": target.instanceId,
-                        "model": target.modelSlug,
-                    ],
-                    "runtimeMode": runtimeMode,
-                    "interactionMode": "default",
-                    "workspaceStrategy": strategy,
-                    "initialMessage": [
-                        "messageId": "msg:\(UUID().uuidString.lowercased())",
-                        "text": trimmed,
-                        "attachments": [],
-                    ],
-                ]
+                let targetTitle = "[\(target.modelName)] \(String(trimmed.prefix(48)))"
+                let targetRuntime = runtimeMode
                 do {
-                    let res = try await store.callRpc(
-                        "orchestration.launchThread",
-                        payload: payload,
-                        environmentId: env,
-                        on: generation
-                    )
-                    if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
+                    let newTid = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                        try core.launchThreadWithStrategy(
+                            environmentId: activeEnv,
+                            projectId: capturedProjectId,
+                            title: targetTitle,
+                            providerInstanceId: target.instanceId,
+                            driver: target.driver,
+                            model: target.modelSlug,
+                            runtimeMode: targetRuntime,
+                            interactionMode: "default",
+                            strategy: strategy,
+                            initialMessage: trimmed
+                        )
+                    }
+                    if let newTid {
                         createdIds.append(newTid)
                     }
                 } catch {

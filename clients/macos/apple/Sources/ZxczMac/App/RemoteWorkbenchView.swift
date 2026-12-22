@@ -1763,22 +1763,31 @@ private struct WorkspaceSessionPane: View {
                     )
                 } else if let tid = threadId, let envId = store.activeProfile?.environmentId {
                     let gen = store.connectionGeneration
+                    let instanceId = provider.instanceId
+                    let driver = provider.driver
+                    let slug = match.slug
                     Task {
-                        _ = try? await store.callRpc(
-                            "orchestration.dispatchCommand",
-                            payload: [
-                                "type": "thread.model-selection.set",
-                                "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                                "threadId": tid,
-                                "modelSelection": [
-                                    "instanceId": provider.instanceId,
-                                    "provider": provider.driver,
-                                    "model": match.slug,
-                                ],
-                            ],
-                            environmentId: envId,
-                            on: gen
-                        )
+                        do {
+                            try await store.runTypedCore(environmentId: envId, on: gen) { core, activeEnv in
+                                let action = try core.prepareThreadEdit(
+                                    environmentId: activeEnv,
+                                    threadId: tid,
+                                    edit: .setModel(
+                                        providerInstanceId: instanceId,
+                                        driver: driver,
+                                        model: slug,
+                                        reasoningEffort: nil,
+                                        effortOptionId: nil,
+                                        preservedOptions: []
+                                    )
+                                )
+                                try core.dispatchPreparedThreadAction(action: action)
+                            }
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            store.showPaneError(ClientStore.friendlyError(error), secondary: true)
+                        }
                     }
                 }
                 setDraftText("", on: visit, moveCaretTo: 0)
