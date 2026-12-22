@@ -359,6 +359,7 @@ private struct WorkspaceSessionPane: View {
             let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows
             let matches: [ExactItemID] = rows.compactMap { model in
                 let r = model.row
+                guard !TranscriptWorkGroupInfo.isHiddenTimelineItemType(r.itemType) else { return nil }
                 let hit = (r.text?.range(of: raw, options: options) != nil)
                     || (r.detail?.range(of: raw, options: options) != nil)
                     || (r.title?.range(of: raw, options: options) != nil)
