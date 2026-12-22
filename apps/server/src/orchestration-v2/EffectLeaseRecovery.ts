@@ -19,6 +19,7 @@ export interface LeaseReleaseSchedulerOptions {
 
 interface ScheduleLeaseReleaseInput {
   readonly effectId: string;
+  readonly attemptCount?: number;
   readonly effectType?: EffectOutbox.OrchestrationEffectRequestV2["type"];
   readonly operation: string;
   readonly release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>;
@@ -80,6 +81,7 @@ export const makeLeaseReleaseScheduler = Effect.fn("EffectLeaseRecovery.makeLeas
           `Background ${input.operation} lease release exhausted retries; handing recovery off to durable lease expiry`,
           {
             effectId: input.effectId,
+            ...(input.attemptCount === undefined ? {} : { attemptCount: input.attemptCount }),
             ...(input.effectType === undefined ? {} : { effectType: input.effectType }),
             operation: input.operation,
             attempts,
@@ -99,6 +101,9 @@ export const makeLeaseReleaseScheduler = Effect.fn("EffectLeaseRecovery.makeLeas
                   `Unexpected failure in background ${input.operation} lease release`,
                   {
                     effectId: input.effectId,
+                    ...(input.attemptCount === undefined
+                      ? {}
+                      : { attemptCount: input.attemptCount }),
                     ...(input.effectType === undefined ? {} : { effectType: input.effectType }),
                     operation: input.operation,
                     error: Cause.pretty(cause),
@@ -111,12 +116,17 @@ export const makeLeaseReleaseScheduler = Effect.fn("EffectLeaseRecovery.makeLeas
     const schedule = (input: ScheduleLeaseReleaseInput): Effect.Effect<void> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.suspend(() => {
-          if (inFlight.has(input.effectId)) return Effect.void;
+          const dedupeKey =
+            input.attemptCount === undefined
+              ? input.effectId
+              : `${input.effectId}:${input.attemptCount}`;
+          if (inFlight.has(dedupeKey)) return Effect.void;
           if (inFlight.size >= maxPending) {
             return Effect.logWarning(
               `Background ${input.operation} lease release queue full; handing recovery off to durable lease expiry`,
               {
                 effectId: input.effectId,
+                ...(input.attemptCount === undefined ? {} : { attemptCount: input.attemptCount }),
                 ...(input.effectType === undefined ? {} : { effectType: input.effectType }),
                 operation: input.operation,
                 inFlightCount: inFlight.size,
@@ -124,9 +134,9 @@ export const makeLeaseReleaseScheduler = Effect.fn("EffectLeaseRecovery.makeLeas
               },
             );
           }
-          inFlight.add(input.effectId);
+          inFlight.add(dedupeKey);
           const clear = Effect.sync(() => {
-            inFlight.delete(input.effectId);
+            inFlight.delete(dedupeKey);
           });
           return Effect.forkIn(
             restore(runBoundedRelease(input)).pipe(Effect.ensuring(clear)),

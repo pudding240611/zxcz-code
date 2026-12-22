@@ -1018,6 +1018,7 @@ export const layerWithOptions = (
       ) =>
         leaseReleaseScheduler.schedule({
           effectId: effect.id,
+          attemptCount: effect.attemptCount,
           effectType: effect.request.type,
           operation,
           release,
@@ -1040,6 +1041,7 @@ export const layerWithOptions = (
         const retryWrite = outbox.retry({
           effectId: effect.id,
           workerId,
+          attemptCount: effect.attemptCount,
           error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
           delayMs: 0,
           ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
@@ -1077,6 +1079,7 @@ export const layerWithOptions = (
         const failWrite = outbox.fail({
           effectId: effect.id,
           workerId,
+          attemptCount: effect.attemptCount,
           error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
           ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
         });
@@ -1202,6 +1205,7 @@ export const layerWithOptions = (
               renew: outbox.renewLease({
                 effectId: effect.id,
                 workerId,
+                attemptCount: effect.attemptCount,
                 ...(options.leaseDurationMs === undefined ? {} : { leaseDurationMs }),
               }),
               effectId: effect.id,
@@ -1214,7 +1218,11 @@ export const layerWithOptions = (
           }
           if (Exit.isSuccess(exit)) {
             return yield* Effect.gen(function* () {
-              const completed = yield* outbox.succeed({ effectId: effect.id, workerId });
+              const completed = yield* outbox.succeed({
+                effectId: effect.id,
+                workerId,
+                attemptCount: effect.attemptCount,
+              });
               if (!completed) {
                 if (yield* wasCancelled(effect.id)) return true;
                 return yield* new OrchestrationEffectWorkerError({
@@ -1252,7 +1260,7 @@ export const layerWithOptions = (
           });
           const updated = nonRetryable
             ? yield* outbox
-                .succeed({ effectId: effect.id, workerId })
+                .succeed({ effectId: effect.id, workerId, attemptCount: effect.attemptCount })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
             : !mustRetryUntilSettled(effect.request, exit.cause) &&
                 (terminalFailure || effect.attemptCount >= maxAttempts)
@@ -1260,6 +1268,7 @@ export const layerWithOptions = (
                   .fail({
                     effectId: effect.id,
                     workerId,
+                    attemptCount: effect.attemptCount,
                     error,
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
                   })
@@ -1268,6 +1277,7 @@ export const layerWithOptions = (
                   .retry({
                     effectId: effect.id,
                     workerId,
+                    attemptCount: effect.attemptCount,
                     error,
                     delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
