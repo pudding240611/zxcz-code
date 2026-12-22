@@ -119,6 +119,7 @@ function makeTestAdapter(input: {
   readonly failure?: ReturnType<typeof makeProviderFailure>;
   readonly rejectedNativeThreads?: Ref.Ref<ReadonlySet<string>>;
   readonly failedRunOrdinals?: ReadonlySet<number>;
+  readonly compactionRunOrdinals?: ReadonlySet<number>;
   readonly promptDroppedRunOrdinals?: ReadonlySet<number>;
   readonly nativeTurnKept?: (nativeTurnId: string) => boolean;
   readonly brokenRunOrdinals?: ReadonlySet<number>;
@@ -426,6 +427,34 @@ function makeTestAdapter(input: {
                       : {}),
                   },
                 },
+                ...(input.compactionRunOrdinals?.has(turnInput.runOrdinal)
+                  ? [
+                      {
+                        type: "turn_item.updated" as const,
+                        driver: input.driver,
+                        turnItem: {
+                          id: TurnItemId.make(
+                            `turn-item:${input.driver}:${turnInput.threadId}:${turnInput.runOrdinal}:compaction`,
+                          ),
+                          threadId: turnInput.threadId,
+                          runId: turnInput.runId,
+                          nodeId: turnInput.rootNodeId,
+                          providerThreadId: turnInput.providerThread.id,
+                          providerTurnId,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: turnInput.runOrdinal * 100,
+                          status: "completed" as const,
+                          title: null,
+                          startedAt: eventTime,
+                          completedAt: eventTime,
+                          updatedAt: eventTime,
+                          type: "compaction" as const,
+                          driver: input.driver,
+                        },
+                      },
+                    ]
+                  : []),
                 {
                   type: "turn_item.updated",
                   driver: input.driver,
@@ -6983,5 +7012,343 @@ describe("orchestration v2 provider switching", () => {
         ),
       );
     }),
+  );
+
+  it.effect(
+    "omits handoff body from delivery update events while preserving stored summary and history",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("handoff-body-omitted-on-delivery");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "Fresh answer only" },
+            capturedTurns,
+          }),
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "Claude received the handoff." },
+            capturedTurns,
+          }),
+        ]);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const testThreadId = ThreadId.make("thread:handoff-body-omitted");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:handoff-body-omitted:create"),
+            threadId: testThreadId,
+            projectId,
+            title: "Handoff body omitted on delivery",
+            modelSelection: CODEX_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:handoff-body-omitted:msg-1"),
+            threadId: testThreadId,
+            messageId: MessageId.make("message:handoff-body-omitted:1"),
+            text: "First Codex turn",
+            attachments: [],
+            modelSelection: CODEX_MODEL_SELECTION,
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          yield* waitForIdle(testThreadId);
+          yield* worker.drain();
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:handoff-body-omitted:msg-2"),
+            threadId: testThreadId,
+            messageId: MessageId.make("message:handoff-body-omitted:2"),
+            text: "Continue on Claude",
+            attachments: [],
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          yield* waitForIdle(testThreadId);
+          yield* worker.drain();
+
+          const projection = yield* orchestrator.getThreadProjection(testThreadId);
+          const handoff = projection.contextHandoffs.at(-1);
+          assert.isDefined(handoff);
+          assert.equal(handoff.delivery?.status, "inline");
+          assert.include(handoff.summaryText, "Fresh answer only");
+          assert.isNotEmpty(handoff.history?.messages ?? []);
+          assert.isUndefined(handoff.bodyOmitted);
+
+          const latestSequence = yield* eventSink.latestSequence({ threadId: testThreadId });
+          const storedEvents = yield* eventSink.stream({ threadId: testThreadId }).pipe(
+            Stream.takeUntil((stored) => stored.sequence >= latestSequence),
+            Stream.runCollect,
+          );
+          const handoffEvents = storedEvents.flatMap(({ event }) =>
+            event.type === "context-handoff.updated" ? [event.payload] : [],
+          );
+          assert.deepEqual(
+            handoffEvents.map(({ delivery, history, bodyOmitted }) => [
+              delivery?.status,
+              history !== undefined,
+              bodyOmitted === true,
+            ]),
+            [
+              [undefined, true, false],
+              ["pending", false, true],
+              ["inline", false, true],
+            ],
+          );
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "handoff-body-omitted-on-delivery",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: {
+                    type: "readOnly",
+                    access: { type: "fullAccess" },
+                    networkAccess: false,
+                  },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "switching back to a provider after another one compacted starts a new session from full handoff",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("switch-back-after-compaction");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const codexGeneration = yield* Ref.make(1);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "CODEX_FIRST_ANSWER", 3: "CODEX_FRESH_SESSION" },
+            capturedTurns,
+            nativeThreadGeneration: codexGeneration,
+          }),
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "CLAUDE_AFTER_COMPACTION" },
+            compactionRunOrdinals: new Set([2]),
+            capturedTurns,
+          }),
+        ]);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const testThreadId = ThreadId.make("thread:switch-back-after-compaction");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:switch-back-compaction:create"),
+            threadId: testThreadId,
+            projectId,
+            title: "Switch back after compaction",
+            modelSelection: CODEX_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          let step = 0;
+          const send = (text: string, modelSelection: ModelSelection) =>
+            Effect.gen(function* () {
+              step += 1;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`command:switch-back-compaction:msg-${step}`),
+                threadId: testThreadId,
+                messageId: MessageId.make(`message:switch-back-compaction:${step}`),
+                text,
+                attachments: [],
+                modelSelection,
+                dispatchMode: { type: "start_immediately" },
+              });
+              yield* worker.drain();
+              yield* waitForIdle(testThreadId);
+              yield* worker.drain();
+              return yield* orchestrator.getThreadProjection(testThreadId);
+            });
+
+          yield* send("read the big file", CODEX_MODEL_SELECTION);
+          yield* send("continue on claude", CLAUDE_MODEL_SELECTION);
+          const finalProjection = yield* send("back on codex", CODEX_MODEL_SELECTION);
+
+          const runs = finalProjection.runs.toSorted((left, right) => left.ordinal - right.ordinal);
+          assert.notEqual(runs[2]?.providerThreadId, runs[0]?.providerThreadId);
+          assert.equal(finalProjection.contextHandoffs.at(-1)?.strategy, "full_thread_summary");
+          const thirdTurn = (yield* Ref.get(capturedTurns)).at(-1)!;
+          assert.include(thirdTurn.text, "CODEX_FIRST_ANSWER");
+          assert.include(thirdTurn.text, "CLAUDE_AFTER_COMPACTION");
+          assert.include(thirdTurn.text, "back on codex");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "switch-back-after-compaction",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: {
+                    type: "readOnly",
+                    access: { type: "fullAccess" },
+                    networkAccess: false,
+                  },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "compaction inside a fresh-session schedule run leaves the other provider's session resumable",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("scheduled-compaction-switch-back");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const codexGeneration = yield* Ref.make(1);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "CODEX_FIRST_ANSWER", 4: "CODEX_RESUMED" },
+            capturedTurns,
+            nativeThreadGeneration: codexGeneration,
+          }),
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "CLAUDE_ANSWER", 3: "SCHEDULE_DONE" },
+            compactionRunOrdinals: new Set([3]),
+            capturedTurns,
+          }),
+        ]);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const testThreadId = ThreadId.make("thread:scheduled-compaction-switch-back");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:sched-compaction:create"),
+            threadId: testThreadId,
+            projectId,
+            title: "Scheduled compaction switch back",
+            modelSelection: CODEX_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          let step = 0;
+          const send = (
+            text: string,
+            modelSelection: ModelSelection,
+            options?: {
+              readonly freshContext?: boolean;
+              readonly scheduledTaskId?: ScheduledTaskId;
+            },
+          ) =>
+            Effect.gen(function* () {
+              step += 1;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`command:sched-compaction:msg-${step}`),
+                threadId: testThreadId,
+                messageId: MessageId.make(`message:sched-compaction:${step}`),
+                text,
+                attachments: [],
+                modelSelection,
+                dispatchMode: { type: "start_immediately" },
+                ...(options?.freshContext ? { freshContext: true } : {}),
+                ...(options?.scheduledTaskId === undefined
+                  ? {}
+                  : { scheduledTaskId: options.scheduledTaskId }),
+              });
+              yield* worker.drain();
+              yield* waitForIdle(testThreadId);
+              yield* worker.drain();
+              return yield* orchestrator.getThreadProjection(testThreadId);
+            });
+
+          yield* send("read the big file", CODEX_MODEL_SELECTION);
+          yield* send("continue on claude", CLAUDE_MODEL_SELECTION);
+          yield* send("Check the build", CLAUDE_MODEL_SELECTION, {
+            freshContext: true,
+            scheduledTaskId: ScheduledTaskId.make("task:build"),
+          });
+          const finalProjection = yield* send("back on codex", CODEX_MODEL_SELECTION);
+
+          const runs = finalProjection.runs.toSorted((left, right) => left.ordinal - right.ordinal);
+          assert.equal(runs[3]?.providerThreadId, runs[0]?.providerThreadId);
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "scheduled-compaction-switch-back",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: {
+                    type: "readOnly",
+                    access: { type: "fullAccess" },
+                    networkAccess: false,
+                  },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
   );
 });
