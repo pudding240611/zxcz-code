@@ -1674,6 +1674,26 @@ private func runWorkGroupSubagentAndHighlightCheck(
     coord.toggleExpanded(itemId: "wg-sub-1")
     let subExpandedH = coord.tableView(table, heightOfRow: 2)
     check(subExpandedH > subCollapsedH, "Expanded subagent row must grow beyond collapsed height")
+
+    // Regression: checkpoint items (mid-turn or trailing after assistant_message) must be skipped
+    // in grouped timelines rather than folded into a bogus trailing "Thought" work group.
+    var rowsWithCheckpoints = rawRows
+    rowsWithCheckpoints.insert(
+        makeRow(position: 99, id: "wg-cp-mid", type: "checkpoint", title: "Checkpoint · 1 file"),
+        at: 4
+    )
+    rowsWithCheckpoints.append(
+        makeRow(position: 100, id: "wg-cp-tail", type: "checkpoint", title: nil)
+    )
+    let groupedWithCheckpoints = TranscriptWorkGroupInfo.buildEntries(from: rowsWithCheckpoints, isThreadRunLive: false)
+    check(groupedWithCheckpoints.count == 5, "Checkpoints must be omitted from grouped timeline (got \(groupedWithCheckpoints.count) entries)")
+    check(groupedWithCheckpoints.last?.row.itemType == "assistant_message", "Trailing checkpoint must not create a trailing Thought work group")
+    check(groupedWithCheckpoints[1].workGroup?.rows.count == 15, "Mid-turn checkpoint must neither split the work group nor count as a step")
+
+    let modelRows = rowsWithCheckpoints.map { ObservableTranscriptRow($0) }
+    let groupedModels = TranscriptWorkGroupInfo.buildEntries(from: modelRows, isThreadRunLive: false)
+    check(groupedModels.count == 5 && groupedModels.last?.row.itemType == "assistant_message",
+          "Model-based buildEntries must also omit mid-turn and trailing checkpoints")
     _ = (openedChildId, forkedText, reusedText)
 }
 

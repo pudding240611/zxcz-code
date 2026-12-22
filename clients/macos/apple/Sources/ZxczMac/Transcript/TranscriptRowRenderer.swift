@@ -899,6 +899,12 @@ struct TranscriptWorkGroupInfo {
     let isReasoningOnly: Bool
     let contentHash: UInt64
 
+    /// Internal timeline items that Web skips in `deriveTimelineEntriesFromVisibleTurnItems`
+    /// (`apps/web/src/session-logic.ts`), such as git checkpoints captured after a completed turn.
+    static func isHiddenTimelineItemType(_ itemType: String) -> Bool {
+        itemType == "checkpoint"
+    }
+
     static func isWorkItemType(_ itemType: String) -> Bool {
         switch itemType {
         case "user_message",
@@ -910,6 +916,7 @@ struct TranscriptWorkGroupInfo {
              "fork",
              "error",
              "system_notice",
+             "checkpoint",
              "__work_group__":
             return false
         default:
@@ -1071,6 +1078,9 @@ struct TranscriptWorkGroupInfo {
         }
 
         for row in rawRows {
+            if isHiddenTimelineItemType(row.itemType) {
+                continue
+            }
             if isWorkItemType(row.itemType) {
                 pending.append(row)
             } else {
@@ -1112,6 +1122,9 @@ struct TranscriptWorkGroupInfo {
 
         for model in models {
             let row = model.row
+            if isHiddenTimelineItemType(row.itemType) {
+                continue
+            }
             if isWorkItemType(row.itemType) {
                 pending.append(row)
             } else {
