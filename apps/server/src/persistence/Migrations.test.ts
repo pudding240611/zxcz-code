@@ -219,7 +219,16 @@ describe("runMigrations", () => {
         [129, "UpstreamRadarCursors"],
         [130, "UpstreamRadarScanWindow"],
         [131, "EnvironmentProfileMemoryScope"],
+        [132, "EffectOutboxLeaseExpiryIndex"],
       ]);
+      const outboxIndexes = yield* sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_master
+        WHERE type = 'index' AND tbl_name = 'orchestration_v2_effect_outbox' AND sql IS NOT NULL
+      `;
+      assert.include(
+        outboxIndexes.map((row) => row.name),
+        "orchestration_v2_effect_outbox_running_lease_expires_idx",
+      );
       for (const table of [
         "cross_project_memories",
         "cross_project_memory_consolidations",
@@ -235,7 +244,7 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [131, "EnvironmentProfileMemoryScope"]);
+      assert.deepEqual((yield* history).at(-1), [132, "EffectOutboxLeaseExpiryIndex"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 

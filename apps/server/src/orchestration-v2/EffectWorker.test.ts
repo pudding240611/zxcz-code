@@ -26,6 +26,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -33,8 +34,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import * as EffectLeaseRecovery from "./EffectLeaseRecovery.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   OrchestratorDispatchError,
   OrchestratorThreadAboveModeLimitError,
@@ -1227,8 +1230,8 @@ it.effect(
         ]);
       }
 
-      // 3. When both initial retry and immediate requeueClaim fail with non-lock DB errors,
-      // background lease recovery keeps retrying until the DB recovers and releases the lease.
+      // 3. When both initial retry and immediate requeueClaim fail with transient non-lock DB errors,
+      // bounded background lease recovery releases the lease once the DB recovers within budget.
       {
         const stopEffect: EffectOutbox.OrchestrationEffectV2 = {
           ...restartEffect(now, { type: "detach" }),
@@ -1278,7 +1281,7 @@ it.effect(
                   Effect.suspend(() => {
                     retryAttempts += 1;
                     // Attempts 1 (initial retry) and 2 (immediate requeueClaim) fail with non-lock errors;
-                    // attempt 3 (background lease recovery) succeeds once DB recovers.
+                    // attempt 3 (bounded background lease recovery) succeeds once DB recovers.
                     if (retryAttempts <= 2) {
                       return Effect.fail(
                         new EffectOutbox.EffectOutboxError({
@@ -1313,4 +1316,628 @@ it.effect(
         }).pipe(Effect.provide(workerLayer));
       }
     }),
+);
+
+it.effect(
+  "stops bounded background lease-release retries under persistent DB outage and recovers via durable lease expiry",
+  () =>
+    Effect.gen(function* () {
+      const realOutbox = yield* EffectOutbox.EffectOutboxV2;
+      const outage = yield* Ref.make(true);
+      const releaseAttempts = yield* Ref.make<Record<string, number>>({});
+      const executed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const failWhileDown =
+        <I extends { readonly effectId: string }, A>(
+          operation: string,
+          track: boolean,
+          fallback: (input: I) => Effect.Effect<A, EffectOutbox.EffectOutboxError>,
+        ) =>
+        (input: I) =>
+          Ref.get(outage).pipe(
+            Effect.flatMap((down) =>
+              !down
+                ? fallback(input)
+                : (track
+                    ? Ref.update(releaseAttempts, (counts) => ({
+                        ...counts,
+                        [input.effectId]: (counts[input.effectId] ?? 0) + 1,
+                      }))
+                    : Effect.void
+                  ).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new EffectOutbox.EffectOutboxError({
+                          operation,
+                          effectId: input.effectId,
+                          cause: new Error("persistent DB outage"),
+                        }),
+                      ),
+                    ),
+                  ),
+            ),
+          );
+      const flakyOutbox: EffectOutbox.EffectOutboxV2Shape = {
+        ...realOutbox,
+        succeed: failWhileDown("succeed", false, realOutbox.succeed),
+        retry: failWhileDown("retry", true, realOutbox.retry),
+        fail: failWhileDown("fail", true, realOutbox.fail),
+      };
+
+      const replayThread = ThreadId.make("thread:bounded-lease-expiry:replay");
+      const processThread = ThreadId.make("thread:bounded-lease-expiry:process");
+      yield* realOutbox.enqueue([
+        {
+          id: "effect:b:replay",
+          commandId: CommandId.make("cmd:b1"),
+          threadId: replayThread,
+          request: { type: "terminal.cleanup" },
+        },
+        {
+          id: "effect:b:replay-next",
+          commandId: CommandId.make("cmd:b2"),
+          threadId: replayThread,
+          request: { type: "preview.cleanup" },
+        },
+        {
+          id: "effect:b:process",
+          commandId: CommandId.make("cmd:b3"),
+          threadId: processThread,
+          request: { type: "provider-turn.start", runId: RunId.make("run:b") },
+        },
+        {
+          id: "effect:b:process-next",
+          commandId: CommandId.make("cmd:b4"),
+          threadId: processThread,
+          request: { type: "preview.cleanup" },
+        },
+      ]);
+
+      const workerLayer = EffectWorker.layerWithOptions({
+        workerId: "bounded-expiry-worker",
+        leaseDurationMs: 5_000,
+        leaseRelease: {
+          maxAttempts: 3,
+          maxDurationMs: 2_000,
+          initialDelayMs: 200,
+          maxDelayMs: 400,
+        },
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, flakyOutbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: (effect) => Ref.update(executed, (items) => [...items, effect.id]),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(worker.runOnce())));
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(worker.runOnce())));
+
+        // 1 immediate recovery attempt + 3 bounded background attempts (200 + 400 + 400 = 1000ms).
+        yield* TestClock.adjust(Duration.millis(1_500));
+        const countsAfterBudget = yield* Ref.get(releaseAttempts);
+        assert.strictEqual(countsAfterBudget["effect:b:replay"], 4);
+        assert.strictEqual(countsAfterBudget["effect:b:process"], 4);
+
+        // Advancing further proves background fibers exited instead of retrying forever.
+        yield* TestClock.adjust(Duration.millis(2_000));
+        assert.deepEqual(yield* Ref.get(releaseAttempts), countsAfterBudget);
+
+        // DB recovers and lease expires at t = 5_000ms.
+        yield* Ref.set(outage, false);
+        yield* TestClock.adjust(Duration.millis(1_500));
+        assert.strictEqual(yield* worker.drain(), 3);
+      }).pipe(Effect.provide(workerLayer));
+
+      const ran = yield* Ref.get(executed);
+      assert.strictEqual(ran.filter((id) => id === "effect:b:replay").length, 2);
+      assert.strictEqual(ran.filter((id) => id === "effect:b:process").length, 1);
+      assert.include(ran, "effect:b:replay-next");
+      assert.include(ran, "effect:b:process-next");
+      assert.strictEqual(
+        Option.getOrThrow(yield* realOutbox.get("effect:b:process")).status,
+        "cancelled",
+      );
+      for (const id of ["effect:b:replay", "effect:b:replay-next", "effect:b:process-next"]) {
+        const row = Option.getOrThrow(yield* realOutbox.get(id));
+        assert.strictEqual(row.status, "succeeded");
+        assert.isNull(row.leaseExpiresAt);
+      }
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect(
+  "bounds lease-release concurrency, deduplicates per effectId, and enforces the wall-clock deadline",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler({
+          maxAttempts: 3,
+          maxDurationMs: 2_000,
+          initialDelayMs: 100,
+          maxDelayMs: 200,
+          maxConcurrency: 2,
+        });
+        let active = 0;
+        let maxActive = 0;
+        const attemptsByEffect = new Map<string, number>();
+        const failingRelease = (effectId: string) =>
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              active += 1;
+              maxActive = Math.max(maxActive, active);
+              attemptsByEffect.set(effectId, (attemptsByEffect.get(effectId) ?? 0) + 1);
+            }),
+            () =>
+              Effect.sleep(Duration.millis(50)).pipe(
+                Effect.andThen(
+                  Effect.fail(new EffectOutbox.EffectOutboxError({ operation: "retry", effectId })),
+                ),
+              ),
+            () =>
+              Effect.sync(() => {
+                active -= 1;
+              }),
+          );
+
+        const effectIds = Array.from({ length: 6 }, (_, i) => `effect:concurrent:${i}`);
+        for (const effectId of effectIds) {
+          yield* scheduler.schedule({
+            effectId,
+            operation: "requeue",
+            release: failingRelease(effectId),
+          });
+          yield* scheduler.schedule({
+            effectId,
+            operation: "requeue",
+            release: failingRelease(effectId),
+          });
+        }
+        yield* TestClock.adjust(Duration.millis(3_000));
+        assert.strictEqual(active, 0);
+        assert.isAtMost(maxActive, 2);
+        for (const effectId of effectIds) assert.strictEqual(attemptsByEffect.get(effectId), 3);
+
+        let postCleanupAttempted = false;
+        yield* scheduler.schedule({
+          effectId: effectIds[0]!,
+          operation: "requeue",
+          release: Effect.sync(() => {
+            postCleanupAttempted = true;
+            return true;
+          }),
+        });
+        yield* TestClock.adjust(Duration.millis(100));
+        assert.isTrue(postCleanupAttempted);
+
+        const tightScheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler({
+          maxAttempts: 10,
+          maxDurationMs: 500,
+          initialDelayMs: 100,
+          maxDelayMs: 100,
+          maxConcurrency: 1,
+        });
+        let slowAttempts = 0;
+        yield* tightScheduler.schedule({
+          effectId: "effect:deadline-cut",
+          operation: "requeue",
+          release: Effect.sync(() => {
+            slowAttempts += 1;
+          }).pipe(
+            Effect.andThen(Effect.sleep(Duration.millis(250))),
+            Effect.andThen(
+              Effect.fail(
+                new EffectOutbox.EffectOutboxError({
+                  operation: "retry",
+                  effectId: "effect:deadline-cut",
+                }),
+              ),
+            ),
+          ),
+        });
+        yield* TestClock.adjust(Duration.millis(2_000));
+        assert.strictEqual(slowAttempts, 2);
+      }),
+    ),
+);
+
+it.effect(
+  "wakes an idle daemon automatically at lease_expires_at to reclaim an abandoned lease",
+  () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const abandonedId = "effect:daemon-lease-wake:1";
+      const recovered = yield* Deferred.make<void>();
+      yield* outbox.enqueue([
+        {
+          id: abandonedId,
+          commandId: CommandId.make("cmd:daemon-wake"),
+          threadId: ThreadId.make("thread:daemon-wake"),
+          request: { type: "terminal.cleanup" },
+        },
+      ]);
+      assert.isTrue(
+        Option.isSome(
+          yield* outbox.claimById({
+            effectId: abandonedId,
+            workerId: "crashed",
+            leaseDurationMs: 2_000,
+          }),
+        ),
+      );
+
+      const daemonWorkerLayer = EffectWorker.layerWithOptions({
+        workerId: "daemon-wake",
+        leaseDurationMs: 2_000,
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, outbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: (effect) =>
+                  effect.id === abandonedId
+                    ? Deferred.succeed(recovered, undefined).pipe(Effect.asVoid)
+                    : Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* EffectWorker.runDaemonWithOptions({
+            concurrency: 1,
+            livenessPollIntervalMs: 60_000,
+          }).pipe(Effect.forkScoped);
+          yield* Effect.yieldNow;
+          const waitRecovered = yield* Deferred.await(recovered).pipe(
+            Effect.timeoutOption(Duration.millis(5_000)),
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust(Duration.millis(2_000));
+          assert.isTrue(Option.isSome(yield* Fiber.join(waitRecovered)));
+        }),
+      ).pipe(Effect.provide(daemonWorkerLayer));
+      assert.strictEqual(Option.getOrThrow(yield* outbox.get(abandonedId)).status, "succeeded");
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect(
+  "generation-fences same-worker stale settlements and deduplicates background lease releases per claim generation",
+  () =>
+    Effect.gen(function* () {
+      const realOutbox = yield* EffectOutbox.EffectOutboxV2;
+      const renewBlocked = yield* Ref.make(true);
+      const effectId = "effect:worker-gen-fence:1";
+      yield* realOutbox.enqueue([
+        {
+          id: effectId,
+          commandId: CommandId.make("cmd:worker-gen-fence"),
+          threadId: ThreadId.make("thread:worker-gen-fence"),
+          request: { type: "terminal.cleanup" },
+        },
+      ]);
+
+      const attempt1Started = yield* Deferred.make<void>();
+      const releaseAttempt1 = yield* Deferred.make<void>();
+      const attempt2Started = yield* Deferred.make<void>();
+      const releaseAttempt2 = yield* Deferred.make<void>();
+
+      const flakyOutbox: EffectOutbox.EffectOutboxV2Shape = {
+        ...realOutbox,
+        renewLease: (input) =>
+          Ref.get(renewBlocked).pipe(
+            Effect.flatMap((blocked) =>
+              blocked
+                ? Effect.fail(
+                    new EffectOutbox.EffectOutboxError({
+                      operation: "renew-lease",
+                      effectId: input.effectId,
+                      cause: new Error("temporary DB outage during renewal"),
+                    }),
+                  )
+                : realOutbox.renewLease(input),
+            ),
+          ),
+      };
+
+      const workerLayer = EffectWorker.layerWithOptions({
+        workerId: "same-worker",
+        leaseDurationMs: 1_000,
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, flakyOutbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: (effect) =>
+                  effect.attemptCount === 1
+                    ? Deferred.succeed(attempt1Started, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseAttempt1)),
+                      )
+                    : Deferred.succeed(attempt2Started, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseAttempt2)),
+                      ),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const attempt1Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt1Started);
+
+        // Lease expires while renewal fails; DB recovers and same workerId reclaims attempt 2.
+        yield* TestClock.adjust(Duration.millis(1_000));
+        yield* Ref.set(renewBlocked, false);
+        const attempt2Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt2Started);
+
+        const duringAttempt2 = Option.getOrThrow(yield* realOutbox.get(effectId));
+        assert.strictEqual(duringAttempt2.status, "running");
+        assert.strictEqual(duringAttempt2.attemptCount, 2);
+
+        // Stale attempt 1 finishes after attempt 2 holds the lease under the same workerId.
+        yield* Deferred.succeed(releaseAttempt1, undefined);
+        const attempt1Exit = yield* Fiber.await(attempt1Fiber);
+        assert.isTrue(Exit.isFailure(attempt1Exit));
+
+        // Attempt 2's active claim must remain intact.
+        const stillRunningAttempt2 = Option.getOrThrow(yield* realOutbox.get(effectId));
+        assert.strictEqual(stillRunningAttempt2.status, "running");
+        assert.strictEqual(stillRunningAttempt2.attemptCount, 2);
+        assert.strictEqual(stillRunningAttempt2.leaseOwner, "same-worker");
+
+        yield* Deferred.succeed(releaseAttempt2, undefined);
+        assert.isTrue(yield* Fiber.join(attempt2Fiber));
+        assert.strictEqual(Option.getOrThrow(yield* realOutbox.get(effectId)).status, "succeeded");
+      }).pipe(Effect.provide(workerLayer));
+
+      // Scheduler dedupes same (effectId, attemptCount) while allowing attempt 2 alongside attempt 1.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const scheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler({
+            maxAttempts: 1,
+            maxDurationMs: 2_000,
+            initialDelayMs: 100,
+            maxDelayMs: 100,
+            maxConcurrency: 2,
+          });
+          const runs: Array<number> = [];
+          const scheduleRelease = (attemptCount: number) =>
+            scheduler.schedule({
+              effectId,
+              attemptCount,
+              operation: "requeue",
+              release: Effect.sync(() => {
+                runs.push(attemptCount);
+                return true;
+              }),
+            });
+          yield* scheduleRelease(1);
+          yield* scheduleRelease(1);
+          yield* scheduleRelease(2);
+          yield* TestClock.adjust(Duration.millis(200));
+          assert.sameMembers(runs, [1, 2]);
+        }),
+      );
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect(
+  "preserves a replacement claim's cancellation signal after a stale expired attempt finishes",
+  () =>
+    Effect.gen(function* () {
+      const realOutbox = yield* EffectOutbox.EffectOutboxV2;
+      const renewBlocked = yield* Ref.make(true);
+      const threadId = ThreadId.make("thread:worker-cancel-fence");
+      const effectId = "effect:worker-cancel-fence:1";
+      yield* realOutbox.enqueue([
+        {
+          id: effectId,
+          commandId: CommandId.make("cmd:worker-cancel-fence"),
+          threadId,
+          request: { type: "terminal.cleanup" },
+        },
+      ]);
+
+      const attempt1Started = yield* Deferred.make<void>();
+      const releaseAttempt1 = yield* Deferred.make<void>();
+      const attempt2Started = yield* Deferred.make<void>();
+      const attempt2Interrupted = yield* Deferred.make<void>();
+
+      const flakyOutbox: EffectOutbox.EffectOutboxV2Shape = {
+        ...realOutbox,
+        renewLease: (input) =>
+          Ref.get(renewBlocked).pipe(
+            Effect.flatMap((blocked) =>
+              blocked
+                ? Effect.fail(
+                    new EffectOutbox.EffectOutboxError({
+                      operation: "renew-lease",
+                      effectId: input.effectId,
+                      cause: new Error("temporary DB outage during renewal"),
+                    }),
+                  )
+                : realOutbox.renewLease(input),
+            ),
+          ),
+      };
+
+      const workerLayer = EffectWorker.layerWithOptions({
+        workerId: "same-worker-cancel",
+        leaseDurationMs: 1_000,
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, flakyOutbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: (effect) =>
+                  effect.attemptCount === 1
+                    ? Deferred.succeed(attempt1Started, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseAttempt1)),
+                      )
+                    : Deferred.succeed(attempt2Started, undefined).pipe(
+                        Effect.andThen(
+                          Effect.never.pipe(
+                            Effect.onInterrupt(() =>
+                              Deferred.succeed(attempt2Interrupted, undefined).pipe(Effect.asVoid),
+                            ),
+                          ),
+                        ),
+                      ),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const attempt1Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt1Started);
+
+        yield* TestClock.adjust(Duration.millis(1_000));
+        yield* Ref.set(renewBlocked, false);
+        const attempt2Fiber = yield* worker.runOnce().pipe(Effect.forkChild);
+        yield* Deferred.await(attempt2Started);
+
+        // Stale attempt 1 exits after attempt 2 armed its cancellation waiter.
+        yield* Deferred.succeed(releaseAttempt1, undefined);
+        const attempt1Exit = yield* Fiber.await(attempt1Fiber);
+        assert.isTrue(Exit.isFailure(attempt1Exit));
+
+        // Cancelling the unsettled effect must still interrupt attempt 2's active executor.
+        const cancelledIds = yield* realOutbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["terminal.cleanup"],
+          reason: "thread deleted",
+        });
+        assert.deepEqual(cancelledIds, [effectId]);
+        yield* realOutbox.signalCancellations(cancelledIds);
+
+        const waitInterrupted = yield* Deferred.await(attempt2Interrupted).pipe(
+          Effect.timeoutOption(Duration.millis(500)),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust(Duration.millis(500));
+        assert.isTrue(Option.isSome(yield* Fiber.join(waitInterrupted)));
+        assert.isTrue(yield* Fiber.join(attempt2Fiber));
+        assert.strictEqual(Option.getOrThrow(yield* realOutbox.get(effectId)).status, "cancelled");
+      }).pipe(Effect.provide(workerLayer));
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+);
+
+it.effect(
+  "does not spin an idle daemon when an expired running row has an unknown effect_type",
+  () =>
+    Effect.gen(function* () {
+      const realOutbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      const unknownId = "effect:daemon-unknown:1";
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const expiresIso = DateTime.formatIso(DateTime.add(now, { milliseconds: 1_000 }));
+      yield* sql`
+        INSERT INTO orchestration_v2_effect_outbox (
+          effect_id,
+          command_id,
+          thread_id,
+          effect_type,
+          payload_json,
+          status,
+          attempt_count,
+          available_at,
+          lease_owner,
+          lease_expires_at,
+          created_at,
+          updated_at
+        )
+        VALUES (
+          ${unknownId},
+          'cmd:daemon-unknown',
+          'thread:daemon-unknown',
+          'future-build.unknown-effect',
+          '{"type":"future-build.unknown-effect"}',
+          'running',
+          1,
+          ${nowIso},
+          'future-worker',
+          ${expiresIso},
+          ${nowIso},
+          ${nowIso}
+        )
+      `;
+
+      let leaseExpiryReads = 0;
+      const countingOutbox: EffectOutbox.EffectOutboxV2Shape = {
+        ...realOutbox,
+        nextLeaseExpiryAt: Effect.sync(() => {
+          leaseExpiryReads += 1;
+        }).pipe(Effect.andThen(realOutbox.nextLeaseExpiryAt)),
+      };
+
+      const daemonWorkerLayer = EffectWorker.layerWithOptions({
+        workerId: "daemon-unknown",
+        leaseDurationMs: 2_000,
+      }).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(EffectOutbox.EffectOutboxV2, countingOutbox),
+            Layer.succeed(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              EffectWorker.OrchestrationEffectExecutorV2.of({
+                execute: () => Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* EffectWorker.runDaemonWithOptions({
+            concurrency: 1,
+            livenessPollIntervalMs: 60_000,
+          }).pipe(Effect.forkScoped);
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust(Duration.millis(1_000));
+          yield* TestClock.adjust(Duration.millis(5_000));
+        }),
+      ).pipe(Effect.provide(daemonWorkerLayer));
+
+      const rows = yield* sql<{ readonly status: string }>`
+        SELECT status
+        FROM orchestration_v2_effect_outbox
+        WHERE effect_id = ${unknownId}
+      `;
+      assert.strictEqual(rows[0]?.status, "failed");
+      assert.isTrue(Option.isNone(yield* realOutbox.nextLeaseExpiryAt));
+      assert.isAtMost(leaseExpiryReads, 5);
+    }).pipe(
+      Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
 );

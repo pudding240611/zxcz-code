@@ -24,6 +24,7 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 import { ProjectCommandsRestrictedDispatch } from "./DispatchModeLimit.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectLeaseRecovery from "./EffectLeaseRecovery.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
@@ -915,8 +916,8 @@ export const layerExecutor: Layer.Layer<
   }),
 );
 
-// A running effect blocks later work on its thread and its lease is never reclaimed in-process,
-// so a stop that hangs must give up and fall through to the normal retry/fail path.
+// A running effect blocks later work on its thread while its lease renews, so a stop that hangs
+// must give up and fall through to the normal retry/fail path.
 // The worker backstop fires 5s after the executor's inner timeout so the executor's own timeout
 // preserves accumulated progress first while still bounding custom or hung executors.
 const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
@@ -943,7 +944,24 @@ const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOut
     Effect.retry(settlement, { schedule: lockRetrySchedule, while: isLockTimeout }),
   );
 
-type ClaimFilter = Omit<Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0], "workerId">;
+type ClaimFilter = Omit<
+  Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0],
+  "workerId" | "leaseDurationMs"
+>;
+
+const earliestDateTime = (
+  a: Option.Option<DateTime.Utc>,
+  b: Option.Option<DateTime.Utc>,
+): Option.Option<DateTime.Utc> =>
+  Option.match(a, {
+    onNone: () => b,
+    onSome: (first) =>
+      Option.match(b, {
+        onNone: () => a,
+        onSome: (second) =>
+          DateTime.toEpochMillis(first) <= DateTime.toEpochMillis(second) ? a : b,
+      }),
+  });
 
 export interface OrchestrationEffectWorkerV2Shape {
   readonly awaitWork: Effect.Effect<void>;
@@ -952,6 +970,9 @@ export interface OrchestrationEffectWorkerV2Shape {
   }) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly runRecoveryOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly nextClaimableAt: (input?: {
+    readonly maxRunningTitleGenerations?: number;
+  }) => Effect.Effect<Option.Option<DateTime.Utc>, OrchestrationEffectWorkerError>;
+  readonly nextWakeAt?: (input?: {
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, OrchestrationEffectWorkerError>;
   readonly drain: (maxEffects?: number) => Effect.Effect<number, OrchestrationEffectWorkerError>;
@@ -965,6 +986,8 @@ export class OrchestrationEffectWorkerV2 extends Context.Service<
 export interface OrchestrationEffectWorkerOptions {
   readonly workerId?: string;
   readonly maxAttempts?: number;
+  readonly leaseDurationMs?: number;
+  readonly leaseRelease?: EffectLeaseRecovery.LeaseReleaseSchedulerOptions;
 }
 
 export const layerWithOptions = (
@@ -977,33 +1000,29 @@ export const layerWithOptions = (
   Layer.effect(
     OrchestrationEffectWorkerV2,
     Effect.gen(function* () {
-      const workerScope = yield* Effect.scope;
+      const leaseReleaseScheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler(
+        options.leaseRelease,
+      );
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const leaseDurationMs =
+        options.leaseDurationMs !== undefined && Number.isFinite(options.leaseDurationMs)
+          ? Math.max(1, Math.floor(options.leaseDurationMs))
+          : EffectOutbox.DEFAULT_EFFECT_LEASE_DURATION_MS;
       const forkLeaseRelease = (
         effect: EffectOutbox.OrchestrationEffectV2,
         operation: "requeue" | "terminalize",
         release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>,
       ) =>
-        release.pipe(
-          Effect.retry(
-            Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
-          ),
-          Effect.catchCause((releaseCause) =>
-            Cause.hasInterruptsOnly(releaseCause)
-              ? Effect.void
-              : Effect.logError(`Failed to ${operation} worker-owned effect lease in background`, {
-                  effectId: effect.id,
-                  effectType: effect.request.type,
-                  error: Cause.pretty(releaseCause),
-                }),
-          ),
-          Effect.asVoid,
-          Effect.forkIn(workerScope),
-          Effect.asVoid,
-        );
+        leaseReleaseScheduler.schedule({
+          effectId: effect.id,
+          attemptCount: effect.attemptCount,
+          effectType: effect.request.type,
+          operation,
+          release,
+        });
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -1022,6 +1041,7 @@ export const layerWithOptions = (
         const retryWrite = outbox.retry({
           effectId: effect.id,
           workerId,
+          attemptCount: effect.attemptCount,
           error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
           delayMs: 0,
           ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
@@ -1059,6 +1079,7 @@ export const layerWithOptions = (
         const failWrite = outbox.fail({
           effectId: effect.id,
           workerId,
+          attemptCount: effect.attemptCount,
           error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
           ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
         });
@@ -1106,7 +1127,13 @@ export const layerWithOptions = (
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOnce = Effect.fnUntraced(
         function* (filter: ClaimFilter = {}) {
-          const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
+          const claimExit = yield* Effect.exit(
+            outbox.claimNext({
+              workerId,
+              ...filter,
+              ...(options.leaseDurationMs === undefined ? {} : { leaseDurationMs }),
+            }),
+          );
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
               ? "error"
@@ -1122,7 +1149,7 @@ export const layerWithOptions = (
           const effect = claimed.value;
           // Arm cancellation before rereading durable state to close the read-to-registration race.
           const cancellation = outbox
-            .awaitCancellation(effect.id)
+            .awaitCancellation(effect.id, effect.attemptCount)
             .pipe(Effect.as("cancelled" as const));
           const cancelledBeforeExecution = yield* Effect.gen(function* () {
             const claimedAt = DateTime.toEpochMillis(yield* DateTime.now);
@@ -1139,7 +1166,7 @@ export const layerWithOptions = (
             );
             // Recheck durable cancellation after registering the Deferred; cancellation may have committed after claim.
             if (yield* wasCancelled(effect.id)) {
-              yield* outbox.clearCancellation(effect.id);
+              yield* outbox.clearCancellation(effect.id, effect.attemptCount);
               return true;
             }
             return false;
@@ -1173,15 +1200,29 @@ export const layerWithOptions = (
                 )
               : rawExecution
           ).pipe(Effect.as("executed" as const));
-          const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
-            Effect.ensuring(outbox.clearCancellation(effect.id)),
-          );
+          const exit = yield* Effect.exit(
+            EffectLeaseRecovery.withLeaseRenewal({
+              renew: outbox.renewLease({
+                effectId: effect.id,
+                workerId,
+                attemptCount: effect.attemptCount,
+                ...(options.leaseDurationMs === undefined ? {} : { leaseDurationMs }),
+              }),
+              effectId: effect.id,
+              leaseDurationMs,
+              run: Effect.raceFirst(execution, cancellation),
+            }),
+          ).pipe(Effect.ensuring(outbox.clearCancellation(effect.id, effect.attemptCount)));
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
           }
           if (Exit.isSuccess(exit)) {
             return yield* Effect.gen(function* () {
-              const completed = yield* outbox.succeed({ effectId: effect.id, workerId });
+              const completed = yield* outbox.succeed({
+                effectId: effect.id,
+                workerId,
+                attemptCount: effect.attemptCount,
+              });
               if (!completed) {
                 if (yield* wasCancelled(effect.id)) return true;
                 return yield* new OrchestrationEffectWorkerError({
@@ -1219,7 +1260,7 @@ export const layerWithOptions = (
           });
           const updated = nonRetryable
             ? yield* outbox
-                .succeed({ effectId: effect.id, workerId })
+                .succeed({ effectId: effect.id, workerId, attemptCount: effect.attemptCount })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
             : !mustRetryUntilSettled(effect.request, exit.cause) &&
                 (terminalFailure || effect.attemptCount >= maxAttempts)
@@ -1227,6 +1268,7 @@ export const layerWithOptions = (
                   .fail({
                     effectId: effect.id,
                     workerId,
+                    attemptCount: effect.attemptCount,
                     error,
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
                   })
@@ -1235,6 +1277,7 @@ export const layerWithOptions = (
                   .retry({
                     effectId: effect.id,
                     workerId,
+                    attemptCount: effect.attemptCount,
                     error,
                     delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
                     ...(updatedRequest === undefined ? {} : { request: updatedRequest }),
@@ -1273,6 +1316,21 @@ export const layerWithOptions = (
             (cause) =>
               new OrchestrationEffectWorkerError({
                 operation: "next-claimable",
+                cause,
+              }),
+          ),
+        ),
+        // Idle workers poll this; a span per poll would bury useful traces.
+        nextWakeAt: Effect.fnUntraced(
+          function* (input) {
+            const claimableAt = yield* outbox.nextClaimableAt(input);
+            const leaseExpiryAt = yield* outbox.nextLeaseExpiryAt;
+            return earliestDateTime(claimableAt, leaseExpiryAt);
+          },
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationEffectWorkerError({
+                operation: "next-wake",
                 cause,
               }),
           ),
@@ -1343,22 +1401,20 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             continue;
           }
 
-          const nextClaimableAt = yield* worker
-            .nextClaimableAt(claimLimits)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "Failed to read the next orchestration effect deadline",
-                  cause,
-                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
-              ),
-            );
+          const nextWakeAt = yield* (worker.nextWakeAt ?? worker.nextClaimableAt)(claimLimits).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                "Failed to read the next orchestration effect deadline",
+                cause,
+              ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+            ),
+          );
           const now = DateTime.toEpochMillis(yield* DateTime.now);
-          const sleepMs = Option.match(nextClaimableAt, {
+          const sleepMs = Option.match(nextWakeAt, {
             onNone: () => livenessPollIntervalMs,
-            onSome: (availableAt) => {
-              const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
-              return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
+            onSome: (wakeAt) => {
+              const untilWake = DateTime.toEpochMillis(wakeAt) - now;
+              return Math.min(livenessPollIntervalMs, untilWake > 0 ? untilWake : 25);
             },
           });
           yield* Effect.raceFirst(

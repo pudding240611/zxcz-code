@@ -197,6 +197,7 @@ import {
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectLeaseRecovery from "./EffectLeaseRecovery.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1789,7 +1790,7 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
   );
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
-  const orchestratorScope = yield* Effect.scope;
+  const leaseReleaseScheduler = yield* EffectLeaseRecovery.makeLeaseReleaseScheduler();
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -18097,23 +18098,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const forkOutboxLeaseRelease = (
     effectId: string,
     release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>,
+    operation = "inline-release",
+    attemptCount?: number,
   ) =>
-    release.pipe(
-      Effect.retry(
-        Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
-      ),
-      Effect.catchCause((releaseCause) =>
-        Cause.hasInterruptsOnly(releaseCause)
-          ? Effect.void
-          : Effect.logError("Failed to release inline outbox lease in background", {
-              effectId,
-              cause: Cause.pretty(releaseCause),
-            }),
-      ),
-      Effect.asVoid,
-      Effect.forkIn(orchestratorScope),
-      Effect.asVoid,
-    );
+    leaseReleaseScheduler.schedule({
+      effectId,
+      ...(attemptCount === undefined ? {} : { attemptCount }),
+      operation,
+      release,
+    });
 
   const REMOTE_WORKSPACE_STOP_MAX_ATTEMPTS = 5;
   const remoteWorkspaceStopRetryDelayMs = (attemptCount: number) =>
@@ -18208,6 +18201,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return;
           }
           if (existing.value.status === "running") {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            if (existing.value.leaseExpiresAt != null && existing.value.leaseExpiresAt <= nowIso) {
+              yield* effectOutbox.reclaimExpiredLeases.pipe(Effect.mapError(mapOutboxError));
+              continue;
+            }
             yield* restore(
               effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError)),
             );
@@ -18225,7 +18223,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         }
         const request = claimedEffect.request;
-        const willRetry = claimedEffect.attemptCount < REMOTE_WORKSPACE_STOP_MAX_ATTEMPTS;
+        const attemptCount = claimedEffect.attemptCount;
+        const willRetry = attemptCount < REMOTE_WORKSPACE_STOP_MAX_ATTEMPTS;
         const stopWork: Effect.Effect<
           ProviderTurnControlService.CommittedRemoteWorkspaceStopOutcome,
           ProviderTurnControlService.RemoteWorkspaceStopError
@@ -18246,7 +18245,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 matchedOwner: false,
               });
 
-        const stopExit = yield* Effect.exit(restore(stopWork));
+        const stopExit = yield* Effect.exit(
+          restore(
+            EffectLeaseRecovery.withLeaseRenewal({
+              renew: effectOutbox.renewLease({ effectId, workerId, attemptCount }),
+              effectId,
+              leaseDurationMs: EffectOutbox.DEFAULT_EFFECT_LEASE_DURATION_MS,
+              run: stopWork,
+            }),
+          ),
+        );
         if (Exit.isFailure(stopExit)) {
           const interrupted = Cause.hasInterruptsOnly(stopExit.cause);
           const errorMessage = interrupted
@@ -18255,6 +18263,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const retryWrite = effectOutbox.retry({
             effectId,
             workerId,
+            attemptCount,
             error: errorMessage,
             delayMs: 0,
             request,
@@ -18264,7 +18273,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.logError("Failed to release inline remote-workspace.stop lease", {
                 effectId,
                 cause: Cause.pretty(settleCause),
-              }).pipe(Effect.andThen(forkOutboxLeaseRelease(effectId, retryWrite))),
+              }).pipe(
+                Effect.andThen(
+                  forkOutboxLeaseRelease(
+                    effectId,
+                    retryWrite,
+                    "inline-remote-workspace.stop",
+                    attemptCount,
+                  ),
+                ),
+              ),
             ),
           );
           if (interrupted) {
@@ -18283,13 +18301,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? effectOutbox.retry({
                 effectId,
                 workerId,
+                attemptCount,
                 error: stopExit.value.detail,
-                delayMs: remoteWorkspaceStopRetryDelayMs(claimedEffect.attemptCount),
+                delayMs: remoteWorkspaceStopRetryDelayMs(attemptCount),
                 request,
               })
             : effectOutbox.fail({
                 effectId,
                 workerId,
+                attemptCount,
                 error: stopExit.value.detail,
                 request,
               });
@@ -18300,6 +18320,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const retryWrite = effectOutbox.retry({
               effectId,
               workerId,
+              attemptCount,
               error: "Inline remote-workspace.stop unknown-state write failed.",
               delayMs: 0,
               request,
@@ -18312,7 +18333,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     effectId,
                     cause: Cause.pretty(settleCause),
                   },
-                ).pipe(Effect.andThen(forkOutboxLeaseRelease(effectId, retryWrite))),
+                ).pipe(
+                  Effect.andThen(
+                    forkOutboxLeaseRelease(
+                      effectId,
+                      retryWrite,
+                      "inline-remote-workspace.stop",
+                      attemptCount,
+                    ),
+                  ),
+                ),
               ),
             );
             return yield* mapOutboxError(settledUnknown.failure);
@@ -18320,12 +18350,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         }
 
-        const succeedWrite = effectOutbox.succeed({ effectId, workerId });
+        const succeedWrite = effectOutbox.succeed({ effectId, workerId, attemptCount });
         const settled = yield* withLockAndTransientOutboxRetry(succeedWrite).pipe(Effect.result);
         if (settled._tag === "Failure") {
           const retryWrite = effectOutbox.retry({
             effectId,
             workerId,
+            attemptCount,
             error: "Inline remote-workspace.stop succeed write failed.",
             delayMs: 0,
             request,
@@ -18335,7 +18366,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.logError("Failed to settle failed inline remote-workspace.stop succeed", {
                 effectId,
                 cause: Cause.pretty(settleCause),
-              }).pipe(Effect.andThen(forkOutboxLeaseRelease(effectId, retryWrite))),
+              }).pipe(
+                Effect.andThen(
+                  forkOutboxLeaseRelease(
+                    effectId,
+                    retryWrite,
+                    "inline-remote-workspace.stop",
+                    attemptCount,
+                  ),
+                ),
+              ),
             ),
           );
           return yield* mapOutboxError(settled.failure);
@@ -19644,29 +19684,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: "thread.stop",
           cause,
         });
-      // If both inline settlement and its immediate fallback fail during a DB outage, keep trying
-      // in the background until the DB recovers or the server shuts down so a running lease cannot
-      // permanently block later thread effects.
-      const forkLeaseRelease = (release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>) =>
-        release.pipe(
-          Effect.retry(
-            Schedule.min([Schedule.exponential("200 millis"), Schedule.spaced("30 seconds")]),
-          ),
-          Effect.catchCause((releaseCause) =>
-            Cause.hasInterruptsOnly(releaseCause)
-              ? Effect.void
-              : Effect.logError(
-                  "Failed to release inline delegated-tasks.stop lease in background",
-                  {
-                    effectId,
-                    cause: Cause.pretty(releaseCause),
-                  },
-                ),
-          ),
-          Effect.asVoid,
-          Effect.forkIn(orchestratorScope),
-          Effect.asVoid,
-        );
+      const forkLeaseRelease = (
+        release: Effect.Effect<boolean, EffectOutbox.EffectOutboxError>,
+        attemptCount?: number,
+      ) => forkOutboxLeaseRelease(effectId, release, "inline-delegated-tasks.stop", attemptCount);
       const rethrowModeRefusal = Effect.fnUntraced(function* (
         refusal: NonNullable<
           Extract<
@@ -19726,6 +19747,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               return;
             }
             if (existing.value.status === "running") {
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              if (
+                existing.value.leaseExpiresAt != null &&
+                existing.value.leaseExpiresAt <= nowIso
+              ) {
+                yield* effectOutbox.reclaimExpiredLeases.pipe(Effect.mapError(mapOutboxError));
+                continue;
+              }
               yield* restore(
                 effectOutbox.awaitNotRunning(effectId).pipe(Effect.mapError(mapOutboxError)),
               );
@@ -19739,6 +19768,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           }
 
+          const attemptCount = claimedEffect.attemptCount;
           if (
             claimedEffect.request.type === "delegated-tasks.stop" &&
             claimedEffect.request.modeRefusal !== undefined
@@ -19746,11 +19776,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const releaseModeRefusal = effectOutbox.fail({
               effectId,
               workerId,
+              attemptCount,
               error: claimedEffect.lastError ?? "Mode limit refused stopping delegated tasks.",
               request: claimedEffect.request,
             });
             yield* withLockAndTransientRetry(releaseModeRefusal).pipe(
-              Effect.catchCause(() => forkLeaseRelease(releaseModeRefusal)),
+              Effect.catchCause(() => forkLeaseRelease(releaseModeRefusal, attemptCount)),
             );
             return yield* rethrowModeRefusal(claimedEffect.request.modeRefusal);
           }
@@ -19790,20 +19821,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 };
           const exit = yield* Effect.exit(
             restore(
-              effectiveLimit === undefined
-                ? run(progress)
-                : Effect.provideService(run(progress), DispatchModeLimit, effectiveLimit),
+              EffectLeaseRecovery.withLeaseRenewal({
+                renew: effectOutbox.renewLease({ effectId, workerId, attemptCount }),
+                effectId,
+                leaseDurationMs: EffectOutbox.DEFAULT_EFFECT_LEASE_DURATION_MS,
+                run:
+                  effectiveLimit === undefined
+                    ? run(progress)
+                    : Effect.provideService(run(progress), DispatchModeLimit, effectiveLimit),
+              }),
             ),
           );
 
           if (Exit.isSuccess(exit)) {
             const settled = yield* withLockAndTransientRetry(
-              effectOutbox.succeed({ effectId, workerId }),
+              effectOutbox.succeed({ effectId, workerId, attemptCount }),
             ).pipe(Effect.result);
             if (settled._tag === "Failure") {
               const release = effectOutbox.retry({
                 effectId,
                 workerId,
+                attemptCount,
                 error: "Inline delegated-tasks.stop succeed write failed.",
                 delayMs: 0,
                 request: updatedRequestFor(claimedEffect.request, progress),
@@ -19813,7 +19851,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   Effect.logError("Failed to release inline delegated-tasks.stop lease", {
                     effectId,
                     cause: Cause.pretty(fallbackCause),
-                  }).pipe(Effect.andThen(forkLeaseRelease(release))),
+                  }).pipe(Effect.andThen(forkLeaseRelease(release, attemptCount))),
                 ),
               );
               return yield* mapOutboxError(settled.failure);
@@ -19826,6 +19864,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const requeue = effectOutbox.retry({
               effectId,
               workerId,
+              attemptCount,
               error: "Inline delegated-tasks.stop was interrupted.",
               delayMs: 0,
               request,
@@ -19833,6 +19872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const failFallback = effectOutbox.fail({
               effectId,
               workerId,
+              attemptCount,
               error: "Inline delegated-tasks.stop was interrupted.",
               request,
             });
@@ -19842,7 +19882,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 Effect.logError("Failed to settle interrupted inline delegated-tasks.stop", {
                   effectId,
                   cause: Cause.pretty(settleCause),
-                }).pipe(Effect.andThen(forkLeaseRelease(requeue))),
+                }).pipe(Effect.andThen(forkLeaseRelease(requeue, attemptCount))),
               ),
             );
             return yield* Effect.failCause(exit.cause);
@@ -19865,12 +19905,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const failWrite = effectOutbox.fail({
             effectId,
             workerId,
+            attemptCount,
             error: errorMessage,
             request,
           });
           const retryFallback = effectOutbox.retry({
             effectId,
             workerId,
+            attemptCount,
             error: errorMessage,
             delayMs: 0,
             request,
@@ -19879,7 +19921,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.asVoid,
             Effect.catchCause(() =>
               modeRefusal !== undefined
-                ? forkLeaseRelease(failWrite)
+                ? forkLeaseRelease(failWrite, attemptCount)
                 : withLockAndTransientRetry(retryFallback).pipe(Effect.asVoid),
             ),
             Effect.catchCause((settleCause) =>
@@ -19888,7 +19930,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 cause: Cause.pretty(settleCause),
               }).pipe(
                 Effect.andThen(
-                  forkLeaseRelease(modeRefusal !== undefined ? failWrite : retryFallback),
+                  forkLeaseRelease(
+                    modeRefusal !== undefined ? failWrite : retryFallback,
+                    attemptCount,
+                  ),
                 ),
               ),
             ),

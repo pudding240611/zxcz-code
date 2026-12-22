@@ -3412,10 +3412,9 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
-  it.effect("does not reclaim a running effect after its process-local lease expires", () =>
+  it.effect("renews a running effect's lease across TTL windows without reclaiming it", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
-      const sql = yield* SqlClient.SqlClient;
       const commandId = CommandId.make("command:foundation-no-live-reclaim");
       const threadId = ThreadId.make("thread:foundation-no-live-reclaim");
       const firstEffectId = "effect:foundation-no-live-reclaim:first";
@@ -3455,6 +3454,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       );
       const layerWorker = EffectWorker.layerWithOptions({
         workerId: "no-live-reclaim-worker",
+        leaseDurationMs: 600,
       }).pipe(
         Layer.provide(
           Layer.merge(Layer.succeed(EffectOutbox.EffectOutboxV2, outbox), layerExecutor),
@@ -3465,13 +3465,11 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const firstFiber = yield* worker.runOnce().pipe(Effect.forkChild);
         yield* Deferred.await(firstStarted);
-        yield* sql`
-          UPDATE orchestration_v2_effect_outbox
-          SET lease_expires_at = '1970-01-01T00:00:00.000Z'
-          WHERE effect_id = ${firstEffectId}
-        `;
-
-        assert.isFalse(yield* worker.runOnce());
+        // Advance across 3 full 600ms TTL windows; heartbeat renewal prevents reclamation.
+        for (let step = 0; step < 9; step += 1) {
+          yield* TestClock.adjust(Duration.millis(200));
+          assert.isFalse(yield* worker.runOnce());
+        }
         assert.deepEqual(yield* Ref.get(executions), [firstEffectId]);
 
         yield* Deferred.succeed(releaseFirst, undefined);
