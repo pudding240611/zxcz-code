@@ -10,7 +10,7 @@ Turn on **Settings → Labs → Workflows** on the server that will run them (or
 
 ## Create a workflow
 
-Place `.ts` files in the `workflows` folder of the server’s zxcz Code home. The home defaults to `~/.t3`; if the server starts with `ZXCZ_HOME` or `--base-dir`, use that home. Set `ZXCZ_WORKFLOWS` on the server to override the default with another directory or one definition file. The server watches the path and reloads valid edits.
+Place `.ts` files in the `workflows` folder of the server’s zxcz Code home. Fresh installs default to `~/.zxcz` (existing `~/.t3` installs stay in place); if the server starts with `ZXCZ_HOME` or `--base-dir`, use that home. Set `ZXCZ_WORKFLOWS` on the server to override the default with another directory or one definition file. The server watches the path and reloads valid edits.
 
 For the `ZXCZ_*` workflow and proposal variables in this guide, the corresponding `T3CODE_*` alias is used when the new value is unset or blank.
 

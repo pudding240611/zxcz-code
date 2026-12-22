@@ -134,7 +134,7 @@ export const redirectMatches = (registered: string, presented: string): boolean 
 };
 
 const PEER_LINKS_DISABLED_MESSAGE =
-  'Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its zxcz Code home (~/.t3 by default).';
+  'Linked environments is off on that machine. Turn it on in its Settings → Labs, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its zxcz Code home (~/.zxcz on fresh installs, or existing ~/.t3).';
 
 // Require explicit `http(s)://` authority syntax without userinfo, query, fragment, backslashes, or control chars before WHATWG URL recovery.
 const RESOURCE_URI_SYNTAX =

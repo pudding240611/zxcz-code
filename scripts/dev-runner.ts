@@ -292,6 +292,9 @@ export function resolveOffset(config: {
   return Effect.succeed({ offset: 0, source: "default ports" });
 }
 
+const stripTrailingSeparators = (value: string): string =>
+  value.length > 1 ? value.replace(/[\\/]+$/u, "") : value;
+
 const resolveBaseDir = Effect.fn("dev-runner.resolveBaseDir")(function* (
   baseDir: string | undefined,
 ): Effect.fn.Return<string, never, Path.Path> {
@@ -302,7 +305,9 @@ const resolveBaseDir = Effect.fn("dev-runner.resolveBaseDir")(function* (
     return yield* HostProcess.HomeDirectory;
   }
   if (configured?.startsWith("~/") || configured?.startsWith("~\\")) {
-    return path.join(yield* HostProcess.HomeDirectory, configured.slice(2));
+    return stripTrailingSeparators(
+      path.join(yield* HostProcess.HomeDirectory, configured.slice(2)),
+    );
   }
   if (configured) {
     return path.resolve(configured);
@@ -353,14 +358,17 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   };
 
   const path = yield* Path.Path;
-  // The server stores an explicit home's state in userdata, which for ~/.t3 or ~/.zxcz is the live
-  // install. Left implicit, dev state goes to ~/.t3/dev.
+  // The server stores an explicit home's state in userdata, which for ~/.zxcz or ~/.t3 is the live
+  // install; left implicit, dev state goes to <default-home>/dev (~/.zxcz/dev or existing ~/.t3/dev).
+  // Drop HOME only when the selected live home matches that default so explicit overrides win.
   const homeDir = yield* HostProcess.HomeDirectory;
+  const normalizedBaseDir = stripTrailingSeparators(resolvedBaseDir);
+  const defaultBaseDir = stripTrailingSeparators(yield* DEFAULT_T3_HOME);
   const isLiveHome =
-    resolvedBaseDir === path.join(homeDir, ".t3") ||
-    resolvedBaseDir === path.join(homeDir, ".zxcz");
-  if (configuredBaseDir !== undefined && !isLiveHome) {
-    setDualEnv(output, "HOME", resolvedBaseDir);
+    normalizedBaseDir === stripTrailingSeparators(path.join(homeDir, ".t3")) ||
+    normalizedBaseDir === stripTrailingSeparators(path.join(homeDir, ".zxcz"));
+  if (configuredBaseDir !== undefined && (!isLiveHome || normalizedBaseDir !== defaultBaseDir)) {
+    setDualEnv(output, "HOME", normalizedBaseDir);
   } else {
     deleteDualEnv(output, "HOME");
   }

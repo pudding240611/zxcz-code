@@ -29,11 +29,22 @@ describe("assertIsolatedTestDbPath", () => {
         }),
       ).resolves.toBeUndefined();
 
+      const zxczDb = NodePath.join(zxczUserdata, "statev2.sqlite");
+      const legacyDb = NodePath.join(legacyUserdata, "statev2.sqlite");
+      await NodeFSP.writeFile(zxczDb, "");
+      await NodeFSP.writeFile(legacyDb, "");
+      const zxczHardlink = NodePath.join(isolatedDir, "zxcz-hardlink.sqlite");
+      const legacyHardlink = NodePath.join(isolatedDir, "legacy-hardlink.sqlite");
+      await NodeFSP.link(zxczDb, zxczHardlink);
+      await NodeFSP.link(legacyDb, legacyHardlink);
+
       for (const forbidden of [
-        NodePath.join(zxczUserdata, "statev2.sqlite"),
-        NodePath.join(legacyUserdata, "statev2.sqlite"),
+        zxczDb,
+        legacyDb,
         NodePath.join(zxczAlias, "statev2.sqlite"),
         NodePath.join(legacyAlias, "statev2.sqlite"),
+        zxczHardlink,
+        legacyHardlink,
       ]) {
         await expect(assertIsolatedTestDbPath(forbidden, { homeDir })).rejects.toThrow(
           "inside live",

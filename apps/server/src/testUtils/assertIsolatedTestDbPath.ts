@@ -38,6 +38,19 @@ const within = (root: string, path: string, { strict = false } = {}) => {
   );
 };
 
+const SQLITE_SIDEKICK_SUFFIXES = ["", "-wal", "-shm"] as const;
+const LIVE_DATABASE_BASENAMES = ["statev2.sqlite", "state.sqlite"] as const;
+
+async function fileIdentity(path: string): Promise<string | null> {
+  try {
+    const info = await NodeFSP.stat(path);
+    return `${info.dev}:${info.ino}`;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export async function assertIsolatedTestDbPath(
   filename: string,
   options: {
@@ -82,6 +95,25 @@ export async function assertIsolatedTestDbPath(
         !within(resolvedTmpDir, resolved, { strict: true })
       ) {
         throw new Error("Test database resolves inside live zxcz Code userdata.");
+      }
+    }
+  }
+  const targetIdentities = new Set(
+    (
+      await Promise.all(
+        SQLITE_SIDEKICK_SUFFIXES.map((suffix) => fileIdentity(`${resolved}${suffix}`)),
+      )
+    ).filter((id): id is string => id !== null),
+  );
+  if (targetIdentities.size > 0) {
+    for (const liveResolved of liveResolvedList) {
+      for (const dbName of LIVE_DATABASE_BASENAMES) {
+        for (const suffix of SQLITE_SIDEKICK_SUFFIXES) {
+          const liveId = await fileIdentity(NodePath.join(liveResolved, `${dbName}${suffix}`));
+          if (liveId !== null && targetIdentities.has(liveId)) {
+            throw new Error("Test database resolves inside live zxcz Code userdata.");
+          }
+        }
       }
     }
   }
