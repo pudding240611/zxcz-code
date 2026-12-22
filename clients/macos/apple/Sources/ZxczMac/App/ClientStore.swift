@@ -2039,7 +2039,7 @@ final class ClientStore {
 
         let submission = reserved.submission
         let pendingSave = reserved.pendingSave
-        let steerRunId = thread.activeRunId
+        let steerRunId = thread.steerableRunId
         let generation = connectionGeneration
         let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
 
@@ -2792,5 +2792,16 @@ extension WorkbenchSession {
         }
         let status: Status = !thread.pendingRequests.isEmpty ? .attention : (thread.activeRunId != nil ? .active : .ready)
         return Summary(status: status, rawTitle: thread.title)
+    }
+}
+
+extension FfiThreadDetailViewModel {
+    /// Only a `running` run may be targeted by `steer_active` / `queued-message.promote-to-steer`.
+    var steerableRunId: String? {
+        guard activeRunStatus?.lowercased() == "running",
+              let runId = activeRunId, !runId.isEmpty else {
+            return nil
+        }
+        return runId
     }
 }

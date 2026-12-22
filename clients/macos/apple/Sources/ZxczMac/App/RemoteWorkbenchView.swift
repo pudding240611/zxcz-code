@@ -1043,16 +1043,17 @@ private struct WorkspaceSessionPane: View {
             }
 
             if !queuedRuns.isEmpty, let tid = threadId {
+                let steerableRunId = thread?.steerableRunId
                 QueuedRunsControlView(
                     queuedRuns: queuedRuns,
-                    activeRunId: runId,
+                    activeRunId: steerableRunId,
                     editingRunId: editingQueuedRunId,
                     canAct: canAct,
                     onSteerOrStart: { item in
                         store.steerOrStartQueuedRun(
                             threadId: tid,
                             queuedRunId: item.runId,
-                            targetRunId: item.freshContext ? nil : runId,
+                            targetRunId: item.freshContext ? nil : steerableRunId,
                             secondary: !isPrimary
                         )
                     },
@@ -1290,10 +1291,11 @@ private struct WorkspaceSessionPane: View {
                     onSubmit: { send(visit, runId: runId, queueIfActive: false) },
                     onSteerNextQueued: {
                         guard canAct, let tid = threadId, let first = (thread?.queuedRuns ?? []).first else { return false }
+                        let steerableRunId = thread?.steerableRunId
                         store.steerOrStartQueuedRun(
                             threadId: tid,
                             queuedRunId: first.runId,
-                            targetRunId: first.freshContext ? nil : runId,
+                            targetRunId: first.freshContext ? nil : steerableRunId,
                             secondary: !isPrimary
                         )
                         return true
@@ -1355,6 +1357,7 @@ private struct WorkspaceSessionPane: View {
                 modelMenuPill
                 modeTogglePill
                 Spacer(minLength: 6)
+                let steerableRunId = thread?.steerableRunId
                 if let runId {
                     Button(role: .destructive) {
                         guard owns(visit), canAct, thread?.activeRunId == runId else { return }
@@ -1373,40 +1376,42 @@ private struct WorkspaceSessionPane: View {
                     .buttonStyle(.plain)
                     .disabled(!canAct)
 
-                    Button {
-                        send(visit, runId: runId, queueIfActive: true)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "text.append").font(.system(size: 10))
-                            Text("Queue").font(.system(size: 11.5, weight: .medium))
+                    if steerableRunId != nil {
+                        Button {
+                            send(visit, runId: runId, queueIfActive: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "text.append").font(.system(size: 10))
+                                Text("Queue").font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(canSend ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(theme.bgSubtle, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                         }
-                        .foregroundStyle(canSend ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(theme.bgSubtle, in: Capsule())
-                        .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                        .help("Queue message to run after active turn finishes")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .help("Queue message to run after active turn finishes")
                 }
                 Button {
                     send(visit, runId: runId, queueIfActive: false)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
-                        if runId != nil {
+                        if steerableRunId != nil {
                             Text("Steer").font(.system(size: 11.5, weight: .semibold))
                         }
                     }
                     .foregroundStyle(canSend ? Color.white : Color.secondary)
                     .frame(minWidth: 26, minHeight: 26)
-                    .padding(.horizontal, runId != nil ? 9 : 0)
+                    .padding(.horizontal, steerableRunId != nil ? 9 : 0)
                     .background(canSend ? theme.accent : theme.bgSubtle, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
-                .help(runId == nil ? "Send message" : "Steer active run")
+                .help(steerableRunId != nil ? "Steer active run" : (runId != nil ? "Queue message" : "Send message"))
             }
         }
         .padding(.horizontal, 14)
@@ -1844,12 +1849,13 @@ private struct WorkspaceSessionPane: View {
                         configuredReviewers: reviewers
                     )
                     let useFresh = freshSessionArmed
+                    let steerableRunId = thread?.steerableRunId
                     store.dispatchCustomMessage(
                         threadId: tid,
                         text: auditPrompt,
                         freshContext: useFresh,
-                        runId: runId,
-                        queueIfActive: queueIfActive,
+                        runId: steerableRunId ?? runId,
+                        queueIfActive: queueIfActive || steerableRunId == nil,
                         secondary: secondaryPane
                     ) {
                         self.freshSessionArmed = false
@@ -1892,12 +1898,24 @@ private struct WorkspaceSessionPane: View {
         }
 
         // Use the rich path whenever images are attached or user explicitly chose Queue.
+        let steerableRunId = thread?.steerableRunId
         if !pendingImages.isEmpty || (queueIfActive && runId != nil) {
-            let mode = runId == nil ? "start_immediately" : (queueIfActive ? "queue_after_active" : "steer_active")
+            let mode: String
+            let targetRunId: String?
+            if let steerableRunId, !queueIfActive {
+                mode = "steer_active"
+                targetRunId = steerableRunId
+            } else if runId != nil {
+                mode = "queue_after_active"
+                targetRunId = nil
+            } else {
+                mode = "start_immediately"
+                targetRunId = nil
+            }
             store.submitRichMessage(
                 on: visit,
                 dispatchMode: mode,
-                targetRunId: runId,
+                targetRunId: targetRunId,
                 secondary: secondaryPane
             )
             return
