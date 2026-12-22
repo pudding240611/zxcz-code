@@ -34,6 +34,7 @@ pub mod methods {
     pub const GET_OLDER_SETTLED_THREADS: &str = "orchestration.getOlderSettledThreads";
     pub const GET_TURN_DIFF: &str = "orchestration.getTurnDiff";
     pub const GET_FULL_THREAD_DIFF: &str = "orchestration.getFullThreadDiff";
+    pub const REVIEW_GET_DIFF_PREVIEW: &str = "review.getDiffPreview";
     pub const SUBSCRIBE_COMMAND_OUTPUT: &str = "orchestration.subscribeCommandOutput";
     pub const SUBSCRIBE_VCS_STATUS: &str = "subscribeVcsStatus";
     pub const ATTACHMENTS_CREATE_UPLOAD_URL: &str = "attachments.createUploadUrl";
@@ -1210,6 +1211,56 @@ pub fn get_turn_diff_payload(
     obj
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewInput {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewSource {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub diff_hash: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches_deferred: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffPreviewResult {
+    pub cwd: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub sources: Vec<ReviewDiffPreviewSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_token: Option<String>,
+}
+
 pub fn optimization_proposals_list_payload(
     project_id: &str,
     disposition: Option<&str>,
@@ -1669,5 +1720,55 @@ mod tests {
             status.detail.as_deref(),
             Some("Runner timed out confirming stop_job.")
         );
+    }
+
+    #[test]
+    fn parses_review_diff_preview_input_and_result() {
+        let input = ReviewDiffPreviewInput {
+            cwd: "/workspace/repo".into(),
+            base_ref: None,
+            ignore_whitespace: Some(true),
+            source_kind: Some("working-tree".into()),
+        };
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(encoded["cwd"], "/workspace/repo");
+        assert!(encoded.get("baseRef").is_none());
+        assert_eq!(encoded["ignoreWhitespace"], true);
+        assert_eq!(encoded["sourceKind"], "working-tree");
+
+        let result: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/workspace/repo",
+            "generatedAt": "2026-12-22T01:00:00.000Z",
+            "incomplete": true,
+            "completionToken": "tok-1",
+            "sources": [
+                {
+                    "id": "working-tree",
+                    "kind": "working-tree",
+                    "title": "Working Tree",
+                    "baseRef": null,
+                    "headRef": "feat/remote",
+                    "diff": "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                    "diffHash": "abc123",
+                    "truncated": true
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(result.cwd, "/workspace/repo");
+        assert_eq!(result.incomplete, Some(true));
+        assert_eq!(result.completion_token.as_deref(), Some("tok-1"));
+        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources[0].kind, "working-tree");
+        assert_eq!(result.sources[0].head_ref.as_deref(), Some("feat/remote"));
+        assert!(result.sources[0].truncated);
+
+        let minimal: ReviewDiffPreviewResult = serde_json::from_value(serde_json::json!({
+            "cwd": "/workspace/repo",
+            "sources": []
+        }))
+        .unwrap();
+        assert_eq!(minimal.incomplete, None);
+        assert!(minimal.sources.is_empty());
     }
 }

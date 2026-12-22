@@ -251,9 +251,15 @@ final class ClientStore {
     var isActiveThreadModelSwitchPending: Bool {
         composer.visit.map { pendingModelSwitches[$0.origin] != nil } ?? false
     }
+    struct LoadedCheckpointDiff: Sendable {
+        let parsed: FfiParsedDiff
+        let notice: DiffNoticeMetadata
+    }
+
     private var secondaryVisitId: UInt64?
-    private var secondaryDiffState = ThreadDiffState<FfiParsedDiff>()
-    var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value }
+    private var secondaryDiffState = ThreadDiffState<LoadedCheckpointDiff>()
+    var secondaryDiff: FfiParsedDiff? { secondaryDiffState.value?.parsed }
+    var secondaryDiffNotice: DiffNoticeMetadata { secondaryDiffState.value?.notice ?? .none }
     var isLoadingSecondaryDiff: Bool { secondaryDiffState.isLoading }
 
     var showPairingSheet = false {
@@ -277,8 +283,9 @@ final class ClientStore {
     var controlCenterTab: ControlCenterTab = .quota
     var mainDestination: MainDestination = .chat
 
-    private var diff = ThreadDiffState<FfiParsedDiff>()
-    var activeDiff: FfiParsedDiff? { diff.value }
+    private var diff = ThreadDiffState<LoadedCheckpointDiff>()
+    var activeDiff: FfiParsedDiff? { diff.value?.parsed }
+    var activeDiffNotice: DiffNoticeMetadata { diff.value?.notice ?? .none }
     var isLoadingDiff: Bool { diff.isLoading }
 
     var proposals: [FfiOptimizationProposal] = []
@@ -1222,15 +1229,72 @@ final class ClientStore {
         showDiffInspector = true
     }
 
-    func refreshActiveDiff() {
+    nonisolated static func loadCheckpointOrPreviewDiff(
+        core: T3ClientCore,
+        environmentId: String,
+        threadId: String,
+        workspaceRoot: String?,
+        ignoreWhitespace: Bool = false
+    ) throws -> LoadedCheckpointDiff? {
+        do {
+            let parsed: FfiParsedDiff?
+            if ignoreWhitespace {
+                parsed = try core.getFullThreadDiffWithOptions(
+                    environmentId: environmentId,
+                    threadId: threadId,
+                    ignoreWhitespace: true
+                )
+            } else {
+                parsed = try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+            }
+            guard let parsed else { return nil }
+            return LoadedCheckpointDiff(
+                parsed: parsed,
+                notice: DiffNoticeMetadata(
+                    truncated: parsed.truncated,
+                    incomplete: false,
+                    fallbackPreviewTitle: nil
+                )
+            )
+        } catch {
+            let trimmedRoot = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmedRoot.isEmpty,
+                  CheckpointDiffFallback.isEligible(errorMessage: error.localizedDescription) else {
+                throw error
+            }
+            let preview = try core.getDiffPreview(
+                environmentId: environmentId,
+                cwd: trimmedRoot,
+                sourceKind: "working-tree",
+                ignoreWhitespace: ignoreWhitespace
+            )
+            return LoadedCheckpointDiff(
+                parsed: preview.parsed,
+                notice: DiffNoticeMetadata(
+                    truncated: preview.truncated || preview.parsed.truncated,
+                    incomplete: preview.incomplete,
+                    fallbackPreviewTitle: preview.title
+                )
+            )
+        }
+    }
+
+    @discardableResult
+    func refreshActiveDiff() -> Task<Void, Never>? {
         diffError = nil
         guard let threadId = actionableSelectedThreadId, let environmentId = activeProfile?.environmentId else {
             diff.reset()
-            return
+            return nil
         }
+        let workspaceRoot = self.workspaceRoot(for: threadId)
         let request = diff.begin()
-        perform(on: connectionGeneration, { [core] in
-            try core.getFullThreadDiff(environmentId: environmentId, threadId: threadId)
+        return perform(on: connectionGeneration, { [core] in
+            try Self.loadCheckpointOrPreviewDiff(
+                core: core,
+                environmentId: environmentId,
+                threadId: threadId,
+                workspaceRoot: workspaceRoot
+            )
         }) { result in
             if let message = self.diff.finish(request, result) {
                 self.diffError = Self.friendlyDiffError(message)
@@ -1238,13 +1302,20 @@ final class ClientStore {
         }
     }
 
-    func refreshSecondaryDiff() {
+    @discardableResult
+    func refreshSecondaryDiff() -> Task<Void, Never>? {
         secondaryDiffError = nil
         guard canActInSecondary, let visit = secondaryComposer.visit,
-              secondaryThread?.threadId == visit.origin.thread, secondaryThread?.status == .live else { return }
+              secondaryThread?.threadId == visit.origin.thread, secondaryThread?.status == .live else { return nil }
+        let workspaceRoot = self.workspaceRoot(for: visit.origin.thread)
         let request = secondaryDiffState.begin()
-        perform(on: connectionGeneration, { [core] in
-            try core.getFullThreadDiff(environmentId: visit.origin.environment, threadId: visit.origin.thread)
+        return perform(on: connectionGeneration, { [core] in
+            try Self.loadCheckpointOrPreviewDiff(
+                core: core,
+                environmentId: visit.origin.environment,
+                threadId: visit.origin.thread,
+                workspaceRoot: workspaceRoot
+            )
         }) { result in
             if let message = self.secondaryDiffState.finish(request, result) {
                 self.secondaryDiffError = Self.friendlyDiffError(message)
@@ -2055,18 +2126,20 @@ final class ClientStore {
         }
     }
 
-    func interruptActiveRun() {
+    @discardableResult
+    func interruptActiveRun() -> Task<Void, Never>? {
         guard let threadId = actionableSelectedThreadId,
               activeThread?.threadId == threadId,
-              let runId = activeThread?.activeRunId else { return }
-        edit(threadId, .interrupt(runId: runId))
+              let runId = activeThread?.activeRunId else { return nil }
+        return edit(threadId, .interrupt(runId: runId))
     }
 
-    func interruptSecondaryRun(on visit: ComposerDraftState.Visit?, runId: String) {
+    @discardableResult
+    func interruptSecondaryRun(on visit: ComposerDraftState.Visit?, runId: String) -> Task<Void, Never>? {
         guard let visit, secondaryComposer.visit == visit, canActInSecondary,
               let thread = secondaryThread, thread.status == .live,
-              thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return }
-        dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
+              thread.threadId == visit.origin.thread, thread.activeRunId == runId else { return nil }
+        return dispatch(on: connectionGeneration, threadId: visit.origin.thread, secondary: true) { environment in
             try core.prepareThreadEdit(environmentId: environment, threadId: visit.origin.thread, edit: .interrupt(runId: runId))
         }
     }
