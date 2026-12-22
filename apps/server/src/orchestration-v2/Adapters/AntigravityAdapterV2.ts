@@ -188,6 +188,7 @@ export function makeAntigravityAcpAdapterFlavor(
             remoteWorkspace: isRemote,
             clientFileReads: !isRemote,
             ...(isRemote ? {} : { sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS }),
+            eagerMcpServers: ["workspace"],
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));

@@ -13,12 +13,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -94,6 +95,9 @@ interface HarnessOptions {
   readonly asset?: AntigravityCliReleaseAsset | null;
   readonly archive?: Buffer;
   readonly body?: Stream.Stream<Uint8Array> | undefined;
+  readonly download?: (
+    request: HttpClientRequest.HttpClientRequest,
+  ) => HttpClientResponse.HttpClientResponse;
   readonly platform?: NodeJS.Platform;
   readonly arch?: NodeJS.Architecture;
   readonly path?: string;
@@ -147,6 +151,7 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
   }
   const stagingReleased = yield* Deferred.make<void>();
   const requests: string[] = [];
+  const requestQueue = yield* Queue.unbounded<string>();
   const validations: Array<{
     executable: AntigravityInstallation.AntigravityExecutable;
     version: string;
@@ -197,6 +202,7 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
       HttpClient.make((request) =>
         Effect.suspend(() => {
           requests.push(request.url);
+          Queue.offerUnsafe(requestQueue, request.url);
           if (request.url.includes("/manifests/")) {
             return Effect.gen(function* () {
               yield* options.beforeManifest ?? Effect.void;
@@ -223,7 +229,11 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
               }),
             );
           }
-          const response = HttpClientResponse.fromWeb(request, new Response(null));
+          if (options.download) return Effect.succeed(options.download(request));
+          const response = HttpClientResponse.fromWeb(
+            request,
+            new Response(null, { headers: { "content-length": String(archive.byteLength) } }),
+          );
           return Effect.succeed(
             Object.defineProperty(response, "stream", {
               value:
@@ -239,7 +249,7 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
       ),
     ),
   );
-  return { installation, fs, path, baseDir, requests, validations, stagingReleased };
+  return { installation, fs, path, baseDir, requests, requestQueue, validations, stagingReleased };
 });
 
 const terminalState = (installation: AntigravityInstallation.AntigravityInstallation["Service"]) =>
@@ -633,6 +643,150 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
     }),
   );
 
+  it.effect("syncs managed state when active.json changes outside the process", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const asset = yield* releaseAsset();
+      const { installation } = yield* makeHarness({
+        previous: true,
+        asset: { ...asset, version: previousVersion },
+      });
+      expect(yield* installation.state).toMatchObject({
+        source: "managed",
+        installedVersion: previousVersion,
+        version: previousVersion,
+        canRemove: true,
+      });
+      const nextReleaseId = "3".repeat(64);
+      const nextVersion = "1.5.4";
+      yield* writeRelease(installation.managedDirectory, {
+        releaseId: nextReleaseId,
+        version: nextVersion,
+        name: executableName,
+      });
+      const nextExecutablePath = path.join(
+        installation.managedDirectory,
+        "versions",
+        nextReleaseId,
+        executableName,
+      );
+      // An update check reads active.json and raises the offered version to the newer install.
+      yield* installation.checkForUpdate;
+      expect(yield* installation.state).toMatchObject({
+        source: "managed",
+        installedVersion: nextVersion,
+        executablePath: nextExecutablePath,
+        version: nextVersion,
+        canRemove: true,
+      });
+      const resolved = yield* installation.resolve();
+      expect(resolved).toMatchObject({
+        source: "managed",
+        version: nextVersion,
+        executablePath: nextExecutablePath,
+      });
+      // An older active release is reported as installed while the eligible release stays offered.
+      const olderReleaseId = "4".repeat(64);
+      yield* writeRelease(installation.managedDirectory, {
+        releaseId: olderReleaseId,
+        version: "1.5.2",
+        name: executableName,
+      });
+      const older = yield* installation.resolve();
+      expect(older.version).toBe("1.5.2");
+      expect(yield* installation.state).toMatchObject({
+        source: "managed",
+        installedVersion: "1.5.2",
+        executablePath: older.executablePath,
+        version: previousVersion,
+        canRemove: true,
+      });
+      // Removing the active pointer externally clears the installed state but keeps removal
+      // available while the versions directory still holds runtimes.
+      yield* fs.remove(path.join(installation.managedDirectory, "active.json"), { force: true });
+      expect(yield* installation.resolve().pipe(Effect.option)).toEqual(Option.none());
+      expect(yield* installation.state).toMatchObject({
+        source: null,
+        installedVersion: null,
+        executablePath: null,
+        version: previousVersion,
+        canRemove: true,
+      });
+      const versionsDirectory = path.join(installation.managedDirectory, "versions");
+      for (const entry of yield* fs.readDirectory(versionsDirectory)) {
+        yield* fs.chmod(path.join(versionsDirectory, entry), 0o700);
+      }
+      yield* fs.remove(installation.managedDirectory, { recursive: true, force: true });
+      expect(yield* installation.resolve().pipe(Effect.option)).toEqual(Option.none());
+      expect(yield* installation.state).toMatchObject({
+        source: null,
+        installedVersion: null,
+        executablePath: null,
+        version: previousVersion,
+        canRemove: false,
+      });
+    }),
+  );
+
+  it.effect("resumes a download after the connection drops mid-stream", () =>
+    Effect.gen(function* () {
+      const archive = completeArchive;
+      const asset = yield* releaseAsset(archive);
+      const dropAfter = 10;
+      let attempts = 0;
+      const { installation } = yield* makeHarness({
+        archive,
+        asset,
+        previous: true,
+        download: (request) => {
+          attempts += 1;
+          const range = /^bytes=(\d+)-$/u.exec(request.headers["range"] ?? "");
+          const start = range ? Number(range[1]) : 0;
+          const body = archive.subarray(start);
+          const response = HttpClientResponse.fromWeb(
+            request,
+            new Response(null, {
+              status: range ? 206 : 200,
+              headers: {
+                "accept-ranges": "bytes",
+                etag: '"antigravity-test"',
+                "content-length": String(body.byteLength),
+                ...(range
+                  ? {
+                      "content-range": `bytes ${start}-${archive.byteLength - 1}/${archive.byteLength}`,
+                    }
+                  : {}),
+              },
+            }),
+          );
+          const stream =
+            attempts === 1
+              ? Stream.make(body.subarray(0, dropAfter)).pipe(
+                  Stream.concat(
+                    Stream.fail(
+                      new HttpClientError.HttpClientError({
+                        reason: new HttpClientError.DecodeError({
+                          request,
+                          response,
+                          cause: new TypeError("terminated"),
+                        }),
+                      }),
+                    ),
+                  ),
+                )
+              : Stream.make(body);
+          return Object.defineProperty(response, "stream", { value: stream });
+        },
+      });
+      yield* installation.start;
+      expect(yield* terminalState(installation)).toMatchObject({
+        phase: "succeeded",
+        installedVersion: assetVersion,
+      });
+    }),
+  );
+
   it.effect.each([
     { name: "checksum mismatch", completeAsset: { sha512: "2".repeat(128) } },
     { name: "short download", archive: completeArchive.subarray(0, -1), completeAsset: {} },
@@ -667,9 +821,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
     "names the connection failure instead of disk space when the download cannot connect",
     () =>
       Effect.gen(function* () {
-        const { installation, validations } = yield* makeHarness({ connectTimeout: true });
+        const { installation, validations, requestQueue } = yield* makeHarness({
+          connectTimeout: true,
+        });
         yield* installation.start;
-        const state = yield* terminalState(installation);
+        const done = yield* Effect.forkChild(terminalState(installation));
+        for (const delay of ["1 second", "3 seconds", "7 seconds"] as const) {
+          yield* Queue.take(requestQueue);
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust(delay);
+        }
+        yield* Queue.take(requestQueue);
+        const state = yield* Fiber.join(done);
         expect(state.phase).toBe("failed");
         expect(state.message).not.toMatch(/disk space/i);
         expect(state.message).toMatch(/connect|network|download/i);
@@ -1313,6 +1476,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
         expect(renameTargets).toEqual([
           path.join(installation.managedDirectory, "active.json"),
           path.join(installation.managedDirectory, "active.json"),
+          expect.stringMatching(/[/\\]versions[/\\]\.remove-/u),
         ]);
       }),
   );
