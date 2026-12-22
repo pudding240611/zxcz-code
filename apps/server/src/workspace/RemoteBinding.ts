@@ -119,6 +119,7 @@ export const loadBindings = Effect.fn("RemoteBinding.load")(function* () {
 export interface SelectBindingOptions {
   readonly delegated?: boolean | undefined;
   readonly parentMissing?: boolean | undefined;
+  readonly allowChildWriteHandoff?: boolean | undefined;
 }
 
 export function selectBinding(
@@ -147,8 +148,12 @@ export function selectBinding(
     return undefined;
   }
   if (worktree || !isValidPlaceholderPath(cwd, projectId)) throw new Error("Invalid placeholder");
-  const isChild = parentId !== null || options?.delegated === true;
-  return isChild ? { ...binding, access: "read-only" as const } : binding;
+  const isCrossHubDelegated = options?.delegated === true;
+  const isChild = parentId !== null || isCrossHubDelegated;
+  const canKeepWrite =
+    !isCrossHubDelegated &&
+    (!isChild || (options?.allowChildWriteHandoff === true && parentId === projectId));
+  return canKeepWrite ? binding : { ...binding, access: "read-only" as const };
 }
 
 type Proxy = RemoteWorkspaceProxy;
@@ -169,11 +174,16 @@ interface RouteEntry {
   unconfirmedStop: boolean;
   needsReconcile: boolean;
   unsubscribeStateChange: (() => void) | undefined;
+  handedOffTo: { readonly childThreadId: ThreadId; readonly childLease: symbol } | undefined;
+  readonly borrowedFromParent:
+    | { readonly parentThreadId: ThreadId; readonly parentLease: symbol }
+    | undefined;
 }
 
 interface RemoteBindMetadata {
   readonly projectId?: ProjectId | undefined;
   readonly cwd?: string | undefined;
+  readonly parentThreadId?: ThreadId | undefined;
 }
 
 const CORRUPTED_STATE_LOCK_ERROR =
@@ -407,6 +417,8 @@ export class RemoteRoutes {
         unconfirmedStop: p.unconfirmedStop,
         needsReconcile: true,
         unsubscribeStateChange: undefined,
+        handedOffTo: undefined,
+        borrowedFromParent: undefined,
       };
       this.knownRemoteThreads.add(p.threadId);
       this.pendingStopEntries.set(p.threadId, entry);
@@ -543,6 +555,31 @@ export class RemoteRoutes {
       ? ([writer.threadId, pending] as const)
       : undefined;
   }
+  private releaseWriterLock(entry: RouteEntry): void {
+    const target = entry.binding.remoteProject;
+    if (entry.binding.access !== "write" || this.writers.get(target)?.lease !== entry.lease) {
+      return;
+    }
+    const borrowed = entry.borrowedFromParent;
+    if (borrowed !== undefined) {
+      const parentEntry = this.routes.get(borrowed.parentThreadId);
+      if (
+        parentEntry !== undefined &&
+        !parentEntry.released &&
+        parentEntry.lease === borrowed.parentLease &&
+        parentEntry.handedOffTo?.childLease === entry.lease
+      ) {
+        parentEntry.handedOffTo = undefined;
+        this.writers.set(target, { lease: parentEntry.lease, threadId: borrowed.parentThreadId });
+        return;
+      }
+    }
+    this.writers.delete(target);
+  }
+  isWriteHandedOff(thread: ThreadId): boolean {
+    this.pruneSettledPendingEntries();
+    return this.routes.get(thread)?.handedOffTo !== undefined;
+  }
   get(thread: ThreadId): Proxy | null | undefined {
     const entry = this.routes.get(thread);
     if (entry !== undefined) return entry.fenced || entry.proxy === undefined ? null : entry.proxy;
@@ -603,12 +640,7 @@ export class RemoteRoutes {
         if (!this.hasActiveRoute(thread)) {
           this.recordConfirmedStop(thread, pending.ownerRunId);
         }
-        if (
-          pending.binding.access === "write" &&
-          this.writers.get(pending.binding.remoteProject)?.lease === pending.lease
-        ) {
-          this.writers.delete(pending.binding.remoteProject);
-        }
+        this.releaseWriterLock(pending);
         if (pending.binding.access === "write") this.persistState(thread);
       }
     }
@@ -666,12 +698,7 @@ export class RemoteRoutes {
     if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
       this.pendingStopEntries.delete(thread);
     }
-    if (
-      active.binding.access === "write" &&
-      this.writers.get(active.binding.remoteProject)?.lease === active.lease
-    ) {
-      this.writers.delete(active.binding.remoteProject);
-    }
+    this.releaseWriterLock(active);
     if (active.binding.access === "write") this.persistState(thread);
   }
   markRemote(thread: ThreadId): void {
@@ -735,8 +762,7 @@ export class RemoteRoutes {
         this.recordConfirmedStop(thread, entry.ownerRunId);
         if (this.pendingStopEntries.get(thread)?.lease === entry.lease)
           this.pendingStopEntries.delete(thread);
-        if (this.writers.get(entry.binding.remoteProject)?.lease === entry.lease)
-          this.writers.delete(entry.binding.remoteProject);
+        this.releaseWriterLock(entry);
         this.persistState(thread);
         return result;
       }
@@ -805,13 +831,7 @@ export class RemoteRoutes {
             }
             if (entry.released) {
               this.detachStateListener(entry);
-            }
-            if (
-              entry.released &&
-              entry.binding.access === "write" &&
-              this.writers.get(entry.binding.remoteProject)?.lease === entry.lease
-            ) {
-              this.writers.delete(entry.binding.remoteProject);
+              this.releaseWriterLock(entry);
             }
             if (entry.binding.access === "write") this.persistState(thread);
             return result;
@@ -955,11 +975,41 @@ export class RemoteRoutes {
           : "Remote workspace busy",
       );
     }
-    const writerLease = this.writers.get(target)?.lease;
+    const writer = this.writers.get(target);
+    const writerLease = writer?.lease;
     const writerOwnedByPriorSameThread =
       priorPending !== undefined &&
       (writerLease === undefined || writerLease === priorPending.lease);
-    if (binding.access === "write" && writerLease !== undefined && !writerOwnedByPriorSameThread) {
+    const parentThreadId = metadata?.parentThreadId;
+    const handoffParent =
+      binding.access === "write" &&
+      !writerOwnedByPriorSameThread &&
+      parentThreadId !== undefined &&
+      parentThreadId !== thread &&
+      writer !== undefined &&
+      writer.threadId === parentThreadId
+        ? this.routes.get(parentThreadId)
+        : undefined;
+    const canHandoffFromParent =
+      handoffParent !== undefined &&
+      !handoffParent.released &&
+      !handoffParent.fenced &&
+      handoffParent.lease === writerLease &&
+      handoffParent.binding.remoteProject === target &&
+      handoffParent.binding.access === "write" &&
+      handoffParent.borrowedFromParent === undefined &&
+      handoffParent.handedOffTo === undefined &&
+      handoffParent.stopping === undefined &&
+      handoffParent.reconciling === undefined &&
+      !handoffParent.unconfirmedStop &&
+      !handoffParent.needsReconcile &&
+      !this.entryHasPendingWork(handoffParent);
+    if (
+      binding.access === "write" &&
+      writerLease !== undefined &&
+      !writerOwnedByPriorSameThread &&
+      !canHandoffFromParent
+    ) {
       const holder = this.findPendingWriterEntry(target)?.[1];
       throw new Error(
         holder && (holder.needsReconcile || holder.proxy === undefined)
@@ -976,7 +1026,14 @@ export class RemoteRoutes {
       this.pendingStopEntries.delete(thread);
     }
     const lease = Symbol("remote-route-lease");
+    const borrowedFromParent =
+      canHandoffFromParent && handoffParent !== undefined && parentThreadId !== undefined
+        ? { parentThreadId, parentLease: handoffParent.lease }
+        : undefined;
     if (binding.access === "write") {
+      if (handoffParent !== undefined && borrowedFromParent !== undefined) {
+        handoffParent.handedOffTo = { childThreadId: thread, childLease: lease };
+      }
       this.writers.set(target, { lease, threadId: thread });
     }
     const entry: RouteEntry = {
@@ -994,6 +1051,8 @@ export class RemoteRoutes {
       unconfirmedStop: false,
       needsReconcile: false,
       unsubscribeStateChange: undefined,
+      handedOffTo: undefined,
+      borrowedFromParent,
     };
     if (binding.access === "write") {
       entry.unsubscribeStateChange = proxy.onStateChange?.(() => {
@@ -1023,9 +1082,7 @@ export class RemoteRoutes {
         if (!this.hasActiveRoute(thread)) {
           this.recordConfirmedStop(thread, entry.ownerRunId);
         }
-        if (entry.binding.access === "write" && this.writers.get(target)?.lease === lease) {
-          this.writers.delete(target);
-        }
+        this.releaseWriterLock(entry);
       }
       if (binding.access === "write")
         this.persistState(hasPending || entry.stopping ? undefined : thread);

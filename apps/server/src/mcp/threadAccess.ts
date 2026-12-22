@@ -69,10 +69,19 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
   threadId: ThreadId,
   message: string,
 ) {
+  const caller =
+    scope.thread === undefined
+      ? null
+      : yield* threads.getThreadShell(scope.thread.threadId).pipe(Effect.orElseSucceed(() => null));
   let suggested: ThreadId | null = null;
   for (const candidate of candidateThreadIds(threadId, scope.environmentId)) {
     const shell = yield* threads.getThreadShell(candidate).pipe(Effect.orElseSucceed(() => null));
-    if (shell !== null && shell.deletedAt === null) {
+    if (
+      shell !== null &&
+      shell.deletedAt === null &&
+      (scope.thread?.remoteWorkspace !== true ||
+        (caller !== null && shell.projectId === caller.projectId))
+    ) {
       suggested = candidate;
       break;
     }
@@ -84,13 +93,10 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     });
   }
   const mcpHint = suggested === null ? "" : ` Did you mean \`${suggested}\`?`;
-  const caller =
-    scope.thread === undefined
-      ? null
-      : yield* threads.getThreadShell(scope.thread.threadId).pipe(Effect.orElseSucceed(() => null));
   // A peer link's caller would be pointed at this machine's links, and a fenced one may not use them.
   const linksHint =
     scope.linkedEnvironments === false ||
+    scope.thread?.remoteWorkspace === true ||
     scope.client?.linked === true ||
     fencingLinkOrigin({ scope, caller: caller ?? undefined }) !== undefined
       ? ""
@@ -186,6 +192,7 @@ export const hasProjectScopedReads = (
 ): caller is ThreadReadCaller =>
   caller !== undefined &&
   (scope.thread?.subagent === true ||
+    scope.thread?.remoteWorkspace === true ||
     isDelegatedAppThread(caller) ||
     (caller.createdBy === "agent" && caller.lineage.parentThreadId !== null));
 

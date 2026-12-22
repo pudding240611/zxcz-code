@@ -235,7 +235,7 @@ import {
   claudeDeviceToolInstructionsWithToolSearch,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { REMOTE_TOOL_NAMES, remoteTool } from "../../workspace/RemotePolicy.ts";
+import { REMOTE_ALLOWED_TOOL_NAMES, remoteTool } from "../../workspace/RemotePolicy.ts";
 import { isRemotePlaceholderPath } from "../../workspace/RemoteBinding.ts";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
@@ -3175,7 +3175,7 @@ export function claudeMcpQueryOverrides(input: {
   if (input.remoteWorkspace === true) {
     const serverName = CLAUDE_T3_MCP_SERVER;
     return {
-      allowedTools: REMOTE_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`),
+      allowedTools: REMOTE_ALLOWED_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`),
       mcpServers: {
         [serverName]: {
           type: "http",

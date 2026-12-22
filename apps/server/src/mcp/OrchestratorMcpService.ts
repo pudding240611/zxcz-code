@@ -3002,7 +3002,9 @@ const make = Effect.gen(function* () {
 
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
       const { parent, limits } = yield* loadCaller(scope, []);
-      const cwd = parent === undefined ? undefined : yield* parentWorkspaceCwd(parent);
+      const isRemoteWorkspace = scope.thread?.remoteWorkspace === true;
+      const cwd =
+        parent === undefined || isRemoteWorkspace ? undefined : yield* parentWorkspaceCwd(parent);
       const machineProviders = yield* loadProviders;
       const unscanned =
         cwd === undefined
@@ -3027,6 +3029,7 @@ const make = Effect.gen(function* () {
       const routing = settings.modelOrchestration;
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const remoteSupportedDrivers = new Set(["codex", "claudeAgent", "antigravity"]);
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
@@ -3043,7 +3046,9 @@ const make = Effect.gen(function* () {
         interactionMode: limits.interactionMode,
         modelOrchestration: routing,
         providers: yield* Effect.forEach(
-          providers,
+          isRemoteWorkspace
+            ? providers.filter((provider) => remoteSupportedDrivers.has(provider.driver))
+            : providers,
           Effect.fnUntraced(function* (provider) {
             // Snapshots list instances any project enables; delegate_task checks the caller's project.
             const enabledForCaller =
@@ -3112,11 +3117,11 @@ const make = Effect.gen(function* () {
           appOwnedSubagents: true,
           asyncPolling: true,
           cancellation: true,
-          batchThreadCreation: true,
+          batchThreadCreation: !isRemoteWorkspace,
           threadManagement: true,
           incrementalThreadRead: true,
-          scheduledTasks: true,
-          maxBatchThreads: 20,
+          scheduledTasks: !isRemoteWorkspace,
+          maxBatchThreads: isRemoteWorkspace ? 0 : 20,
         },
       };
     }),
@@ -3126,6 +3131,12 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (callerScope.thread?.remoteWorkspace === true) {
+          return yield* failure(
+            "capability_denied",
+            "Remote workspace threads cannot delegate tasks to linked environments.",
+          );
+        }
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -3138,6 +3149,13 @@ const make = Effect.gen(function* () {
           : readTask(scope, taskId, false, true);
       }
       const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+      const isRemoteWorkspace = scope.thread.remoteWorkspace === true;
+      if (isRemoteWorkspace && input.isolation === "worktree") {
+        return yield* failure(
+          "invalid_request",
+          'Remote workspace threads do not support git worktree isolation. Omit isolation or use "shared".',
+        );
+      }
       if (
         input.target?.projectId !== undefined &&
         input.target.projectId !== parent.thread.projectId
@@ -3180,7 +3198,7 @@ const make = Effect.gen(function* () {
             role: input.role ?? "general",
             settings: yield* readSettings,
             providers,
-            cwd: yield* parentWorkspaceCwd(parent),
+            cwd: isRemoteWorkspace ? undefined : yield* parentWorkspaceCwd(parent),
             skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
             skipAgentModeRefusal: isRetryOfAcceptedDelegation,
           });

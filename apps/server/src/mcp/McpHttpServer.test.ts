@@ -1774,6 +1774,201 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
   );
 });
 
+it.effect(
+  "merges allowlisted orchestration tools for remote threads and suspends parent writes during write-lease handoff",
+  () => {
+    const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+      Layer.provideMerge(
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
+      ),
+      Layer.provideMerge(Sqlite.layerMemory),
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(ServerEnvironment.layerIdentity),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-remote-orch-test-" })),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const registerTestTools = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        yield* server.addTool({
+          tool: new McpSchema.Tool({
+            name: "orchestrator_capabilities",
+            description: "List remote-compatible orchestration capabilities.",
+            inputSchema: { type: "object", properties: {} },
+          }),
+          handle: () =>
+            Effect.succeed(
+              new McpSchema.CallToolResult({
+                content: [{ type: "text", text: "capabilities-ok" }],
+                structuredContent: { remote: true },
+              }),
+            ),
+        });
+        yield* server.addTool({
+          tool: new McpSchema.Tool({
+            name: "environment_links",
+            description: "Must stay hidden from remote threads.",
+            inputSchema: { type: "object", properties: {} },
+          }),
+          handle: () =>
+            Effect.succeed(
+              new McpSchema.CallToolResult({
+                content: [{ type: "text", text: "should-not-run" }],
+              }),
+            ),
+        });
+      }),
+    );
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+        yield* HttpRouter.serve(
+          McpHttpServer.layerMcpTransport(registerTestTools).pipe(
+            Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+            Layer.provide(ServerSettings.layerTest()),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const httpClient = yield* HttpClient.HttpClient;
+        const parentThread = ThreadId.make("thread-remote-orch-parent");
+        const childThread = ThreadId.make("thread-remote-orch-child");
+        const remoteBinding = {
+          workspaceKind: "remote" as const,
+          backend: "mcp" as const,
+          mcpEndpoint: "http://127.0.0.1:18480/mcp" as const,
+          remoteProject: "agent:seattle:repo",
+          runnerId: "seattle",
+          access: "write" as const,
+        };
+        const remoteCalls: Array<string> = [];
+        const releaseParent = registry.remoteRoutes!.bind(parentThread, remoteBinding, {
+          handle: async (message) => {
+            const req = message as { method?: string; params?: { name?: string } };
+            if (req.method === "tools/list") {
+              return {
+                tools: [
+                  { name: "read_files", inputSchema: { type: "object", properties: {} } },
+                  { name: "edit_project_files", inputSchema: { type: "object", properties: {} } },
+                ],
+              };
+            }
+            if (req.method === "tools/call" && typeof req.params?.name === "string") {
+              if (req.params.name === "environment_links") {
+                throw new Error("denied");
+              }
+              remoteCalls.push(req.params.name);
+              return { content: [{ type: "text", text: `remote:${req.params.name}` }] };
+            }
+            return { ok: true };
+          },
+          close: () => {},
+        });
+        const issued = yield* registry.issue({
+          threadId: parentThread,
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          remoteWorkspace: true,
+        });
+        expect(issued.config.capabilities.has("orchestration")).toBe(true);
+        const rpc = (body: Record<string, unknown>) =>
+          httpClient.post("/mcp", {
+            headers: { authorization: issued.config.authorizationHeader },
+            body: HttpBody.text(JSON.stringify(body), "application/json"),
+          });
+
+        // 1. tools/list merges remote workspace tools + allowlisted orchestration tools, hiding environment_links.
+        const listRes = yield* rpc({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+        expect(listRes.status).toBe(200);
+        const listJson = (yield* listRes.json) as {
+          result: { tools: Array<{ name: string }> };
+        };
+        const listedNames = listJson.result.tools.map((tool) => tool.name);
+        expect(listedNames).toContain("read_files");
+        expect(listedNames).toContain("edit_project_files");
+        expect(listedNames).toContain("orchestrator_capabilities");
+        expect(listedNames).not.toContain("environment_links");
+
+        // 2. Allowlisted orchestration tool executes on the built-in MCP server.
+        const capRes = yield* rpc({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "orchestrator_capabilities", arguments: {} },
+        });
+        expect(capRes.status).toBe(200);
+        expect(yield* capRes.json).toMatchObject({
+          jsonrpc: "2.0",
+          id: 2,
+          result: {
+            content: [{ type: "text", text: "capabilities-ok" }],
+            structuredContent: { remote: true },
+          },
+        });
+
+        // 3. Non-allowlisted built-in tool fails closed through the remote proxy.
+        const blockedRes = yield* rpc({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "environment_links", arguments: {} },
+        });
+        expect(blockedRes.status).toBe(200);
+        expect(yield* blockedRes.json).toMatchObject({
+          jsonrpc: "2.0",
+          id: 3,
+          error: { code: -32000 },
+        });
+
+        // 4. While write lease is handed off to a child, parent edit is blocked but reads still work.
+        const releaseChild = registry.remoteRoutes!.bind(
+          childThread,
+          remoteBinding,
+          { handle: async () => ({ ok: true }), close: () => {} },
+          undefined,
+          { parentThreadId: parentThread },
+        );
+        const editDuringHandoff = yield* rpc({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: {} },
+        });
+        expect(editDuringHandoff.status).toBe(200);
+        expect(yield* editDuringHandoff.json).toMatchObject({
+          jsonrpc: "2.0",
+          id: 4,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: expect.stringContaining("handed off") }],
+          },
+        });
+        const readDuringHandoff = yield* rpc({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "read_files", arguments: {} },
+        });
+        expect(readDuringHandoff.status).toBe(200);
+        expect(remoteCalls).toEqual(["read_files"]);
+
+        // 5. After child releases, parent write access resumes immediately.
+        releaseChild();
+        const editAfterReturn = yield* rpc({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: { name: "edit_project_files", arguments: {} },
+        });
+        expect(editAfterReturn.status).toBe(200);
+        expect(remoteCalls).toEqual(["read_files", "edit_project_files"]);
+        releaseParent();
+      }),
+    ).pipe(Effect.provide(layerAuth.pipe(Layer.provideMerge(NodeHttpServer.layerTest))));
+  },
+);
+
 it.effect("gives outside clients an upload URL on the origin their request reached", () =>
   Effect.scoped(
     Effect.gen(function* () {

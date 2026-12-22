@@ -1497,3 +1497,116 @@ effectIt.effect(
       }
     }),
 );
+
+it("supports Write-Lease Handoff from top-level parent to one direct same-project child and restores on settle", async () => {
+  const projects = { repo: binding };
+  // Default selectBinding keeps children read-only; explicit same-project handoff preserves write;
+  // cross-hub delegatedFrom children always stay read-only.
+  expect(selectBinding(projects, project, project, root, false)).toEqual({
+    ...binding,
+    access: "read-only",
+  });
+  expect(
+    selectBinding(projects, project, project, root, false, { allowChildWriteHandoff: true }),
+  ).toEqual(binding);
+  expect(
+    selectBinding(projects, project, project, root, false, {
+      delegated: true,
+      allowChildWriteHandoff: true,
+    }),
+  ).toEqual({ ...binding, access: "read-only" });
+
+  const routes = new RemoteRoutes();
+  const parentThread = ThreadId.make("thread-parent");
+  const child1 = ThreadId.make("thread-child-1");
+  const child2 = ThreadId.make("thread-child-2");
+  const grandchild = ThreadId.make("thread-grandchild");
+  const makeProxy = (pending = false) => {
+    let hasPending = pending;
+    return {
+      proxy: {
+        handle: async () => ({ ok: true }),
+        close: () => {},
+        hasPendingStopWork: () => hasPending,
+        stopJobs: async () => {
+          hasPending = false;
+          return { attempted: true, confirmed: true, stoppedJobIds: [] };
+        },
+      },
+      setPending: (next: boolean) => {
+        hasPending = next;
+      },
+    };
+  };
+
+  const parentProxy = makeProxy();
+  const releaseParent = routes.bind(parentThread, binding, parentProxy.proxy, RunId.make("run-p"), {
+    projectId: project,
+    cwd: root,
+  });
+  expect(routes.getWriterLockHolder(parentThread)).toBe(parentThread);
+  expect(routes.isWriteHandedOff(parentThread)).toBe(false);
+
+  // Direct child borrows the exclusive write lock while parent writes are suspended.
+  const child1Proxy = makeProxy();
+  const releaseChild1 = routes.bind(child1, binding, child1Proxy.proxy, RunId.make("run-c1"), {
+    projectId: project,
+    cwd: root,
+    parentThreadId: parentThread,
+  });
+  expect(routes.getWriterLockHolder(parentThread)).toBe(child1);
+  expect(routes.getWriterLockHolder(child1)).toBe(child1);
+  expect(routes.isWriteHandedOff(parentThread)).toBe(true);
+
+  // Concurrent second write child and grandchild handoffs are rejected fail-closed.
+  const child2Proxy = makeProxy();
+  expect(() =>
+    routes.bind(child2, binding, child2Proxy.proxy, RunId.make("run-c2"), {
+      projectId: project,
+      cwd: root,
+      parentThreadId: parentThread,
+    }),
+  ).toThrow("Remote workspace busy");
+  expect(() =>
+    routes.bind(grandchild, binding, makeProxy().proxy, RunId.make("run-gc"), {
+      projectId: project,
+      cwd: root,
+      parentThreadId: child1,
+    }),
+  ).toThrow("Remote workspace busy");
+
+  // Read-only children still run concurrently alongside an active write handoff.
+  const releaseReadOnlyChild = routes.bind(
+    child2,
+    { ...binding, access: "read-only" },
+    child2Proxy.proxy,
+    RunId.make("run-c2-ro"),
+    { projectId: project, cwd: root, parentThreadId: parentThread },
+  );
+  releaseReadOnlyChild();
+
+  // If child exits with unsettled work, parent remains suspended until stop confirms.
+  child1Proxy.setPending(true);
+  releaseChild1();
+  expect(routes.getWriterLockHolder(parentThread)).toBe(child1);
+  expect(routes.isWriteHandedOff(parentThread)).toBe(true);
+  const stopResult = await routes.prepareStop(child1);
+  expect(stopResult.confirmed).toBe(true);
+  expect(routes.getWriterLockHolder(parentThread)).toBe(parentThread);
+  expect(routes.isWriteHandedOff(parentThread)).toBe(false);
+
+  // If parent finishes before a handed-off child finishes, child retains the lock and frees it on exit.
+  const childAfterParent = makeProxy();
+  const releaseChildAfterParent = routes.bind(
+    child2,
+    binding,
+    childAfterParent.proxy,
+    RunId.make("run-c2-write"),
+    { projectId: project, cwd: root, parentThreadId: parentThread },
+  );
+  expect(routes.getWriterLockHolder(child2)).toBe(child2);
+  releaseParent();
+  expect(routes.getWriterLockHolder(child2)).toBe(child2);
+  releaseChildAfterParent();
+  expect(routes.getWriterLockHolder(child2)).toBeNull();
+});
