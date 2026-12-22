@@ -102,7 +102,42 @@ extension FfiProviderEntry {
 }
 
 extension ClientStore {
-    // MARK: - Generic RPC Bridge
+    // MARK: - Typed Core Execution Helper
+
+    func runTypedCore<T: Sendable>(
+        environmentId explicitEnvironmentId: String? = nil,
+        on expectedGeneration: UUID? = nil,
+        _ work: @escaping @Sendable (T3ClientCore, String) throws -> T
+    ) async throws -> T {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        guard let activeEnv = activeProfile?.environmentId else {
+            throw NSError(domain: "ZxczMac", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not connected to a server."])
+        }
+        let env: String
+        if let explicitEnvironmentId {
+            guard activeEnv == explicitEnvironmentId else {
+                throw CancellationError()
+            }
+            env = explicitEnvironmentId
+        } else {
+            env = activeEnv
+        }
+        let core = self.core
+        let result = try await Task.detached(priority: .userInitiated) {
+            try work(core, env)
+        }.value
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            throw CancellationError()
+        }
+        if let explicitEnvironmentId, activeProfile?.environmentId != explicitEnvironmentId {
+            throw CancellationError()
+        }
+        return result
+    }
+
+    // MARK: - Generic RPC Bridge (being replaced by typed core calls in #260)
 
     func callRpc(
         _ method: String,
@@ -152,16 +187,14 @@ extension ClientStore {
         guard !trimmedTitle.isEmpty, !trimmedRoot.isEmpty else {
             throw NSError(domain: "ZxczMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Project title and workspace path are required."])
         }
-        let projectId = "proj:\(UUID().uuidString.lowercased())"
-        let commandId = "cmd:\(UUID().uuidString.lowercased())"
-        _ = try await callRpc("projects.mutate", payload: [
-            "type": "project.create",
-            "commandId": commandId,
-            "projectId": projectId,
-            "title": trimmedTitle,
-            "workspaceRoot": trimmedRoot,
-            "createWorkspaceRootIfMissing": createIfMissing,
-        ])
+        try await runTypedCore { core, env in
+            try core.createProject(
+                environmentId: env,
+                title: trimmedTitle,
+                workspaceRoot: trimmedRoot,
+                createIfMissing: createIfMissing
+            )
+        }
     }
 
     func createNewProject(name: String) async throws {
@@ -169,19 +202,22 @@ extension ClientStore {
         guard !trimmed.isEmpty else {
             throw NSError(domain: "ZxczMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "Project name is required."])
         }
-        _ = try await callRpc("projects.createNew", payload: ["name": trimmed])
+        try await runTypedCore { core, env in
+            try core.createNewProject(environmentId: env, name: trimmed)
+        }
     }
 
     func updateProject(projectId: String, title: String? = nil, pinned: Bool? = nil, archived: Bool? = nil) async throws {
-        var payload: [String: Any] = [
-            "type": "project.update",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "projectId": projectId,
-        ]
-        if let title { payload["title"] = title.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if let pinned { payload["pinned"] = pinned }
-        if let archived { payload["archived"] = archived }
-        _ = try await callRpc("projects.mutate", payload: payload)
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await runTypedCore { core, env in
+            try core.updateProject(
+                environmentId: env,
+                projectId: projectId,
+                title: trimmedTitle,
+                pinned: pinned,
+                archived: archived
+            )
+        }
     }
 
     func deleteProject(
@@ -192,24 +228,15 @@ extension ClientStore {
         environmentId explicitEnvironmentId: String? = nil,
         on expectedGeneration: UUID? = nil
     ) async throws {
-        var payload: [String: Any] = [
-            "type": "project.delete",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "projectId": projectId,
-            "force": force,
-        ]
-        if let expectedThreadIds {
-            payload["expectedThreadIds"] = expectedThreadIds
+        try await runTypedCore(environmentId: explicitEnvironmentId, on: expectedGeneration) { core, env in
+            try core.deleteProject(
+                environmentId: env,
+                projectId: projectId,
+                force: force,
+                expectedThreadIds: expectedThreadIds,
+                snapshotSequence: snapshotSequence
+            )
         }
-        if let snapshotSequence {
-            payload["snapshotSequence"] = NSNumber(value: snapshotSequence)
-        }
-        _ = try await callRpc(
-            "projects.mutate",
-            payload: payload,
-            environmentId: explicitEnvironmentId,
-            on: expectedGeneration
-        )
     }
 
     func deleteProjectCompletely(
@@ -265,29 +292,22 @@ extension ClientStore {
     func snoozeThread(_ threadId: String, until date: Date) async throws {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        _ = try await callRpc("orchestration.dispatchCommand", payload: [
-            "type": "thread.snooze",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "threadId": threadId,
-            "snoozedUntil": iso.string(from: date),
-        ])
+        let untilIso = iso.string(from: date)
+        try await runTypedCore { core, env in
+            try core.setThreadSnooze(environmentId: env, threadId: threadId, snoozedUntilIso: untilIso)
+        }
     }
 
     func unsnoozeThread(_ threadId: String) async throws {
-        _ = try await callRpc("orchestration.dispatchCommand", payload: [
-            "type": "thread.unsnooze",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "threadId": threadId,
-            "reason": "user",
-        ])
+        try await runTypedCore { core, env in
+            try core.clearThreadSnooze(environmentId: env, threadId: threadId)
+        }
     }
 
     func markThreadUnread(_ threadId: String) async throws {
-        _ = try await callRpc("orchestration.dispatchCommand", payload: [
-            "type": "thread.mark-unread",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "threadId": threadId,
-        ])
+        try await runTypedCore { core, env in
+            try core.markThreadUnread(environmentId: env, threadId: threadId)
+        }
     }
 
     /// Instantly creates a new thread using server defaults (no modal dialog).
@@ -372,29 +392,22 @@ extension ClientStore {
         let seedPrompt = excerpt.isEmpty
             ? ""
             : "Continuing in a forked thread from \"\(sourceTitle)\":\n\n> \(excerpt.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
-        let trimmedRunId = runId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let sourcePoint: [String: Any] = trimmedRunId.isEmpty
-            ? ["type": "latest_stable"]
-            : ["type": "run", "runId": trimmedRunId]
+        let trimmedRunId = runId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRunId = (trimmedRunId?.isEmpty == false) ? trimmedRunId : nil
         let newThreadId = UUID().uuidString.lowercased()
         let generation = connectionGeneration
         Task {
             do {
-                _ = try await callRpc(
-                    "orchestration.dispatchCommand",
-                    payload: [
-                        "type": "thread.fork",
-                        "createdBy": "user",
-                        "creationSource": "web",
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "sourceThreadId": tid,
-                        "targetThreadId": newThreadId,
-                        "sourcePoint": sourcePoint,
-                        "title": "Fork: \(sourceTitle)",
-                    ],
-                    environmentId: targetEnv,
-                    on: generation
-                )
+                try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
+                    try core.forkThread(
+                        environmentId: env,
+                        sourceThreadId: tid,
+                        targetThreadId: newThreadId,
+                        title: "Fork: \(sourceTitle)",
+                        runId: effectiveRunId,
+                        sideChat: false
+                    )
+                }
                 guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
                 if !seedPrompt.isEmpty {
                     try? core.saveDraft(environmentId: targetEnv, threadId: newThreadId, text: seedPrompt)
@@ -635,18 +648,9 @@ extension ClientStore {
         environmentId: String? = nil,
         on generation: UUID? = nil
     ) async throws -> [String] {
-        let res = try await callRpc(
-            "projects.searchEntries",
-            payload: [
-                "cwd": cwd,
-                "query": query,
-                "limit": 15,
-            ],
-            environmentId: environmentId,
-            on: generation
-        )
-        guard let entries = res["entries"] as? [[String: Any]] else { return [] }
-        return entries.compactMap { $0["path"] as? String }
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.searchProjectEntries(environmentId: env, cwd: cwd, query: query, limit: 15)
+        }
     }
 
     func fetchLiveGitDiff(
@@ -792,28 +796,28 @@ extension ClientStore {
 
     func fetchGitRefs(
         cwd: String,
+        refKind: String? = nil,
         environmentId: String? = nil,
         on generation: UUID? = nil
     ) async -> [GitRefItem] {
         do {
-            let res = try await callRpc(
-                "vcs.listRefs",
-                payload: ["cwd": cwd],
-                environmentId: environmentId,
-                on: generation
-            )
-            guard let refs = res["refs"] as? [[String: Any]] else { return [] }
-            return refs.compactMap { item in
-                guard let name = item["name"] as? String else { return nil }
-                return GitRefItem(
-                    name: name,
-                    current: (item["current"] as? Bool) ?? false,
-                    isDefault: (item["isDefault"] as? Bool) ?? false,
-                    isRemote: (item["isRemote"] as? Bool) ?? false
-                )
-            }
+            return try await fetchGitRefsThrowing(cwd: cwd, refKind: refKind, environmentId: environmentId, on: generation)
         } catch {
             return []
+        }
+    }
+
+    func fetchGitRefsThrowing(
+        cwd: String,
+        refKind: String? = nil,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [GitRefItem] {
+        let refs = try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.listGitRefs(environmentId: env, cwd: cwd, refKind: refKind)
+        }
+        return refs.map {
+            GitRefItem(name: $0.name, current: $0.current, isDefault: $0.isDefault, isRemote: $0.isRemote)
         }
     }
 
@@ -823,15 +827,9 @@ extension ClientStore {
         environmentId: String? = nil,
         on generation: UUID? = nil
     ) async throws {
-        _ = try await callRpc(
-            "vcs.switchRef",
-            payload: [
-                "cwd": cwd,
-                "refName": refName,
-            ],
-            environmentId: environmentId,
-            on: generation
-        )
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.switchGitRef(environmentId: env, cwd: cwd, refName: refName)
+        }
     }
 
     func pullGit(
@@ -839,12 +837,9 @@ extension ClientStore {
         environmentId: String? = nil,
         on generation: UUID? = nil
     ) async throws {
-        _ = try await callRpc(
-            "vcs.pull",
-            payload: ["cwd": cwd],
-            environmentId: environmentId,
-            on: generation
-        )
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.pullGit(environmentId: env, cwd: cwd)
+        }
     }
 
     // MARK: - Server Environment TimeZone (matches Web `server.getConfig -> environment.timeZone`)
@@ -1016,40 +1011,28 @@ extension ClientStore {
         let generation = connectionGeneration
         Task {
             do {
-                _ = try await callRpc(
-                    "orchestration.dispatchCommand",
-                    payload: [
-                        "type": "thread.fork",
-                        "createdBy": "user",
-                        "creationSource": "web",
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "sourceThreadId": sourceThreadId,
-                        "targetThreadId": newThreadId,
-                        "sourcePoint": ["type": "latest_stable"],
-                        "title": "Side chat",
-                        "sideChat": true,
-                    ],
-                    environmentId: targetEnv,
-                    on: generation
-                )
+                try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
+                    try core.forkThread(
+                        environmentId: env,
+                        sourceThreadId: sourceThreadId,
+                        targetThreadId: newThreadId,
+                        title: "Side chat",
+                        runId: nil,
+                        sideChat: true
+                    )
+                }
                 guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
                 if !trimmedPrompt.isEmpty {
-                    _ = try await callRpc(
-                        "orchestration.dispatchCommand",
-                        payload: [
-                            "type": "message.dispatch",
-                            "createdBy": "user",
-                            "creationSource": "web",
-                            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                            "threadId": newThreadId,
-                            "messageId": "msg:\(UUID().uuidString.lowercased())",
-                            "text": trimmedPrompt,
-                            "attachments": [] as [[String: Any]],
-                            "dispatchMode": ["type": "start_immediately"],
-                        ],
-                        environmentId: targetEnv,
-                        on: generation
-                    )
+                    try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
+                        try core.dispatchCustomMessage(
+                            environmentId: env,
+                            threadId: newThreadId,
+                            text: trimmedPrompt,
+                            dispatchMode: "start_immediately",
+                            targetRunId: nil,
+                            freshContext: false
+                        )
+                    }
                     guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
                 }
                 showGridMonitor = false
@@ -1082,38 +1065,32 @@ extension ClientStore {
     ) {
         guard let targetEnv = activeProfile?.environmentId else { return }
         let generation = connectionGeneration
-        let dispatchMode: [String: Any]
+        let modeName: String
+        let targetRun: String?
         if let runId, !runId.isEmpty {
             if freshContext || queueIfActive {
-                dispatchMode = ["type": "queue_after_active"]
+                modeName = "queue_after_active"
+                targetRun = nil
             } else {
-                dispatchMode = ["type": "steer_active", "targetRunId": runId]
+                modeName = "steer_active"
+                targetRun = runId
             }
         } else {
-            dispatchMode = ["type": "start_immediately"]
-        }
-        var payload: [String: Any] = [
-            "type": "message.dispatch",
-            "createdBy": "user",
-            "creationSource": "web",
-            "commandId": "cmd:\(UUID().uuidString.lowercased())",
-            "threadId": threadId,
-            "messageId": "msg:\(UUID().uuidString.lowercased())",
-            "text": text,
-            "attachments": [] as [[String: Any]],
-            "dispatchMode": dispatchMode,
-        ]
-        if freshContext {
-            payload["freshContext"] = true
+            modeName = "start_immediately"
+            targetRun = nil
         }
         Task {
             do {
-                _ = try await callRpc(
-                    "orchestration.dispatchCommand",
-                    payload: payload,
-                    environmentId: targetEnv,
-                    on: generation
-                )
+                try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
+                    try core.dispatchCustomMessage(
+                        environmentId: env,
+                        threadId: threadId,
+                        text: text,
+                        dispatchMode: modeName,
+                        targetRunId: targetRun,
+                        freshContext: freshContext
+                    )
+                }
                 guard connectionGeneration == generation, activeProfile?.environmentId == targetEnv else { return }
                 onSuccess?()
             } catch {

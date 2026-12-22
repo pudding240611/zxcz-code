@@ -223,34 +223,22 @@ struct QuickSwitcherView: View {
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             do {
-                let res = try await store.callRpc("orchestration.searchThreads", payload: [
-                    "query": String(trimmed.prefix(200)),
-                    "limit": 20,
-                ])
-                guard !Task.isCancelled else { return }
-                let matches = res["matches"] as? [[String: Any]] ?? []
-                let extraThreads = res["threads"] as? [[String: Any]] ?? []
-                var extraTitles: [String: String] = [:]
-                for t in extraThreads {
-                    if let id = t["id"] as? String, let title = t["title"] as? String {
-                        extraTitles[id] = title
-                    }
+                let queryPrefix = String(trimmed.prefix(200))
+                let matches = try await store.runTypedCore { core, env in
+                    try core.searchThreads(environmentId: env, query: queryPrefix, limit: 20)
                 }
-                serverMatches = matches.compactMap { m in
-                    guard let tid = m["threadId"] as? String,
-                          let pid = m["projectId"] as? String else { return nil }
-                    let localRow = store.threadsById[tid]
-                    let title = localRow?.title ?? extraTitles[tid] ?? "Thread"
-                    let snippet = m["snippet"] as? String
-                    let source = m["source"] as? String
+                guard !Task.isCancelled else { return }
+                serverMatches = matches.map { m in
+                    let localRow = store.threadsById[m.threadId]
+                    let title = localRow?.title ?? m.title ?? "Thread"
                     return ThreadSearchMatchItem(
-                        threadId: tid,
-                        projectId: pid,
+                        threadId: m.threadId,
+                        projectId: m.projectId,
                         title: title,
-                        projectTitle: store.projectsById[pid]?.title ?? "",
+                        projectTitle: store.projectsById[m.projectId]?.title ?? "",
                         branch: localRow?.branch,
-                        snippet: snippet,
-                        source: source,
+                        snippet: m.snippet,
+                        source: m.source,
                         isLiveRun: localRow?.isLiveRun ?? false
                     )
                 }

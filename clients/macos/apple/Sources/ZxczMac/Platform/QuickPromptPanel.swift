@@ -264,31 +264,21 @@ private struct QuickPromptPanelView: View {
                 }
             }
             do {
-                let res = try await store.callRpc(
-                    "orchestration.launchThread",
-                    payload: [
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "creationSource": "web",
-                        "projectId": projectId,
-                        "title": String(trimmed.prefix(52)),
-                        "generateTitle": true,
-                        "modelSelection": [
-                            "provider": choice.driver,
-                            "instanceId": choice.instanceId,
-                            "model": choice.slug,
-                        ],
-                        "runtimeMode": runtimeMode,
-                        "interactionMode": "default",
-                        "workspaceStrategy": ["type": "root"],
-                        "initialMessage": [
-                            "messageId": "msg:\(UUID().uuidString.lowercased())",
-                            "text": trimmed,
-                            "attachments": [],
-                        ],
-                    ],
-                    environmentId: env,
-                    on: generation
-                )
+                let targetTitle = String(trimmed.prefix(52))
+                let newTid = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                    try core.launchThreadWithStrategy(
+                        environmentId: activeEnv,
+                        projectId: projectId,
+                        title: targetTitle,
+                        providerInstanceId: choice.instanceId,
+                        driver: choice.driver,
+                        model: choice.slug,
+                        runtimeMode: runtimeMode,
+                        interactionMode: "default",
+                        strategy: .root,
+                        initialMessage: trimmed
+                    )
+                }
                 guard isMounted,
                       isActivePresentation(submittedPresentationId),
                       presentationId == submittedPresentationId,
@@ -296,7 +286,7 @@ private struct QuickPromptPanelView: View {
                       store.activeProfile?.environmentId == env else {
                     return
                 }
-                if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
+                if let newTid {
                     store.showGridMonitor = false
                     store.mainDestination = .chat
                     _ = store.selectThread(newTid)

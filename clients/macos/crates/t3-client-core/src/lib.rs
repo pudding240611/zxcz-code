@@ -5,7 +5,13 @@ mod pairing;
 pub use pairing::{FfiPairedSession, PreparedPairing};
 pub mod phase2;
 mod thread_edit;
+mod typed_rpc;
 pub use thread_edit::FfiThreadEdit;
+pub use typed_rpc::{
+    FfiFilesystemBrowseResult, FfiFilesystemEntry, FfiGitRef, FfiLaunchWorkspaceStrategy,
+    FfiProjectContentMatch, FfiProjectEntry, FfiProjectFileRead, FfiThreadFamilyMember,
+    FfiThreadSearchMatch,
+};
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2285,6 +2291,25 @@ impl T3ClientCore {
             .as_ref()
             .map(|s| s.handle.clone())
             .ok_or(CoreError::NotConnected)
+    }
+
+    pub(crate) fn call_typed_rpc<I: t3_wire::serde::Serialize, O: t3_wire::serde::de::DeserializeOwned>(
+        &self,
+        environment_id: &str,
+        method: &str,
+        input: &I,
+    ) -> Result<O, CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let payload = serde_json::to_value(input).map_err(|e| CoreError::InvalidArgument {
+            message: e.to_string(),
+        })?;
+        let res = self.runtime.block_on(handle.call_rpc(method, payload))?;
+        serde_json::from_value(res).map_err(|e| CoreError::Sync {
+            message: format!("invalid {method} response: {e}"),
+        })
     }
 
     fn active_env_and_handle(&self) -> Result<(String, SupervisorHandle), CoreError> {

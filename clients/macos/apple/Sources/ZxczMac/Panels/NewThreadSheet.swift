@@ -230,12 +230,9 @@ struct NewThreadSheet: View {
                 }
             }
             do {
-                let res = try await store.callRpc(
-                    "vcs.listRefs",
-                    payload: [
-                        "cwd": cwd,
-                        "refKind": "all",
-                    ],
+                let parsed = try await store.fetchGitRefsThrowing(
+                    cwd: cwd,
+                    refKind: "all",
                     environmentId: requestedEnv,
                     on: requestedGeneration
                 )
@@ -245,16 +242,6 @@ struct NewThreadSheet: View {
                       store.connectionGeneration == requestedGeneration,
                       store.activeProfile?.environmentId == requestedEnv else {
                     return
-                }
-                let rawRefs = res["refs"] as? [[String: Any]] ?? []
-                let parsed: [GitRefItem] = rawRefs.compactMap { item in
-                    guard let name = item["name"] as? String else { return nil }
-                    return GitRefItem(
-                        name: name,
-                        current: (item["current"] as? Bool) ?? false,
-                        isDefault: (item["isDefault"] as? Bool) ?? false,
-                        isRemote: (item["isRemote"] as? Bool) ?? false
-                    )
                 }
                 availableRefs = parsed
                 baseRef = parsed.first(where: { $0.isDefault && !$0.isRemote })?.name
@@ -300,41 +287,36 @@ struct NewThreadSheet: View {
                         initialMessage: prompt.isEmpty ? nil : prompt
                     )
                 } else {
-                    var strategy: [String: Any]
+                    let strategy: FfiLaunchWorkspaceStrategy
                     if workspaceMode == .newWorktree {
-                        strategy = ["type": "worktree", "baseRef": baseRef]
                         let trimmedBranch = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmedBranch.isEmpty {
-                            strategy["branch"] = trimmedBranch
-                        }
+                        strategy = .worktree(baseRef: baseRef, branch: trimmedBranch.isEmpty ? nil : trimmedBranch)
                     } else {
-                        strategy = ["type": "existing_worktree", "worktreePath": existingWorktreePath]
+                        strategy = .existingWorktree(worktreePath: existingWorktreePath)
                     }
-                    var payload: [String: Any] = [
-                        "commandId": "cmd:\(UUID().uuidString.lowercased())",
-                        "creationSource": "web",
-                        "projectId": projectId,
-                        "title": "New thread",
-                        "generateTitle": true,
-                        "modelSelection": [
-                            "provider": provider.driver,
-                            "instanceId": provider.instanceId,
-                            "model": modelSlug,
-                        ],
-                        "runtimeMode": runtimeMode,
-                        "interactionMode": interactionMode,
-                        "workspaceStrategy": strategy,
-                    ]
-                    if !prompt.isEmpty {
-                        payload["initialMessage"] = [
-                            "messageId": "msg:\(UUID().uuidString.lowercased())",
-                            "text": prompt,
-                            "attachments": [],
-                        ]
+                    let targetProjectId = projectId
+                    let targetInstanceId = provider.instanceId
+                    let targetDriver = provider.driver
+                    let targetModel = modelSlug
+                    let targetRuntime = runtimeMode
+                    let targetInteraction = interactionMode
+                    let initialMsg = prompt.isEmpty ? nil : prompt
+                    let newTid = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
+                        try core.launchThreadWithStrategy(
+                            environmentId: activeEnv,
+                            projectId: targetProjectId,
+                            title: "New thread",
+                            providerInstanceId: targetInstanceId,
+                            driver: targetDriver,
+                            model: targetModel,
+                            runtimeMode: targetRuntime,
+                            interactionMode: targetInteraction,
+                            strategy: strategy,
+                            initialMessage: initialMsg
+                        )
                     }
-                    let res = try await store.callRpc("orchestration.launchThread", payload: payload, environmentId: env, on: generation)
                     guard !Task.isCancelled, generation == store.connectionGeneration, store.activeProfile?.environmentId == env else { return }
-                    if let newTid = (res["threadId"] as? String) ?? ((res["thread"] as? [String: Any])?["id"] as? String) {
+                    if let newTid {
                         store.mainDestination = .chat
                         _ = store.selectThread(newTid)
                     }
