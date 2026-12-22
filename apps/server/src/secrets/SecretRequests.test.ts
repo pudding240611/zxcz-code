@@ -102,7 +102,10 @@ const withService = <A, E>(
         ServerSecretStore.ServerSecretStore.of({
           ...(options.directory === undefined ? {} : { directory: options.directory }),
           get: (name) => Effect.yieldNow.pipe(Effect.as(Option.fromNullishOr(stored.get(name)))),
-          set: (name, value) => Effect.sync(() => void stored.set(name, value)),
+          set: (name, value) =>
+            Effect.sync(() => void stored.set(name, value)).pipe(
+              Effect.andThen(options.afterCreate ?? Effect.void),
+            ),
           create: (name, value) =>
             stored.has(name)
               ? Effect.fail(
@@ -828,4 +831,47 @@ it.effect("a pasted secret is refused without a secrets directory", () =>
       assert.equal(failed.reason, "store_failed");
     }),
   ),
+);
+
+it.effect("overwrites stale stored secret values on retry and removes them on decline", () =>
+  Effect.gen(function* () {
+    // Capture the exact stored entry produced for a secret request so we can seed it as a stale
+    // leftover on a still-pending card.
+    const staleEntries = yield* withService(({ service, stored }) =>
+      Effect.gen(function* () {
+        yield* service.answer({
+          threadId,
+          turnItemId,
+          answer: { type: "save", secret: "stale_value" },
+        });
+        assert.isTrue(valuesOf(stored).some((value) => value.includes("stale_value")));
+        return Array.from(stored.entries());
+      }),
+    );
+
+    yield* withService(({ service, stored }) =>
+      Effect.gen(function* () {
+        for (const [key, value] of staleEntries) stored.set(key, value);
+        yield* service.answer({
+          threadId,
+          turnItemId,
+          answer: { type: "save", secret: "fresh_value" },
+        });
+        const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+        assert.equal(yield* service.consume({ ref, projectId }), "fresh_value");
+      }),
+    );
+
+    yield* withService(({ service, stored }) =>
+      Effect.gen(function* () {
+        for (const [key, value] of staleEntries) stored.set(key, value);
+        yield* service.answer({
+          threadId,
+          turnItemId,
+          answer: { type: "decline" },
+        });
+        assert.deepEqual(valuesOf(stored), []);
+      }),
+    );
+  }),
 );

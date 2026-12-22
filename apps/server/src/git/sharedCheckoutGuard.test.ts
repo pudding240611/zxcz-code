@@ -1,10 +1,14 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import { assertCheckoutIdle, busyThreadsInCheckout } from "./sharedCheckoutGuard.ts";
 
@@ -64,18 +68,33 @@ describe("busyThreadsInCheckout", () => {
 
 describe("assertCheckoutIdle", () => {
   const guardLayer = (input: {
-    readonly repositoryRoot: string;
+    readonly repositoryRoot: string | ((cwd: string) => string | null);
+    readonly projects?: ReadonlyArray<{
+      readonly id: ProjectId;
+      readonly workspaceRoot: string;
+      readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
+    }>;
     readonly threads: ReadonlyArray<ReturnType<typeof thread>>;
     readonly failWorktreeLookup?: boolean;
   }) =>
     Layer.mergeAll(
+      NodeServices.layer,
+      Layer.mock(TaskFolders.TaskFolders)({
+        find: () => Effect.succeed(null),
+      }),
       Layer.mock(GitWorkflowService.GitWorkflowService)({
         repositoryRoot: (cwd) =>
-          Effect.succeed(cwd.startsWith("/repo/child") ? "/repo/child" : input.repositoryRoot),
+          Effect.succeed(
+            typeof input.repositoryRoot === "function"
+              ? input.repositoryRoot(cwd)
+              : cwd.startsWith("/repo/child")
+                ? "/repo/child"
+                : input.repositoryRoot,
+          ),
       }),
       Layer.mock(ProjectService.ProjectService)({
         snapshot: Effect.succeed({
-          projects: [
+          projects: input.projects ?? [
             { id: projectId, workspaceRoot: "/repo" },
             { id: nestedProjectId, workspaceRoot: "/repo/packages/app" },
             { id: childRepositoryProjectId, workspaceRoot: "/repo/child" },
@@ -152,6 +171,46 @@ describe("assertCheckoutIdle", () => {
         /^'(nested|archived) running' and '(nested|archived) running' are still working/,
       );
     }),
+  );
+
+  it.effect("refuses a switch while a thread works in a subfolder or symlink of the checkout", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-guard-sub-" }),
+      );
+      const repo = path.join(root, "repo");
+      const repoSub = path.join(repo, "apps", "web");
+      const nestedRepo = path.join(repo, "child");
+      const otherRepo = path.join(root, "other");
+      const aliasSub = path.join(root, "alias-sub");
+      for (const dir of [repoSub, path.join(nestedRepo, ".git"), path.join(otherRepo, ".git")]) {
+        yield* fs.makeDirectory(dir, { recursive: true });
+      }
+      yield* fs.symlink(repoSub, aliasSub);
+
+      const check = (worktreePath: string) =>
+        assertCheckoutIdle("GitWorkflowService.switchRef", repo).pipe(
+          Effect.match({ onFailure: (error) => error.detail, onSuccess: () => "allowed" }),
+          Effect.provide(
+            guardLayer({
+              repositoryRoot: (cwd) =>
+                cwd === nestedRepo || cwd === otherRepo
+                  ? cwd
+                  : cwd === repo || cwd === repoSub
+                    ? repo
+                    : null,
+              threads: [thread("running", { worktreePath })],
+            }),
+          ),
+        );
+
+      expect(yield* check(repoSub)).toContain("'running' is still working");
+      expect(yield* check(aliasSub)).toContain("'running' is still working");
+      expect(yield* check(nestedRepo)).toBe("allowed");
+      expect(yield* check(otherRepo)).toBe("allowed");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("allows a switch when no thread is working", () =>

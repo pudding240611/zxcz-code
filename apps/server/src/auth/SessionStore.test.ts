@@ -736,4 +736,36 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
       ).toBe("MalformedWebSocketTokenError");
     }).pipe(Effect.provide(layerSessionStore())),
   );
+
+  it.effect("verifyActive rejects missing, revoked, and expired sessions", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const active = yield* sessions.issue({
+        subject: "one-time-token",
+        scopes: ["orchestration:read"],
+        ttl: Duration.minutes(5),
+      });
+      const expiring = yield* sessions.issue({
+        subject: "one-time-token",
+        scopes: ["orchestration:read"],
+        ttl: Duration.minutes(1),
+      });
+
+      yield* sessions.verifyActive(active.sessionId);
+      yield* sessions.revoke(active.sessionId);
+      expect((yield* Effect.flip(sessions.verifyActive(active.sessionId)))._tag).toBe(
+        "SessionTokenRevokedError",
+      );
+
+      yield* TestClock.adjust(Duration.minutes(1));
+      expect((yield* Effect.flip(sessions.verifyActive(expiring.sessionId)))._tag).toBe(
+        "SessionTokenExpiredError",
+      );
+
+      expect(
+        (yield* Effect.flip(sessions.verifyActive("missing-session" as typeof active.sessionId)))
+          ._tag,
+      ).toBe("UnknownSessionTokenError");
+    }).pipe(Effect.provide(layerSessionStore())),
+  );
 });

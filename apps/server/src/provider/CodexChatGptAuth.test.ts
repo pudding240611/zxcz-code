@@ -2192,6 +2192,63 @@ it.effect(
           const revoked = yield* Effect.flip(Fiber.join(revokedFiber));
           assert.strictEqual(revoked.operation, "refresh");
           assert.isTrue(Option.isNone(yield* auth.read));
+
+          // 5. If another writer replaces the stored session while a refresh exchange is in flight,
+          // the guarded save fails with credential-lock instead of clobbering the newer session.
+          pauseRemove = false;
+          yield* seedNearExpiry(120_000);
+          const concurrentEntered = yield* Deferred.make<void>();
+          const concurrentRelease = yield* Deferred.make<void>();
+          let concurrentPause = true;
+          tokenResponse = () =>
+            Response.json({
+              access_token: "stale-refresh-access",
+              refresh_token: "stale-refresh-token",
+              expires_in: 3600,
+              token_type: "Bearer",
+              scope: "chatgpt.tokens.use.direct",
+            });
+          const concurrentHttp = HttpClient.make((request) =>
+            Effect.gen(function* () {
+              if (request.url.endsWith("openid-configuration")) {
+                return HttpClientResponse.fromWeb(request, discoveryResponse());
+              }
+              if (concurrentPause) {
+                concurrentPause = false;
+                yield* Deferred.succeed(concurrentEntered, undefined);
+                yield* Deferred.await(concurrentRelease);
+              }
+              return HttpClientResponse.fromWeb(request, tokenResponse());
+            }),
+          );
+          const guardedAuth = yield* makeCodexChatGptAuth({ instanceId }).pipe(
+            Effect.provideService(HttpClient.HttpClient, concurrentHttp),
+          );
+          const refreshFiber = yield* Effect.forkChild(guardedAuth.access);
+          yield* Deferred.await(concurrentEntered);
+          const now = yield* Clock.currentTimeMillis;
+          yield* store.set(
+            new TextEncoder().encode(
+              JSON.stringify({
+                clientId: "oaiapp_edge",
+                subject: "edge-user",
+                idToken: "edge-sign-in",
+                email: null,
+                accessToken: "newer-writer-access",
+                refreshToken: "newer-writer-refresh",
+                expiresAt: now + 3_600_000,
+                earliestRefreshAt: null,
+                scopes: ["chatgpt.tokens.use.direct"],
+              }),
+            ),
+          );
+          yield* Deferred.succeed(concurrentRelease, undefined);
+          const clobberBlocked = yield* Effect.flip(Fiber.join(refreshFiber));
+          assert.strictEqual(clobberBlocked.operation, "credential-lock");
+          assert.strictEqual(
+            Option.getOrThrow(yield* guardedAuth.read).accessToken,
+            "newer-writer-access",
+          );
         }).pipe(
           Effect.provide(slowRemoveSecrets),
           Effect.provideService(HttpClient.HttpClient, http),
