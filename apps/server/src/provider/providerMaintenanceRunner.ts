@@ -48,6 +48,9 @@ const UPDATE_PROGRESS_INTERVAL = Duration.seconds(1);
 const UPDATE_PROGRESS_MAX_LENGTH = 200;
 // An installer may write for minutes without a line ending; only its tail matters.
 const UPDATE_PARTIAL_LINE_MAX_LENGTH = 4_096;
+const UPDATE_DRAIN_TIMEOUT = Duration.seconds(5);
+const UPDATE_BUSY_MESSAGE =
+  "Active turns or a running server are using this provider. Finish or stop them, then try updating again.";
 
 export interface ProviderMaintenanceCommandResult {
   readonly stdout: string;
@@ -65,6 +68,7 @@ export interface ProviderMaintenanceRunnerShape {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
           readonly targetVersion?: string | undefined;
+          readonly dropIfBusy?: boolean | undefined;
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
 }
@@ -445,6 +449,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         ? defaultInstanceIdForDriver(provider)
         : (target.instanceId ?? defaultInstanceIdForDriver(provider));
     const targetVersion = typeof target === "string" ? undefined : target.targetVersion;
+    const dropIfBusy = typeof target === "string" ? false : target.dropIfBusy === true;
     const targetKey = `instance:${instanceId}`;
     const capabilities = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
       instanceId,
@@ -458,6 +463,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       });
     }
 
+    const previousUpdateState =
+      (yield* providerRegistry.getProviders).find(
+        (candidate) => candidate.instanceId === instanceId,
+      )?.updateState ?? null;
     const startedAtRef = yield* Ref.make<string | null>(null);
     const settled = yield* Ref.make(false);
     const setUpdateState = (state: ServerProviderUpdateState | null) =>
@@ -479,7 +488,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const runProviderUpdate = Effect.fn("ProviderMaintenanceRunner.runProviderUpdate")(
       function* () {
         // Uninterruptible, so a dropped request cannot leave settled set without the state.
-        const finish = (state: ServerProviderUpdateState) =>
+        const finish = (state: ServerProviderUpdateState | null) =>
           Ref.set(settled, true).pipe(
             Effect.andThen(setUpdateState(state)),
             Effect.map((providers) => ({ providers })),
@@ -602,13 +611,32 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               fresh.installPath,
             );
             yield* setRunningMessage("Waiting for running provider work to finish.");
-            const result = yield* installationGate.update(
+            const result = yield* installationGate.update<
+              ProviderMaintenanceCommandResult | null,
+              ProviderMaintenanceCommandError,
+              never
+            >(
               sharingInstances,
               setRunningMessage(`Running ${describeCommand(command)}`).pipe(
                 Effect.andThen(runMaintenanceCommand(provider, command, setRunningMessage)),
               ),
               ProviderInstallationGate.installingIdentity(fresh),
+              {
+                drainTimeout: UPDATE_DRAIN_TIMEOUT,
+                onTimeout: Effect.succeed(null),
+              },
             );
+            if (result === null) {
+              if (dropIfBusy) return yield* finish(previousUpdateState);
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt: yield* nowIso,
+                  message: UPDATE_BUSY_MESSAGE,
+                }),
+              );
+            }
             const finishedAt = yield* nowIso;
             if (result.exitCode !== 0) {
               yield* Effect.logWarning("Provider update command failed", {

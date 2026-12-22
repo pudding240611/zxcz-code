@@ -10,7 +10,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
-import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
@@ -357,6 +357,128 @@ describe("ConnectionDriver", () => {
 
         expect(lease.prepared).toBe(connection.prepared);
       }),
+    );
+  });
+
+  describe("nearby route grace after a farther direct route answers", () => {
+    const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
+    const bearerRoute = (connectionId: string, httpBaseUrl: string) => ({
+      target: new BearerConnectionTarget({ ...environment, connectionId }),
+      profile: Option.some(
+        new BearerConnectionProfile({
+          connectionId,
+          environmentId: environment.environmentId,
+          label: environment.label,
+          httpBaseUrl,
+          wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+        }),
+      ),
+    });
+    const lan = bearerRoute("bearer:lan", "http://192.168.1.60:3773");
+    const tailnet = bearerRoute("bearer:tailnet", "http://100.101.102.60:3773");
+
+    it.effect("does not hold back an answering Tailscale route behind a silent LAN route", () =>
+      Effect.gen(function* () {
+        const attempted: Array<string> = [];
+        const fiber = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target: lan.target,
+            profile: lan.profile,
+            enabled: true,
+            alternateRoutes: [tailnet],
+          },
+          (route) =>
+            route.target === lan.target
+              ? Effect.sleep("2500 millis").pipe(Effect.as<ConnectionDriver.RouteCheck>("silent"))
+              : Effect.sleep("100 millis").pipe(Effect.as<ConnectionDriver.RouteCheck>("answered")),
+          (route) => {
+            attempted.push(route.target === lan.target ? "lan" : "tailnet");
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+        ).pipe(Effect.scoped, Effect.forkChild);
+
+        yield* TestClock.adjust("190 millis");
+        expect(fiber.pollUnsafe()).toBeUndefined();
+
+        yield* TestClock.adjust("10 millis");
+        const exit = fiber.pollUnsafe();
+        expect(exit && Exit.isSuccess(exit) ? exit.value.prepared.target : undefined).toBe(
+          tailnet.target,
+        );
+        expect(attempted).toEqual(["tailnet"]);
+      }),
+    );
+
+    it.effect("still prefers a LAN route that answers within the grace window", () =>
+      Effect.gen(function* () {
+        const attempted: Array<string> = [];
+        const fiber = yield* ConnectionDriver.connectOverRoutes(
+          {
+            target: lan.target,
+            profile: lan.profile,
+            enabled: true,
+            alternateRoutes: [tailnet],
+          },
+          (route) =>
+            route.target === lan.target
+              ? Effect.sleep("160 millis").pipe(Effect.as<ConnectionDriver.RouteCheck>("answered"))
+              : Effect.sleep("100 millis").pipe(Effect.as<ConnectionDriver.RouteCheck>("answered")),
+          (route) => {
+            attempted.push(route.target === lan.target ? "lan" : "tailnet");
+            return Effect.succeed({
+              prepared: { target: route.target } as PreparedConnection,
+              session: {} as RpcSession.RpcSession,
+            });
+          },
+        ).pipe(Effect.scoped, Effect.forkChild);
+
+        yield* TestClock.adjust("160 millis");
+        const exit = fiber.pollUnsafe();
+        expect(exit && Exit.isSuccess(exit) ? exit.value.prepared.target : undefined).toBe(
+          lan.target,
+        );
+        expect(attempted).toEqual(["lan"]);
+      }),
+    );
+
+    it.effect(
+      "keeps the full head start for a LAN route when only an unchecked relay follows",
+      () =>
+        Effect.gen(function* () {
+          const relay = { target: new RelayConnectionTarget(environment), profile: Option.none() };
+          const attempted: Array<string> = [];
+          const fiber = yield* ConnectionDriver.connectOverRoutes(
+            {
+              target: lan.target,
+              profile: lan.profile,
+              enabled: true,
+              alternateRoutes: [relay],
+            },
+            (route) =>
+              route.target === lan.target
+                ? Effect.sleep("300 millis").pipe(
+                    Effect.as<ConnectionDriver.RouteCheck>("answered"),
+                  )
+                : Effect.succeed<ConnectionDriver.RouteCheck>("unchecked"),
+            (route) => {
+              attempted.push(route.target === lan.target ? "lan" : "relay");
+              return Effect.succeed({
+                prepared: { target: route.target } as PreparedConnection,
+                session: {} as RpcSession.RpcSession,
+              });
+            },
+          ).pipe(Effect.scoped, Effect.forkChild);
+
+          yield* TestClock.adjust("300 millis");
+          const exit = fiber.pollUnsafe();
+          expect(exit && Exit.isSuccess(exit) ? exit.value.prepared.target : undefined).toBe(
+            lan.target,
+          );
+          expect(attempted).toEqual(["lan"]);
+        }),
     );
   });
 });
