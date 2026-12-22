@@ -123,6 +123,45 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
     expect(resolveSubagentMetadata({ model: workflow!.model }).modelLabel).toBe("Not reported");
   });
 
+  it("labels a reported ID outside the catalog by its catalog selection", () => {
+    const provider = {
+      driver: ProviderDriverKind.make("antigravity"),
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini Neon",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thought_level",
+                label: "Thinking",
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    };
+    const { modelLabel, modelSlug } = resolveSubagentMetadata({
+      model: "gemini-4-neon-high",
+      modelSelection,
+      provider,
+    });
+    expect([modelLabel, modelSlug]).toEqual(["Neon", "gemini-4-neon"]);
+    expect(formatSubagentEffort({ modelSlug, modelSelection, provider })).toBe("High");
+    expect(resolveSubagentMetadata({ model: "gemini-4-neon-high", provider }).modelSlug).toBe(
+      "gemini-4-neon-high",
+    );
+  });
+
   it.each(["completed", "cancelled", "failed"] as const)(
     "settles unfinished members when the coordinator is %s",
     (status) => {

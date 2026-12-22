@@ -1432,18 +1432,21 @@ async function readParentInbox(profileRoot: string, rootSessionId: string) {
 
 type ParentInbox = Awaited<ReturnType<typeof readParentInbox>>;
 
-/** A reported child is at work again once the parent writes to it (e.g. `send_message`) after its report. */
+/**
+ * A reported child is at work again once its parent, or any agent above it, writes to it
+ * (e.g. `send_message`) after its report.
+ */
 function instructedSinceReport(
   reported: ReadonlyMap<string | undefined, number>,
   childId: string,
   childInbox: ReadonlyArray<ChildMessage>,
-  rootSessionId: string,
+  ancestorIds: ReadonlyArray<string>,
 ) {
   const lastReport = reported.get(childId);
   if (lastReport === undefined) return true;
   return childInbox.some(
     (message) =>
-      message.sender === rootSessionId &&
+      ancestorIds.includes(message.sender) &&
       messageTime(message, Number.NEGATIVE_INFINITY) > lastReport,
   );
 }
@@ -1456,10 +1459,12 @@ const MAX_DESCENDANT_DEPTH = 4;
  */
 async function hasDescendantAtWork(
   profileRoot: string,
-  parentId: string,
+  ancestorIds: ReadonlyArray<string>,
   depth = 0,
 ): Promise<boolean> {
   if (depth >= MAX_DESCENDANT_DEPTH) return false;
+  const parentId = ancestorIds.at(-1);
+  if (parentId === undefined) return false;
   const childIds = await listDetachedChildIds(profileRoot, parentId);
   if (childIds === undefined || childIds.length === 0) return false;
   let parent: ParentInbox | undefined;
@@ -1471,8 +1476,8 @@ async function hasDescendantAtWork(
     const childInbox = await readInbox(profileRoot, childId).catch(() => undefined);
     if (childInbox === undefined) continue;
     const working =
-      instructedSinceReport(parent.reported, childId, childInbox, parentId) ||
-      (await hasDescendantAtWork(profileRoot, childId, depth + 1));
+      instructedSinceReport(parent.reported, childId, childInbox, ancestorIds) ||
+      (await hasDescendantAtWork(profileRoot, [...ancestorIds, childId], depth + 1));
     if (working && !(await stoppedByNotice(profileRoot, childId, childInbox, parent.stoppedAt))) {
       return true;
     }
@@ -2018,8 +2023,10 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
               continue;
             }
             if (
-              !instructedSinceReport(reported, childId, childMessages, input.rootSessionId) &&
-              !(await hasDescendantAtWork(profileRoot, childId).catch(() => false))
+              !instructedSinceReport(reported, childId, childMessages, [input.rootSessionId]) &&
+              !(await hasDescendantAtWork(profileRoot, [input.rootSessionId, childId]).catch(
+                () => false,
+              ))
             ) {
               continue;
             }
@@ -2103,8 +2110,8 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
       const childInbox = await readInbox(profileRoot, childId).catch(() => undefined);
       if (childInbox === undefined) continue;
       if (
-        !instructedSinceReport(parent.reported, childId, childInbox, input.rootSessionId) &&
-        !(await hasDescendantAtWork(profileRoot, childId).catch(() => false))
+        !instructedSinceReport(parent.reported, childId, childInbox, [input.rootSessionId]) &&
+        !(await hasDescendantAtWork(profileRoot, [input.rootSessionId, childId]).catch(() => false))
       ) {
         continue;
       }
