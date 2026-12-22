@@ -2336,6 +2336,43 @@ layer("ProviderEventIngestorV2", (it) => {
       });
       assert.deepEqual(yield* ingest(modelSelection.instanceId, "plan"), []);
       assert.deepEqual(yield* ingest(ProviderInstanceId.make("other-instance"), "default"), []);
+
+      // A modelChange applies only when the thread still holds `from`, even without options.
+      const fallback = yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId: rootEvent.threadId,
+        event: {
+          type: "thread_model_selection.updated",
+          driver: CODEX_DRIVER,
+          threadId: rootEvent.threadId,
+          instanceId: modelSelection.instanceId,
+          modelChange: { from: "gpt-6.1-sol", to: "gpt-6.0-sol" },
+          changes: [],
+        },
+      });
+      assert.deepEqual(
+        fallback.map((stored) => stored.event.type),
+        ["thread.model-selection-updated"],
+      );
+      assert.equal(
+        (yield* projectionStore.getThread(rootEvent.threadId)).modelSelection?.model,
+        "gpt-6.0-sol",
+      );
+      const staleFallback = yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId: rootEvent.threadId,
+        event: {
+          type: "thread_model_selection.updated",
+          driver: CODEX_DRIVER,
+          threadId: rootEvent.threadId,
+          instanceId: modelSelection.instanceId,
+          modelChange: { from: "gpt-6.1-sol", to: "gpt-5.9-sol" },
+          changes: [],
+        },
+      });
+      assert.deepEqual(staleFallback, []);
     }),
   );
 

@@ -117,6 +117,52 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
     }).pipe(Effect.provide(forkRunnerLayer)),
   ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect("finds a subagent's launch call under the instance's own CLAUDE_CONFIG_DIR", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const configDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-subagent-config-",
+      });
+      const subagentsDir = path.join(
+        yield* writeClaudeSession(configDir),
+        FORK_SESSION_ID,
+        "subagents",
+      );
+      yield* fileSystem.makeDirectory(subagentsDir, { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(subagentsDir, "agent-a1.jsonl"),
+        JSON.stringify({
+          ...sessionEntry("bbbbbbbb-0000-4000-8000-000000000001", null, {
+            role: "user",
+            content: "launch brief",
+          }),
+          isSidechain: true,
+          agentId: "a1",
+        }),
+      );
+      // Current CLIs record the launch call only in this sidecar, not in the transcript.
+      yield* fileSystem.writeFileString(
+        path.join(subagentsDir, "agent-a1.meta.json"),
+        JSON.stringify({ agentType: "general-purpose", toolUseId: "toolu_launch" }),
+      );
+
+      const runner = yield* ClaudeAgentSdkQueryRunner;
+      const toolUseId = yield* runner.subagentLaunchToolUseId({
+        sessionId: FORK_SESSION_ID,
+        agentId: "a1",
+        dir: "/repo",
+        environment: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
+        threadId: ThreadId.make("thread-subagent-config-dir"),
+        providerSessionId: ProviderSessionId.make("session-subagent-config-dir"),
+      });
+
+      assert.equal(toolUseId, "toolu_launch");
+    }).pipe(Effect.provide(forkRunnerLayer)),
+  ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 it.effect("forked Claude sessions keep their compaction chain", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -425,6 +471,87 @@ it.effect.each([true, false])("only retries after confirmed process exit: %s", (
     if (Exit.isSuccess(result)) yield* result.value.close;
     assert.equal(querySpy.mock.calls.length, exits ? 2 : 1);
     assert.equal(disposed.mock.calls.length, 1);
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect("starts the next CLI of a session once the closed one has exited", () =>
+  Effect.gen(function* () {
+    const clis: Array<NodeEvents.EventEmitter & { pid: number | undefined }> = [];
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+      const { signal } = new AbortController();
+      options!.spawnClaudeCodeProcess!({ command: "claude", args: [], env: {}, signal });
+      const init = { type: "system", subtype: "init", session_id: "cleared" };
+      const answer = Promise.withResolvers<void>();
+      answer.promise.catch(() => {});
+      if (clis.length === 1) answer.reject(new Error("The first CLI rejects a Stop."));
+      return {
+        next: async () => ({ done: false, value: init }),
+        interrupt: () => answer.promise,
+        // The SDK rejects the interrupts that wait, and every later one.
+        close: () => answer.reject(new Error("Query closed before response received")),
+      } as unknown as ClaudeSdk.Query;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const { mcpServers: _mcpServers, ...options } = resumedMcpQueryInput.options;
+    const spawnClaudeCodeProcess = () => {
+      const pid: number | undefined = Number.MAX_SAFE_INTEGER;
+      const cli = Object.assign(new NodeEvents.EventEmitter(), { exitCode: null, pid });
+      clis.push(cli);
+      return cli as unknown as ClaudeSdk.SpawnedProcess;
+    };
+    const open = (resume: string) =>
+      runner.open({
+        ...resumedMcpQueryInput,
+        options: { ...options, resume, spawnClaudeCodeProcess },
+      });
+
+    const closed = yield* open(FORK_SESSION_ID);
+    // After `/clear` it writes the transcript of another session.
+    yield* closed.messages.pipe(Stream.take(1), Stream.runDrain);
+    // It goes on after a Stop that it rejects, so that Stop does not count.
+    yield* Effect.flip(closed.interrupt);
+    yield* closed.close;
+    const next = yield* Effect.forkChild(open("cleared"));
+    clis[0]!.emit("error", new Error("An aborted CLI still runs."));
+    yield* TestClock.adjust("9 seconds");
+    assert.lengthOf(clis, 1);
+    clis[0]!.emit("exit", 0, null);
+    const stopped = yield* Fiber.join(next);
+
+    // From here on no CLI answers or exits. After a forced Stop the next one starts at once,
+    // both while the Stop still waits and after a second Stop.
+    const stop = yield* Effect.forkChild(Effect.flip(stopped.interrupt), {
+      startImmediately: true,
+    });
+    yield* stopped.close;
+    yield* Fiber.join(stop);
+    yield* stopped.close;
+    const stoppedTwice = yield* open("cleared");
+    const firstStop = yield* stoppedTwice.interrupt.pipe(
+      Effect.timeoutOption("10 seconds"),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("10 seconds");
+    yield* Fiber.join(firstStop);
+    yield* stoppedTwice.close;
+    yield* Effect.flip(stoppedTwice.interrupt);
+    yield* stoppedTwice.close;
+    const hanging = yield* open("cleared");
+
+    yield* hanging.close;
+    const late = yield* Effect.forkChild(open("cleared"));
+    yield* TestClock.adjust("10 seconds");
+    yield* Fiber.join(late);
+    // One wait is enough, for example when the open is retried or it is closed again.
+    yield* hanging.close;
+    const failed = yield* open("cleared");
+
+    clis[5]!.pid = undefined;
+    clis[5]!.emit("error", new Error("A CLI that never started emits no exit."));
+    yield* failed.close;
+    yield* open("cleared");
+    assert.lengthOf(clis, 7);
   }).pipe(Effect.provide(realQueryRunner)),
 );
 
@@ -1115,17 +1242,23 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
   );
 
   // The CLI keeps running its turn after its pipes close, so a server that
-  // crashed would leave it working next to the session it resumes.
+  // crashed would leave it working next to the session it resumes. One that ignores
+  // TERM needs the KILL, which a `sleep` on a hung PATH entry used to hold off forever.
   it.effect("stops the CLI when the server that started it goes away", () =>
     Effect.gen(function* () {
-      const cli = fakeClaudeCli(['dir=$(dirname "$0")', 'sleep 600 > "$dir/alive"'].join("\n"));
+      const cli = fakeClaudeCli(
+        ["trap '' TERM", 'exec /bin/sleep 600 > "$(dirname "$0")/alive"'].join("\n"),
+      );
       const dir = NodePath.dirname(cli);
+      const shadowSleep = NodePath.join(dir, "bin", "sleep");
+      NodeFS.mkdirSync(NodePath.dirname(shadowSleep));
+      NodeFS.writeFileSync(shadowSleep, `#!/bin/sh\n: > '${dir}/shadow-slept'\n`, { mode: 0o755 });
       NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "alive")]);
       const child = spawnClaudeProcessGroup({
         command: cli,
         args: [],
         cwd: dir,
-        env: process.env,
+        env: { ...process.env, PATH: `${NodePath.dirname(shadowSleep)}:/usr/bin:/bin` },
         // @effect-diagnostics-next-line abortControllerInEffect:off - This crash fixture closes pipes itself; aborting on test teardown raises an unrelated process error.
         signal: new AbortController().signal,
       }) as NodeChildProcess.ChildProcess;
@@ -1146,6 +1279,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       // A dying server's descriptors close; the kernel would do this for it.
       for (const pipe of child.stdio) pipe?.destroy();
       yield* Effect.promise(() => turnStopped);
+      assert.isFalse(NodeFS.existsSync(NodePath.join(dir, "shadow-slept")));
     }),
   );
 
