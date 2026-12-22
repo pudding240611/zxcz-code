@@ -21,6 +21,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the shared login shell probe runs synchronously through execFileSync.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- fallback existence check when FileSystem is not in context.
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 
 function logPathHydrationWarning(message: string, error?: unknown): void {
@@ -277,10 +279,26 @@ export const expandHomePath = Effect.fn(function* (input: string) {
   return input;
 });
 
+const pathExists = (target: string) =>
+  Effect.flatMap(Effect.serviceOption(FileSystem.FileSystem), (fsOption) =>
+    Option.isSome(fsOption)
+      ? fsOption.value.exists(target).pipe(Effect.orElseSucceed(() => false))
+      : Effect.sync(() => NodeFS.existsSync(target)),
+  );
+
 export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
   const { join, resolve } = yield* Path.Path;
   if (!raw || raw.trim().length === 0) {
-    return join(yield* HostProcess.HomeDirectory, ".t3");
+    const home = yield* HostProcess.HomeDirectory;
+    const zxczDir = join(home, ".zxcz");
+    if (yield* pathExists(zxczDir)) {
+      return zxczDir;
+    }
+    const legacyDir = join(home, ".t3");
+    if (yield* pathExists(legacyDir)) {
+      return legacyDir;
+    }
+    return zxczDir;
   }
   return resolve(yield* expandHomePath(raw.trim()));
 });

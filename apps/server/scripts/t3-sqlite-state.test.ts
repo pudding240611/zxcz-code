@@ -90,4 +90,71 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
         assert.equal(aliasError._tag, "SqliteStateSharedHomeMutationError");
       }),
   );
+
+  it.effect("refuses mutating either ~/.zxcz or ~/.t3 by default", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-planb-" });
+      for (const dirName of [".zxcz", ".t3"]) {
+        const sharedDir = path.join(home, dirName);
+        yield* createFixtureDatabase(sharedDir);
+        const error = yield* runSqliteState({
+          operation: "exec",
+          baseDir: sharedDir,
+          sql: "DELETE FROM fixtures",
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+        assert.equal(error._tag, "SqliteStateSharedHomeMutationError");
+      }
+    }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "refuses mutating either ~/.zxcz or ~/.t3 through nested userdata/DB symlinks or hardlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-state-nested-" });
+        const home = path.join(root, "home");
+
+        for (const dirName of [".zxcz", ".t3"]) {
+          const sharedDir = path.join(home, dirName);
+          yield* createFixtureDatabase(sharedDir);
+          const liveUserdata = path.join(sharedDir, "userdata");
+          const liveDb = path.join(liveUserdata, "statev2.sqlite");
+
+          const userdataAliasBase = path.join(root, `userdata-alias-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(userdataAliasBase, { recursive: true });
+          yield* fs.symlink(liveUserdata, path.join(userdataAliasBase, "userdata"));
+
+          const dbSymlinkBase = path.join(root, `db-symlink-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(path.join(dbSymlinkBase, "userdata"), { recursive: true });
+          yield* fs.symlink(liveDb, path.join(dbSymlinkBase, "userdata", "statev2.sqlite"));
+
+          const dbHardlinkBase = path.join(root, `db-hardlink-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(path.join(dbHardlinkBase, "userdata"), { recursive: true });
+          yield* fs.link(liveDb, path.join(dbHardlinkBase, "userdata", "statev2.sqlite"));
+
+          for (const baseDir of [userdataAliasBase, dbSymlinkBase, dbHardlinkBase]) {
+            const error = yield* runSqliteState({
+              operation: "exec",
+              baseDir,
+              sql: "DELETE FROM fixtures",
+            }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+            assert.equal(error._tag, "SqliteStateSharedHomeMutationError", baseDir);
+          }
+
+          const check = yield* runSqliteState({
+            operation: "query",
+            baseDir: sharedDir,
+            sql: "SELECT id, label FROM fixtures",
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+          assert.equal(check.operation, "query");
+          if (check.operation === "query") {
+            assert.deepStrictEqual(check.rows, [{ id: 1, label: "existing" }]);
+          }
+        }
+      }),
+  );
 });

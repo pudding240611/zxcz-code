@@ -38,10 +38,24 @@ const within = (root: string, path: string, { strict = false } = {}) => {
   );
 };
 
+const SQLITE_SIDEKICK_SUFFIXES = ["", "-wal", "-shm"] as const;
+const LIVE_DATABASE_BASENAMES = ["statev2.sqlite", "state.sqlite"] as const;
+
+async function fileIdentity(path: string): Promise<string | null> {
+  try {
+    const info = await NodeFSP.stat(path);
+    return `${info.dev}:${info.ino}`;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export async function assertIsolatedTestDbPath(
   filename: string,
   options: {
     readonly fixtureRoot?: string;
+    readonly homeDir?: string;
     readonly liveUserdata?: string;
     readonly processTmpDir?: string;
   } = {},
@@ -50,24 +64,57 @@ export async function assertIsolatedTestDbPath(
   if (filename === "" || filename.startsWith("file:") || filename.split(/[\\/]/u).includes("..")) {
     throw new Error("Use a plain, normalized test database path.");
   }
-  const live = NodePath.resolve(
-    options.liveUserdata ?? NodePath.join(NodeOS.homedir(), ".t3", "userdata"),
-  );
-  const [resolved, liveResolved] = await Promise.all([
+  const homeDir = options.homeDir ?? NodeOS.homedir();
+  const liveCandidates =
+    options.liveUserdata !== undefined
+      ? [NodePath.resolve(options.liveUserdata)]
+      : [
+          NodePath.resolve(NodePath.join(homeDir, ".zxcz", "userdata")),
+          NodePath.resolve(NodePath.join(homeDir, ".t3", "userdata")),
+        ];
+  const [resolved, ...liveResolvedList] = await Promise.all([
     realLocation(NodePath.resolve(filename)),
-    realLocation(live),
+    ...liveCandidates.map((live) => realLocation(live)),
   ]);
-  if (within(live, resolved) || within(liveResolved, resolved)) {
-    const processTmpDir = options.processTmpDir ?? process.env.TMPDIR;
-    const resolvedTmpDir = processTmpDir
-      ? await realLocation(pathFrom(process.cwd(), processTmpDir))
-      : undefined;
-    if (
-      resolvedTmpDir === undefined ||
-      !within(NodePath.join(liveResolved, "antigravity-tmp"), resolvedTmpDir, { strict: true }) ||
-      !within(resolvedTmpDir, resolved, { strict: true })
-    ) {
-      throw new Error("Test database resolves inside live zxcz Code userdata.");
+  const processTmpDir = options.processTmpDir ?? process.env.TMPDIR;
+  let resolvedTmpDir: string | undefined;
+  let resolvedTmpDirLoaded = false;
+  for (let index = 0; index < liveCandidates.length; index += 1) {
+    const live = liveCandidates[index]!;
+    const liveResolved = liveResolvedList[index]!;
+    if (within(live, resolved) || within(liveResolved, resolved)) {
+      if (!resolvedTmpDirLoaded) {
+        resolvedTmpDir = processTmpDir
+          ? await realLocation(pathFrom(process.cwd(), processTmpDir))
+          : undefined;
+        resolvedTmpDirLoaded = true;
+      }
+      if (
+        resolvedTmpDir === undefined ||
+        !within(NodePath.join(liveResolved, "antigravity-tmp"), resolvedTmpDir, { strict: true }) ||
+        !within(resolvedTmpDir, resolved, { strict: true })
+      ) {
+        throw new Error("Test database resolves inside live zxcz Code userdata.");
+      }
+    }
+  }
+  const targetIdentities = new Set(
+    (
+      await Promise.all(
+        SQLITE_SIDEKICK_SUFFIXES.map((suffix) => fileIdentity(`${resolved}${suffix}`)),
+      )
+    ).filter((id): id is string => id !== null),
+  );
+  if (targetIdentities.size > 0) {
+    for (const liveResolved of liveResolvedList) {
+      for (const dbName of LIVE_DATABASE_BASENAMES) {
+        for (const suffix of SQLITE_SIDEKICK_SUFFIXES) {
+          const liveId = await fileIdentity(NodePath.join(liveResolved, `${dbName}${suffix}`));
+          if (liveId !== null && targetIdentities.has(liveId)) {
+            throw new Error("Test database resolves inside live zxcz Code userdata.");
+          }
+        }
+      }
     }
   }
   if (

@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -7,6 +8,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { dropResumableFamilies, runMigrateDevDb } from "./migrate-dev-db.ts";
 
 const withDatabase = <A, E, R>(
@@ -649,5 +651,103 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
       ).pipe(Effect.flip);
       assert.equal(error._tag, "MigrateDevDbSharedHomeError");
     }),
+  );
+
+  it.effect(
+    "resolves default sharedHome via Plan B and refuses rebuilding either ~/.zxcz or ~/.t3",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-planb-" });
+        const dest = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-planb-dest-" });
+
+        const freshError = yield* runMigrateDevDb({
+          baseDir: dest,
+          projects: 5,
+          threadsPerProject: 10,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+        assert.equal(freshError._tag, "MigrateDevDbSourceMissingError");
+        if (freshError._tag === "MigrateDevDbSourceMissingError") {
+          assert.equal(
+            freshError.sourcePath,
+            path.join(home, ".zxcz", "userdata", "statev2.sqlite"),
+          );
+        }
+
+        for (const dirName of [".t3", ".zxcz"]) {
+          const sharedDir = path.join(home, dirName);
+          const sharedSource = yield* createFixtureSource(sharedDir);
+          const refused = yield* runMigrateDevDb({
+            baseDir: sharedDir,
+            source: sharedSource,
+            projects: 5,
+            threadsPerProject: 10,
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+          assert.equal(refused._tag, "MigrateDevDbSharedHomeError");
+        }
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "refuses rebuilding either ~/.zxcz or ~/.t3 through nested userdata/DB symlinks or hardlinks",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-nested-" });
+        const home = path.join(root, "home");
+        const separateSourceDir = path.join(root, "separate-source");
+        const separateSource = yield* createFixtureSource(separateSourceDir);
+
+        for (const dirName of [".zxcz", ".t3"]) {
+          const sharedDir = path.join(home, dirName);
+          const liveDb = yield* createFixtureSource(sharedDir);
+          const liveUserdata = path.join(sharedDir, "userdata");
+
+          const userdataAliasBase = path.join(root, `userdata-alias-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(userdataAliasBase, { recursive: true });
+          yield* fs.symlink(liveUserdata, path.join(userdataAliasBase, "userdata"));
+
+          const dbSymlinkBase = path.join(root, `db-symlink-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(path.join(dbSymlinkBase, "userdata"), { recursive: true });
+          yield* fs.symlink(liveDb, path.join(dbSymlinkBase, "userdata", "statev2.sqlite"));
+
+          const dbHardlinkBase = path.join(root, `db-hardlink-${dirName.slice(1)}`);
+          yield* fs.makeDirectory(path.join(dbHardlinkBase, "userdata"), { recursive: true });
+          yield* fs.link(liveDb, path.join(dbHardlinkBase, "userdata", "statev2.sqlite"));
+
+          for (const baseDir of [userdataAliasBase, dbSymlinkBase, dbHardlinkBase]) {
+            const refused = yield* runMigrateDevDb({
+              baseDir,
+              source: separateSource,
+              projects: 5,
+              threadsPerProject: 10,
+            }).pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+            assert.equal(refused._tag, "MigrateDevDbSharedHomeError", baseDir);
+          }
+
+          const threadCount = yield* withDatabase(
+            liveDb,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const [row] = yield* sql<{ n: number }>`
+                SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads`;
+              return Number(row?.n ?? 0);
+            }),
+          );
+          assert.equal(threadCount, 10, `live ${dirName} database must remain untouched`);
+
+          // A linked worktree under ~/.zxcz/worktrees or ~/.t3/worktrees is an isolated dev home.
+          const worktreeBase = path.join(sharedDir, "worktrees", "repo", "wt", ".t3");
+          const seeded = yield* runMigrateDevDb({
+            baseDir: worktreeBase,
+            source: separateSource,
+            projects: 5,
+            threadsPerProject: 2,
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+          assert.equal(seeded.databasePath, path.join(worktreeBase, "userdata", "statev2.sqlite"));
+        }
+      }),
   );
 });

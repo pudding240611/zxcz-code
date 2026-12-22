@@ -257,6 +257,33 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           assert.equal(res.exitCode, 0, res.stderr);
           assert.isTrue(yield* fs.exists(path.join(homeDir, "runtime/versions", VERSION)));
         }
+
+        for (const { label, create, expectedDir } of [
+          { label: "fresh", create: [] as ReadonlyArray<string>, expectedDir: ".zxcz" },
+          { label: "legacy-only", create: [".t3"], expectedDir: ".t3" },
+          { label: "both", create: [".t3", ".zxcz"], expectedDir: ".zxcz" },
+        ]) {
+          const fakeHome = path.join(root, `planb-${label}`);
+          yield* fs.makeDirectory(fakeHome, { recursive: true });
+          for (const dir of create) {
+            yield* fs.makeDirectory(path.join(fakeHome, dir), { recursive: true });
+          }
+          const res = yield* run(process.execPath, [launcher, "--version"], {
+            cwd: root,
+            env: {
+              PATH: (yield* HostProcess.Environment).PATH,
+              HOME: fakeHome,
+              ZXCZ_RELEASE_BASE_URL: release.baseUrl,
+            },
+          });
+          assert.equal(res.exitCode, 0, res.stderr);
+          assert.isTrue(
+            yield* fs.exists(path.join(fakeHome, expectedDir, "runtime/versions", VERSION)),
+          );
+          if (expectedDir === ".t3") {
+            assert.isFalse(yield* fs.exists(path.join(fakeHome, ".zxcz")));
+          }
+        }
         const raceHome = path.join(root, "race-home");
         const launch = run(process.execPath, [launcher, "--version"], {
           cwd: root,

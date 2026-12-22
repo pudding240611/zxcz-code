@@ -63,13 +63,38 @@ describe("DesktopEnvironment", () => {
   it.effect("keeps implicit development state separate from production state", () =>
     Effect.gen(function* () {
       const development = yield* makeEnvironment(
-        {},
+        { pathExists: () => false },
         { VITE_DEV_SERVER_URL: "http://localhost:5173" },
       );
-      const production = yield* makeEnvironment();
+      const production = yield* makeEnvironment({ pathExists: () => false });
 
-      assert.equal(development.stateDir, "/Users/alice/.t3/dev");
-      assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
+      assert.equal(development.stateDir, "/Users/alice/.zxcz/dev");
+      assert.equal(production.stateDir, "/Users/alice/.zxcz/userdata");
+    }),
+  );
+
+  it.effect("resolves default baseDir with Plan B and honors explicit home overrides", () =>
+    Effect.gen(function* () {
+      const legacyOnly = yield* makeEnvironment({
+        pathExists: (candidate) => candidate === "/Users/alice/.t3",
+      });
+      const bothExist = yield* makeEnvironment({
+        pathExists: (candidate) =>
+          candidate === "/Users/alice/.t3" || candidate === "/Users/alice/.zxcz",
+      });
+      const explicitZxcz = yield* makeEnvironment(
+        { pathExists: (candidate) => candidate === "/Users/alice/.t3" },
+        { ZXCZ_HOME: "/custom/zxcz", T3CODE_HOME: "/custom/legacy" },
+      );
+      const explicitLegacy = yield* makeEnvironment(
+        { pathExists: (candidate) => candidate === "/Users/alice/.zxcz" },
+        { T3CODE_HOME: "/custom/legacy" },
+      );
+
+      assert.equal(legacyOnly.baseDir, "/Users/alice/.t3");
+      assert.equal(bothExist.baseDir, "/Users/alice/.zxcz");
+      assert.equal(explicitZxcz.baseDir, "/custom/zxcz");
+      assert.equal(explicitLegacy.baseDir, "/custom/legacy");
     }),
   );
 });

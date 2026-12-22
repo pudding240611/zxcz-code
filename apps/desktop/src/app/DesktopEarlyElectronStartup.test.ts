@@ -46,6 +46,31 @@ describe("DesktopEarlyElectronStartup", () => {
     ]);
   });
 
+  it("uses Plan B default home resolution when home env vars are unset", () => {
+    const readWith = (existing: ReadonlyArray<string>) => {
+      let seenPath: string | undefined;
+      const present = new Set(existing);
+      resolveEarlyLinuxPasswordStorePreference({
+        env: {},
+        homeDirectory: "/home/user",
+        joinPath,
+        pathExists: (candidate) => present.has(candidate),
+        readFileString: (path) => {
+          seenPath = path;
+          return "{}";
+        },
+      });
+      return seenPath;
+    };
+
+    assert.equal(readWith([]), "/home/user/.zxcz/userdata/desktop-settings.json");
+    assert.equal(readWith(["/home/user/.t3"]), "/home/user/.t3/userdata/desktop-settings.json");
+    assert.equal(
+      readWith(["/home/user/.t3", "/home/user/.zxcz"]),
+      "/home/user/.zxcz/userdata/desktop-settings.json",
+    );
+  });
+
   it("accepts JSONC in the early desktop settings file", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
       env: { T3CODE_HOME: "/home/user/.t3-test" },

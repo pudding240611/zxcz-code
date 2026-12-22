@@ -23,6 +23,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import {
+  DEFAULT_T3_HOME,
   checkPortAvailabilityOnHosts,
   createDevRunnerEnv,
   findFirstAvailableOffset,
@@ -678,7 +679,9 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
 
     it.effect("expands a home-relative T3 home the way the server does", () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const fakeHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-devrunner-home-" });
         const homeFor = (t3Home: string) =>
           createDevRunnerEnv({
             mode: "dev",
@@ -693,21 +696,112 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             port: undefined,
             devUrl: undefined,
           }).pipe(
-            Effect.provideService(HostProcess.HomeDirectory, "/home/dev"),
+            Effect.provideService(HostProcess.HomeDirectory, fakeHome),
             Effect.map((env) => env.T3CODE_HOME),
           );
 
-        assert.equal(yield* homeFor("~/t3-dev"), path.join("/home/dev", "t3-dev"));
-        assert.equal(yield* homeFor("~"), "/home/dev");
-        assert.equal(yield* homeFor("~\\t3-dev"), path.join("/home/dev", "t3-dev"));
-        assert.equal(yield* homeFor("  ~/t3-dev  "), path.join("/home/dev", "t3-dev"));
+        assert.equal(yield* homeFor("~/t3-dev"), path.join(fakeHome, "t3-dev"));
+        assert.equal(yield* homeFor("~"), fakeHome);
+        assert.equal(yield* homeFor("~\\t3-dev"), path.join(fakeHome, "t3-dev"));
+        assert.equal(yield* homeFor("  ~/t3-dev  "), path.join(fakeHome, "t3-dev"));
         assert.equal(yield* homeFor("~someone/t3-dev"), path.resolve("~someone/t3-dev"));
         assert.equal(yield* homeFor("relative/t3-dev"), path.resolve("relative/t3-dev"));
         assert.equal(yield* homeFor("/tmp/t3-dev"), path.resolve("/tmp/t3-dev"));
-        // An explicit ~/.t3 would put state in the live userdata; leaving it implicit selects ~/.t3/dev.
-        assert.equal(yield* homeFor("~/.t3"), undefined);
-        assert.equal(yield* homeFor("/home/dev/.t3/"), undefined);
+        // Fresh installs default to ~/.zxcz: leaving it implicit selects ~/.zxcz/dev, while an
+        // explicit ~/.t3 stays set so the child honors the override instead of auto-resolving ~/.zxcz.
+        assert.equal(yield* homeFor("~/.zxcz"), undefined);
+        assert.equal(yield* homeFor(`${path.join(fakeHome, ".zxcz")}${path.sep}`), undefined);
+        assert.equal(yield* homeFor("~/.t3"), path.join(fakeHome, ".t3"));
+        assert.equal(
+          yield* homeFor(`${path.join(fakeHome, ".t3")}${path.sep}`),
+          path.join(fakeHome, ".t3"),
+        );
       }),
+    );
+
+    it.effect("resolves DEFAULT_T3_HOME via Plan B", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-devrunner-planb-" });
+
+        const fresh = path.join(root, "fresh");
+        yield* fs.makeDirectory(fresh, { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, fresh)),
+          path.join(fresh, ".zxcz"),
+        );
+
+        const legacy = path.join(root, "legacy");
+        yield* fs.makeDirectory(path.join(legacy, ".t3"), { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, legacy)),
+          path.join(legacy, ".t3"),
+        );
+
+        const both = path.join(root, "both");
+        yield* fs.makeDirectory(path.join(both, ".t3"), { recursive: true });
+        yield* fs.makeDirectory(path.join(both, ".zxcz"), { recursive: true });
+        assert.equal(
+          yield* DEFAULT_T3_HOME.pipe(Effect.provideService(HostProcess.HomeDirectory, both)),
+          path.join(both, ".zxcz"),
+        );
+      }),
+    );
+
+    it.effect(
+      "preserves explicit --home-dir ~/.t3 when both ~/.t3 and ~/.zxcz exist while keeping implicit default safe",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-devrunner-explicit-live-" });
+
+          const both = path.join(root, "both");
+          yield* fs.makeDirectory(path.join(both, ".t3"), { recursive: true });
+          yield* fs.makeDirectory(path.join(both, ".zxcz"), { recursive: true });
+
+          const envFor = (homeDir: string, t3Home: string | undefined) =>
+            createDevRunnerEnv({
+              mode: "dev",
+              baseEnv: {},
+              serverOffset: 0,
+              webOffset: 0,
+              t3Home,
+              browser: undefined,
+              autoBootstrapProjectFromCwd: undefined,
+              logWebSocketEvents: undefined,
+              host: undefined,
+              port: undefined,
+              devUrl: undefined,
+            }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
+
+          // Both ~/.t3 and ~/.zxcz exist: Plan B defaults to ~/.zxcz, so explicit ~/.t3 must stay
+          // in the child env instead of being dropped to auto-resolve ~/.zxcz.
+          const explicitLegacy = yield* envFor(both, "~/.t3");
+          assert.equal(explicitLegacy.ZXCZ_HOME, path.join(both, ".t3"));
+          assert.equal(explicitLegacy.T3CODE_HOME, path.join(both, ".t3"));
+
+          const explicitLegacyAbs = yield* envFor(both, `${path.join(both, ".t3")}${path.sep}`);
+          assert.equal(explicitLegacyAbs.ZXCZ_HOME, path.join(both, ".t3"));
+          assert.equal(explicitLegacyAbs.T3CODE_HOME, path.join(both, ".t3"));
+
+          // Matching the implicit default (~/.zxcz) stays unset so dev state lands in ~/.zxcz/dev.
+          const implicitDefault = yield* envFor(both, "~/.zxcz");
+          assert.equal(implicitDefault.ZXCZ_HOME, undefined);
+          assert.equal(implicitDefault.T3CODE_HOME, undefined);
+
+          // Legacy-only home: ~/.t3 is the implicit default (unset -> ~/.t3/dev), while explicit
+          // ~/.zxcz differs from the auto-resolved default and must be preserved.
+          const legacyOnly = path.join(root, "legacy-only");
+          yield* fs.makeDirectory(path.join(legacyOnly, ".t3"), { recursive: true });
+          const legacyDefault = yield* envFor(legacyOnly, "~/.t3");
+          assert.equal(legacyDefault.ZXCZ_HOME, undefined);
+          assert.equal(legacyDefault.T3CODE_HOME, undefined);
+          const explicitZxcz = yield* envFor(legacyOnly, "~/.zxcz");
+          assert.equal(explicitZxcz.ZXCZ_HOME, path.join(legacyOnly, ".zxcz"));
+          assert.equal(explicitZxcz.T3CODE_HOME, path.join(legacyOnly, ".zxcz"));
+        }),
     );
 
     it.effect("rejects a specific non-loopback --host for browser dev modes", () => {
@@ -1080,7 +1174,22 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
 
           assert.deepStrictEqual(yield* spawnedArgs(false), []);
           const [seedArgs] = yield* spawnedArgs(undefined);
-          assert.includeMembers([...(seedArgs ?? [])], ["--base-dir", path.join(root, ".t3")]);
+          assert.includeMembers(
+            [...(seedArgs ?? [])],
+            [
+              "--base-dir",
+              path.join(root, ".t3"),
+              "--source",
+              path.join(home, ".t3", "userdata", "statev2.sqlite"),
+            ],
+          );
+
+          // When ~/.zxcz/userdata/statev2.sqlite also exists, prefer it over ~/.t3.
+          const zxczSource = path.join(home, ".zxcz", "userdata", "statev2.sqlite");
+          NodeFS.mkdirSync(path.dirname(zxczSource), { recursive: true });
+          NodeFS.writeFileSync(zxczSource, "");
+          const [zxczSeedArgs] = yield* spawnedArgs(undefined);
+          assert.includeMembers([...(zxczSeedArgs ?? [])], ["--source", zxczSource]);
 
           // Either database means the worktree already has data.
           for (const name of ["state.sqlite", "statev2.sqlite"]) {

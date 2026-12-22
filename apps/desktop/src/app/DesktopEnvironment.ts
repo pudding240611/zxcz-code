@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- DesktopEnvironment runs before Electron app readiness and checks home existence synchronously.
+import * as NodeFS from "node:fs";
 import type {
   DesktopAppBranding,
   DesktopAppStageLabel,
@@ -28,6 +30,7 @@ export interface MakeDesktopEnvironmentInput {
   readonly isPackaged: boolean;
   readonly resourcesPath: string;
   readonly runningUnderArm64Translation: boolean;
+  readonly pathExists?: (path: string) => boolean;
 }
 
 export class DesktopEnvironment extends Context.Service<
@@ -161,6 +164,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     homeDirectory,
     joinPath: path.join,
     t3Home: config.t3Home,
+    pathExists: input.pathExists ?? NodeFS.existsSync,
   });
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;

@@ -338,9 +338,32 @@ it("accepts isolated SQLite fixtures and rejects aliases into live userdata", as
     ).rejects.toThrow("inside live");
     await expect(assertIsolatedTestDbPath(liveUserdata, options)).rejects.toThrow("inside live");
     await expect(assertIsolatedTestDbPath(dangling, options)).rejects.toThrow("inside live");
+    const liveDbFile = NodePath.join(liveUserdata, "statev2.sqlite");
+    await NodeFSP.writeFile(liveDbFile, "");
+    const hardLink = NodePath.join(fixtureRoot, "hardlink.sqlite");
+    await NodeFSP.link(liveDbFile, hardLink);
+    await expect(assertIsolatedTestDbPath(hardLink, options)).rejects.toThrow("inside live");
     await expect(
       assertIsolatedTestDbPath(`${alias}/../userdata/statev2.sqlite`, options),
     ).rejects.toThrow("normalized");
+
+    // Default homeDir mode protects both ~/.zxcz/userdata and ~/.t3/userdata.
+    const zxczUserdata = NodePath.join(directory, ".zxcz", "userdata");
+    await NodeFSP.mkdir(zxczUserdata, { recursive: true });
+    const zxczAlias = NodePath.join(fixtureRoot, "zxcz-alias");
+    await NodeFSP.symlink(zxczUserdata, zxczAlias, "dir");
+    await expect(
+      assertIsolatedTestDbPath(NodePath.join(zxczAlias, "statev2.sqlite"), {
+        homeDir: directory,
+        fixtureRoot,
+      }),
+    ).rejects.toThrow("inside live");
+    await expect(
+      assertIsolatedTestDbPath(NodePath.join(alias, "statev2.sqlite"), {
+        homeDir: directory,
+        fixtureRoot,
+      }),
+    ).rejects.toThrow("inside live");
 
     const antigravityTmp = NodePath.join(liveUserdata, "antigravity-tmp");
     const processTmpDir = NodePath.join(antigravityTmp, "abc123", "run-1");
