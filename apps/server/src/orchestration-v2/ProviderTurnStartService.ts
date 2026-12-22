@@ -1166,6 +1166,11 @@ export const layer: Layer.Layer<
             {
               delegated: projection.thread.delegatedFrom != null,
               parentMissing: hasParent && parentThread === null,
+              allowChildWriteHandoff:
+                hasParent &&
+                parentThread !== null &&
+                parentThread.projectId === projectId &&
+                projection.thread.delegatedFrom == null,
             },
           ),
         catch: RemoteBinding.unavailable,
@@ -1703,6 +1708,7 @@ export const layer: Layer.Layer<
             lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
               projectId,
               cwd,
+              parentThreadId: lineage.parentThreadId ?? undefined,
             });
           },
           catch: (cause) => ({

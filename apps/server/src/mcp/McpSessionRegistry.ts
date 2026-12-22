@@ -157,7 +157,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         },
         client: undefined,
         capabilities: remoteWorkspace
-          ? new Set<McpInvocationContext.McpCapability>()
+          ? new Set<McpInvocationContext.McpCapability>(["orchestration"])
           : new Set<McpInvocationContext.McpCapability>([
               "orchestration",
               "worktree",

@@ -162,6 +162,20 @@ describe("Antigravity Auto", () => {
           request("Run mcp_workspace_delegate_task"),
           active,
         ),
+      ).toBe("allow");
+      expect(
+        antigravityPermissionDisposition(
+          remote,
+          request("Run mcp_workspace_environment_links"),
+          active,
+        ),
+      ).toBe("deny");
+      expect(
+        antigravityPermissionDisposition(
+          remote,
+          request("Run mcp_workspace_preview_status"),
+          active,
+        ),
       ).toBe("deny");
       expect(antigravityPermissionDisposition(remote, request("Shell"), active)).toBe("deny");
       for (const t3Call of [

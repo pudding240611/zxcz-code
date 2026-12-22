@@ -74,7 +74,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as TurnItemPositionStore from "../orchestration-v2/TurnItemPositionStore.ts";
 import { ThreadWorktreeRestore } from "./restoreMissingWorktree.ts";
 import { RemoteRoutes, type RemoteBinding } from "./RemoteBinding.ts";
-import { REMOTE_TOOL_NAMES } from "./RemotePolicy.ts";
+import { REMOTE_ALLOWED_TOOL_NAMES, remoteTool } from "./RemotePolicy.ts";
 import * as WorkspaceFolders from "./WorkspaceFolders.ts";
 
 const REMOTE_BINDING: RemoteBinding = {
@@ -880,9 +880,14 @@ effectIt.effect(
         allowedTools: ["Bash", "Read"],
       });
       expect(claudeMcp.allowedTools).toEqual(
-        REMOTE_TOOL_NAMES.map((tool) => `mcp__workspace__${tool}`),
+        REMOTE_ALLOWED_TOOL_NAMES.map((tool) => `mcp__workspace__${tool}`),
       );
+      expect(claudeMcp.allowedTools).toContain("mcp__workspace__delegate_task");
+      expect(claudeMcp.allowedTools).not.toContain("mcp__workspace__environment_links");
       expect(claudeMcp.allowedTools).not.toContain("Bash");
+      expect(remoteTool("delegate_task")).toBe(true);
+      expect(remoteTool("orchestrator_capabilities")).toBe(true);
+      expect(remoteTool("environment_links")).toBe(false);
 
       const claudeOpts = makeClaudeQueryOptions({
         remoteWorkspace: true,

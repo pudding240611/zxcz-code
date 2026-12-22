@@ -285,6 +285,15 @@ export const writesThreads = <P, A, E, R>(
             .getThreadShell(threadId)
             .pipe(Effect.mapError(unavailable));
           if (target !== null && target.deletedAt === null) {
+            if (
+              caller.scope.thread?.remoteWorkspace === true &&
+              (caller.caller === undefined || target.projectId !== caller.caller.projectId)
+            ) {
+              return yield* new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The thread is not available to this remote workspace thread.",
+              });
+            }
             yield* assertTargetWithinLimits(caller.limits, target);
             yield* assertSameLink(caller, target);
           }
@@ -538,6 +547,12 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
+        if (scope.thread?.remoteWorkspace === true) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Remote workspace threads cannot forward tool calls to linked environments.",
+          });
+        }
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params, target);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;

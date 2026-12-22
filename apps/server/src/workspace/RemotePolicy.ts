@@ -108,14 +108,32 @@ const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]
 const execute = new Set(["run_shell", "run_process"]);
 const jobControl = new Set(["observe_jobs", "stop_job"]);
 
-export const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [
-  ...read,
-  ...edit,
-  ...execute,
-  ...jobControl,
+const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [...read, ...edit, ...execute, ...jobControl];
+const REMOTE_ORCHESTRATION_TOOL_NAMES: ReadonlyArray<string> = [
+  "orchestrator_capabilities",
+  "delegate_task",
+  "task_status",
+  "task_cancel",
+  "background_wait",
+  "thread_read",
+  "thread_send",
+  "thread_wait",
+  "thread_interrupt",
 ];
+export const REMOTE_ORCHESTRATION_TOOL_SET: ReadonlySet<string> = new Set(
+  REMOTE_ORCHESTRATION_TOOL_NAMES,
+);
+export const REMOTE_ALLOWED_TOOL_NAMES: ReadonlyArray<string> = [
+  ...REMOTE_TOOL_NAMES,
+  ...REMOTE_ORCHESTRATION_TOOL_NAMES,
+];
+export const isRemoteWriteTool = (name: string) => edit.has(name) || execute.has(name);
 export const remoteTool = (name: string) =>
-  read.has(name) || edit.has(name) || execute.has(name) || jobControl.has(name);
+  read.has(name) ||
+  edit.has(name) ||
+  execute.has(name) ||
+  jobControl.has(name) ||
+  REMOTE_ORCHESTRATION_TOOL_SET.has(name);
 
 const JOB_ID_EXACT = /^wc_job_[A-Za-z0-9_-]+$/;
 const OBSERVE_JOBS_TOP_KEYS = new Set(["items", "tail_lines", "wait_secs", "wake_on"]);

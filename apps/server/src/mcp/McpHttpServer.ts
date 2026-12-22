@@ -107,6 +107,7 @@ import {
   RemoteRoutes,
   unavailable,
 } from "../workspace/RemoteBinding.ts";
+import { isRemoteWriteTool, REMOTE_ORCHESTRATION_TOOL_SET } from "../workspace/RemotePolicy.ts";
 import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
@@ -387,7 +388,13 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   { status: 403, headers: { "cache-control": "no-store" } },
 );
 
-const makeMcpAuthMiddleware = Effect.gen(function* () {
+interface McpServerRef {
+  current: McpServer.McpServer["Service"] | undefined;
+}
+
+const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
+  serverRef: McpServerRef,
+) {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -575,7 +582,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     return {
       ...admitted,
       ...(memoryToolVisible === undefined ? {} : { memoryToolVisible }),
-      linkedEnvironments,
+      linkedEnvironments: admitted.thread?.remoteWorkspace === true ? false : linkedEnvironments,
       agentFeedback,
       workflows,
       origin,
@@ -670,10 +677,157 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           { status: 400, headers: { "cache-control": "no-store" } },
         );
       }
+      const mcpServer = serverRef.current;
+      if (message.method === "tools/call") {
+        const callParams =
+          Predicate.isObject(message.params) && !Array.isArray(message.params)
+            ? (message.params as Record<string, unknown>)
+            : undefined;
+        const callName = typeof callParams?.name === "string" ? callParams.name : undefined;
+        if (
+          callName !== undefined &&
+          REMOTE_ORCHESTRATION_TOOL_SET.has(callName) &&
+          mcpServer !== undefined
+        ) {
+          const rawArgs = callParams?.arguments;
+          if (rawArgs !== undefined && (!Predicate.isObject(rawArgs) || Array.isArray(rawArgs))) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                jsonrpc: "2.0",
+                id,
+                error: { code: -32602, message: "Tool arguments must be a JSON object." },
+              },
+              { headers: { "cache-control": "no-store" } },
+            );
+          }
+          const statelessClient = McpSchema.McpServerClient.of({
+            clientId: 0,
+            clientCapabilities: {},
+            clientInfo: enabledWhenFallbackClient.clientInfo,
+            protocolVersion: enabledWhenFallbackClient.protocolVersion,
+            initializePayload: enabledWhenFallbackClient,
+            getClient: Effect.die("Stateless MCP requests do not expose a client RPC handle."),
+          });
+          const outcome = yield* mcpServer
+            .callTool({
+              name: callName,
+              arguments: (rawArgs as Record<string, unknown> | undefined) ?? {},
+            })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, statelessClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+              Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+              Effect.provideService(Toolkit.RecordToolArguments, false),
+              Effect.result,
+            );
+          if (outcome._tag === "Success") {
+            const callResult = outcome.success;
+            return HttpServerResponse.jsonUnsafe(
+              {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: callResult.content,
+                  ...(callResult.isError === undefined ? {} : { isError: callResult.isError }),
+                  ...(callResult.structuredContent === undefined
+                    ? {}
+                    : { structuredContent: callResult.structuredContent }),
+                },
+              },
+              { headers: { "cache-control": "no-store" } },
+            );
+          }
+          const failure = outcome.failure;
+          const code = isMcpInvalidParams(failure)
+            ? -32602
+            : isMcpInternalError(failure)
+              ? -32603
+              : -32000;
+          return HttpServerResponse.jsonUnsafe(
+            {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code,
+                message:
+                  failure instanceof Error
+                    ? failure.message
+                    : "Remote orchestration tool call failed.",
+              },
+            },
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+        if (
+          callName !== undefined &&
+          isRemoteWriteTool(callName) &&
+          registry.remoteRoutes instanceof RemoteRoutes &&
+          registry.remoteRoutes.isWriteHandedOff(admitted.thread!.threadId)
+        ) {
+          return HttpServerResponse.jsonUnsafe(
+            {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: "Remote workspace write access is currently handed off to a delegated child task; wait for the child to finish before editing or running commands.",
+                  },
+                ],
+              },
+            },
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+      }
       const result = yield* Effect.tryPromise({
         try: () => remote.handle(message),
         catch: unavailable,
       }).pipe(Effect.option);
+      if (message.method === "tools/list" && Option.isSome(result) && mcpServer !== undefined) {
+        const remotePayload =
+          Predicate.isObject(result.value) && !Array.isArray(result.value)
+            ? (result.value as Record<string, unknown>)
+            : {};
+        const remoteTools = Array.isArray(remotePayload.tools) ? remotePayload.tools : [];
+        const existingNames = new Set(
+          remoteTools
+            .map((tool) =>
+              Predicate.isObject(tool) && !Array.isArray(tool) && typeof tool.name === "string"
+                ? tool.name
+                : undefined,
+            )
+            .filter((name): name is string => name !== undefined),
+        );
+        const orchestrationTools = yield* Effect.sync(() =>
+          mcpServer.tools
+            .filter(
+              ({ tool, annotations }) =>
+                REMOTE_ORCHESTRATION_TOOL_SET.has(tool.name) &&
+                !existingNames.has(tool.name) &&
+                isToolRegistrationEnabled(annotations, enabledWhenFallbackClient),
+            )
+            .map(({ tool }) => ({
+              name: tool.name,
+              ...(tool.description === undefined ? {} : { description: tool.description }),
+              inputSchema: tool.inputSchema,
+              ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
+            })),
+        ).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+          Effect.provideService(PrivateMemoryThreads.PrivateThreadAudience, false),
+        );
+        return HttpServerResponse.jsonUnsafe(
+          {
+            jsonrpc: "2.0",
+            id,
+            result: { ...remotePayload, tools: [...remoteTools, ...orchestrationTools] },
+          },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
       return HttpServerResponse.jsonUnsafe(
         Option.isSome(result)
           ? { jsonrpc: "2.0", id, result: result.value }
@@ -704,11 +858,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ),
     );
   }) satisfies McpAuthMiddleware;
-}).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
+});
 
-const layerMcpAuthMiddleware = HttpRouter.middleware<{
-  provides: McpInvocationContext.McpInvocationContext;
-}>()(makeMcpAuthMiddleware).layer;
+const makeMcpAuthMiddlewareLayer = (serverRef: McpServerRef) =>
+  HttpRouter.middleware<{
+    provides: McpInvocationContext.McpInvocationContext;
+  }>()(makeMcpAuthMiddleware(serverRef)).layer;
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
@@ -1879,15 +2034,22 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
-  McpServer.layerHttp({
+export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) => {
+  const serverRef: McpServerRef = { current: undefined };
+  const captureServer = Layer.effectDiscard(
+    Effect.map(McpServer.McpServer, (server) => {
+      serverRef.current = server;
+    }),
+  );
+  return McpServer.layerHttp({
     name: "workspace",
     version: packageJson.version,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
-  }).pipe(Layer.provide(layerMcpAuthMiddleware));
+    registrations: Layer.mergeAll(registrations, captureServer),
+  }).pipe(Layer.provide(makeMcpAuthMiddlewareLayer(serverRef)));
+};
 
 /** Every tool the zxcz Code MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(

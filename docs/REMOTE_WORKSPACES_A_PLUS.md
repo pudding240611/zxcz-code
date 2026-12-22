@@ -18,17 +18,25 @@ The runner must independently enforce project scope and deny access outside its 
 1. **Remote Workspace Binding** pins a thread and its descendants to an authorized project
    and runner. The only local working directory is an empty, credential-free read-only
    placeholder. Reject secondary roots, local worktrees and unavailable targets. Never retry
-   on the hub. Children can only lose privileges. Admit one writer per workspace across
-   clients. For blind review provision a separate immutable snapshot at a fixed commit and
-   permit only reads. Reading a changing working tree cannot establish a blind review.
-2. **MCP Policy & Redaction Adapter** exposes only `workspace` and sends
-   `X-WebCodex-MCP-Surface: cli` and `X-WebCodex-MCP-Profile: direct`.
-   Bind every call server-side. Reject conflicting selectors before forwarding.
-   `X-WebCodex-MCP-Project` is a preference and grants no authority. Preserve exact
-   `read_revision` values and edit text. Restore only placeholders issued for that scope.
-   No additional branding or sensitive host information may reach the model. Isolate the
-   provider process too, with a restricted home, tools and network. Output filtering is
-   defense in depth. Reuse only focused redaction rules and fixtures from `a041539c32`.
+   on the hub. Admit one writer per workspace across clients. Cross-hub `delegatedFrom`
+   children remain read-only. Same-project local delegated children default to read-only in
+   `read-only`/`plan` modes (allowing concurrent read-only reviews), or may temporarily borrow
+   the parent's exclusive write lock via **Write-Lease Handoff** when delegated in
+   `full-access` mode (suspending parent writes until the child settles and atomically
+   returning the write lock on child exit). For blind review provision a separate immutable
+   snapshot at a fixed commit and permit only reads.
+2. **MCP Policy & Redaction Adapter** exposes the `workspace` remote tools plus an explicit
+   project-scoped orchestration allowlist (`orchestrator_capabilities`, `delegate_task`,
+   `task_status`, `task_cancel`, `background_wait`, `thread_read`, `thread_send`,
+   `thread_wait`, `thread_interrupt`), and sends `X-WebCodex-MCP-Surface: cli` and
+   `X-WebCodex-MCP-Profile: direct`. Host, worktree, browser, preview, scheduled-task,
+   cross-project, and linked-environment tools remain fail-closed. Bind every remote call
+   server-side. Reject conflicting selectors before forwarding. `X-WebCodex-MCP-Project` is a
+   preference and grants no authority. Preserve exact `read_revision` values and edit text.
+   Restore only placeholders issued for that scope. No additional branding or sensitive host
+   information may reach the model. Isolate the provider process too, with a restricted home,
+   tools and network. Output filtering is defense in depth. Reuse only focused redaction rules
+   and fixtures from `a041539c32`.
 3. **Remote Git Adapter** reads status, diffs and previews directly over MCP for the right-hand
    Diff panel. Selected-commit diffs fail closed on `webcodex v0.5.1` (whose `read_git_log`
    omits parent SHAs / first-parent semantics and whose `review_changes` cannot diff root
@@ -82,11 +90,13 @@ preserving all retired entries.
 Store a project-scoped bearer token in `workspace-<project-id>.token` in the server's
 secrets directory with mode 0600. Keep this file out of the provider sandbox. The endpoint
 is pinned to the pilot loopback address. Start a fresh thread with built-in MCP enabled.
-Only a top-level full-access thread outside plan mode on a `write` binding may edit or
-execute commands. Children—including cross-hub `delegatedFrom` children—receive read-only
-access, and local checkpoints/rollback are disabled for remote projects. Provision an
-immutable runner checkout before starting a blind review. In this phase the workbench writer
-lock covers one server process across active turns and any pending or unconfirmed background job stop. Keep other writers out at the execution layer.
+Only a top-level full-access thread outside plan mode on a `write` binding—or a single direct
+same-project full-access delegated child holding a temporary Write-Lease Handoff from that
+parent—may edit or execute commands. Cross-hub `delegatedFrom` children and `read-only`/`plan`
+children receive read-only access, and local checkpoints/rollback are disabled for remote
+projects. Provision an immutable runner checkout before starting a blind review. In this phase
+the workbench writer lock covers one server process across active turns and any pending or
+unconfirmed background job stop. Keep other writers out at the execution layer.
 Re-read source in a new turn before editing masked content.
 
 ### Application vs. OS deployment isolation
