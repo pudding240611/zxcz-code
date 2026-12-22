@@ -77,8 +77,14 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as ServerConfig from "../config.ts";
-import { applyProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import {
+  applyProviderInstanceEnvironment,
+  mergeProviderInstanceEnvironment,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  resolveCodexHomeLayout,
+  withCodexSqliteHome,
+} from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1901,11 +1907,29 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   if (instance.driver === "codex") {
     const config = decodeCodexSettings(instance.config ?? {});
     if (Option.isSome(config)) {
-      const layout = yield* resolveCodexHomeLayout(config.value).pipe(
-        Effect.provideService(Path.Path, input.path),
+      // The terminal overlays `resolved` on the host env; decide as the driver does, on both.
+      const effective = yield* mergeProviderInstanceEnvironment(
+        instance.driver,
+        instance.environment,
+        {
+          ...(yield* HostProcess.Environment),
+          ...input.env,
+        },
       );
+      const environmentHome = effective.CODEX_HOME?.trim();
+      const layout = yield* resolveCodexHomeLayout(
+        // Only a shadow needs the shared home; a direct terminal keeps an inherited CODEX_HOME as is.
+        !config.value.homePath.trim() && config.value.shadowHomePath.trim() && environmentHome
+          ? { ...config.value, homePath: environmentHome }
+          : config.value,
+      ).pipe(Effect.provideService(Path.Path, input.path));
+      const sqliteHome = withCodexSqliteHome(layout, effective).CODEX_SQLITE_HOME;
       if (layout.effectiveHomePath)
-        resolved = { ...resolved, CODEX_HOME: layout.effectiveHomePath };
+        resolved = {
+          ...resolved,
+          ...(sqliteHome !== effective.CODEX_SQLITE_HOME ? { CODEX_SQLITE_HOME: sqliteHome } : {}),
+          CODEX_HOME: layout.effectiveHomePath,
+        };
     }
   } else if (instance.driver === "claudeAgent") {
     const config = decodeClaudeSettings(instance.config ?? {});

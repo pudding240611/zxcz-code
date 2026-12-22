@@ -36,7 +36,10 @@ import {
   type ClaudeLedgerUsage,
   type ClaudeModelLedger,
 } from "../../provider/ClaudeTurnTokenUsage.ts";
-import { toMcpElicitationResponse } from "../../provider/CodexMcpElicitation.ts";
+import {
+  mcpElicitationOffersSessionApproval,
+  toMcpElicitationResponse,
+} from "../../provider/CodexMcpElicitation.ts";
 import {
   type CanUseTool,
   type ElicitationRequest,
@@ -5354,127 +5357,6 @@ export const awaitClaudeApprovalDecision = Effect.fn("awaitClaudeApprovalDecisio
   });
   return yield* Effect.raceFirst(Deferred.await(decision), cancellation);
 });
-
-// The Claude SDK drops the server's `_meta.persist`, so the schema is the only session signal it passes on.
-// Fail closed: require either a bare session-scope token or an explicit approving word with no negation.
-const CLAUDE_ELICITATION_SESSION_SCOPE_WORDS = new Set([
-  "current",
-  "during",
-  "entire",
-  "for",
-  "in",
-  "only",
-  "session",
-  "the",
-  "this",
-  "whole",
-]);
-
-const CLAUDE_ELICITATION_APPROVING_WORDS = new Set([
-  "accept",
-  "accepted",
-  "allow",
-  "allowed",
-  "approve",
-  "approved",
-  "enable",
-  "enabled",
-  "grant",
-  "granted",
-  "ok",
-  "permit",
-  "permitted",
-  "persist",
-  "remember",
-  "trust",
-  "trusted",
-  "unblock",
-  "unblocked",
-  "yes",
-]);
-
-const CLAUDE_ELICITATION_NEGATED_WORDS = new Set([
-  "ban",
-  "banned",
-  "block",
-  "blocked",
-  "cancel",
-  "canceled",
-  "cancelled",
-  "cannot",
-  "cant",
-  "decline",
-  "declined",
-  "deny",
-  "denied",
-  "disable",
-  "disabled",
-  "disallow",
-  "disallowed",
-  "dismiss",
-  "dismissed",
-  "dont",
-  "forbid",
-  "forbidden",
-  "never",
-  "no",
-  "not",
-  "prevent",
-  "prevented",
-  "prohibit",
-  "prohibited",
-  "refuse",
-  "refused",
-  "reject",
-  "rejected",
-  "revoke",
-  "revoked",
-  "skip",
-  "skipped",
-  "stop",
-  "wont",
-]);
-
-const ClaudeMcpElicitationFormField = Schema.Struct({
-  enum: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
-  oneOf: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Struct({ const: Schema.String })))),
-});
-const isClaudeMcpElicitationForm = Schema.is(
-  Schema.Struct({
-    properties: Schema.optionalKey(Schema.Record(Schema.String, ClaudeMcpElicitationFormField)),
-  }),
-);
-
-// Whole words only, camelCase split first, so "unblock" is not read as a denial.
-function isApprovingClaudeSessionChoice(value: string): boolean {
-  if (!value.toLowerCase().includes("session")) return false;
-  const words = value
-    .replace(/['’]/g, "")
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .toLowerCase()
-    .split(/[^a-z]+/)
-    .filter((word) => word.length > 0);
-  if (words.length === 0 || words.some((word) => CLAUDE_ELICITATION_NEGATED_WORDS.has(word))) {
-    return false;
-  }
-  return (
-    words.every((word) => CLAUDE_ELICITATION_SESSION_SCOPE_WORDS.has(word)) ||
-    words.some((word) => CLAUDE_ELICITATION_APPROVING_WORDS.has(word))
-  );
-}
-
-function claudeMcpElicitationOffersSessionApproval(payload: {
-  readonly mode: string;
-  readonly requestedSchema?: unknown;
-}): boolean {
-  if (payload.mode === "url" || !isClaudeMcpElicitationForm(payload.requestedSchema)) {
-    return false;
-  }
-  return Object.values(payload.requestedSchema.properties ?? {}).some((field) => {
-    const values = field.oneOf ? field.oneOf.map((option) => option.const) : (field.enum ?? []);
-    return values.some(isApprovingClaudeSessionChoice);
-  });
-}
 
 // MCP servers such as Computer Use ask on every call and expect the client to
 // remember a session grant, as Codex does. The CLI drops a reply's `_meta.persist`.
@@ -14585,7 +14467,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const grantKey = `${request.serverName}\u0000${request.message}`;
           const sessionGrantOffered =
             ownRequest === undefined &&
-            claudeMcpElicitationOffersSessionApproval({
+            mcpElicitationOffersSessionApproval({
               mode: request.mode ?? "form",
               requestedSchema: request.requestedSchema,
             });

@@ -3580,10 +3580,17 @@ it.effect(
         yield* Deferred.succeed(resumeBeforeStartTurn, undefined);
         yield* Fiber.join(drainFiber);
 
+        const olderTaskId = beforeDrain.subagents.find((t) => t.childThreadId === olderId)!.id;
+        const newerTaskId = beforeDrain.subagents.find((t) => t.childThreadId === newerId)!.id;
         const wakeTurn = started.find((turn) => turn.runId === pausedWakeRunId);
         assert.isDefined(wakeTurn);
         assert.notInclude(wakeTurn!.message.text, "RUNNING_OLDER");
-        assert.include(wakeTurn!.message.text, "RUNNING_NEWER");
+        assert.notInclude(wakeTurn!.message.text, "RUNNING_NEWER");
+        assert.notInclude(wakeTurn!.message.text, olderTaskId);
+        assert.include(
+          wakeTurn!.message.text,
+          `task_status ${JSON.stringify({ taskId: newerTaskId })}`,
+        );
         assert.isDefined(wakeTurn!.resolveLatestMessageText);
 
         // Persisted wake turn item (notification or user_message) must also be pruned so later
@@ -3974,10 +3981,14 @@ it.effect(
         yield* Deferred.succeed(releaseAdapter, undefined);
         yield* Fiber.join(drainB);
 
+        const olderTaskB = projBBefore.subagents.find((t) => t.childThreadId === olderB)!.id;
+        const newerTaskB = projBBefore.subagents.find((t) => t.childThreadId === newerB)!.id;
         const sentB = submittedPrompts.find((entry) => entry.runId === wakeB!.id);
         assert.isDefined(sentB);
         assert.notInclude(sentB!.text, "ADAPTER_OLDER");
-        assert.include(sentB!.text, "ADAPTER_NEWER");
+        assert.notInclude(sentB!.text, "ADAPTER_NEWER");
+        assert.notInclude(sentB!.text, olderTaskB);
+        assert.include(sentB!.text, `task_status ${JSON.stringify({ taskId: newerTaskB })}`);
       }).pipe(Effect.provide(layerLive));
     }).pipe(Effect.scoped),
 );
