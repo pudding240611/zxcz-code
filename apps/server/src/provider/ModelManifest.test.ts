@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { DEFAULT_MODEL_BY_PROVIDER, ProviderDriverKind } from "@t3tools/contracts";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -138,6 +138,66 @@ describe("resolveProviderCatalog", () => {
         ModelManifest.resolveProviderCatalog(invalid, ProviderDriverKind.make("synthetic")),
       );
     }
+  });
+
+  it("exposes current Codex and Claude 5.6 models while preserving fork orchestration metadata and grok compatibility", () => {
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const claude = ModelManifest.resolveProviderCatalog(
+      ModelManifest.BUNDLED_MODEL_MANIFEST,
+      claudeDriver,
+    );
+    const codex = ModelManifest.resolveProviderCatalog(
+      ModelManifest.BUNDLED_MODEL_MANIFEST,
+      codexDriver,
+    );
+
+    assert.strictEqual(DEFAULT_MODEL_BY_PROVIDER[claudeDriver], "claude-opus-5-6");
+    assert.strictEqual(claude?.defaultChatModel, "claude-opus-5-6");
+    assert.deepStrictEqual(ModelManifest.BUNDLED_MODEL_MANIFEST.currentModels.claudeAgent, [
+      "claude-fable-5-2",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
+    ]);
+
+    const opus56 = claude?.models.find((model) => model.slug === "claude-opus-5-6");
+    const sonnet56 = claude?.models.find((model) => model.slug === "claude-sonnet-5-6");
+    assert.include(opus56?.aliases ?? [], "opus");
+    assert.deepStrictEqual(opus56?.capabilities?.orchestrationRoles, [
+      "orchestrator",
+      "planner",
+      "coder",
+      "reviewer",
+    ]);
+    assert.strictEqual(opus56?.capabilities?.reasoningTier, "frontier");
+    assert.strictEqual(opus56?.capabilities?.costTier, "premium");
+    assert.include(sonnet56?.aliases ?? [], "sonnet");
+    assert.deepStrictEqual(sonnet56?.capabilities?.orchestrationRoles, ["coder", "reviewer"]);
+    assert.strictEqual(sonnet56?.capabilities?.reasoningTier, "deep");
+    assert.strictEqual(sonnet56?.capabilities?.costTier, "high");
+
+    assert.deepStrictEqual(ModelManifest.BUNDLED_MODEL_MANIFEST.currentModels.codex, [
+      "gpt-6.3-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
+      "gpt-6-luna",
+      "gpt-daybreak-blue-latest",
+      "gpt-daybreak-red-latest",
+    ]);
+    const codexBySlug = new Map(codex?.models.map((model) => [model.slug, model]) ?? []);
+    assert.strictEqual(codexBySlug.get("gpt-6.2-sol")?.status, "current");
+    assert.strictEqual(codexBySlug.get("gpt-6.2-sol")?.capabilities?.reasoningTier, "frontier");
+    assert.strictEqual(codexBySlug.get("gpt-6.1-terra")?.status, "current");
+    assert.strictEqual(codexBySlug.get("gpt-6.1-terra")?.capabilities?.reasoningTier, "deep");
+    assert.strictEqual(codexBySlug.get("gpt-6-luna")?.capabilities?.reasoningTier, "fast");
+    assert.strictEqual(codexBySlug.get("gpt-6.2-astra")?.status, "legacy");
+    assert.strictEqual(codexBySlug.get("gpt-6.1-sol")?.status, "legacy");
+    assert.strictEqual(codexBySlug.get("gpt-6-astra")?.status, "legacy");
+
+    assert.isDefined(
+      ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility?.find((entry) => entry.driver === "grok"),
+    );
   });
 });
 
