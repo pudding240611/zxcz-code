@@ -79,11 +79,13 @@ function sharingCode(value: unknown) {
   return isManagedCode(code) ? code : undefined;
 }
 
-/** A rejected audio input can leave the native history unable to accept the next turn. */
+/** Codex keeps a rejected audio input in its native thread, so every later turn there fails too. */
 export function isCodexRejectedAudioInput(failure: { code: string | null; message: string }) {
   return (
-    failure.code === "badRequest" &&
-    /^The audio input is too long(?:\.|$)/.test(failure.message.trim())
+    (failure.code === "badRequest" &&
+      /^The audio input is too long(?:\.|$)/.test(failure.message.trim())) ||
+    // Codex reports an oversized audio data URL with code "other".
+    failure.message.includes(".audio_url': string too long")
   );
 }
 
