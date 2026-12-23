@@ -5460,9 +5460,7 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
     const send = (update: EffectAcpSchema.SessionUpdate) =>
       sessionUpdate === undefined
         ? Effect.die("the adapter must handle session updates")
-        : sessionUpdate(
-            normalizeAntigravitySessionUpdate({ sessionId: "mock-session-1", update }),
-          );
+        : sessionUpdate(normalizeAntigravitySessionUpdate({ sessionId: "mock-session-1", update }));
     const instanceId = ProviderInstanceId.make(`antigravity-remote-deny-${input.name}`);
     const threadId = ThreadId.make(`thread-antigravity-remote-deny-${input.name}`);
     const providerSessionId = ProviderSessionId.make(
@@ -5475,6 +5473,7 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
       providerInstanceId: instanceId,
       endpoint: "http://127.0.0.1:3773/mcp",
       authorizationHeader: "Bearer remote-deny-token",
+      browserToolsAvailable: false,
     });
     const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-remote-deny-" });
     const adapter = yield* makeAntigravityAdapterV2({
@@ -5489,10 +5488,7 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
             command: process.execPath,
             args: [mockAgentPath],
             cwd: runtimeInput.cwd,
-            env: {
-              T3_ACP_ANTIGRAVITY: "1",
-              T3_ACP_AGENT_VERSION: "1.5.22",
-            },
+            env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_AGENT_VERSION: "1.5.22" },
           },
         }).pipe(
           Effect.provideService(SecureRandom.SecureRandom, crypto),
@@ -5548,10 +5544,7 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
                       { optionId: "deny", name: "Deny", kind: "reject_once" },
                     ],
                   },
-                  {
-                    requestId: `remote-deny-${attempt}`,
-                    method: "session/request_permission",
-                  },
+                  { requestId: `remote-deny-${attempt}`, method: "session/request_permission" },
                 );
                 permissionResponses.push(response);
                 yield* send({
@@ -5575,7 +5568,7 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
       cwd: workspace,
       remoteWorkspace: true,
     });
-    const modelSelection = { instanceId, model: "gemini-4-neon" } as const;
+    const modelSelection = { instanceId, model: "gemini-test-low" } as const;
     const session = yield* adapter.openSession({
       threadId,
       providerSessionId,
@@ -5643,46 +5636,42 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
     return { configuredAppend, prompts, permissionResponses, seen };
   });
 
-  it.effect(
-    "injects remote workspace instructions and steers recovery when a denied local tool aborts the turn",
-    () =>
-      Effect.gen(function* () {
-        const result = yield* runRemoteDenialScenario({ name: "recover", recoverOnAttempt: 2 });
-        assert.include(result.configuredAppend ?? "", "remote workspace");
-        assert.include(result.configuredAppend ?? "", "workspace");
-        assert.notInclude(result.configuredAppend ?? "", "<pull_request_linking>");
-        assert.deepEqual(result.permissionResponses, [
-          { outcome: { outcome: "selected", optionId: "deny" } },
-        ]);
-        assert.lengthOf(result.prompts, 2);
-        assert.include(result.prompts[1] ?? "", "Ran command");
-        assert.include(result.prompts[1] ?? "", "workspace");
-        const terminal = result.seen.findLast((event) => event.type === "turn.terminal");
-        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
-        assert.isTrue(
-          result.seen.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "assistant_message" &&
-              event.turnItem.text.includes("Recovered via workspace MCP."),
-          ),
-        );
-      }).pipe(Effect.provide(layerSession)),
+  it.effect("steers recovery when a remote local-tool denial aborts the turn", () =>
+    Effect.gen(function* () {
+      const result = yield* runRemoteDenialScenario({ name: "recover", recoverOnAttempt: 2 });
+      assert.include(result.configuredAppend ?? "", "remote workspace");
+      assert.include(result.configuredAppend ?? "", "workspace");
+      assert.notInclude(result.configuredAppend ?? "", "<pull_request_linking>");
+      assert.deepEqual(result.permissionResponses, [
+        { outcome: { outcome: "selected", optionId: "deny" } },
+      ]);
+      assert.lengthOf(result.prompts, 2);
+      assert.include(result.prompts[1] ?? "", "Ran command");
+      assert.include(result.prompts[1] ?? "", "workspace");
+      const terminal = result.seen.findLast((event) => event.type === "turn.terminal");
+      assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+      assert.isTrue(
+        result.seen.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.text.includes("Recovered via workspace MCP."),
+        ),
+      );
+    }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect(
-    "fails with remote_tool_denied instead of silently completing when recovery attempts exhaust",
-    () =>
-      Effect.gen(function* () {
-        const result = yield* runRemoteDenialScenario({ name: "exhaust" });
-        assert.lengthOf(result.prompts, 3);
-        assert.lengthOf(result.permissionResponses, 3);
-        const terminal = result.seen.findLast((event) => event.type === "turn.terminal");
-        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "failed");
-        assert.equal(
-          terminal?.type === "turn.terminal" ? terminal.failure?.code : undefined,
-          "remote_tool_denied",
-        );
-      }).pipe(Effect.provide(layerSession)),
+  it.effect("fails with remote_tool_denied when remote denial recovery exhausts", () =>
+    Effect.gen(function* () {
+      const result = yield* runRemoteDenialScenario({ name: "exhaust" });
+      assert.lengthOf(result.prompts, 3);
+      assert.lengthOf(result.permissionResponses, 3);
+      const terminal = result.seen.findLast((event) => event.type === "turn.terminal");
+      assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "failed");
+      assert.equal(
+        terminal?.type === "turn.terminal" ? terminal.failure?.code : undefined,
+        "remote_tool_denied",
+      );
+    }).pipe(Effect.provide(layerSession)),
   );
 });
