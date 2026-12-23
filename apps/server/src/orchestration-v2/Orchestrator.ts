@@ -1947,14 +1947,54 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const isRemoteThread = Effect.fnUntraced(function* (
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">,
+  ) {
+    const project = Option.getOrUndefined(
+      yield* projects.get(thread.projectId).pipe(Effect.option),
+    );
+    const bindings = Option.isSome(serverConfig)
+      ? yield* RemoteBinding.loadBindings().pipe(
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.orElseSucceed(() => ({}) as Readonly<Record<string, unknown>>),
+        )
+      : ({} as Readonly<Record<string, unknown>>);
+    return RemoteBinding.isRemoteProjectOrPlaceholder(
+      bindings,
+      thread.projectId,
+      project?.workspaceRoot,
+      thread.worktreePath,
+    );
+  });
+
+  const reusableProviderSessionId = (
+    candidate: ProviderSessionId | null | undefined,
+    providerInstanceId: ProviderInstanceId,
+    remoteWorkspace: boolean,
+  ): ProviderSessionId | undefined => {
+    if (candidate == null) return undefined;
+    // Remote threads must never reuse a native shared provider session process.
+    if (
+      remoteWorkspace &&
+      candidate === idAllocator.derive.providerSession({ providerInstanceId })
+    ) {
+      return undefined;
+    }
+    return candidate;
+  };
+
   const providerSessionIdFor = (input: {
     readonly adapter: ProviderAdapter.ProviderAdapterV2["Service"];
     readonly providerInstanceId: ProviderInstanceId;
     readonly threadId: ThreadId;
+    readonly remoteWorkspace?: boolean;
   }) =>
     input.adapter.getCapabilities().pipe(
       Effect.flatMap((capabilities) =>
-        capabilities.sessions.supportsMultipleProviderThreadsPerSession
+        capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+        input.remoteWorkspace !== true
           ? Effect.succeed(
               idAllocator.derive.providerSession({
                 providerInstanceId: input.providerInstanceId,
@@ -3344,18 +3384,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             createdAt: now,
           })
           .pipe(mapQueuedStartError));
+      const queuedRemoteWorkspace = yield* isRemoteThread(projection.thread);
       const providerSessionId =
         (!canResumeAcrossInstances &&
-        queuedProviderThread.providerSessionId !== null &&
-        !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
-          ? queuedProviderThread.providerSessionId
-          : null) ??
+        !switchPlan?.releaseProviderSessionIds.includes(
+          queuedProviderThread.providerSessionId ?? ("" as ProviderSessionId),
+        )
+          ? reusableProviderSessionId(
+              queuedProviderThread.providerSessionId,
+              queuedRun.providerInstanceId,
+              queuedRemoteWorkspace,
+            )
+          : undefined) ??
         (yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
           Effect.flatMap((adapter) =>
             providerSessionIdFor({
               adapter,
               providerInstanceId: queuedRun.providerInstanceId,
               threadId,
+              remoteWorkspace: queuedRemoteWorkspace,
             }),
           ),
           Effect.mapError(
@@ -7701,13 +7748,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
         yield* readProviderThreadsRetiredByCompaction(input.projection),
       ).find((candidate) => candidate.id !== providerThread.id);
+      const targetRemoteWorkspace = yield* isRemoteThread(input.projection.thread);
       const targetProviderSessionId =
-        existingTargetProviderThread?.providerSessionId ??
+        reusableProviderSessionId(
+          existingTargetProviderThread?.providerSessionId,
+          input.modelSelection.instanceId,
+          targetRemoteWorkspace,
+        ) ??
         (yield* mapDispatchError(input.command)(
           providerSessionIdFor({
             adapter: targetAdapter,
             providerInstanceId: input.modelSelection.instanceId,
             threadId: input.command.threadId,
+            remoteWorkspace: targetRemoteWorkspace,
           }),
         ));
       const targetProviderThreadBase: OrchestrationV2ProviderThread =
@@ -9548,13 +9601,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+      const dispatchRemoteWorkspace = yield* isRemoteThread(projection.thread);
       const providerSessionId =
-        reusableProviderThread?.providerSessionId ??
+        reusableProviderSessionId(
+          reusableProviderThread?.providerSessionId,
+          modelSelection.instanceId,
+          dispatchRemoteWorkspace,
+        ) ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
             adapter,
             providerInstanceId: modelSelection.instanceId,
             threadId: command.threadId,
+            remoteWorkspace: dispatchRemoteWorkspace,
           }),
         ));
       const providerThreadId =
@@ -10003,13 +10062,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* readProviderThreadsRetiredByCompaction(projection),
           )[0]
         : activeProviderThread;
+    const switchRemoteWorkspace = yield* isRemoteThread(projection.thread);
     const providerSessionId =
-      (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
+      (canResumeAcrossInstances
+        ? undefined
+        : reusableProviderSessionId(
+            targetProviderThread?.providerSessionId,
+            modelSelection.instanceId,
+            switchRemoteWorkspace,
+          )) ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({
           adapter,
           providerInstanceId: modelSelection.instanceId,
           threadId: command.threadId,
+          remoteWorkspace: switchRemoteWorkspace,
         }),
       ));
     const existingProviderSession = projection.providerSessions.find(

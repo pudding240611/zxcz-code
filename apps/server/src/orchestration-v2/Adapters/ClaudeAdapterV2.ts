@@ -239,6 +239,12 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { REMOTE_ALLOWED_TOOL_NAMES, remoteTool } from "../../workspace/RemotePolicy.ts";
 import { isRemotePlaceholderPath } from "../../workspace/RemoteBinding.ts";
+import {
+  prepareRemoteClaudeHome,
+  prepareRemoteSandboxCommand,
+  remoteProjectIdFromPlaceholder,
+  sanitizeRemoteProcessEnv,
+} from "../../workspace/RemoteProcessSandbox.ts";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
@@ -841,6 +847,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  readonly remoteWorkspace?: boolean | undefined;
+  readonly stateDir?: string | undefined;
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
 }
@@ -1928,21 +1936,43 @@ export const layerQueryRunner: Layer.Layer<
       };
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
-      const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
-          ? undefined
-          : yield* agentScope.wrap({
+      const canWrapExecutable =
+        binaryPath !== undefined &&
+        !CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext));
+      const remoteWritablePaths =
+        queryOptions.env.CLAUDE_CONFIG_DIR !== undefined &&
+        queryOptions.env.CLAUDE_CONFIG_DIR.trim().length > 0
+          ? [queryOptions.env.CLAUDE_CONFIG_DIR.trim()]
+          : [];
+      const sandboxed =
+        input.remoteWorkspace === true && canWrapExecutable
+          ? yield* prepareRemoteSandboxCommand({
               command: binaryPath,
               args: [],
-              name: "claude",
-              threadId: input.threadId,
+              cwd: queryOptions.cwd,
               env: queryOptions.env,
-            });
+              writablePaths: remoteWritablePaths,
+              stateDir: input.stateDir,
+            }).pipe(Effect.mapError((cause) => queryRunnerError(cause, "open")))
+          : undefined;
+      let sandboxCleanup: Effect.Effect<void> = sandboxed?.cleanup ?? Effect.void;
+      const launch = !canWrapExecutable
+        ? undefined
+        : yield* agentScope.wrap({
+            command: sandboxed?.command ?? binaryPath,
+            args: sandboxed?.args ?? [],
+            name: "claude",
+            threadId: input.threadId,
+            env: queryOptions.env,
+          });
       const options =
         launch === undefined || launch.args.length === 0
-          ? queryOptions
+          ? sandboxed === undefined
+            ? queryOptions
+            : { ...queryOptions, env: sandboxed.env }
           : {
               ...queryOptions,
+              ...(sandboxed === undefined ? {} : { env: sandboxed.env }),
               pathToClaudeCodeExecutable: launch.command,
               executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
             };
@@ -2014,12 +2044,39 @@ export const layerQueryRunner: Layer.Layer<
           : undefined;
       let failedMcpServers: ReadonlySet<string> = new Set();
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
-        const child = spawnProcess(spawnOptions);
+        let effectiveSpawnOptions = spawnOptions;
+        if (input.remoteWorkspace === true && sandboxed === undefined) {
+          const fallback = Effect.runSync(
+            prepareRemoteSandboxCommand({
+              command: spawnOptions.command,
+              args: spawnOptions.args,
+              cwd: spawnOptions.cwd,
+              env: spawnOptions.env,
+              writablePaths: remoteWritablePaths,
+              stateDir: input.stateDir,
+            }),
+          );
+          if (fallback.sandboxed) {
+            const prevCleanup = sandboxCleanup;
+            sandboxCleanup = prevCleanup.pipe(Effect.andThen(fallback.cleanup));
+            effectiveSpawnOptions = {
+              ...spawnOptions,
+              command: fallback.command,
+              args: [...fallback.args],
+              env: fallback.env,
+            };
+          }
+        }
+        const child = spawnProcess(effectiveSpawnOptions);
         spawnedProcess = child;
         // A spawn that fails emits only "error".
         const releaseAgent = portDiscovery.trackAgent();
-        child.once("exit", releaseAgent);
-        child.on("error", releaseAgent);
+        const releaseOnExit = () => {
+          releaseAgent();
+          void runFork(Effect.suspend(() => sandboxCleanup));
+        };
+        child.once("exit", releaseOnExit);
+        child.on("error", releaseOnExit);
         processExited = child.exitCode !== null || child.signalCode != null;
         processExit = new Promise<void>((resolve) => {
           if (processExited) resolve();
@@ -2131,7 +2188,7 @@ export const layerQueryRunner: Layer.Layer<
             ),
           ),
         ),
-      );
+      ).pipe(Effect.onError(() => Effect.suspend(() => sandboxCleanup)));
 
       return {
         failedMcpServers,
@@ -2418,6 +2475,7 @@ export const layerQueryRunner: Layer.Layer<
         }).pipe(
           Effect.andThen(Queue.shutdown(promptQueue)),
           Effect.andThen(closeClaudeQuery(queryRuntime)),
+          Effect.ensuring(Effect.suspend(() => sandboxCleanup)),
           Effect.tap(() =>
             logProtocolEvent({
               direction: "outgoing",
@@ -2587,9 +2645,6 @@ function claudeLiveSelectionFlagSettings(
 // TTL. When the user sets Claude's subagentPromptCacheTtl, the child follows it like a native
 // subagent would. A resumed session's first request otherwise goes out before its MCP servers
 // connect, and Claude Code tells the agent they disconnected. Explicit instance values still win.
-const REMOTE_ENV_BLOCKLIST =
-  /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*)$/i;
-
 export function claudeQueryEnvironment(
   environment: NodeJS.ProcessEnv,
   appThread: Pick<OrchestrationV2AppThread, "lineage">,
@@ -2598,11 +2653,7 @@ export function claudeQueryEnvironment(
   remoteWorkspace = false,
 ): NodeJS.ProcessEnv {
   if (remoteWorkspace) {
-    const filtered: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(environment)) {
-      if (value === undefined || REMOTE_ENV_BLOCKLIST.test(key)) continue;
-      filtered[key] = value;
-    }
+    const filtered = sanitizeRemoteProcessEnv(environment);
     filtered.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     filtered.DISABLE_TELEMETRY = "1";
     if (resume && filtered.MCP_CONNECTION_NONBLOCKING === undefined) {
@@ -6572,6 +6623,7 @@ export interface ClaudeAdapterV2Options {
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly environment: NodeJS.ProcessEnv;
   readonly attachmentsDir: string;
+  readonly stateDir?: string | undefined;
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly random: SecureRandom.SecureRandom["Service"];
@@ -15093,6 +15145,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+          const remoteClaudeHome =
+            remoteWorkspace && adapterOptions.stateDir !== undefined
+              ? yield* prepareRemoteClaudeHome({
+                  stateDir: adapterOptions.stateDir,
+                  instanceId: adapterOptions.instanceId,
+                  projectId:
+                    remoteProjectIdFromPlaceholder(turnInput.runtimePolicy.cwd) ??
+                    turnInput.threadId,
+                  cwd: turnInput.runtimePolicy.cwd ?? undefined,
+                  sourceClaudeHome: adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim(),
+                })
+              : undefined;
+          const turnEnvironment =
+            remoteClaudeHome === undefined
+              ? adapterOptions.environment
+              : { ...adapterOptions.environment, CLAUDE_CONFIG_DIR: remoteClaudeHome };
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15118,7 +15186,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
             environment: claudeQueryEnvironment(
-              adapterOptions.environment,
+              turnEnvironment,
               turnInput.appThread,
               !remoteWorkspace && turnInput.appThread.lineage.relationshipToParent === "subagent"
                 ? yield* resolveSubagentPromptCacheTtl(turnInput.runtimePolicy.cwd)
@@ -15160,6 +15228,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
+                  ...(remoteWorkspace
+                    ? { remoteWorkspace: true, stateDir: adapterOptions.stateDir }
+                    : {}),
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: reportStartupPhase,
                 })
@@ -17081,6 +17152,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       settings: { ...config, enabled, binaryPath },
       environment: claudeEnvironment,
       attachmentsDir: serverConfig.attachmentsDir,
+      stateDir: serverConfig.stateDir,
       fileSystem,
       path,
       random,

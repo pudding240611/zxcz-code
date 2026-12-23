@@ -183,6 +183,12 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { isRemotePlaceholderPath } from "../../workspace/RemoteBinding.ts";
 import {
+  prepareRemoteCodexHome,
+  remoteProjectIdFromPlaceholder,
+  sanitizeRemoteProcessEnv,
+  wrapRemoteSandboxCommand,
+} from "../../workspace/RemoteProcessSandbox.ts";
+import {
   buildResourceBudgetInstructions,
   buildWorkspaceInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -1763,6 +1769,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    readonly stateDir?: string | undefined;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -1980,6 +1987,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly extendEnv?: boolean | undefined;
   readonly threadId?: string | undefined;
+  readonly shared?: boolean | undefined;
 }) {
   const launch = yield* (yield* AgentScope).wrap({
     command: input.command,
@@ -1987,7 +1995,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     name: "codex",
     threadId: input.threadId,
     env: input.env,
-    shared: true,
+    shared: input.shared ?? true,
   });
   const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, {
     ...(input.env === undefined ? {} : { env: input.env }),
@@ -2169,10 +2177,33 @@ export const layerAppServerClientFactory: Layer.Layer<
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
         const scope = yield* Scope.Scope;
-        const environment = {
+        const remoteWorkspace = input.runtimePolicy.remoteWorkspace === true;
+        const sourceCodexHome =
+          input.settings.homePath?.trim() || input.environment.CODEX_HOME?.trim() || undefined;
+        const remoteCodexHome =
+          remoteWorkspace && input.stateDir !== undefined
+            ? yield* prepareRemoteCodexHome({
+                stateDir: input.stateDir,
+                instanceId: input.instanceId,
+                projectId:
+                  remoteProjectIdFromPlaceholder(input.runtimePolicy.cwd) ?? input.threadId,
+                sourceCodexHome,
+              })
+            : undefined;
+        const baseEnvironment: NodeJS.ProcessEnv = {
           ...codexAppServerEnvironment(input.environment),
-          ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
+          ...(remoteCodexHome !== undefined
+            ? { CODEX_HOME: remoteCodexHome }
+            : input.settings.homePath
+              ? { CODEX_HOME: input.settings.homePath }
+              : {}),
         };
+        if (remoteCodexHome !== undefined) {
+          delete baseEnvironment.CODEX_SQLITE_HOME;
+        }
+        const environment = remoteWorkspace
+          ? sanitizeRemoteProcessEnv(baseEnvironment)
+          : baseEnvironment;
         const binaryPath = input.settings.binaryPath || "codex";
         const args = yield* resolveCodexAppServerArgs({
           binaryPath,
@@ -2180,11 +2211,38 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const sandboxed = remoteWorkspace
+          ? yield* wrapRemoteSandboxCommand({
+              command: binaryPath,
+              args,
+              cwd: input.runtimePolicy.cwd ?? undefined,
+              env: environment,
+              writablePaths:
+                remoteCodexHome !== undefined
+                  ? [remoteCodexHome]
+                  : sourceCodexHome !== undefined
+                    ? [sourceCodexHome]
+                    : [],
+              stateDir: input.stateDir,
+            }).pipe(
+              Effect.provideService(Scope.Scope, scope),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterOpenSessionError({
+                    driver: CODEX_PROVIDER,
+                    providerSessionId: input.providerSessionId,
+                    cause,
+                  }),
+              ),
+            )
+          : undefined;
         const { command, unit } = yield* makeCodexAppServerSpawnCommand({
-          command: binaryPath,
-          args,
-          env: environment,
+          command: sandboxed?.command ?? binaryPath,
+          args: sandboxed?.args ?? args,
+          ...(remoteWorkspace && input.runtimePolicy.cwd ? { cwd: input.runtimePolicy.cwd } : {}),
+          env: sandboxed?.env ?? environment,
           threadId: input.threadId,
+          shared: !remoteWorkspace,
         }).pipe(Effect.provideService(AgentScope, agentScope));
         // Finalizers run in reverse order: reap detached work after terminating the app-server.
         if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
@@ -2359,6 +2417,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           runtimePolicy: input.runtimePolicy,
           settings: resolvedRuntime?.config ?? adapterOptions.settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          stateDir: adapterOptions.serverConfig.stateDir,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(

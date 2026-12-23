@@ -36,6 +36,10 @@ import {
   isAntigravityTextGenerationAvailable,
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
+import {
+  sanitizeRemoteProcessEnv,
+  wrapRemoteSandboxCommand,
+} from "../../workspace/RemoteProcessSandbox.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import {
@@ -247,17 +251,6 @@ export const AntigravityDriver: ProviderDriver<
         Effect.map((catalog) => stampIdentity(ModelCatalog.applyModelCatalog(draft, catalog))),
       );
 
-    const REMOTE_ENV_BLOCKLIST =
-      /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*)$/i;
-    const sanitizeRemoteEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
-      const filtered: NodeJS.ProcessEnv = {};
-      for (const [key, value] of Object.entries(env)) {
-        if (value === undefined || REMOTE_ENV_BLOCKLIST.test(key)) continue;
-        filtered[key] = value;
-      }
-      return filtered;
-    };
-
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
@@ -393,15 +386,48 @@ export const AntigravityDriver: ProviderDriver<
         installation: executable,
         profile: effectiveProfile,
         cwd,
-        baseEnv: remoteWorkspace ? sanitizeRemoteEnv(baseEnv) : baseEnv,
+        baseEnv: remoteWorkspace ? sanitizeRemoteProcessEnv(baseEnv) : baseEnv,
         auth,
         runtimeTempDirectory,
       });
+      const effectiveEnv = yield* applyProviderInstanceEnvironment(authEnvironment, spawn.env ?? {});
+      if (!remoteWorkspace) {
+        return {
+          executable,
+          spawn: {
+            ...spawn,
+            env: effectiveEnv,
+          },
+        };
+      }
+      const sandboxed = yield* wrapRemoteSandboxCommand({
+        command: spawn.command,
+        args: spawn.args,
+        cwd,
+        env: effectiveEnv,
+        writablePaths: [runtimeTempDirectory],
+        sandboxTempParent: runtimeTempDirectory,
+        stateDir: host.paths.stateDir,
+        preserveLoopbackSshConnection: true,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderSetupError({
+              instanceId,
+              operation: "start",
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
       return {
         executable,
         spawn: {
           ...spawn,
-          env: yield* applyProviderInstanceEnvironment(authEnvironment, spawn.env ?? {}),
+          command: sandboxed.command,
+          args: sandboxed.args,
+          env: sandboxed.env,
+          ...(sandboxed.sandboxed ? { shell: false as const } : {}),
         },
       };
     });
