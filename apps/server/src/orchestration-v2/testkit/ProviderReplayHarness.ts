@@ -621,6 +621,7 @@ export function layerWithRegistry<Error>(
         layerRuntimeRequestServiceProvided,
         layerThreadTitleRegenerationTest,
         layerServerSettings,
+        ThreadCommandExecutor.layer,
         layerThreadManagementProvided,
         layerStores,
         ProjectionMaintenance.layer.pipe(Layer.provide(layerDatabase)),

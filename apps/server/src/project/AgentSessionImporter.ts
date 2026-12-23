@@ -404,23 +404,31 @@ const make = Effect.gen(function* () {
             const current = yield* threadCommands.withLock(
               threadId,
               Effect.gen(function* () {
-                const { messages: stored, runs } = yield* orchestrator.getThreadRecords(threadId, [
-                  "messages",
-                  "runs",
-                ]);
+                const {
+                  thread: lockedThread,
+                  messages: stored,
+                  runs,
+                } = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+                if (lockedThread.deletedAt !== null || lockedThread.historyOrigin !== "v1_import") {
+                  return false;
+                }
                 const changed = thread.messages.flatMap((message, index) =>
                   stored[index]?.role === message.role && stored[index]?.text === message.text
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
-                if (changed.length === 0 && stored.length === thread.messages.length) return true;
+                if (changed.length === 0 && stored.length === thread.messages.length) {
+                  yield* persistRuntime;
+                  yield* runtimes.recordImportedTranscript({ threadId, source });
+                  return true;
+                }
                 if (runs.length > 0 || stored.length > thread.messages.length) return false;
                 const events = [
                   ...(thread.omittedMessageCount > 0
                     ? [
                         historyTruncatedEvent({
                           threadId,
-                          at: existing.value.thread.createdAt,
+                          at: lockedThread.createdAt,
                           omittedMessageCount: thread.omittedMessageCount,
                         }),
                       ]
@@ -436,12 +444,12 @@ const make = Effect.gen(function* () {
                     })),
                   ),
                 });
+                yield* persistRuntime;
+                yield* runtimes.recordImportedTranscript({ threadId, source });
                 return true;
               }),
             );
             if (!current) return false;
-            yield* persistRuntime;
-            yield* runtimes.recordImportedTranscript({ threadId, source });
             importedThreadIds.add(threadId);
             return null;
           }
@@ -585,6 +593,7 @@ const make = Effect.gen(function* () {
     const pendingThread = Effect.map(
       orchestrator.getThreadRecords(input.threadId, ["providerThreads", "runs"]),
       (records) =>
+        records.thread.deletedAt === null &&
         isNativeHistoryPending({
           historyOrigin: records.thread.historyOrigin,
           hasRun: records.runs.length > 0,

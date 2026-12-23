@@ -57,6 +57,7 @@ import * as RunFinalizationService from "../orchestration-v2/RunFinalizationServ
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import * as RuntimeRequestService from "../orchestration-v2/RuntimeRequestService.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadTitleRegenerationService from "../orchestration-v2/ThreadTitleRegenerationService.ts";
 import * as ThreadViewers from "../orchestration-v2/ThreadViewers.ts";
@@ -262,6 +263,7 @@ function makeOrchestratorTestLayer(
               Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
               Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
               Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+              ThreadCommandExecutor.layer,
               threadManagementLayer,
               storesLayer,
               Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
