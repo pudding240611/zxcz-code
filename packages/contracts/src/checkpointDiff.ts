@@ -4,6 +4,10 @@ import * as Struct from "effect/Struct";
 
 import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
+// Keeps edge whitespace. Decoding from plain `String` leaves the check out of JSON Schema, so MCP
+// tool lists stay the size they were with `TrimmedNonEmptyString`.
+const NonBlankString = Schema.String.pipe(Schema.decodeTo(Schema.toType(TrimmedNonEmptyString)));
+
 /** Ends a checkpoint diff the server cut off at its output size limit. */
 export const CHECKPOINT_DIFF_TRUNCATED_MARKER = "\n\n[truncated]";
 
@@ -25,7 +29,7 @@ export const TurnCountRange = Schema.Struct({
 export const ThreadTurnRepositoryDiff = Schema.Struct({
   name: TrimmedNonEmptyString,
   /** The project's tracked path; matches the checkpoint scope's `repositoryPath`. */
-  repositoryPath: TrimmedNonEmptyString,
+  repositoryPath: NonBlankString,
   /** The repository folder from the thread's cwd, `/`-separated; may start with `../`. */
   relativePath: Schema.String,
   /** Paths are relative to the repository, as Git prints them. */

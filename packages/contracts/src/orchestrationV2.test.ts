@@ -11,9 +11,11 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./index.ts";
+import { ThreadTurnRepositoryDiff } from "./checkpointDiff.ts";
 import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2CheckpointScopeJson,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
@@ -743,5 +745,37 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("checkpoint scope and turn diff repository paths", () => {
+  const decodeScopeJson = Schema.decodeUnknownSync(OrchestrationV2CheckpointScopeJson);
+  const decodeRepoDiff = Schema.decodeUnknownSync(ThreadTurnRepositoryDiff);
+  const scope = {
+    id: "scope-1",
+    threadId: "thread-1",
+    runId: "run-1",
+    nodeId: "node-1",
+    parentScopeId: null,
+    providerThreadId: null,
+    kind: "manual",
+    ordinalWithinParent: 1,
+    advancesAppRunCount: false,
+    createdAt: DateTime.formatIso(now),
+  };
+  const repoDiff = { name: "repo", relativePath: "repo ", diff: "" };
+
+  it("keeps edge whitespace in paths", () => {
+    const paths = { cwd: " /tmp/repo ", repositoryPath: " /tmp/repo " };
+    expect(decodeScopeJson({ ...scope, ...paths })).toMatchObject(paths);
+    expect(decodeRepoDiff({ ...repoDiff, repositoryPath: "/tmp/repo " }).repositoryPath).toBe(
+      "/tmp/repo ",
+    );
+  });
+
+  it("rejects blank paths", () => {
+    expect(() => decodeScopeJson({ ...scope, cwd: " ", repositoryPath: "/tmp/repo" })).toThrow();
+    expect(() => decodeScopeJson({ ...scope, cwd: "/tmp/repo", repositoryPath: "\t" })).toThrow();
+    expect(() => decodeRepoDiff({ ...repoDiff, repositoryPath: " " })).toThrow();
   });
 });
