@@ -220,6 +220,7 @@ describe("runMigrations", () => {
         [130, "UpstreamRadarScanWindow"],
         [131, "EnvironmentProfileMemoryScope"],
         [132, "EffectOutboxLeaseExpiryIndex"],
+        [133, "DeletedThreadIndex"],
       ]);
       const outboxIndexes = yield* sql<{ readonly name: string }>`
         SELECT name FROM sqlite_master
@@ -228,6 +229,14 @@ describe("runMigrations", () => {
       assert.include(
         outboxIndexes.map((row) => row.name),
         "orchestration_v2_effect_outbox_running_lease_expires_idx",
+      );
+      const threadIndexes = yield* sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_master
+        WHERE type = 'index' AND tbl_name = 'orchestration_v2_projection_threads' AND sql IS NOT NULL
+      `;
+      assert.include(
+        threadIndexes.map((row) => row.name),
+        "orchestration_v2_projection_threads_deleted_idx",
       );
       for (const table of [
         "cross_project_memories",
@@ -244,7 +253,7 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [132, "EffectOutboxLeaseExpiryIndex"]);
+      assert.deepEqual((yield* history).at(-1), [133, "DeletedThreadIndex"]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
