@@ -6,9 +6,26 @@ struct NewProjectSheet: View {
     @Environment(\.colorScheme) private var colorScheme
 
     enum Mode: String, CaseIterable, Identifiable {
-        case existing = "Existing Server Folder"
-        case createNew = "New Folder"
+        case existing = "Existing Folder"
+        case createNew = "New Project"
+        case gitUrl = "Git URL"
+        case github = "GitHub"
         var id: Self { self }
+    }
+
+    enum CloneProtocolOption: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case ssh = "ssh"
+        case https = "https"
+
+        var id: Self { self }
+        var label: String {
+            switch self {
+            case .auto: return "Auto"
+            case .ssh: return "SSH"
+            case .https: return "HTTPS"
+            }
+        }
     }
 
     private struct FolderEntry: Identifiable, Hashable {
@@ -30,10 +47,63 @@ struct NewProjectSheet: View {
     @State private var isBrowsing: Bool = false
     @State private var browseError: String?
 
+    // Git URL & GitHub clone state (`sourceControl.lookupRepository` + `projectClone.start`)
+    @State private var gitUrlInput: String = ""
+    @State private var githubRepoInput: String = ""
+    @State private var cloneDestination: String = ""
+    @State private var cloneTitle: String = ""
+    @State private var cloneProtocol: CloneProtocolOption = .auto
+    @State private var cloneDestinationEdited: Bool = false
+    @State private var cloneTitleEdited: Bool = false
+    @State private var isLookingUpRepo: Bool = false
+    @State private var lookedUpRepo: FfiSourceControlRepositoryInfo?
+
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     private var existingRoots: Set<String> {
         Set(store.sidebar.projects.map(\.workspaceRoot))
+    }
+
+    private var ghqCloneLayout: Bool {
+        store.hasLoadedServerSettingsForActiveProfile
+            && store.decodedServerSettings.bool("ghqCloneLayout", fallback: false)
+    }
+
+    private var defaultCloneBaseDirectory: String {
+        let configuredBase = store.hasLoadedServerSettingsForActiveProfile
+            ? store.decodedServerSettings.string("addProjectBaseDirectory", fallback: "")
+            : ""
+        return ProjectCloneHelpers.defaultCloneBaseDirectory(
+            configuredBase: configuredBase,
+            projectRoots: store.sidebar.projects.map(\.workspaceRoot)
+        )
+    }
+
+    private var primaryButtonTitle: String {
+        switch mode {
+        case .existing: return "Add Project"
+        case .createNew: return "Create Project"
+        case .gitUrl: return isSaving ? "Starting Clone..." : "Clone Repository"
+        case .github: return isSaving ? "Starting Clone..." : "Clone from GitHub"
+        }
+    }
+
+    private var isSubmitDisabled: Bool {
+        if isSaving || isLookingUpRepo { return true }
+        switch mode {
+        case .existing:
+            return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .createNew:
+            return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .gitUrl:
+            return gitUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || cloneDestination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .github:
+            let repo = githubRepoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            return repo.isEmpty
+                || ProjectCloneHelpers.githubIncompleteOwnerMessage(repo) != nil
+        }
     }
 
     var body: some View {
@@ -54,6 +124,14 @@ struct NewProjectSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .onChange(of: mode) { _, newMode in
+                errorMsg = nil
+                if newMode == .gitUrl {
+                    syncGitUrlDefaults(from: gitUrlInput)
+                } else if newMode == .github {
+                    syncGithubDefaults(from: githubRepoInput, resolved: lookedUpRepo)
+                }
+            }
 
             if mode == .existing {
                 VStack(alignment: .leading, spacing: 10) {
@@ -192,61 +270,288 @@ struct NewProjectSheet: View {
                             .font(.system(size: 11.5))
                     }
                 }
-            } else {
+            } else if mode == .createNew {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("New Project Name")
                         .font(.system(size: 12, weight: .medium))
                     TextField("e.g. demo-service", text: $title)
                         .textFieldStyle(.roundedBorder)
-                    Text("Creates a new project folder in the server's default workspace root.")
+                    Text("Creates a new Git repository folder in the server's default workspace root.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(12)
                 .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if mode == .gitUrl {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Git URL")
+                            .font(.system(size: 12, weight: .medium))
+                        TextField("https://github.com/owner/repo.git or git@github.com:owner/repo.git", text: $gitUrlInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .onChange(of: gitUrlInput) { _, newValue in
+                                syncGitUrlDefaults(from: newValue)
+                            }
+                        let normalized = ProjectCloneHelpers.normalizePastedCloneUrl(gitUrlInput)
+                        if !normalized.isEmpty && normalized != gitUrlInput.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            Text("Will clone: \(normalized)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    cloneDestinationFields
+                }
+                .padding(12)
+                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.8))
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("GitHub Repository")
+                            .font(.system(size: 12, weight: .medium))
+                        HStack(spacing: 6) {
+                            TextField("owner/repo", text: $githubRepoInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .onChange(of: githubRepoInput) { _, newValue in
+                                    if let repo = lookedUpRepo,
+                                       repo.nameWithOwner.caseInsensitiveCompare(newValue.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+                                        lookedUpRepo = nil
+                                    }
+                                    syncGithubDefaults(from: newValue, resolved: lookedUpRepo)
+                                }
+                                .onSubmit {
+                                    lookupGithubRepository()
+                                }
+                            Button {
+                                lookupGithubRepository()
+                            } label: {
+                                if isLookingUpRepo {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text("Lookup")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(
+                                isLookingUpRepo
+                                    || githubRepoInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || ProjectCloneHelpers.githubIncompleteOwnerMessage(githubRepoInput) != nil
+                            )
+                        }
+                        if let incomplete = ProjectCloneHelpers.githubIncompleteOwnerMessage(githubRepoInput) {
+                            Text(incomplete)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+
+                    if let repo = lookedUpRepo {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.green)
+                                Text(repo.nameWithOwner)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Spacer()
+                            }
+                            Text(selectedGithubCloneUrl(for: repo))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(8)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("Protocol")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 78, alignment: .leading)
+                        Picker("Protocol", selection: $cloneProtocol) {
+                            ForEach(CloneProtocolOption.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                        Spacer()
+                    }
+
+                    cloneDestinationFields
+                }
+                .padding(12)
+                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.8))
             }
 
             if let errorMsg {
                 Text(errorMsg)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
             }
 
             HStack {
+                if mode == .gitUrl || mode == .github {
+                    Text("Clones directly on the server into Destination.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(mode == .existing ? "Add Project" : "Create Project") {
+                    .disabled(isSaving)
+                Button(primaryButtonTitle) {
                     submit()
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (mode == .existing && workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(isSubmitDisabled)
             }
         }
         .padding(20)
-        .frame(width: 540)
+        .frame(width: 560)
         .background(theme.bgApp)
         .onAppear {
+            if !store.hasLoadedServerSettingsForActiveProfile {
+                _ = store.loadServerSettings()
+            }
             if browsePath.isEmpty {
-                let configuredBase = store.hasLoadedServerSettingsForActiveProfile
-                    ? store.decodedServerSettings.string("addProjectBaseDirectory", fallback: "")
-                    : ""
-                let inferredParent: String = {
-                    if !configuredBase.isEmpty { return configuredBase }
-                    if let firstRoot = store.sidebar.projects.first(where: { !$0.workspaceRoot.isEmpty })?.workspaceRoot {
-                        return (firstRoot as NSString).deletingLastPathComponent
-                    }
-                    return "~/"
-                }()
-                let normalized = inferredParent.hasSuffix("/") ? inferredParent : inferredParent + "/"
+                let normalized = defaultCloneBaseDirectory
                 browsePath = normalized
                 loadFolders(at: normalized)
             }
         }
     }
 
+    @ViewBuilder
+    private var cloneDestinationFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("Destination")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 78, alignment: .leading)
+                TextField("\(defaultCloneBaseDirectory)my-repo", text: $cloneDestination)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .onChange(of: cloneDestination) { _, newValue in
+                        if !isSyncingCloneDefaults {
+                            cloneDestinationEdited = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            if !cloneTitleEdited {
+                                isSyncingCloneDefaults = true
+                                cloneTitle = ProjectCloneHelpers.inferProjectTitle(fromPath: newValue)
+                                isSyncingCloneDefaults = false
+                            }
+                        }
+                    }
+            }
+            HStack(spacing: 10) {
+                Text("Name")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 78, alignment: .leading)
+                TextField("Inferred from destination folder", text: $cloneTitle)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .onChange(of: cloneTitle) { _, newValue in
+                        if !isSyncingCloneDefaults {
+                            cloneTitleEdited = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        }
+                    }
+            }
+        }
+    }
+
     @State private var lastSelectedDirName: String = ""
+    @State private var isSyncingCloneDefaults: Bool = false
+
+    private func selectedGithubCloneUrl(for repo: FfiSourceControlRepositoryInfo) -> String {
+        switch cloneProtocol {
+        case .https: return repo.url
+        case .ssh: return repo.sshUrl
+        case .auto: return repo.url.isEmpty ? repo.sshUrl : repo.url
+        }
+    }
+
+    private func syncGitUrlDefaults(from rawInput: String) {
+        let normalized = ProjectCloneHelpers.normalizePastedCloneUrl(rawInput)
+        let dirPath = ProjectCloneHelpers.cloneDirectoryPath(
+            remoteUrl: normalized,
+            ghqCloneLayout: ghqCloneLayout
+        )
+        applyInferredCloneDefaults(directoryPath: dirPath)
+    }
+
+    private func syncGithubDefaults(from rawRepo: String, resolved: FfiSourceControlRepositoryInfo?) {
+        let remoteUrl: String
+        let repository: String
+        if let resolved {
+            remoteUrl = selectedGithubCloneUrl(for: resolved)
+            repository = resolved.nameWithOwner
+        } else {
+            let trimmed = rawRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+            remoteUrl = ProjectCloneHelpers.normalizePastedCloneUrl(trimmed)
+            repository = trimmed
+        }
+        let dirPath = ProjectCloneHelpers.cloneDirectoryPath(
+            remoteUrl: remoteUrl,
+            ghqCloneLayout: ghqCloneLayout,
+            repository: repository
+        )
+        applyInferredCloneDefaults(directoryPath: dirPath)
+    }
+
+    private func applyInferredCloneDefaults(directoryPath: String) {
+        isSyncingCloneDefaults = true
+        defer { isSyncingCloneDefaults = false }
+        if !cloneDestinationEdited {
+            cloneDestination = directoryPath.isEmpty
+                ? ""
+                : ProjectCloneHelpers.cloneDestinationPath(
+                    baseDirectory: defaultCloneBaseDirectory,
+                    directoryPath: directoryPath
+                )
+        }
+        if !cloneTitleEdited {
+            let inferred = ProjectCloneHelpers.inferProjectTitle(fromPath: cloneDestination)
+            cloneTitle = inferred.isEmpty
+                ? ProjectCloneHelpers.inferProjectTitle(fromPath: directoryPath)
+                : inferred
+        }
+    }
+
+    private func lookupGithubRepository() {
+        let raw = githubRepoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        if let incomplete = ProjectCloneHelpers.githubIncompleteOwnerMessage(raw) {
+            errorMsg = incomplete
+            return
+        }
+        isLookingUpRepo = true
+        errorMsg = nil
+        Task {
+            defer { isLookingUpRepo = false }
+            do {
+                let info = try await store.lookupSourceControlRepository(
+                    provider: "github",
+                    repository: raw
+                )
+                lookedUpRepo = info
+                syncGithubDefaults(from: info.nameWithOwner, resolved: info)
+            } catch {
+                lookedUpRepo = nil
+                errorMsg = ClientStore.friendlyError(error)
+            }
+        }
+    }
 
     private func navigateUp() {
         let trimmed = browsePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -284,17 +589,71 @@ struct NewProjectSheet: View {
         isSaving = true
         errorMsg = nil
         Task {
+            defer { isSaving = false }
             do {
-                if mode == .existing {
+                switch mode {
+                case .existing:
                     try await store.createProject(title: title, workspaceRoot: workspaceRoot, createIfMissing: createIfMissing)
-                } else {
+                case .createNew:
                     try await store.createNewProject(name: title)
+                case .gitUrl:
+                    let remoteUrl = ProjectCloneHelpers.normalizePastedCloneUrl(gitUrlInput)
+                    let destination = cloneDestination.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let inferredTitle = cloneTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveTitle = inferredTitle.isEmpty
+                        ? ProjectCloneHelpers.inferProjectTitle(fromPath: destination)
+                        : inferredTitle
+                    try await store.startProjectClone(
+                        title: effectiveTitle,
+                        destinationPath: destination,
+                        remoteUrl: remoteUrl
+                    )
+                case .github:
+                    let rawRepo = githubRepoInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let incomplete = ProjectCloneHelpers.githubIncompleteOwnerMessage(rawRepo) {
+                        errorMsg = incomplete
+                        return
+                    }
+                    let resolved: FfiSourceControlRepositoryInfo
+                    if let existing = lookedUpRepo,
+                       existing.nameWithOwner.caseInsensitiveCompare(rawRepo) == .orderedSame {
+                        resolved = existing
+                    } else {
+                        resolved = try await store.lookupSourceControlRepository(
+                            provider: "github",
+                            repository: rawRepo
+                        )
+                        lookedUpRepo = resolved
+                        syncGithubDefaults(from: resolved.nameWithOwner, resolved: resolved)
+                    }
+                    let destination = cloneDestination.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveDest = destination.isEmpty
+                        ? ProjectCloneHelpers.cloneDestinationPath(
+                            baseDirectory: defaultCloneBaseDirectory,
+                            directoryPath: ProjectCloneHelpers.cloneDirectoryPath(
+                                remoteUrl: selectedGithubCloneUrl(for: resolved),
+                                ghqCloneLayout: ghqCloneLayout,
+                                repository: resolved.nameWithOwner
+                            )
+                        )
+                        : destination
+                    let inferredTitle = cloneTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveTitle = inferredTitle.isEmpty
+                        ? ProjectCloneHelpers.inferProjectTitle(fromPath: effectiveDest)
+                        : inferredTitle
+                    try await store.startProjectClone(
+                        title: effectiveTitle,
+                        destinationPath: effectiveDest,
+                        provider: resolved.provider,
+                        repository: resolved.nameWithOwner,
+                        remoteUrl: selectedGithubCloneUrl(for: resolved),
+                        cloneProtocol: cloneProtocol.rawValue
+                    )
                 }
                 dismiss()
             } catch {
-                errorMsg = error.localizedDescription
+                errorMsg = ClientStore.friendlyError(error)
             }
-            isSaving = false
         }
     }
 }

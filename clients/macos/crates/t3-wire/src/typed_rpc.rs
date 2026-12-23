@@ -9,6 +9,8 @@ pub mod rpc_methods {
     pub const PROJECTS_READ_FILE: &str = "projects.readFile";
     pub const PROJECTS_SEARCH_CONTENTS: &str = "projects.searchContents";
     pub const FILESYSTEM_BROWSE: &str = "filesystem.browse";
+    pub const SOURCE_CONTROL_LOOKUP_REPOSITORY: &str = "sourceControl.lookupRepository";
+    pub const PROJECT_CLONE_START: &str = "projectClone.start";
     pub const VCS_LIST_REFS: &str = "vcs.listRefs";
     pub const VCS_SWITCH_REF: &str = "vcs.switchRef";
     pub const VCS_PULL: &str = "vcs.pull";
@@ -160,6 +162,49 @@ pub struct FilesystemBrowseResult {
     pub parent_path: String,
     #[serde(default)]
     pub entries: Vec<FilesystemBrowseEntryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlLookupRepositoryInput {
+    pub provider: String,
+    pub repository: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlRepositoryInfoWire {
+    pub provider: String,
+    pub name_with_owner: String,
+    pub url: String,
+    pub ssh_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCloneStartInput {
+    pub project_id: String,
+    pub title: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    pub destination_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCloneStartResult {
+    pub project_id: String,
+    pub cwd: String,
+    pub remote_url: String,
+    #[serde(default)]
+    pub repository: Option<SourceControlRepositoryInfoWire>,
 }
 
 // MARK: - VCS
@@ -484,6 +529,63 @@ mod tests {
                 .as_ref()
                 .and_then(|l| l.relationship_to_parent.as_deref()),
             Some("fork")
+        );
+    }
+
+    #[test]
+    fn serializes_and_deserializes_project_clone_and_lookup_payloads() {
+        let lookup = SourceControlLookupRepositoryInput {
+            provider: "github".into(),
+            repository: "pudding240611/zxcz-code".into(),
+        };
+        let lv = serde_json::to_value(&lookup).unwrap();
+        assert_eq!(lv["provider"], "github");
+        assert_eq!(lv["repository"], "pudding240611/zxcz-code");
+
+        let info: SourceControlRepositoryInfoWire = serde_json::from_value(serde_json::json!({
+            "provider": "github",
+            "nameWithOwner": "pudding240611/zxcz-code",
+            "url": "https://github.com/pudding240611/zxcz-code",
+            "sshUrl": "git@github.com:pudding240611/zxcz-code.git"
+        }))
+        .unwrap();
+        assert_eq!(info.name_with_owner, "pudding240611/zxcz-code");
+        assert_eq!(info.ssh_url, "git@github.com:pudding240611/zxcz-code.git");
+
+        let start = ProjectCloneStartInput {
+            project_id: "proj:1".into(),
+            title: "zxcz-code".into(),
+            created_at: "2026-12-23T06:00:00.000Z".into(),
+            provider: Some("github".into()),
+            repository: Some("pudding240611/zxcz-code".into()),
+            remote_url: Some("https://github.com/pudding240611/zxcz-code".into()),
+            destination_path: "/home/dev/code/zxcz-code".into(),
+            protocol: Some("https".into()),
+        };
+        let sv = serde_json::to_value(&start).unwrap();
+        assert_eq!(sv["projectId"], "proj:1");
+        assert_eq!(sv["createdAt"], "2026-12-23T06:00:00.000Z");
+        assert_eq!(sv["destinationPath"], "/home/dev/code/zxcz-code");
+        assert_eq!(sv["remoteUrl"], "https://github.com/pudding240611/zxcz-code");
+        assert_eq!(sv["protocol"], "https");
+
+        let res: ProjectCloneStartResult = serde_json::from_value(serde_json::json!({
+            "projectId": "proj:1",
+            "cwd": "/home/dev/code/zxcz-code",
+            "remoteUrl": "https://github.com/pudding240611/zxcz-code",
+            "repository": {
+                "provider": "github",
+                "nameWithOwner": "pudding240611/zxcz-code",
+                "url": "https://github.com/pudding240611/zxcz-code",
+                "sshUrl": "git@github.com:pudding240611/zxcz-code.git"
+            }
+        }))
+        .unwrap();
+        assert_eq!(res.project_id, "proj:1");
+        assert_eq!(res.cwd, "/home/dev/code/zxcz-code");
+        assert_eq!(
+            res.repository.as_ref().map(|r| r.name_with_owner.as_str()),
+            Some("pudding240611/zxcz-code")
         );
     }
 }

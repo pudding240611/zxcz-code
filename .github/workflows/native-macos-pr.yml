@@ -117,6 +117,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/App/RemoteStopPresentation.swift \
             Tests/RemoteStopPresentation/main.swift -o "$RUNNER_TEMP/remote-stop-presentation-check"
           "$RUNNER_TEMP/remote-stop-presentation-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/ProjectCloneHelpers.swift \
+            Tests/ProjectCloneHelpers/main.swift -o "$RUNNER_TEMP/project-clone-helpers-check"
+          "$RUNNER_TEMP/project-clone-helpers-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
