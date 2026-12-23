@@ -390,7 +390,10 @@ export const AntigravityDriver: ProviderDriver<
         auth,
         runtimeTempDirectory,
       });
-      const effectiveEnv = yield* applyProviderInstanceEnvironment(authEnvironment, spawn.env ?? {});
+      const effectiveEnv = yield* applyProviderInstanceEnvironment(
+        authEnvironment,
+        spawn.env ?? {},
+      );
       if (!remoteWorkspace) {
         return {
           executable,

@@ -1743,6 +1743,7 @@ export const layerQueryRunner: Layer.Layer<
     const providerProcesses = yield* ProviderProcesses.ProviderProcesses;
     const platform = yield* HostProcess.Platform;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
@@ -1939,11 +1940,9 @@ export const layerQueryRunner: Layer.Layer<
       const canWrapExecutable =
         binaryPath !== undefined &&
         !CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext));
+      const remoteConfigDir = environment.CLAUDE_CONFIG_DIR?.trim();
       const remoteWritablePaths =
-        queryOptions.env.CLAUDE_CONFIG_DIR !== undefined &&
-        queryOptions.env.CLAUDE_CONFIG_DIR.trim().length > 0
-          ? [queryOptions.env.CLAUDE_CONFIG_DIR.trim()]
-          : [];
+        remoteConfigDir !== undefined && remoteConfigDir.length > 0 ? [remoteConfigDir] : [];
       const sandboxed =
         input.remoteWorkspace === true && canWrapExecutable
           ? yield* prepareRemoteSandboxCommand({
@@ -2046,7 +2045,7 @@ export const layerQueryRunner: Layer.Layer<
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         let effectiveSpawnOptions = spawnOptions;
         if (input.remoteWorkspace === true && sandboxed === undefined) {
-          const fallback = Effect.runSync(
+          const fallback = runSync(
             prepareRemoteSandboxCommand({
               command: spawnOptions.command,
               args: spawnOptions.args,

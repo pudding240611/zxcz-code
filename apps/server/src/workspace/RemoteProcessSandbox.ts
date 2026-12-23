@@ -151,9 +151,7 @@ function isWithinDirectory(candidate: string, parent: string): boolean {
   const normalizedParent = NodePath.posix.resolve(parent);
   return (
     normalizedCandidate === normalizedParent ||
-    normalizedCandidate.startsWith(
-      normalizedParent === "/" ? "/" : `${normalizedParent}/`,
-    )
+    normalizedCandidate.startsWith(normalizedParent === "/" ? "/" : `${normalizedParent}/`)
   );
 }
 
@@ -411,9 +409,7 @@ function pruneRedundantRoBinds(
   for (const [dst, src] of entries) {
     const subsumed = kept.some(
       ([existingDst, existingSrc]) =>
-        existingDst === existingSrc &&
-        dst === src &&
-        isWithinDirectory(dst, existingDst),
+        existingDst === existingSrc && dst === src && isWithinDirectory(dst, existingDst),
     );
     if (!subsumed) kept.push([dst, src]);
   }
@@ -547,7 +543,8 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   if (!probe(bwrapPath)) {
     if (mode === "required") {
       return yield* new RemoteSandboxUnavailableError({
-        reason: "bubblewrap self-test failed (check unprivileged user namespace / AppArmor policy).",
+        reason:
+          "bubblewrap self-test failed (check unprivileged user namespace / AppArmor policy).",
         bwrapPath,
       });
     }
@@ -862,7 +859,10 @@ export const prepareRemoteClaudeHome = Effect.fn("RemoteProcessSandbox.prepareRe
         const dstProjectDir = NodePath.join(targetDir, "projects", encoded);
         try {
           if (NodeFS.statSync(srcProjectDir).isDirectory() && !NodeFS.existsSync(dstProjectDir)) {
-            NodeFS.mkdirSync(NodePath.join(targetDir, "projects"), { recursive: true, mode: 0o700 });
+            NodeFS.mkdirSync(NodePath.join(targetDir, "projects"), {
+              recursive: true,
+              mode: 0o700,
+            });
             NodeFS.cpSync(srcProjectDir, dstProjectDir, { recursive: true });
           }
         } catch {

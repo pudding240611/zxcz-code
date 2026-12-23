@@ -1947,26 +1947,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
-  const isRemoteThread = Effect.fnUntraced(function* (
-    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">,
-  ) {
+  const isRemoteProjection = (projection: {
+    readonly thread: Pick<OrchestrationV2AppThread, "worktreePath">;
+    readonly providerSessions?: ReadonlyArray<Pick<OrchestrationV2ProviderSession, "cwd">>;
+    readonly checkpointScopes?: ReadonlyArray<{ readonly cwd: string }>;
+  }): boolean =>
+    RemoteBinding.isRemotePlaceholderPath(projection.thread.worktreePath) ||
+    (projection.providerSessions?.some((session) =>
+      RemoteBinding.isRemotePlaceholderPath(session.cwd),
+    ) ??
+      false) ||
+    (projection.checkpointScopes?.some((scope) =>
+      RemoteBinding.isRemotePlaceholderPath(scope.cwd),
+    ) ??
+      false);
+
+  const isRemoteThread = Effect.fnUntraced(function* (projection: {
+    readonly thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">;
+    readonly providerSessions?: ReadonlyArray<Pick<OrchestrationV2ProviderSession, "cwd">>;
+    readonly checkpointScopes?: ReadonlyArray<{ readonly cwd: string }>;
+  }) {
+    if (isRemoteProjection(projection)) return true;
     const project = Option.getOrUndefined(
-      yield* projects.get(thread.projectId).pipe(Effect.option),
+      Option.flatten(yield* projects.get(projection.thread.projectId).pipe(Effect.option)),
     );
-    const bindings = Option.isSome(serverConfig)
-      ? yield* RemoteBinding.loadBindings().pipe(
-          Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-          Effect.orElseSucceed(() => ({}) as Readonly<Record<string, unknown>>),
-        )
-      : ({} as Readonly<Record<string, unknown>>);
-    return RemoteBinding.isRemoteProjectOrPlaceholder(
-      bindings,
-      thread.projectId,
-      project?.workspaceRoot,
-      thread.worktreePath,
-    );
+    return RemoteBinding.isRemotePlaceholderPath(project?.workspaceRoot);
   });
 
   const reusableProviderSessionId = (
@@ -3384,7 +3389,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             createdAt: now,
           })
           .pipe(mapQueuedStartError));
-      const queuedRemoteWorkspace = yield* isRemoteThread(projection.thread);
+      const queuedRemoteWorkspace = RemoteBinding.isRemotePlaceholderPath(executionCwd);
       const providerSessionId =
         (!canResumeAcrossInstances &&
         !switchPlan?.releaseProviderSessionIds.includes(
@@ -7748,7 +7753,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         input.modelSelection.instanceId,
         yield* readProviderThreadsRetiredByCompaction(input.projection),
       ).find((candidate) => candidate.id !== providerThread.id);
-      const targetRemoteWorkspace = yield* isRemoteThread(input.projection.thread);
+      const targetRemoteWorkspace = isRemoteProjection(input.projection);
       const targetProviderSessionId =
         reusableProviderSessionId(
           existingTargetProviderThread?.providerSessionId,
@@ -9601,7 +9606,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-      const dispatchRemoteWorkspace = yield* isRemoteThread(projection.thread);
+      const dispatchRemoteWorkspace = yield* isRemoteThread(projection);
       const providerSessionId =
         reusableProviderSessionId(
           reusableProviderThread?.providerSessionId,
@@ -10062,7 +10067,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* readProviderThreadsRetiredByCompaction(projection),
           )[0]
         : activeProviderThread;
-    const switchRemoteWorkspace = yield* isRemoteThread(projection.thread);
+    const switchRemoteWorkspace = yield* isRemoteThread(projection);
     const providerSessionId =
       (canResumeAcrossInstances
         ? undefined

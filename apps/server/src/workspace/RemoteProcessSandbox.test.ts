@@ -33,7 +33,7 @@ function collectArgPairs(
   return pairs;
 }
 
-it("sanitizes host identity and credential env vars while preserving proxy and loopback SSH hints", () => {
+it("sanitizes host identity and credential env vars while preserving proxy/loopback SSH", () => {
   const baseEnv: NodeJS.ProcessEnv = {
     PATH: "/usr/local/bin:/usr/bin:/bin",
     USER: "real-user",
@@ -324,89 +324,89 @@ effectIt.effect("cleans up scoped sandbox metadata dir automatically on scope ex
 effectIt.effect(
   "prepares isolated remote Codex and Claude homes without leaking host projects",
   () =>
-  Effect.gen(function* () {
-    const root = makeTempDir("zxcz-remote-homes-");
-    try {
-      const stateDir = NodePath.join(root, "state");
-      const srcCodex = NodePath.join(root, "src-codex");
-      const srcClaude = NodePath.join(root, "src-claude");
-      const placeholderCwd = NodePath.join(root, ".zxcz-remote", "proj-42");
+    Effect.gen(function* () {
+      const root = makeTempDir("zxcz-remote-homes-");
+      try {
+        const stateDir = NodePath.join(root, "state");
+        const srcCodex = NodePath.join(root, "src-codex");
+        const srcClaude = NodePath.join(root, "src-claude");
+        const placeholderCwd = NodePath.join(root, ".zxcz-remote", "proj-42");
 
-      NodeFS.mkdirSync(NodePath.join(srcCodex, "skills"), { recursive: true });
-      NodeFS.mkdirSync(NodePath.join(srcCodex, "sessions"), { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(srcCodex, "auth.json"), '{"token":"ok"}');
-      NodeFS.writeFileSync(NodePath.join(srcCodex, "config.toml"), 'model = "gpt-5"\n');
-      NodeFS.writeFileSync(NodePath.join(srcCodex, "thread_history_1.sqlite"), "host-history");
-      NodeFS.writeFileSync(NodePath.join(srcCodex, "skills", "local.md"), "host-skill");
+        NodeFS.mkdirSync(NodePath.join(srcCodex, "skills"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(srcCodex, "sessions"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "auth.json"), '{"token":"ok"}');
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "config.toml"), 'model = "gpt-5"\n');
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "thread_history_1.sqlite"), "host-history");
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "skills", "local.md"), "host-skill");
 
-      const codexRemoteHome = yield* prepareRemoteCodexHome({
-        stateDir,
-        instanceId: "phi-cpa-codex",
-        projectId: "proj-42",
-        sourceCodexHome: srcCodex,
-      });
-      expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "auth.json"))).toBe(true);
-      expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "config.toml"))).toBe(true);
-      expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "thread_history_1.sqlite"))).toBe(
-        false,
-      );
-      expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "skills"))).toBe(false);
-      expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "sessions"))).toBe(false);
+        const codexRemoteHome = yield* prepareRemoteCodexHome({
+          stateDir,
+          instanceId: "phi-cpa-codex",
+          projectId: "proj-42",
+          sourceCodexHome: srcCodex,
+        });
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "auth.json"))).toBe(true);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "config.toml"))).toBe(true);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "thread_history_1.sqlite"))).toBe(
+          false,
+        );
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "skills"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "sessions"))).toBe(false);
 
-      const encodedPlaceholder = placeholderCwd.replace(/[^A-Za-z0-9]/g, "-");
-      NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", encodedPlaceholder), {
-        recursive: true,
-      });
-      NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo"), {
-        recursive: true,
-      });
-      NodeFS.mkdirSync(NodePath.join(srcClaude, "plugins"), { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(srcClaude, ".credentials.json"), '{"oauth":"ok"}');
-      NodeFS.writeFileSync(
-        NodePath.join(srcClaude, ".claude.json"),
-        JSON.stringify({
-          oauthAccount: { accountUuid: "acct-1" },
-          projects: { "/home/dev/code/secret-repo": { allowedTools: ["Bash"] } },
-          mcpServers: { localSecret: { command: "secret" } },
-        }),
-      );
-      NodeFS.writeFileSync(
-        NodePath.join(srcClaude, "projects", encodedPlaceholder, "sess-1.jsonl"),
-        '{"type":"user"}\n',
-      );
-      NodeFS.writeFileSync(
-        NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo", "secret.jsonl"),
-        '{"type":"secret"}\n',
-      );
+        const encodedPlaceholder = placeholderCwd.replace(/[^A-Za-z0-9]/g, "-");
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", encodedPlaceholder), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "plugins"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(srcClaude, ".credentials.json"), '{"oauth":"ok"}');
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, ".claude.json"),
+          JSON.stringify({
+            oauthAccount: { accountUuid: "acct-1" },
+            projects: { "/home/dev/code/secret-repo": { allowedTools: ["Bash"] } },
+            mcpServers: { localSecret: { command: "secret" } },
+          }),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, "projects", encodedPlaceholder, "sess-1.jsonl"),
+          '{"type":"user"}\n',
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo", "secret.jsonl"),
+          '{"type":"secret"}\n',
+        );
 
-      const claudeRemoteHome = yield* prepareRemoteClaudeHome({
-        stateDir,
-        instanceId: "phi-cpa-claude",
-        projectId: "proj-42",
-        cwd: placeholderCwd,
-        sourceClaudeHome: srcClaude,
-      });
-      expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, ".credentials.json"))).toBe(true);
-      const claudeJson = JSON.parse(
-        NodeFS.readFileSync(NodePath.join(claudeRemoteHome, ".claude.json"), "utf8"),
-      ) as Record<string, unknown>;
-      expect(claudeJson.hasCompletedOnboarding).toBe(true);
-      expect(claudeJson.oauthAccount).toEqual({ accountUuid: "acct-1" });
-      expect(claudeJson.projects).toBeUndefined();
-      expect(claudeJson.mcpServers).toBeUndefined();
-      expect(
-        NodeFS.existsSync(
-          NodePath.join(claudeRemoteHome, "projects", encodedPlaceholder, "sess-1.jsonl"),
-        ),
-      ).toBe(true);
-      expect(
-        NodeFS.existsSync(
-          NodePath.join(claudeRemoteHome, "projects", "-home-dev-code-secret-repo"),
-        ),
-      ).toBe(false);
-      expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, "plugins"))).toBe(false);
-    } finally {
-      NodeFS.rmSync(root, { recursive: true, force: true });
-    }
-  }),
+        const claudeRemoteHome = yield* prepareRemoteClaudeHome({
+          stateDir,
+          instanceId: "phi-cpa-claude",
+          projectId: "proj-42",
+          cwd: placeholderCwd,
+          sourceClaudeHome: srcClaude,
+        });
+        expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, ".credentials.json"))).toBe(true);
+        const claudeJson = JSON.parse(
+          NodeFS.readFileSync(NodePath.join(claudeRemoteHome, ".claude.json"), "utf8"),
+        ) as Record<string, unknown>;
+        expect(claudeJson.hasCompletedOnboarding).toBe(true);
+        expect(claudeJson.oauthAccount).toEqual({ accountUuid: "acct-1" });
+        expect(claudeJson.projects).toBeUndefined();
+        expect(claudeJson.mcpServers).toBeUndefined();
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(claudeRemoteHome, "projects", encodedPlaceholder, "sess-1.jsonl"),
+          ),
+        ).toBe(true);
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(claudeRemoteHome, "projects", "-home-dev-code-secret-repo"),
+          ),
+        ).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, "plugins"))).toBe(false);
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
 );
