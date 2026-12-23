@@ -711,7 +711,11 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           const outcome = yield* mcpServer
             .callTool({
               name: callName,
-              arguments: (rawArgs as Record<string, unknown> | undefined) ?? {},
+              arguments: withoutUndeclaredToolSummary(
+                (rawArgs as Record<string, unknown> | undefined) ?? {},
+                mcpServer.tools.find((candidate) => candidate.tool.name === callName)?.tool
+                  .inputSchema,
+              ),
             })
             .pipe(
               Effect.provideService(McpSchema.McpServerClient, statelessClient),

@@ -1797,6 +1797,13 @@ it.effect(
         failure: OrchestratorMcpFailure,
         failureMode: "return",
       }),
+      Tool.make("delegate_task", {
+        description: "Delegate a task to a child agent.",
+        parameters: Schema.Struct({ task: Schema.String }),
+        success: Schema.Struct({ taskId: Schema.String }),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+      }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
       Tool.make("environment_links", {
         description: "Must stay hidden from remote threads.",
         success: Schema.Struct({ ok: Schema.Boolean }),
@@ -1808,6 +1815,9 @@ it.effect(
       RemoteTestToolkit,
       McpToolAccess.toLayer(RemoteTestToolkit, {
         orchestrator_capabilities: McpToolAccess.reads(() => Effect.succeed({ remote: true })),
+        delegate_task: McpToolAccess.reads(({ task }) =>
+          Effect.succeed({ taskId: `task:${task}` }),
+        ),
         environment_links: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
       }),
     );
@@ -1877,9 +1887,10 @@ it.effect(
         expect(listedNames).toContain("read_files");
         expect(listedNames).toContain("edit_project_files");
         expect(listedNames).toContain("orchestrator_capabilities");
+        expect(listedNames).toContain("delegate_task");
         expect(listedNames).not.toContain("environment_links");
 
-        // 2. Allowlisted orchestration tool executes on the built-in MCP server.
+        // 2. Allowlisted orchestration tools execute on the built-in MCP server (and strip agy's toolSummary).
         const capRes = yield* rpc({
           jsonrpc: "2.0",
           id: 2,
@@ -1892,6 +1903,23 @@ it.effect(
           id: 2,
           result: {
             structuredContent: { remote: true },
+          },
+        });
+        const delegateRes = yield* rpc({
+          jsonrpc: "2.0",
+          id: 21,
+          method: "tools/call",
+          params: {
+            name: "delegate_task",
+            arguments: { task: "audit", toolSummary: "Delegate audit" },
+          },
+        });
+        expect(delegateRes.status).toBe(200);
+        expect(yield* delegateRes.json).toMatchObject({
+          jsonrpc: "2.0",
+          id: 21,
+          result: {
+            structuredContent: { taskId: "task:audit" },
           },
         });
 

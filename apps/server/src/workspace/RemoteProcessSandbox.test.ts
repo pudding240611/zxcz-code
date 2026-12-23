@@ -410,3 +410,56 @@ effectIt.effect(
       }
     }),
 );
+
+effectIt.effect(
+  "mounts extra helper executables read-only without exposing their parent home directories",
+  () =>
+    Effect.gen(function* () {
+      const root = makeTempDir("zxcz-sandbox-extra-exec-");
+      try {
+        const hostHome = NodePath.join(root, "home", "dev");
+        const stateDir = NodePath.join(hostHome, ".zxcz", "userdata");
+        const bridgeBin = NodePath.join(
+          hostHome,
+          ".zxcz",
+          "runtime",
+          "versions",
+          "0.1.14-fork.46",
+          "zxcz",
+        );
+        const secretFile = NodePath.join(stateDir, "secrets", "token");
+        const fakeBwrap = NodePath.join(root, "bwrap");
+        NodeFS.mkdirSync(NodePath.dirname(bridgeBin), { recursive: true });
+        NodeFS.mkdirSync(NodePath.dirname(secretFile), { recursive: true });
+        NodeFS.writeFileSync(bridgeBin, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]));
+        NodeFS.chmodSync(bridgeBin, 0o755);
+        NodeFS.writeFileSync(secretFile, "super-secret", { mode: 0o600 });
+        NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+        const prepared = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          extraExecutables: [{ command: bridgeBin, args: [] }],
+          env: { HOME: hostHome },
+          sandboxTempParent: root,
+          stateDir,
+          hostHome,
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          resolvConfPath: "",
+        });
+
+        expect(prepared.sandboxed).toBe(true);
+        const roBinds = collectArgPairs(prepared.args, "--ro-bind");
+        expect(roBinds).toContainEqual([bridgeBin, bridgeBin]);
+        expect(roBinds.some(([src]) => src === NodePath.join(hostHome, ".zxcz"))).toBe(false);
+        expect(roBinds.some(([src]) => src === stateDir)).toBe(false);
+        expect(roBinds.some(([src]) => src === hostHome)).toBe(false);
+        yield* prepared.cleanup;
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);

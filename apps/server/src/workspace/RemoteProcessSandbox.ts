@@ -276,9 +276,15 @@ function extractScriptReferences(script: string): {
   return { execTargets, homeFiles, shebangInterpreter };
 }
 
+interface SandboxExecutableSpec {
+  readonly command: string;
+  readonly args?: ReadonlyArray<string> | undefined;
+}
+
 function collectExecutableMounts(input: {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  readonly extraExecutables?: ReadonlyArray<SandboxExecutableSpec> | undefined;
   readonly pathEnv: string | undefined;
   readonly hostHome: string;
   readonly stateDir?: string | undefined;
@@ -372,31 +378,38 @@ function collectExecutableMounts(input: {
     }
   };
 
-  inspectExecutable(input.command, 0);
+  const inspectCommand = (command: string, args: ReadonlyArray<string>) => {
+    inspectExecutable(command, 0);
 
-  // If spawning a JS/script interpreter directly (e.g. `node /path/to/cli.js`), bind its script root too.
-  const baseCommand = NodePath.posix.basename(input.command);
-  const firstArg = input.args[0];
-  if (
-    SCRIPT_INTERPRETERS.has(baseCommand) &&
-    typeof firstArg === "string" &&
-    firstArg.startsWith("/") &&
-    NodeFS.existsSync(firstArg)
-  ) {
-    try {
-      const realScript = NodeFS.realpathSync(firstArg);
-      const runtimeRoot = narrowRuntimeRootForPath(realScript, deniedRoots);
-      if (runtimeRoot !== undefined) {
-        addRoBind(runtimeRoot, runtimeRoot);
-      } else {
-        addRoBind(realScript, realScript);
+    // If spawning a JS/script interpreter directly (e.g. `node /path/to/cli.js`), bind its script root too.
+    const baseCommand = NodePath.posix.basename(command);
+    const firstArg = args[0];
+    if (
+      SCRIPT_INTERPRETERS.has(baseCommand) &&
+      typeof firstArg === "string" &&
+      firstArg.startsWith("/") &&
+      NodeFS.existsSync(firstArg)
+    ) {
+      try {
+        const realScript = NodeFS.realpathSync(firstArg);
+        const runtimeRoot = narrowRuntimeRootForPath(realScript, deniedRoots);
+        if (runtimeRoot !== undefined) {
+          addRoBind(runtimeRoot, runtimeRoot);
+        } else {
+          addRoBind(realScript, realScript);
+        }
+        if (firstArg !== realScript && !isWithinDirectory(firstArg, "/usr")) {
+          addRoBind(realScript, firstArg);
+        }
+      } catch {
+        // Ignore unreadable script path; execution will report the real error.
       }
-      if (firstArg !== realScript && !isWithinDirectory(firstArg, "/usr")) {
-        addRoBind(realScript, firstArg);
-      }
-    } catch {
-      // Ignore unreadable script path; execution will report the real error.
     }
+  };
+
+  inspectCommand(input.command, input.args);
+  for (const extra of input.extraExecutables ?? []) {
+    inspectCommand(extra.command, extra.args ?? []);
   }
 
   return plan;
@@ -473,6 +486,7 @@ function appendSystemRootMounts(args: Array<string>, hostPlatform: NodeJS.Platfo
 interface RemoteSandboxCommandInput {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  readonly extraExecutables?: ReadonlyArray<SandboxExecutableSpec> | undefined;
   readonly cwd?: string | undefined;
   readonly env: NodeJS.ProcessEnv;
   readonly writablePaths?: ReadonlyArray<string> | undefined;
@@ -639,6 +653,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   const execMounts = collectExecutableMounts({
     command: input.command,
     args: input.args,
+    extraExecutables: input.extraExecutables,
     pathEnv: sanitizedEnv.PATH ?? input.env.PATH,
     hostHome,
     stateDir: input.stateDir,
