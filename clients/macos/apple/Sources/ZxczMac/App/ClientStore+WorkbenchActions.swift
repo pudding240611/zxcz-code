@@ -165,6 +165,59 @@ extension ClientStore {
         }
     }
 
+    func lookupSourceControlRepository(
+        provider: String,
+        repository: String
+    ) async throws -> FfiSourceControlRepositoryInfo {
+        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRepository = repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedProvider.isEmpty, !trimmedRepository.isEmpty else {
+            throw NSError(
+                domain: "ZxczMac",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Provider and repository name are required."]
+            )
+        }
+        return try await runTypedCore { core, env in
+            try core.lookupSourceControlRepository(
+                environmentId: env,
+                provider: trimmedProvider,
+                repository: trimmedRepository
+            )
+        }
+    }
+
+    @discardableResult
+    func startProjectClone(
+        title: String,
+        destinationPath: String,
+        provider: String? = nil,
+        repository: String? = nil,
+        remoteUrl: String? = nil,
+        cloneProtocol: String? = nil
+    ) async throws -> FfiProjectCloneStartResult {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDestination = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedDestination.isEmpty else {
+            throw NSError(
+                domain: "ZxczMac",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Project name and destination path are required."]
+            )
+        }
+        return try await runTypedCore { core, env in
+            try core.startProjectClone(
+                environmentId: env,
+                title: trimmedTitle,
+                destinationPath: trimmedDestination,
+                provider: provider,
+                repository: repository,
+                remoteUrl: remoteUrl,
+                protocol: cloneProtocol
+            )
+        }
+    }
+
     func updateProject(projectId: String, title: String? = nil, pinned: Bool? = nil, archived: Bool? = nil) async throws {
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         try await runTypedCore { core, env in

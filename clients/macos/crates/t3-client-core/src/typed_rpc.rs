@@ -1,14 +1,17 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use t3_wire::methods;
 use t3_wire::typed_rpc::{
     CustomDispatchMessageCommand, FilesystemBrowseInput, FilesystemBrowseResult,
     ForkSourcePointWire, GetThreadFamilyInput, GetThreadFamilyResult, LaunchInitialMessageWire,
     LaunchThreadInputWire, LaunchThreadModelSelectionWire, LaunchThreadResultWire,
-    LaunchWorkspaceStrategyWire, ProjectCreateCommand, ProjectCreateNewInput,
-    ProjectDeleteCommand, ProjectEntriesResult, ProjectListEntriesInput, ProjectReadFileInput,
-    ProjectReadFileResult, ProjectSearchContentsInput, ProjectSearchContentsResult,
-    ProjectSearchEntriesInput, ProjectUpdateCommand, SearchThreadsInput, SearchThreadsResult,
-    ThreadForkCommand, VcsListRefsInput, VcsListRefsResult, VcsPullInput, VcsSwitchRefInput,
-    rpc_methods,
+    LaunchWorkspaceStrategyWire, ProjectCloneStartInput, ProjectCloneStartResult,
+    ProjectCreateCommand, ProjectCreateNewInput, ProjectDeleteCommand, ProjectEntriesResult,
+    ProjectListEntriesInput, ProjectReadFileInput, ProjectReadFileResult,
+    ProjectSearchContentsInput, ProjectSearchContentsResult, ProjectSearchEntriesInput,
+    ProjectUpdateCommand, SearchThreadsInput, SearchThreadsResult,
+    SourceControlLookupRepositoryInput, SourceControlRepositoryInfoWire, ThreadForkCommand,
+    VcsListRefsInput, VcsListRefsResult, VcsPullInput, VcsSwitchRefInput, rpc_methods,
 };
 use t3_wire::{DispatchMode, thread_simple_command, thread_snooze_command, thread_unsnooze_command};
 
@@ -43,6 +46,57 @@ pub struct FfiFilesystemEntry {
 pub struct FfiFilesystemBrowseResult {
     pub parent_path: String,
     pub entries: Vec<FfiFilesystemEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSourceControlRepositoryInfo {
+    pub provider: String,
+    pub name_with_owner: String,
+    pub url: String,
+    pub ssh_url: String,
+}
+
+impl From<SourceControlRepositoryInfoWire> for FfiSourceControlRepositoryInfo {
+    fn from(wire: SourceControlRepositoryInfoWire) -> Self {
+        Self {
+            provider: wire.provider,
+            name_with_owner: wire.name_with_owner,
+            url: wire.url,
+            ssh_url: wire.ssh_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProjectCloneStartResult {
+    pub project_id: String,
+    pub cwd: String,
+    pub remote_url: String,
+    pub repository: Option<FfiSourceControlRepositoryInfo>,
+}
+
+fn format_utc_iso8601(now: SystemTime) -> String {
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -132,6 +186,85 @@ impl T3ClientCore {
         let _: serde_json::Value =
             self.call_typed_rpc(&environment_id, rpc_methods::PROJECTS_CREATE_NEW, &input)?;
         Ok(())
+    }
+
+    pub fn lookup_source_control_repository(
+        &self,
+        environment_id: String,
+        provider: String,
+        repository: String,
+    ) -> Result<FfiSourceControlRepositoryInfo, CoreError> {
+        let trimmed_provider = provider.trim();
+        let trimmed_repo = repository.trim();
+        if trimmed_provider.is_empty() || trimmed_repo.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Provider and repository are required.".into(),
+            });
+        }
+        let input = SourceControlLookupRepositoryInput {
+            provider: trimmed_provider.to_string(),
+            repository: trimmed_repo.to_string(),
+        };
+        let res: SourceControlRepositoryInfoWire = self.call_typed_rpc(
+            &environment_id,
+            rpc_methods::SOURCE_CONTROL_LOOKUP_REPOSITORY,
+            &input,
+        )?;
+        Ok(res.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_project_clone(
+        &self,
+        environment_id: String,
+        title: String,
+        destination_path: String,
+        provider: Option<String>,
+        repository: Option<String>,
+        remote_url: Option<String>,
+        protocol: Option<String>,
+    ) -> Result<FfiProjectCloneStartResult, CoreError> {
+        let trimmed_title = title.trim();
+        let trimmed_destination = destination_path.trim();
+        let clean_opt = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let provider = clean_opt(provider);
+        let repository = clean_opt(repository);
+        let remote_url = clean_opt(remote_url);
+        let protocol = clean_opt(protocol);
+
+        if trimmed_title.is_empty() || trimmed_destination.is_empty() {
+            return Err(CoreError::InvalidArgument {
+                message: "Project title and destination path are required.".into(),
+            });
+        }
+        if remote_url.is_none() && (provider.is_none() || repository.is_none()) {
+            return Err(CoreError::InvalidArgument {
+                message: "Either a Git URL or a source control repository is required.".into(),
+            });
+        }
+
+        let input = ProjectCloneStartInput {
+            project_id: format!("proj:{}", uuid::Uuid::new_v4()),
+            title: trimmed_title.to_string(),
+            created_at: format_utc_iso8601(SystemTime::now()),
+            provider,
+            repository,
+            remote_url,
+            destination_path: trimmed_destination.to_string(),
+            protocol,
+        };
+        let res: ProjectCloneStartResult =
+            self.call_typed_rpc(&environment_id, rpc_methods::PROJECT_CLONE_START, &input)?;
+        Ok(FfiProjectCloneStartResult {
+            project_id: res.project_id,
+            cwd: res.cwd,
+            remote_url: res.remote_url,
+            repository: res.repository.map(Into::into),
+        })
     }
 
     pub fn update_project(

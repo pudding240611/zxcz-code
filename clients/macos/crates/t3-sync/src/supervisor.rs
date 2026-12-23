@@ -47,8 +47,10 @@ const CLIENT_ACTIVITY_TTL_MS: u64 = 45_000;
 
 fn rpc_timeout_for(method: &str) -> Duration {
     match method {
-        "projects.mutate" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
-        methods::SERVER_REFRESH_PROVIDERS => REFRESH_PROVIDERS_RPC_TIMEOUT,
+        "projects.mutate" | "projectClone.start" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
+        methods::SERVER_REFRESH_PROVIDERS | "sourceControl.lookupRepository" => {
+            REFRESH_PROVIDERS_RPC_TIMEOUT
+        }
         _ => DEFAULT_RPC_TIMEOUT,
     }
 }
@@ -1425,6 +1427,7 @@ fn is_read_only_rpc(method: &str) -> bool {
             | "projects.searchEntries"
             | "projects.readFile"
             | "filesystem.browse"
+            | "sourceControl.lookupRepository"
             | "pullRequests.list"
             | "pullRequests.detail"
             | "pullRequests.checks"
@@ -2127,9 +2130,14 @@ mod shutdown_tests {
     #[test]
     fn heavy_mutations_get_extended_rpc_timeout() {
         assert_eq!(rpc_timeout_for("projects.mutate"), Duration::from_secs(180));
+        assert_eq!(rpc_timeout_for("projectClone.start"), Duration::from_secs(180));
         assert_eq!(rpc_timeout_for("server.runStorageCleanup"), Duration::from_secs(180));
         assert_eq!(
             rpc_timeout_for(methods::SERVER_REFRESH_PROVIDERS),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            rpc_timeout_for("sourceControl.lookupRepository"),
             Duration::from_secs(45)
         );
         assert_eq!(rpc_timeout_for("orchestration.dispatchCommand"), DEFAULT_RPC_TIMEOUT);
