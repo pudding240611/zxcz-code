@@ -16,7 +16,7 @@ on:
           - macos-arm64
           - all
       version:
-        description: "Fork package version, for example 0.1.14-fork.1"
+        description: "Release package version, for example 0.1.15 or 0.1.14-fork.49"
         required: true
         type: string
       publish:
@@ -105,8 +105,8 @@ jobs:
           else
             package_version="$REQUESTED_VERSION"
           fi
-          if [[ ! "$package_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.14-fork.1."
+          if [[ ! "$package_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-fork\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z or X.Y.Z-fork.N, for example 0.1.15 or 0.1.14-fork.1."
             exit 1
           fi
           echo "PACKAGE_VERSION=$package_version" >> "$GITHUB_ENV"
@@ -228,8 +228,8 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [[ ! "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Use a version in the form X.Y.Z-fork.N, for example 0.1.14-fork.1."
+          if [[ ! "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-fork\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::Use a version in the form X.Y.Z or X.Y.Z-fork.N, for example 0.1.15 or 0.1.14-fork.1."
             exit 1
           fi
           {
