@@ -1991,6 +1991,12 @@ interface ActiveAcpTurn {
   promptSequence: number;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
+  /** Most recent local tool denied by remote workspace policy in the current prompt. */
+  remoteDeniedToolTitle: string | undefined;
+  /** True once non-empty assistant text arrived after the latest remote-workspace denial. */
+  assistantOutputSinceRemoteDeny: boolean;
+  /** Automatic steer recoveries attempted after remote-workspace tool denials in this turn. */
+  remoteDeniedRecoveryAttempts: number;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
@@ -2024,6 +2030,10 @@ const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
 const ACP_INACTIVITY_RECOVERY_SETUP_TIMEOUT = Duration.seconds(120);
 /** Bounds `readPromptBackgroundActivity`; send and steer hold runtime permits while it runs. */
 const PROMPT_BACKGROUND_ACTIVITY_READ_TIMEOUT = Duration.seconds(5);
+const MAX_REMOTE_DENIED_RECOVERY_ATTEMPTS = 2;
+
+const buildRemoteDeniedToolRecoveryPrompt = (toolTitle: string): string =>
+  `Your previous local tool call (${toolTitle}) was denied by the remote workspace sandbox, which stopped the turn. Do not call built-in local shell or filesystem tools; continue the user's request using only the \`workspace\` MCP tools (such as \`run_shell\`, \`read_files\`, \`write_files\`, \`list_files\`, \`search_files\`, \`delegate_task\`).`;
 
 type PromptOutcomeCheck = Effect.Success<
   ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>
@@ -7662,6 +7672,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ) {
                   context.earlyInjectedReportObserved = true;
                 }
+                if (text.trim().length > 0) {
+                  context.assistantOutputSinceRemoteDeny = true;
+                }
                 yield* appendText(context, "assistant", text, update.messageId);
               }
               break;
@@ -7683,6 +7696,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return display === undefined ? [] : [display];
                 })
                 .join("\n");
+              if (update.sessionUpdate === "agent_message" && text.trim().length > 0) {
+                context.assistantOutputSinceRemoteDeny = true;
+              }
               yield* replaceText(
                 context,
                 update.sessionUpdate === "user_message"
@@ -8947,8 +8963,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const context = followsAgentWorkState
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
+                  const effectivePolicy = context?.input.runtimePolicy ?? latestRuntimePolicy;
                   const disposition = dispositionFor(
-                    context?.input.runtimePolicy ?? latestRuntimePolicy,
+                    effectivePolicy,
                     policyRequest(
                       params.sessionId === (yield* Ref.get(activeSessionId))
                         ? context?.tools.get(params.toolCall.toolCallId)
@@ -8956,6 +8973,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ),
                   );
                   if (disposition === "allow") {
+                    if (context !== null) {
+                      context.remoteDeniedToolTitle = undefined;
+                      context.assistantOutputSinceRemoteDeny = false;
+                    }
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);
                     return {
                       _tag: "Immediate" as const,
@@ -8966,6 +8987,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     };
                   }
                   if (disposition === "deny") {
+                    if (effectivePolicy.remoteWorkspace === true && context !== null) {
+                      context.remoteDeniedToolTitle =
+                        params.toolCall.title?.trim() || params.toolCall.kind || "local tool";
+                      context.assistantOutputSinceRemoteDeny = false;
+                    }
                     const optionId = selectPermissionOptionId(answerableParams, "decline");
                     return {
                       _tag: "Immediate" as const,
@@ -11628,6 +11654,60 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     (context.interrupted
                       ? undefined
                       : stopReasonFailure(result.stopReason, result.error));
+                  const remoteDeniedToolTitle =
+                    failure === undefined &&
+                    !context.interrupted &&
+                    context.input.runtimePolicy.remoteWorkspace === true &&
+                    !context.assistantOutputSinceRemoteDeny &&
+                    (result.stopReason === "end_turn" || result.stopReason === "cancelled")
+                      ? context.remoteDeniedToolTitle
+                      : undefined;
+                  if (remoteDeniedToolTitle !== undefined) {
+                    context.remoteDeniedToolTitle = undefined;
+                    const remoteDeniedFailure = makeProviderFailure({
+                      message: `Remote workspace denied local tool call (${remoteDeniedToolTitle}), which ended the turn. Retry using workspace MCP tools.`,
+                      code: "remote_tool_denied",
+                      class: "provider_error",
+                    });
+                    if (
+                      steersWithPrompt &&
+                      context.remoteDeniedRecoveryAttempts < MAX_REMOTE_DENIED_RECOVERY_ATTEMPTS
+                    ) {
+                      context.remoteDeniedRecoveryAttempts += 1;
+                      yield* steerWithPrompt({
+                        threadId: context.input.threadId,
+                        runId: context.input.runId,
+                        providerThread: context.input.providerThread,
+                        providerTurnId: context.providerTurnId,
+                        message: {
+                          ...context.input.message,
+                          text: buildRemoteDeniedToolRecoveryPrompt(remoteDeniedToolTitle),
+                          attachments: [],
+                        },
+                      }).pipe(
+                        Effect.catchCause(() =>
+                          runRuntimeCallbackAtGeneration(
+                            settle.generation,
+                            Effect.gen(function* () {
+                              if (context.finalized || context.interrupted) return;
+                              yield* Ref.set(runtimeRestartRequired, true);
+                              yield* terminalizeOpenForegroundTools(context, "failed");
+                              yield* finalizeTurn(context, "failed", remoteDeniedFailure, {
+                                childTurnsContinue: hasSurvivingBackgroundWork(context),
+                              });
+                            }),
+                          ),
+                        ),
+                        Effect.forkIn(sessionScope),
+                      );
+                      return;
+                    }
+                    yield* terminalizeOpenForegroundTools(context, "failed");
+                    yield* finalizeTurn(context, "failed", remoteDeniedFailure, {
+                      childTurnsContinue: hasSurvivingBackgroundWork(context),
+                    });
+                    return;
+                  }
                   const status =
                     failure !== undefined
                       ? "failed"
@@ -11992,6 +12072,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               outcomeResumed: false,
+              remoteDeniedToolTitle: undefined,
+              assistantOutputSinceRemoteDeny: false,
+              remoteDeniedRecoveryAttempts: 0,
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
@@ -12422,6 +12505,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }
                     context.promptSettled = false;
                     context.promptSettledStatus = null;
+                    context.remoteDeniedToolTitle = undefined;
+                    context.assistantOutputSinceRemoteDeny = false;
                     context.backgroundFinalizeGeneration += 1;
                     context.latestPromptIsCompaction = isCompactCommand(turnInput.message);
                     context.promptSentAt = yield* Clock.currentTimeMillis;

@@ -196,6 +196,12 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
 const ANTIGRAVITY_INACTIVITY_RESUME_PROMPT =
   "Continue where you left off. Your previous response stalled before finishing, so the session was restarted and resumed. If a command or state-changing action may already have run, verify its state before repeating it.";
 
+const REMOTE_WORKSPACE_ANTIGRAVITY_INSTRUCTIONS = [
+  "This thread is bound to a remote workspace.",
+  "Never call built-in local shell or filesystem tools (such as run_command, read_file, write_file, edit_file, list_dir, grep_search, or find_by_name) for project work: they are denied by the remote sandbox, and denying a tool call cancels the current turn.",
+  "Always use the `workspace` MCP server tools (`run_shell`, `read_files`, `write_files`, `list_files`, `search_files`, `orchestrator_capabilities`, `delegate_task`, etc.) to inspect, edit, test, or delegate work in the remote repository.",
+].join("\n");
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
@@ -225,7 +231,9 @@ export function makeAntigravityAcpAdapterFlavor(
             ...input,
             remoteWorkspace: isRemote,
             clientFileReads: !isRemote,
-            ...(isRemote ? {} : { sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS }),
+            sessionSystemPromptAppend: isRemote
+              ? REMOTE_WORKSPACE_ANTIGRAVITY_INSTRUCTIONS
+              : PULL_REQUEST_LINKING_INSTRUCTIONS,
             eagerMcpServers: ["workspace"],
           }),
         )
