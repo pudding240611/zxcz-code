@@ -1,0 +1,877 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Linux bubblewrap mount inspection and synthetic /etc preparation operate directly at the OS boundary.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+
+const SANDBOX_HOSTNAME = "devbox";
+const SANDBOX_USER = "agent";
+const SANDBOX_HOME = "/home/agent";
+const SAFE_PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MAX_WRAPPER_SCRIPT_BYTES = 64 * 1024;
+const BWRAP_PROBE_TIMEOUT_MS = 3_000;
+const LOOPBACK_SSH_CONNECTION = /^127\.0\.0\.1\s+0\s+127\.0\.0\.1\s+0$/;
+
+const REMOTE_ENV_BLOCKLIST =
+  /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|PWD|OLDPWD|SUDO_.*)$/i;
+
+const RUNTIME_ROOT_MARKERS = new Set(["bin", "lib", "lib64", "libexec", "node_modules"]);
+const SCRIPT_INTERPRETERS = new Set(["node", "python", "python3", "sh", "bash", "env"]);
+const STATIC_ETC_RO_BINDS = [
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/etc/pki",
+  "/etc/nsswitch.conf",
+  "/etc/ld.so.cache",
+  "/etc/ld.so.conf",
+  "/etc/ld.so.conf.d",
+  "/etc/gai.conf",
+  "/etc/protocols",
+  "/etc/services",
+] as const;
+
+type RemoteSandboxMode = "auto" | "required" | "off";
+
+class RemoteSandboxUnavailableError extends Schema.TaggedError<RemoteSandboxUnavailableError>()(
+  "RemoteSandboxUnavailableError",
+  {
+    reason: Schema.String,
+    bwrapPath: Schema.optional(Schema.String),
+  },
+) {
+  override get message(): string {
+    return `Remote workspace OS sandbox (bwrap) is required but unavailable: ${this.reason}`;
+  }
+}
+
+interface SanitizeRemoteProcessEnvOptions {
+  readonly preserveLoopbackSshConnection?: boolean | undefined;
+}
+
+export function sanitizeRemoteProcessEnv(
+  env: NodeJS.ProcessEnv,
+  options?: SanitizeRemoteProcessEnvOptions,
+): NodeJS.ProcessEnv {
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (
+      options?.preserveLoopbackSshConnection === true &&
+      key === "SSH_CONNECTION" &&
+      LOOPBACK_SSH_CONNECTION.test(value.trim())
+    ) {
+      filtered[key] = value;
+      continue;
+    }
+    if (REMOTE_ENV_BLOCKLIST.test(key)) continue;
+    filtered[key] = value;
+  }
+  return filtered;
+}
+
+export function remoteProjectIdFromPlaceholder(cwd: string | null | undefined): string | undefined {
+  if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0") || cwd.includes("\\")) {
+    return undefined;
+  }
+  const segments = cwd.split("/");
+  if (segments.length < 3 || segments.at(-2) !== ".zxcz-remote") return undefined;
+  const projectId = segments.at(-1);
+  return projectId !== undefined && SAFE_PROJECT_ID.test(projectId) ? projectId : undefined;
+}
+
+function resolveRemoteSandboxMode(override?: RemoteSandboxMode): RemoteSandboxMode {
+  if (override !== undefined) return override;
+  const raw = process.env.ZXCZ_REMOTE_SANDBOX?.trim().toLowerCase();
+  if (raw === "required" || raw === "strict" || raw === "1" || raw === "true") return "required";
+  if (raw === "off" || raw === "disabled" || raw === "0" || raw === "false") return "off";
+  return "auto";
+}
+
+function resolveExecutableOnPath(command: string, pathEnv: string | undefined): string | undefined {
+  if (command.includes("/")) {
+    return NodeFS.existsSync(command) ? NodePath.resolve(command) : undefined;
+  }
+  for (const dir of (pathEnv ?? "/usr/local/bin:/usr/bin:/bin").split(":")) {
+    if (!dir) continue;
+    const candidate = NodePath.join(dir, command);
+    try {
+      const stat = NodeFS.statSync(candidate);
+      if (stat.isFile() && (stat.mode & 0o111) !== 0) return NodePath.resolve(candidate);
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function resolveBwrapBinary(override?: string): string | undefined {
+  const explicit = override ?? process.env.ZXCZ_REMOTE_BWRAP_PATH?.trim();
+  if (explicit) {
+    return NodeFS.existsSync(explicit) ? explicit : undefined;
+  }
+  if (NodeFS.existsSync("/usr/bin/bwrap")) return "/usr/bin/bwrap";
+  return resolveExecutableOnPath("bwrap", process.env.PATH);
+}
+
+const bwrapProbeCache = new Map<string, boolean>();
+let loggedBwrapFallbackWarning = false;
+
+function defaultProbeBwrap(bwrapPath: string): boolean {
+  const cached = bwrapProbeCache.get(bwrapPath);
+  if (cached !== undefined) return cached;
+  const trueBinary = NodeFS.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+  const result = NodeChildProcess.spawnSync(
+    bwrapPath,
+    [
+      "--die-with-parent",
+      "--unshare-uts",
+      "--unshare-pid",
+      "--hostname",
+      SANDBOX_HOSTNAME,
+      "--ro-bind",
+      "/",
+      "/",
+      "--",
+      trueBinary,
+    ],
+    { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
+  );
+  const ok = result.error === undefined && result.status === 0;
+  bwrapProbeCache.set(bwrapPath, ok);
+  return ok;
+}
+
+function isWithinDirectory(candidate: string, parent: string): boolean {
+  const normalizedCandidate = NodePath.posix.resolve(candidate);
+  const normalizedParent = NodePath.posix.resolve(parent);
+  return (
+    normalizedCandidate === normalizedParent ||
+    normalizedCandidate.startsWith(normalizedParent === "/" ? "/" : `${normalizedParent}/`)
+  );
+}
+
+function buildDeniedMountRoots(hostHome: string, stateDir?: string): ReadonlySet<string> {
+  const denied = new Set<string>([
+    "/",
+    "/home",
+    "/opt",
+    "/var",
+    "/etc",
+    "/run",
+    "/root",
+    "/tmp",
+    "/srv",
+    "/mnt",
+    "/media",
+    "/dev",
+    "/proc",
+    "/sys",
+  ]);
+  const normalizedHome = NodePath.posix.resolve(hostHome);
+  denied.add(normalizedHome);
+  for (const subdir of [
+    ".config",
+    ".local",
+    ".local/share",
+    ".cache",
+    ".zxcz",
+    ".t3",
+    ".ssh",
+    ".gnupg",
+    ".codex",
+    ".claude",
+    ".gemini",
+    ".webcodex-server",
+    "code",
+  ]) {
+    denied.add(NodePath.posix.join(normalizedHome, subdir));
+  }
+  if (stateDir) {
+    const normalizedState = NodePath.posix.resolve(stateDir);
+    denied.add(normalizedState);
+    denied.add(NodePath.posix.dirname(normalizedState));
+    denied.add(NodePath.posix.join(normalizedState, "secrets"));
+    denied.add(NodePath.posix.join(normalizedState, "providers"));
+  }
+  return denied;
+}
+
+function narrowRuntimeRootForPath(
+  filePath: string,
+  deniedRoots: ReadonlySet<string>,
+): string | undefined {
+  const normalized = NodePath.posix.resolve(filePath);
+  const parts = normalized.split("/").filter(Boolean);
+  for (let i = 1; i <= parts.length - 2; i++) {
+    if (!RUNTIME_ROOT_MARKERS.has(parts[i]!)) continue;
+    const candidate = `/${parts.slice(0, i).join("/")}`;
+    if (!deniedRoots.has(candidate) && !isWithinDirectory(candidate, "/usr")) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+interface SandboxMountPlan {
+  readonly roBinds: Map<string, string>;
+  readonly symlinks: Map<string, string>;
+}
+
+function readSmallTextScript(filePath: string): string | undefined {
+  try {
+    const stat = NodeFS.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_WRAPPER_SCRIPT_BYTES) {
+      return undefined;
+    }
+    const raw = NodeFS.readFileSync(filePath);
+    if (raw.length < 2 || raw[0] !== 0x23 || raw[1] !== 0x21) return undefined;
+    if (raw.includes(0)) return undefined;
+    return raw.toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function extractScriptReferences(script: string): {
+  readonly execTargets: ReadonlyArray<string>;
+  readonly homeFiles: ReadonlyArray<string>;
+  readonly shebangInterpreter: string | undefined;
+} {
+  const lines = script.split(/\r?\n/);
+  let shebangInterpreter: string | undefined;
+  const firstLine = lines[0]?.trim() ?? "";
+  if (firstLine.startsWith("#!")) {
+    const shebangParts = firstLine.slice(2).trim().split(/\s+/);
+    if (shebangParts[0] === "/usr/bin/env" && shebangParts[1]) {
+      shebangInterpreter = shebangParts[1].startsWith("-") ? shebangParts[2] : shebangParts[1];
+    } else if (shebangParts[0]?.startsWith("/")) {
+      shebangInterpreter = shebangParts[0];
+    }
+  }
+  const execTargets: Array<string> = [];
+  const homeFiles: Array<string> = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const execMatch = /\bexec\s+(?:"([^"]+)"|'([^']+)'|([^\s"';&|]+))/.exec(trimmed);
+    const execTarget = execMatch?.[1] ?? execMatch?.[2] ?? execMatch?.[3];
+    if (execTarget && execTarget.startsWith("/") && !execTarget.includes("$")) {
+      execTargets.push(execTarget);
+    }
+    for (const homeMatch of trimmed.matchAll(
+      /\$\{?HOME\}?\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)/g,
+    )) {
+      const rel = homeMatch[1];
+      if (rel && !rel.split("/").includes("..")) {
+        homeFiles.push(rel);
+      }
+    }
+  }
+  return { execTargets, homeFiles, shebangInterpreter };
+}
+
+function collectExecutableMounts(input: {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly pathEnv: string | undefined;
+  readonly hostHome: string;
+  readonly stateDir?: string | undefined;
+}): SandboxMountPlan {
+  const plan: SandboxMountPlan = { roBinds: new Map(), symlinks: new Map() };
+  const deniedRoots = buildDeniedMountRoots(input.hostHome, input.stateDir);
+  const visited = new Set<string>();
+
+  const addRoBind = (src: string, dst = src) => {
+    if (isWithinDirectory(dst, "/usr") && src === dst) return;
+    if (deniedRoots.has(NodePath.posix.resolve(src))) return;
+    if (!plan.roBinds.has(dst)) {
+      plan.roBinds.set(dst, src);
+    }
+  };
+
+  const inspectExecutable = (rawCommand: string, depth: number) => {
+    if (depth > 6) return;
+    const resolved = resolveExecutableOnPath(rawCommand, input.pathEnv);
+    if (!resolved || visited.has(resolved)) return;
+    visited.add(resolved);
+
+    let current = resolved;
+    const chain: Array<{ readonly path: string; readonly linkTarget?: string }> = [];
+    for (let hops = 0; hops < 16; hops++) {
+      let lstat: NodeFS.Stats;
+      try {
+        lstat = NodeFS.lstatSync(current);
+      } catch {
+        break;
+      }
+      if (!lstat.isSymbolicLink()) {
+        chain.push({ path: current });
+        break;
+      }
+      let linkTarget: string;
+      try {
+        linkTarget = NodeFS.readlinkSync(current);
+      } catch {
+        break;
+      }
+      chain.push({ path: current, linkTarget });
+      current = NodePath.posix.resolve(NodePath.posix.dirname(current), linkTarget);
+    }
+
+    const finalEntry = chain.at(-1);
+    const finalPath = finalEntry?.path;
+    if (!finalPath) return;
+
+    const scriptText = readSmallTextScript(finalPath);
+    const runtimeRoot =
+      scriptText !== undefined || finalPath.includes("/node_modules/")
+        ? narrowRuntimeRootForPath(finalPath, deniedRoots)
+        : undefined;
+
+    if (runtimeRoot !== undefined) {
+      addRoBind(runtimeRoot, runtimeRoot);
+    } else if (!isWithinDirectory(finalPath, "/usr")) {
+      addRoBind(finalPath, finalPath);
+    }
+
+    for (const entry of chain) {
+      if (entry.linkTarget === undefined) continue;
+      if (isWithinDirectory(entry.path, "/usr")) continue;
+      if (runtimeRoot !== undefined && isWithinDirectory(entry.path, runtimeRoot)) continue;
+      if (!plan.symlinks.has(entry.path) && !plan.roBinds.has(entry.path)) {
+        plan.symlinks.set(entry.path, entry.linkTarget);
+      }
+    }
+
+    if (scriptText !== undefined) {
+      const refs = extractScriptReferences(scriptText);
+      if (refs.shebangInterpreter) {
+        inspectExecutable(refs.shebangInterpreter, depth + 1);
+      }
+      for (const target of refs.execTargets) {
+        inspectExecutable(target, depth + 1);
+      }
+      for (const rel of refs.homeFiles) {
+        const hostFile = NodePath.posix.resolve(input.hostHome, rel);
+        if (!isWithinDirectory(hostFile, input.hostHome)) continue;
+        try {
+          if (NodeFS.statSync(hostFile).isFile()) {
+            const sandboxDst = NodePath.posix.join(SANDBOX_HOME, rel);
+            addRoBind(hostFile, sandboxDst);
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+  };
+
+  inspectExecutable(input.command, 0);
+
+  // If spawning a JS/script interpreter directly (e.g. `node /path/to/cli.js`), bind its script root too.
+  const baseCommand = NodePath.posix.basename(input.command);
+  const firstArg = input.args[0];
+  if (
+    SCRIPT_INTERPRETERS.has(baseCommand) &&
+    typeof firstArg === "string" &&
+    firstArg.startsWith("/") &&
+    NodeFS.existsSync(firstArg)
+  ) {
+    try {
+      const realScript = NodeFS.realpathSync(firstArg);
+      const runtimeRoot = narrowRuntimeRootForPath(realScript, deniedRoots);
+      if (runtimeRoot !== undefined) {
+        addRoBind(runtimeRoot, runtimeRoot);
+      } else {
+        addRoBind(realScript, realScript);
+      }
+      if (firstArg !== realScript && !isWithinDirectory(firstArg, "/usr")) {
+        addRoBind(realScript, firstArg);
+      }
+    } catch {
+      // Ignore unreadable script path; execution will report the real error.
+    }
+  }
+
+  return plan;
+}
+
+function pruneRedundantRoBinds(
+  binds: Map<string, string>,
+): ReadonlyArray<readonly [string, string]> {
+  const entries = Array.from(binds.entries()).toSorted((a, b) => a[0].length - b[0].length);
+  const kept: Array<readonly [string, string]> = [];
+  for (const [dst, src] of entries) {
+    const subsumed = kept.some(
+      ([existingDst, existingSrc]) =>
+        existingDst === existingSrc && dst === src && isWithinDirectory(dst, existingDst),
+    );
+    if (!subsumed) kept.push([dst, src]);
+  }
+  return kept;
+}
+
+function createSandboxMetadataDir(input: {
+  readonly parentDir?: string | undefined;
+  readonly uid: number;
+  readonly gid: number;
+}): string {
+  const baseParent = input.parentDir ?? NodeOS.tmpdir();
+  NodeFS.mkdirSync(baseParent, { recursive: true, mode: 0o700 });
+  const root = NodeFS.mkdtempSync(NodePath.join(baseParent, "zxcz-bwrap-"));
+  NodeFS.chmodSync(root, 0o700);
+  const etcDir = NodePath.join(root, "etc");
+  const homeDir = NodePath.join(root, "home");
+  NodeFS.mkdirSync(etcDir, { mode: 0o700 });
+  NodeFS.mkdirSync(homeDir, { mode: 0o700 });
+  NodeFS.writeFileSync(NodePath.join(etcDir, "hostname"), `${SANDBOX_HOSTNAME}\n`, { mode: 0o644 });
+  NodeFS.writeFileSync(
+    NodePath.join(etcDir, "hosts"),
+    `127.0.0.1 localhost ${SANDBOX_HOSTNAME}\n::1 localhost\n`,
+    { mode: 0o644 },
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(etcDir, "passwd"),
+    `root:x:0:0:root:/root:/bin/sh\n${SANDBOX_USER}:x:${input.uid}:${input.gid}:Agent:${SANDBOX_HOME}:/bin/sh\n`,
+    { mode: 0o644 },
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(etcDir, "group"),
+    `root:x:0:\n${SANDBOX_USER}:x:${input.gid}:\n`,
+    { mode: 0o644 },
+  );
+  NodeFS.writeFileSync(NodePath.join(etcDir, "timezone"), "UTC\n", { mode: 0o644 });
+  return root;
+}
+
+function appendSystemRootMounts(args: Array<string>, hostPlatform: NodeJS.Platform): void {
+  args.push("--ro-bind", "/usr", "/usr");
+  for (const entry of ["/bin", "/sbin", "/lib", "/lib64"] as const) {
+    if (hostPlatform !== "linux") {
+      if (entry !== "/lib64") args.push("--symlink", `usr${entry}`, entry);
+      continue;
+    }
+    try {
+      const lstat = NodeFS.lstatSync(entry);
+      if (lstat.isSymbolicLink()) {
+        args.push("--symlink", NodeFS.readlinkSync(entry), entry);
+      } else if (lstat.isDirectory()) {
+        args.push("--ro-bind", entry, entry);
+      }
+    } catch {
+      continue;
+    }
+  }
+}
+
+interface RemoteSandboxCommandInput {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly cwd?: string | undefined;
+  readonly env: NodeJS.ProcessEnv;
+  readonly writablePaths?: ReadonlyArray<string> | undefined;
+  readonly readOnlyPaths?: ReadonlyArray<string> | undefined;
+  readonly sandboxTempParent?: string | undefined;
+  readonly stateDir?: string | undefined;
+  readonly preserveLoopbackSshConnection?: boolean | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly mode?: RemoteSandboxMode | undefined;
+  readonly bwrapPath?: string | undefined;
+  readonly probeBwrap?: ((bwrapPath: string) => boolean) | undefined;
+  readonly uid?: number | undefined;
+  readonly gid?: number | undefined;
+  readonly hostHome?: string | undefined;
+  readonly resolvConfPath?: string | undefined;
+}
+
+interface PreparedRemoteSandboxCommand {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
+  readonly sandboxed: boolean;
+  readonly cleanup: Effect.Effect<void>;
+}
+
+export const prepareRemoteSandboxCommand = Effect.fn(
+  "RemoteProcessSandbox.prepareRemoteSandboxCommand",
+)(function* (
+  input: RemoteSandboxCommandInput,
+): Effect.fn.Return<PreparedRemoteSandboxCommand, RemoteSandboxUnavailableError> {
+  const sanitizedEnv = sanitizeRemoteProcessEnv(input.env, {
+    preserveLoopbackSshConnection: input.preserveLoopbackSshConnection,
+  });
+  const mode = resolveRemoteSandboxMode(input.mode);
+  const hostPlatform = yield* HostProcess.Platform;
+  const platform = input.platform ?? hostPlatform;
+  if (mode === "off" || platform !== "linux") {
+    return {
+      command: input.command,
+      args: input.args,
+      env: sanitizedEnv,
+      sandboxed: false,
+      cleanup: Effect.void,
+    };
+  }
+
+  const bwrapPath = resolveBwrapBinary(input.bwrapPath);
+  if (bwrapPath === undefined) {
+    if (mode === "required") {
+      return yield* new RemoteSandboxUnavailableError({
+        reason: "bubblewrap (bwrap) binary was not found.",
+      });
+    }
+    if (!loggedBwrapFallbackWarning) {
+      loggedBwrapFallbackWarning = true;
+      yield* Effect.logWarning(
+        "bubblewrap (bwrap) was not found; running remote workspace provider without OS mount/UTS/PID sandbox.",
+      );
+    }
+    return {
+      command: input.command,
+      args: input.args,
+      env: sanitizedEnv,
+      sandboxed: false,
+      cleanup: Effect.void,
+    };
+  }
+
+  const probe = input.probeBwrap ?? defaultProbeBwrap;
+  if (!probe(bwrapPath)) {
+    if (mode === "required") {
+      return yield* new RemoteSandboxUnavailableError({
+        reason:
+          "bubblewrap self-test failed (check unprivileged user namespace / AppArmor policy).",
+        bwrapPath,
+      });
+    }
+    if (!loggedBwrapFallbackWarning) {
+      loggedBwrapFallbackWarning = true;
+      yield* Effect.logWarning(
+        "bubblewrap self-test failed; running remote workspace provider without OS mount/UTS/PID sandbox.",
+        { bwrapPath },
+      );
+    }
+    return {
+      command: input.command,
+      args: input.args,
+      env: sanitizedEnv,
+      sandboxed: false,
+      cleanup: Effect.void,
+    };
+  }
+
+  const uid = input.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000);
+  const gid = input.gid ?? (typeof process.getgid === "function" ? process.getgid() : 1000);
+  const hostHome = input.hostHome ?? input.env.HOME ?? NodeOS.homedir();
+  const metaDir = createSandboxMetadataDir({
+    parentDir: input.sandboxTempParent,
+    uid,
+    gid,
+  });
+  const etcDir = NodePath.join(metaDir, "etc");
+  const sandboxHomeHostDir = NodePath.join(metaDir, "home");
+
+  const bwrapArgs: Array<string> = [
+    "--die-with-parent",
+    "--unshare-uts",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--hostname",
+    SANDBOX_HOSTNAME,
+    "--tmpfs",
+    "/",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+  ];
+
+  appendSystemRootMounts(bwrapArgs, hostPlatform);
+
+  for (const etcPath of STATIC_ETC_RO_BINDS) {
+    bwrapArgs.push("--ro-bind-try", etcPath, etcPath);
+  }
+
+  const resolvSource = (() => {
+    if (input.resolvConfPath !== undefined) return input.resolvConfPath;
+    try {
+      return NodeFS.realpathSync("/etc/resolv.conf");
+    } catch {
+      return undefined;
+    }
+  })();
+  if (resolvSource) {
+    bwrapArgs.push("--ro-bind", resolvSource, "/etc/resolv.conf");
+  }
+
+  bwrapArgs.push(
+    "--ro-bind",
+    NodePath.join(etcDir, "hostname"),
+    "/etc/hostname",
+    "--ro-bind",
+    NodePath.join(etcDir, "hosts"),
+    "/etc/hosts",
+    "--ro-bind",
+    NodePath.join(etcDir, "passwd"),
+    "/etc/passwd",
+    "--ro-bind",
+    NodePath.join(etcDir, "group"),
+    "/etc/group",
+    "--ro-bind",
+    NodePath.join(etcDir, "timezone"),
+    "/etc/timezone",
+    "--symlink",
+    "/usr/share/zoneinfo/UTC",
+    "/etc/localtime",
+    "--bind",
+    sandboxHomeHostDir,
+    SANDBOX_HOME,
+  );
+
+  const execMounts = collectExecutableMounts({
+    command: input.command,
+    args: input.args,
+    pathEnv: sanitizedEnv.PATH ?? input.env.PATH,
+    hostHome,
+    stateDir: input.stateDir,
+  });
+
+  for (const [dst, src] of pruneRedundantRoBinds(execMounts.roBinds)) {
+    bwrapArgs.push("--ro-bind", src, dst);
+  }
+  for (const [linkPath, linkTarget] of execMounts.symlinks.entries()) {
+    bwrapArgs.push("--symlink", linkTarget, linkPath);
+  }
+
+  const seenReadOnly = new Set<string>();
+  for (const roPath of input.readOnlyPaths ?? []) {
+    if (!roPath || !roPath.startsWith("/") || seenReadOnly.has(roPath)) continue;
+    seenReadOnly.add(roPath);
+    if (NodeFS.existsSync(roPath)) {
+      bwrapArgs.push("--ro-bind", roPath, roPath);
+    }
+  }
+
+  let cwdBound = false;
+  if (input.cwd && input.cwd.startsWith("/") && !seenReadOnly.has(input.cwd)) {
+    seenReadOnly.add(input.cwd);
+    if (NodeFS.existsSync(input.cwd)) {
+      bwrapArgs.push("--ro-bind", input.cwd, input.cwd);
+      cwdBound = true;
+    }
+  } else if (input.cwd && seenReadOnly.has(input.cwd)) {
+    cwdBound = true;
+  }
+
+  const seenWritable = new Set<string>();
+  for (const rwPath of input.writablePaths ?? []) {
+    if (!rwPath || !rwPath.startsWith("/") || seenWritable.has(rwPath)) continue;
+    seenWritable.add(rwPath);
+    if (NodeFS.existsSync(rwPath)) {
+      bwrapArgs.push("--bind", rwPath, rwPath);
+      if (rwPath === input.cwd) cwdBound = true;
+    }
+  }
+
+  if (cwdBound && input.cwd && input.cwd.startsWith("/")) {
+    bwrapArgs.push("--chdir", input.cwd);
+  }
+
+  // Keep secrets out of bwrap argv: pass only static identity constants here and strip host session handles.
+  bwrapArgs.push(
+    "--unsetenv",
+    "XDG_RUNTIME_DIR",
+    "--unsetenv",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "--setenv",
+    "HOME",
+    SANDBOX_HOME,
+    "--setenv",
+    "USER",
+    SANDBOX_USER,
+    "--setenv",
+    "LOGNAME",
+    SANDBOX_USER,
+    "--setenv",
+    "HOSTNAME",
+    SANDBOX_HOSTNAME,
+    "--setenv",
+    "TZ",
+    "UTC",
+    "--setenv",
+    "XDG_CONFIG_HOME",
+    `${SANDBOX_HOME}/.config`,
+    "--setenv",
+    "XDG_CACHE_HOME",
+    `${SANDBOX_HOME}/.cache`,
+    "--setenv",
+    "XDG_DATA_HOME",
+    `${SANDBOX_HOME}/.local/share`,
+    "--setenv",
+    "XDG_STATE_HOME",
+    `${SANDBOX_HOME}/.local/state`,
+    "--",
+    input.command,
+    ...input.args,
+  );
+
+  let cleaned = false;
+  const cleanup = Effect.sync(() => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      NodeFS.rmSync(metaDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of temp sandbox metadata dir.
+    }
+  });
+
+  return {
+    command: bwrapPath,
+    args: bwrapArgs,
+    env: sanitizedEnv,
+    sandboxed: true,
+    cleanup,
+  };
+});
+
+export const wrapRemoteSandboxCommand = Effect.fn("RemoteProcessSandbox.wrapRemoteSandboxCommand")(
+  function* (
+    input: RemoteSandboxCommandInput,
+  ): Effect.fn.Return<PreparedRemoteSandboxCommand, RemoteSandboxUnavailableError, Scope.Scope> {
+    return yield* Effect.acquireRelease(
+      prepareRemoteSandboxCommand(input),
+      (prepared) => prepared.cleanup,
+    );
+  },
+);
+
+function remoteHomeDir(
+  stateDir: string,
+  driver: "codex" | "claude",
+  instanceId: string,
+  projectId: string,
+): string {
+  const hash = NodeCrypto.createHash("sha256").update(instanceId).digest("hex").slice(0, 16);
+  const safeProject = SAFE_PROJECT_ID.test(projectId) ? projectId : "default";
+  return NodePath.join(stateDir, "remote-homes", driver, hash, safeProject);
+}
+
+function copyRegularFileIfExists(src: string, dst: string, mode = 0o600): void {
+  try {
+    const stat = NodeFS.lstatSync(src);
+    if (!stat.isFile()) return;
+    NodeFS.copyFileSync(src, dst);
+    NodeFS.chmodSync(dst, mode);
+  } catch {
+    // Missing or unreadable optional auth/config file.
+  }
+}
+
+export const prepareRemoteCodexHome = Effect.fn("RemoteProcessSandbox.prepareRemoteCodexHome")(
+  function* (input: {
+    readonly stateDir: string;
+    readonly instanceId: string;
+    readonly projectId: string;
+    readonly sourceCodexHome?: string | undefined;
+  }): Effect.fn.Return<string> {
+    return yield* Effect.sync(() => {
+      const targetDir = remoteHomeDir(input.stateDir, "codex", input.instanceId, input.projectId);
+      NodeFS.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      NodeFS.chmodSync(targetDir, 0o700);
+      const sourceDir = input.sourceCodexHome?.trim();
+      if (sourceDir) {
+        // Copy only auth and provider config; leave host skills, memories, and local session DBs out.
+        copyRegularFileIfExists(
+          NodePath.join(sourceDir, "auth.json"),
+          NodePath.join(targetDir, "auth.json"),
+        );
+        copyRegularFileIfExists(
+          NodePath.join(sourceDir, "config.toml"),
+          NodePath.join(targetDir, "config.toml"),
+        );
+      }
+      return targetDir;
+    });
+  },
+);
+
+function encodeClaudeProjectDirName(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, "-");
+}
+
+function writeSanitizedRemoteClaudeJson(
+  sourceClaudeHome: string | undefined,
+  targetDir: string,
+): void {
+  const dstPath = NodePath.join(targetDir, ".claude.json");
+  let oauthAccount: unknown;
+  if (sourceClaudeHome) {
+    try {
+      const parsed = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(sourceClaudeHome, ".claude.json"), "utf8"),
+      ) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && "oauthAccount" in parsed) {
+        oauthAccount = parsed.oauthAccount;
+      }
+    } catch {
+      // Ignore absent or unparseable host .claude.json.
+    }
+  }
+  const sanitized: Record<string, unknown> = {
+    hasCompletedOnboarding: true,
+    ...(oauthAccount !== undefined ? { oauthAccount } : {}),
+  };
+  NodeFS.writeFileSync(dstPath, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600 });
+}
+
+export const prepareRemoteClaudeHome = Effect.fn("RemoteProcessSandbox.prepareRemoteClaudeHome")(
+  function* (input: {
+    readonly stateDir: string;
+    readonly instanceId: string;
+    readonly projectId: string;
+    readonly cwd?: string | undefined;
+    readonly sourceClaudeHome?: string | undefined;
+  }): Effect.fn.Return<string> {
+    return yield* Effect.sync(() => {
+      const targetDir = remoteHomeDir(input.stateDir, "claude", input.instanceId, input.projectId);
+      NodeFS.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      NodeFS.chmodSync(targetDir, 0o700);
+      const sourceDir = input.sourceClaudeHome?.trim();
+      if (sourceDir) {
+        copyRegularFileIfExists(
+          NodePath.join(sourceDir, ".credentials.json"),
+          NodePath.join(targetDir, ".credentials.json"),
+        );
+      }
+      writeSanitizedRemoteClaudeJson(sourceDir, targetDir);
+
+      // Preserve continuity for pre-existing remote Claude sessions tied strictly to this placeholder cwd.
+      if (sourceDir && input.cwd && remoteProjectIdFromPlaceholder(input.cwd) === input.projectId) {
+        const encoded = encodeClaudeProjectDirName(input.cwd);
+        const srcProjectDir = NodePath.join(sourceDir, "projects", encoded);
+        const dstProjectDir = NodePath.join(targetDir, "projects", encoded);
+        try {
+          if (NodeFS.statSync(srcProjectDir).isDirectory() && !NodeFS.existsSync(dstProjectDir)) {
+            NodeFS.mkdirSync(NodePath.join(targetDir, "projects"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            NodeFS.cpSync(srcProjectDir, dstProjectDir, { recursive: true });
+          }
+        } catch {
+          // Best-effort migration for existing remote transcripts.
+        }
+      }
+      return targetDir;
+    });
+  },
+);

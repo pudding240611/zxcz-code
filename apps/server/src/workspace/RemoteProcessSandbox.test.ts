@@ -1,0 +1,412 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { expect, it } from "vite-plus/test";
+
+import {
+  prepareRemoteClaudeHome,
+  prepareRemoteCodexHome,
+  prepareRemoteSandboxCommand,
+  remoteProjectIdFromPlaceholder,
+  sanitizeRemoteProcessEnv,
+  wrapRemoteSandboxCommand,
+} from "./RemoteProcessSandbox.ts";
+
+function makeTempDir(prefix: string): string {
+  return NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
+}
+
+function collectArgPairs(
+  args: ReadonlyArray<string>,
+  flag: string,
+): Array<readonly [string, string]> {
+  const pairs: Array<readonly [string, string]> = [];
+  for (let i = 0; i < args.length - 2; i++) {
+    if (args[i] === flag) {
+      pairs.push([args[i + 1]!, args[i + 2]!]);
+    }
+  }
+  return pairs;
+}
+
+it("sanitizes host identity and credential env vars while preserving proxy/loopback SSH", () => {
+  const baseEnv: NodeJS.ProcessEnv = {
+    PATH: "/usr/local/bin:/usr/bin:/bin",
+    USER: "real-user",
+    LOGNAME: "real-user",
+    HOSTNAME: "real-host",
+    SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+    SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+    T3CODE_THREAD_ID: "thread-1",
+    ZXCZ_HOME: "/home/real-user/.zxcz",
+    GITHUB_TOKEN: "ghp_secret",
+    AWS_SECRET_ACCESS_KEY: "aws_secret",
+    XDG_RUNTIME_DIR: "/run/user/1005",
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1005/bus",
+    HTTP_PROXY: "http://127.0.0.1:41910",
+    ANTHROPIC_API_KEY: "sk-ant-test",
+  };
+
+  const sanitized = sanitizeRemoteProcessEnv(baseEnv);
+  expect(sanitized.USER).toBeUndefined();
+  expect(sanitized.LOGNAME).toBeUndefined();
+  expect(sanitized.HOSTNAME).toBeUndefined();
+  expect(sanitized.SSH_AUTH_SOCK).toBeUndefined();
+  expect(sanitized.SSH_CONNECTION).toBeUndefined();
+  expect(sanitized.T3CODE_THREAD_ID).toBeUndefined();
+  expect(sanitized.ZXCZ_HOME).toBeUndefined();
+  expect(sanitized.GITHUB_TOKEN).toBeUndefined();
+  expect(sanitized.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+  expect(sanitized.XDG_RUNTIME_DIR).toBeUndefined();
+  expect(sanitized.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+  expect(sanitized.HTTP_PROXY).toBe("http://127.0.0.1:41910");
+  expect(sanitized.ANTHROPIC_API_KEY).toBe("sk-ant-test");
+
+  const withLoopback = sanitizeRemoteProcessEnv(baseEnv, {
+    preserveLoopbackSshConnection: true,
+  });
+  expect(withLoopback.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+
+  const withRealSsh = sanitizeRemoteProcessEnv(
+    { ...baseEnv, SSH_CONNECTION: "10.0.0.5 54321 10.0.0.2 22" },
+    { preserveLoopbackSshConnection: true },
+  );
+  expect(withRealSsh.SSH_CONNECTION).toBeUndefined();
+});
+
+it("extracts valid project IDs only from remote placeholder paths", () => {
+  expect(remoteProjectIdFromPlaceholder("/home/dev/.zxcz-remote/proj-123")).toBe("proj-123");
+  expect(remoteProjectIdFromPlaceholder("/home/dev/code/proj-123")).toBeUndefined();
+  expect(remoteProjectIdFromPlaceholder("/home/dev/.zxcz-remote/../escape")).toBeUndefined();
+  expect(remoteProjectIdFromPlaceholder("relative/.zxcz-remote/proj-123")).toBeUndefined();
+  expect(remoteProjectIdFromPlaceholder(null)).toBeUndefined();
+});
+
+effectIt.effect(
+  "builds a minimal bwrap sandbox with synthetic /etc, narrow wrapper/runtime mounts, and secret-free argv",
+  () =>
+    Effect.gen(function* () {
+      const root = makeTempDir("zxcz-sandbox-test-");
+      try {
+        const fakeHome = NodePath.join(root, "home", "realuser");
+        const wrapperDir = NodePath.join(fakeHome, ".config", "custom-cpa");
+        const optRuntime = NodePath.join(root, "opt", "node-v24");
+        const optBinDir = NodePath.join(optRuntime, "bin");
+        const optPkgBin = NodePath.join(
+          optRuntime,
+          "lib",
+          "node_modules",
+          "@openai",
+          "codex",
+          "bin",
+        );
+        const placeholderCwd = NodePath.join(fakeHome, ".zxcz-remote", "proj-abc");
+        const remoteHome = NodePath.join(
+          root,
+          "state",
+          "remote-homes",
+          "codex",
+          "inst",
+          "proj-abc",
+        );
+        const fakeBwrap = NodePath.join(root, "fake-bwrap");
+        const fakeResolv = NodePath.join(root, "stub-resolv.conf");
+
+        for (const dir of [
+          wrapperDir,
+          NodePath.join(wrapperDir, "codex-home"),
+          optBinDir,
+          optPkgBin,
+          placeholderCwd,
+          remoteHome,
+        ]) {
+          NodeFS.mkdirSync(dir, { recursive: true });
+        }
+
+        NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        NodeFS.writeFileSync(fakeResolv, "nameserver 127.0.0.53\n");
+        NodeFS.writeFileSync(NodePath.join(wrapperDir, "api-key"), "secret-key\n", { mode: 0o600 });
+        NodeFS.writeFileSync(
+          NodePath.join(wrapperDir, "codex-home", "thread_history_1.sqlite"),
+          "private-local-history",
+        );
+
+        const realCodexJs = NodePath.join(optPkgBin, "codex.js");
+        NodeFS.writeFileSync(realCodexJs, "#!/usr/bin/env node\nconsole.log('ok');\n", {
+          mode: 0o755,
+        });
+        const optCodexLink = NodePath.join(optBinDir, "codex");
+        NodeFS.symlinkSync("../lib/node_modules/@openai/codex/bin/codex.js", optCodexLink);
+
+        const wrapperScript = NodePath.join(wrapperDir, "codex");
+        NodeFS.writeFileSync(
+          wrapperScript,
+          `#!/bin/sh\nIFS= read -r KEY < "$HOME/.config/custom-cpa/api-key"\nexec "${optCodexLink}" "$@"\n`,
+          { mode: 0o755 },
+        );
+
+        const prepared = yield* prepareRemoteSandboxCommand({
+          command: wrapperScript,
+          args: ["app-server"],
+          cwd: placeholderCwd,
+          env: {
+            HOME: fakeHome,
+            USER: "realuser",
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            OPENAI_API_KEY: "sk-super-secret",
+            HTTP_PROXY: "http://127.0.0.1:41910",
+            XDG_RUNTIME_DIR: "/run/user/1005",
+          },
+          writablePaths: [remoteHome],
+          stateDir: NodePath.join(root, "state"),
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          uid: 1005,
+          gid: 1005,
+          hostHome: fakeHome,
+          resolvConfPath: fakeResolv,
+        });
+
+        expect(prepared.sandboxed).toBe(true);
+        expect(prepared.command).toBe(fakeBwrap);
+        expect(prepared.args).toContain("--die-with-parent");
+        expect(prepared.args).toContain("--unshare-uts");
+        expect(prepared.args).toContain("--unshare-pid");
+        expect(prepared.args).toContain("--unshare-ipc");
+        expect(prepared.args).toContain("--hostname");
+        expect(prepared.args[prepared.args.indexOf("--hostname") + 1]).toBe("devbox");
+        expect(prepared.args).not.toContain("--unshare-net");
+        expect(prepared.args.join(" ")).not.toContain("sk-super-secret");
+        expect(prepared.env.OPENAI_API_KEY).toBe("sk-super-secret");
+        expect(prepared.env.USER).toBeUndefined();
+        expect(prepared.env.XDG_RUNTIME_DIR).toBeUndefined();
+
+        const roBinds = collectArgPairs(prepared.args, "--ro-bind");
+        const rwBinds = collectArgPairs(prepared.args, "--bind");
+
+        expect(roBinds).toContainEqual([wrapperScript, wrapperScript]);
+        expect(roBinds).toContainEqual([
+          NodePath.join(wrapperDir, "api-key"),
+          "/home/agent/.config/custom-cpa/api-key",
+        ]);
+        expect(roBinds).toContainEqual([optRuntime, optRuntime]);
+        expect(roBinds).toContainEqual([placeholderCwd, placeholderCwd]);
+        expect(roBinds).toContainEqual([fakeResolv, "/etc/resolv.conf"]);
+
+        // Never mount host home, wrapper directory wholesale, or host /opt wholesale.
+        for (const [src] of roBinds) {
+          expect(src).not.toBe(fakeHome);
+          expect(src).not.toBe(wrapperDir);
+          expect(src).not.toBe(NodePath.join(wrapperDir, "codex-home"));
+          expect(src).not.toBe(NodePath.join(root, "opt"));
+        }
+
+        expect(rwBinds).toContainEqual([remoteHome, remoteHome]);
+        expect(rwBinds.some(([, dst]) => dst === "/home/agent")).toBe(true);
+
+        const hostnameBind = roBinds.find(([, dst]) => dst === "/etc/hostname");
+        const passwdBind = roBinds.find(([, dst]) => dst === "/etc/passwd");
+        expect(hostnameBind).toBeDefined();
+        expect(passwdBind).toBeDefined();
+        expect(NodeFS.readFileSync(hostnameBind![0], "utf8")).toBe("devbox\n");
+        const passwdContent = NodeFS.readFileSync(passwdBind![0], "utf8");
+        expect(passwdContent).toContain("agent:x:1005:1005:Agent:/home/agent:/bin/sh");
+        expect(passwdContent).not.toContain("realuser");
+
+        const sepIdx = prepared.args.indexOf("--");
+        expect(prepared.args.slice(sepIdx + 1)).toEqual([wrapperScript, "app-server"]);
+
+        const metaDir = NodePath.dirname(NodePath.dirname(hostnameBind![0]));
+        expect(NodeFS.existsSync(metaDir)).toBe(true);
+        yield* prepared.cleanup;
+        expect(NodeFS.existsSync(metaDir)).toBe(false);
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);
+
+effectIt.effect("fails closed in required mode when bwrap is missing or probe fails", () =>
+  Effect.gen(function* () {
+    const missing = yield* Effect.result(
+      prepareRemoteSandboxCommand({
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+        env: {},
+        platform: "linux",
+        mode: "required",
+        bwrapPath: "/nonexistent/bwrap",
+      }),
+    );
+    expect(missing._tag).toBe("Failure");
+    if (missing._tag === "Failure") {
+      expect(missing.failure._tag).toBe("RemoteSandboxUnavailableError");
+    }
+
+    const root = makeTempDir("zxcz-sandbox-probe-");
+    try {
+      const fakeBwrap = NodePath.join(root, "bwrap");
+      NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      const probeFailed = yield* Effect.result(
+        prepareRemoteSandboxCommand({
+          command: "/usr/local/bin/agy",
+          args: ["acp"],
+          env: {},
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => false,
+        }),
+      );
+      expect(probeFailed._tag).toBe("Failure");
+
+      const autoFallback = yield* prepareRemoteSandboxCommand({
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+        env: { USER: "realuser", HTTP_PROXY: "http://127.0.0.1:41910" },
+        platform: "linux",
+        mode: "auto",
+        bwrapPath: fakeBwrap,
+        probeBwrap: () => false,
+      });
+      expect(autoFallback.sandboxed).toBe(false);
+      expect(autoFallback.command).toBe("/usr/local/bin/agy");
+      expect(autoFallback.env.USER).toBeUndefined();
+      expect(autoFallback.env.HTTP_PROXY).toBe("http://127.0.0.1:41910");
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  }),
+);
+
+effectIt.effect("cleans up scoped sandbox metadata dir automatically on scope exit", () =>
+  Effect.gen(function* () {
+    const root = makeTempDir("zxcz-sandbox-scope-");
+    try {
+      const fakeBwrap = NodePath.join(root, "bwrap");
+      NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      let metaDir = "";
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const wrapped = yield* wrapRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            sandboxTempParent: root,
+            platform: "linux",
+            mode: "required",
+            bwrapPath: fakeBwrap,
+            probeBwrap: () => true,
+            resolvConfPath: "",
+          });
+          const hostnameBind = collectArgPairs(wrapped.args, "--ro-bind").find(
+            ([, dst]) => dst === "/etc/hostname",
+          );
+          expect(hostnameBind).toBeDefined();
+          metaDir = NodePath.dirname(NodePath.dirname(hostnameBind![0]));
+          expect(NodeFS.existsSync(metaDir)).toBe(true);
+        }),
+      );
+      expect(metaDir.length).toBeGreaterThan(0);
+      expect(NodeFS.existsSync(metaDir)).toBe(false);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  }),
+);
+
+effectIt.effect(
+  "prepares isolated remote Codex and Claude homes without leaking host projects",
+  () =>
+    Effect.gen(function* () {
+      const root = makeTempDir("zxcz-remote-homes-");
+      try {
+        const stateDir = NodePath.join(root, "state");
+        const srcCodex = NodePath.join(root, "src-codex");
+        const srcClaude = NodePath.join(root, "src-claude");
+        const placeholderCwd = NodePath.join(root, ".zxcz-remote", "proj-42");
+
+        NodeFS.mkdirSync(NodePath.join(srcCodex, "skills"), { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(srcCodex, "sessions"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "auth.json"), '{"token":"ok"}');
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "config.toml"), 'model = "gpt-5"\n');
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "thread_history_1.sqlite"), "host-history");
+        NodeFS.writeFileSync(NodePath.join(srcCodex, "skills", "local.md"), "host-skill");
+
+        const codexRemoteHome = yield* prepareRemoteCodexHome({
+          stateDir,
+          instanceId: "phi-cpa-codex",
+          projectId: "proj-42",
+          sourceCodexHome: srcCodex,
+        });
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "auth.json"))).toBe(true);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "config.toml"))).toBe(true);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "thread_history_1.sqlite"))).toBe(
+          false,
+        );
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "skills"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(codexRemoteHome, "sessions"))).toBe(false);
+
+        const encodedPlaceholder = placeholderCwd.replace(/[^A-Za-z0-9]/g, "-");
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", encodedPlaceholder), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo"), {
+          recursive: true,
+        });
+        NodeFS.mkdirSync(NodePath.join(srcClaude, "plugins"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(srcClaude, ".credentials.json"), '{"oauth":"ok"}');
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, ".claude.json"),
+          JSON.stringify({
+            oauthAccount: { accountUuid: "acct-1" },
+            projects: { "/home/dev/code/secret-repo": { allowedTools: ["Bash"] } },
+            mcpServers: { localSecret: { command: "secret" } },
+          }),
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, "projects", encodedPlaceholder, "sess-1.jsonl"),
+          '{"type":"user"}\n',
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(srcClaude, "projects", "-home-dev-code-secret-repo", "secret.jsonl"),
+          '{"type":"secret"}\n',
+        );
+
+        const claudeRemoteHome = yield* prepareRemoteClaudeHome({
+          stateDir,
+          instanceId: "phi-cpa-claude",
+          projectId: "proj-42",
+          cwd: placeholderCwd,
+          sourceClaudeHome: srcClaude,
+        });
+        expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, ".credentials.json"))).toBe(true);
+        const claudeJson = JSON.parse(
+          NodeFS.readFileSync(NodePath.join(claudeRemoteHome, ".claude.json"), "utf8"),
+        ) as Record<string, unknown>;
+        expect(claudeJson.hasCompletedOnboarding).toBe(true);
+        expect(claudeJson.oauthAccount).toEqual({ accountUuid: "acct-1" });
+        expect(claudeJson.projects).toBeUndefined();
+        expect(claudeJson.mcpServers).toBeUndefined();
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(claudeRemoteHome, "projects", encodedPlaceholder, "sess-1.jsonl"),
+          ),
+        ).toBe(true);
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(claudeRemoteHome, "projects", "-home-dev-code-secret-repo"),
+          ),
+        ).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(claudeRemoteHome, "plugins"))).toBe(false);
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);

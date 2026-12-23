@@ -103,12 +103,18 @@ Re-read source in a new turn before editing masked content.
 
 - **Enforced by the server adapters:** strict `workspace`-only MCP routing (fail-closed across
   startup, resume, rollback, session open, and `/mcp`), disabling built-in shell/edit/external-MCP
-  tooling on Codex and Claude, isolated per-run `GEMINI_HOME` with empty `mcp_config.json` and
-  disabled client file reads on Antigravity, stripped hub prompt/branding/resource-budget injection,
+  tooling on Codex and Claude, isolated per-project remote homes for Codex and Claude (excluding
+  host skills, memories, plugins, and other projects' history) and per-run `GEMINI_HOME` with empty
+  `mcp_config.json` and disabled client file reads on Antigravity, dedicated non-shared Codex
+  app-server sessions for remote threads, stripped hub prompt/branding/resource-budget injection,
   and sanitized provider environment variables.
-- **Requires OS/container deployment isolation on the hub:** provider CLIs run as the workbench OS
-  user unless placed in a dedicated OS account, container, or VM with restricted filesystem mounts,
-  a restricted provider home, and egress filtering. In particular, ACP has no protocol flag to strip
-  Antigravity's built-in read tools, and Codex shares an app-server process across threads on one
-  provider instance; deploy the workbench inside an isolated OS boundary whenever host files must
-  remain unreadable to provider processes.
+- **OS process sandbox on Linux (`bubblewrap`):** on Linux hosts with unprivileged `bwrap`
+  available, remote workspace provider processes (`agy`, `codex`, `claude`) are launched inside a
+  `bwrap` namespace (`--unshare-uts --unshare-pid --unshare-ipc --hostname devbox --tmpfs /`) with
+  synthetic `/etc/{hostname,hosts,passwd,group,timezone,localtime}`, an empty writable `/home/agent`,
+  narrow read-only binary/runtime mounts, the empty read-only placeholder `cwd`, and only that
+  provider's isolated remote home mounted writable (keeping host network namespace for loopback MCP
+  and egress proxy routing). Set `ZXCZ_REMOTE_SANDBOX=required` to fail closed if `bwrap` is
+  unavailable, or `ZXCZ_REMOTE_SANDBOX=off` to bypass it. On non-Linux hosts or Linux hosts without
+  `bwrap`, deploy the workbench inside an isolated OS account, container, or VM whenever host files
+  must remain unreadable to provider processes.
