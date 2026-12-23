@@ -1038,6 +1038,72 @@ it.effect("skips the native history when a run starts while it loads", () =>
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect("skips the native history when the thread is deleted while it loads", () =>
+  Effect.gen(function* () {
+    const result = yield* importDuringCommand("deleted-during-load", (thread) => [
+      {
+        id: EventId.make(`${thread.id}:deleted`),
+        type: "thread.deleted",
+        threadId: thread.id,
+        occurredAt: now,
+        payload: { ...thread, deletedAt: now, updatedAt: now },
+      },
+    ]);
+    expect(result.imported).toBe(0);
+    expect(result.thread.deletedAt).toEqual(now);
+    expect(result.thread.historyOrigin).toBeUndefined();
+    expect(result.items).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("skips refreshing an imported thread when it is deleted before acquiring the lock", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const source = candidate(CODEX_MODEL_SELECTION, "deleted-before-refresh-lock");
+    const threadId = importId(source);
+    const initial = yield* makeImporter([source]);
+    expect(yield* initial.run).toEqual({ importedCount: 1, skippedCount: 0 });
+
+    const updated = {
+      ...source,
+      source: { ...source.source, mtimeMs: 3, size: 140 },
+      thread: {
+        ...source.thread,
+        messages: [
+          ...source.thread.messages,
+          { role: "user" as const, text: "Follow up after delete", createdAt: timestamp },
+        ],
+      },
+    };
+    const lock = yield* ThreadCommandExecutor.make;
+    const deletingCommands: ThreadCommandExecutor.ThreadCommandExecutor["Service"] = {
+      ...lock,
+      withLock: (key, effect) =>
+        Effect.gen(function* () {
+          const { thread } = yield* projections.getThreadRecords(threadId, []);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:deleted`),
+                type: "thread.deleted",
+                threadId,
+                occurredAt: now,
+                payload: { ...thread, deletedAt: now, updatedAt: now },
+              },
+            ],
+          });
+        }).pipe(Effect.orDie, Effect.andThen(lock.withLock(key, effect))),
+    };
+    const refresh = yield* makeImporter([updated], Effect.void, undefined, deletingCommands);
+    expect(yield* refresh.run).toEqual({ importedCount: 0, skippedCount: 1 });
+    expect(refresh.published).toEqual([]);
+    const after = yield* projections.getThreadRecords(threadId, ["messages"]);
+    expect(after.thread.deletedAt).toEqual(now);
+    expect(after.messages).toHaveLength(2);
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect("imports under a policy ceiling in the project's default, kept under the ceiling", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

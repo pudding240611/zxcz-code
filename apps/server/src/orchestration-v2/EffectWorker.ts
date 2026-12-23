@@ -34,6 +34,7 @@ import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -142,6 +143,7 @@ export const layerExecutor: Layer.Layer<
   | ProviderTurnStartService.ProviderTurnStartServiceV2
   | RuntimeRequestService.RuntimeRequestServiceV2
   | ThreadTitleRegenerationService.ThreadTitleRegenerationService
+  | ThreadCommandExecutor.ThreadCommandExecutor
   | ThreadManagementService.ThreadManagementService
   | ProjectionStore.ProjectionStoreV2
   | ProjectionMaintenance.ProjectionMaintenanceV2
@@ -158,6 +160,7 @@ export const layerExecutor: Layer.Layer<
     const runtimeRequests = yield* RuntimeRequestService.RuntimeRequestServiceV2;
     const threadTitleRegeneration =
       yield* ThreadTitleRegenerationService.ThreadTitleRegenerationService;
+    const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
@@ -800,18 +803,28 @@ export const layerExecutor: Layer.Layer<
             );
           }
           case "thread-content.purge":
-            return resourceCleanup.cleanupProviderEventLogs(effect.threadId).pipe(
-              Effect.andThen(projectionMaintenance.purgeDeletedThread(effect.threadId)),
-              Effect.asVoid,
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            return threadCommands
+              .withLock(
+                effect.threadId,
+                Effect.gen(function* () {
+                  const thread = yield* projectionStore.findThread(effect.threadId);
+                  if (thread === null || thread.deletedAt === null) {
+                    return;
+                  }
+                  yield* resourceCleanup.cleanupProviderEventLogs(effect.threadId);
+                  yield* projectionMaintenance.purgeDeletedThread(effect.threadId);
+                }),
+              )
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      cause,
+                    }),
+                ),
+              );
           case "thread-title.generate":
             return threadTitleRegeneration
               .execute({

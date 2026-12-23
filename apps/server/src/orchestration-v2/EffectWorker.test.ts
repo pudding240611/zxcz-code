@@ -14,6 +14,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   VcsProcessExitError,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -51,6 +52,7 @@ import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -103,6 +105,8 @@ function layerExecutorFor(input: {
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
+  readonly threadCommands?: ThreadCommandExecutor.ThreadCommandExecutor["Service"];
+  readonly findThread?: ProjectionStore.ProjectionStoreV2["Service"]["findThread"];
   readonly purgeDeletedThread?: ProjectionMaintenance.ProjectionMaintenanceV2["Service"]["purgeDeletedThread"];
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
@@ -185,8 +189,13 @@ function layerExecutorFor(input: {
     Layer.provide(
       Layer.mergeAll(
         layerDependencies,
+        input.threadCommands
+          ? Layer.succeed(ThreadCommandExecutor.ThreadCommandExecutor, input.threadCommands)
+          : ThreadCommandExecutor.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)(
+          input.findThread ? { findThread: input.findThread } : {},
+        ),
         Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)(
           input.purgeDeletedThread ? { purgeDeletedThread: input.purgeDeletedThread } : {},
         ),
@@ -860,6 +869,8 @@ it.effect("thread-content.purge cleans up provider event logs before purging con
     const events = yield* Ref.make<ReadonlyArray<string>>([]);
     const baseLayer = layerExecutorFor({
       events,
+      findThread: (id) =>
+        Effect.succeed({ id, deletedAt: now } as unknown as OrchestrationV2AppThread),
       purgeDeletedThread: (id) =>
         Ref.update(events, (current) => [...current, `purge:${id}`]).pipe(Effect.as(1)),
     });
@@ -885,6 +896,78 @@ it.effect("thread-content.purge cleans up provider event logs before purging con
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), [`logs:${threadId}`, `purge:${threadId}`]);
   }),
+);
+
+it.effect(
+  "thread-content.purge waits for the thread lock and skips deletion when the thread is live",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const deletedAt = yield* Ref.make<DateTime.Utc | null>(now);
+      const lockHeld = yield* Deferred.make<void>();
+      const purgeRequestedLock = yield* Deferred.make<void>();
+      const releaseLock = yield* Deferred.make<void>();
+      const rawCommands = yield* ThreadCommandExecutor.make;
+      const observedCommands: ThreadCommandExecutor.ThreadCommandExecutor["Service"] = {
+        ...rawCommands,
+        withLock: (key, effect) =>
+          Deferred.succeed(purgeRequestedLock, undefined).pipe(
+            Effect.andThen(rawCommands.withLock(key, effect)),
+          ),
+      };
+      const baseLayer = layerExecutorFor({
+        events,
+        threadCommands: observedCommands,
+        findThread: (id) =>
+          Effect.gen(function* () {
+            yield* Ref.update(events, (current) => [...current, `find:${id}`]);
+            const currentDeletedAt = yield* Ref.get(deletedAt);
+            return { id, deletedAt: currentDeletedAt } as unknown as OrchestrationV2AppThread;
+          }),
+        purgeDeletedThread: (id) =>
+          Ref.update(events, (current) => [...current, `purge:${id}`]).pipe(Effect.as(1)),
+      });
+      const layer = baseLayer.pipe(
+        Layer.provide(
+          Layer.succeed(ResourceCleanupService.ResourceCleanupService, {
+            cleanupScheduledTasks: () => Effect.void,
+            cleanupTerminals: () => Effect.void,
+            cleanupPreviews: () => Effect.void,
+            cleanupDevices: () => Effect.void,
+            cleanupAttachments: () => Effect.void,
+            cleanupProviderEventLogs: (id) =>
+              Ref.update(events, (current) => [...current, `logs:${id}`]),
+          }),
+        ),
+      );
+      const holder = yield* Effect.forkChild(
+        rawCommands.withLock(
+          threadId,
+          Effect.gen(function* () {
+            yield* Deferred.succeed(lockHeld, undefined);
+            yield* Deferred.await(releaseLock);
+            yield* Ref.set(deletedAt, null);
+            yield* Ref.update(events, (current) => [...current, "restored"]);
+          }),
+        ),
+      );
+      yield* Deferred.await(lockHeld);
+      const purge = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+          yield* executor.execute({
+            ...restartEffect(now, { type: "detach" }),
+            request: { type: "thread-content.purge" },
+          });
+        }).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(purgeRequestedLock);
+      yield* Deferred.succeed(releaseLock, undefined);
+      yield* Fiber.join(holder);
+      yield* Fiber.join(purge);
+      assert.deepEqual(yield* Ref.get(events), ["restored", `find:${threadId}`]);
+    }),
 );
 
 it.effect(
