@@ -1067,3 +1067,22 @@ it.effect("rolls back a failed COMMIT so subsequent transactions succeed cleanly
     assert.deepEqual(yield* sql`SELECT id FROM children`.values, []);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })), Effect.scoped),
 );
+
+it.effect("fails with the statement error when SQLite already rolled the transaction back", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE blobs(value BLOB)`;
+    yield* sql`PRAGMA max_page_count = 20`;
+    // SQLITE_FULL makes SQLite end the transaction itself, so the cleanup ROLLBACK finds none.
+    const exit = yield* sql
+      .withTransaction(
+        Effect.forEach(
+          Array.from({ length: 100 }),
+          () => sql`INSERT INTO blobs VALUES (randomblob(4000))`,
+        ),
+      )
+      .pipe(Effect.exit);
+    assert.isTrue(Exit.hasFails(exit), String(exit));
+    assert.isFalse(Exit.hasDies(exit), String(exit));
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);

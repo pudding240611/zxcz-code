@@ -42,6 +42,7 @@ import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -404,6 +405,7 @@ const cleanupFixture = (
       remove: () => Effect.succeed({ removed: [], kept: [] }),
     };
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
+    const threadCommands = yield* ThreadCommandExecutor.make;
     const activated = yield* Deferred.make<void>();
     const context = yield* Layer.build(StorageCleanup.layer).pipe(
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
@@ -563,6 +565,7 @@ const cleanupFixture = (
             return () => {};
           }),
       } as unknown as TerminalManager.TerminalManager["Service"]),
+      Effect.provideService(ThreadCommandExecutor.ThreadCommandExecutor, threadCommands),
       Effect.provideService(ServerActivation, Deferred.await(activated)),
       Effect.provideService(TaskFolders.TaskFolders, {
         find: (target: string) => taskFolders.find(target),
@@ -572,6 +575,7 @@ const cleanupFixture = (
     );
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
+      threadCommands,
       repo,
       setTaskFolders: (service: typeof taskFolders) => {
         taskFolders = service;
@@ -909,6 +913,38 @@ describe("checkpoint ref cleanup", () => {
         });
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([]);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
+  it.live("keeps live checkpoint refs when a deleted thread is re-imported mid-sweep", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, sql, threadCommands, addThread, listRefs } =
+          yield* checkpointCleanupFixture();
+        const refs = yield* addThread("reimported", { deleted: true });
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const reimport = yield* Effect.forkChild(
+          threadCommands.withLock(
+            ThreadId.make("reimported"),
+            Effect.gen(function* () {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET deleted_at = NULL
+                WHERE thread_id = 'reimported'
+              `;
+            }),
+          ),
+        );
+        yield* Deferred.await(entered);
+        const sweep = yield* Effect.forkChild(service.runNow);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(reimport);
+        yield* Fiber.join(sweep);
+        expect(yield* listRefs()).toEqual(refs.toSorted());
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );

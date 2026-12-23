@@ -107,9 +107,41 @@ export const traceFileConfig = optionalZxczConfig("TRACE_FILE", Config.String).p
 );
 export const traceMaxFilesConfig = zxczConfigWithDefault("TRACE_MAX_FILES", Config.Int, 10);
 
+// `--log-level` takes lowercase names and `warning`; the env vars accept the same spellings.
+const logLevelsByName = new Map<string, LogLevel.LogLevel>([
+  ...LogLevel.values.map((level) => [level.toLowerCase(), level] as const),
+  ["warning", "Warn"],
+]);
+const LogLevelFromString = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Literals(LogLevel.values),
+    SchemaTransformation.transformEffect({
+      decode: (value) => {
+        const level = logLevelsByName.get(value.trim().toLowerCase());
+        return level === undefined
+          ? Effect.fail(
+              new SchemaIssue.InvalidValue({
+                message: `Invalid log level. Use one of: ${[...logLevelsByName.keys()].join(", ")}.`,
+              }),
+            )
+          : Effect.succeed(level);
+      },
+      encode: Effect.succeed,
+    }),
+  ),
+);
+
 const EnvServerConfig = Config.all({
-  logLevel: zxczConfigWithDefault("LOG_LEVEL", Config.LogLevel, "Info"),
-  traceMinLevel: zxczConfigWithDefault("TRACE_MIN_LEVEL", Config.LogLevel, "Info"),
+  logLevel: zxczConfigWithDefault(
+    "LOG_LEVEL",
+    (name) => Config.schema(LogLevelFromString, name),
+    "Info",
+  ),
+  traceMinLevel: zxczConfigWithDefault(
+    "TRACE_MIN_LEVEL",
+    (name) => Config.schema(LogLevelFromString, name),
+    "Info",
+  ),
   traceTimingEnabled: zxczConfigWithDefault("TRACE_TIMING_ENABLED", Config.Boolean, true),
   traceFile: traceFileConfig,
   traceMaxBytes: zxczConfigWithDefault("TRACE_MAX_BYTES", Config.Int, 10 * 1024 * 1024),
