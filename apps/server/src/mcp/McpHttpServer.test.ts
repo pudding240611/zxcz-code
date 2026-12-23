@@ -1815,7 +1815,9 @@ it.effect(
       RemoteTestToolkit,
       McpToolAccess.toLayer(RemoteTestToolkit, {
         orchestrator_capabilities: McpToolAccess.reads(() => Effect.succeed({ remote: true })),
-        delegate_task: McpToolAccess.reads(({ task }) => Effect.succeed({ taskId: `task:${task}` })),
+        delegate_task: McpToolAccess.reads(({ task }) =>
+          Effect.succeed({ taskId: `task:${task}` }),
+        ),
         environment_links: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
       }),
     );
