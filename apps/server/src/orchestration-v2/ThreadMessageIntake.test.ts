@@ -609,3 +609,59 @@ it.effect("a queued /logout edit without provider management must keep an attach
     expect(captured[2]).not.toHaveProperty("attachments");
   }).pipe(Effect.provide(layerIntakeTest)),
 );
+
+it.effect("replays an accepted queued-run.edit receipt even after its pending upload expires", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread-edit-replay");
+    const commandId = CommandId.make("edit-replay-pending");
+    const pendingUpload = {
+      type: "image" as const,
+      id: ChatAttachmentId.make(createPendingAttachmentId()!),
+      name: "expired.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    const replayedEvent: OrchestrationV2StoredEvent = {
+      sequence: 1,
+      commandId,
+      event: {
+        id: EventId.make("intake:edit-replay:event"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: NOW,
+        payload: {} as never,
+      },
+    };
+    const dispatchedIds: CommandId[] = [];
+    const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      hasReceipt: (id) => Effect.succeed(id === commandId),
+      dispatch: (command) => {
+        dispatchedIds.push(command.commandId);
+        return Effect.succeed({
+          sequence: 1,
+          storedEvents: [replayedEvent],
+          replayed: true,
+        });
+      },
+    });
+    const edit = (id: CommandId) =>
+      dispatchCommand({
+        type: "queued-run.edit",
+        commandId: id,
+        threadId,
+        runId: RunId.make("queued-edit-replay"),
+        text: "edited",
+        attachments: [pendingUpload],
+      }).pipe(Effect.provide(layer));
+
+    const replayed = yield* edit(commandId);
+    const missing = yield* edit(CommandId.make("edit-missing-pending")).pipe(Effect.flip);
+
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.storedEvents.map((entry) => entry.event.id)).toEqual([
+      EventId.make("intake:edit-replay:event"),
+    ]);
+    expect(dispatchedIds).toEqual([commandId]);
+    expect(missing._tag).toBe("AttachmentClaimError");
+  }).pipe(Effect.provide(layerIntakeTest)),
+);

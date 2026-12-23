@@ -1179,6 +1179,10 @@ export function isOrchestrationV2WorkActive(
   return status === "pending" || status === "running" || status === "waiting";
 }
 
+// Keeps edge whitespace. Decoding from plain `String` leaves the check out of JSON Schema, so MCP
+// tool lists stay the size they were with `TrimmedNonEmptyString`.
+const NonBlankString = Schema.String.pipe(Schema.decodeTo(Schema.toType(TrimmedNonEmptyString)));
+
 export const OrchestrationV2CheckpointScope = Schema.Struct({
   id: CheckpointScopeId,
   threadId: ThreadId,
@@ -1189,7 +1193,7 @@ export const OrchestrationV2CheckpointScope = Schema.Struct({
   kind: Schema.Literals(["root_run", "subagent", "tool", "provider_thread", "manual"]),
   ordinalWithinParent: NonNegativeInt,
   advancesAppRunCount: Schema.Boolean,
-  cwd: TrimmedNonEmptyString,
+  cwd: NonBlankString,
   /** Repository scopes: the folder's display name. */
   label: Schema.optionalKey(TrimmedNonEmptyString),
   /**
@@ -1197,7 +1201,7 @@ export const OrchestrationV2CheckpointScope = Schema.Struct({
    * scope, holding the tracked path (it stays the same when `cwd` moves). Such a scope uses kind
    * `manual`, because clients already released reject a kind they do not know.
    */
-  repositoryPath: Schema.optionalKey(TrimmedNonEmptyString),
+  repositoryPath: Schema.optionalKey(NonBlankString),
   createdAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2CheckpointScope = typeof OrchestrationV2CheckpointScope.Type;

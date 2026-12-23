@@ -2033,6 +2033,23 @@ export const make = Effect.gen(function* () {
           { concurrency: "unbounded" },
         );
 
+  // A short tracking ref that still starts with "refs/remotes/" does not show where the remote's
+  // name ends, so the branch's own configuration names the remote branch.
+  const readUpstreamBranchName = Effect.fn("readUpstreamBranchName")(function* (
+    cwd: string,
+    branch: string,
+    upstreamRef: string,
+    remoteName: string | null,
+  ) {
+    const mergeRef = upstreamRef.startsWith("refs/remotes/")
+      ? yield* readConfigValueNullable(cwd, `branch.${branch}.merge`)
+      : null;
+    return mergeRef?.startsWith("refs/heads/")
+      ? mergeRef.slice("refs/heads/".length)
+      : extractBranchNameFromRemoteRef(upstreamRef, { remoteName });
+  });
+
+  // An explicit `remoteName` comes with an `upstreamRef` built as `${remoteName}/${branchName}`.
   const resolveBranchHeadContext = Effect.fn("resolveBranchHeadContext")(function* (
     cwd: string,
     details: { branch: string; upstreamRef: string | null; remoteName?: string },
@@ -2043,7 +2060,9 @@ export const make = Effect.gen(function* () {
     const remoteName = publishedRemoteName(branchRemote);
     const headBranchFromUpstream =
       details.upstreamRef && branchRemote !== "."
-        ? extractBranchNameFromRemoteRef(details.upstreamRef, { remoteName })
+        ? details.remoteName
+          ? details.upstreamRef.slice(details.remoteName.length + 1)
+          : yield* readUpstreamBranchName(cwd, details.branch, details.upstreamRef, remoteName)
         : "";
     const headBranch = headBranchFromUpstream.length > 0 ? headBranchFromUpstream : details.branch;
     const shouldProbeLocalBranchSelector =
@@ -2577,9 +2596,12 @@ export const make = Effect.gen(function* () {
     }
 
     if (upstreamRef && !headContext.isCrossRepository) {
-      const upstreamBranch = extractBranchNameFromRemoteRef(upstreamRef, {
-        remoteName: headContext.remoteName,
-      });
+      const upstreamBranch = yield* readUpstreamBranchName(
+        cwd,
+        branch,
+        upstreamRef,
+        headContext.remoteName,
+      );
       if (upstreamBranch.length > 0 && upstreamBranch !== branch) {
         return { baseBranch: upstreamBranch, baseRef: upstreamBranch };
       }
@@ -4202,6 +4224,18 @@ export const make = Effect.gen(function* () {
     commitMessage?: string,
     filePaths?: readonly string[],
   ) {
+    // A detached checkout is identified by its commit; an unborn one has neither.
+    const readStartPoint = Effect.fn("GitManager.readStartPoint")(function* (
+      checkedOutBranch: string | null,
+    ) {
+      const headCommit = yield* gitCore.resolveCommit({ cwd, revision: "HEAD" }).pipe(
+        Effect.map((resolved): string | null => resolved.commitSha),
+        Effect.orElseSucceed(() => null),
+      );
+      if (headCommit === null) return null;
+      return checkedOutBranch !== null ? `refs/heads/${checkedOutBranch}` : headCommit;
+    });
+    const startPoint = yield* readStartPoint(branch);
     const suggestion = yield* resolveCommitAndBranchSuggestion({
       cwd,
       branch,
@@ -4220,10 +4254,37 @@ export const make = Effect.gen(function* () {
 
     const preferredBranch = suggestion.branch ?? sanitizeFeatureBranchName(suggestion.subject);
     const existingBranchNames = yield* gitCore.listLocalBranchNames(cwd);
-    const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
+    const resolvedBranch = resolveAutoFeatureBranchName(
+      startPoint === null && branch !== null
+        ? [...existingBranchNames, branch]
+        : existingBranchNames,
+      preferredBranch,
+    );
 
-    yield* gitCore.createRef({ cwd, refName: resolvedBranch });
-    yield* Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch })).pipe(
+    // Another checkout can switch HEAD while the branch name is generated.
+    const checkedOutBranch = yield* gitCore.readCurrentBranch(cwd);
+    if (checkedOutBranch !== branch || (yield* readStartPoint(checkedOutBranch)) !== startPoint) {
+      return yield* new GitManagerError({
+        operation: "runFeatureBranchStep",
+        cwd,
+        detail: `${branch ?? "The starting commit"} is no longer checked out at ${cwd}. Nothing was changed.`,
+      });
+    }
+    if (startPoint !== null) {
+      yield* gitCore.createRef({ cwd, refName: resolvedBranch });
+    }
+    const checkout =
+      startPoint === null
+        ? gitCore
+            .execute({
+              operation: "GitManager.runFeatureBranchStep.unbornCheckout",
+              cwd,
+              args: ["checkout", "-b", resolvedBranch, "--"],
+              timeoutMs: null,
+            })
+            .pipe(Effect.asVoid)
+        : Effect.scoped(gitCore.switchRef({ cwd, refName: resolvedBranch })).pipe(Effect.asVoid);
+    yield* checkout.pipe(
       Effect.tap(() => recordCheckout(resolvedBranch)),
       // A failing post-checkout hook can leave HEAD on the new branch.
       Effect.tapError(() =>

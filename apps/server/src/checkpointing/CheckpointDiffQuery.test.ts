@@ -1,11 +1,18 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
-import { CheckpointRef, CheckpointScopeId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CheckpointRef,
+  CheckpointScopeId,
+  OrchestrationGetTurnDiffResult,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
@@ -23,6 +30,7 @@ const secondRunId = RunId.make("run:checkpoint-diff-v2:2");
 const firstScopeId = CheckpointScopeId.make("scope:checkpoint-diff-v2:1");
 const secondScopeId = CheckpointScopeId.make("scope:checkpoint-diff-v2:2");
 const secondRef = CheckpointRef.make("refs/t3/test/second");
+const decodeTurnDiffResult = Schema.decodeEffect(OrchestrationGetTurnDiffResult);
 
 function makeProjection(): ProjectionCheckpointContext {
   return {
@@ -50,6 +58,7 @@ function makeProjection(): ProjectionCheckpointContext {
 function layerFor(input: {
   readonly projection: Effect.Effect<ProjectionCheckpointContext, OrchestratorProjectionError>;
   readonly diffCheckpoints?: CheckpointStore.CheckpointStore["Service"]["diffCheckpoints"];
+  readonly hasCheckpointRef?: CheckpointStore.CheckpointStore["Service"]["hasCheckpointRef"];
   readonly authoredPaths?: ReadonlySet<string>;
 }) {
   return CheckpointDiffQuery.layer.pipe(
@@ -61,6 +70,7 @@ function layerFor(input: {
         }),
         Layer.mock(CheckpointStore.CheckpointStore)({
           diffCheckpoints: input.diffCheckpoints ?? (() => Effect.succeed("diff")),
+          hasCheckpointRef: input.hasCheckpointRef ?? (() => Effect.succeed(false)),
           listAuthoredPaths: () => Effect.succeed(input.authoredPaths ?? null),
         }),
       ),
@@ -372,6 +382,7 @@ it.effect("adds a patch for each tracked repository that changed in the range", 
     };
   };
   const sibling = repository("shared", "/work/shared", [1, 2]);
+  const spaced = repository("spaced", "/work/repo ", [0, 1]);
   // Nothing before the range's end, so there is no patch to make.
   const nested = repository("ui", "/work/app/packages/ui", [2]);
   // Became a repository after the range, so the thread's own patch still covers its folder.
@@ -385,12 +396,14 @@ it.effect("adds a patch for each tracked repository that changed in the range", 
       checkpointScopes: [
         ...projection.checkpointScopes.map((scope) => ({ ...scope, cwd: "/work/app" })),
         sibling.scope,
+        spaced.scope,
         nested.scope,
         later.scope,
       ],
       checkpoints: [
         ...projection.checkpoints,
         ...sibling.checkpoints,
+        ...spaced.checkpoints,
         ...nested.checkpoints,
         ...later.checkpoints,
       ],
@@ -399,13 +412,21 @@ it.effect("adds a patch for each tracked repository that changed in the range", 
   });
   return Effect.gen(function* () {
     const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
-    const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
+    const result = yield* decodeTurnDiffResult(
+      yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 }),
+    );
     assert.deepEqual(result.repositories, [
       {
         name: "shared",
         repositoryPath: "/work/shared",
         relativePath: "../shared",
         diff: "patch of /work/shared",
+      },
+      {
+        name: "spaced",
+        repositoryPath: "/work/repo ",
+        relativePath: "../repo ",
+        diff: "patch of /work/repo ",
       },
     ]);
     // The thread's own patch leaves the folder of the repository inside it alone.
@@ -434,4 +455,108 @@ it.effect("answers a turn in a folder that is not a repository with an empty pat
     assert.strictEqual(result.diff, "");
     assert.isUndefined(result.repositories);
   }).pipe(Effect.provide(layer));
+});
+
+it.effect("resolves full-thread and multi-turn diffs after initializing Git mid-thread", () => {
+  const thirdRunId = RunId.make("run:checkpoint-diff-v2:3");
+  const firstRef = CheckpointRef.make("refs/t3/test/ordinal/1");
+  const secondOrdinalRef = CheckpointRef.make("refs/t3/test/ordinal/2");
+  const thirdRef = CheckpointRef.make("refs/t3/test/ordinal/3");
+  const calls: Array<{ readonly from: CheckpointRef; readonly to: CheckpointRef }> = [];
+  const availableRefs = new Set<CheckpointRef>([firstRef, secondOrdinalRef, thirdRef]);
+
+  return Effect.gen(function* () {
+    const baselineRef = yield* checkpointRefForScopeOrdinal({
+      scopeId: firstScopeId,
+      ordinalWithinScope: 0,
+    });
+    const projection: ProjectionCheckpointContext = {
+      runs: [
+        { id: firstRunId, ordinal: 1, status: "completed" },
+        { id: secondRunId, ordinal: 2, status: "completed" },
+        { id: thirdRunId, ordinal: 3, status: "completed" },
+      ],
+      checkpointScopes: [{ id: firstScopeId, runId: thirdRunId, kind: "root_run", cwd: "/repo" }],
+      checkpoints: [
+        {
+          scopeId: firstScopeId,
+          runId: null,
+          ordinalWithinScope: 0,
+          appRunOrdinal: null,
+          status: "missing",
+          ref: baselineRef,
+        },
+        {
+          scopeId: firstScopeId,
+          runId: firstRunId,
+          ordinalWithinScope: 1,
+          appRunOrdinal: 1,
+          status: "missing",
+          ref: firstRef,
+        },
+        {
+          scopeId: firstScopeId,
+          runId: secondRunId,
+          ordinalWithinScope: 2,
+          appRunOrdinal: 2,
+          status: "ready",
+          ref: secondOrdinalRef,
+        },
+        {
+          scopeId: firstScopeId,
+          runId: thirdRunId,
+          ordinalWithinScope: 3,
+          appRunOrdinal: 3,
+          status: "ready",
+          ref: thirdRef,
+        },
+      ],
+    };
+
+    const layer = layerFor({
+      projection: Effect.succeed(projection),
+      hasCheckpointRef: ({ checkpointRef }) => Effect.succeed(availableRefs.has(checkpointRef)),
+      diffCheckpoints: (input) =>
+        Effect.sync(() => {
+          calls.push({ from: input.fromCheckpointRef, to: input.toCheckpointRef });
+          return "recovered diff";
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+      yield* query.getFullThreadDiff({ threadId, toTurnCount: 3 });
+      yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 3 });
+      yield* query.getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 2 });
+      assert.deepEqual(calls, [
+        { from: firstRef, to: thirdRef },
+        { from: firstRef, to: thirdRef },
+        { from: firstRef, to: secondOrdinalRef },
+      ]);
+
+      availableRefs.delete(firstRef);
+      const multiTurnError = yield* query
+        .getTurnDiff({ threadId, fromTurnCount: 1, toTurnCount: 3 })
+        .pipe(Effect.flip);
+      assert.instanceOf(multiTurnError, CheckpointRefUnavailableError);
+      assert.deepEqual(
+        { checkpoint: multiTurnError.checkpoint, turnCount: multiTurnError.turnCount },
+        { checkpoint: "from", turnCount: 1 },
+      );
+      const fullToTwoError = yield* query
+        .getFullThreadDiff({ threadId, toTurnCount: 2 })
+        .pipe(Effect.flip);
+      assert.instanceOf(fullToTwoError, CheckpointRefUnavailableError);
+      assert.deepEqual(
+        { checkpoint: fullToTwoError.checkpoint, turnCount: fullToTwoError.turnCount },
+        { checkpoint: "from", turnCount: 0 },
+      );
+      yield* query.getFullThreadDiff({ threadId, toTurnCount: 3 });
+      assert.deepEqual(calls.at(-1), { from: secondOrdinalRef, to: thirdRef });
+
+      availableRefs.add(baselineRef);
+      yield* query.getFullThreadDiff({ threadId, toTurnCount: 3 });
+      assert.deepEqual(calls.at(-1), { from: baselineRef, to: thirdRef });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeCrypto.layer));
 });
