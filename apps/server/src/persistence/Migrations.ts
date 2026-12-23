@@ -143,6 +143,7 @@ import Migration0129 from "./Migrations/129_UpstreamRadarCursors.ts";
 import Migration0130 from "./Migrations/130_UpstreamRadarScanWindow.ts";
 import Migration0131 from "./Migrations/131_EnvironmentProfileMemoryScope.ts";
 import Migration0132 from "./Migrations/132_EffectOutboxLeaseExpiryIndex.ts";
+import Migration0133 from "./Migrations/133_DeletedThreadIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -278,6 +279,7 @@ const migrationEntries = [
   [130, "UpstreamRadarScanWindow", Migration0130],
   [131, "EnvironmentProfileMemoryScope", Migration0131],
   [132, "EffectOutboxLeaseExpiryIndex", Migration0132],
+  [133, "DeletedThreadIndex", Migration0133],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

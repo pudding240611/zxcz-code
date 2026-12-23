@@ -948,6 +948,64 @@ describe("checkpoint ref cleanup", () => {
       }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
+
+  it.live("finds deleted threads through the partial deleted-thread index", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { sql, addThread } = yield* checkpointCleanupFixture();
+        yield* addThread("deleted-plan", { deleted: true });
+        for (let i = 0; i < 40; i += 1) {
+          yield* addThread(`live-${i}`);
+        }
+        yield* sql`ANALYZE`;
+        const deletedWorktreePlan = (yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT t.payload_json, p.workspace_root AS "workspaceRoot"
+          FROM orchestration_v2_projection_threads t
+            INDEXED BY orchestration_v2_projection_threads_deleted_idx
+          JOIN projection_projects p ON p.project_id = t.project_id
+          WHERE t.deleted_at IS NOT NULL
+        `)
+          .map((row) => row.detail)
+          .join("\n");
+        expect(deletedWorktreePlan).toContain("orchestration_v2_projection_threads_deleted_idx");
+        expect(deletedWorktreePlan).not.toMatch(/^SCAN t$/m);
+
+        const checkpointCandidatePlan = (yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
+            SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+            UNION
+            SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
+            FROM orchestration_v2_projection_threads t
+            JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
+            WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+          )
+          SELECT t.thread_id AS "threadId", t.deleted_at AS "deletedAt",
+            json_extract(t.payload_json, '$.lineage.parentThreadId') AS "parentThreadId",
+            json_extract(t.payload_json, '$.worktreePath') AS "worktreePath",
+            p.workspace_root AS "workspaceRoot", s.scope_id AS "scopeId",
+            json_extract(s.payload_json, '$.cwd') AS cwd
+          FROM orchestration_v2_projection_threads t
+            INDEXED BY orchestration_v2_projection_threads_deleted_idx
+          LEFT JOIN projection_projects p ON p.project_id = t.project_id
+          LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
+          WHERE t.deleted_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = t.thread_id)
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox e
+              WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
+            )
+        `)
+          .map((row) => row.detail)
+          .join("\n");
+        expect(checkpointCandidatePlan).toContain(
+          "orchestration_v2_projection_threads_deleted_idx",
+        );
+        expect(checkpointCandidatePlan).not.toMatch(/^SCAN t$/m);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
 });
 
 it.live.each(["repository", "uppercase", "bare"] as const)(

@@ -12714,4 +12714,163 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
       }),
   );
+
+  it.effect("filters runs by runForMessageId and subagents by subagentStatuses", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:narrow-filters");
+      const now = DateTime.makeUnsafe("2026-09-28T12:00:00.000Z");
+      const run1 = RunId.make("run:narrow:1");
+      const run2 = RunId.make("run:narrow:2");
+      const msg1 = MessageId.make("msg:narrow:1");
+      const msg2 = MessageId.make("msg:narrow:2");
+      const node1 = NodeId.make("node:narrow:1");
+      const node2 = NodeId.make("node:narrow:2");
+      const activeSubagent = NodeId.make("subagent:narrow:active");
+      const doneSubagent = NodeId.make("subagent:narrow:done");
+
+      yield* store.apply({
+        id: EventId.make("event:narrow:thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:narrow"),
+          title: "Narrow filter thread",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      for (const [ordinal, runId, userMessageId, rootNodeId] of [
+        [1, run1, msg1, node1],
+        [2, run2, msg2, node2],
+      ] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:narrow:run:${ordinal}`),
+          type: "run.created",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId,
+            rootNodeId,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make(`event:narrow:msg:${ordinal}`),
+          type: "message.updated",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          occurredAt: now,
+          payload: {
+            id: userMessageId,
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            role: "user",
+            text: `Message ${ordinal}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+      }
+      for (const [id, status] of [
+        [activeSubagent, "running"],
+        [doneSubagent, "completed"],
+      ] as const) {
+        yield* store.apply({
+          id: EventId.make(`event:narrow:subagent:${status}`),
+          type: "subagent.updated",
+          threadId,
+          nodeId: id,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id,
+            threadId,
+            runId: run1,
+            parentNodeId: node1,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: `Work ${status}`,
+            title: null,
+            model: null,
+            status,
+            result: null,
+            startedAt: now,
+            completedAt: status === "completed" ? now : null,
+            updatedAt: now,
+          },
+        });
+      }
+
+      const byMsg = yield* store.getThreadRecords(threadId, ["messages", "runs"], {
+        messageIds: [msg2],
+        runForMessageId: msg2,
+      });
+      assert.deepEqual(
+        byMsg.messages.map((m) => m.id),
+        [msg2],
+      );
+      assert.deepEqual(
+        byMsg.runs.map((r) => r.id),
+        [run2],
+      );
+
+      const activeOnly = yield* store.getThreadRecords(threadId, ["subagents"], {
+        subagentStatuses: ["pending", "running", "waiting"],
+      });
+      assert.deepEqual(
+        activeOnly.subagents.map((s) => s.id),
+        [activeSubagent],
+      );
+
+      const emptyStatuses = yield* store.getThreadRecords(threadId, ["subagents"], {
+        subagentStatuses: [],
+      });
+      assert.deepEqual(emptyStatuses.subagents, []);
+    }),
+  );
 });

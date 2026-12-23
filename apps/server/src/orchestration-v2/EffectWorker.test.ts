@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -103,6 +104,7 @@ function layerExecutorFor(input: {
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
+  readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
   readonly threadCommands?: ThreadCommandExecutor.ThreadCommandExecutor["Service"];
@@ -115,7 +117,7 @@ function layerExecutorFor(input: {
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
         interrupt: input.interrupt ?? (() => Effect.void),
-        steer: () => Effect.void,
+        steer: input.steer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,
         applyThreadTitle: () => Effect.void,
         interruptAndAwaitTerminal: (request) =>
@@ -252,6 +254,85 @@ it.effect.each([
       });
     }).pipe(Effect.provide(layer));
     assert.deepEqual(yield* Ref.get(events), dispatched);
+  }),
+);
+
+it.effect("a steer never reads every run of the thread", () =>
+  Effect.gen(function* () {
+    const timestamp = DateTime.formatIso(yield* DateTime.now);
+    const steer: EffectOutbox.OrchestrationEffectV2 = {
+      id: "effect:steer",
+      commandId: CommandId.make("command:steer"),
+      threadId,
+      request: {
+        type: "provider-turn.steer",
+        providerSessionId: oldSessionId,
+        providerThreadId,
+        providerTurnId,
+        messageId: MessageId.make("message:steer"),
+      },
+      status: "running",
+      attemptCount: 1,
+      availableAt: timestamp,
+      leaseOwner: "test-worker",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      completedAt: null,
+      lastError: null,
+    };
+    const readsAfter = Effect.fnUntraced(function* (
+      outcome: Effect.Effect<void, ProviderTurnControlService.ProviderTurnControlError>,
+    ) {
+      const reads = yield* Ref.make<ReadonlyArray<"every run" | "narrowed">>([]);
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* Effect.exit(executor.execute(steer, { willRetry: true }));
+      }).pipe(
+        Effect.provide(
+          layerExecutorFor({
+            events: yield* Ref.make<ReadonlyArray<string>>([]),
+            steer: () => outcome,
+            threads: {
+              getThreadRecords: ((
+                _id: ThreadId,
+                fields: ReadonlyArray<ProjectionStore.ProjectionRecordField>,
+                filter?: ProjectionStore.ProjectionRecordFilter,
+              ) =>
+                Ref.update(reads, (current) => [
+                  ...current,
+                  fields.some((field) => field === "runs") &&
+                  filter?.runForMessageId === undefined &&
+                  filter?.runIds === undefined
+                    ? ("every run" as const)
+                    : ("narrowed" as const),
+                ]).pipe(
+                  Effect.as({
+                    messages: [],
+                    runs: [],
+                  }),
+                )) as ThreadManagementService.ThreadManagementService["Service"]["getThreadRecords"],
+            },
+          }),
+        ),
+      );
+      return yield* Ref.get(reads);
+    });
+
+    const accepted = yield* readsAfter(Effect.void);
+    const turnEnded = yield* readsAfter(
+      Effect.fail(
+        new ProviderTurnControlService.ProviderTurnControlError({
+          threadId,
+          operation: "steer",
+          providerTurnId,
+          turnCompleted: true,
+        }),
+      ),
+    );
+    assert.notInclude(accepted, "every run");
+    assert.notInclude(turnEnded, "every run");
+    assert.isAbove(accepted.length, 0);
+    assert.isAbove(turnEnded.length, 0);
   }),
 );
 

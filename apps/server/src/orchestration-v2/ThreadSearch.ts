@@ -383,10 +383,87 @@ export const messageHitsQuery = (
     LIMIT ${hitLimit}
   `;
 
+// An agent's search scores the same fields, decoded as the thread contract decodes them, plus
+// the ids and title its hits carry.
 const TitleCandidateRow = Schema.Struct({
-  thread: Schema.fromJsonString(OrchestrationV2AppThreadJson),
+  id: ThreadId,
+  fields: Schema.String,
   projectTitle: Schema.String,
   latestUserMessageAt: Schema.NullOr(IsoDateTime),
+});
+const appThreadFields = OrchestrationV2AppThreadJson.fields;
+const decodeTitleCandidateFields = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Tuple([
+      appThreadFields.id,
+      appThreadFields.projectId,
+      appThreadFields.title,
+      appThreadFields.branch,
+      Schema.NullOr(Schema.Array(ThreadPullRequestLink)),
+      Schema.NullOr(ThreadLinkedPullRequest),
+      Schema.NullOr(ThreadLinkedPullRequest),
+      // Opens decode leniently, as the thread contract decodes them.
+      Schema.Unknown,
+      appThreadFields.createdAt,
+    ]),
+  ),
+);
+const decodeOpensValue = Schema.decodeUnknownOption(OrchestrationV2ThreadOpens);
+const decodeOpens = (rawOpens: unknown) =>
+  rawOpens === null ? null : Option.getOrNull(decodeOpensValue(rawOpens));
+
+// Thread fields rarely change between searches, so each search keeps the subjects it scored and
+// the next one reuses those whose extracted fields are unchanged. Past these bounds nothing is kept.
+const SUBJECTS_KEPT = 20_000;
+const SUBJECT_CHARS_KEPT = 8_000_000;
+
+interface TitleCandidateSubject {
+  readonly fields: string;
+  readonly projectTitle: string;
+  readonly projectId: ProjectId;
+  readonly title: string;
+  /** Scored as a thread without user messages. */
+  readonly base: ThreadSearchSubject & { readonly id: ThreadId };
+}
+
+const subjectWithLatest = (
+  subject: TitleCandidateSubject,
+  latestUserMessageAt: string | null,
+): ThreadSearchSubject =>
+  latestUserMessageAt === null
+    ? subject.base
+    : {
+        ...subject.base,
+        // Like the clients: what the user last wrote, else when the thread began.
+        activityAt: Date.parse(latestUserMessageAt),
+      };
+
+// Keeps the subjects whose stored fields and project title are unchanged since the last search.
+const reuseSubjects = Effect.fn("ThreadSearch.reuseSubjects")(function* <
+  Row extends { readonly id: ThreadId; readonly fields: string; readonly projectTitle: string },
+  S extends TitleCandidateSubject,
+  E,
+>(
+  rows: ReadonlyArray<Row>,
+  previous: ReadonlyMap<ThreadId, S>,
+  build: (row: Row) => Effect.Effect<S, E>,
+) {
+  const subjects: S[] = [];
+  const next = new Map<ThreadId, S>();
+  let chars = 0;
+  for (const row of rows) {
+    const kept = previous.get(row.id);
+    const subject =
+      kept !== undefined && kept.fields === row.fields && kept.projectTitle === row.projectTitle
+        ? kept
+        : yield* build(row);
+    subjects.push(subject);
+    next.set(row.id, subject);
+    chars += row.fields.length + row.projectTitle.length;
+  }
+  const kept =
+    next.size <= SUBJECTS_KEPT && chars <= SUBJECT_CHARS_KEPT ? next : new Map<ThreadId, S>();
+  return { subjects, kept };
 });
 
 export interface ThreadSearchHit {
@@ -472,6 +549,8 @@ export const make = Effect.gen(function* () {
     `,
   });
 
+  // One multi-path extract returns the scored fields in decodeTitleCandidateFields order. A
+  // payload that is not JSON yields NULL, which fails to decode as the whole payload did.
   const titleCandidates = SqlSchema.findAll({
     Request: Schema.Struct({
       projectId: Schema.NullOr(ProjectId),
@@ -481,7 +560,12 @@ export const make = Effect.gen(function* () {
     Result: TitleCandidateRow,
     execute: ({ projectId, privateAudience, readScope }) => sql`
       SELECT
-        threads.payload_json AS thread,
+        threads.thread_id AS id,
+        CASE WHEN json_valid(threads.payload_json) THEN json_extract(
+          threads.payload_json,
+          '$.id', '$.projectId', '$.title', '$.branch', '$.pullRequests', '$.linkedPullRequest',
+          '$.branchPullRequest', '$.opens', '$.createdAt'
+        ) END AS fields,
         projects.title AS "projectTitle",
         ${latestUserMessageAt(sql)} AS "latestUserMessageAt"
       FROM orchestration_v2_projection_threads AS threads
@@ -684,6 +768,47 @@ export const make = Effect.gen(function* () {
   const search: ThreadSearch["Service"]["search"] = (input) =>
     searchMessages({ ...input, projectId: null });
 
+  let titleCandidateSubjects = new Map<ThreadId, TitleCandidateSubject>();
+  const titleCandidateSubject = (row: typeof TitleCandidateRow.Type) =>
+    decodeTitleCandidateFields(row.fields).pipe(
+      Effect.map(
+        ([
+          id,
+          projectId,
+          title,
+          branch,
+          pullRequests,
+          linkedPullRequest,
+          branchPullRequest,
+          rawOpens,
+          createdAt,
+        ]): TitleCandidateSubject => {
+          const opens = decodeOpens(rawOpens);
+          const createdAtIso = DateTime.formatIso(createdAt);
+          return {
+            fields: row.fields,
+            projectTitle: row.projectTitle,
+            projectId,
+            title,
+            base: {
+              id,
+              title,
+              branch,
+              projectTitle: row.projectTitle,
+              pullRequests: threadSearchPullRequests({
+                pullRequests: pullRequests ?? undefined,
+                linkedPullRequest,
+                branchPullRequest,
+              }),
+              activityAt: Date.parse(createdAtIso),
+              opens,
+            },
+          };
+        },
+      ),
+      Effect.mapError((cause) => new ThreadSearchError({ operation: "decode", cause })),
+    );
+
   const searchThreads: ThreadSearch["Service"]["searchThreads"] = Effect.fn(
     "ThreadSearch.searchThreads",
   )(function* (input) {
@@ -692,42 +817,40 @@ export const make = Effect.gen(function* () {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     // Agents call this rarely, and a project has hundreds of threads, not
     // millions, so ranking every active thread in memory stays cheap.
-    const candidates = yield* read(
+    const rows = yield* read(
       titleCandidates({
         projectId: input.projectId ?? null,
         privateAudience: yield* PrivateThreadAudience,
         ...(input.readScope === undefined ? {} : { readScope: input.readScope }),
       }),
     );
-    const subjectById = new Map(
-      candidates.map((row): [ThreadId, ThreadSearchSubject] => [
-        row.thread.id,
-        {
-          id: row.thread.id,
-          title: row.thread.title,
-          branch: row.thread.branch,
-          projectTitle: row.projectTitle,
-          pullRequests: threadSearchPullRequests(row.thread),
-          // Like the clients: what the user last wrote, else when the thread began.
-          activityAt: Date.parse(
-            row.latestUserMessageAt ?? DateTime.formatIso(row.thread.createdAt),
-          ),
-          opens: row.thread.opens ?? null,
-        },
-      ]),
+    const { subjects: candidates, kept } = yield* reuseSubjects(
+      rows,
+      titleCandidateSubjects,
+      titleCandidateSubject,
     );
-    const titleHits: ThreadSearchHit[] = rankSearchItems(candidates, (row, options) =>
+    titleCandidateSubjects = kept;
+    const latestById = new Map(rows.map((row) => [row.id, row.latestUserMessageAt] as const));
+    const titleById = new Map(
+      candidates.map((subject) => [subject.base.id, subject.title] as const),
+    );
+    const titleHits: ThreadSearchHit[] = rankSearchItems(candidates, (subject, options) =>
       // An agent's search has no use for the user's palette picks.
-      scoreThreadSearch(normalizedQuery, subjectById.get(row.thread.id)!, now, {
-        ...options,
-        picks: false,
-      }),
+      scoreThreadSearch(
+        normalizedQuery,
+        subjectWithLatest(subject, latestById.get(subject.base.id) ?? null),
+        now,
+        {
+          ...options,
+          picks: false,
+        },
+      ),
     )
       .slice(0, limit)
       .map(({ item }) => ({
-        threadId: item.thread.id,
-        projectId: item.thread.projectId,
-        title: item.thread.title,
+        threadId: item.base.id,
+        projectId: item.projectId,
+        title: item.title,
         source: "title",
       }));
     const shown = new Set(titleHits.map((hit) => hit.threadId));
@@ -740,10 +863,10 @@ export const make = Effect.gen(function* () {
       picks: false,
     });
     const messageHits = matches
-      .filter((match) => subjectById.has(match.threadId))
+      .filter((match) => titleById.has(match.threadId))
       .map(({ quality: _quality, hits: _hits, messageId: _messageId, ...match }) => ({
         ...match,
-        title: subjectById.get(match.threadId)!.title,
+        title: titleById.get(match.threadId)!,
       }));
     // Titles come first, but a fifth of the slots stay for message matches,
     // as the palette keeps its "In messages" section.
