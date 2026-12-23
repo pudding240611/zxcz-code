@@ -1962,18 +1962,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) ??
       false);
 
-  const isRemoteThread = Effect.fnUntraced(function* (projection: {
-    readonly thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">;
-    readonly providerSessions?: ReadonlyArray<Pick<OrchestrationV2ProviderSession, "cwd">>;
-    readonly checkpointScopes?: ReadonlyArray<{ readonly cwd: string }>;
-  }) {
-    if (isRemoteProjection(projection)) return true;
-    const project = Option.getOrUndefined(
-      Option.flatten(yield* projects.get(projection.thread.projectId).pipe(Effect.option)),
-    );
-    return RemoteBinding.isRemotePlaceholderPath(project?.workspaceRoot);
-  });
-
   const reusableProviderSessionId = (
     candidate: ProviderSessionId | null | undefined,
     providerInstanceId: ProviderInstanceId,
@@ -2779,7 +2767,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const changesProviderThread = (
     thread: OrchestrationV2AppThread,
-    next: OrchestrationV2ProviderThread,
+    next: Pick<OrchestrationV2ProviderThread, "id" | "providerInstanceId">,
   ) =>
     next.id !== thread.activeProviderThreadId ||
     next.providerInstanceId !== thread.modelSelection.instanceId;
@@ -9606,21 +9594,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-      const dispatchRemoteWorkspace = yield* isRemoteThread(projection);
-      const providerSessionId =
-        reusableProviderSessionId(
-          reusableProviderThread?.providerSessionId,
-          modelSelection.instanceId,
-          dispatchRemoteWorkspace,
-        ) ??
-        (yield* mapDispatchError(command)(
-          providerSessionIdFor({
-            adapter,
-            providerInstanceId: modelSelection.instanceId,
-            threadId: command.threadId,
-            remoteWorkspace: dispatchRemoteWorkspace,
-          }),
-        ));
       const providerThreadId =
         reusableProviderThread?.id ??
         idAllocator.derive.providerThread({
@@ -9645,6 +9618,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })
             .pipe(mapDispatchError(command))
         : null;
+      if (
+        changesProviderThread(projection.thread, {
+          id: providerThreadId,
+          providerInstanceId: modelSelection.instanceId,
+        })
+      ) {
+        yield* ensureProviderCanChange(command, projection.thread);
+      }
+      const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+      const rootNodeId = idAllocator.derive.rootNode({ runId });
+      const checkpointScope =
+        dispatchMode.type === "defer_start"
+          ? null
+          : yield* runtimePolicy
+              .resolve({
+                thread: projection.thread,
+                modelSelection,
+              })
+              .pipe(
+                mapDispatchError(command),
+                Effect.flatMap((resolvedRuntimePolicy) =>
+                  checkpointService.prepareRootRunScope({
+                    threadId: command.threadId,
+                    runId,
+                    rootNodeId,
+                    providerThreadId,
+                    cwd:
+                      resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
+                    createdAt: now,
+                  }),
+                ),
+                mapDispatchError(command),
+              );
+      const dispatchRemoteWorkspace =
+        RemoteBinding.isRemotePlaceholderPath(checkpointScope?.cwd) ||
+        isRemoteProjection(projection);
+      const providerSessionId =
+        reusableProviderSessionId(
+          reusableProviderThread?.providerSessionId,
+          modelSelection.instanceId,
+          dispatchRemoteWorkspace,
+        ) ??
+        (yield* mapDispatchError(command)(
+          providerSessionIdFor({
+            adapter,
+            providerInstanceId: modelSelection.instanceId,
+            threadId: command.threadId,
+            remoteWorkspace: dispatchRemoteWorkspace,
+          }),
+        ));
       const providerThread: OrchestrationV2ProviderThread =
         reusableProviderThread === undefined
           ? {
@@ -9674,34 +9697,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
               updatedAt: now,
             };
-      if (changesProviderThread(projection.thread, providerThread)) {
-        yield* ensureProviderCanChange(command, projection.thread);
-      }
-      const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
-      const rootNodeId = idAllocator.derive.rootNode({ runId });
-      const checkpointScope =
-        dispatchMode.type === "defer_start"
-          ? null
-          : yield* runtimePolicy
-              .resolve({
-                thread: projection.thread,
-                modelSelection,
-              })
-              .pipe(
-                mapDispatchError(command),
-                Effect.flatMap((resolvedRuntimePolicy) =>
-                  checkpointService.prepareRootRunScope({
-                    threadId: command.threadId,
-                    runId,
-                    rootNodeId,
-                    providerThreadId,
-                    cwd:
-                      resolvedRuntimePolicy.cwd ?? projection.thread.worktreePath ?? process.cwd(),
-                    createdAt: now,
-                  }),
-                ),
-                mapDispatchError(command),
-              );
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -10067,7 +10062,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             yield* readProviderThreadsRetiredByCompaction(projection),
           )[0]
         : activeProviderThread;
-    const switchRemoteWorkspace = yield* isRemoteThread(projection);
+    const resolvedRuntimePolicy = yield* runtimePolicy
+      .resolve({ thread: projection.thread, modelSelection })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
+        ),
+      );
+    const switchRemoteWorkspace =
+      RemoteBinding.isRemotePlaceholderPath(resolvedRuntimePolicy.cwd) ||
+      isRemoteProjection(projection);
     const providerSessionId =
       (canResumeAcrossInstances
         ? undefined
@@ -10087,18 +10096,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const existingProviderSession = projection.providerSessions.find(
       (candidate) => candidate.id === providerSessionId,
     );
-    const resolvedRuntimePolicy = yield* runtimePolicy
-      .resolve({ thread: projection.thread, modelSelection })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
 
     const capabilities = yield* adapter.getCapabilities().pipe(
       Effect.mapError(

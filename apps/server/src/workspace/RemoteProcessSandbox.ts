@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -506,7 +507,8 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     preserveLoopbackSshConnection: input.preserveLoopbackSshConnection,
   });
   const mode = resolveRemoteSandboxMode(input.mode);
-  const platform = input.platform ?? process.platform;
+  const hostPlatform = yield* HostProcess.Platform;
+  const platform = input.platform ?? hostPlatform;
   if (mode === "off" || platform !== "linux") {
     return {
       command: input.command,
@@ -592,7 +594,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     "/tmp",
   ];
 
-  appendSystemRootMounts(bwrapArgs, process.platform);
+  appendSystemRootMounts(bwrapArgs, hostPlatform);
 
   for (const etcPath of STATIC_ETC_RO_BINDS) {
     bwrapArgs.push("--ro-bind-try", etcPath, etcPath);
