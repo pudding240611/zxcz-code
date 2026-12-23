@@ -32,13 +32,18 @@ const itemBase = {
   updatedAt: now,
 } as const;
 
-function toolItem(output: unknown, toolName = "Read"): OrchestrationV2TurnItem {
+function toolItem(
+  output: unknown,
+  toolName = "Read",
+  viewedImagePath?: string,
+): OrchestrationV2TurnItem {
   return {
     ...itemBase,
     type: "dynamic_tool",
     toolName,
     input: { file_path: "/tmp/shot.png" },
     output,
+    ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
   };
 }
 
@@ -119,6 +124,67 @@ describe("stripUnservedToolOutputImageBytes", () => {
       { mimeType: "image/png", data: PNG_BASE64 },
       { mimeType: "image/jpeg", data: PADDED_BASE64 },
     ]);
+  });
+
+  it("keeps the image an MCP app receives in its tool result", () => {
+    const panelImage = { type: "image", mimeType: "image/png", data: PNG_BASE64 };
+    const item = toolItem(
+      {
+        t3McpApp: {
+          attachmentId: "mcp-app-html",
+          server: "grafana",
+          tool: "get_panel_image",
+          resourceUri: "ui://mcp-grafana/panel-viewer.html",
+        },
+        result: {
+          content: [panelImage, { type: "text", text: "http://localhost:3000/d/abc?viewPanel=1" }],
+          structuredContent: {
+            deeplink: "http://localhost:3000/d/abc?viewPanel=1",
+            thumbnail: `data:image/png;base64,${PNG_BASE64}`,
+          },
+        },
+      },
+      "mcp__grafana__get_panel_image",
+    );
+
+    const stripped = stripUnservedToolOutputImageBytes(item);
+
+    expect(stripped).toBe(item);
+  });
+
+  it.each([
+    ["image", { type: "image", mime: "image/png" }],
+    ["file", { type: "file", mime: "image/png", id: "prt_1" }],
+  ])(
+    "strips data-URL image bodies of an ACP Read %s attachment when viewedImagePath previews it",
+    (_, attachment) => {
+      const item = toolItem(
+        {
+          output: "Image read successfully",
+          attachments: [{ ...attachment, url: `data:image/png;base64,${PNG_BASE64}` }],
+        },
+        "Read",
+        "/repo/shot.png",
+      );
+
+      expect(JSON.stringify(outputOf(stripUnservedToolOutputImageBytes(item)))).not.toContain(
+        PNG_BASE64,
+      );
+    },
+  );
+
+  it.each([
+    ["a non-image path", "/repo/notes.txt"],
+    ["a line break", "/repo/sh\not.png"],
+    ["a remote URL", "https://example.com/shot.png"],
+  ])("keeps served images when viewedImagePath is %s", (_, viewedImagePath) => {
+    const item = toolItem(
+      { content: [{ type: "image", data: PNG_BASE64, mimeType: "image/png" }] },
+      "Read",
+      viewedImagePath,
+    );
+
+    expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
   });
 
   it("strips only the images past the last one an asset can serve", () => {

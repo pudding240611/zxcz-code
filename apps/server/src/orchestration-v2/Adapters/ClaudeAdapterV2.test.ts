@@ -14066,6 +14066,98 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  // regression: #61662 a failed Claude command records its exit code
+  it.effect("records the exit code of a failed Claude Bash command", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-bash-failed-exit-code"),
+          text: "List a missing folder",
+          attachments: [],
+        }),
+      );
+      const id = "bash-failed-call";
+      yield* Queue.offer(
+        harness.sdkMessages,
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "00000000-0000-4000-8000-000000000607",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "msg_bash_failed_exit_code",
+            model: "claude-sonnet-4-6",
+            type: "message",
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id,
+                name: "Bash",
+                input: { command: "ls src/does-not-exist" },
+              },
+            ],
+            stop_reason: "tool_use",
+            stop_sequence: null,
+            usage: {
+              input_tokens: 1,
+              output_tokens: 1,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+            },
+          },
+        }),
+      );
+      const text = "Exit code 2\nls: cannot access 'src/does-not-exist': No such file or directory";
+      yield* Queue.offer(
+        harness.sdkMessages,
+        claudeSdkFrame({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000608",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          tool_use_result: `Error: ${text}`,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: id, is_error: true, content: text }],
+          },
+        }),
+      );
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000609", result: "Failed" }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+      const item = harness.events
+        .flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === id
+            ? [event.turnItem]
+            : [],
+        )
+        .at(-1);
+      assert.deepInclude(item, {
+        type: "command_execution",
+        status: "failed",
+        input: "ls src/does-not-exist",
+        exitCode: 2,
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("keeps a WebFetch snippet valid Unicode when cut", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
