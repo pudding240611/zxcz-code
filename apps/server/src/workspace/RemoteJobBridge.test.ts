@@ -15370,3 +15370,147 @@ it("holds writer exclusion for interrupted remote executes across an empty list_
     nowSpy.mockRestore();
   }
 });
+
+it("treats webcodex v0.5.1 cli/direct synchronous run_shell responses as terminal and allows write-lease handoff", async () => {
+  type TextContent = ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+  const makeProxy = async (
+    onRunShell: () => {
+      readonly content: TextContent;
+      readonly isError?: boolean;
+    },
+  ) =>
+    connectWorkspace(binding, "tok", (async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method?: string;
+        params?: { name?: string };
+      };
+      const id = req.id ?? 1;
+      if (req.method === "initialize") {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+          { headers: { "mcp-session-id": "s-cli-direct" } },
+        );
+      }
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: [
+              {
+                name: "list_project_files",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "run_shell",
+                inputSchema: {
+                  type: "object",
+                  properties: { project: { type: "string" }, command: { type: "string" } },
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (req.method === "tools/call" && req.params?.name === "list_project_files") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "README.md\n" }] },
+        });
+      }
+      if (req.method === "tools/call" && req.params?.name === "run_shell") {
+        return Response.json({ jsonrpc: "2.0", id, result: onRunShell() });
+      }
+      return Response.json({ jsonrpc: "2.0", id, result: {} });
+    }) as typeof fetch);
+
+  const terminalCases = [
+    { label: "stdout", isError: false, text: "stdout:\nok\n" },
+    { label: "stderr", isError: false, text: "stderr:\nwarn\n" },
+    { label: "ok-empty", isError: false, text: "OK\n" },
+    {
+      label: "nonzero-exit",
+      isError: true,
+      text: "ERROR: command failed\ncompleted; exit_code: 2\nstderr:\nerr\n",
+    },
+  ] as const;
+
+  const routes = new RemoteRoutes();
+  for (const tc of terminalCases) {
+    const parentThread = ThreadId.make(`thread-cli-direct-parent-${tc.label}`);
+    const childThread = ThreadId.make(`thread-cli-direct-child-${tc.label}`);
+    const parentProxy = await makeProxy(() => ({
+      isError: tc.isError,
+      content: [{ type: "text", text: tc.text }],
+    }));
+    const childProxy = await makeProxy(() => ({
+      isError: false,
+      content: [{ type: "text", text: "OK\n" }],
+    }));
+    const releaseParent = routes.bind(parentThread, binding, parentProxy);
+    await parentProxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: tc.label } },
+    });
+    expect(parentProxy.exportPendingState?.().uncertainExecute).toBe(false);
+    expect(parentProxy.hasPendingStopWork?.()).toBe(false);
+
+    const releaseChild = routes.bind(childThread, binding, childProxy, undefined, {
+      parentThreadId: parentThread,
+    });
+    expect(routes.isWriteHandedOff(parentThread)).toBe(true);
+    releaseChild();
+    expect(routes.isWriteHandedOff(parentThread)).toBe(false);
+    releaseParent();
+    parentProxy.close();
+    childProxy.close();
+  }
+
+  const uncertainCases = [
+    {
+      label: "stdout-with-isError",
+      isError: true,
+      content: [{ type: "text" as const, text: "stdout:\nok\n" }],
+    },
+    {
+      label: "gateway-error-without-exit-code",
+      isError: true,
+      content: [{ type: "text" as const, text: "ERROR: runner disconnected\n" }],
+    },
+    {
+      label: "leading-blank-stdout",
+      isError: false,
+      content: [{ type: "text" as const, text: "\nstdout:\nok\n" }],
+    },
+    {
+      label: "split-second-item",
+      isError: false,
+      content: [
+        { type: "text" as const, text: "stdout:\nok\n" },
+        { type: "text" as const, text: "running" },
+      ],
+    },
+  ] as const;
+
+  for (const tc of uncertainCases) {
+    const isolatedRoutes = new RemoteRoutes();
+    const t = ThreadId.make(`thread-cli-direct-uncertain-${tc.label}`);
+    const proxy = await makeProxy(() => ({
+      isError: tc.isError,
+      content: tc.content,
+    }));
+    const rel = isolatedRoutes.bind(t, binding, proxy);
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: tc.label } },
+    });
+    expect(proxy.exportPendingState?.().uncertainExecute).toBe(true);
+    rel();
+    proxy.close();
+  }
+});
