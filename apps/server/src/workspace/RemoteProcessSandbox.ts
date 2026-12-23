@@ -741,16 +741,16 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   };
 });
 
-export const wrapRemoteSandboxCommand = Effect.fn(
-  "RemoteProcessSandbox.wrapRemoteSandboxCommand",
-)(function* (
-  input: RemoteSandboxCommandInput,
-): Effect.fn.Return<PreparedRemoteSandboxCommand, RemoteSandboxUnavailableError, Scope.Scope> {
-  return yield* Effect.acquireRelease(
-    prepareRemoteSandboxCommand(input),
-    (prepared) => prepared.cleanup,
-  );
-});
+export const wrapRemoteSandboxCommand = Effect.fn("RemoteProcessSandbox.wrapRemoteSandboxCommand")(
+  function* (
+    input: RemoteSandboxCommandInput,
+  ): Effect.fn.Return<PreparedRemoteSandboxCommand, RemoteSandboxUnavailableError, Scope.Scope> {
+    return yield* Effect.acquireRelease(
+      prepareRemoteSandboxCommand(input),
+      (prepared) => prepared.cleanup,
+    );
+  },
+);
 
 function remoteHomeDir(
   stateDir: string,
