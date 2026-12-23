@@ -117,6 +117,13 @@ const STRUCTURED_HEADER_LINE_PATTERN =
   /^(?:job_id|observation_token|command_execution_state|error|is_error|isError|ok|success|next|status|state|exit_code|kind|elapsed_secs|project|suggested_call|stop_effect):/;
 const EXECUTION_STATE_HEADER_PATTERN =
   /^(?:command_execution_state|status|state):\s*(running|pending|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|exited)(?:\s*;\s*exit_code:\s*-?\d+)?\s*$/i;
+// webcodex v0.5.1 (cli/direct surface) omits status headers on synchronous exit-0 `run_shell`
+// responses (`OK\n`, `stdout:\n...`, `stderr:\n...`) and prefixes non-zero exits with
+// `ERROR: command failed\ncompleted; exit_code: <n>`.
+const CLI_DIRECT_OK_TEXT_PATTERN = /^OK(?:\r?\n)?$/;
+const CLI_DIRECT_STREAM_TEXT_PATTERN = /^(?:stdout|stderr):\r?\n/;
+const CLI_DIRECT_COMMAND_FAILED_HEADER = /^ERROR:\s+command failed$/;
+const CLI_DIRECT_COMMAND_FAILED_EXIT = /^(?:completed|failed|exited);\s*exit_code:\s*-?\d+$/i;
 const ACTIVE_STATES = new Set([
   "running",
   "pending",
@@ -249,6 +256,19 @@ function hasFiniteExitCode(record: Record<string, unknown> | undefined): boolean
 
 function hasLeadingBlankLine(text: string): boolean {
   return text.trim().length === 0 || /^[^\S\r\n]*[\r\n]/.test(text);
+}
+
+function isWebCodexCliDirectTerminalExecuteText(text: string, isFailure: boolean): boolean {
+  if (hasLeadingBlankLine(text)) return false;
+  if (!isFailure) {
+    return CLI_DIRECT_OK_TEXT_PATTERN.test(text) || CLI_DIRECT_STREAM_TEXT_PATTERN.test(text);
+  }
+  const lines = text.split(/\r?\n/);
+  return (
+    lines.length >= 2 &&
+    CLI_DIRECT_COMMAND_FAILED_HEADER.test(lines[0]!.trim()) &&
+    CLI_DIRECT_COMMAND_FAILED_EXIT.test(lines[1]!.trim())
+  );
 }
 
 function hasHeaderExitCode(headerLines: ReadonlyArray<string>): boolean {
@@ -3251,6 +3271,18 @@ export function createRemoteJobTracker(input: {
       }
       if (plainTextItems.length > 0) {
         const headerBearingItems = plainTextItems.filter(isHeaderBearingPlainItem);
+        const soleCliDirectTerminal =
+          !repr.malformed &&
+          !hasNonAuthoritativeJsonTextItem &&
+          payloadEnvelopes.length === 0 &&
+          repr.textItems.length === 1 &&
+          plainTextItems.length === 1 &&
+          firstItemIsPlainText &&
+          !hasPlainTextControlErrorEnvelope(plainTextItems[0]!, false) &&
+          isWebCodexCliDirectTerminalExecuteText(plainTextItems[0]!, isMcpResultFailure(result));
+        if (soleCliDirectTerminal) {
+          return [];
+        }
         if (
           !firstItemIsPlainText ||
           payloadEnvelopes.length > 0 ||
