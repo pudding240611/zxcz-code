@@ -864,6 +864,7 @@ const seedRollbackHistory = Effect.gen(function* () {
     store,
     now,
     threadId,
+    scopeId,
     runId,
     nodeId,
     checkpointId,
@@ -1046,6 +1047,252 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
         assert.deepEqual(history.restored, []);
         assert.deepEqual(history.committed, []);
       }),
+    );
+
+    it.effect(
+      "re-reads rollback context under thread lock before committing and preserves provider thread identity",
+      () =>
+        Effect.gen(function* () {
+          const history = yield* seedRollbackHistory;
+          const records = yield* history.store.getThreadRecords(history.threadId, [
+            "providerThreads",
+          ]);
+          const providerThread = records.providerThreads[0]!;
+          const scopeId = history.scopeId;
+          const concurrentCheckpointId = CheckpointId.make(
+            "rollback-history-concurrent-checkpoint",
+          );
+          const deletedRefs: CheckpointId[] = [];
+          const committed: OrchestrationV2DomainEvent[] = [];
+          const serviceLayer = layerCheckpointRollbackService.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ThreadCommandExecutor.layer,
+                IdAllocator.layer,
+                Layer.mock(CheckpointService.CheckpointServiceV2)({
+                  restore: () => Effect.void,
+                  deleteStaleRefs: ({ checkpoints }) =>
+                    Effect.sync(() => {
+                      deletedRefs.push(...checkpoints.map((checkpoint) => checkpoint.id));
+                    }),
+                  discardRepositorySnapshots: () => Effect.void,
+                }),
+                Layer.mock(EventSink.EventSinkV2)({
+                  write: ({ events }) =>
+                    Effect.gen(function* () {
+                      for (const event of events) yield* history.store.apply(event);
+                      committed.push(...events);
+                      return [];
+                    }).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new EventSink.EventSinkWriteError({
+                            eventCount: events.length,
+                            cause,
+                          }),
+                      ),
+                    ),
+                }),
+                Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                  open: () =>
+                    Effect.succeed({
+                      rollbackThread: (
+                        input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+                      ) =>
+                        Effect.gen(function* () {
+                          // Simulate a concurrent checkpoint.capture landing between initial load and the lock.
+                          yield* history.store.apply({
+                            id: EventId.make("rollback-history-concurrent-capture"),
+                            type: "checkpoint.captured",
+                            threadId: history.threadId,
+                            runId: history.runId(6),
+                            nodeId: history.nodeId(6),
+                            providerInstanceId: providerThread.providerInstanceId,
+                            occurredAt: history.now,
+                            payload: {
+                              id: concurrentCheckpointId,
+                              threadId: history.threadId,
+                              scopeId,
+                              runId: history.runId(6),
+                              nodeId: history.nodeId(6),
+                              parentCheckpointId: null,
+                              ordinalWithinScope: 9,
+                              appRunOrdinal: 6,
+                              ref: CheckpointRef.make("refs/t3/rollback-history/concurrent"),
+                              status: "ready",
+                              files: [],
+                              capturedAt: history.now,
+                            },
+                          });
+                          return {
+                            providerThread: {
+                              ...input.providerThread,
+                              id: ProviderThreadId.make("provider-thread:replacement"),
+                              createdAt: DateTime.makeUnsafe("2026-09-09T00:00:00.000Z"),
+                              nativeThreadRef: {
+                                driver: input.providerThread.driver,
+                                nativeId: "native-replacement",
+                                strength: "strong" as const,
+                              },
+                            },
+                          };
+                        }),
+                    } as never),
+                }),
+                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                  resolve: () => Effect.succeed({} as never),
+                }),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+            yield* service.execute({
+              threadId: history.threadId,
+              providerThreadId: providerThread.id,
+              scopeId,
+              checkpointId: history.checkpointId(2),
+            });
+          }).pipe(Effect.provide(serviceLayer));
+
+          const updatedProviderThread = committed.find(
+            (event) => event.type === "provider-thread.updated",
+          );
+          assert.isDefined(updatedProviderThread);
+          if (updatedProviderThread?.type === "provider-thread.updated") {
+            assert.equal(updatedProviderThread.payload.id, providerThread.id);
+            assert.deepEqual(updatedProviderThread.payload.createdAt, providerThread.createdAt);
+            assert.equal(
+              updatedProviderThread.payload.nativeThreadRef?.nativeId,
+              "native-replacement",
+            );
+          }
+          assert.include(deletedRefs, concurrentCheckpointId);
+          assert.isTrue(
+            committed.some(
+              (event) =>
+                event.type === "checkpoint.captured" &&
+                event.payload.id === concurrentCheckpointId &&
+                event.payload.status === "stale",
+            ),
+          );
+        }),
+    );
+
+    it.effect.each(["provider-changed", "deleted"] as const)(
+      "stops before committing or deleting refs when the thread changes under lock (%s)",
+      (race) =>
+        Effect.gen(function* () {
+          const history = yield* seedRollbackHistory;
+          const records = yield* history.store.getThreadRecords(history.threadId, [
+            "providerThreads",
+          ]);
+          const providerThread = records.providerThreads[0]!;
+          const scopeId = history.scopeId;
+          const deletedRefs: CheckpointId[] = [];
+          const discardedOrdinals: number[] = [];
+          const committed: OrchestrationV2DomainEvent[] = [];
+          const serviceLayer = layerCheckpointRollbackService.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ThreadCommandExecutor.layer,
+                IdAllocator.layer,
+                Layer.mock(CheckpointService.CheckpointServiceV2)({
+                  restore: () => Effect.void,
+                  deleteStaleRefs: ({ checkpoints }) =>
+                    Effect.sync(() => {
+                      deletedRefs.push(...checkpoints.map((checkpoint) => checkpoint.id));
+                    }),
+                  discardRepositorySnapshots: ({ ordinals }) =>
+                    Effect.sync(() => {
+                      discardedOrdinals.push(...ordinals);
+                    }),
+                }),
+                Layer.mock(EventSink.EventSinkV2)({
+                  write: ({ events }) =>
+                    Effect.sync(() => {
+                      committed.push(...events);
+                      return [];
+                    }),
+                }),
+                Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                  open: () =>
+                    Effect.succeed({
+                      rollbackThread: (
+                        input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+                      ) =>
+                        Effect.gen(function* () {
+                          const thread = yield* history.store.getThread(history.threadId);
+                          if (race === "deleted") {
+                            yield* history.store.apply({
+                              id: EventId.make("rollback-race-deleted"),
+                              type: "thread.deleted",
+                              threadId: history.threadId,
+                              providerInstanceId: thread.providerInstanceId,
+                              occurredAt: history.now,
+                              payload: {
+                                ...thread,
+                                deletedAt: history.now,
+                                updatedAt: history.now,
+                              },
+                            });
+                          } else {
+                            yield* history.store.apply({
+                              id: EventId.make("rollback-race-provider-changed"),
+                              type: "thread.metadata-updated",
+                              threadId: history.threadId,
+                              providerInstanceId: thread.providerInstanceId,
+                              occurredAt: history.now,
+                              payload: {
+                                ...thread,
+                                activeProviderThreadId: ProviderThreadId.make(
+                                  "provider-thread:switched",
+                                ),
+                                updatedAt: history.now,
+                              },
+                            });
+                          }
+                          return { providerThread: input.providerThread };
+                        }),
+                    } as never),
+                }),
+                Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                  resolve: () => Effect.succeed({} as never),
+                }),
+              ),
+            ),
+          );
+
+          const result = yield* Effect.gen(function* () {
+            const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+            return yield* service.execute({
+              threadId: history.threadId,
+              providerThreadId: providerThread.id,
+              scopeId,
+              checkpointId: history.checkpointId(2),
+            });
+          }).pipe(Effect.provide(serviceLayer), Effect.exit);
+
+          if (race === "deleted") {
+            assert.equal(result._tag, "Success");
+          } else {
+            assert.equal(result._tag, "Failure");
+            if (result._tag === "Failure") {
+              const failure = result.cause.reasons.find(
+                (reason): reason is Extract<typeof reason, { readonly _tag: "Fail" }> =>
+                  reason._tag === "Fail",
+              )?.error;
+              assert.equal(failure?._tag, "CheckpointRollbackExecutionError");
+              if (failure?._tag === "CheckpointRollbackExecutionError") {
+                assert.equal(failure.reason, "active-provider-changed");
+              }
+            }
+          }
+          assert.deepEqual(committed, []);
+          assert.deepEqual(deletedRefs, []);
+          assert.deepEqual(discardedOrdinals, []);
+        }),
     );
   },
 );

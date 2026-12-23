@@ -1933,6 +1933,220 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect(
+    "blocks provider changes while a rewind is pending and defers queued provider-switching runs until rewind settles",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make("runtime-rollback-provider-guard");
+        const claudeSelection = { instanceId: claudeInstanceId, model: "claude-test-model" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("runtime-rollback-guard-create"),
+          threadId,
+          projectId: ProjectId.make("runtime-rollback-guard-project"),
+          title: "Rollback provider guard",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("runtime-rollback-guard-first"),
+          threadId,
+          messageId: MessageId.make("runtime-rollback-guard-first"),
+          text: "First turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        // Queue a Claude run while the first run is active so it stays queued across rollback.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("runtime-rollback-guard-queued-claude"),
+          threadId,
+          messageId: MessageId.make("runtime-rollback-guard-queued-claude"),
+          text: "Queued Claude turn",
+          attachments: [],
+          modelSelection: claudeSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const beforeComplete = yield* orchestrator.getThreadProjection(threadId);
+        const firstRun = beforeComplete.runs[0]!;
+        const queuedClaudeRun = beforeComplete.runs[1]!;
+        const scope = beforeComplete.checkpointScopes[0]!;
+        const now = yield* DateTime.now;
+        const checkpointId = CheckpointId.make("runtime-rollback-guard-checkpoint");
+        // Mark the queued run held before completing run 1 so run 1's completion does not auto-start it yet.
+        yield* eventSink.write({
+          commandId: CommandId.make("runtime-rollback-guard-seed"),
+          events: [
+            {
+              id: EventId.make("runtime-rollback-guard-hold-queued"),
+              type: "run.updated",
+              threadId,
+              runId: queuedClaudeRun.id,
+              providerInstanceId: queuedClaudeRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...queuedClaudeRun, queueHeld: true },
+            },
+            {
+              id: EventId.make("runtime-rollback-guard-complete-first"),
+              type: "run.updated",
+              threadId,
+              runId: firstRun.id,
+              providerInstanceId: firstRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...firstRun, status: "completed", completedAt: now },
+            },
+            {
+              id: EventId.make("runtime-rollback-guard-checkpoint-event"),
+              type: "checkpoint.captured",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: checkpointId,
+                threadId,
+                scopeId: scope.id,
+                runId: null,
+                nodeId: scope.nodeId,
+                parentCheckpointId: null,
+                ordinalWithinScope: 0,
+                appRunOrdinal: null,
+                ref: CheckpointRef.make("refs/t3/runtime-rollback-guard"),
+                status: "ready",
+                files: [],
+                capturedAt: now,
+              },
+            },
+          ],
+        });
+
+        const rollbackCommandId = CommandId.make("runtime-rollback-guard-rollback");
+        yield* orchestrator.dispatch({
+          type: "checkpoint.rollback",
+          commandId: rollbackCommandId,
+          threadId,
+          checkpointId,
+          scopeId: scope.id,
+        });
+        const rollbackEffect = (yield* outbox.listByCommandId(rollbackCommandId)).find(
+          (effect) => effect.request.type === "provider-thread.rollback",
+        )!;
+        assert.isDefined(rollbackEffect);
+
+        // Changing providers via thread.model-selection.set is rejected while rewind is pending.
+        const switchErr = yield* orchestrator
+          .dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("runtime-rollback-guard-switch-model"),
+            threadId,
+            modelSelection: claudeSelection,
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(switchErr, Orchestrator.OrchestratorDispatchError);
+        assert.equal(
+          switchErr.cause,
+          "Wait for the thread to finish rewinding before changing providers.",
+        );
+
+        // Dispatching an immediate message on another provider is also rejected while rewind is pending.
+        const dispatchErr = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("runtime-rollback-guard-dispatch-claude"),
+            threadId,
+            messageId: MessageId.make("runtime-rollback-guard-dispatch-claude"),
+            text: "Immediate Claude turn",
+            attachments: [],
+            modelSelection: claudeSelection,
+            dispatchMode: { type: "start_immediately" },
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(dispatchErr, Orchestrator.OrchestratorDispatchError);
+        assert.equal(
+          dispatchErr.cause,
+          "Wait for the thread to finish rewinding before changing providers.",
+        );
+
+        // Starting the queued provider-switching run defers until the rollback outbox effect settles.
+        const queuedStarting = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === queuedClaudeRun.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        yield* orchestrator.dispatch({
+          type: "queued-run.start",
+          commandId: CommandId.make("runtime-rollback-guard-start-queued"),
+          threadId,
+          runId: queuedClaudeRun.id,
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === queuedClaudeRun.id,
+          )?.status,
+          "queued",
+        );
+
+        // A same-provider message sent while the selected queued start is deferred queues behind it.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("runtime-rollback-guard-behind-deferred"),
+          threadId,
+          messageId: MessageId.make("runtime-rollback-guard-behind-deferred"),
+          text: "Sent while rewind start deferred",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.userMessageId === MessageId.make("runtime-rollback-guard-behind-deferred"),
+          )?.status,
+          "queued",
+        );
+
+        // Settling the rollback effect wakes the deferred waiter and starts the queued Claude run.
+        const claimed = yield* outbox.claimById({
+          effectId: rollbackEffect.id,
+          workerId: "test-worker",
+          leaseDurationMs: 5_000,
+        });
+        assert.equal(claimed._tag, "Some");
+        if (claimed._tag === "Some") {
+          yield* outbox.succeed({
+            effectId: claimed.value.id,
+            workerId: "test-worker",
+            attemptCount: claimed.value.attemptCount,
+          });
+        }
+        yield* Fiber.join(queuedStarting);
+        const afterSettle = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          afterSettle.runs.find((run) => run.id === queuedClaudeRun.id)?.status,
+          "starting",
+        );
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
