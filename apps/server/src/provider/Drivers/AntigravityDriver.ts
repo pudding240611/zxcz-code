@@ -406,6 +406,14 @@ export const AntigravityDriver: ProviderDriver<
       const sandboxed = yield* wrapRemoteSandboxCommand({
         command: spawn.command,
         args: spawn.args,
+        // agy spawns `selfInvocation acp-mcp-bridge` for the `workspace` MCP server when it
+        // does not advertise HTTP/ACP MCP capabilities; bind only the bridge executable read-only.
+        extraExecutables: [
+          {
+            command: selfInvocation.command,
+            args: selfInvocation.entrypoint === undefined ? [] : [selfInvocation.entrypoint],
+          },
+        ],
         cwd,
         env: effectiveEnv,
         writablePaths: [runtimeTempDirectory],
