@@ -30,7 +30,13 @@ After `prepared`, the launcher durably selects the candidate and stabilizes imme
 
 Rollback records its intent and quarantines the exact candidate version before restoring SQLite.
 The launcher joins the candidate and verifies the snapshot under the ownership lock before
-restoring. It keeps the intent and backup until the restored database and previous selection are
+restoring. Another process (a CLI command, a duplicate server, a `sqlite3` session) can have the
+database open, and copying over files it holds corrupts the restore. Under SQLite's exclusive lock
+no other connection holds state for the database, and a connection that opens or first reads later
+waits; if a process keeps the database open, rollback restores into a staged file (folding any WAL
+into it) and renames it into place so that process keeps the old inodes. On macOS, `cp -c` replaces
+the file rather than copying in place, so an idle connection opened earlier keeps the old inode.
+It keeps the intent and backup until the restored database and previous selection are
 durable. A missing or corrupt backup, insufficient disk space, or conflicting database ownership
 puts recovery on hold. In particular, the previous runtime must never open the candidate's database.
 

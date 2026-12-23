@@ -3,8 +3,11 @@ import { policyCommand } from "./cli/policy.ts";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Runtime from "effect/Runtime";
 import { Argument, Command } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
@@ -31,6 +34,7 @@ import { proposalsCommand } from "./cli/proposals.ts";
 import { radarCommand } from "./cli/radar.ts";
 import { workflowCommand } from "./cli/workflow.ts";
 import { runDefaultServerCommand, serveCommand, startCommand } from "./cli/server.ts";
+import { isServerRunning } from "./cli/serverStop.ts";
 import { updateCommand } from "./cli/update.ts";
 import {
   confirmCliInstall,
@@ -137,6 +141,12 @@ export function runCli() {
   extendConnectionAttemptTimeout();
   keepOutboundFetchOnHttp1();
   trustSystemCertificates();
+  // runMain treats SIGTERM like Ctrl-C and exits 130; a supervisor stopping the server is a clean exit.
+  let terminated = false;
+  const onSigterm = () => {
+    terminated = true;
+  };
+  process.on("SIGTERM", onSigterm);
   offerCliInstall({
     args: process.argv.slice(2),
     // A child started over IPC (a service launcher) has no one to answer.
@@ -155,6 +165,19 @@ export function runCli() {
     ),
     Effect.scoped,
     Effect.provide(layerCliRuntime),
-    NodeRuntime.runMain,
+    NodeRuntime.runMain({
+      teardown: (exit, onExit) => {
+        process.removeListener("SIGTERM", onSigterm);
+        if (
+          terminated &&
+          isServerRunning() &&
+          Exit.isFailure(exit) &&
+          Cause.hasInterruptsOnly(exit.cause)
+        ) {
+          return onExit(0);
+        }
+        return Runtime.defaultTeardown(exit, onExit);
+      },
+    }),
   );
 }

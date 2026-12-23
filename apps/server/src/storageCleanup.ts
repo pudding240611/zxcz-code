@@ -56,6 +56,7 @@ import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { QUOTA_OFFLINE_GRACE_MS } from "./orchestration-v2/usageLimitRecovery.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
@@ -387,6 +388,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const sql = yield* SqlClient.SqlClient;
+  const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const milestoneHub = yield* Effect.serviceOption(MilestoneHub.MilestoneHub);
   const git = yield* GitVcsDriver.GitVcsDriver;
   const gitManager = yield* GitManager.GitManager;
@@ -2594,12 +2596,32 @@ const make = Effect.gen(function* () {
     return removed;
   });
 
+  type Owner = { threadId: ThreadId; parentThreadId: ThreadId | null };
+  // Re-import takes the same thread lock. Follow-up commands lock parents before children.
+  const withOwnerLocks = <A, E, R>(owners: Owner[], effect: Effect.Effect<A, E, R>) => {
+    const pending = new Map(owners.map((owner) => [owner.threadId, owner]));
+    const ordered: ThreadId[] = [];
+    for (const id of [...pending.keys()].sort()) {
+      const chain: ThreadId[] = [];
+      let owner = pending.get(id);
+      while (owner) {
+        pending.delete(owner.threadId);
+        chain.push(owner.threadId);
+        owner = owner.parentThreadId === null ? undefined : pending.get(owner.parentThreadId);
+      }
+      ordered.push(...chain.reverse());
+    }
+    return ordered.reduceRight((locked, id) => threadCommands.withLock(id, locked), effect);
+  };
+
   const reportRef = yield* SubscriptionRef.make<StorageCleanupReport | null>(null);
   const cleanCheckpointRefs = Effect.fn("StorageCleanup.cleanCheckpointRefs")(function* () {
     // Forks display their source history even after its thread is deleted. Keep
     // that ancestry, including deleted intermediate forks and archived children.
-    const rows = yield* sql<{
-      threadId: string;
+    const candidates = sql<{
+      threadId: ThreadId;
+      parentThreadId: ThreadId | null;
+      deletedAt: string;
       worktreePath: string | null;
       workspaceRoot: string | null;
       scopeId: string | null;
@@ -2613,7 +2635,8 @@ const make = Effect.gen(function* () {
         JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
         WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
       )
-      SELECT t.thread_id AS "threadId",
+      SELECT t.thread_id AS "threadId", t.deleted_at AS "deletedAt",
+        json_extract(t.payload_json, '$.lineage.parentThreadId') AS "parentThreadId",
         json_extract(t.payload_json, '$.worktreePath') AS "worktreePath",
         p.workspace_root AS "workspaceRoot", s.scope_id AS "scopeId",
         json_extract(s.payload_json, '$.cwd') AS cwd
@@ -2627,7 +2650,19 @@ const make = Effect.gen(function* () {
           WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
         )
     `.pipe(NodeSqliteClient.readOnly);
+    const rows = yield* candidates;
+    const deletedAt = new Map(rows.map((row) => [row.threadId, row.deletedAt]));
+    const stillEligible = candidates.pipe(
+      Effect.map((current) => {
+        const ids = new Set<ThreadId>();
+        for (const row of current) {
+          if (deletedAt.get(row.threadId) === row.deletedAt) ids.add(row.threadId);
+        }
+        return ids;
+      }),
+    );
     const targets = new Map<string, Set<string>>();
+    const ownerByPrefix = new Map<string, Owner>();
     for (const row of rows) {
       // Derive ownership from tombstones, never from absence in this database:
       // another zxcz Code home can own refs in the same Git repository.
@@ -2640,6 +2675,7 @@ const make = Effect.gen(function* () {
           })).slice(0, -1),
         );
       }
+      for (const prefix of prefixes) ownerByPrefix.set(prefix, row);
       // A worktree may already be gone; its refs live in the shared repository.
       for (const cwd of [row.cwd, row.worktreePath, row.workspaceRoot]) {
         if (cwd === null || isNetworkPath(cwd)) continue;
@@ -2692,19 +2728,31 @@ const make = Effect.gen(function* () {
       );
     }
     for (const [commonDir, { cwd, prefixes }] of repositories) {
-      yield* Effect.gen(function* () {
-        yield* CheckpointCaptureIndex.removeForScopes(fs, path, commonDir, prefixes);
-        const result = yield* git.execute({
+      // Small sets of deleted scopes need not enumerate active threads' refs.
+      // For large sets, retain the single broad query rather than spawning
+      // multiple Git processes or building an unbounded command line.
+      const patterns =
+        prefixes.size <= 64
+          ? [...prefixes].map((prefix) => prefix.slice(0, -1))
+          : ["refs/t3/checkpoints/", "refs/t3/orchestration-v2/checkpoints/"];
+      const result = yield* git
+        .execute({
           operation: "StorageCleanup.listCheckpointRefs",
           cwd,
-          args: [
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/t3/checkpoints/",
-            "refs/t3/orchestration-v2/checkpoints/",
-          ],
+          args: ["for-each-ref", "--format=%(refname)", ...patterns],
           maxOutputBytes: 16 * 1024 * 1024,
-        });
+        })
+        .pipe(
+          Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
+        );
+      if (!result) continue;
+      const owners = [...prefixes].map((prefix) => ownerByPrefix.get(prefix)!);
+      yield* Effect.gen(function* () {
+        const current = yield* stillEligible;
+        for (const prefix of prefixes) {
+          if (!current.has(ownerByPrefix.get(prefix)!.threadId)) prefixes.delete(prefix);
+        }
+        yield* CheckpointCaptureIndex.removeForScopes(fs, path, commonDir, prefixes);
         const refs = result.stdout.split("\n").filter((ref) => {
           const ordinalStart = ref.lastIndexOf("/") + 1;
           return (
@@ -2722,6 +2770,7 @@ const make = Effect.gen(function* () {
         });
         yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount: refs.length });
       }).pipe(
+        (effect) => withOwnerLocks(owners, effect),
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
     }

@@ -1279,6 +1279,7 @@ describe("CodexAdapterV2 process exit", () => {
         Effect.succeed({ command, args, unit: "t3code-codex-test.scope" }),
       oomKilled: () => Effect.succeed(false),
       stop: (unit) => Effect.sync(() => void stoppedUnits.push(unit)),
+      hold: () => Effect.void,
       kill: () => Effect.succeed(false),
       clear: () => Effect.void,
     };
