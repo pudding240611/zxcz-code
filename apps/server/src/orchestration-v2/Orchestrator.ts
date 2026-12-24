@@ -14425,6 +14425,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const stoppedSessionId = input.projection.providerThreads.find(
       (candidate) => candidate.id === input.stoppedProviderThreadId,
     )?.providerSessionId;
+    const isSubagentProviderThread = (providerThread: OrchestrationV2ProviderThread) =>
+      providerThread.appThreadId !== input.command.threadId || providerThread.ownerNodeId !== null;
     for (const item of pendingBackgroundTurnItems({
       turnItems: input.projection.turnItems,
       runs: input.projection.runs,
@@ -14438,7 +14440,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         // A native subagent can share the stopped thread's session, which stays live after Stop.
         const survives =
-          providerThread?.providerSessionId != null &&
+          providerThread !== undefined &&
+          isSubagentProviderThread(providerThread) &&
+          providerThread.providerSessionId !== null &&
           providerThread.providerSessionId === stoppedSessionId
             ? yield* stillReportsBackgroundWork(providerThread)
             : yield* hasLiveSession(providerThreadId);
@@ -14478,6 +14482,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } else {
         // A native subagent can share the stopped thread's session, which stays live after Stop.
         const survives =
+          isSubagentProviderThread(providerThread) &&
           providerThread.providerSessionId !== null &&
           providerThread.providerSessionId === stoppedSessionId
             ? yield* stillReportsBackgroundWork(providerThread)
