@@ -10,7 +10,7 @@ use t3_proto::{
 use t3_wire::methods;
 use t3_wire::{
     ServerConfigStreamEvent, ShellSnapshot, ShellStreamItem, SubscribeServerConfigInput,
-    SubscribeShellInput, SubscribeThreadInput, ThreadStreamItem,
+    SubscribeShellInput, SubscribeThreadInput, ThreadHistoryPage, ThreadStreamItem,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -30,6 +30,7 @@ const COALESCE_INTERVAL: Duration = Duration::from_millis(16); // ~60 Hz UI push
 const STREAM_BATCH_LIMIT: usize = 64;
 const CACHE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const RENEW_BEFORE_EXPIRY_SECS: i64 = 300;
+const TOKEN_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const INITIAL_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
 const HANDSHAKE_TRANSIENT_RETRY_DELAYS: [Duration; 4] = [
@@ -573,6 +574,75 @@ async fn maybe_renew_token(
     Ok(())
 }
 
+async fn renew_shared_token(
+    creds: &Arc<tokio::sync::Mutex<SessionCredentials>>,
+    auth: &AuthClient,
+    ev_tx: &mpsc::Sender<SupervisorEvent>,
+    expected_token: Option<&str>,
+    force: bool,
+) -> Result<(String, Option<String>), AuthError> {
+    let creds = Arc::clone(creds);
+    let auth = auth.clone();
+    let ev_tx = ev_tx.clone();
+    let expected_token = expected_token.map(str::to_owned);
+    // Spawn onto the runtime so caller cancellation (e.g. session close) cannot
+    // drop an in-flight non-idempotent POST /oauth/token before the rotated token
+    // is stored in `creds` and persisted via `SupervisorEvent::TokenRenewed`.
+    tokio::spawn(async move {
+        let mut guard = creds.lock().await;
+        let should_call = match expected_token.as_deref() {
+            Some(prev) => guard.access_token == prev,
+            None => true,
+        };
+        if should_call {
+            maybe_renew_token(&mut guard, &auth, &ev_tx, force).await?;
+        }
+        Ok((guard.access_token.clone(), guard.dpop_private_key_pem.clone()))
+    })
+    .await
+    .unwrap_or_else(|e| Err(AuthError::InvalidResponse(format!("token renewal task failed: {e}"))))
+}
+
+async fn fetch_thread_history_with_renewal(
+    auth: &AuthClient,
+    creds: &Arc<tokio::sync::Mutex<SessionCredentials>>,
+    ev_tx: &mpsc::Sender<SupervisorEvent>,
+    thread_id: &str,
+    cursor: &str,
+) -> Result<ThreadHistoryPage, SyncError> {
+    let (access_token, dpop_pem) = match renew_shared_token(creds, auth, ev_tx, None, false).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "proactive DPoP renewal before history fetch failed; trying current token"
+            );
+            let guard = creds.lock().await;
+            (guard.access_token.clone(), guard.dpop_private_key_pem.clone())
+        }
+    };
+    let signer = match dpop_pem.as_deref() {
+        Some(pem) => Some(P256DpopSigner::from_pkcs8_pem(pem)?),
+        None => None,
+    };
+    let signer_ref: Option<&dyn DpopSigner> = signer.as_ref().map(|s| s as &dyn DpopSigner);
+
+    match auth
+        .fetch_thread_history_page(thread_id, cursor, &access_token, signer_ref)
+        .await
+    {
+        Ok(page) => Ok(page),
+        Err(AuthError::Rejected { status: 401, .. }) if signer_ref.is_some() => {
+            let (refreshed_token, _) =
+                renew_shared_token(creds, auth, ev_tx, Some(&access_token), true).await?;
+            Ok(auth
+                .fetch_thread_history_page(thread_id, cursor, &refreshed_token, signer_ref)
+                .await?)
+        }
+        Err(err) => Err(SyncError::Auth(err)),
+    }
+}
+
 struct EstablishedConnection {
     conn: RpcConnection,
     cfg_stream: RpcStream,
@@ -700,7 +770,7 @@ async fn establish_connection(
 }
 
 async fn run_supervisor(
-    mut creds: SessionCredentials,
+    creds: SessionCredentials,
     mut ctrl_rx: mpsc::Receiver<ControlMsg>,
     mut shutdown_rx: watch::Receiver<bool>,
     ev_tx: mpsc::Sender<SupervisorEvent>,
@@ -708,6 +778,7 @@ async fn run_supervisor(
     shell: Arc<RwLock<ShellStore>>,
     threads: ThreadSlots,
 ) {
+    let creds = Arc::new(tokio::sync::Mutex::new(creds));
     // Emit initial cached shell view immediately for instant cold-start rendering.
     {
         let guard = shell.read().await;
@@ -734,7 +805,10 @@ async fn run_supervisor(
                 set_conn_state(&state, &ev_tx, ConnectionState::Disconnected).await;
                 break 'outer;
             }
-            res = establish_connection(&mut creds, &mut cached_auth, &ev_tx, &state) => res,
+            res = async {
+                let mut guard = creds.lock().await;
+                establish_connection(&mut guard, &mut cached_auth, &ev_tx, &state).await
+            } => res,
         };
         match connect_result {
             Ok(EstablishedConnection {
@@ -1450,7 +1524,7 @@ impl Drop for SessionCloseSignal {
 async fn run_connected_session(
     conn: &RpcConnection,
     auth: &AuthClient,
-    creds: &SessionCredentials,
+    creds: &Arc<tokio::sync::Mutex<SessionCredentials>>,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     shutdown_rx: &mut watch::Receiver<bool>,
     ev_tx: &mpsc::Sender<SupervisorEvent>,
@@ -1479,6 +1553,28 @@ async fn run_connected_session(
     // them inline inside the `select!` loop, while read-only RPCs run concurrently.
     let (session_close_tx, session_close_rx) = watch::channel(false);
     let _session_close_guard = SessionCloseSignal(session_close_tx);
+    // Keep DPoP credentials fresh during long-lived connected sessions so both
+    // the active WebSocket deadline and on-demand HTTP requests stay valid.
+    let _token_renew_task = {
+        let renew_auth = auth.clone();
+        let renew_creds = Arc::clone(creds);
+        let renew_ev_tx = ev_tx.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                Instant::now() + TOKEN_RENEWAL_CHECK_INTERVAL,
+                TOKEN_RENEWAL_CHECK_INTERVAL,
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) =
+                    renew_shared_token(&renew_creds, &renew_auth, &renew_ev_tx, None, false).await
+                {
+                    tracing::warn!(error = %err, "background DPoP token renewal failed");
+                }
+            }
+        }))
+    };
     let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<QueuedRpc>();
     let rpc_conn = conn.clone();
     let mut rpc_shutdown = shutdown_rx.clone();
@@ -1668,8 +1764,7 @@ async fn run_connected_session(
                     }
                     Some(ControlMsg::LoadOlderHistory { slot, thread_id, cursor, reply }) => {
                         let auth_clone = auth.clone();
-                        let access_token = creds.access_token.clone();
-                        let dpop_pem = creds.dpop_private_key_pem.clone();
+                        let creds_clone = Arc::clone(creds);
                         let thread_slot = Arc::clone(&threads[slot]);
                         let ev_tx_clone = ev_tx.clone();
                         let mut read_shutdown = shutdown_rx.clone();
@@ -1682,20 +1777,14 @@ async fn run_connected_session(
                                         Err(SyncError::Proto(ProtoError::Closed))
                                     }
                                     res = async {
-                                        let signer = match dpop_pem.as_deref() {
-                                            Some(pem) => Some(P256DpopSigner::from_pkcs8_pem(pem)?),
-                                            None => None,
-                                        };
-                                        let signer_ref: Option<&dyn DpopSigner> =
-                                            signer.as_ref().map(|s| s as &dyn DpopSigner);
-                                        let page = auth_clone
-                                            .fetch_thread_history_page(
-                                                &thread_id,
-                                                &cursor,
-                                                &access_token,
-                                                signer_ref,
-                                            )
-                                            .await?;
+                                        let page = fetch_thread_history_with_renewal(
+                                            &auth_clone,
+                                            &creds_clone,
+                                            &ev_tx_clone,
+                                            &thread_id,
+                                            &cursor,
+                                        )
+                                        .await?;
                                         let applied = {
                                             let mut guard = thread_slot.write().await;
                                             match guard.as_mut() {
@@ -2256,14 +2345,14 @@ mod shutdown_tests {
         let threads: ThreadSlots = Default::default();
 
         let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
-        let creds = SessionCredentials {
+        let creds = Arc::new(tokio::sync::Mutex::new(SessionCredentials {
             url: format!("http://{addr}"),
             access_token: "test-tok".to_string(),
             expires_at_epoch_secs: None,
             dpop_private_key_pem: None,
             cf_access: None,
             expected_environment_id: "env-1".to_string(),
-        };
+        }));
 
         let session = tokio::spawn({
             let conn = conn.clone();
@@ -2308,5 +2397,282 @@ mod shutdown_tests {
         let _ = server.await;
         // Drain ev_rx just to avoid unused warning.
         let _ = ev_rx.try_recv();
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = headers_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn write_http_json(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn load_older_history_renews_dpop_token_on_401_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let renew_calls = Arc::new(AtomicUsize::new(0));
+        let history_calls = Arc::new(AtomicUsize::new(0));
+
+        let renew_calls_srv = Arc::clone(&renew_calls);
+        let history_calls_srv = Arc::clone(&history_calls);
+        let server = tokio::spawn(async move {
+            // Expect 3 requests: history (401) -> /oauth/token (200) -> history (200)
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let lower = req.to_ascii_lowercase();
+                if req.starts_with("POST /oauth/token ") {
+                    renew_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    assert!(lower.contains("dpop: "), "missing DPoP proof on renewal");
+                    assert!(req.contains("subject_token=tok-expired"), "unexpected body: {req}");
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        r#"{"access_token":"tok-fresh","token_type":"DPoP","expires_in":3600}"#,
+                    )
+                    .await;
+                } else if req.starts_with("GET /api/orchestration/threads/t-1/history?cursor=cur-1 ") {
+                    history_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if lower.contains("authorization: dpop tok-expired") {
+                        write_http_json(&mut sock, "401 Unauthorized", r#"{"error":"expired"}"#)
+                            .await;
+                    } else if lower.contains("authorization: dpop tok-fresh") {
+                        write_http_json(
+                            &mut sock,
+                            "200 OK",
+                            r#"{"snapshotSequence":99,"items":[],"nextCursor":"cur-2","hasMoreHistory":false,"subagents":[]}"#,
+                        )
+                        .await;
+                    } else {
+                        panic!("unexpected history auth header: {req}");
+                    }
+                } else {
+                    panic!("unexpected request: {req}");
+                }
+            }
+        });
+
+        let pem = P256DpopSigner::generate().to_pkcs8_pem().unwrap();
+        let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let creds = Arc::new(tokio::sync::Mutex::new(SessionCredentials {
+            url: format!("http://{addr}"),
+            access_token: "tok-expired".to_string(),
+            expires_at_epoch_secs: Some(now_epoch_secs() + 3600),
+            dpop_private_key_pem: Some(pem),
+            cf_access: None,
+            expected_environment_id: "env-1".to_string(),
+        }));
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+
+        let page = fetch_thread_history_with_renewal(&auth, &creds, &ev_tx, "t-1", "cur-1")
+            .await
+            .expect("history fetch should recover after 401 DPoP renewal");
+        server.await.unwrap();
+
+        assert_eq!(page.snapshot_sequence, 99);
+        assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(creds.lock().await.access_token, "tok-fresh");
+        match ev_rx.try_recv().expect("TokenRenewed event must be emitted") {
+            SupervisorEvent::TokenRenewed { access_token, expires_at_epoch_secs } => {
+                assert_eq!(access_token, "tok-fresh");
+                assert!(expires_at_epoch_secs.is_some());
+            }
+            other => panic!("unexpected supervisor event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_older_history_proactively_renews_expiring_dpop_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let renew_calls = Arc::new(AtomicUsize::new(0));
+
+        let renew_calls_srv = Arc::clone(&renew_calls);
+        let server = tokio::spawn(async move {
+            // Expect 2 requests: proactive /oauth/token (200) -> history with fresh token (200)
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let lower = req.to_ascii_lowercase();
+                if req.starts_with("POST /oauth/token ") {
+                    renew_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    assert!(req.contains("subject_token=tok-expiring"));
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        r#"{"access_token":"tok-proactive","token_type":"DPoP","expires_in":3600}"#,
+                    )
+                    .await;
+                } else if req.starts_with("GET /api/orchestration/threads/t-1/history?cursor=cur-1 ") {
+                    assert!(
+                        lower.contains("authorization: dpop tok-proactive"),
+                        "history fetch must use proactively renewed token: {req}"
+                    );
+                    write_http_json(
+                        &mut sock,
+                        "200 OK",
+                        r#"{"snapshotSequence":55,"items":[],"nextCursor":null,"hasMoreHistory":false,"subagents":[]}"#,
+                    )
+                    .await;
+                } else {
+                    panic!("unexpected request: {req}");
+                }
+            }
+        });
+
+        let pem = P256DpopSigner::generate().to_pkcs8_pem().unwrap();
+        let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let creds = Arc::new(tokio::sync::Mutex::new(SessionCredentials {
+            url: format!("http://{addr}"),
+            access_token: "tok-expiring".to_string(),
+            expires_at_epoch_secs: Some(now_epoch_secs() + 60),
+            dpop_private_key_pem: Some(pem),
+            cf_access: None,
+            expected_environment_id: "env-1".to_string(),
+        }));
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+
+        let page = fetch_thread_history_with_renewal(&auth, &creds, &ev_tx, "t-1", "cur-1")
+            .await
+            .expect("proactive renewal should succeed before history fetch");
+        server.await.unwrap();
+
+        assert_eq!(page.snapshot_sequence, 55);
+        assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(creds.lock().await.access_token, "tok-proactive");
+        assert!(matches!(
+            ev_rx.try_recv().ok(),
+            Some(SupervisorEvent::TokenRenewed { access_token, .. }) if access_token == "tok-proactive"
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_history_loads_share_single_dpop_renewal_on_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let renew_calls = Arc::new(AtomicUsize::new(0));
+        let first_wave_barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let renew_calls_srv = Arc::clone(&renew_calls);
+        let barrier_srv = Arc::clone(&first_wave_barrier);
+        let server = tokio::spawn(async move {
+            // Expect 5 requests total: 2 initial 401s + 1 renewal + 2 retried 200s.
+            let mut handlers = Vec::new();
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let renew_calls = Arc::clone(&renew_calls_srv);
+                let barrier = Arc::clone(&barrier_srv);
+                handlers.push(tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let lower = req.to_ascii_lowercase();
+                    if req.starts_with("POST /oauth/token ") {
+                        let count = renew_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count == 1 {
+                            write_http_json(
+                                &mut sock,
+                                "200 OK",
+                                r#"{"access_token":"tok-shared","token_type":"DPoP","expires_in":3600}"#,
+                            )
+                            .await;
+                        } else {
+                            // Non-idempotent rotation rejects a duplicate renewal of the old token.
+                            write_http_json(
+                                &mut sock,
+                                "401 Unauthorized",
+                                r#"{"error":"already_rotated"}"#,
+                            )
+                            .await;
+                        }
+                    } else if req.starts_with("GET /api/orchestration/threads/t-1/history?") {
+                        if lower.contains("authorization: dpop tok-expired") {
+                            barrier.wait().await;
+                            write_http_json(&mut sock, "401 Unauthorized", r#"{"error":"expired"}"#)
+                                .await;
+                        } else if lower.contains("authorization: dpop tok-shared") {
+                            write_http_json(
+                                &mut sock,
+                                "200 OK",
+                                r#"{"snapshotSequence":77,"items":[],"nextCursor":null,"hasMoreHistory":false,"subagents":[]}"#,
+                            )
+                            .await;
+                        } else {
+                            panic!("unexpected history auth header: {req}");
+                        }
+                    } else {
+                        panic!("unexpected request: {req}");
+                    }
+                }));
+            }
+            for h in handlers {
+                h.await.unwrap();
+            }
+        });
+
+        let pem = P256DpopSigner::generate().to_pkcs8_pem().unwrap();
+        let auth = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let creds = Arc::new(tokio::sync::Mutex::new(SessionCredentials {
+            url: format!("http://{addr}"),
+            access_token: "tok-expired".to_string(),
+            expires_at_epoch_secs: Some(now_epoch_secs() + 3600),
+            dpop_private_key_pem: Some(pem),
+            cf_access: None,
+            expected_environment_id: "env-1".to_string(),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+
+        let (res_a, res_b) = tokio::join!(
+            fetch_thread_history_with_renewal(&auth, &creds, &ev_tx, "t-1", "cur-a"),
+            fetch_thread_history_with_renewal(&auth, &creds, &ev_tx, "t-1", "cur-b"),
+        );
+        server.await.unwrap();
+
+        assert_eq!(res_a.expect("first concurrent fetch should succeed").snapshot_sequence, 77);
+        assert_eq!(res_b.expect("second concurrent fetch should succeed").snapshot_sequence, 77);
+        assert_eq!(renew_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(creds.lock().await.access_token, "tok-shared");
     }
 }
