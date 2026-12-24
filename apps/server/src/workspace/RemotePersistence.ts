@@ -41,6 +41,13 @@ export class RemoteWorkspaceStateCorruptError extends Schema.TaggedError<RemoteW
 const LOOPBACK_MCP_ENDPOINT_PATTERN =
   /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{0,3}|[1-5]\d{4}|6(?:[0-4]\d{3}|5(?:[0-4]\d{2}|5(?:[0-2]\d|3[0-5]))))\/mcp$/;
 
+const SAFE_CLIENT_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+const pendingExecutionSchema = Schema.Struct({
+  clientRequestId: Schema.String.check(Schema.isPattern(SAFE_CLIENT_REQUEST_ID)),
+  sentAfterSeq: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+
 const persistedUnsettledWorkspaceSchema = Schema.Struct({
   threadId: ThreadId,
   binding: Schema.Struct({
@@ -58,6 +65,7 @@ const persistedUnsettledWorkspaceSchema = Schema.Struct({
   ownedJobIds: Schema.optional(Schema.Array(Schema.String)),
   confirmedProjectJobIds: Schema.optional(Schema.Array(Schema.String)),
   contradictedJobIds: Schema.optional(Schema.Array(Schema.String)),
+  pendingExecutions: Schema.optional(Schema.Array(pendingExecutionSchema)),
   uncertainExecute: Schema.Boolean,
   hasInFlightExecute: Schema.optional(Schema.Boolean),
   uncertainExecuteGraceRemainingMs: Schema.optional(Schema.Number),
@@ -156,6 +164,13 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
   ];
   return (
     jobIds.every(isValidJobId) &&
+    (entry.pendingExecutions === undefined ||
+      entry.pendingExecutions.every(
+        (item) =>
+          SAFE_CLIENT_REQUEST_ID.test(item.clientRequestId) &&
+          Number.isSafeInteger(item.sentAfterSeq) &&
+          item.sentAfterSeq >= 0,
+      )) &&
     isValidGraceMs(entry.uncertainExecuteGraceRemainingMs) &&
     isValidGraceMs(entry.uncertainMutationGraceRemainingMs)
   );

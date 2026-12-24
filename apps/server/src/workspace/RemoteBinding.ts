@@ -210,6 +210,7 @@ function persistedToPendingState(
   const hasSpecific =
     p.activeJobIds.length > 0 ||
     (p.contradictedJobIds?.length ?? 0) > 0 ||
+    (p.pendingExecutions?.length ?? 0) > 0 ||
     p.uncertainMutation === true ||
     p.hasInFlightMutation === true;
   const uncertainExecute = p.uncertainExecute || !hasSpecific;
@@ -221,6 +222,9 @@ function persistedToPendingState(
     ownedJobIds: p.ownedJobIds ? [...p.ownedJobIds] : undefined,
     confirmedProjectJobIds: p.confirmedProjectJobIds ? [...p.confirmedProjectJobIds] : undefined,
     contradictedJobIds: p.contradictedJobIds ? [...p.contradictedJobIds] : undefined,
+    ...(p.pendingExecutions?.length
+      ? { pendingExecutions: p.pendingExecutions.map((item) => ({ ...item })) }
+      : {}),
     uncertainExecute,
     hasInFlightExecute: p.hasInFlightExecute,
     uncertainExecuteGraceRemainingMs: execGrace,
@@ -447,6 +451,7 @@ export class RemoteRoutes {
       p !== undefined &&
       (p.activeJobIds.length > 0 ||
         (p.contradictedJobIds?.length ?? 0) > 0 ||
+        (p.pendingExecutions?.length ?? 0) > 0 ||
         p.uncertainExecute ||
         p.uncertainMutation === true ||
         p.hasInFlightExecute === true ||
@@ -481,6 +486,9 @@ export class RemoteRoutes {
     const contradictedJobIds = exp?.contradictedJobIds?.length
       ? [...exp.contradictedJobIds]
       : undefined;
+    const pendingExecutions = exp?.pendingExecutions?.length
+      ? exp.pendingExecutions.map((item) => ({ ...item }))
+      : undefined;
     const unconfirmedStop = entry.unconfirmedStop || entry.stopping !== undefined;
     if (
       !unconfirmedStop &&
@@ -488,6 +496,7 @@ export class RemoteRoutes {
       !pendingWork &&
       activeJobIds.length === 0 &&
       !contradictedJobIds &&
+      !pendingExecutions &&
       !uncertainExecute &&
       !uncertainMutation
     ) {
@@ -520,6 +529,7 @@ export class RemoteRoutes {
         ? { confirmedProjectJobIds: [...exp.confirmedProjectJobIds] }
         : {}),
       ...(contradictedJobIds ? { contradictedJobIds } : {}),
+      ...(pendingExecutions ? { pendingExecutions } : {}),
       uncertainExecute,
       ...(inFlightExec ? { hasInFlightExecute: true } : {}),
       ...(execGrace !== undefined ? { uncertainExecuteGraceRemainingMs: execGrace } : {}),
