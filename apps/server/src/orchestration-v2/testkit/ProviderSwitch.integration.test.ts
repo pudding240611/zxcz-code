@@ -309,6 +309,9 @@ function makeTestAdapter(input: {
                   cause:
                     input.refusalCause ?? new ClaudeBackgroundWorkBlocksQueryReplacementError(),
                 });
+              if (turnInput.onPromptOffer !== undefined) {
+                yield* turnInput.onPromptOffer;
+              }
               yield* Effect.yieldNow;
               yield* Ref.update(input.capturedTurns, (turns) => [
                 ...turns,

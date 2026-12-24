@@ -15924,6 +15924,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
                 return;
               }
+              yield* turnInput.onPromptOffer ?? Effect.void;
               yield* offerUserMessage();
               return;
             }
