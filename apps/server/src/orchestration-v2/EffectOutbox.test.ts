@@ -426,3 +426,27 @@ it.effect(
       );
     }).pipe(Effect.provide(layerOutbox)),
 );
+
+it.effect("waits until pending restart continuations for the thread settle", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("thread:await-restart-continuations");
+    const effectId = "effect:restart-continuation:source";
+    yield* outbox.enqueue([
+      pendingEffect(effectId, threadId, {
+        type: "provider-runtime.continue",
+        sourceRunId: RunId.make("run:source"),
+      }),
+    ]);
+
+    const waiter = yield* outbox.awaitRestartContinuations(threadId).pipe(Effect.forkScoped);
+    yield* Effect.yieldNow;
+    assert.isUndefined(waiter.pollUnsafe());
+
+    const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId: "worker" }));
+    assert.strictEqual(claimed.id, effectId);
+    yield* outbox.succeed({ effectId: claimed.id, workerId: "worker" });
+    yield* Fiber.join(waiter);
+    yield* outbox.awaitRestartContinuations(threadId);
+  }).pipe(Effect.provide(layerOutbox)),
+);
