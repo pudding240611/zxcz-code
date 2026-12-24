@@ -38,12 +38,15 @@ export class RemoteWorkspaceStateCorruptError extends Schema.TaggedError<RemoteW
   }
 }
 
+const LOOPBACK_MCP_ENDPOINT_PATTERN =
+  /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{0,3}|[1-5]\d{4}|6(?:[0-4]\d{3}|5(?:[0-4]\d{2}|5(?:[0-2]\d|3[0-5]))))\/mcp$/;
+
 const persistedUnsettledWorkspaceSchema = Schema.Struct({
   threadId: ThreadId,
   binding: Schema.Struct({
     workspaceKind: Schema.Literal("remote"),
     backend: Schema.Literal("mcp"),
-    mcpEndpoint: Schema.Literal("http://127.0.0.1:18480/mcp"),
+    mcpEndpoint: Schema.String.check(Schema.isPattern(LOOPBACK_MCP_ENDPOINT_PATTERN)),
     remoteProject: Schema.String,
     runnerId: Schema.String,
     access: Schema.Literals(["write", "read-only"]),

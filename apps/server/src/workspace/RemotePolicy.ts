@@ -96,14 +96,12 @@ const GENERIC_USER_WORDS = new Set([
 
 const read = new Set([
   "read_files",
-  "read_file",
   "list_project_files",
   "read_project_overview",
-  "search_project_files",
   "search_project_texts",
   "get_git_status",
 ]);
-const sourceRead = new Set(["read_files", "read_file"]);
+const sourceRead = new Set(["read_files"]);
 const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]);
 const execute = new Set(["run_shell", "run_process"]);
 const jobControl = new Set(["observe_jobs", "stop_job"]);
@@ -571,6 +569,75 @@ function matchJsonRpcResponse(
   return record(payload.result);
 }
 
+export interface ZxczStructuredContent {
+  readonly success: boolean;
+  readonly output: Record<string, unknown>;
+  readonly error: string | null;
+}
+
+export function extractZxczStructuredContent(
+  result: Readonly<Record<string, unknown>>,
+): ZxczStructuredContent | undefined {
+  const sc = asOptionalRecord(result.structuredContent);
+  if (!sc || typeof sc.success !== "boolean") return undefined;
+  if (sc.error !== null && sc.error !== undefined && typeof sc.error !== "string") {
+    return undefined;
+  }
+  const output = asOptionalRecord(sc.output);
+  if (!output) {
+    return {
+      success: sc.success,
+      output: sc.output === undefined || sc.output === null ? {} : { value: sc.output },
+      error: sc.error ?? null,
+    };
+  }
+  return {
+    success: sc.success,
+    output,
+    error: sc.error ?? null,
+  };
+}
+
+export function parseZxczV1InitCapabilities(
+  initRes: Readonly<Record<string, unknown>>,
+): { readonly currentAdmissionSeq: number } | undefined {
+  const capabilities = asOptionalRecord(initRes.capabilities);
+  const experimental = asOptionalRecord(capabilities?.experimental);
+  const zxcz = asOptionalRecord(experimental?.zxcz);
+  if (
+    !zxcz ||
+    zxcz.surface !== "zxcz-v1" ||
+    typeof zxcz.current_admission_seq !== "number" ||
+    !Number.isSafeInteger(zxcz.current_admission_seq) ||
+    zxcz.current_admission_seq < 0
+  ) {
+    return undefined;
+  }
+  return { currentAdmissionSeq: zxcz.current_admission_seq };
+}
+
+function stripStructuredContentForModel(
+  result: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const modelResult: Record<string, unknown> = {};
+  if (result.isError === true) modelResult.isError = true;
+  if (result.is_error === true) modelResult.is_error = true;
+  if (result.ok === false) modelResult.ok = false;
+  if (result.success === false) modelResult.success = false;
+  if (
+    result.error !== undefined &&
+    result.error !== null &&
+    result.error !== false &&
+    result.error !== ""
+  ) {
+    modelResult.error = result.error;
+  }
+  if (Object.hasOwn(result, "content")) {
+    modelResult.content = result.content;
+  }
+  return modelResult;
+}
+
 export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
@@ -595,7 +662,7 @@ export function createMcpHttpClient(clientInput: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Authorization: "Bearer " + clientInput.token,
-          "X-WebCodex-MCP-Surface": "cli",
+          "X-WebCodex-MCP-Surface": "zxcz-v1",
           "X-WebCodex-MCP-Profile": "direct",
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
@@ -882,7 +949,7 @@ export async function connectWorkspace(
     capabilities: {},
     clientInfo: info,
   });
-  if (isMcpResultErrorEnvelope(initRes)) return deny();
+  if (isMcpResultErrorEnvelope(initRes) || !parseZxczV1InitCapabilities(initRes)) return deny();
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
   if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
@@ -1009,7 +1076,9 @@ export async function connectWorkspace(
       false,
       stepSignal(requestTimeoutMs),
     );
-    if (isMcpResultErrorEnvelope(rebuiltInit)) return deny();
+    if (isMcpResultErrorEnvelope(rebuiltInit) || !parseZxczV1InitCapabilities(rebuiltInit)) {
+      return deny();
+    }
     await candidate("notifications/initialized", {}, true, stepSignal(requestTimeoutMs));
     const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
     if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
@@ -1299,11 +1368,12 @@ export async function connectWorkspace(
     if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
     }
+    const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result)) {
       if (failOnToolError) return deny();
-      return policy.redact(result, { reversible: false });
+      return policy.redact(modelResult, { reversible: false });
     }
-    return policy.redact(result, { reversible: sourceRead.has(name) });
+    return policy.redact(modelResult, { reversible: sourceRead.has(name) });
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();

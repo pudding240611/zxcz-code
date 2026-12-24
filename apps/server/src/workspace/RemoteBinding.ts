@@ -29,10 +29,13 @@ const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const MAX_TOKEN_FILE_BYTES = 4096;
 
+const LOOPBACK_MCP_ENDPOINT_PATTERN =
+  /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{0,3}|[1-5]\d{4}|6(?:[0-4]\d{3}|5(?:[0-4]\d{2}|5(?:[0-2]\d|3[0-5]))))\/mcp$/;
+
 const bindingSchema = Schema.Struct({
   workspaceKind: Schema.Literal("remote"),
   backend: Schema.Literal("mcp"),
-  mcpEndpoint: Schema.Literal("http://127.0.0.1:18480/mcp"),
+  mcpEndpoint: Schema.String.check(Schema.isPattern(LOOPBACK_MCP_ENDPOINT_PATTERN)),
   remoteProject: Schema.String,
   runnerId: Schema.String,
   access: Schema.Literals(["write", "read-only"]),
