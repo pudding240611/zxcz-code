@@ -6,7 +6,9 @@ It owns sessions, CPA, model accounts, Codex, Claude, agy and multi-agent orches
 Native local projects remain supported. [Peer links](internals/05_remote.md) are optional
 for delegation between independent workbenches.
 
-The workbench connects to an independently operated webcodex v0.5.1 server on loopback.
+The workbench connects to an independently operated MCP gateway & runner on loopback —
+originally upstream `webcodex v0.5.1`, now evolving in the companion standalone repository
+[pudding240611/zxcz-runner](https://github.com/pudding240611/zxcz-runner).
 Each remote Mac or VPS runs the matching runner in a rootless container or VM with **no AI
 CLI or AI account**. Mount only the authorized checkout. Enforce fixed egress and an explicit
 `local_forwards` allowlist outside the model's control. The Seattle pilot used a fixed phi warp
