@@ -167,7 +167,7 @@ it("keeps jobs unsettled when observe_jobs fails and supplements truncated stop 
   });
   trunc.tracker.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
   expect(await recOk(trunc.tracker)).toBe(false);
-  expect(queries).toEqual([{ project: PROJECT }]);
+  expect(queries).toEqual([{ project: PROJECT, limit: 100 }]);
   const sr = await trunc.tracker.stopJobs();
   expect(sr).toMatchObject({ confirmed: false, stoppedJobIds: ["wc_job_hidden"] });
   expect(stopped).toEqual(["wc_job_hidden"]);

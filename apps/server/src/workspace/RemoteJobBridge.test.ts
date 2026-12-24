@@ -15994,3 +15994,191 @@ it("parses webcodex v0.5.1 trailing observe_jobs and timeout footers while prese
     strictPageProxy.close();
   }
 });
+
+it("parses webcodex v0.5.1 list_jobs per-row metadata, nested blocks, limit=100, and synchronous timeout exits while failing closed on contradictions", async () => {
+  const listCalls: Array<Record<string, unknown>> = [];
+  let listText = "";
+  const runShellResp = {
+    isError: true,
+    content: [
+      {
+        type: "text" as const,
+        text:
+          "ERROR: command failed\n" +
+          "timeout; exit_code: -1\n" +
+          "stdout:\n> npx wrangler dev --help\n" +
+          "job_id: wc_job_sync_timeout\n" +
+          "observation_token: wj3_sync_to.1.0.0\n" +
+          "command_execution_state: timed_out\n" +
+          "Effects may be incomplete or unknown; inspect the retained Job and target state before retrying.\n" +
+          "timeout: 20s\n" +
+          "error: job timed out after 20 seconds\n",
+      },
+    ],
+  };
+
+  const makeProxy = async () =>
+    connectWorkspace(
+      binding,
+      "tok",
+      (async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method?: string;
+          params?: {
+            name?: string;
+            arguments?: { tool?: string; arguments?: Record<string, unknown> };
+          };
+        };
+        const id = req.id ?? 1;
+        if (req.method === "initialize") {
+          return Response.json(
+            { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+            { headers: { "mcp-session-id": "s-v051-list-meta" } },
+          );
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+        }
+        if (req.method === "tools/call" && req.params?.name === "list_project_files") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "README.md\n" }] },
+          });
+        }
+        if (req.method === "tools/call" && req.params?.name === "run_shell") {
+          return Response.json({ jsonrpc: "2.0", id, result: runShellResp });
+        }
+        if (req.method === "tools/call" && req.params?.name === "observe_jobs") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    "stop_requested\n" +
+                    "job_id: wc_job_active_nested\n" +
+                    "command_execution_state: stop_requested\n",
+                },
+              ],
+            },
+          });
+        }
+        if (
+          req.method === "tools/call" &&
+          req.params?.name === "call_runtime_tool" &&
+          req.params?.arguments?.tool === "list_jobs"
+        ) {
+          listCalls.push(req.params.arguments.arguments ?? {});
+          return Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: listText }], isError: false },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id, result: {} });
+      }) as typeof fetch,
+      { stopTimeoutMs: 1_000, executeRecoveryGraceMs: 2_000 },
+    );
+
+  // 1. Synchronous CLI-direct timeout exit settles cleanly without poisoning uncertainExecute.
+  const syncTimeoutProxy = await makeProxy();
+  await syncTimeoutProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "wrangler dev --help" } },
+  });
+  expect(syncTimeoutProxy.exportPendingState?.().uncertainExecute).toBe(false);
+  expect(syncTimeoutProxy.hasPendingStopWork?.()).toBe(false);
+  syncTimeoutProxy.close();
+
+  // 2. Real webcodex v0.5.1 list_jobs output with timed-out command_execution_state, lost job,
+  //    recovery fields, and nested validation block reconciles persisted uncertainExecute cleanly
+  //    and requests limit=100 to cover retained terminal inventory beyond default limit=20.
+  let virtualNow = 10_000;
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => virtualNow);
+  listText =
+    "wc_job_bYXo-vauoRgZ4mfh | completed | nl -ba apps/worker/src/repositories/assets.ts | 0\n" +
+    "elapsed_secs: 0\n" +
+    "kind: shell\n" +
+    `project: ${binding.remoteProject}\n` +
+    "wc_job_PHhpeKmkrzKtq9x_ | timeout | pnpm --filter @renewal-radar/worker dev --help | -1\n" +
+    "command_execution_state: timed_out\n" +
+    "elapsed_secs: 20\n" +
+    "kind: shell\n" +
+    `project: ${binding.remoteProject}\n` +
+    "wc_job_lost_prev | lost | npm test | -1\n" +
+    "command_execution_state: outcome_unknown\n" +
+    "recovered_after_server_restart: true\n" +
+    "recovery_state: lost_after_reconcile\n" +
+    "validation:\n" +
+    "  source_state:\n" +
+    "    freshness: fresh\n" +
+    "    observed_mutation_fence: 3\n" +
+    "elapsed_secs: 5\n" +
+    "kind: shell\n" +
+    `project: ${binding.remoteProject}\n`;
+
+  const reconcileProxy = await makeProxy();
+  reconcileProxy.adoptPendingState?.({ activeJobIds: [], uncertainExecute: true });
+  virtualNow += 3_000;
+  const reconciled = await reconcileProxy.reconcilePendingWork?.();
+  expect(reconciled).toEqual({ attempted: true, confirmed: true, stoppedJobIds: [] });
+  expect(listCalls[0]).toEqual({ project: binding.remoteProject, limit: 100 });
+  reconcileProxy.close();
+
+  // 3. Active job with nested `activity:` block and `stop_requested` status is discovered (not rejected).
+  listText =
+    "wc_job_active_nested | stop_requested | pnpm test\n" +
+    "activity:\n" +
+    "  phase: process_running\n" +
+    "  state: working\n" +
+    "elapsed_secs: 12\n" +
+    "kind: shell\n" +
+    `project: ${binding.remoteProject}\n`;
+  const activeProxy = await makeProxy();
+  activeProxy.adoptPendingState?.({ activeJobIds: [], uncertainExecute: true });
+  virtualNow += 3_000;
+  const activeResult = await activeProxy.reconcilePendingWork?.();
+  expect(activeResult?.confirmed).toBe(false);
+  expect(activeResult?.detail).toContain("wc_job_active_nested");
+  activeProxy.close();
+
+  // 4. Contradictory or misplaced per-row metadata still fails closed.
+  const invalidPayloads: ReadonlyArray<readonly [string, string]> = [
+    [
+      "completed-with-timed-out-exec-state",
+      "wc_job_bad1 | completed | echo hi | 0\ncommand_execution_state: timed_out\n",
+    ],
+    [
+      "completed-with-running-exec-state",
+      "wc_job_bad2 | completed | echo hi | 0\ncommand_execution_state: running\n",
+    ],
+    [
+      "orphan-command-execution-state-before-row",
+      "command_execution_state: timed_out\nNo jobs.\n",
+    ],
+    [
+      "terminal-row-still-recovering",
+      "wc_job_bad3 | timeout | echo hi | -1\nrecovery_state: recovering\n",
+    ],
+    [
+      "unindented-unknown-line",
+      "wc_job_bad4 | completed | echo hi | 0\narbitrary_unknown_key: foo\n",
+    ],
+  ];
+  for (const [label, payload] of invalidPayloads) {
+    listText = payload;
+    const badProxy = await makeProxy();
+    badProxy.adoptPendingState?.({ activeJobIds: [], uncertainExecute: true });
+    virtualNow += 3_000;
+    const res = await badProxy.reconcilePendingWork?.();
+    expect(res?.confirmed, label).toBe(false);
+    badProxy.close();
+  }
+});

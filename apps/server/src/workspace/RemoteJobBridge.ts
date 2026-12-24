@@ -115,25 +115,28 @@ export function isSessionExpiredControlError(error: unknown): boolean {
 const JOB_ID_PATTERN = /\bwc_job_[A-Za-z0-9_-]{1,128}\b/g;
 const SAFE_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
 const TOP_STATUS_HEADER_PATTERN =
-  /^(pending|running|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited)(?:\s*;\s*exit_code:\s*-?\d+)?\s*$/i;
+  /^(pending|running|queued|agent_queued|starting|in_progress|stopping|stop_requested|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited|lost)(?:\s*;\s*exit_code:\s*-?\d+)?\s*$/i;
 const STRUCTURED_HEADER_LINE_PATTERN =
   /^(?:job_id|observation_token|command_execution_state|error|is_error|isError|ok|success|next|status|state|exit_code|kind|elapsed_secs|project|suggested_call|stop_effect):/;
 const EXECUTION_STATE_HEADER_PATTERN =
-  /^(?:command_execution_state|status|state):\s*(running|pending|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited)(?:\s*;\s*exit_code:\s*-?\d+)?\s*$/i;
+  /^(?:command_execution_state|status|state):\s*(running|pending|queued|agent_queued|starting|in_progress|stopping|stop_requested|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited|lost)(?:\s*;\s*exit_code:\s*-?\d+)?\s*$/i;
 // webcodex v0.5.1 (cli/direct surface) omits status headers on synchronous exit-0 `run_shell`
-// responses (`OK\n`, `stdout:\n...`, `stderr:\n...`) and prefixes non-zero exits with
-// `ERROR: command failed\ncompleted; exit_code: <n>`.
+// responses (`OK\n`, `stdout:\n...`, `stderr:\n...`) and prefixes failed/timed-out exits with
+// `ERROR: command failed\n<terminal>; exit_code: <n>`.
 const CLI_DIRECT_OK_TEXT_PATTERN = /^OK(?:\r?\n)?$/;
 const CLI_DIRECT_STREAM_TEXT_PATTERN = /^(?:stdout|stderr):\r?\n/;
 const CLI_DIRECT_COMMAND_FAILED_HEADER = /^ERROR:\s+command failed$/;
-const CLI_DIRECT_COMMAND_FAILED_EXIT = /^(?:completed|failed|exited);\s*exit_code:\s*-?\d+$/i;
+const CLI_DIRECT_COMMAND_FAILED_EXIT =
+  /^(?:completed|failed|exited|timeout|timed_out|stopped|cancelled|canceled);\s*exit_code:\s*-?\d+$/i;
 const ACTIVE_STATES = new Set([
   "running",
   "pending",
   "queued",
+  "agent_queued",
   "starting",
   "in_progress",
   "stopping",
+  "stop_requested",
   "cancelling",
   "canceling",
 ]);
@@ -146,6 +149,7 @@ const TERMINAL_STATES = new Set([
   "timed_out",
   "timeout",
   "exited",
+  "lost",
 ]);
 
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
@@ -1009,17 +1013,40 @@ function isConsistentObserveFooterTerminalState(
   switch (leadingStatus) {
     case "timeout":
     case "timed_out":
-      return footerState === "timed_out" || footerState === "timeout";
+      return (
+        footerState === "timed_out" ||
+        footerState === "timeout" ||
+        footerState === "outcome_unknown"
+      );
     case "completed":
       return footerState === "completed";
     case "stopped":
-      return footerState === "stopped" || footerState === "completed";
+      return (
+        footerState === "stopped" ||
+        footerState === "completed" ||
+        footerState === "not_started" ||
+        footerState === "outcome_unknown"
+      );
     case "cancelled":
     case "canceled":
-      return footerState === "cancelled" || footerState === "canceled" || footerState === "stopped";
+      return (
+        footerState === "cancelled" ||
+        footerState === "canceled" ||
+        footerState === "stopped" ||
+        footerState === "not_started" ||
+        footerState === "outcome_unknown"
+      );
     case "failed":
     case "exited":
-      return footerState === "failed" || footerState === "exited" || footerState === "completed";
+      return (
+        footerState === "failed" ||
+        footerState === "exited" ||
+        footerState === "completed" ||
+        footerState === "not_started" ||
+        footerState === "outcome_unknown"
+      );
+    case "lost":
+      return footerState === "outcome_unknown" || footerState === "lost";
     default:
       return false;
   }
@@ -1980,9 +2007,26 @@ function evaluateMcpResultObservedJobStatesDetailed(
 }
 
 const LIST_JOBS_ROW_PATTERN =
-  /^(wc_job_[A-Za-z0-9_-]+)\s*\|\s*(running|pending|queued|starting|in_progress|stopping|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited)(?:\s*\||\s*$)/i;
+  /^(wc_job_[A-Za-z0-9_-]+)\s*\|\s*(running|pending|queued|agent_queued|started|starting|in_progress|stopping|stop_requested|cancelling|canceling|completed|stopped|failed|cancelled|canceled|timed_out|timeout|exited|lost)(?:\s*\||\s*$)/i;
 const LIST_JOBS_METADATA_PATTERN =
-  /^(elapsed_secs|kind|project|matched_count|matchedCount|truncated|continuation|cursor|next_cursor|nextCursor|next_page_token|nextPageToken|has_more|hasMore|status|exit_code|is_error|isError|ok|success):\s*(.*)$/i;
+  /^(elapsed_secs|kind|project|command_execution_state|session_id|ssh_resource|recovery_state|recovered_after_server_restart|reconciled_at|recovery_reason_code|recovery_reason|failure_kind|state_changed|activity|validation|build_artifacts|count|matched_count|matchedCount|truncated|continuation|cursor|next_cursor|nextCursor|next_page_token|nextPageToken|has_more|hasMore|status|exit_code|is_error|isError|ok|success):\s*(.*)$/i;
+const LIST_JOBS_ROW_ONLY_KEYS = new Set([
+  "command_execution_state",
+  "session_id",
+  "ssh_resource",
+  "recovery_state",
+  "recovered_after_server_restart",
+  "reconciled_at",
+  "recovery_reason_code",
+  "recovery_reason",
+  "failure_kind",
+  "state_changed",
+  "activity",
+  "validation",
+  "build_artifacts",
+]);
+const LIST_JOBS_NESTED_ROW_KEYS = new Set(["activity", "validation", "build_artifacts"]);
+const LIST_JOBS_NESTED_LINE_PATTERN = /^ {2,}(?:\[\d+\]|\[\]|[A-Za-z_][A-Za-z0-9_]*:(?:\s.*)?)$/;
 const LIST_CURSOR_KEYS = [
   "continuation",
   "cursor",
@@ -2116,10 +2160,29 @@ function parsePlainListJobsText(
   let sawRow = false;
   let totalRowCount = 0;
   let sawNoJobs = false;
+  let countRaw: string | undefined;
   let matchedCountRaw: string | undefined;
+  let lastRow:
+    | {
+        readonly status: string;
+        readonly state: "active" | "terminal";
+        sawExecState: boolean;
+      }
+    | undefined;
+  let inNestedRowField = false;
   for (const rawLine of sourceText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {
+      inNestedRowField = false;
+      continue;
+    }
+    if (inNestedRowField && rawLine.startsWith("  ")) {
+      if (!LIST_JOBS_NESTED_LINE_PATTERN.test(rawLine)) {
+        return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+      }
+      continue;
+    }
+    inNestedRowField = false;
     const rowMatch = LIST_JOBS_ROW_PATTERN.exec(trimmed);
     if (rowMatch?.[1] && rowMatch[2]) {
       const id = rowMatch[1];
@@ -2129,7 +2192,7 @@ function parsePlainListJobsText(
       sawRow = true;
       totalRowCount += 1;
       const state = rowMatch[2].toLowerCase();
-      if (ACTIVE_STATES.has(state)) {
+      if (ACTIVE_STATES.has(state) || state === "started") {
         if (seenTerminalIds.has(id)) {
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
@@ -2137,11 +2200,13 @@ function parsePlainListJobsText(
           seenIds.add(id);
           ids.push(id);
         }
+        lastRow = { status: state, state: "active", sawExecState: false };
       } else if (TERMINAL_STATES.has(state)) {
         if (seenIds.has(id)) {
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
         }
         seenTerminalIds.add(id);
+        lastRow = { status: state, state: "terminal", sawExecState: false };
       } else {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       }
@@ -2149,12 +2214,43 @@ function parsePlainListJobsText(
     }
     if (/^no jobs\.?$/i.test(trimmed)) {
       sawNoJobs = true;
+      lastRow = undefined;
       continue;
     }
     const metaMatch = LIST_JOBS_METADATA_PATTERN.exec(trimmed);
     if (metaMatch?.[1]) {
       const key = metaMatch[1].toLowerCase();
       const val = metaMatch[2]?.trim() ?? "";
+      if (LIST_JOBS_ROW_ONLY_KEYS.has(key)) {
+        if (!lastRow) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
+        if (key === "command_execution_state") {
+          if (lastRow.sawExecState) {
+            return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+          }
+          lastRow.sawExecState = true;
+          const normalized = val.toLowerCase();
+          const valid =
+            lastRow.state === "active"
+              ? ACTIVE_STATES.has(normalized)
+              : isConsistentObserveFooterTerminalState(lastRow.status, normalized);
+          if (!valid) {
+            return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+          }
+        } else if (key === "recovery_state") {
+          if (!val || (lastRow.state === "terminal" && /^recovering$/i.test(val))) {
+            return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+          }
+        } else if (key === "recovered_after_server_restart") {
+          if (!/^(?:true|false)$/i.test(val)) {
+            return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+          }
+        } else if (LIST_JOBS_NESTED_ROW_KEYS.has(key) && val === "") {
+          inNestedRowField = true;
+        }
+        continue;
+      }
       if (key === "truncated" || key === "has_more" || key === "hasmore") {
         if (/^true$/i.test(val)) {
           truncated = true;
@@ -2181,6 +2277,11 @@ function parsePlainListJobsText(
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
       } else if (key === "project" && val !== proj) {
         return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+      } else if (key === "count") {
+        if (countRaw !== undefined && countRaw !== val) {
+          return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
+        }
+        countRaw = val;
       } else if (key === "matched_count" || key === "matchedcount") {
         if (matchedCountRaw !== undefined && matchedCountRaw !== val) {
           return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
@@ -2195,8 +2296,12 @@ function parsePlainListJobsText(
     return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
   }
   if (
-    (sawNoJobs && hasContradictoryMatchedCount(matchedCountRaw, 0, false)) ||
-    (sawRow && hasContradictoryMatchedCount(matchedCountRaw, totalRowCount, truncated))
+    (sawNoJobs &&
+      (hasContradictoryMatchedCount(matchedCountRaw, 0, false) ||
+        hasContradictoryMatchedCount(countRaw, 0, false))) ||
+    (sawRow &&
+      (hasContradictoryMatchedCount(matchedCountRaw, totalRowCount, truncated) ||
+        hasContradictoryMatchedCount(countRaw, totalRowCount, false)))
   ) {
     return { available: true, ok: false, truncated: false, ids: [], totalRowCount: 0 };
   }
@@ -2214,7 +2319,31 @@ function parseJsonJobsArray(
     const record = asJsonRecord(rawJob);
     const invalidId = hasInvalidRecordIdField(record, false);
     const id = invalidId ? undefined : extractValidRecordId(record);
-    const jobState = classifyRecordExplicitState(record);
+    let jobState = classifyRecordExplicitState(record);
+    if (
+      jobState === "invalid" &&
+      record &&
+      typeof record.status === "string" &&
+      typeof record.command_execution_state === "string" &&
+      (record.state === undefined || record.state === null)
+    ) {
+      const normalizedStatus = record.status.trim().toLowerCase();
+      const normalizedExec = record.command_execution_state.trim().toLowerCase();
+      if (
+        TERMINAL_STATES.has(normalizedStatus) &&
+        isConsistentObserveFooterTerminalState(normalizedStatus, normalizedExec)
+      ) {
+        jobState = "terminal";
+      }
+    }
+    if (
+      jobState === "terminal" &&
+      record &&
+      typeof record.recovery_state === "string" &&
+      /^recovering$/i.test(record.recovery_state.trim())
+    ) {
+      jobState = "invalid";
+    }
     if (
       !record ||
       invalidId ||
@@ -4059,6 +4188,7 @@ export function createRemoteJobTracker(input: {
             tool: "list_jobs",
             arguments: {
               project: input.binding.remoteProject,
+              limit: 100,
               ...(runningOnly ? { status: "running" } : {}),
             },
           },
