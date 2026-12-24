@@ -1,5 +1,8 @@
 import { memoryCopy } from "@t3tools/client-runtime/state/memory";
-import { useMemorySettingsEnvironments } from "../state/memory";
+import {
+  useEnvironmentMemoryPageEnvironments,
+  useMemorySettingsEnvironments,
+} from "../state/memory";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
@@ -545,6 +548,7 @@ function OpenCommandPaletteDialog(props: {
         : null;
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
   const memoryEnvironments = useMemorySettingsEnvironments();
+  const environmentMemoryPageEnvironments = useEnvironmentMemoryPageEnvironments();
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -1971,14 +1975,14 @@ function OpenCommandPaletteDialog(props: {
     });
   }
   const memoryEnvironment =
-    memoryEnvironments.find(
+    environmentMemoryPageEnvironments.find(
       (environment) => environment.environmentId === currentProjectEnvironmentId,
-    ) ?? memoryEnvironments[0];
+    ) ?? environmentMemoryPageEnvironments[0];
   if (memoryEnvironment) {
     actionItems.push({
       kind: "action",
       value: "action:environment-memory",
-      searchTerms: ["memory", "recall"],
+      searchTerms: ["memory", "recall", "profile", "agents.md"],
       title: messages(memoryCopy.environment),
       description: memoryEnvironment.label,
       icon: <LightbulbIcon className={ITEM_ICON_CLASS} />,

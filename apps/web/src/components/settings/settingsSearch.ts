@@ -1547,6 +1547,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: memoryCopy.environment,
     to: "/settings/memory",
     targetId: "environment-memory",
+    searchTerms: ["environment profile agents.md personal instructions skills mcp roaming"],
     scope: "environment",
     memoryOnly: true,
   },

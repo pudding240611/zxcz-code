@@ -65,7 +65,7 @@ import {
   useAvailableSettingsSearchItems,
   useHasSecretProvidersEnvironment,
 } from "./useAvailableSettingsSearchItems";
-import { useMemorySettingsEnvironments } from "../../state/memory";
+import { useEnvironmentMemoryPageEnvironments } from "../../state/memory";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 
@@ -153,7 +153,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const searchableItems = useAvailableSettingsSearchItems();
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
-    useMemorySettingsEnvironments().length > 0,
+    useEnvironmentMemoryPageEnvironments().length > 0,
   );
   const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;

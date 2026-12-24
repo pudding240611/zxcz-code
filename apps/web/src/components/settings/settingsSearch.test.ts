@@ -157,15 +157,17 @@ describe("searchSettings", () => {
     expect(filterAvailableSettingsSearchItems(availability).map((item) => item.id)).not.toContain(
       "environment-memory",
     );
-    expect(
-      searchSettings(
-        "environment memory",
-        filterAvailableSettingsSearchItems({
-          ...availability,
-          hasMemoryEnvironment: true,
-        }),
-      ).map((item) => item.id),
-    ).toContain("environment-memory");
+    for (const query of ["environment memory", "agents.md", "environment profile"]) {
+      expect(
+        searchSettings(
+          query,
+          filterAvailableSettingsSearchItems({
+            ...availability,
+            hasMemoryEnvironment: true,
+          }),
+        ).map((item) => item.id),
+      ).toContain("environment-memory");
+    }
   });
 
   it("finds where subagents and side chats open by any of its names", () => {
