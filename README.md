@@ -12,6 +12,13 @@ zxcz Code is a self-hosted workspace for coding agents. Start a task at your des
 
 - **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。[工作流示例](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
 - **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#choose-an-agent-by-available-quota)
+- **A+ 远程隔离工作区。** 控制面和 AI 账号留在单一工作台主机，无 AI 账号的远端 Mac / Linux 机器只运行独立隔离的 **[zxcz-runner](https://github.com/pudding240611/zxcz-runner)** 执行节点，通过 MCP 网关与四层薄适配边界安全开发远端仓库。[A+ 架构说明](./docs/REMOTE_WORKSPACES_A_PLUS.md)
+
+## 关联项目 · Related Projects
+
+- **[zxcz-runner](https://github.com/pudding240611/zxcz-runner)** — 面向 zxcz Code A+ 远程工作区的独立 Runner 与 MCP 网关仓库（基于 [yyjeqhc/webcodex](https://github.com/yyjeqhc/webcodex) 独立维护与精简演进），负责在无 AI 账号的远端开发机或隔离容器内承载文件读写、Git 审查与命令作业执行。
+
+  Companion standalone Runner & MCP gateway repository for zxcz Code A+ remote workspaces (independently maintained and slimmed down from [yyjeqhc/webcodex](https://github.com/yyjeqhc/webcodex)). Runs on account-free remote machines or isolated containers to execute repository reads, edits, Git inspection, and shell jobs.
 
 ## 从源码运行 · Run from source
 
