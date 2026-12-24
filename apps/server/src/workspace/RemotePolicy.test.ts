@@ -2107,3 +2107,17 @@ it("rejects model-supplied client_request_id/sent_after_seq and injects hub-mint
     proxy.close();
   }
 });
+
+it("does not redact relative workspace paths containing /root, /home/, or /Users/ while still redacting absolute host paths", () => {
+  const policy = workspacePolicy(binding);
+  const safeRelative =
+    "src/root.ts app/home/dashboard.tsx src/Users/list.ts diff --git a/root.ts b/home/app.ts dashboard";
+  expect(policy.redactMetadata(safeRelative)).toBe(safeRelative);
+
+  const realHostPaths =
+    '/root/.bashrc PATH=/usr/bin:/root/bin file:///home/alice/a HOME=/Users/bob "/private/tmp/a" C:\\Users\\carol\\file.txt';
+  const redacted = policy.redactMetadata(realHostPaths) as string;
+  expect(redacted).not.toMatch(
+    /\/root\/|\/home\/alice|alice|\/Users\/bob|bob|\/private\/tmp|carol/,
+  );
+});

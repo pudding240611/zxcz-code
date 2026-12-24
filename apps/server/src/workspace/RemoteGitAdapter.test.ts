@@ -664,7 +664,7 @@ effectIt.effect(
 
         const mergeFirst = yield* readRemoteDiffPreviewIfRemote(
           { cwd: fixture.placeholder, commitSha: mergeSha },
-          { transport },
+          { transport, commitParentPolicy: { policy: "first_parent" } },
         );
         expect(mergeFirst?.sources[0]?.baseRef).toBe(parentSha);
         expect(seenScopes.at(-1)).toEqual({
@@ -698,23 +698,43 @@ effectIt.effect(
         );
         expect(filtered?.sources[0]?.files?.map((f) => f.path)).toEqual(["src/main.ts"]);
         expect(filtered?.sources[0]?.diff).not.toContain("src/other.ts");
+        expect(Object.hasOwn(seenScopes.at(-1)!, "parent_policy")).toBe(false);
 
-        // Runner rejecting merge_commit_parent_policy_required fails closed with GitCommandError.
+        // Omitting commitParentPolicy sends no parent_policy and surfaces runner reason_code fail-closed.
+        let omittedPolicyScope: Record<string, unknown> | undefined;
         const missingPolicyErr = yield* Effect.flip(
           readRemoteDiffPreviewIfRemote(
             { cwd: fixture.placeholder, commitSha: mergeSha },
             {
-              transport: makeMcpFetch(() => ({
-                success: false,
-                isError: true,
-                output: { error_kind: "merge_commit_parent_policy_required" },
-                error: "merge_commit_parent_policy_required",
-              })),
+              transport: makeMcpFetch((_tool, args) => {
+                if (args.scope && typeof args.scope === "object") {
+                  omittedPolicyScope = args.scope as Record<string, unknown>;
+                }
+                return {
+                  success: false,
+                  isError: true,
+                  output: { reason_code: "merge_commit_parent_policy_required" },
+                  error: "review_changes failed: merge_commit_parent_policy_required",
+                };
+              }),
             },
           ),
         );
+        expect(omittedPolicyScope).toEqual({ kind: "commit", commit: mergeSha });
+        expect(Object.hasOwn(omittedPolicyScope!, "parent_policy")).toBe(false);
         expect(missingPolicyErr._tag).toBe("GitCommandError");
         expect(missingPolicyErr.detail).toContain("merge_commit_parent_policy_required");
+
+        // 64-hex SHA-256 commit IDs fail closed before hitting the runner.
+        const sha256Commit = "f".repeat(64);
+        const sha256PreviewErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, commitSha: sha256Commit },
+            { transport },
+          ),
+        );
+        expect(sha256PreviewErr._tag).toBe("GitCommandError");
+        expect(sha256PreviewErr.detail).toContain("SHA-256");
 
         // Invalid commitSha / mismatched file sourceKind / exact policy missing parentCommit fail closed.
         for (const bad of [
@@ -878,13 +898,30 @@ effectIt.effect(
             changeType: "new",
             baseRef: EMPTY_TREE_SHA1,
             headRef: headSha,
-            oldPath: "src/entry.ts",
-            newPath: "src/entry.ts",
+            oldPath: "src/root.ts",
+            newPath: "src/root.ts",
           },
           { transport },
         );
         expect(commitRootNew?.oldContents).toBe("");
-        expect(commitRootNew?.newContents).toContain(`old ${headSha.slice(0, 7)} src/entry.ts`);
+        expect(commitRootNew?.newContents).toContain(`old ${headSha.slice(0, 7)} src/root.ts`);
+
+        const sha256BlobErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "commit",
+              changeType: "new",
+              baseRef: EMPTY_TREE_SHA1,
+              headRef: "f".repeat(64),
+              oldPath: "src/root.ts",
+              newPath: "src/root.ts",
+            },
+            { transport },
+          ),
+        );
+        expect(sha256BlobErr._tag).toBe("GitCommandError");
+        expect(sha256BlobErr.detail).toContain("SHA-256");
 
         const commitDeleted = yield* readRemoteDiffFileContentsIfRemote(
           {

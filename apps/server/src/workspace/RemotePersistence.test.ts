@@ -516,6 +516,17 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             }),
             "invalid_schema",
           ],
+          [
+            "dup pending exec id",
+            wrap({
+              ...entryB,
+              pendingExecutions: [
+                { clientRequestId: "zxcz_exec_dup", sentAfterSeq: 1 },
+                { clientRequestId: "zxcz_exec_dup", sentAfterSeq: 2 },
+              ],
+            }),
+            "invalid_entry",
+          ],
           ["grace", wrap({ ...entryB, uncertainMutationGraceRemainingMs: -1 }), "invalid_entry"],
           ["cwd", wrap({ ...entryB, cwd: "/tmp/not-a-placeholder" }), "invalid_entry"],
           [

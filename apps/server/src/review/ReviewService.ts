@@ -129,6 +129,9 @@ export const make = Effect.gen(function* () {
 
     const remotePreview = yield* readRemoteDiffPreviewIfRemote(input, {
       capturedServices: capturedRemoteServices,
+      ...(input.commitSha !== undefined
+        ? { commitParentPolicy: { policy: "first_parent" as const } }
+        : {}),
     });
     if (remotePreview !== null) return remotePreview;
 

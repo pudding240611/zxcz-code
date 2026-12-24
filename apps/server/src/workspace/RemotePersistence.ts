@@ -162,15 +162,19 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
     ...(entry.confirmedProjectJobIds ?? []),
     ...(entry.contradictedJobIds ?? []),
   ];
+  const pendingExecutionsValid =
+    entry.pendingExecutions === undefined ||
+    (entry.pendingExecutions.every(
+      (item) =>
+        SAFE_CLIENT_REQUEST_ID.test(item.clientRequestId) &&
+        Number.isSafeInteger(item.sentAfterSeq) &&
+        item.sentAfterSeq >= 0,
+    ) &&
+      new Set(entry.pendingExecutions.map((item) => item.clientRequestId)).size ===
+        entry.pendingExecutions.length);
   return (
     jobIds.every(isValidJobId) &&
-    (entry.pendingExecutions === undefined ||
-      entry.pendingExecutions.every(
-        (item) =>
-          SAFE_CLIENT_REQUEST_ID.test(item.clientRequestId) &&
-          Number.isSafeInteger(item.sentAfterSeq) &&
-          item.sentAfterSeq >= 0,
-      )) &&
+    pendingExecutionsValid &&
     isValidGraceMs(entry.uncertainExecuteGraceRemainingMs) &&
     isValidGraceMs(entry.uncertainMutationGraceRemainingMs)
   );

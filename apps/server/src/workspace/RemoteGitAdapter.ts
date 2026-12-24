@@ -39,6 +39,9 @@ import {
 } from "./RemotePolicy.ts";
 
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
+const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9_:-]{1,64}$/;
 const EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const STAT_SENTINEL_PATH = "__zxcz_stat_only__";
@@ -1392,11 +1395,16 @@ async function withReadOnlyMcpClient<A>(
       });
       const sc = extractZxczStructuredContent(res);
       if (isMcpErrorResult(res) || !sc || !sc.success) {
-        const errorKind =
-          typeof sc?.output.error_kind === "string" ? sc.output.error_kind : undefined;
+        const rawCode =
+          typeof sc?.output.error_kind === "string"
+            ? sc.output.error_kind
+            : typeof sc?.output.reason_code === "string"
+              ? sc.output.reason_code
+              : undefined;
+        const safeCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
         throw makeUserGitError(
-          errorKind
-            ? `Remote tool '${tool}' failed (${errorKind}).`
+          safeCode
+            ? `Remote tool '${tool}' failed (${safeCode}).`
             : `Remote tool '${tool}' returned an error.`,
         );
       }
@@ -1948,11 +1956,22 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     };
 
     if (input.commitSha !== undefined || input.file?.sourceKind === "commit") {
+      if (
+        typeof input.commitSha === "string" &&
+        SHA256_COMMIT_PATTERN.test(input.commitSha.toLowerCase())
+      ) {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffPreview",
+          "remote review_changes",
+          input.cwd,
+          "SHA-256 Git commit IDs are not supported by this remote runner.",
+        );
+      }
       const normalizedCommit =
         input.commitSha === "HEAD"
           ? "HEAD"
           : typeof input.commitSha === "string" &&
-              HEX_COMMIT_PATTERN.test(input.commitSha.toLowerCase())
+              SHA1_COMMIT_PATTERN.test(input.commitSha.toLowerCase())
             ? input.commitSha.toLowerCase()
             : undefined;
       if (!normalizedCommit || (input.file !== undefined && input.file.sourceKind !== "commit")) {
@@ -1965,7 +1984,18 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       }
       const policy = options?.commitParentPolicy;
       if (policy?.policy === "exact") {
-        if (!policy.parentCommit || !HEX_COMMIT_PATTERN.test(policy.parentCommit.toLowerCase())) {
+        if (
+          typeof policy.parentCommit === "string" &&
+          SHA256_COMMIT_PATTERN.test(policy.parentCommit.toLowerCase())
+        ) {
+          return yield* makeGitCommandError(
+            "RemoteGitAdapter.getDiffPreview",
+            "remote review_changes",
+            input.cwd,
+            "SHA-256 Git commit IDs are not supported by this remote runner.",
+          );
+        }
+        if (!policy.parentCommit || !SHA1_COMMIT_PATTERN.test(policy.parentCommit.toLowerCase())) {
           return yield* makeGitCommandError(
             "RemoteGitAdapter.getDiffPreview",
             "remote review_changes",
@@ -1977,9 +2007,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       const scope: Record<string, unknown> = {
         kind: "commit",
         commit: normalizedCommit,
-        ...(policy !== undefined
-          ? { parent_policy: policy.policy }
-          : { parent_policy: "first_parent" }),
+        ...(policy !== undefined ? { parent_policy: policy.policy } : {}),
         ...(policy?.policy === "exact" && policy.parentCommit
           ? { parent_commit: policy.parentCommit.toLowerCase() }
           : {}),
@@ -2639,7 +2667,13 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
           const normalizeRevision = (ref: string | null): string | undefined => {
             if (!ref) return undefined;
             if (ref === "HEAD") return "HEAD";
-            return HEX_COMMIT_PATTERN.test(ref.toLowerCase()) ? ref.toLowerCase() : undefined;
+            const lower = ref.toLowerCase();
+            if (SHA256_COMMIT_PATTERN.test(lower)) {
+              throw makeUserGitError(
+                "SHA-256 Git commit IDs are not supported by this remote runner.",
+              );
+            }
+            return SHA1_COMMIT_PATTERN.test(lower) ? lower : undefined;
           };
 
           if (input.sourceKind === "commit") {

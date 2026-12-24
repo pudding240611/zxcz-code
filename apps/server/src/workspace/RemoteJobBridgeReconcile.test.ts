@@ -470,3 +470,70 @@ it("ignores stale active observations from a reconcilePendingWork superseded by 
   expect(reconcileResult.confirmed).toBe(false);
   expect(tracker.hasPendingStopWork()).toBe(false);
 });
+
+it("recovers legacy hasInFlightExecute state without pendingExecutions only after grace + clean list_jobs + probe", async () => {
+  let now = 10_000;
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => now);
+  let probeOk = false;
+  const { tracker, calls } = makeMock({
+    probe: () => (probeOk ? { tools: [] } : { is_error: true }),
+    list: () => sc({ jobs: [], count: 0, matched_count: 0, truncated: false }),
+  });
+  tracker.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    hasInFlightExecute: true,
+  });
+  expect(await recOk(tracker)).toBe(false);
+  now = 12_500;
+  expect(await recOk(tracker)).toBe(false);
+  expect(calls).toContain("list_jobs");
+  expect(calls).not.toContain("fence_execution_requests");
+  probeOk = true;
+  expect(await tracker.reconcilePendingWork()).toEqual(ok());
+});
+
+it("retains unresolved items when >32 pendingExecutions fence batching fails mid-way and retries only remaining items", async () => {
+  const seenBatches: Array<Array<string>> = [];
+  let failSecondBatch = true;
+  const { tracker } = makeMock({
+    fence: (args) => {
+      const items = args.items as Array<{ client_request_id: string }>;
+      seenBatches.push(items.map((item) => item.client_request_id));
+      if (items.length < 32 && failSecondBatch) {
+        failSecondBatch = false;
+        throw markTransientControlTransportError(new Error("timeout on batch 2"));
+      }
+      return sc({
+        project: PROJECT,
+        current_admission_seq: 100,
+        min_retained_seq: 0,
+        items: items.map((item) => ({
+          client_request_id: item.client_request_id,
+          status: "fenced_not_admitted",
+        })),
+      });
+    },
+  });
+  const pendingExecutions = Array.from({ length: 40 }, (_, index) => ({
+    clientRequestId: `zxcz_exec_batch_${index}`,
+    sentAfterSeq: 50,
+  }));
+  tracker.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    pendingExecutions,
+  });
+
+  const first = await tracker.reconcilePendingWork();
+  expect(first.confirmed).toBe(false);
+  expect(seenBatches.map((b) => b.length)).toEqual([32, 8]);
+  expect(tracker.exportPendingState().pendingExecutions?.map((p) => p.clientRequestId)).toEqual(
+    pendingExecutions.slice(32).map((p) => p.clientRequestId),
+  );
+
+  const second = await tracker.reconcilePendingWork();
+  expect(second.confirmed).toBe(true);
+  expect(seenBatches.map((b) => b.length)).toEqual([32, 8, 8]);
+  expect(tracker.exportPendingState().pendingExecutions).toBeUndefined();
+});
