@@ -107,7 +107,7 @@ export const fitsEncodedBundleBudget = (bundle: {
   ) <= MAX_ROAMING_BUNDLE_JSON_BYTES;
 
 /** Reserved built-in workspace MCP server slugs that profile templates must never shadow. */
-export const RESERVED_PROFILE_MCP_SLUG_PATTERN =
+const RESERVED_PROFILE_MCP_SLUG_PATTERN =
   /^(?:workspace(?:-session(?:-\d+)?)?|t3-code(?:-session(?:-\d+)?)?)(?:-direct)?$/u;
 
 export const isReservedProfileMcpSlug = (slug: string): boolean =>
