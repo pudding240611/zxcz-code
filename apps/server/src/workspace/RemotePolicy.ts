@@ -971,7 +971,11 @@ export async function connectWorkspace(
         !nested ||
         nested.project !== binding.remoteProject ||
         (nested.status !== undefined && nested.status !== "running") ||
-        Object.keys(nested).some((k) => k !== "project" && k !== "status")
+        (nested.limit !== undefined &&
+          (!Number.isInteger(nested.limit) ||
+            (nested.limit as number) < 1 ||
+            (nested.limit as number) > 100)) ||
+        Object.keys(nested).some((k) => k !== "project" && k !== "status" && k !== "limit")
       ) {
         return undefined;
       }
