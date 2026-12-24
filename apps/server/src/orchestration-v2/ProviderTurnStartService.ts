@@ -61,6 +61,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeRestoreMissingWorktree,
@@ -543,6 +544,9 @@ export const layer: Layer.Layer<
     );
     const memoryBank = Option.getOrUndefined(
       yield* Effect.serviceOption(CrossProjectMemory.CrossProjectMemory),
+    );
+    const profileRoaming = Option.getOrUndefined(
+      yield* Effect.serviceOption(ProfileRoamingService.ProfileRoamingService),
     );
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
@@ -1728,6 +1732,23 @@ export const layer: Layer.Layer<
           });
         }
       }
+      let profileConfig: ProviderAdapter.ProviderAdapterV2ProfileConfig | undefined;
+      if (!remote && profileRoaming !== undefined) {
+        const projected = yield* Effect.result(profileRoaming.getActiveProjection());
+        if (projected._tag === "Failure") {
+          yield* Effect.logWarning("orchestration-v2.profile-roaming-projection-failed", {
+            threadId,
+            cause: projected.failure,
+          });
+          return yield* settleStartFailure({
+            signal: "profile-roaming-unavailable",
+            title: "Environment profile unavailable",
+            error: projected.failure,
+            message: projected.failure.message,
+          });
+        }
+        profileConfig = projected.success;
+      }
       const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
         ? {
             ...resolvedPolicy.success,
@@ -1736,8 +1757,14 @@ export const layer: Layer.Layer<
             maxRuntimeMode: "approval-required",
             sandboxPolicy: { type: "readOnly" },
             approvalPolicy: "never",
+            profileConfig: undefined,
           }
-        : resolvedPolicy.success;
+        : profileConfig === undefined
+          ? resolvedPolicy.success
+          : {
+              ...resolvedPolicy.success,
+              profileConfig,
+            };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,

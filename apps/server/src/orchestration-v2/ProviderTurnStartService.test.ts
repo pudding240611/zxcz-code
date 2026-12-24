@@ -32,6 +32,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
+  ProfileRoamingError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -48,6 +49,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CrossProjectMemory from "../memory/CrossProjectMemory.ts";
+import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
 import * as PrivateMemoryThreads from "../memory/PrivateMemoryThreads.ts";
 import { renderMemoryDigest } from "../memory/MemoryContent.ts";
 import * as ServerConfig from "../config.ts";
@@ -516,6 +518,7 @@ function makeLocalCommandHarness(input: {
     readonly privateMemory: Layer.Layer<PrivateMemoryThreads.PrivateMemoryThreads>;
     readonly bank: Layer.Layer<CrossProjectMemory.CrossProjectMemory>;
   };
+  readonly profileRoaming?: Layer.Layer<ProfileRoamingService.ProfileRoamingService>;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -1482,6 +1485,7 @@ function makeLocalCommandHarness(input: {
         }),
         input.memory?.privateMemory ?? Layer.empty,
         input.memory?.bank ?? Layer.empty,
+        input.profileRoaming ?? Layer.empty,
         layerWorktreeLocation(
           input.worktreesDir,
           input.remoteFixture ? "/fixture-state" : undefined,
@@ -4494,5 +4498,37 @@ effectIt.effect(
       expect(JSON.stringify(allowed.projection().turnItems)).toContain(
         "Remote workspace unavailable",
       );
+    }),
+);
+
+effectIt.effect(
+  "surfaces a visible turn-start failure instead of silently dropping a corrupt profile bundle",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Run with active profile",
+        profileRoaming: Layer.mock(ProfileRoamingService.ProfileRoamingService)({
+          getActiveProjection: () =>
+            Effect.fail(
+              new ProfileRoamingError({
+                message: "Could not parse roaming bundle for profile 'personal': invalid JSON",
+              }),
+            ),
+        }),
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          title: "Environment profile unavailable",
+          failure: {
+            message: "Could not parse roaming bundle for profile 'personal': invalid JSON",
+          },
+        },
+      ]);
     }),
 );

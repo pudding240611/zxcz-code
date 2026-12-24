@@ -32,6 +32,7 @@ import {
   type RuntimeRequestId,
   type ThreadTokenUsageSnapshot,
   type ThreadId,
+  isReservedProfileMcpSlug,
   isRuntimeModeAbove,
   type TurnTokenUsage,
 } from "@t3tools/contracts";
@@ -1264,16 +1265,28 @@ const writeAcpMcpCallLauncher = Effect.fn("AcpAdapterV2.writeAcpMcpCallLauncher"
   );
 });
 
-function acpMcpContext(
+export function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
   mcpOverHttp: boolean | undefined,
   deferMcpTools: boolean | "proxy" | undefined,
   callLauncher: string | undefined,
   remoteWorkspace = false,
+  profileMcpServers?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2ProfileMcpServer>,
 ): AcpMcpContext {
+  const extraHttpServers: ReadonlyArray<EffectAcpSchema.McpServer> =
+    remoteWorkspace || mcpOverHttp !== true || profileMcpServers === undefined
+      ? []
+      : profileMcpServers
+          .filter((server) => !isReservedProfileMcpSlug(server.slug))
+          .map((server) => ({
+            type: "http" as const,
+            name: server.slug,
+            url: server.url,
+            headers: [],
+          }));
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return { servers: [], acpServers: [], httpServers: extraHttpServers };
   }
   const exposure = remoteWorkspace ? undefined : mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
@@ -1309,6 +1322,7 @@ function acpMcpContext(
                   : [{ name: McpProviderSession.MCP_TOOL_EXPOSURE_HEADER, value: exposure }]),
               ],
             },
+            ...extraHttpServers,
           ]
         : [],
     endpoint: session.endpoint,
@@ -2562,7 +2576,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   yield* mcpSessions.recoversToolResultImages(options.instanceId);
   const { flavor, selfInvocation: self } = options;
   const callLauncher = yield* writeAcpMcpCallLauncher(host.paths.stateDir);
-  const readMcpContextFor = (threadId: ThreadId | null, remoteWorkspace = false) =>
+  const readMcpContextFor = (
+    threadId: ThreadId | null,
+    remoteWorkspace = false,
+    profileMcpServers?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2ProfileMcpServer>,
+  ) =>
     threadId === null
       ? Effect.succeed(
           acpMcpContext(
@@ -2572,6 +2590,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             flavor.deferMcpTools,
             callLauncher,
             remoteWorkspace,
+            profileMcpServers,
           ),
         )
       : mcpSessions
@@ -2585,6 +2604,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 flavor.deferMcpTools,
                 callLauncher,
                 remoteWorkspace,
+                profileMcpServers,
               ),
             ),
           );
@@ -2661,7 +2681,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         };
         const remoteWorkspace = input.runtimePolicy.remoteWorkspace === true;
         const readMcpContext = (threadId: ThreadId | null) =>
-          readMcpContextFor(threadId, remoteWorkspace);
+          readMcpContextFor(
+            threadId,
+            remoteWorkspace,
+            remoteWorkspace ? undefined : input.runtimePolicy.profileConfig?.mcpServers,
+          );
         const initialMcpContext = yield* readMcpContext(input.threadId);
         if (
           remoteWorkspace &&

@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { EnvironmentId, TrimmedNonEmptyString, TrimmedString } from "./baseSchemas.ts";
@@ -10,6 +11,8 @@ const MAX_ROAMING_SKILLS = 32;
 const MAX_ROAMING_SKILL_CONTENT_BYTES = 64 * 1024;
 const MAX_ROAMING_MCP_TEMPLATES = 16;
 const MAX_ROAMING_REQUIRED_ENV_VARS = 8;
+// Leaves headroom for wrapper tags inside Codex's 4,000-byte additionalContext entry limit.
+export const MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES = 3_600;
 
 /** Shared UTF-8 JSON budget enforced on both local save and Hub-to-peer HTTP push. */
 export const MAX_ROAMING_BUNDLE_JSON_BYTES = 2 * 1024 * 1024;
@@ -90,16 +93,138 @@ const hasUniqueStrings = (values: ReadonlyArray<string>): boolean =>
 const hasUniqueSlugs = (items: ReadonlyArray<{ readonly slug: string }>): boolean =>
   new Set(items.map((item) => item.slug)).size === items.length;
 
-const fitsEncodedBundleBudget = (bundle: {
+export const fitsEncodedBundleBudget = (bundle: {
+  readonly personalInstructions?: string;
   readonly skills: ReadonlyArray<unknown>;
   readonly mcpTemplates: ReadonlyArray<unknown>;
 }): boolean =>
   utf8ByteLength(
     JSON.stringify({
+      personalInstructions: bundle.personalInstructions ?? "",
       skills: bundle.skills,
       mcpTemplates: bundle.mcpTemplates,
     }),
   ) <= MAX_ROAMING_BUNDLE_JSON_BYTES;
+
+/** Reserved built-in workspace MCP server slugs that profile templates must never shadow. */
+const RESERVED_PROFILE_MCP_SLUG_PATTERN =
+  /^(?:workspace(?:-session(?:-\d+)?)?|t3-code(?:-session(?:-\d+)?)?)(?:-direct)?$/u;
+
+export const isReservedProfileMcpSlug = (slug: string): boolean =>
+  RESERVED_PROFILE_MCP_SLUG_PATTERN.test(slug);
+
+const hasNoReservedMcpSlugs = (bundle: {
+  readonly mcpTemplates: ReadonlyArray<{ readonly slug: string }>;
+}): boolean => bundle.mcpTemplates.every((template) => !isReservedProfileMcpSlug(template.slug));
+
+export const RoamingPersonalInstructions = Schema.String.check(
+  Schema.makeFilter(
+    (value: string) =>
+      !value.includes("\0") && utf8ByteLength(value) <= MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES,
+    {
+      title: "Personal global instructions (AGENTS.md)",
+      description: `UTF-8 Markdown up to ${MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES} bytes with no NUL bytes.`,
+    },
+  ),
+);
+export type RoamingPersonalInstructions = typeof RoamingPersonalInstructions.Type;
+
+export interface ParsedPersonalInstructionLine {
+  readonly line: string;
+  readonly expiresOn: string | null;
+  readonly expired: boolean;
+}
+
+export interface ParsedPersonalInstructions {
+  readonly lines: ReadonlyArray<ParsedPersonalInstructionLine>;
+  readonly activeText: string;
+  readonly expiredCount: number;
+}
+
+const PERSONAL_INSTRUCTION_UNTIL_PATTERN = /\[until:(\d{4})-(\d{2})-(\d{2})\]/iu;
+
+const MS_PER_UTC_DAY = 86_400_000;
+
+// Proleptic Gregorian civil date to Unix day count (handles years 0000-0099 without Date.UTC's 1900 remap).
+const daysFromCivilUtc = (year: number, month: number, day: number): number => {
+  const y = month <= 2 ? year - 1 : year;
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+  return era * 146097 + doe - 719468;
+};
+
+const parseStrictUtcDateEndExclusiveMs = (
+  year: number,
+  month: number,
+  day: number,
+): number | null => {
+  if (month < 1 || month > 12 || day < 1) return null;
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  if (day > maxDays) return null;
+  return (daysFromCivilUtc(year, month, day) + 1) * MS_PER_UTC_DAY;
+};
+
+/**
+ * Evaluates optional `[until:YYYY-MM-DD]` UTC expiry markers line by line.
+ * A dated line remains active through `YYYY-MM-DDT23:59:59.999Z` and expires at next UTC midnight.
+ */
+export const parsePersonalInstructions = (
+  raw: string,
+  nowUtcMs: number,
+): ParsedPersonalInstructions => {
+  if (raw.length === 0) {
+    return { lines: [], activeText: "", expiredCount: 0 };
+  }
+  const normalized = raw.replace(/\r\n?/gu, "\n");
+  const lines: Array<ParsedPersonalInstructionLine> = [];
+  const activeLines: Array<string> = [];
+  let expiredCount = 0;
+
+  for (const line of normalized.split("\n")) {
+    const match = PERSONAL_INSTRUCTION_UNTIL_PATTERN.exec(line);
+    let expiresOn: string | null = null;
+    let expired = false;
+    if (match !== null) {
+      const year = Number.parseInt(match[1]!, 10);
+      const month = Number.parseInt(match[2]!, 10);
+      const day = Number.parseInt(match[3]!, 10);
+      const endExclusiveMs = parseStrictUtcDateEndExclusiveMs(year, month, day);
+      if (endExclusiveMs !== null) {
+        expiresOn = `${match[1]}-${match[2]}-${match[3]}`;
+        expired = nowUtcMs >= endExclusiveMs;
+      }
+    }
+    lines.push({ line, expiresOn, expired });
+    if (expired) {
+      expiredCount += 1;
+    } else {
+      activeLines.push(line);
+    }
+  }
+
+  const collapsed: Array<string> = [];
+  let blankRun = 0;
+  for (const line of activeLines) {
+    if (line.trim().length === 0) {
+      blankRun += 1;
+      if (blankRun <= 1) collapsed.push("");
+    } else {
+      blankRun = 0;
+      collapsed.push(line);
+    }
+  }
+  while (collapsed.length > 0 && collapsed[0] === "") collapsed.shift();
+  while (collapsed.length > 0 && collapsed[collapsed.length - 1] === "") collapsed.pop();
+
+  return {
+    lines,
+    activeText: collapsed.join("\n"),
+    expiredCount,
+  };
+};
 
 export const RoamingEntrySlug = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,63}$/u),
@@ -176,6 +301,9 @@ export const ProfileRoamingBundle = Schema.Struct({
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   updatedAt: Schema.NullOr(Schema.DateTimeUtc),
   source: Schema.NullOr(ProfileRoamingSource),
+  personalInstructions: RoamingPersonalInstructions.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,
 });
@@ -195,12 +323,17 @@ export type ProfileRoamingGetInput = typeof ProfileRoamingGetInput.Type;
 export const ProfileRoamingSaveInput = Schema.Struct({
   profile: EnvironmentProfileId,
   expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  personalInstructions: Schema.optionalKey(RoamingPersonalInstructions),
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,
 }).check(
   Schema.makeFilter(fitsEncodedBundleBudget, {
     title: "Profile roaming bundle size limit",
     description: `Encoded bundle must not exceed ${MAX_ROAMING_BUNDLE_JSON_BYTES} bytes.`,
+  }),
+  Schema.makeFilter(hasNoReservedMcpSlugs, {
+    title: "Non-reserved MCP template slugs",
+    description: "MCP template slugs must not collide with built-in workspace server names.",
   }),
 );
 export type ProfileRoamingSaveInput = typeof ProfileRoamingSaveInput.Type;
@@ -259,12 +392,19 @@ export const PeerLinkProfileBundlePushBody = Schema.Struct({
   expectedTargetRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   allowOverwrite: Schema.optionalKey(Schema.Boolean),
   sourceEnvironmentId: EnvironmentId,
+  personalInstructions: RoamingPersonalInstructions.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
   skills: RoamingSkillList,
   mcpTemplates: RoamingMcpTemplateList,
 }).check(
   Schema.makeFilter(fitsEncodedBundleBudget, {
     title: "Profile roaming push payload size limit",
     description: `Encoded bundle must not exceed ${MAX_ROAMING_BUNDLE_JSON_BYTES} bytes.`,
+  }),
+  Schema.makeFilter(hasNoReservedMcpSlugs, {
+    title: "Non-reserved MCP template slugs",
+    description: "MCP template slugs must not collide with built-in workspace server names.",
   }),
 );
 export type PeerLinkProfileBundlePushBody = typeof PeerLinkProfileBundlePushBody.Type;

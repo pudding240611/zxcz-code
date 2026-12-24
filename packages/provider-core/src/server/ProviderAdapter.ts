@@ -3,6 +3,7 @@ import {
   type AgentFeedbackMode,
   ChatAttachment,
   CheckpointId,
+  EnvironmentProfileId,
   MessageId,
   ModelSelection,
   NodeId,
@@ -63,6 +64,31 @@ export const ProviderAdapterV2RuntimeWorkspace = Schema.Struct({
 });
 export type ProviderAdapterV2RuntimeWorkspace = typeof ProviderAdapterV2RuntimeWorkspace.Type;
 
+export const ProviderAdapterV2ProfileMcpServer = Schema.Struct({
+  slug: Schema.String,
+  name: Schema.String,
+  url: Schema.String,
+});
+export type ProviderAdapterV2ProfileMcpServer = typeof ProviderAdapterV2ProfileMcpServer.Type;
+
+export const ProviderAdapterV2ProfileSkill = Schema.Struct({
+  slug: Schema.String,
+  title: Schema.String,
+  description: Schema.String,
+  skillPath: Schema.String,
+});
+export type ProviderAdapterV2ProfileSkill = typeof ProviderAdapterV2ProfileSkill.Type;
+
+export const ProviderAdapterV2ProfileConfig = Schema.Struct({
+  profile: EnvironmentProfileId,
+  revision: Schema.Int,
+  personalInstructions: Schema.optional(Schema.String),
+  skillsDir: Schema.optional(Schema.String),
+  skills: Schema.Array(ProviderAdapterV2ProfileSkill),
+  mcpServers: Schema.Array(ProviderAdapterV2ProfileMcpServer),
+});
+export type ProviderAdapterV2ProfileConfig = typeof ProviderAdapterV2ProfileConfig.Type;
+
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   remoteWorkspace: Schema.optional(Schema.Boolean),
   runtimeMode: RuntimeMode,
@@ -81,6 +107,8 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   /** Workspace guidance for sessions that cannot register zxcz Code's MCP server. */
   workspaceInstructionsWithoutMcp: Schema.optional(Schema.String),
   resourceBudget: Schema.optional(AgentResourceBudgetSummary),
+  /** Profile-scoped global instructions, staged skills, and non-secret HTTP MCP servers (local only). */
+  profileConfig: Schema.optional(ProviderAdapterV2ProfileConfig),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 

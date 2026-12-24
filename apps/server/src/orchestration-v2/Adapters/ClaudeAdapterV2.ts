@@ -141,6 +141,7 @@ import {
   type ThreadId,
   resolveIdleCompaction,
   isDelegatedAppThread,
+  isReservedProfileMcpSlug,
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -2808,12 +2809,14 @@ export function makeClaudeQueryOptions(input: {
   readonly workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"];
   readonly workspaceInstructions?: string;
   readonly resourceBudget?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["resourceBudget"];
+  readonly profileConfig?: ProviderAdapter.ProviderAdapterV2ProfileConfig;
   readonly attachmentsDir?: string;
   readonly settings?: ClaudeSettings;
   readonly promptSuggestions?: boolean;
   readonly sdkSettings?: string | ClaudeSdkSettings;
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly builtinMcpServerName?: string;
   readonly agentFeedback?: AgentFeedbackMode;
   /** The thread's zxcz Code MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
@@ -2926,13 +2929,19 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
+  const hasBuiltinMcpServer =
+    input.builtinMcpServerName !== undefined
+      ? input.mcpServers !== undefined &&
+        Object.hasOwn(input.mcpServers, input.builtinMcpServerName)
+      : input.mcpServers !== undefined;
   const deviceInstructions =
-    !remoteWorkspace && input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+    !remoteWorkspace && hasBuiltinMcpServer && input.deviceToolsAvailable === true;
   const builtinMcpServerName =
-    input.mcpServers === undefined ? undefined : Object.keys(input.mcpServers)[0];
+    input.builtinMcpServerName ??
+    (input.mcpServers === undefined ? undefined : Object.keys(input.mcpServers)[0]);
   const deviceToolInstructions = claudeDeviceToolInstructionsWithToolSearch(builtinMcpServerName);
   const agentFeedback =
-    remoteWorkspace || input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+    remoteWorkspace || !hasBuiltinMcpServer ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -3001,9 +3010,10 @@ export function makeClaudeQueryOptions(input: {
                 cwd: input.cwd,
                 workspace: input.workspace,
                 workspaceInstructions: input.workspaceInstructions,
+                profileConfig: input.profileConfig,
               },
             }) +
-              (input.mcpServers === undefined
+              (!hasBuiltinMcpServer
                 ? ""
                 : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
                   CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
@@ -3038,6 +3048,7 @@ export function makeClaudeQueryOptions(input: {
     : [
         ...(input.cwd === null ? [] : [input.cwd]),
         ...(input.workspace?.extraRoots ?? []),
+        ...(input.profileConfig?.skillsDir === undefined ? [] : [input.profileConfig.skillsDir]),
         ...(input.attachmentsDir === undefined ? [] : [input.attachmentsDir]),
         ...claudeLaunchArgDirectories(input.settings?.launchArgs),
       ];
@@ -3270,15 +3281,16 @@ export function claudeMcpQueryOverrides(input: {
   readonly remoteWorkspace?: boolean | undefined;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly existingMcpServerNames?: ReadonlySet<string>;
+  readonly profileMcpServers?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2ProfileMcpServer>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
 } {
   const session = input.mcpSession;
-  if (session === undefined) {
-    return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
-  }
   if (input.remoteWorkspace === true) {
+    if (session === undefined) {
+      return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    }
     const serverName = CLAUDE_T3_MCP_SERVER;
     return {
       allowedTools: REMOTE_ALLOWED_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`),
@@ -3294,14 +3306,32 @@ export function claudeMcpQueryOverrides(input: {
       },
     };
   }
-  const serverName = pickClaudeBuiltinMcpServer(input.existingMcpServerNames);
+  const serverName =
+    session === undefined ? undefined : pickClaudeBuiltinMcpServer(input.existingMcpServerNames);
+  const reserved = new Set<string>([
+    CLAUDE_T3_MCP_SERVER,
+    ...(serverName === undefined ? [] : [serverName]),
+    ...(input.existingMcpServerNames ?? []),
+  ]);
+  const profileServers = Object.fromEntries(
+    (input.profileMcpServers ?? [])
+      .filter((server) => !isReservedProfileMcpSlug(server.slug) && !reserved.has(server.slug))
+      .map((server) => [server.slug, { type: "http" as const, url: server.url }]),
+  );
+  if (session === undefined) {
+    const hasProfileServers = Object.keys(profileServers).length > 0;
+    return {
+      ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
+      ...(hasProfileServers ? { mcpServers: profileServers } : {}),
+    };
+  }
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_TOOL_NAMES.map((tool) => `mcp__${serverName}__${tool}`)
     : [`mcp__${serverName}__*`];
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
-      [serverName]: {
+      [serverName!]: {
         type: "http",
         url: session.endpoint,
         headers: {
@@ -3309,6 +3339,7 @@ export function claudeMcpQueryOverrides(input: {
         },
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
+      ...profileServers,
     },
   };
 }
@@ -4511,12 +4542,14 @@ export function claudeEffectiveQueryPolicyKey(
   workspaceInstructions?: string,
   resourceBudget?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["resourceBudget"],
   remoteWorkspace?: boolean,
+  profileConfig?: ProviderAdapter.ProviderAdapterV2ProfileConfig,
 ): string {
   return JSON.stringify({
     remoteWorkspace: remoteWorkspace === true,
     workspace,
     workspaceInstructions,
     resourceBudget,
+    profileConfig: remoteWorkspace === true ? undefined : profileConfig,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -14921,7 +14954,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
           }
           const existingMcpServerNames =
-            remoteWorkspace || mcpSession === undefined
+            remoteWorkspace ||
+            (mcpSession === undefined &&
+              (turnInput.runtimePolicy.profileConfig?.mcpServers.length ?? 0) === 0)
               ? undefined
               : yield* readClaudeConfiguredMcpServerNames({
                   cwd: turnInput.runtimePolicy.cwd,
@@ -14942,9 +14977,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(remoteWorkspace || existingMcpServerNames === undefined
               ? {}
               : { existingMcpServerNames }),
+            ...(remoteWorkspace || turnInput.runtimePolicy.profileConfig === undefined
+              ? {}
+              : { profileMcpServers: turnInput.runtimePolicy.profileConfig.mcpServers }),
           });
           const builtinMcpServerName =
-            mcpOverrides.mcpServers === undefined
+            mcpSession === undefined || mcpOverrides.mcpServers === undefined
               ? undefined
               : Object.keys(mcpOverrides.mcpServers)[0];
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(
@@ -14954,6 +14992,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             remoteWorkspace ? undefined : turnInput.runtimePolicy.workspaceInstructions,
             remoteWorkspace ? undefined : turnInput.runtimePolicy.resourceBudget,
             remoteWorkspace,
+            remoteWorkspace ? undefined : turnInput.runtimePolicy.profileConfig,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -15176,6 +15215,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(turnInput.runtimePolicy.workspaceInstructions === undefined
               ? {}
               : { workspaceInstructions: turnInput.runtimePolicy.workspaceInstructions }),
+            ...(remoteWorkspace || turnInput.runtimePolicy.profileConfig === undefined
+              ? {}
+              : { profileConfig: turnInput.runtimePolicy.profileConfig }),
             attachmentsDir,
             settings: adapterOptions.settings,
             // Delegated threads have no one typing, so they never ask for suggestions.
@@ -15201,6 +15243,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(mcpOverrides.mcpServers === undefined
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
+            ...(builtinMcpServerName === undefined ? {} : { builtinMcpServerName }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined

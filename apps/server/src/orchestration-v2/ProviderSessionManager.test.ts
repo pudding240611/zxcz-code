@@ -7181,3 +7181,237 @@ it.effect.each([
       );
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 reopens an exclusive runtime when profile MCP templates change and forces reopen on local-to-remote transition",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const pendingWork = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-profile-exclusive");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        const policyA: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+          ...runtimePolicy,
+          profileConfig: {
+            profile: "personal",
+            revision: 1,
+            skills: [],
+            mcpServers: [
+              { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+            ],
+          },
+        };
+        const policyB: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+          ...runtimePolicy,
+          profileConfig: {
+            profile: "personal",
+            revision: 2,
+            skills: [],
+            mcpServers: [
+              { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4200/mcp" },
+            ],
+          },
+        };
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        // Same profile MCP servers reuse the live session.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        // Updating profile MCP servers reopens the idle exclusive session.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+
+        // Even with pending work reported, transitioning from local to A+ remote forces a fresh session.
+        yield* Ref.set(pendingWork, true);
+        const releaseRoute = manager.remoteRoutes?.bind(
+          threadId,
+          {
+            workspaceKind: "remote",
+            backend: "mcp",
+            mcpEndpoint: "http://127.0.0.1:18480/mcp",
+            remoteProject: "demo",
+            runnerId: "runner-1",
+            access: "read-only",
+          },
+          { handle: async () => undefined, close: () => {} },
+        );
+        try {
+          yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: {
+              ...runtimePolicy,
+              remoteWorkspace: true,
+              runtimeMode: "approval-required",
+              approvalPolicy: "never",
+              sandboxPolicy: { type: "readOnly" },
+              profileConfig: undefined,
+            },
+          });
+          assert.equal((yield* Ref.get(state)).openCount, 3);
+          assert.equal((yield* Ref.get(state)).closeCount, 2);
+        } finally {
+          releaseRoute?.();
+        }
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            capabilities: ExclusiveCapabilities,
+            hasPendingBackgroundWork: Ref.get(pendingWork),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 unloads a shared-runtime thread when profile MCP templates change or workspace becomes remote",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-profile-shared");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+
+        const policyA: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+          ...runtimePolicy,
+          profileConfig: {
+            profile: "personal",
+            revision: 1,
+            skills: [],
+            mcpServers: [
+              { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+            ],
+          },
+        };
+        const policyB: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+          ...runtimePolicy,
+          profileConfig: {
+            profile: "personal",
+            revision: 2,
+            skills: [],
+            mcpServers: [],
+          },
+        };
+
+        const nativeId = "native-thread-profile-shared";
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: nativeId,
+        });
+
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+
+        // Same policy is a load cache hit with no unload.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal((yield* Ref.get(state)).resumeCount, 1);
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, []);
+
+        // Profile MCP removal unloads the Codex thread before resuming with fresh config.
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        assert.equal((yield* Ref.get(state)).resumeCount, 2);
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [nativeId]);
+
+        // Transitioning to A+ remote workspace unloads the loaded thread again before resuming remotely.
+        const releaseRoute = manager.remoteRoutes?.bind(
+          threadId,
+          {
+            workspaceKind: "remote",
+            backend: "mcp",
+            mcpEndpoint: "http://127.0.0.1:18480/mcp",
+            remoteProject: "demo",
+            runnerId: "runner-1",
+            access: "read-only",
+          },
+          { handle: async () => undefined, close: () => {} },
+        );
+        try {
+          yield* runtime.resumeThread({
+            providerThread,
+            threadId,
+            modelSelection,
+            runtimePolicy: {
+              ...runtimePolicy,
+              remoteWorkspace: true,
+              runtimeMode: "approval-required",
+              approvalPolicy: "never",
+              sandboxPolicy: { type: "readOnly" },
+              profileConfig: undefined,
+            },
+          });
+          assert.equal((yield* Ref.get(state)).resumeCount, 3);
+          assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [nativeId, nativeId]);
+        } finally {
+          releaseRoute?.();
+        }
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+    }),
+);

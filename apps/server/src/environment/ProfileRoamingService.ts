@@ -16,7 +16,12 @@ import {
   type ProfileRoamingState,
   type RoamingMcpTemplate,
   type RoamingSkill,
+  MAX_ROAMING_BUNDLE_JSON_BYTES,
+  fitsEncodedBundleBudget,
+  isReservedProfileMcpSlug,
+  parsePersonalInstructions,
 } from "@t3tools/contracts";
+import type { ProviderAdapterV2ProfileConfig } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -35,6 +40,7 @@ import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/h
 
 import * as ServerConfig from "../config.ts";
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "../filePermissions.ts";
+import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
@@ -136,6 +142,7 @@ export interface ProfileRoamingApplyInput {
     readonly environmentId: EnvironmentId;
     readonly label: string;
   };
+  readonly personalInstructions?: string;
   readonly skills: ReadonlyArray<RoamingSkill>;
   readonly mcpTemplates: ReadonlyArray<RoamingMcpTemplate>;
 }
@@ -170,6 +177,7 @@ const emptyStoredManifest = (profile: EnvironmentProfileId): StoredRoamingManife
     revision: 0,
     updatedAt: null,
     source: null,
+    personalInstructions: "",
     skills: [],
     mcpTemplates: [],
   },
@@ -244,6 +252,9 @@ const readBoundedResponseText = (
 
 export interface ProfileRoamingServiceShape {
   readonly get: () => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
+  readonly getActiveProjection: (
+    hostEnv?: Readonly<Record<string, string | undefined>>,
+  ) => Effect.Effect<ProviderAdapterV2ProfileConfig | undefined, ProfileRoamingError>;
   readonly subscribeChanges: Stream.Stream<number>;
   readonly save: (
     input: ProfileRoamingSaveInput,
@@ -473,6 +484,78 @@ export const layer = Layer.effect(
       return { bundle: stored.bundle } satisfies ProfileRoamingState;
     });
 
+    const getActiveProjection = Effect.fn("ProfileRoamingService.getActiveProjection")(function* (
+      hostEnv?: Readonly<Record<string, string | undefined>>,
+    ) {
+      const profile = yield* activeProfile;
+      const stored = yield* readManifestForProfile(profile);
+      const { bundle } = stored;
+      const now = yield* DateTime.now;
+      const parsedInstructions = parsePersonalInstructions(
+        bundle.personalInstructions,
+        DateTime.toEpochMillis(now),
+      );
+      const safePersonalInstructions =
+        parsedInstructions.activeText.length > 0 &&
+        !hasSensitiveMemoryContent(parsedInstructions.activeText)
+          ? parsedInstructions.activeText
+          : "";
+
+      let skillsDir: string | undefined;
+      let skills: Array<ProviderAdapterV2ProfileConfig["skills"][number]> = [];
+      if (bundle.skills.length > 0 && stored.activeSkillsDir !== undefined) {
+        const dirName = stored.activeSkillsDir;
+        if (path.basename(dirName) === dirName && dirName.startsWith(STAGED_SKILLS_DIR_PREFIX)) {
+          const { roamingDir } = pathsForProfile(profile);
+          const candidateDir = path.join(roamingDir, dirName);
+          const stat = yield* fs.lstat(candidateDir).pipe(
+            Effect.asSome,
+            Effect.orElseSucceed(() => Option.none()),
+          );
+          if (Option.isSome(stat) && stat.value.type === "Directory") {
+            skillsDir = candidateDir;
+            skills = bundle.skills.map((skill) => ({
+              slug: skill.slug,
+              title: skill.title,
+              description: skill.description,
+              skillPath: path.join(candidateDir, skill.slug, "SKILL.md"),
+            }));
+          }
+        }
+      }
+
+      const envLookup = hostEnv ?? process.env;
+      const mcpServers = bundle.mcpTemplates
+        .filter(
+          (template) =>
+            !isReservedProfileMcpSlug(template.slug) &&
+            template.requiredEnvVars.every((varName) => {
+              const value = envLookup[varName];
+              return typeof value === "string" && value.trim().length > 0;
+            }),
+        )
+        .map((template) => ({
+          slug: template.slug,
+          name: template.name,
+          url: template.url,
+        }));
+
+      if (safePersonalInstructions.length === 0 && skills.length === 0 && mcpServers.length === 0) {
+        return undefined;
+      }
+
+      return {
+        profile,
+        revision: bundle.revision,
+        ...(safePersonalInstructions.length > 0
+          ? { personalInstructions: safePersonalInstructions }
+          : {}),
+        ...(skillsDir === undefined ? {} : { skillsDir }),
+        skills,
+        mcpServers,
+      } satisfies ProviderAdapterV2ProfileConfig;
+    });
+
     const save = Effect.fn("ProfileRoamingService.save")(function* (
       input: ProfileRoamingSaveInput,
     ) {
@@ -490,12 +573,32 @@ export const layer = Layer.effect(
               message: `Profile '${currentProfile}' changed to revision ${stored.bundle.revision}; reload before saving.`,
             });
           }
+          const personalInstructions =
+            input.personalInstructions ?? stored.bundle.personalInstructions;
+          if (personalInstructions.length > 0 && hasSensitiveMemoryContent(personalInstructions)) {
+            return yield* new ProfileRoamingError({
+              message:
+                "Personal instructions must not contain credentials, API keys, or secret tokens.",
+            });
+          }
+          if (
+            !fitsEncodedBundleBudget({
+              personalInstructions,
+              skills: input.skills,
+              mcpTemplates: input.mcpTemplates,
+            })
+          ) {
+            return yield* new ProfileRoamingError({
+              message: `Encoded bundle must not exceed ${MAX_ROAMING_BUNDLE_JSON_BYTES} bytes.`,
+            });
+          }
           const now = yield* DateTime.now;
           const next: ProfileRoamingBundle = {
             profile: currentProfile,
             revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
+            personalInstructions,
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
@@ -533,6 +636,7 @@ export const layer = Layer.effect(
             revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
+            personalInstructions: "",
             skills: [],
             mcpTemplates: [],
           };
@@ -614,6 +718,14 @@ export const layer = Layer.effect(
             });
           }
 
+          const personalInstructions = input.personalInstructions ?? "";
+          if (personalInstructions.length > 0 && hasSensitiveMemoryContent(personalInstructions)) {
+            return yield* new ProfileRoamingError({
+              message:
+                "Personal instructions must not contain credentials, API keys, or secret tokens.",
+            });
+          }
+
           const now = yield* DateTime.now;
           const nextRevision = stored.bundle.revision + 1;
           const next: ProfileRoamingBundle = {
@@ -625,6 +737,7 @@ export const layer = Layer.effect(
               label: input.source.label,
               revision: input.revision,
             },
+            personalInstructions,
             skills: input.skills,
             mcpTemplates: input.mcpTemplates,
           };
@@ -855,6 +968,7 @@ export const layer = Layer.effect(
         expectedTargetRevision,
         ...(input.forceOverwrite === true ? { allowOverwrite: true } : {}),
         sourceEnvironmentId: hubEnvironmentId,
+        personalInstructions: bundle.personalInstructions,
         skills: bundle.skills,
         mcpTemplates: bundle.mcpTemplates,
       }).pipe(
@@ -931,6 +1045,7 @@ export const layer = Layer.effect(
 
     return ProfileRoamingService.of({
       get,
+      getActiveProjection,
       subscribeChanges,
       save,
       clear,

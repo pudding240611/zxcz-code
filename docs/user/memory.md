@@ -1,6 +1,18 @@
-# Cross-project memory
+# Global profile config and cross-project memory
 
-Save preferences, lessons, decisions, conventions, and patterns in **Settings → Memory**. Each environment keeps its own bank. Choose **Project** to keep a note with one registered project, including its worktrees. Choose **Global** for a note you want opted-in projects on that environment to reuse. To generalize a project note, write a separate global note that is safe to use across projects.
+## Personal AGENTS.md, global skills, and MCP templates
+
+For lightweight personal preferences that you want every local session to follow (such as response language, review habits, or temporary workflow rules), configure them once under **Settings → Memory → Environment profile**:
+
+- **Personal `AGENTS.md`**: Always applied to local Codex, Claude, and Antigravity sessions on the active profile without requiring per-thread opt-in or keyword matching. Never place credentials or tokens here. Prefix temporary lines with `[until:YYYY-MM-DD]` to stop applying them automatically after that UTC date.
+- **Approved skills**: Staged per profile and exposed to local Codex, Claude, and Antigravity sessions.
+- **Non-secret MCP templates**: HTTP/loopback MCP endpoints whose required host environment variables are present are attached automatically to local Codex, Claude, and Antigravity sessions.
+
+A+ remote workspaces stay isolated and never receive local personal instructions, global skills, or external MCP templates.
+
+## Cross-project memory
+
+Save private project preferences, lessons, decisions, conventions, and patterns in **Settings → Memory**. Each environment keeps its own bank. Choose **Project** to keep a note with one registered project, including its worktrees. Choose **Global** for a note you want opted-in projects on that environment to reuse. To generalize a project note, write a separate global note that is safe to use across projects.
 
 Use the search, kind, and topic filters to find a note. Open it to edit its text, pin it, or change its confidence. Archiving takes it out of recall and keeps it under **Archived**, where you can restore it. Environment database backups include saved and archived notes. If a save detects a credential, remove the value before retrying.
 

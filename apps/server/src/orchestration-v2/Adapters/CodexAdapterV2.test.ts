@@ -425,6 +425,131 @@ describe("CodexAdapterV2 runtime policy", () => {
       }
     }),
   );
+
+  it.effect(
+    "projects profile personal AGENTS.md and skills into Codex additionalContext locally while stripping them on remote workspaces",
+    () =>
+      Effect.gen(function* () {
+        const profileConfig = {
+          profile: "personal" as const,
+          revision: 4,
+          personalInstructions: "- Always answer in Chinese.",
+          skillsDir: "/tmp/profiles/personal/roaming/skills-v4-aaaa1111",
+          skills: [
+            {
+              slug: "sec-review",
+              title: "Security Review",
+              description: "Check boundary invariants",
+              skillPath: "/tmp/profiles/personal/roaming/skills-v4-aaaa1111/sec-review/SKILL.md",
+            },
+          ],
+          mcpServers: [
+            { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+          ],
+        };
+        const localTurn = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-codex-profile-local",
+          codexInput: [{ type: "text", text: "hi", text_elements: [] }],
+          runtimePolicy: {
+            ...CODEX_TEST_RUNTIME_POLICY,
+            profileConfig,
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+          hasT3Mcp: false,
+        });
+        assert.include(
+          localTurn.additionalContext?.personal_instructions?.value ?? "",
+          "Always answer in Chinese.",
+        );
+        assert.include(localTurn.additionalContext?.profile_skills?.value ?? "", "sec-review");
+
+        const remoteTurn = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-codex-profile-remote",
+          codexInput: [{ type: "text", text: "hi", text_elements: [] }],
+          runtimePolicy: {
+            ...CODEX_TEST_RUNTIME_POLICY,
+            remoteWorkspace: true,
+            profileConfig,
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+          hasT3Mcp: true,
+        });
+        assert.equal(remoteTurn.additionalContext, undefined);
+      }),
+  );
+
+  it("projects non-reserved profile MCP servers in codexThreadRuntimeParams and disables removed or remote-isolated ones", () => {
+    const mcpSession = {
+      environmentId: EnvironmentId.make("environment-codex-profile-mcp"),
+      threadId: ThreadId.make("thread-codex-profile-mcp"),
+      providerSessionId: "mcp-session-codex-profile-mcp",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer codex-profile-token",
+      browserToolsAvailable: false,
+    };
+    const profileConfig = {
+      profile: "personal" as const,
+      revision: 5,
+      skills: [],
+      mcpServers: [
+        { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+        { slug: "t3-code", name: "Collision 1", url: "http://127.0.0.1:4101/mcp" },
+        { slug: "t3-code-direct", name: "Collision 2", url: "http://127.0.0.1:4102/mcp" },
+        { slug: "workspace", name: "Collision 3", url: "http://127.0.0.1:4103/mcp" },
+        { slug: "workspace-direct", name: "Collision 4", url: "http://127.0.0.1:4104/mcp" },
+        { slug: "workspace-session", name: "Collision 5", url: "http://127.0.0.1:4105/mcp" },
+      ],
+    };
+
+    const localParams = CodexAdapterV2.codexThreadRuntimeParams({
+      threadId: mcpSession.threadId,
+      mcpSession,
+      runtimePolicy: {
+        ...CODEX_TEST_RUNTIME_POLICY,
+        profileConfig,
+      },
+    });
+    assert.deepEqual(localParams.config["mcp_servers.local-docs"], {
+      url: "http://127.0.0.1:4100/mcp",
+    });
+    assert.isUndefined(localParams.config["mcp_servers.t3-code"]);
+    assert.isUndefined(localParams.config["mcp_servers.t3-code-direct"]);
+    assert.isUndefined(localParams.config["mcp_servers.workspace-session"]);
+
+    // Removing a previously injected profile MCP server disables it on thread/resume.
+    const removedParams = CodexAdapterV2.codexThreadRuntimeParams({
+      threadId: mcpSession.threadId,
+      mcpSession,
+      previouslyInjectedProfileMcpSlugs: new Set(["local-docs", "stale-docs"]),
+      runtimePolicy: {
+        ...CODEX_TEST_RUNTIME_POLICY,
+        profileConfig: {
+          ...profileConfig,
+          mcpServers: [
+            { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+          ],
+        },
+      },
+    });
+    assert.deepEqual(removedParams.config["mcp_servers.local-docs"], {
+      url: "http://127.0.0.1:4100/mcp",
+    });
+    assert.deepEqual(removedParams.config["mcp_servers.stale-docs"], { enabled: false });
+
+    // A+ remote workspace strips all profile MCP servers and disables any previously injected ones.
+    const remoteParams = CodexAdapterV2.codexThreadRuntimeParams({
+      threadId: mcpSession.threadId,
+      mcpSession,
+      previouslyInjectedProfileMcpSlugs: new Set(["local-docs"]),
+      runtimePolicy: {
+        ...CODEX_TEST_RUNTIME_POLICY,
+        remoteWorkspace: true,
+        profileConfig,
+      },
+    });
+    assert.deepEqual(remoteParams.config["mcp_servers.local-docs"], { enabled: false });
+  });
 });
 
 describe("CodexAdapterV2 native protocol logging", () => {
