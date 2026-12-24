@@ -17,6 +17,7 @@ export const memoryEnvironment = createMemoryEnvironmentAtoms(
 
 export function isEnvironmentMemoryPageAvailable(
   environment: {
+    readonly environmentId: string;
     readonly connection: { readonly phase: string };
     readonly serverConfig: {
       readonly environment: {
@@ -29,17 +30,20 @@ export function isEnvironmentMemoryPageAvailable(
     } | null;
   },
   scopes: {
-    readonly canReadMemory: boolean;
-    readonly canAccessProfile: boolean;
+    readonly canReadMemory: ReadonlySet<string>;
+    readonly canReadOrchestration: ReadonlySet<string>;
+    readonly canWriteSettings: ReadonlySet<string>;
   },
 ): boolean {
   if (environment.connection.phase !== "connected") return false;
   const capabilities = environment.serverConfig?.environment.capabilities;
   if (!capabilities) return false;
-  const hasMemory = capabilities.crossProjectMemory === true && scopes.canReadMemory;
+  const hasMemory =
+    capabilities.crossProjectMemory === true && scopes.canReadMemory.has(environment.environmentId);
   const hasProfile =
     (capabilities.environmentProfile === true || capabilities.profileRoaming === true) &&
-    scopes.canAccessProfile;
+    (scopes.canReadOrchestration.has(environment.environmentId) ||
+      scopes.canWriteSettings.has(environment.environmentId));
   return hasMemory || hasProfile;
 }
 
@@ -65,10 +69,9 @@ export function useEnvironmentMemoryPageEnvironments() {
   const canWriteSettings = useEnvironmentsWithScope(environments, AuthSettingsWriteScope);
   return environments.filter((environment) =>
     isEnvironmentMemoryPageAvailable(environment, {
-      canReadMemory: canReadMemory.has(environment.environmentId),
-      canAccessProfile:
-        canReadOrchestration.has(environment.environmentId) ||
-        canWriteSettings.has(environment.environmentId),
+      canReadMemory,
+      canReadOrchestration,
+      canWriteSettings,
     }),
   );
 }

@@ -2,6 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { isEnvironmentMemoryPageAvailable } from "./memory";
 
+const ENV_ID = "env-1";
+const WITH_ENV = new Set([ENV_ID]);
+const EMPTY = new Set<string>();
+
 function makeEnvironment(
   phase: string,
   capabilities: {
@@ -11,6 +15,7 @@ function makeEnvironment(
   },
 ) {
   return {
+    environmentId: ENV_ID,
     connection: { phase },
     serverConfig: {
       environment: { capabilities },
@@ -27,14 +32,19 @@ describe("isEnvironmentMemoryPageAvailable", () => {
           environmentProfile: true,
           profileRoaming: true,
         }),
-        { canReadMemory: false, canAccessProfile: true },
+        {
+          canReadMemory: EMPTY,
+          canReadOrchestration: WITH_ENV,
+          canWriteSettings: EMPTY,
+        },
       ),
     ).toBe(true);
 
     expect(
       isEnvironmentMemoryPageAvailable(makeEnvironment("connected", { profileRoaming: true }), {
-        canReadMemory: false,
-        canAccessProfile: true,
+        canReadMemory: EMPTY,
+        canReadOrchestration: EMPTY,
+        canWriteSettings: WITH_ENV,
       }),
     ).toBe(true);
   });
@@ -42,8 +52,9 @@ describe("isEnvironmentMemoryPageAvailable", () => {
   it("shows the page when crossProjectMemory is authorized without profile support", () => {
     expect(
       isEnvironmentMemoryPageAvailable(makeEnvironment("connected", { crossProjectMemory: true }), {
-        canReadMemory: true,
-        canAccessProfile: false,
+        canReadMemory: WITH_ENV,
+        canReadOrchestration: EMPTY,
+        canWriteSettings: EMPTY,
       }),
     ).toBe(true);
   });
@@ -56,7 +67,11 @@ describe("isEnvironmentMemoryPageAvailable", () => {
           environmentProfile: true,
           profileRoaming: true,
         }),
-        { canReadMemory: true, canAccessProfile: true },
+        {
+          canReadMemory: WITH_ENV,
+          canReadOrchestration: WITH_ENV,
+          canWriteSettings: WITH_ENV,
+        },
       ),
     ).toBe(false);
 
@@ -67,7 +82,11 @@ describe("isEnvironmentMemoryPageAvailable", () => {
           environmentProfile: true,
           profileRoaming: true,
         }),
-        { canReadMemory: false, canAccessProfile: false },
+        {
+          canReadMemory: EMPTY,
+          canReadOrchestration: EMPTY,
+          canWriteSettings: EMPTY,
+        },
       ),
     ).toBe(false);
   });
