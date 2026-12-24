@@ -12,6 +12,11 @@ pub mod rpc_methods_c {
     pub const SCHEDULED_TASKS_DELETE: &str = "scheduledTasks.delete";
     pub const SCHEDULED_TASKS_UPSERT: &str = "scheduledTasks.upsert";
     pub const ASSETS_PERSIST_CHAT_ATTACHMENTS: &str = "assets.persistChatAttachments";
+    pub const PROFILE_ROAMING_GET: &str = "profileRoaming.get";
+    pub const PROFILE_ROAMING_SAVE: &str = "profileRoaming.save";
+    pub const PROFILE_ROAMING_CLEAR: &str = "profileRoaming.clear";
+    pub const PROFILE_ROAMING_PUSH: &str = "profileRoaming.push";
+    pub const PEER_LINKS_LIST: &str = "peerLinks.list";
 }
 
 // MARK: - Terminal
@@ -124,6 +129,138 @@ pub struct GetTurnItemResult {
     pub item: Option<Value>,
 }
 
+// ---------------------------------------------------------------------------
+// Profile Roaming (`profileRoaming.*`) & Peer Links (`peerLinks.list`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingGetInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingSourceWire {
+    pub environment_id: String,
+    pub label: String,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoamingSkillWire {
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoamingMcpTemplateWire {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub transport: String,
+    pub url: String,
+    #[serde(default)]
+    pub required_env_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingBundleWire {
+    pub profile: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<ProfileRoamingSourceWire>,
+    #[serde(default)]
+    pub personal_instructions: String,
+    #[serde(default)]
+    pub skills: Vec<RoamingSkillWire>,
+    #[serde(default)]
+    pub mcp_templates: Vec<RoamingMcpTemplateWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingStateResult {
+    pub bundle: ProfileRoamingBundleWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingSaveInput {
+    pub profile: String,
+    pub expected_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_instructions: Option<String>,
+    pub skills: Vec<RoamingSkillWire>,
+    pub mcp_templates: Vec<RoamingMcpTemplateWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingClearInput {
+    pub profile: String,
+    pub expected_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingPushInput {
+    pub profile: String,
+    pub expected_revision: u64,
+    pub environment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_overwrite: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRoamingPushResultWire {
+    pub ok: bool,
+    pub profile: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub target_revision: Option<u64>,
+    #[serde(default)]
+    pub skill_count: u64,
+    #[serde(default)]
+    pub mcp_template_count: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerLinkSummaryWire {
+    pub environment_id: String,
+    pub label: String,
+    pub access: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerLinksListResult {
+    #[serde(default)]
+    pub links: Vec<PeerLinkSummaryWire>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +324,120 @@ mod tests {
         let gv = serde_json::to_value(&gti).unwrap();
         assert_eq!(gv["threadId"], "t1");
         assert_eq!(gv["itemId"], "item-9");
+    }
+
+    #[test]
+    fn serializes_and_deserializes_profile_roaming_and_peer_link_payloads() {
+        let get_in = ProfileRoamingGetInput {
+            profile: Some("work".into()),
+        };
+        assert_eq!(serde_json::to_value(&get_in).unwrap()["profile"], "work");
+        let empty_get = ProfileRoamingGetInput { profile: None };
+        assert!(serde_json::to_value(&empty_get).unwrap().get("profile").is_none());
+
+        let state: ProfileRoamingStateResult = serde_json::from_value(serde_json::json!({
+            "bundle": {
+                "profile": "personal",
+                "revision": 3,
+                "updatedAt": "2026-12-24T09:00:00.000Z",
+                "source": {
+                    "environmentId": "env-hub",
+                    "label": "oracle-phi",
+                    "revision": 2
+                },
+                "personalInstructions": "- Prefer concise replies.",
+                "skills": [{
+                    "slug": "release-check",
+                    "title": "Release Check",
+                    "description": "Verify tags",
+                    "content": "# Release Check\nRun tests."
+                }],
+                "mcpTemplates": [{
+                    "slug": "docs-mcp",
+                    "name": "Docs",
+                    "description": "Internal docs",
+                    "transport": "http",
+                    "url": "https://mcp.example.com/sse",
+                    "requiredEnvVars": ["DOCS_TOKEN"]
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(state.bundle.profile, "personal");
+        assert_eq!(state.bundle.revision, 3);
+        assert_eq!(state.bundle.source.as_ref().unwrap().label, "oracle-phi");
+        assert_eq!(state.bundle.skills.len(), 1);
+        assert_eq!(state.bundle.mcp_templates[0].required_env_vars, vec!["DOCS_TOKEN"]);
+
+        // Backward-compatible decoding when personalInstructions is omitted by an older server.
+        let legacy: ProfileRoamingStateResult = serde_json::from_value(serde_json::json!({
+            "bundle": {
+                "profile": "personal",
+                "revision": 0,
+                "updatedAt": null,
+                "source": null,
+                "skills": [],
+                "mcpTemplates": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.bundle.personal_instructions, "");
+
+        let save_in = ProfileRoamingSaveInput {
+            profile: "personal".into(),
+            expected_revision: 3,
+            personal_instructions: Some("- Prefer concise replies.".into()),
+            skills: state.bundle.skills.clone(),
+            mcp_templates: state.bundle.mcp_templates.clone(),
+        };
+        let sv = serde_json::to_value(&save_in).unwrap();
+        assert_eq!(sv["expectedRevision"], 3);
+        assert_eq!(sv["personalInstructions"], "- Prefer concise replies.");
+        assert_eq!(sv["mcpTemplates"][0]["requiredEnvVars"][0], "DOCS_TOKEN");
+
+        let push_in = ProfileRoamingPushInput {
+            profile: "personal".into(),
+            expected_revision: 4,
+            environment_id: "env-peer".into(),
+            expected_target_revision: Some(2),
+            force_overwrite: Some(true),
+        };
+        let pv = serde_json::to_value(&push_in).unwrap();
+        assert_eq!(pv["environmentId"], "env-peer");
+        assert_eq!(pv["expectedTargetRevision"], 2);
+        assert_eq!(pv["forceOverwrite"], true);
+
+        let push_res: ProfileRoamingPushResultWire = serde_json::from_value(serde_json::json!({
+            "ok": false,
+            "profile": "personal",
+            "revision": 4,
+            "targetRevision": 2,
+            "skillCount": 1,
+            "mcpTemplateCount": 1,
+            "reason": "target_has_local_edits",
+            "message": "Target has local edits."
+        }))
+        .unwrap();
+        assert!(!push_res.ok);
+        assert_eq!(push_res.target_revision, Some(2));
+        assert_eq!(push_res.reason.as_deref(), Some("target_has_local_edits"));
+
+        let peers: PeerLinksListResult = serde_json::from_value(serde_json::json!({
+            "links": [{
+                "environmentId": "env-seattle",
+                "label": "Seattle",
+                "urls": ["https://seattle.example.com"],
+                "access": "full-access",
+                "linkedAt": "2026-12-01T00:00:00.000Z",
+                "expiresAt": "2027-01-01T00:00:00.000Z",
+                "lastReachedAt": null,
+                "lastError": null,
+                "status": "reachable"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(peers.links.len(), 1);
+        assert_eq!(peers.links[0].access, "full-access");
+        assert_eq!(peers.links[0].status, "reachable");
     }
 }

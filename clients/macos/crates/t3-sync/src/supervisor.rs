@@ -49,9 +49,9 @@ const CLIENT_ACTIVITY_TTL_MS: u64 = 45_000;
 fn rpc_timeout_for(method: &str) -> Duration {
     match method {
         "projects.mutate" | "projectClone.start" | "server.runStorageCleanup" => HEAVY_RPC_TIMEOUT,
-        methods::SERVER_REFRESH_PROVIDERS | "sourceControl.lookupRepository" => {
-            REFRESH_PROVIDERS_RPC_TIMEOUT
-        }
+        methods::SERVER_REFRESH_PROVIDERS
+        | "sourceControl.lookupRepository"
+        | "profileRoaming.push" => REFRESH_PROVIDERS_RPC_TIMEOUT,
         _ => DEFAULT_RPC_TIMEOUT,
     }
 }
@@ -1510,6 +1510,8 @@ fn is_read_only_rpc(method: &str) -> bool {
             | "git.status"
             | "git.diff"
             | "git.listBranches"
+            | "profileRoaming.get"
+            | "peerLinks.list"
     )
 }
 
@@ -2229,6 +2231,15 @@ mod shutdown_tests {
             rpc_timeout_for("sourceControl.lookupRepository"),
             Duration::from_secs(45)
         );
+        assert_eq!(
+            rpc_timeout_for("profileRoaming.push"),
+            Duration::from_secs(45)
+        );
+        assert!(is_read_only_rpc("profileRoaming.get"));
+        assert!(is_read_only_rpc("peerLinks.list"));
+        assert!(!is_read_only_rpc("profileRoaming.save"));
+        assert!(!is_read_only_rpc("profileRoaming.clear"));
+        assert!(!is_read_only_rpc("profileRoaming.push"));
         assert_eq!(rpc_timeout_for("orchestration.dispatchCommand"), DEFAULT_RPC_TIMEOUT);
     }
 

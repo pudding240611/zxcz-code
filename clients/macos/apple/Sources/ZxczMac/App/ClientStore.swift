@@ -357,6 +357,12 @@ final class ClientStore {
         sessionPermissions?.contains("settings:write") == true
     }
 
+    var canReadServerAccess: Bool {
+        sessionPermissions?.contains("access:read") == true
+    }
+
+    var pendingSettingsSection: String?
+
     var canEditServerSettings: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
     }
