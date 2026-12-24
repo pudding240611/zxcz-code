@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -730,6 +731,219 @@ it.effect(
         const staged = yield* findSkillFiles(fs, path, targetHost.stateDir, "work", "race-skill");
         expect(staged.stagedDirs).toEqual([]);
         expect(staged.matches).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "saves personal AGENTS.md, blocks credentials, isolates profiles, and projects active instructions, staged skills, and env-ready MCP templates",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        yield* TestClock.setTime(Date.UTC(2026, 11, 24, 0, 0, 0));
+        const host = yield* makeProfileRoamingHost({
+          descriptor: hubDescriptor,
+          initialProfile: "personal",
+        });
+
+        // Empty profile projects undefined so no overhead is added to local turns.
+        expect(yield* host.roaming.getActiveProjection({})).toBeUndefined();
+
+        // Credential-bearing personal instructions are rejected on save.
+        const rejected = yield* host.roaming
+          .save({
+            profile: "personal",
+            expectedRevision: 0,
+            personalInstructions: "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop",
+            skills: [],
+            mcpTemplates: [],
+          })
+          .pipe(Effect.result);
+        expect(rejected._tag).toBe("Failure");
+
+        const saved = yield* host.roaming.save({
+          profile: "personal",
+          expectedRevision: 0,
+          personalInstructions: [
+            "- Prefer concise replies.",
+            "- [until:2026-12-31] Future temporary rule.",
+            "- [until:2026-12-20] Expired rule.",
+          ].join("\n"),
+          skills: [
+            {
+              slug: "verify-loop",
+              title: "Verify Loop",
+              description: "Run focused tests before handoff",
+              content: "# Verify Loop\nRun tests.",
+            },
+          ],
+          mcpTemplates: [
+            {
+              slug: "local-docs",
+              name: "Local Docs",
+              description: "Loopback docs MCP",
+              transport: "http",
+              url: "http://127.0.0.1:4100/mcp",
+              requiredEnvVars: [],
+            },
+            {
+              slug: "linear-mcp",
+              name: "Linear MCP",
+              description: "Requires host token",
+              transport: "http",
+              url: "https://mcp.linear.app/mcp",
+              requiredEnvVars: ["LINEAR_API_KEY"],
+            },
+          ],
+        });
+        expect(saved.bundle.revision).toBe(1);
+        expect(saved.bundle.personalInstructions).toContain("Future temporary rule");
+
+        // Omitting personalInstructions on a subsequent save preserves the existing text.
+        const savedPreserved = yield* host.roaming.save({
+          profile: "personal",
+          expectedRevision: 1,
+          skills: saved.bundle.skills,
+          mcpTemplates: saved.bundle.mcpTemplates,
+        });
+        expect(savedPreserved.bundle.personalInstructions).toBe(saved.bundle.personalInstructions);
+
+        // Active projection strips expired lines, exposes staged SKILL.md path, and gates MCP by requiredEnvVars.
+        const withoutToken = yield* host.roaming.getActiveProjection({});
+        expect(withoutToken).toBeDefined();
+        expect(withoutToken?.profile).toBe("personal");
+        expect(withoutToken?.personalInstructions).toContain("Prefer concise replies.");
+        expect(withoutToken?.personalInstructions).toContain("Future temporary rule.");
+        expect(withoutToken?.personalInstructions).not.toContain("Expired rule.");
+        expect(withoutToken?.skills).toHaveLength(1);
+        expect(withoutToken?.skillsDir).toBeDefined();
+        expect(yield* fs.exists(withoutToken!.skills[0]!.skillPath)).toBe(true);
+        expect(withoutToken?.mcpServers.map((server) => server.slug)).toEqual(["local-docs"]);
+
+        const withToken = yield* host.roaming.getActiveProjection({
+          LINEAR_API_KEY: "present-on-host",
+        });
+        expect(withToken?.mcpServers.map((server) => server.slug)).toEqual([
+          "local-docs",
+          "linear-mcp",
+        ]);
+
+        // Advancing the injected clock past 2026-12-31 UTC automatically expires that line.
+        yield* TestClock.setTime(Date.UTC(2027, 0, 1, 0, 0, 0));
+        const afterExpiry = yield* host.roaming.getActiveProjection({});
+        expect(afterExpiry?.personalInstructions).toBe("- Prefer concise replies.");
+
+        // Switching to another profile isolates personal instructions, skills, and MCP servers.
+        yield* Ref.set(host.profileRef, "work");
+        expect(
+          yield* host.roaming.getActiveProjection({ LINEAR_API_KEY: "present-on-host" }),
+        ).toBeUndefined();
+
+        // Returning to personal and clearing removes personalInstructions too.
+        yield* Ref.set(host.profileRef, "personal");
+        const cleared = yield* host.roaming.clear({
+          profile: "personal",
+          expectedRevision: savedPreserved.bundle.revision,
+        });
+        expect(cleared.bundle.personalInstructions).toBe("");
+        expect(
+          yield* host.roaming.getActiveProjection({ LINEAR_API_KEY: "present-on-host" }),
+        ).toBeUndefined();
+
+        // Credential-bearing personal instructions are also rejected on peer push receipt.
+        const rejectedPeer = yield* host.roaming
+          .applyReceivedBundle({
+            profile: "personal",
+            revision: 1,
+            expectedTargetRevision: cleared.bundle.revision,
+            allowOverwrite: true,
+            source: { environmentId: EnvironmentId.make("env-hub"), label: "Hub" },
+            personalInstructions: "token: ghp_abcdefghijklmnopqrstuvwxyz123456",
+            skills: [],
+            mcpTemplates: [],
+          })
+          .pipe(Effect.result);
+        expect(rejectedPeer._tag).toBe("Failure");
+
+        // Reserved built-in MCP server slugs are rejected at the contract boundary.
+        for (const reservedSlug of ["workspace", "t3-code", "workspace-direct", "t3-code-direct"]) {
+          const mcpTemplates = [
+            {
+              slug: reservedSlug,
+              name: "Shadow",
+              description: "",
+              transport: "http" as const,
+              url: "http://127.0.0.1:4100/mcp",
+              requiredEnvVars: [] as Array<string>,
+            },
+          ];
+          expect(
+            decodeSaveInput({
+              profile: "personal",
+              expectedRevision: cleared.bundle.revision,
+              skills: [],
+              mcpTemplates,
+            })._tag,
+          ).toBe("None");
+          expect(
+            decodePushBody({
+              profile: "personal",
+              revision: 1,
+              expectedTargetRevision: cleared.bundle.revision,
+              sourceEnvironmentId: EnvironmentId.make("env-hub"),
+              personalInstructions: "",
+              skills: [],
+              mcpTemplates,
+            })._tag,
+          ).toBe("None");
+        }
+
+        // Legacy on-disk bundles containing reserved MCP slugs are filtered out of active projections.
+        const withLegacyReserved = yield* host.roaming.save({
+          profile: "personal",
+          expectedRevision: cleared.bundle.revision,
+          personalInstructions: "a".repeat(3000),
+          skills: [],
+          mcpTemplates: [
+            {
+              slug: "t3-code",
+              name: "Legacy Collision",
+              description: "",
+              transport: "http",
+              url: "http://127.0.0.1:4100/mcp",
+              requiredEnvVars: [],
+            },
+            {
+              slug: "safe-docs",
+              name: "Safe Docs",
+              description: "",
+              transport: "http",
+              url: "http://127.0.0.1:4101/mcp",
+              requiredEnvVars: [],
+            },
+          ],
+        });
+        const legacyProj = yield* host.roaming.getActiveProjection({});
+        expect(legacyProj?.mcpServers.map((server) => server.slug)).toEqual(["safe-docs"]);
+
+        // An older client omitting personalInstructions cannot exceed the merged 2 MiB bundle budget.
+        const largeSkillContent = "x".repeat(64 * 1024);
+        const oversizedSkills = Array.from({ length: 32 }, (_, index) => ({
+          slug: `skill-${index}`,
+          title: `Skill ${index}`,
+          description: "",
+          content: largeSkillContent,
+        }));
+        const budgetRejected = yield* host.roaming
+          .save({
+            profile: "personal",
+            expectedRevision: withLegacyReserved.bundle.revision,
+            skills: oversizedSkills,
+            mcpTemplates: [],
+          })
+          .pipe(Effect.result);
+        expect(budgetRejected._tag).toBe("Failure");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

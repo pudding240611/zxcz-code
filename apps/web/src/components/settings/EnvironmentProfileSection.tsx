@@ -5,6 +5,8 @@ import {
   DEFAULT_ENVIRONMENT_PROFILE_SETTINGS,
   EnvironmentProfileId,
   isValidNonSecretMcpUrl,
+  MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES,
+  parsePersonalInstructions,
   RoamingEntrySlug,
   RoamingEnvVarName,
   type EnvironmentId,
@@ -93,6 +95,11 @@ function ProfileRoamingPanel({
   );
 
   const [expandedSkillSlug, setExpandedSkillSlug] = useState<string | null>(null);
+  const [mountNowMs] = useState(() => Date.now());
+  const [instructionsDraft, setInstructionsDraft] = useState<{
+    readonly key: string;
+    readonly value: string;
+  } | null>(null);
   const [skillSlug, setSkillSlug] = useState("");
   const [skillTitle, setSkillTitle] = useState("");
   const [skillDescription, setSkillDescription] = useState("");
@@ -117,6 +124,19 @@ function ProfileRoamingPanel({
 
   const bundle = roamingQuery.data?.bundle ?? null;
   const bundleMatchesActive = bundle !== null && bundle.profile === activeProfile;
+  const bundleKey = bundleMatchesActive ? `${bundle.profile}:${bundle.revision}` : "";
+  const savedInstructions = bundleMatchesActive ? bundle.personalInstructions : "";
+  const currentInstructions =
+    instructionsDraft !== null && instructionsDraft.key === bundleKey
+      ? instructionsDraft.value
+      : savedInstructions;
+  const instructionsBytes = new TextEncoder().encode(currentInstructions).byteLength;
+  const parsedInstructions = parsePersonalInstructions(currentInstructions, mountNowMs);
+  const instructionsDirty = bundleMatchesActive && currentInstructions !== savedInstructions;
+  const instructionsValid =
+    bundleMatchesActive &&
+    !currentInstructions.includes("\0") &&
+    instructionsBytes <= MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES;
   const skills = bundleMatchesActive ? bundle.skills : [];
   const mcpTemplates = bundleMatchesActive ? bundle.mcpTemplates : [];
   const peerLinks = linksQuery.data?.links ?? [];
@@ -125,6 +145,7 @@ function ProfileRoamingPanel({
     nextSkills: ReadonlyArray<RoamingSkill>,
     nextMcpTemplates: ReadonlyArray<RoamingMcpTemplate>,
     successText: string,
+    nextPersonalInstructions: string = savedInstructions,
   ): Promise<boolean> => {
     if (!canSaveRoaming || roamingBusy || !bundleMatchesActive) return false;
     setRoamingBusy(true);
@@ -134,6 +155,7 @@ function ProfileRoamingPanel({
       input: {
         profile: bundle.profile,
         expectedRevision: bundle.revision,
+        personalInstructions: nextPersonalInstructions,
         skills: [...nextSkills],
         mcpTemplates: [...nextMcpTemplates],
       },
@@ -149,6 +171,21 @@ function ProfileRoamingPanel({
     }
     setRoamingMessage({ tone: "success", text: successText });
     return true;
+  };
+
+  const handleSavePersonalInstructions = async () => {
+    if (!instructionsValid || !instructionsDirty || !bundleMatchesActive) return;
+    const ok = await persistBundle(
+      skills,
+      mcpTemplates,
+      gt('Saved personal AGENTS.md instructions to profile "{profile}".', {
+        profile: bundle.profile,
+      }),
+      currentInstructions,
+    );
+    if (ok) {
+      setInstructionsDraft(null);
+    }
   };
 
   const formatPushFailure = (outcome: ProfileRoamingPushResult, peerLabel: string): string => {
@@ -383,11 +420,11 @@ function ProfileRoamingPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="grid gap-1">
           <span className="text-sm font-medium">
-            <T>Profile roaming bundle</T>
+            <T>Global profile config</T>
           </span>
           <p className="text-xs text-muted-foreground">
             {gt(
-              "Carry approved Markdown skills and HTTPS/loopback MCP endpoint templates (keep credentials local per environment) between machines on the same profile via explicit Hub push.",
+              "Configure personal AGENTS.md preferences, approved Markdown skills, and non-secret HTTP MCP templates once per profile. Automatically applied to local Codex, Claude, and Antigravity sessions (A+ remote workspaces stay isolated).",
             )}
           </p>
         </div>
@@ -404,7 +441,7 @@ function ProfileRoamingPanel({
           ) : null}
           {canClearRoaming &&
           bundleMatchesActive &&
-          (skills.length > 0 || mcpTemplates.length > 0) ? (
+          (savedInstructions.trim().length > 0 || skills.length > 0 || mcpTemplates.length > 0) ? (
             <Button
               size="xs"
               variant="outline"
@@ -445,6 +482,66 @@ function ProfileRoamingPanel({
           {roamingMessage.text}
         </p>
       ) : null}
+
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            <T>Personal AGENTS.md (always applied locally)</T>
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {parsedInstructions.expiredCount > 0 ? (
+              <Badge variant="secondary">
+                {gt("{count} expired skipped", {
+                  count: String(parsedInstructions.expiredCount),
+                })}
+              </Badge>
+            ) : null}
+            <span className="text-xs text-muted-foreground">
+              {gt("{bytes} / {max} B", {
+                bytes: String(instructionsBytes),
+                max: String(MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES),
+              })}
+            </span>
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {gt(
+            "Keep personal working preferences here (never credentials). Prefix temporary lines with [until:YYYY-MM-DD] to auto-expire them after that UTC date.",
+          )}
+        </p>
+        <Textarea
+          aria-label={gt("Personal AGENTS.md instructions")}
+          rows={5}
+          value={currentInstructions}
+          disabled={!canSaveRoaming || roamingBusy || !bundleMatchesActive}
+          placeholder={gt(
+            "- Prefer concise replies.\n- [until:2026-12-31] Use Codex fast mode when delegating reviews.",
+          )}
+          onChange={(event) => setInstructionsDraft({ key: bundleKey, value: event.target.value })}
+        />
+        {canSaveRoaming ? (
+          <div className="flex items-center gap-2">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!instructionsValid || !instructionsDirty || roamingBusy}
+              onClick={() => void handleSavePersonalInstructions()}
+            >
+              <T>Save instructions</T>
+            </Button>
+            {instructionsDirty ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={roamingBusy}
+                onClick={() => setInstructionsDraft(null)}
+              >
+                <T>Reset</T>
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
 
       <div className="grid gap-2">
         <span className="text-xs font-medium text-muted-foreground">

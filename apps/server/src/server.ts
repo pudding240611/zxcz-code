@@ -981,6 +981,16 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   // ProjectStore and the fetch interval go in context here before the first build captures them.
   Layer.provideMerge(ProjectStore.layer.pipe(Layer.provide(layerPersistence))),
   Layer.provideMerge(VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings))),
+  Layer.provideMerge(
+    ProfileRoamingService.layer.pipe(
+      Layer.provideMerge(PeerMcpClient.layer),
+      Layer.provideMerge(PeerLinks.layer),
+      Layer.provide(layerServerEnvironment),
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(layerServerSettings),
+      Layer.provide(layerPersistence),
+    ),
+  ),
   Layer.provide(NetService.layer),
 );
 
@@ -1085,12 +1095,10 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewBrowser.layer),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
   Layer.provide(
-    Layer.mergeAll(
-      PeerForwarding.layer,
-      PeerThreadRelay.layer,
-      PeerClientPairing.layer,
-      ProfileRoamingService.layer,
-    ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
+    Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
+      Layer.provideMerge(PeerMcpClient.layer),
+      Layer.provideMerge(PeerLinks.layer),
+    ),
   ),
   Layer.provide(
     SpeechService.layer.pipe(

@@ -4,6 +4,8 @@ import {
   AuthAccessReadScope,
   DEFAULT_ENVIRONMENT_PROFILE_SETTINGS,
   isValidNonSecretMcpUrl,
+  MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES,
+  parsePersonalInstructions,
   RoamingEntrySlug,
   RoamingEnvVarName,
   type EnvironmentId,
@@ -83,6 +85,11 @@ function ProfileRoamingPanel({
   } | null>(null);
   const [expandedSkillSlug, setExpandedSkillSlug] = useState<string | null>(null);
   const [expandedMcpSlug, setExpandedMcpSlug] = useState<string | null>(null);
+  const [mountNowMs] = useState(() => Date.now());
+  const [instructionsDraft, setInstructionsDraft] = useState<{
+    readonly key: string;
+    readonly value: string;
+  } | null>(null);
   const [skillSlug, setSkillSlug] = useState("");
   const [skillTitle, setSkillTitle] = useState("");
   const [skillDescription, setSkillDescription] = useState("");
@@ -99,6 +106,19 @@ function ProfileRoamingPanel({
 
   const bundle = roamingQuery.data?.bundle ?? null;
   const bundleMatchesActive = bundle !== null && bundle.profile === activeProfile;
+  const bundleKey = bundleMatchesActive ? `${bundle.profile}:${bundle.revision}` : "";
+  const savedInstructions = bundleMatchesActive ? bundle.personalInstructions : "";
+  const currentInstructions =
+    instructionsDraft !== null && instructionsDraft.key === bundleKey
+      ? instructionsDraft.value
+      : savedInstructions;
+  const instructionsBytes = new TextEncoder().encode(currentInstructions).byteLength;
+  const parsedInstructions = parsePersonalInstructions(currentInstructions, mountNowMs);
+  const instructionsDirty = bundleMatchesActive && currentInstructions !== savedInstructions;
+  const instructionsValid =
+    bundleMatchesActive &&
+    !currentInstructions.includes("\0") &&
+    instructionsBytes <= MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES;
   const skills = bundleMatchesActive ? bundle.skills : [];
   const mcpTemplates = bundleMatchesActive ? bundle.mcpTemplates : [];
   const peerLinks = linksQuery.data?.links ?? [];
@@ -130,6 +150,7 @@ function ProfileRoamingPanel({
     nextSkills: ReadonlyArray<RoamingSkill>,
     nextMcpTemplates: ReadonlyArray<RoamingMcpTemplate>,
     successText: string,
+    nextPersonalInstructions: string = savedInstructions,
   ): Promise<boolean> => {
     if (!canSaveRoaming || roamingBusy) return false;
     setRoamingBusy(true);
@@ -139,6 +160,7 @@ function ProfileRoamingPanel({
       input: {
         profile: bundle.profile,
         expectedRevision: bundle.revision,
+        personalInstructions: nextPersonalInstructions,
         skills: [...nextSkills],
         mcpTemplates: [...nextMcpTemplates],
       },
@@ -154,6 +176,21 @@ function ProfileRoamingPanel({
     }
     setRoamingStatus({ error: false, text: successText });
     return true;
+  };
+
+  const handleSaveInstructions = async () => {
+    if (!instructionsValid || !instructionsDirty) return;
+    const ok = await persistBundle(
+      skills,
+      mcpTemplates,
+      gt('Saved personal AGENTS.md instructions to profile "{profile}".', {
+        profile: bundle.profile,
+      }),
+      currentInstructions,
+    );
+    if (ok) {
+      setInstructionsDraft(null);
+    }
   };
 
   const formatPushFailure = (outcome: ProfileRoamingPushResult, peerLabel: string): string => {
@@ -355,7 +392,7 @@ function ProfileRoamingPanel({
     <View className="gap-3 border-t border-border pt-3">
       <View className="gap-1">
         <Text className="font-t3-medium text-xs text-foreground">
-          {gt("Roaming bundle (rev {revision})", { revision: String(bundle.revision) })}
+          {gt("Global profile config (rev {revision})", { revision: String(bundle.revision) })}
         </Text>
         <Text className="text-xs text-foreground-secondary">
           {gt("{skills} approved skills · {templates} MCP templates", {
@@ -367,6 +404,60 @@ function ProfileRoamingPanel({
           <Text className="text-xs text-foreground-muted">
             {gt("Synced from {label}", { label: bundle.source.label })}
           </Text>
+        ) : null}
+      </View>
+
+      <View className="gap-2 rounded-xl border border-border bg-subtle p-3">
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="font-t3-medium text-xs text-foreground">{gt("Personal AGENTS.md")}</Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("{bytes} / {max} B", {
+              bytes: String(instructionsBytes),
+              max: String(MAX_ROAMING_PERSONAL_INSTRUCTIONS_BYTES),
+            })}
+          </Text>
+        </View>
+        <Text className="text-xs text-foreground-secondary">
+          {gt(
+            "Applied to local Codex, Claude, and Antigravity sessions (not A+ remote workspaces). Prefix temporary lines with [until:YYYY-MM-DD].",
+          )}
+        </Text>
+        {parsedInstructions.expiredCount > 0 ? (
+          <Text className="text-xs text-foreground-muted">
+            {gt("{count} expired line(s) skipped automatically.", {
+              count: String(parsedInstructions.expiredCount),
+            })}
+          </Text>
+        ) : null}
+        <TextInput
+          multiline
+          editable={canSaveRoaming && !roamingBusy}
+          value={currentInstructions}
+          onChangeText={(value) => setInstructionsDraft({ key: bundleKey, value })}
+          placeholder={gt(
+            "- Prefer concise replies.\n- [until:2026-12-31] Enable Codex fast mode.",
+          )}
+          className="min-h-24 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground"
+        />
+        {canSaveRoaming ? (
+          <View className="flex-row gap-2">
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Save instructions")}
+              disabled={!instructionsValid || !instructionsDirty || roamingBusy}
+              onPress={() => void handleSaveInstructions()}
+            />
+            {instructionsDirty ? (
+              <Button
+                size="compact"
+                tone="text"
+                label={gt("Reset")}
+                disabled={roamingBusy}
+                onPress={() => setInstructionsDraft(null)}
+              />
+            ) : null}
+          </View>
         ) : null}
       </View>
 
@@ -611,7 +702,8 @@ function ProfileRoamingPanel({
         </View>
       ) : null}
 
-      {canClearRoaming && (skills.length > 0 || mcpTemplates.length > 0) ? (
+      {canClearRoaming &&
+      (savedInstructions.trim().length > 0 || skills.length > 0 || mcpTemplates.length > 0) ? (
         <View className="self-start">
           <Button
             size="compact"

@@ -1078,6 +1078,85 @@ describe("ClaudeAdapterV2 zxcz Code tool instructions", () => {
     assert.isFalse(feedback(false, "auto"));
   });
 
+  it("projects profile personal AGENTS.md, staged skills, and HTTP MCP servers locally while staying fail-closed on remote workspaces", () => {
+    const profileConfig = {
+      profile: "personal" as const,
+      revision: 2,
+      personalInstructions: "- Always reply concisely.",
+      skillsDir: "/tmp/profiles/personal/roaming/skills-v2-12345678",
+      skills: [
+        {
+          slug: "audit-helper",
+          title: "Audit Helper",
+          description: "Check security invariants",
+          skillPath: "/tmp/profiles/personal/roaming/skills-v2-12345678/audit-helper/SKILL.md",
+        },
+      ],
+      mcpServers: [
+        { slug: "local-docs", name: "Local Docs", url: "http://127.0.0.1:4100/mcp" },
+        { slug: "workspace", name: "Collision", url: "https://example.com/mcp" },
+        { slug: "t3-code", name: "Legacy Collision", url: "https://example.com/t3" },
+        { slug: "t3-code-direct", name: "Direct Collision", url: "https://example.com/t3-d" },
+        { slug: "workspace-session", name: "Session Collision", url: "https://example.com/ws" },
+      ],
+    };
+    const mcpSession: McpProviderSession.McpProviderSessionConfig = {
+      environmentId: EnvironmentId.make("environment-profile-proj"),
+      threadId: ThreadId.make("thread-profile-proj"),
+      providerSessionId: "mcp-session-profile-proj",
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      endpoint: "http://127.0.0.1:9999/mcp",
+      authorizationHeader: "Bearer test-session-token",
+      browserToolsAvailable: true,
+    };
+
+    const localOverrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: false,
+      remoteWorkspace: false,
+      profileMcpServers: profileConfig.mcpServers,
+    });
+    assert.deepEqual(Object.keys(localOverrides.mcpServers ?? {}), ["workspace", "local-docs"]);
+
+    const localOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-profile-local",
+      resume: false,
+      cwd: "/workspace",
+      profileConfig,
+      mcpServers: localOverrides.mcpServers,
+      builtinMcpServerName: "workspace",
+    });
+    const localAppend = (localOptions.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.include(localAppend, "<personal_instructions>");
+    assert.include(localAppend, "Always reply concisely.");
+    assert.include(localAppend, "<profile_skills>");
+    assert.include(localAppend, "audit-helper");
+    assert.include(localOptions.additionalDirectories ?? [], profileConfig.skillsDir);
+
+    // A+ remote workspace must strip personal instructions, skills, skillsDir, and profile MCP servers.
+    const remoteOverrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: false,
+      remoteWorkspace: true,
+      profileMcpServers: profileConfig.mcpServers,
+    });
+    assert.deepEqual(Object.keys(remoteOverrides.mcpServers ?? {}), ["workspace"]);
+
+    const remoteOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-profile-remote",
+      resume: false,
+      cwd: "/tmp/.zxcz-remote/demo",
+      remoteWorkspace: true,
+      profileConfig,
+      mcpServers: remoteOverrides.mcpServers,
+      builtinMcpServerName: "workspace",
+    });
+    assert.equal((remoteOptions.systemPrompt as { readonly append?: string }).append, undefined);
+    assert.notInclude(remoteOptions.additionalDirectories ?? [], profileConfig.skillsDir);
+  });
+
   it("gives native subagents the device block only in a session with device access", async () => {
     // Subagents start from their task prompt, not the parent's system prompt.
     const subagentContext = (input: Parameters<typeof options>[0]) =>

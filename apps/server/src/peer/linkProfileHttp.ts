@@ -297,6 +297,7 @@ export const layer = Layer.unwrap(
                 environmentId: body.value.sourceEnvironmentId,
                 label: normalizedLabel.length > 0 ? normalizedLabel : "Linked Hub",
               },
+              personalInstructions: body.value.personalInstructions,
               skills: body.value.skills,
               mcpTemplates: body.value.mcpTemplates,
             })

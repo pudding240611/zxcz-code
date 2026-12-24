@@ -53,6 +53,7 @@ import {
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
+  isReservedProfileMcpSlug,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
@@ -189,6 +190,8 @@ import {
   wrapRemoteSandboxCommand,
 } from "../../workspace/RemoteProcessSandbox.ts";
 import {
+  buildPersonalInstructionsBlock,
+  buildProfileSkillsBlock,
   buildResourceBudgetInstructions,
   buildWorkspaceInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -1036,12 +1039,29 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { workspace_folders: { kind: "application" as const, value: workspaceInstructions } };
+    const personalInstructions = remoteWorkspace
+      ? ""
+      : buildPersonalInstructionsBlock(input.runtimePolicy.profileConfig);
+    const profileSkills = remoteWorkspace
+      ? ""
+      : buildProfileSkillsBlock(input.runtimePolicy.profileConfig);
+    const profileContext = {
+      ...(personalInstructions === ""
+        ? {}
+        : {
+            personal_instructions: { kind: "application" as const, value: personalInstructions },
+          }),
+      ...(profileSkills === ""
+        ? {}
+        : { profile_skills: { kind: "application" as const, value: profileSkills } }),
+    };
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      Object.keys(profileContext).length === 0 &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...t3Context, ...workspaceContext, ...profileContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1858,6 +1878,7 @@ export function codexThreadRuntimeParams(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly configuredMcpServers?: ReadonlySet<string>;
+  readonly previouslyInjectedProfileMcpSlugs?: ReadonlySet<string> | undefined;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }): {
@@ -1887,11 +1908,43 @@ export function codexThreadRuntimeParams(input: {
           tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
+  const activeProfileMcpServers =
+    remoteWorkspace || input.runtimePolicy?.profileConfig === undefined
+      ? []
+      : input.runtimePolicy.profileConfig.mcpServers.filter(
+          (server) =>
+            !server.slug.includes(".") &&
+            !isReservedProfileMcpSlug(server.slug) &&
+            !isCodexT3McpServer(server.slug) &&
+            server.slug !== builtinServers.server &&
+            server.slug !== builtinServers.directServer &&
+            !(input.configuredMcpServers?.has(server.slug) ?? false),
+        );
+  const activeProfileMcpSlugs = new Set(activeProfileMcpServers.map((server) => server.slug));
+  const disabledPreviousProfileMcpEntries = Object.fromEntries(
+    Array.from(input.previouslyInjectedProfileMcpSlugs ?? [])
+      .filter(
+        (slug) =>
+          !slug.includes(".") &&
+          !isReservedProfileMcpSlug(slug) &&
+          !isCodexT3McpServer(slug) &&
+          slug !== builtinServers.server &&
+          slug !== builtinServers.directServer &&
+          !activeProfileMcpSlugs.has(slug) &&
+          !(input.configuredMcpServers?.has(slug) ?? false),
+      )
+      .map((slug) => [`mcp_servers.${slug}`, { enabled: false }]),
+  );
+  const profileMcpEntries = Object.fromEntries(
+    activeProfileMcpServers.map((server) => [`mcp_servers.${server.slug}`, { url: server.url }]),
+  );
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...disabledPreviousProfileMcpEntries,
+      ...profileMcpEntries,
       ...(remoteWorkspace
         ? {
             "features.shell_tool": false,
@@ -2454,6 +2507,29 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ) {
               context.workspace_folders = { kind: "application", value: workspaceInstructions };
             }
+            const personalInstructions =
+              runtimePolicy === undefined
+                ? undefined
+                : buildPersonalInstructionsBlock(runtimePolicy.profileConfig);
+            if (personalInstructions === "") delete context.personal_instructions;
+            else if (
+              personalInstructions !== undefined &&
+              (!compactionKeepsAdditionalContext ||
+                personalInstructions !== cached?.personal_instructions?.value)
+            ) {
+              context.personal_instructions = { kind: "application", value: personalInstructions };
+            }
+            const profileSkills =
+              runtimePolicy === undefined
+                ? undefined
+                : buildProfileSkillsBlock(runtimePolicy.profileConfig);
+            if (profileSkills === "") delete context.profile_skills;
+            else if (
+              profileSkills !== undefined &&
+              (!compactionKeepsAdditionalContext || profileSkills !== cached?.profile_skills?.value)
+            ) {
+              context.profile_skills = { kind: "application", value: profileSkills };
+            }
             if (Object.keys(context).length === 0) return;
             yield* client.request("thread/inject_items", {
               threadId,
@@ -2913,6 +2989,39 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Threads created, resumed, forked, or unarchived in this session already have known archive state.
         const knownNativeThreads = new Set<string>();
         const threadCwdByNativeThread = new Map<string, string>();
+        const injectedProfileMcpSlugsByNativeThread = new Map<string, ReadonlySet<string>>();
+        const recordInjectedProfileMcpSlugs = (
+          nativeThreadId: string,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
+          configuredMcpServers: ReadonlySet<string>,
+        ): void => {
+          if (
+            runtimePolicy?.remoteWorkspace === true ||
+            runtimePolicy?.profileConfig === undefined
+          ) {
+            injectedProfileMcpSlugsByNativeThread.delete(nativeThreadId);
+            return;
+          }
+          const builtinServers = pickCodexBuiltinMcpServers(configuredMcpServers);
+          const slugs = new Set(
+            runtimePolicy.profileConfig.mcpServers
+              .map((server) => server.slug)
+              .filter(
+                (slug) =>
+                  !slug.includes(".") &&
+                  !isReservedProfileMcpSlug(slug) &&
+                  !isCodexT3McpServer(slug) &&
+                  slug !== builtinServers.server &&
+                  slug !== builtinServers.directServer &&
+                  !configuredMcpServers.has(slug),
+              ),
+          );
+          if (slugs.size === 0) {
+            injectedProfileMcpSlugsByNativeThread.delete(nativeThreadId);
+          } else {
+            injectedProfileMcpSlugsByNativeThread.set(nativeThreadId, slugs);
+          }
+        };
         const startingMcpServers = new Map<string, Set<string>>();
         const resumingThreads = new Set<ThreadId>();
         let reportedStartupPhase:
@@ -9304,6 +9413,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
               knownNativeThreads.add(response.thread.id);
               if (isRemote) remoteNativeThreads.add(response.thread.id);
+              recordInjectedProfileMcpSlugs(
+                response.thread.id,
+                threadInput.runtimePolicy,
+                mcpConfig.configuredMcpServers,
+              );
               if (threadInput.runtimePolicy.cwd != null) {
                 threadCwdByNativeThread.set(response.thread.id, threadInput.runtimePolicy.cwd);
               }
@@ -9364,6 +9478,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     mcpSession: resumeMcpSession,
                     stdioMcpServers: resumeMcpConfig.stdioMcpServers,
                     configuredMcpServers: resumeMcpConfig.configuredMcpServers,
+                    previouslyInjectedProfileMcpSlugs:
+                      injectedProfileMcpSlugsByNativeThread.get(nativeThreadId),
                     ...(threadInput.modelSelection === undefined
                       ? {}
                       : { modelSelection: threadInput.modelSelection }),
@@ -9410,6 +9526,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
               rootProviderThreads.set(nativeThreadId, resumed);
+              recordInjectedProfileMcpSlugs(
+                nativeThreadId,
+                threadInput.runtimePolicy,
+                resumeMcpConfig.configuredMcpServers,
+              );
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
@@ -10775,6 +10896,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               let forkedThread = response.thread;
               knownNativeThreads.add(forkedThread.id);
               if (isRemote) remoteNativeThreads.add(forkedThread.id);
+              recordInjectedProfileMcpSlugs(
+                forkedThread.id,
+                threadInput.runtimePolicy,
+                forkMcpConfig.configuredMcpServers,
+              );
               const forkedCwd =
                 threadInput.runtimePolicy?.cwd ?? threadCwdByNativeThread.get(threadId);
               if (forkedCwd !== undefined) {
