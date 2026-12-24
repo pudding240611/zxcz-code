@@ -519,3 +519,70 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
     expect(sList).toBe(3);
   }
 });
+
+it("ignores stale active observations from a reconcilePendingWork superseded by stopJobs", async () => {
+  const reconcileObserveStarted = Promise.withResolvers<void>();
+  const releaseReconcileObserve = Promise.withResolvers<void>();
+  let observeCall = 0;
+  let stopped = false;
+  const { tracker } = makeMock({
+    stop: () => {
+      stopped = true;
+      return txt("stop_effect: requested\n");
+    },
+    observe: async (ids) => {
+      observeCall += 1;
+      if (observeCall === 1) {
+        reconcileObserveStarted.resolve();
+        await releaseReconcileObserve.promise;
+        return txt(ids.map((id) => obs(id, "running")).join("\n"));
+      }
+      return txt(ids.map((id) => obs(id, stopped ? "completed" : "running")).join("\n"));
+    },
+  });
+  adoptOwned(tracker, ["wc_job_sup_1"]);
+
+  const reconcilePromise = tracker.reconcilePendingWork();
+  await reconcileObserveStarted.promise;
+  const stopPromise = tracker.stopJobs();
+  expect((await stopPromise).confirmed).toBe(true);
+  expect(tracker.hasPendingStopWork()).toBe(false);
+
+  // Delayed active observation from the superseded reconcile must not re-activate the job.
+  releaseReconcileObserve.resolve();
+  const reconcileResult = await reconcilePromise;
+  expect(reconcileResult.confirmed).toBe(false);
+  expect(tracker.hasPendingStopWork()).toBe(false);
+
+  // Superseded reconcile awaiting uncertain-mutation probe must not clear uncertainty after stopJobs starts.
+  let now = 50_000;
+  using _now = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const probeStarted = Promise.withResolvers<void>();
+  const releaseProbe = Promise.withResolvers<void>();
+  let probeCall = 0;
+  const mutMock = makeMock({
+    probe: async () => {
+      probeCall += 1;
+      if (probeCall === 1) {
+        probeStarted.resolve();
+        await releaseProbe.promise;
+        return { tools: [] };
+      }
+      return { is_error: true };
+    },
+  });
+  mutMock.tracker.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: false,
+    uncertainMutation: true,
+    uncertainMutationGraceRemainingMs: 100,
+  });
+  now += 200;
+  const recMut = mutMock.tracker.reconcilePendingWork();
+  await probeStarted.promise;
+  const stopMut = mutMock.tracker.stopJobs();
+  expect((await stopMut).confirmed).toBe(false);
+  releaseProbe.resolve();
+  expect((await recMut).confirmed).toBe(false);
+  expect(mutMock.tracker.exportPendingState().uncertainMutation).toBe(true);
+});

@@ -1645,7 +1645,7 @@ export const layer: Layer.Layer<
         !lease.release &&
         routes &&
         effectiveRemoteBinding?.access === "write" &&
-        routes.hasUnreconciledWriter(effectiveRemoteBinding.remoteProject) &&
+        routes.hasUnreconciledWriter(effectiveRemoteBinding.remoteProject, threadId) &&
         !(yield* reconcileOrFail(
           RemoteBinding.reconcileRemoteProjectEffect(routes, effectiveRemoteBinding.remoteProject),
         ))
