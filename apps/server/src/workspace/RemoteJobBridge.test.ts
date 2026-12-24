@@ -16159,10 +16159,7 @@ it("parses webcodex v0.5.1 list_jobs per-row metadata, nested blocks, limit=100,
       "completed-with-running-exec-state",
       "wc_job_bad2 | completed | echo hi | 0\ncommand_execution_state: running\n",
     ],
-    [
-      "orphan-command-execution-state-before-row",
-      "command_execution_state: timed_out\nNo jobs.\n",
-    ],
+    ["orphan-command-execution-state-before-row", "command_execution_state: timed_out\nNo jobs.\n"],
     [
       "terminal-row-still-recovering",
       "wc_job_bad3 | timeout | echo hi | -1\nrecovery_state: recovering\n",
