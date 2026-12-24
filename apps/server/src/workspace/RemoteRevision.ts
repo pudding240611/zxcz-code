@@ -3,7 +3,7 @@ import { isObject as isRecord } from "effect/Predicate";
 const REVISION_FIELDS = new Set(["read_revision", "expected_read_revision"]);
 const SAFE_REVISION_DIGITS = /^(?:0|[1-9]\d{0,15})$/;
 
-export const parseSafeReadRevision = (value: unknown): number | undefined => {
+const parseSafeReadRevision = (value: unknown): number | undefined => {
   if (typeof value === "number") {
     return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
   }

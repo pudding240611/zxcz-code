@@ -2143,6 +2143,38 @@ effectIt.effect(
         );
         expect(commits503Err._tag).toBe("GitCommandError");
         expect(commits503.getInitCount()).toBe(2);
+
+        // 6. Selected-commit diffPreview rethrows read_git_log transport errors even when review_changes succeeds.
+        const commitSha = "1".repeat(40);
+        const commitLog503 = makeSessionTransport((tool) =>
+          tool === "read_git_log"
+            ? new Response("unavailable", { status: 503 })
+            : {
+                output: {
+                  summary: {
+                    head: { commit: commitSha },
+                    non_git_project: false,
+                    snapshot_source: {
+                      kind: "commit",
+                      requested_head: commitSha,
+                      requested_base: "2".repeat(40),
+                      merge_base: "2".repeat(40),
+                      head_commit: commitSha,
+                    },
+                  },
+                  diff: { files: [], has_more: false, truncated: false },
+                  files: [],
+                },
+              },
+        );
+        const commitLog503Err = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, commitSha },
+            { transport: commitLog503.transport, enableSessionPool: true },
+          ),
+        );
+        expect(commitLog503Err._tag).toBe("GitCommandError");
+        expect(commitLog503.getInitCount()).toBe(2);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

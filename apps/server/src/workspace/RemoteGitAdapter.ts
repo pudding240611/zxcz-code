@@ -221,7 +221,7 @@ function unwrapStructuredJson(text: string): Record<string, unknown> {
   return inner ?? root;
 }
 
-export function parseReadGitLogRecord(record: Readonly<Record<string, unknown>>): ParsedLogOutput {
+function parseReadGitLogRecord(record: Readonly<Record<string, unknown>>): ParsedLogOutput {
   if (hasGatewayErrorRecord(record)) {
     throw new Error(extractGatewayErrorDetail(record));
   }
@@ -364,9 +364,7 @@ export function parseReadWorkspaceChangesOutput(text: string) {
   return parseReadWorkspaceChangesRecord(unwrapStructuredJson(text));
 }
 
-export function parseReviewChangesRecord(
-  record: Readonly<Record<string, unknown>>,
-): ParsedReviewChanges {
+function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): ParsedReviewChanges {
   if (hasGatewayErrorRecord(record)) {
     throw new Error(extractGatewayErrorDetail(record));
   }
@@ -1856,7 +1854,8 @@ async function scanRemoteGitLogForBase(input: {
           ...(input.firstParent ? { first_parent: true } : {}),
         });
       } catch (err) {
-        if (page === 0) throw err;
+        if (page === 0 || !(err instanceof Error && userDetailByError.has(err))) throw err;
+        resultIncomplete = true;
         break;
       }
       log = parseReadGitLogRecord(logOutput);
@@ -2350,17 +2349,26 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             options?.transport,
             signal,
             async (client) => {
-              const logPromise = client
-                .callTool("read_git_log", {
-                  limit: 1,
-                  ...(normalizedCommit === "HEAD" ? {} : { head_commit: normalizedCommit }),
-                })
-                .then((out) => parseReadGitLogRecord(out))
-                .catch(() => undefined);
+              let logTransportErr: unknown;
+              const logPromise = client.rawTools.has("read_git_log")
+                ? client
+                    .callTool("read_git_log", {
+                      limit: 1,
+                      ...(normalizedCommit === "HEAD" ? {} : { head_commit: normalizedCommit }),
+                    })
+                    .then((out) => parseReadGitLogRecord(out))
+                    .catch((err: unknown) => {
+                      if (!(err instanceof Error && userDetailByError.has(err))) {
+                        logTransportErr = err;
+                      }
+                      return undefined;
+                    })
+                : Promise.resolve(undefined);
               const [commitReview, logResult] = await Promise.all([
                 readScopeWithPagination(client, scope),
                 logPromise,
               ]);
+              if (logTransportErr !== undefined) throw logTransportErr;
               const source = commitReview.summary.snapshotSource;
               const headCommit =
                 source?.requestedHead ??
