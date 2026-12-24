@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
+
 import {
   createRemoteJobTracker,
   extractZxczStructuredContent,
@@ -108,6 +111,7 @@ const sourceRead = new Set(["read_files"]);
 const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]);
 const execute = new Set(["run_shell", "run_process"]);
 const jobControl = new Set(["observe_jobs", "stop_job"]);
+const HUB_CONTROL_PROJECT_TOOLS = new Set(["list_jobs", "fence_execution_requests"]);
 
 const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [...read, ...edit, ...execute, ...jobControl];
 const REMOTE_ORCHESTRATION_TOOL_NAMES: ReadonlyArray<string> = [
@@ -880,11 +884,12 @@ export async function connectWorkspace(
     const publicTools = rawTools.flatMap((raw) => {
       const { name, description, inputSchema } = record(raw);
       if (typeof name !== "string") return [];
-      parsedRawToolNames.add(name);
-      if (!policy.allowed(name)) return [];
       const schema = record(inputSchema);
       const properties = record(schema.properties);
       const hasProject = Object.hasOwn(properties, "project");
+      if (HUB_CONTROL_PROJECT_TOOLS.has(name) && !hasProject) return [];
+      parsedRawToolNames.add(name);
+      if (!policy.allowed(name)) return [];
       if (!hasProject && name !== "observe_jobs") return [];
       if (hasProject) {
         delete properties.project;
@@ -1360,7 +1365,7 @@ export async function connectWorkspace(
     }
     const callArgs = isExecuteTool
       ? (() => {
-          const clientRequestId = `zxcz_exec_${crypto.randomUUID()}`;
+          const clientRequestId = `zxcz_exec_${NodeCrypto.randomUUID()}`;
           const sentAfterSeq = currentAdmissionSeq;
           tracker.beginExecuteAttempt(opSeq, clientRequestId, sentAfterSeq);
           return {

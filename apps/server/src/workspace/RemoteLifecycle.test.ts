@@ -132,7 +132,17 @@ const makeMockUpstreamFetch = () =>
     }
     if (req.method === "initialize") {
       return Response.json(
-        { jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26" } },
+        {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 10 } },
+            },
+          },
+        },
         { headers: { "mcp-session-id": "upstream-sess-1" } },
       );
     }
@@ -156,6 +166,29 @@ const makeMockUpstreamFetch = () =>
                 type: "object",
                 properties: { project: { type: "string" }, paths: { type: "array" } },
                 required: ["project"],
+              },
+            },
+            {
+              name: "list_jobs",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  project: { type: "string" },
+                  status: { type: "string" },
+                  limit: { type: "integer" },
+                },
+                required: ["project"],
+              },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  project: { type: "string" },
+                  items: { type: "array" },
+                },
+                required: ["project", "items"],
               },
             },
           ],

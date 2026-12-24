@@ -140,7 +140,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
               {
                 jsonrpc: "2.0",
                 id: req.id,
-                result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
               },
               { headers: { "mcp-session-id": "repo-state-session" } },
             );
@@ -153,26 +159,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
               jsonrpc: "2.0",
               id: req.id,
               result: {
-                tools: [{ name: "call_runtime_tool", inputSchema: { type: "object" } }],
+                tools: [
+                  {
+                    name: "review_changes",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                ],
               },
             });
           }
           reviewCalls += 1;
+          const output = {
+            continuation: null,
+            diff: { has_more: false, truncated: false, files: [] },
+            files: [],
+            summary: { branch: null, non_git_project: nonGitProject },
+          };
           return Response.json({
             jsonrpc: "2.0",
             id: req.id,
             result: {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    continuation: null,
-                    diff: { has_more: false, truncated: false, files: [] },
-                    files: [],
-                    summary: { branch: null, non_git_project: nonGitProject },
-                  }),
-                },
-              ],
+              structuredContent: { success: true, output, error: null },
+              content: [{ type: "text", text: JSON.stringify(output) }],
               isError: false,
             },
           });

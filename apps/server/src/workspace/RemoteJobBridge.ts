@@ -93,7 +93,13 @@ const TRANSIENT_CONTROL_TRANSPORT_SYMBOL = Symbol("RemoteTransientControlTranspo
 const SESSION_EXPIRED_CONTROL_SYMBOL = Symbol("RemoteSessionExpiredControlError");
 const LIVE_DEADLINES = new WeakMap<
   RemotePendingWorkState,
-  readonly [execGrace: boolean, execDl: number, mut: boolean, mutDl: number]
+  readonly [
+    execGrace: boolean,
+    execDl: number,
+    mut: boolean,
+    mutDl: number,
+    nonFenceUncertain: boolean,
+  ]
 >();
 
 export function markTransientControlTransportError(error: unknown): Error {
@@ -459,13 +465,15 @@ export function createRemoteJobTracker(input: {
   let writeSlotQueue: Promise<void> = Promise.resolve();
   let fenced = false;
   let uncertainExecute = false;
+  let nonFenceUncertainExecute = false;
   let uncertainExecuteGeneration = 0;
   let uncertainExecuteGracePending = false;
   let uncertainExecuteDeadlineMs = 0;
 
-  const markUncertainExecute = (ownerReconcileId?: number) => {
+  const markUncertainExecute = (ownerReconcileId?: number, fenceOnly = false) => {
     invalidateInFlightReconcile(ownerReconcileId);
     uncertainExecute = true;
+    if (!fenceOnly) nonFenceUncertainExecute = true;
     uncertainExecuteGeneration += 1;
   };
   const armExecuteGrace = (d: number) => {
@@ -606,6 +614,7 @@ export function createRemoteJobTracker(input: {
   } => {
     const sc = extractZxczStructuredContent(result);
     if (!sc) {
+      if (tokenSeq !== undefined) attemptClientRequestIds.delete(tokenSeq);
       markUncertainExecute();
       return { ownedJobIds: [], pagedJobIds: [] };
     }
@@ -631,6 +640,7 @@ export function createRemoteJobTracker(input: {
         return { ownedJobIds: [validJobId], pagedJobIds: [] };
       }
       if (hasJobIdField || output.admission_state === "admitted_uncertain") {
+        if (tokenSeq !== undefined) attemptClientRequestIds.delete(tokenSeq);
         markUncertainExecute();
         return { ownedJobIds: [], pagedJobIds: [] };
       }
@@ -640,6 +650,7 @@ export function createRemoteJobTracker(input: {
 
     if (output.promoted_to_job === true || hasJobIdField) {
       if (validJobId === undefined) {
+        if (tokenSeq !== undefined) attemptClientRequestIds.delete(tokenSeq);
         markUncertainExecute();
         return { ownedJobIds: [], pagedJobIds: [] };
       }
@@ -688,6 +699,7 @@ export function createRemoteJobTracker(input: {
       return { ownedJobIds: [], pagedJobIds: [] };
     }
 
+    if (tokenSeq !== undefined) attemptClientRequestIds.delete(tokenSeq);
     markUncertainExecute();
     return { ownedJobIds: [], pagedJobIds: [] };
   };
@@ -880,6 +892,7 @@ export function createRemoteJobTracker(input: {
       uncertainExecuteDeadlineMs,
       uncertainMutation,
       uncertainMutationDeadlineMs,
+      nonFenceUncertainExecute,
     ]);
     return exported;
   };
@@ -916,6 +929,7 @@ export function createRemoteJobTracker(input: {
         markJobContradicted(contradictedId);
       }
     }
+    let adoptedValidPendingExecutions = 0;
     for (const entry of state.pendingExecutions ?? []) {
       if (
         isValidClientRequestId(entry.clientRequestId) &&
@@ -925,6 +939,7 @@ export function createRemoteJobTracker(input: {
           clientRequestId: entry.clientRequestId,
           sentAfterSeq: entry.sentAfterSeq,
         });
+        adoptedValidPendingExecutions += 1;
       }
     }
     const isLivePromise = (p: unknown): p is Promise<void> =>
@@ -942,7 +957,7 @@ export function createRemoteJobTracker(input: {
         markUncertainExecute();
         armExecuteGrace(live[1]);
       } else if (state.uncertainExecute) {
-        markUncertainExecute();
+        markUncertainExecute(undefined, !live[4]);
       }
     } else if (
       typeof state.uncertainExecuteGraceRemainingMs === "number" ||
@@ -951,14 +966,20 @@ export function createRemoteJobTracker(input: {
       markUncertainExecute();
       armExecuteGrace(rebase(state.uncertainExecuteGraceRemainingMs, executeRecoveryGraceMs));
     } else if (state.uncertainExecute) {
-      markUncertainExecute();
-      if (state.uncertainExecuteDeadlineMs === undefined && liveInFlightExecutes.length === 0) {
+      const fenceOnly = adoptedValidPendingExecutions > 0;
+      markUncertainExecute(undefined, fenceOnly);
+      if (
+        !fenceOnly &&
+        state.uncertainExecuteDeadlineMs === undefined &&
+        liveInFlightExecutes.length === 0
+      ) {
         armExecuteGrace(now + executeRecoveryGraceMs);
       }
     }
     if (state.hasInFlightExecute && liveInFlightExecutes.length === 0) {
-      markUncertainExecute();
-      if ((state.pendingExecutions?.length ?? 0) === 0) {
+      const fenceOnly = adoptedValidPendingExecutions > 0;
+      markUncertainExecute(undefined, fenceOnly);
+      if (!fenceOnly) {
         armExecuteGrace(now + executeRecoveryGraceMs);
       }
     }
@@ -1340,11 +1361,7 @@ export function createRemoteJobTracker(input: {
       }
 
       const stopSnapshotSeq = nextExecuteSeq;
-      const hadUncertainExecute =
-        uncertainExecute ||
-        pendingExecutions.size > 0 ||
-        hasUnsettledExecutes() ||
-        hasPendingExecuteGrace();
+      const hadPendingExecutionsBeforeFence = pendingExecutions.size > 0;
       const targets = new Set<string>();
       const unverifiedActiveIds = new Set<string>();
       for (const [id, state] of jobs.entries()) {
@@ -1377,9 +1394,22 @@ export function createRemoteJobTracker(input: {
           if (!fencedOutcome.ok) {
             fencingUnresolved = true;
             fencingDetail = fencedOutcome.detail;
+          } else if (
+            pendingExecutions.size === 0 &&
+            !hasUnsettledExecutes() &&
+            !hasPendingExecuteGrace() &&
+            !nonFenceUncertainExecute
+          ) {
+            uncertainExecute = false;
           }
         }
       }
+
+      const hadUncertainExecute =
+        uncertainExecute ||
+        pendingExecutions.size > 0 ||
+        hasUnsettledExecutes() ||
+        hasPendingExecuteGrace();
 
       const clearDisprovenUnverifiedIds = (cleanDiscoveryEpoch: number) => {
         if (unverifiedActiveIds.size === 0) return;
@@ -1753,13 +1783,19 @@ export function createRemoteJobTracker(input: {
         !hasPendingExecuteGrace() &&
         allUncertainResolved
       ) {
-        if (!observeOnly || hadUncertainExecute) {
+        if (!observeOnly || hadUncertainExecute || hadPendingExecutionsBeforeFence) {
           uncertainExecute = false;
+          nonFenceUncertainExecute = false;
           lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
         }
         if (!hasPendingStopWork()) {
           return {
-            attempted: !observeOnly || targets.size > 0 || needDiscovery || hadPendingMutation,
+            attempted:
+              !observeOnly ||
+              targets.size > 0 ||
+              needDiscovery ||
+              hadPendingExecutionsBeforeFence ||
+              hadPendingMutation,
             confirmed: true,
             stoppedJobIds,
           };
@@ -1894,14 +1930,17 @@ export function createRemoteJobTracker(input: {
       invalidateInFlightReconcile();
       activeExecutes.delete(tokenSeq);
       const requestId = attemptClientRequestIds.get(tokenSeq);
-      attemptClientRequestIds.delete(tokenSeq);
+      if (clearPending || transportFailed) {
+        attemptClientRequestIds.delete(tokenSeq);
+      }
       if (clearPending && requestId !== undefined) {
         pendingExecutions.delete(requestId);
       }
       if (transportFailed && tokenSeq > lastConfirmedCleanSeq) {
         const deadline = performance.now() + executeRecoveryGraceMs;
-        markUncertainExecute();
-        if (requestId === undefined || !canFenceExecutions()) {
+        const fenceOnly = requestId !== undefined && canFenceExecutions();
+        markUncertainExecute(undefined, fenceOnly);
+        if (!fenceOnly) {
           armExecuteGrace(deadline);
         }
         notifyStateChange();
@@ -1959,7 +1998,11 @@ export function createRemoteJobTracker(input: {
       invalidateInFlightReconcile();
       fenced = true;
       if (hasUnsettledExecutes()) {
-        markUncertainExecute();
+        const allExecutesFencable =
+          canFenceExecutions() &&
+          inheritedExecutes.size === 0 &&
+          Array.from(activeExecutes.keys()).every((seq) => attemptClientRequestIds.has(seq));
+        markUncertainExecute(undefined, allExecutesFencable);
       }
       notifyStateChange();
     },

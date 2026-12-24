@@ -48,19 +48,27 @@ const MOCK_TOOLS = [
   ["write_project_file", "project,path,content"],
   ["run_shell", "project,command"],
   ["observe_jobs", "items"],
-  ["stop_job", "project,job_id"],
-  ["call_runtime_tool", "tool,arguments"],
+  ["stop_job", "project,job_id,confirm"],
+  ["list_jobs", "project,status,limit"],
+  ["fence_execution_requests", "project,items"],
 ].map(([name, props]) => ({
   name,
   inputSchema: {
     type: "object",
     properties: Object.fromEntries(
-      props!
-        .split(",")
-        .map((p) => [
-          p,
-          { type: p === "items" ? "array" : p === "arguments" ? "object" : "string" },
-        ]),
+      props!.split(",").map((p) => [
+        p,
+        {
+          type:
+            p === "items"
+              ? "array"
+              : p === "limit"
+                ? "integer"
+                : p === "confirm"
+                  ? "boolean"
+                  : "string",
+        },
+      ]),
     ),
   },
 }));
@@ -126,7 +134,13 @@ function makeMockRunner(jobId: string) {
     if (req.method === "initialize")
       return rpc(
         req.id,
-        { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 10 } },
+          },
+        },
         { "mcp-session-id": "sess-1" },
       );
     if (req.method === "notifications/initialized") return new Response(null, { status: 204 });
@@ -144,50 +158,117 @@ function makeMockRunner(jobId: string) {
       calls.push(name);
       await state.onToolCall?.(name);
     }
-    if (name === "list_project_files") return text(req.id, "README.md\n");
+    const sc = (
+      output: Record<string, unknown>,
+      success = true,
+      error: string | null = null,
+      body = "ok",
+    ) =>
+      rpc(req.id, {
+        structuredContent: { success, output, error },
+        content: [{ type: "text", text: body }],
+      });
+    if (name === "list_project_files")
+      return sc({ files: ["README.md"] }, true, null, "README.md\n");
     if (name === "write_project_file")
-      return state.failWrite ? new Response("Unavailable", { status: 503 }) : text(req.id, "ok");
+      return state.failWrite ? new Response("Unavailable", { status: 503 }) : sc({ ok: true });
     if (name === "run_shell")
       return state.failExecute
         ? new Response("Unavailable", { status: 503 })
-        : text(
-            req.id,
-            args.command === "echo done"
-              ? "completed; exit_code: 0\ndone\n"
-              : `running\njob_id: ${jobId}\n`,
-          );
+        : args.command === "echo done"
+          ? sc({
+              execution_state: "completed",
+              lifecycle: "completed",
+              terminal: true,
+              server_recovery_state: "none",
+              exit_code: 0,
+              current_admission_seq: 11,
+            })
+          : sc({
+              promoted_to_job: true,
+              job_id: jobId,
+              lifecycle: "running",
+              terminal: false,
+              server_recovery_state: "none",
+              current_admission_seq: 11,
+            });
     if (name === "stop_job") {
       if (state.stopMode === "http_503") return new Response("Unavailable", { status: 503 });
       if (state.stopMode === "mcp_error") {
         return rpc(req.id, {
           isError: true,
+          structuredContent: { success: false, output: {}, error: "stop failed" },
           content: [{ type: "text", text: "error: stop failed" }],
         });
       }
       const id = String(args.job_id ?? "");
       if (state.stopTransitionsToStopped && id === jobId) state.jobState = "stopped";
-      return text(req.id, `job_id: ${id}\nstatus: ${state.jobState}\n`);
+      return sc({
+        job_id: id,
+        project: String(args.project ?? ""),
+        status_before: "running",
+        status_after: state.jobState,
+        terminal: state.jobState !== "running",
+        server_recovery_state: "none",
+        stop_effect: "requested",
+      });
     }
     if (name === "observe_jobs") {
       if (state.corruptObserve) return text(req.id, "unparseable-observe-output");
       if (state.observeMode === "transient_error") {
-        return text(req.id, JSON.stringify({ ok: false, error: "wait timed out" }));
+        return sc({ error_kind: "runner_unavailable" }, false, "wait timed out", "wait timed out");
       }
       const id = (args.items as Array<{ job_id?: string }> | undefined)?.[0]?.job_id ?? jobId;
-      return text(
-        req.id,
-        `${state.jobState === "running" ? "running" : `${state.jobState}; exit_code: 0`}\njob_id: ${id}\n`,
-      );
+      return sc({
+        items: [
+          {
+            index: 0,
+            job_id: id,
+            success: true,
+            output: {
+              job_id: id,
+              lifecycle: state.jobState,
+              terminal: state.jobState !== "running",
+              server_recovery_state: "none",
+            },
+          },
+        ],
+      });
     }
-    if (name === "call_runtime_tool" && args.tool === "list_jobs") {
-      if (state.listMode === "empty") return text(req.id, "No jobs.\n");
+    if (name === "list_jobs") {
+      if (state.listMode === "empty")
+        return sc({ jobs: [], count: 0, matched_count: 0, truncated: false });
       if (state.listMode === "running_only_empty") {
-        return text(req.id, JSON.stringify({ status_filter: "running", jobs: [] }));
+        return sc({ jobs: [], count: 0, matched_count: 10, truncated: true });
       }
-      return text(
-        req.id,
-        state.jobState === "running" ? `${jobId} | running | sleep 60\n` : "No jobs.\n",
-      );
+      return state.jobState === "running"
+        ? sc({
+            jobs: [
+              {
+                job_id: jobId,
+                project: String(args.project ?? ""),
+                lifecycle: "running",
+                terminal: false,
+                server_recovery_state: "none",
+              },
+            ],
+            count: 1,
+            matched_count: 1,
+            truncated: false,
+          })
+        : sc({ jobs: [], count: 0, matched_count: 0, truncated: false });
+    }
+    if (name === "fence_execution_requests") {
+      const items = ((args.items as Array<{ client_request_id: string }>) ?? []).map((entry) => ({
+        client_request_id: entry.client_request_id,
+        status: state.listMode === "empty" ? "evicted_unknown" : "fenced_not_admitted",
+      }));
+      return sc({
+        project: String(args.project ?? ""),
+        current_admission_seq: 12,
+        min_retained_seq: 0,
+        items,
+      });
     }
     return Response.json({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "bad" } });
   }) as typeof fetch;
@@ -362,6 +443,7 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           ownedJobIds: ["wc_job_a1"],
           confirmedProjectJobIds: ["wc_job_a1"],
           contradictedJobIds: ["wc_job_a2"],
+          pendingExecutions: [{ clientRequestId: "zxcz_exec_1", sentAfterSeq: 7 }],
           uncertainExecute: true,
           hasInFlightExecute: true,
           uncertainExecuteGraceRemainingMs: 12_500,
@@ -418,6 +500,22 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             "invalid_entry",
           ],
           ["job id", wrap({ ...entryB, activeJobIds: ["../bad-job"] }), "invalid_entry"],
+          [
+            "pending exec id",
+            wrap({
+              ...entryB,
+              pendingExecutions: [{ clientRequestId: "bad id", sentAfterSeq: 1 }],
+            }),
+            "invalid_schema",
+          ],
+          [
+            "pending exec seq",
+            wrap({
+              ...entryB,
+              pendingExecutions: [{ clientRequestId: "zxcz_exec_1", sentAfterSeq: -1 }],
+            }),
+            "invalid_schema",
+          ],
           ["grace", wrap({ ...entryB, uncertainMutationGraceRemainingMs: -1 }), "invalid_entry"],
           ["cwd", wrap({ ...entryB, cwd: "/tmp/not-a-placeholder" }), "invalid_entry"],
           [
@@ -861,7 +959,17 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           const id = req.id ?? 1;
           if (req.method === "initialize") {
             return Response.json(
-              { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+              {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
+              },
               { headers: { "mcp-session-id": "s-released-reconcile" } },
             );
           }
@@ -896,6 +1004,20 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
                       properties: { project: { type: "string" }, job_id: { type: "string" } },
                     },
                   },
+                  {
+                    name: "list_jobs",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, status: { type: "string" } },
+                    },
+                  },
+                  {
+                    name: "fence_execution_requests",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, items: { type: "array" } },
+                    },
+                  },
                 ],
               },
             });
@@ -906,7 +1028,10 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             return Response.json({
               jsonrpc: "2.0",
               id,
-              result: { content: [{ type: "text", text: "README.md\n" }] },
+              result: {
+                structuredContent: { success: true, output: { files: ["README.md"] }, error: null },
+                content: [{ type: "text", text: "README.md\n" }],
+              },
             });
           }
           if (name === "run_shell") {
@@ -914,15 +1039,19 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
               jsonrpc: "2.0",
               id,
               result: {
-                content: [
-                  {
-                    type: "text",
-                    text:
-                      "pending\n" +
-                      "stdout:\nrunning child task\n" +
-                      'next: observe_jobs items=[{"after_observation_token":"tok_c1","job_id":"wc_job_child_1"}] wait_secs=55\n',
+                structuredContent: {
+                  success: true,
+                  output: {
+                    promoted_to_job: true,
+                    job_id: "wc_job_child_1",
+                    lifecycle: "running",
+                    terminal: false,
+                    server_recovery_state: "none",
+                    current_admission_seq: 2,
                   },
-                ],
+                  error: null,
+                },
+                content: [{ type: "text", text: "pending\nstdout:\nrunning child task\n" }],
               },
             });
           }
@@ -931,20 +1060,26 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
               jsonrpc: "2.0",
               id,
               result: {
-                content: [
-                  {
-                    type: "text",
-                    text: jobTerminal
-                      ? "timeout; exit_code: -1\n" +
-                        "stdout:\nfinished\n" +
-                        "job_id: wc_job_child_1\n" +
-                        "observation_token: tok_c2\n" +
-                        "command_execution_state: timed_out\n" +
-                        "Effects may be incomplete or unknown; inspect the retained Job and target state before retrying.\n" +
-                        "error: job timed out after 20 seconds\n"
-                      : "pending\nstdout:\nstill running\njob_id: wc_job_child_1\ncommand_execution_state: running\n",
+                structuredContent: {
+                  success: true,
+                  output: {
+                    items: [
+                      {
+                        index: 0,
+                        job_id: "wc_job_child_1",
+                        success: true,
+                        output: {
+                          job_id: "wc_job_child_1",
+                          lifecycle: jobTerminal ? "timed_out" : "running",
+                          terminal: jobTerminal,
+                          server_recovery_state: "none",
+                        },
+                      },
+                    ],
                   },
-                ],
+                  error: null,
+                },
+                content: [{ type: "text", text: jobTerminal ? "timeout" : "pending" }],
               },
             });
           }
@@ -1040,7 +1175,17 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
           const id = req.id ?? 1;
           if (req.method === "initialize") {
             return Response.json(
-              { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+              {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
+              },
               { headers: { "mcp-session-id": "s-concurrent-stop-reconcile" } },
             );
           }
@@ -1075,6 +1220,20 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
                       properties: { project: { type: "string" }, job_id: { type: "string" } },
                     },
                   },
+                  {
+                    name: "list_jobs",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, status: { type: "string" } },
+                    },
+                  },
+                  {
+                    name: "fence_execution_requests",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, items: { type: "array" } },
+                    },
+                  },
                 ],
               },
             });
@@ -1084,7 +1243,10 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             return Response.json({
               jsonrpc: "2.0",
               id,
-              result: { content: [{ type: "text", text: "README.md\n" }] },
+              result: {
+                structuredContent: { success: true, output: { files: ["README.md"] }, error: null },
+                content: [{ type: "text", text: "README.md\n" }],
+              },
             });
           }
           if (name === "run_shell") {
@@ -1092,14 +1254,19 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
               jsonrpc: "2.0",
               id,
               result: {
-                content: [
-                  {
-                    type: "text",
-                    text:
-                      "pending\nstdout:\nrunning\n" +
-                      'next: observe_jobs items=[{"after_observation_token":"tok_r1","job_id":"wc_job_race_1"}] wait_secs=55\n',
+                structuredContent: {
+                  success: true,
+                  output: {
+                    promoted_to_job: true,
+                    job_id: "wc_job_race_1",
+                    lifecycle: "running",
+                    terminal: false,
+                    server_recovery_state: "none",
+                    current_admission_seq: 2,
                   },
-                ],
+                  error: null,
+                },
+                content: [{ type: "text", text: "pending\nstdout:\nrunning\n" }],
               },
             });
           }
@@ -1108,7 +1275,22 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
             return Response.json({
               jsonrpc: "2.0",
               id,
-              result: { content: [{ type: "text", text: "stop_effect: requested\n" }] },
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    job_id: "wc_job_race_1",
+                    project: BINDING_A.remoteProject,
+                    status_before: "running",
+                    status_after: "stop_requested",
+                    terminal: false,
+                    server_recovery_state: "none",
+                    stop_effect: "requested",
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "stop_effect: requested\n" }],
+              },
             });
           }
           if (name === "observe_jobs") {
@@ -1120,12 +1302,26 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
                 jsonrpc: "2.0",
                 id,
                 result: {
-                  content: [
-                    {
-                      type: "text",
-                      text: "pending\nstdout:\nstill running\njob_id: wc_job_race_1\ncommand_execution_state: running\n",
+                  structuredContent: {
+                    success: true,
+                    output: {
+                      items: [
+                        {
+                          index: 0,
+                          job_id: "wc_job_race_1",
+                          success: true,
+                          output: {
+                            job_id: "wc_job_race_1",
+                            lifecycle: "running",
+                            terminal: false,
+                            server_recovery_state: "none",
+                          },
+                        },
+                      ],
                     },
-                  ],
+                    error: null,
+                  },
+                  content: [{ type: "text", text: "pending" }],
                 },
               });
             }
@@ -1133,14 +1329,26 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
               jsonrpc: "2.0",
               id,
               result: {
-                content: [
-                  {
-                    type: "text",
-                    text: stopRequested
-                      ? "stopped; exit_code: -1\njob_id: wc_job_race_1\nobservation_token: tok_r2\ncommand_execution_state: stopped\nerror: job stopped by request\n"
-                      : "pending\njob_id: wc_job_race_1\ncommand_execution_state: running\n",
+                structuredContent: {
+                  success: true,
+                  output: {
+                    items: [
+                      {
+                        index: 0,
+                        job_id: "wc_job_race_1",
+                        success: true,
+                        output: {
+                          job_id: "wc_job_race_1",
+                          lifecycle: stopRequested ? "stopped" : "running",
+                          terminal: stopRequested,
+                          server_recovery_state: "none",
+                        },
+                      },
+                    ],
                   },
-                ],
+                  error: null,
+                },
+                content: [{ type: "text", text: stopRequested ? "stopped" : "pending" }],
               },
             });
           }

@@ -100,14 +100,17 @@ it("round trips edited source and uint64 revisions, rejecting invented and forei
     policy.args("write_project_file", { content: "__WS_00000000-0000-0000-0000-000000000000__" }),
   ).toThrow();
   expect(() => policy.args("run_shell", { command: masked })).toThrow();
-  const revision = parseWorkspaceJson('{"read_revision":18446744073709551615}');
-  expect(revision).toEqual({ read_revision: "18446744073709551615" });
+  const revision = parseWorkspaceJson('{"read_revision":9007199254740991}');
+  expect(revision).toEqual({ read_revision: 9007199254740991 });
   expect(JSON.stringify(policy.args("edit_project_files", revision))).toContain(
-    '"read_revision":18446744073709551615',
+    '"read_revision":9007199254740991',
   );
-  expect(() =>
-    policy.args("edit_project_files", { read_revision: "18446744073709551616" }),
-  ).toThrow();
+  expect(policy.args("edit_project_files", { read_revision: "9007199254740991" })).toMatchObject({
+    read_revision: 9007199254740991,
+  });
+  for (const badRevision of ["9007199254740992", "-1", "01", "18446744073709551616"]) {
+    expect(() => policy.args("edit_project_files", { read_revision: badRevision })).toThrow();
+  }
 });
 it("fails startup on network loss and upstream rejection", async () => {
   await expect(
@@ -143,16 +146,24 @@ it("releases the response body when a read-only runner is unavailable", async ()
         );
       }
       const result =
-        request.method === "tools/list"
+        request.method === "initialize"
           ? {
-              tools: [
-                {
-                  name: "get_git_status",
-                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
-                },
-              ],
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                tools: {},
+                experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+              },
             }
-          : {};
+          : request.method === "tools/list"
+            ? {
+                tools: [
+                  {
+                    name: "get_git_status",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                ],
+              }
+            : {};
       return Response.json({ jsonrpc: "2.0", id: request.id, result });
     },
   );
@@ -172,7 +183,7 @@ it("uses direct CLI headers, restricts discovery and prevents concurrent writers
   const proxy = await connectWorkspace(binding, "test", async (url, init) => {
     expect(url).toBe(binding.mcpEndpoint);
     expect(init?.headers).toMatchObject({
-      "X-WebCodex-MCP-Surface": "cli",
+      "X-WebCodex-MCP-Surface": "zxcz-v1",
       "X-WebCodex-MCP-Profile": "direct",
       Authorization: "Bearer test",
     });
@@ -180,23 +191,39 @@ it("uses direct CLI headers, restricts discovery and prevents concurrent writers
     forwarded.push(body);
     const request = JSON.parse(body) as { id: number; method: string };
     const result =
-      request.method === "tools/list"
+      request.method === "initialize"
         ? {
-            tools: ["get_git_status", "read_files", "list_projects"].map((name) => ({
-              name,
-              inputSchema: {
-                type: "object",
-                properties: { project: { type: "string" } },
-                required: ["project"],
-              },
-            })),
+            protocolVersion: "2025-03-26",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 10 } },
+            },
           }
-        : { content: [{ type: "text", text: "ok" }] };
+        : request.method === "tools/list"
+          ? {
+              tools: [
+                "get_git_status",
+                "read_files",
+                "list_projects",
+                "list_jobs",
+                "fence_execution_requests",
+              ].map((name) => ({
+                name,
+                inputSchema: {
+                  type: "object",
+                  properties: { project: { type: "string" } },
+                  required: ["project"],
+                },
+              })),
+            }
+          : { content: [{ type: "text", text: "ok" }] };
     return Response.json({ id: request.id, jsonrpc: "2.0", result });
   });
   expect(forwarded.at(-1)).toContain(binding.remoteProject);
   const listed = JSON.stringify(await proxy.handle({ method: "tools/list" }));
   expect(listed).not.toContain("list_projects");
+  expect(listed).not.toContain("list_jobs");
+  expect(listed).not.toContain("fence_execution_requests");
   expect(listed).not.toContain('"project"');
   const count = forwarded.length;
   await expect(
@@ -281,21 +308,34 @@ it("parses SSE events per-event matching id across progress, empty events, split
         return makeSseResponse([
           ": keepalive\r\n\r\n",
           "event: ping\r\n\r\n",
-          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"protocolVersion":"2025-03-26"}}\r\n\r\n`,
+          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"experimental":{"zxcz":{"surface":"zxcz-v1","current_admission_seq":5}}}}}\r\n\r\n`,
         ]);
       }
       if (req.method === "tools/list") {
         return makeSseResponse([
           `data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\r`,
           `\n\r\ndata: {"jsonrpc":"2.0","id":9999,"result":{"wrong":true}}\n\n`,
-          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"tools":[{"name":"get_git_status","inputSchema":{"type":"object","properties":{"project":{"type":"string"}},"required":["project"]}},{"name":"run_shell","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"command":{"type":"string"}},"required":["project","command"]}}]}}\n\n`,
+          `data: {"jsonrpc":"2.0","id":${req.id},"result":{"tools":[{"name":"get_git_status","inputSchema":{"type":"object","properties":{"project":{"type":"string"}},"required":["project"]}},{"name":"run_shell","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"command":{"type":"string"}},"required":["project","command"]}},{"name":"list_jobs","inputSchema":{"type":"object","properties":{"project":{"type":"string"}},"required":["project"]}},{"name":"fence_execution_requests","inputSchema":{"type":"object","properties":{"project":{"type":"string"},"items":{"type":"array"}},"required":["project","items"]}}]}}\n\n`,
         ]);
       }
       // Split a single JSON payload and CRLF separator across chunks, preceded by progress and empty data.
       const body = JSON.stringify({
         jsonrpc: "2.0",
         id: req.id,
-        result: { content: [{ type: "text", text: "done" }] },
+        result: {
+          structuredContent: {
+            success: true,
+            output: {
+              execution_state: "completed",
+              lifecycle: "completed",
+              terminal: true,
+              server_recovery_state: "none",
+              cwd: "/home/secret-runner/repo",
+            },
+            error: null,
+          },
+          content: [{ type: "text", text: "done" }],
+        },
       });
       return makeSseResponse([
         "data:\n\n",
@@ -341,6 +381,19 @@ it("keeps metadata, schemas, and non-source outputs irreversible while allowing 
       method: string;
       params?: { name?: string };
     };
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
+      });
+    }
     if (req.method === "tools/list") {
       return Response.json({
         jsonrpc: "2.0",
@@ -387,6 +440,22 @@ it("keeps metadata, schemas, and non-source outputs irreversible while allowing 
                 required: ["project"],
               },
             },
+            {
+              name: "list_jobs",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" } },
+                required: ["project"],
+              },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, items: { type: "array" } },
+                required: ["project"],
+              },
+            },
           ],
         },
       });
@@ -396,8 +465,11 @@ it("keeps metadata, schemas, and non-source outputs irreversible while allowing 
         jsonrpc: "2.0",
         id: req.id,
         result: {
-          host: "secret-box.local",
-          diagnostics: { message: "/Users/bob/log" },
+          structuredContent: {
+            success: true,
+            output: { cwd: "/Users/bob/secret-cwd", items: [] },
+            error: null,
+          },
           content: [
             {
               type: "text",
@@ -412,6 +484,17 @@ it("keeps metadata, schemas, and non-source outputs irreversible while allowing 
         jsonrpc: "2.0",
         id: req.id,
         result: {
+          structuredContent: {
+            success: true,
+            output: {
+              execution_state: "completed",
+              lifecycle: "completed",
+              terminal: true,
+              server_recovery_state: "none",
+              cwd: "/Users/charlie/private",
+            },
+            error: null,
+          },
           content: [{ type: "text", text: "HOME=/Users/charlie ip=10.20.30.40" }],
         },
       });
@@ -437,22 +520,22 @@ it("keeps metadata, schemas, and non-source outputs irreversible while allowing 
   );
   expect(shellRes).not.toMatch(/charlie|10\.20\.30\.40|__WS_/);
 
-  // Source read allows ordinary __WS_URL and [redacted-token], keeps metadata irreversible, and masks source reversibly.
+  // Source read strips structuredContent and extra metadata fields, allows ordinary __WS_URL and [redacted-token], and masks source reversibly.
   const readRes = (await proxy.handle({
     method: "tools/call",
     params: { name: "read_files", arguments: { paths: ["app.ts"] } },
-  })) as { host: string; content: Array<{ text: string }> };
-  expect(readRes).toMatchObject({ diagnostics: { message: "⟦redacted⟧" } });
-  expect(readRes.host).toBe("⟦redacted⟧");
+  })) as { content: Array<{ text: string }>; structuredContent?: unknown };
+  expect(Object.hasOwn(readRes, "structuredContent")).toBe(false);
+  expect(JSON.stringify(readRes)).not.toContain("secret-cwd");
   expect(readRes.content[0]!.text).toContain("const __WS_URL = '[redacted-token]';");
   expect(readRes.content[0]!.text).not.toContain("/Users/bob/src");
   expect(readRes.content[0]!.text).toMatch(/__WS_[0-9a-f]{36}__/);
 
-  // Trying to write the irreversible metadata marker into edit_project_files is rejected.
+  // Trying to write the irreversible redaction marker into edit_project_files is rejected.
   await expect(
     proxy.handle({
       method: "tools/call",
-      params: { name: "edit_project_files", arguments: { content: readRes.host } },
+      params: { name: "edit_project_files", arguments: { content: "⟦redacted⟧" } },
     }),
   ).rejects.toThrow();
 
@@ -527,7 +610,7 @@ it("enforces strict identifier, path, patch, and selector validation", () => {
   ).toMatchObject({ project: binding.remoteProject });
 });
 
-it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => {
+it("probes search_project_texts under zxcz-v1 direct surface", async () => {
   const calls: string[] = [];
   const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
@@ -540,7 +623,13 @@ it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => 
         JSON.stringify({
           jsonrpc: "2.0",
           id: body.id,
-          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+            },
+          },
         }),
         { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s1" } },
       );
@@ -576,8 +665,12 @@ it("probes search_project_texts under webcodex v0.5.1 cli surface", async () => 
                 inputSchema: { type: "object", properties: { project: { type: "string" } } },
               },
               {
-                name: "call_runtime_tool",
-                inputSchema: { type: "object", properties: { tool: { type: "string" } } },
+                name: "list_jobs",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "fence_execution_requests",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
               },
             ],
           },
@@ -656,7 +749,13 @@ it("exposes session-scoped observe_jobs and stop_job for owned jobs only", async
         {
           jsonrpc: "2.0",
           id: req.id,
-          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+            },
+          },
         },
         { headers: { "mcp-session-id": "s-jobs" } },
       );
@@ -703,6 +802,20 @@ it("exposes session-scoped observe_jobs and stop_job for owned jobs only", async
                 required: ["project", "job_id"],
               },
             },
+            {
+              name: "list_jobs",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, status: { type: "string" } },
+              },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" }, items: { type: "array" } },
+              },
+            },
           ],
         },
       });
@@ -716,12 +829,48 @@ it("exposes session-scoped observe_jobs and stop_job for owned jobs only", async
         jsonrpc: "2.0",
         id: req.id,
         result: {
-          content: [
-            {
-              type: "text",
-              text: 'pending\nnext: observe_jobs items=[{"job_id":"wc_job_owned1"}] wait_secs=5',
+          structuredContent: {
+            success: true,
+            output: {
+              promoted_to_job: true,
+              job_id: "wc_job_owned1",
+              lifecycle: "running",
+              terminal: false,
+              server_recovery_state: "none",
+              current_admission_seq: 2,
             },
-          ],
+            error: null,
+          },
+          content: [{ type: "text", text: "pending" }],
+          isError: false,
+        },
+      });
+    }
+    if (req.params?.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: {
+              items: [
+                {
+                  index: 0,
+                  job_id: "wc_job_owned1",
+                  success: true,
+                  output: {
+                    job_id: "wc_job_owned1",
+                    lifecycle: "running",
+                    terminal: false,
+                    server_recovery_state: "none",
+                  },
+                },
+              ],
+            },
+            error: null,
+          },
+          content: [{ type: "text", text: "running" }],
           isError: false,
         },
       });
@@ -730,12 +879,19 @@ it("exposes session-scoped observe_jobs and stop_job for owned jobs only", async
       jsonrpc: "2.0",
       id: req.id,
       result: {
-        content: [
-          {
-            type: "text",
-            text: "stopped; exit_code: -1\njob_id: wc_job_owned1\ncommand_execution_state: completed",
+        structuredContent: {
+          success: true,
+          output: {
+            job_id: "wc_job_owned1",
+            project: binding.remoteProject,
+            status_before: "running",
+            status_after: "stopped",
+            terminal: true,
+            server_recovery_state: "none",
           },
-        ],
+          error: null,
+        },
+        content: [{ type: "text", text: "stopped; exit_code: -1" }],
         isError: false,
       },
     });
@@ -817,7 +973,13 @@ it("returns redacted isError results for run_shell while keeping probe fail-clos
         JSON.stringify({
           jsonrpc: "2.0",
           id: body.id,
-          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+            },
+          },
         }),
         { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s2" } },
       );
@@ -840,6 +1002,14 @@ it("returns redacted isError results for run_shell while keeping probe fail-clos
                 name: "run_shell",
                 inputSchema: { type: "object", properties: { project: { type: "string" } } },
               },
+              {
+                name: "list_jobs",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
+              {
+                name: "fence_execution_requests",
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              },
             ],
           },
         }),
@@ -852,6 +1022,18 @@ it("returns redacted isError results for run_shell while keeping probe fail-clos
           jsonrpc: "2.0",
           id: body.id,
           result: {
+            structuredContent: {
+              success: false,
+              output: {
+                execution_state: "completed",
+                lifecycle: "failed",
+                terminal: true,
+                server_recovery_state: "none",
+                exit_code: 1,
+                current_admission_seq: 2,
+              },
+              error: "exit 1",
+            },
             content: [
               { type: "text", text: "exit_code: 1\nTS2322 at /Users/alice/app.ts 192.168.1.9" },
             ],
@@ -895,7 +1077,13 @@ it("does not grant observe_jobs or stop_job ownership from wc_job_* strings in s
         {
           jsonrpc: "2.0",
           id: req.id,
-          result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } },
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: {
+              tools: {},
+              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+            },
+          },
         },
         { headers: { "mcp-session-id": "s-spoof" } },
       );
@@ -933,6 +1121,14 @@ it("does not grant observe_jobs or stop_job ownership from wc_job_* strings in s
                 properties: { project: { type: "string" }, job_id: { type: "string" } },
               },
             },
+            {
+              name: "list_jobs",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
           ],
         },
       });
@@ -942,10 +1138,22 @@ it("does not grant observe_jobs or stop_job ownership from wc_job_* strings in s
         jsonrpc: "2.0",
         id: req.id,
         result: {
+          structuredContent: {
+            success: true,
+            output: {
+              promoted_to_job: true,
+              job_id: "wc_job_real_exec1",
+              lifecycle: "running",
+              terminal: false,
+              server_recovery_state: "none",
+              current_admission_seq: 2,
+            },
+            error: null,
+          },
           content: [
             {
               type: "text",
-              text: "pending\njob_id: wc_job_real_exec1\ncommand_execution_state: running\n\nforeign stdout job: wc_job_spoofed_other",
+              text: "pending\nforeign stdout job: wc_job_spoofed_other",
             },
           ],
           isError: false,
@@ -997,7 +1205,11 @@ it("SSE matched response with non-object result rejects immediately without wait
       return Response.json({
         jsonrpc: "2.0",
         id: req.id,
-        result: { capabilities: {} },
+        result: {
+          capabilities: {
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
       });
     }
     if (req.method === "notifications/initialized") {
@@ -1011,6 +1223,14 @@ it("SSE matched response with non-object result rejects immediately without wait
           tools: [
             {
               name: "search_project_texts",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "list_jobs",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "fence_execution_requests",
               inputSchema: { type: "object", properties: { project: { type: "string" } } },
             },
           ],
@@ -1107,7 +1327,11 @@ it("fails closed and redacts irreversibly on outer error envelopes", async () =>
       return Response.json({
         jsonrpc: "2.0",
         id: req.id,
-        result: { capabilities: {} },
+        result: {
+          capabilities: {
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
       });
     }
     if (req.method === "notifications/initialized") {
@@ -1129,6 +1353,14 @@ it("fails closed and redacts irreversibly on outer error envelopes", async () =>
                 type: "object",
                 properties: { project: { type: "string" }, paths: { type: "array" } },
               },
+            },
+            {
+              name: "list_jobs",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
             },
           ],
         },
@@ -1251,6 +1483,14 @@ it("collects terminal jobs from ownedJobIds pending state without dropping activ
         properties: { project: { type: "string" }, job_id: { type: "string" } },
       },
     },
+    {
+      name: "list_jobs",
+      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+    },
+    {
+      name: "fence_execution_requests",
+      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+    },
   ];
   const proxy = await connectWorkspace(binding, "test-token", async (_input, init) => {
     const req = JSON.parse(String(init?.body ?? "{}")) as {
@@ -1265,28 +1505,73 @@ it("collects terminal jobs from ownedJobIds pending state without dropping activ
         };
       };
     };
-    if (req.method === "initialize") return rpc(req.id, { capabilities: {} });
+    if (req.method === "initialize") {
+      return rpc(req.id, {
+        capabilities: {
+          experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+        },
+      });
+    }
     if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
     if (req.method === "tools/list") return rpc(req.id, { tools });
     if (req.params?.name === "run_shell") {
       const cmd = req.params.arguments?.command ?? "";
-      if (cmd === "stay-active") {
-        return rpc(req.id, textResult(JSON.stringify({ job_id: activeId, status: "running" })));
-      }
-      const id = `wc_job_done_${++jobSeq}`;
-      const status = cmd === "start-then-finish" ? "running" : "completed";
-      return rpc(req.id, textResult(JSON.stringify({ job_id: id, status })));
+      const id = cmd === "stay-active" ? activeId : `wc_job_done_${++jobSeq}`;
+      const isRunning = cmd === "stay-active" || cmd === "start-then-finish";
+      return rpc(req.id, {
+        structuredContent: {
+          success: true,
+          output: {
+            promoted_to_job: isRunning,
+            job_id: id,
+            lifecycle: isRunning ? "running" : "completed",
+            terminal: !isRunning,
+            server_recovery_state: "none",
+            current_admission_seq: jobSeq + 2,
+          },
+          error: null,
+        },
+        content: [{ type: "text", text: isRunning ? "running" : "completed" }],
+      });
     }
     if (req.params?.name === "observe_jobs") {
-      const jobs = (req.params.arguments?.items ?? []).map((item) => ({
-        job_id: item.job_id,
-        status: item.job_id === activeId && !stopped.has(activeId) ? "running" : "completed",
-      }));
-      return rpc(req.id, textResult(JSON.stringify({ jobs })));
+      const items = (req.params.arguments?.items ?? []).map((item, index) => {
+        const running = item.job_id === activeId && !stopped.has(activeId);
+        return {
+          index,
+          job_id: item.job_id,
+          success: true,
+          output: {
+            job_id: item.job_id,
+            lifecycle: running ? "running" : "completed",
+            terminal: !running,
+            server_recovery_state: "none",
+          },
+        };
+      });
+      return rpc(req.id, {
+        structuredContent: { success: true, output: { items }, error: null },
+        content: [{ type: "text", text: "ok" }],
+      });
     }
     if (req.params?.name === "stop_job") {
-      if (req.params.arguments?.job_id) stopped.add(req.params.arguments.job_id);
-      return rpc(req.id, textResult("stop_effect: requested"));
+      const id = req.params.arguments?.job_id ?? "";
+      if (id) stopped.add(id);
+      return rpc(req.id, {
+        structuredContent: {
+          success: true,
+          output: {
+            job_id: id,
+            project: binding.remoteProject,
+            status_before: "running",
+            status_after: "stopped",
+            terminal: true,
+            server_recovery_state: "none",
+          },
+          error: null,
+        },
+        content: [{ type: "text", text: "stopped" }],
+      });
     }
     return rpc(req.id, textResult("ok"));
   });
@@ -1373,7 +1658,11 @@ effectIt.effect(
               return Response.json({
                 jsonrpc: "2.0",
                 id: req.id,
-                result: { capabilities: {} },
+                result: {
+                  capabilities: {
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
               });
             }
             if (req.method === "notifications/initialized") {
@@ -1401,6 +1690,22 @@ effectIt.effect(
                           project: { type: "string" },
                           tag: { type: "string" },
                         },
+                        required: ["project"],
+                      },
+                    },
+                    {
+                      name: "list_jobs",
+                      inputSchema: {
+                        type: "object",
+                        properties: { project: { type: "string" } },
+                        required: ["project"],
+                      },
+                    },
+                    {
+                      name: "fence_execution_requests",
+                      inputSchema: {
+                        type: "object",
+                        properties: { project: { type: "string" } },
                         required: ["project"],
                       },
                     },
@@ -1609,4 +1914,196 @@ it("supports Write-Lease Handoff from top-level parent to one direct same-projec
   expect(routes.getWriterLockHolder(child2)).toBe(child2);
   releaseChildAfterParent();
   expect(routes.getWriterLockHolder(child2)).toBeNull();
+});
+
+it("allows any strict IPv4 loopback port for MCP endpoints and rejects non-loopback or decorated URLs", () => {
+  expect(normalizedBinding({ ...binding, mcpEndpoint: "http://127.0.0.1:18481/mcp" })).toEqual({
+    ...binding,
+    mcpEndpoint: "http://127.0.0.1:18481/mcp",
+  });
+  expect(
+    normalizedBinding({ ...binding, mcpEndpoint: "http://127.0.0.1:65535/mcp" }),
+  ).toBeDefined();
+  for (const bad of [
+    "http://localhost:18481/mcp",
+    "http://[::1]:18481/mcp",
+    "http://10.0.0.1:18481/mcp",
+    "https://127.0.0.1:18481/mcp",
+    "http://127.0.0.1:0/mcp",
+    "http://127.0.0.1:65536/mcp",
+    "http://127.0.0.1:18481/mcp?x=1",
+    "http://127.0.0.1:18481/mcp#frag",
+    "http://127.0.0.1:18481/mcp/sub",
+  ]) {
+    expect(normalizedBinding({ ...binding, mcpEndpoint: bad }), bad).toBeUndefined();
+  }
+});
+
+it("fails closed when zxcz-v1 capabilities or project-scoped hub control tools are missing", async () => {
+  const makeServer =
+    (
+      capabilities: Record<string, unknown>,
+      tools: ReadonlyArray<{ name: string; inputSchema: Record<string, unknown> }>,
+    ): typeof fetch =>
+    async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+      if (req.method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { capabilities } });
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (req.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools } });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    };
+  const validCaps = {
+    tools: {},
+    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 42 } },
+  };
+  const withProject = (name: string) => ({
+    name,
+    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+  });
+  const withoutProject = (name: string) => ({
+    name,
+    inputSchema: { type: "object", properties: {} },
+  });
+  const fullTools = [
+    withProject("list_project_files"),
+    withProject("list_jobs"),
+    withProject("fence_execution_requests"),
+  ];
+
+  // Missing or malformed experimental.zxcz capability fails closed.
+  for (const badCaps of [
+    { tools: {} },
+    { tools: {}, experimental: { zxcz: { surface: "cli", current_admission_seq: 1 } } },
+    { tools: {}, experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: -1 } } },
+    { tools: {}, experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: "1" } } },
+  ]) {
+    await expect(
+      connectWorkspace(binding, "tok", makeServer(badCaps, fullTools)),
+    ).rejects.toThrow();
+  }
+
+  // Write bindings fail closed if list_jobs or fence_execution_requests is missing or omits `project`.
+  for (const badTools of [
+    [withProject("list_project_files"), withProject("list_jobs")],
+    [withProject("list_project_files"), withProject("fence_execution_requests")],
+    [
+      withProject("list_project_files"),
+      withoutProject("list_jobs"),
+      withProject("fence_execution_requests"),
+    ],
+    [
+      withProject("list_project_files"),
+      withProject("list_jobs"),
+      withoutProject("fence_execution_requests"),
+    ],
+  ]) {
+    await expect(
+      connectWorkspace(binding, "tok", makeServer(validCaps, badTools)),
+    ).rejects.toThrow();
+  }
+});
+
+it("rejects model-supplied client_request_id/sent_after_seq and injects hub-minted fencing metadata on execute", async () => {
+  const policy = workspacePolicy(binding);
+  for (const tool of ["run_shell", "run_process"] as const) {
+    expect(() => policy.args(tool, { command: "echo hi", client_request_id: "spoofed" })).toThrow();
+    expect(() => policy.args(tool, { command: "echo hi", sent_after_seq: 99 })).toThrow();
+  }
+
+  const outboundArgs: Array<Record<string, unknown>> = [];
+  const proxy = await connectWorkspace(binding, "tok", async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 42 } },
+          },
+        },
+      });
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: ["list_project_files", "run_shell", "list_jobs", "fence_execution_requests"].map(
+            (name) => ({
+              name,
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            }),
+          ),
+        },
+      });
+    }
+    if (req.params?.name === "run_shell") {
+      outboundArgs.push(req.params.arguments ?? {});
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: {
+              execution_state: "completed",
+              lifecycle: "completed",
+              terminal: true,
+              server_recovery_state: "none",
+              exit_code: 0,
+              current_admission_seq: 43,
+            },
+            error: null,
+          },
+          content: [{ type: "text", text: "ok" }],
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: "ok" }] },
+    });
+  });
+  try {
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo 1" } },
+    });
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "echo 2" } },
+    });
+    expect(outboundArgs).toHaveLength(2);
+    expect(outboundArgs[0]).toMatchObject({
+      project: binding.remoteProject,
+      command: "echo 1",
+      sent_after_seq: 42,
+      client_request_id: expect.stringMatching(/^zxcz_exec_[0-9a-f-]{36}$/),
+    });
+    expect(outboundArgs[1]).toMatchObject({
+      project: binding.remoteProject,
+      command: "echo 2",
+      sent_after_seq: 43,
+      client_request_id: expect.stringMatching(/^zxcz_exec_[0-9a-f-]{36}$/),
+    });
+    expect(outboundArgs[0]!.client_request_id).not.toBe(outboundArgs[1]!.client_request_id);
+  } finally {
+    proxy.close();
+  }
 });
