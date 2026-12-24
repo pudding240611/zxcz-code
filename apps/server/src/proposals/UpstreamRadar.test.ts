@@ -289,3 +289,68 @@ it.effect("pages merged histories once and catches up when the upstream advances
     assert.isEmpty((yield* radar.scan(page)).candidates);
   }).pipe(Effect.provide(makeTestLayer())),
 );
+
+it.effect(
+  "scores security dep bumps and core protocol paths while skipping out-of-scope paths",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const radar = yield* UpstreamRadar.UpstreamRadar;
+      const { upstreamWork, localRepo, fs, path } = yield* setupRepos();
+      yield* sql`UPDATE projection_projects SET workspace_root = ${localRepo} WHERE project_id = ${projectId}`;
+
+      const commitFile = Effect.fnUntraced(function* (relPath: string, message: string) {
+        const fullPath = path.join(upstreamWork, relPath);
+        yield* fs.makeDirectory(path.dirname(fullPath), { recursive: true });
+        yield* fs.writeFileString(fullPath, `${message}\n`);
+        yield* git(upstreamWork, ["add", relPath]);
+        yield* git(upstreamWork, ["commit", "-q", "-m", message]);
+      });
+
+      yield* commitFile("package.json", "chore(deps): bump Node to 26.15.1 for its security fixes");
+      yield* commitFile(
+        "packages/provider-acp/src/server/adapter.ts",
+        "fix(provider-acp): keep command output when raw output is empty",
+      );
+      yield* commitFile(
+        "packages/effect-acp/src/client.ts",
+        "fix(effect-acp): settle termination failure on interrupt",
+      );
+      yield* commitFile(
+        "packages/provider-cursor/src/server/adapter.ts",
+        "fix(cursor): handle sandbox command refusal",
+      );
+      yield* commitFile(
+        "apps/web/src/components/files/office/worker-rpc.ts",
+        "fix(web): preserve Word equations in preview",
+      );
+      yield* git(upstreamWork, ["push", "-q", "origin", "main"]);
+
+      const preview = yield* radar.scan({ projectId, fetch: true, dryRun: true });
+      const bySubject = (needle: string) =>
+        preview.candidates.find((candidate) => candidate.subject.includes(needle));
+
+      const nodeSecurity = bySubject("bump Node to 26.15.1");
+      assert.equal(nodeSecurity?.category, "security");
+      assert.isAtLeast(nodeSecurity?.score ?? 0, 70);
+      assert.isNull(nodeSecurity?.outcome);
+
+      const providerAcp = bySubject("provider-acp");
+      assert.equal(providerAcp?.category, "bugfix");
+      assert.equal(providerAcp?.score, 85);
+      assert.isNull(providerAcp?.outcome);
+
+      const effectAcp = bySubject("effect-acp");
+      assert.equal(effectAcp?.category, "bugfix");
+      assert.equal(effectAcp?.score, 85);
+      assert.isNull(effectAcp?.outcome);
+
+      const cursorFix = bySubject("cursor");
+      assert.equal(cursorFix?.score, 0);
+      assert.equal(cursorFix?.outcome, "skipped");
+
+      const officeFix = bySubject("Word equations");
+      assert.equal(officeFix?.score, 0);
+      assert.equal(officeFix?.outcome, "skipped");
+    }).pipe(Effect.provide(makeTestLayer())),
+);

@@ -94,9 +94,11 @@ const PERF_PATTERN =
 const BUGFIX_PATTERN =
   /\b(?:fix|bug|race|crash|leak|stale|hang|deadlock|regression|retry|reconnect|prevent|guard|cleanup|drain)\b/iu;
 const CORE_RUNTIME_PATH =
-  /^(?:apps\/server\/src|packages\/client-runtime\/src|packages\/shared\/src|packages\/contracts\/src)\//u;
+  /^(?:apps\/server\/src|packages\/(?:client-runtime|shared|contracts|provider-core|provider-acp|effect-acp|effect-codex-app-server)\/src)\//u;
 const HIGH_VALUE_PATH =
-  /(?:orchestration|Sqlite|ws\.ts|auth\/|usage\/|workflows\/|projection|memory\/|proposals\/)/iu;
+  /(?:orchestration|Adapters\/|provider-acp\/|effect-acp\/|effect-codex-app-server\/|provider\/acp\/|Remote(?:Binding|Policy|GitAdapter|JobBridge|ProcessSandbox)|Sqlite|ws\.ts|auth\/|usage\/|workflows\/|projection|memory\/|proposals\/)/iu;
+const OUT_OF_SCOPE_FORK_PATH =
+  /^(?:packages\/provider-(?:cursor|fx|grok|kiro|muse|opencode|pi|acp-registry)\/|packages\/source-control-(?:azure-devops|bitbucket|cursor-origin|forgejo|gitcafe|gitlab|tanstack-source)\/|apps\/web\/src\/components\/files\/(?:office\/|epub\/|OfficeViewer|EpubViewer))/u;
 const TEST_FILE_PATH = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 
 const decodeListSources = Schema.decodeUnknownEffect(UpstreamRadarListSourcesInput);
@@ -228,11 +230,17 @@ const evaluateCommit = (
   if (paths.length === 0 || paths.length > MAX_FILES_CHANGED) {
     return { category, score: 0 };
   }
-  if (RELEASE_NOISE_SUBJECT.test(subject)) {
+  if (RELEASE_NOISE_SUBJECT.test(subject) && category !== "security") {
     return { category, score: 0 };
   }
   const meaningfulPaths = paths.filter((path) => !LOCKFILE_OR_DOC_NOISE.test(path));
   if (meaningfulPaths.length === 0) {
+    return { category, score: 0 };
+  }
+  if (
+    category !== "security" &&
+    meaningfulPaths.every((path) => OUT_OF_SCOPE_FORK_PATH.test(path))
+  ) {
     return { category, score: 0 };
   }
   const marketingOnly = meaningfulPaths.every((path) => MARKETING_OR_ASSET_PATH.test(path));
