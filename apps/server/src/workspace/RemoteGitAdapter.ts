@@ -30,6 +30,10 @@ import {
   type RemoteBinding,
 } from "./RemoteBinding.ts";
 import {
+  isSessionExpiredControlError,
+  isTransientControlTransportError,
+} from "./RemoteJobBridge.ts";
+import {
   createMcpHttpClient,
   extractZxczStructuredContent,
   isSafeRelativePath,
@@ -59,6 +63,7 @@ interface RemoteGitTransportOptions {
   readonly transport?: typeof fetch | undefined;
   readonly capturedServices?: CapturedRemoteServices | undefined;
   readonly commitParentPolicy?: RemoteCommitParentPolicy | undefined;
+  readonly enableSessionPool?: boolean | undefined;
 }
 
 interface ParsedLogCommit {
@@ -265,7 +270,11 @@ export function parseReadGitLogOutput(text: string): ParsedLogOutput {
 
 export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, unknown>>): {
   readonly branch: string | null;
+  readonly headCommit: string | null;
+  readonly clean: boolean;
   readonly nonGitProject: boolean;
+  readonly filesTruncated: boolean;
+  readonly hasLineStats: boolean;
   readonly files: ReadonlyArray<{
     readonly path: string;
     readonly insertions: number;
@@ -282,7 +291,17 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     throw new Error("Remote workspace changes query returned an error.");
   }
   if (record.non_git_project === true || summaryObj?.non_git_project === true) {
-    return { branch: null, nonGitProject: true, files: [], insertions: 0, deletions: 0 };
+    return {
+      branch: null,
+      headCommit: null,
+      clean: true,
+      nonGitProject: true,
+      filesTruncated: false,
+      hasLineStats: true,
+      files: [],
+      insertions: 0,
+      deletions: 0,
+    };
   }
   const rawFiles = Array.isArray(record.files) ? record.files : undefined;
   if (!rawFiles) {
@@ -290,6 +309,7 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
   }
   let totalInsertions = 0;
   let totalDeletions = 0;
+  let hasLineStats = true;
   const files: Array<{
     readonly path: string;
     readonly insertions: number;
@@ -299,14 +319,21 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     const file = asJsonRecord(rawFile);
     const filePath = typeof file?.path === "string" ? file.path : "";
     if (!filePath || !isSafeRelativePath(filePath)) continue;
-    const insertions =
+    const rawIns =
       typeof file?.additions === "number" && Number.isFinite(file.additions)
         ? file.additions
         : typeof file?.insertions === "number" && Number.isFinite(file.insertions)
           ? file.insertions
-          : 0;
-    const deletions =
-      typeof file?.deletions === "number" && Number.isFinite(file.deletions) ? file.deletions : 0;
+          : undefined;
+    const rawDel =
+      typeof file?.deletions === "number" && Number.isFinite(file.deletions)
+        ? file.deletions
+        : undefined;
+    if (rawIns === undefined || rawDel === undefined) {
+      hasLineStats = false;
+    }
+    const insertions = rawIns ?? 0;
+    const deletions = rawDel ?? 0;
     totalInsertions += insertions;
     totalDeletions += deletions;
     files.push({ path: filePath, insertions, deletions });
@@ -317,9 +344,16 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
       : typeof summaryObj?.branch === "string"
         ? summaryObj.branch
         : null;
+  const headObj = asJsonRecord(record.head) ?? asJsonRecord(summaryObj?.head);
+  const headRaw = typeof headObj?.commit === "string" ? headObj.commit.trim().toLowerCase() : "";
+  const headCommit = HEX_COMMIT_PATTERN.test(headRaw) ? headRaw : null;
   return {
     branch: branchRaw === null ? null : stripOptionalNull(branchRaw),
+    headCommit,
+    clean: record.clean === true || summaryObj?.clean === true,
     nonGitProject: false,
+    filesTruncated: record.files_truncated === true || summaryObj?.files_truncated === true,
+    hasLineStats,
     files,
     insertions: totalInsertions,
     deletions: totalDeletions,
@@ -1324,25 +1358,131 @@ interface ReadOnlyRemoteGitClient {
   readonly redactDisplayText: (text: string) => string;
 }
 
-async function withReadOnlyMcpClient<A>(
-  { binding, token }: { readonly binding: RemoteBinding; readonly token: string },
+const READONLY_SESSION_POOL_MAX = 16;
+const READONLY_SESSION_POOL_IDLE_MS = 60_000;
+
+interface PooledReadOnlySession {
+  readonly sendWithSignal: ReturnType<typeof createMcpHttpClient>;
+  readonly rawTools: ReadonlySet<string>;
+  lastUsedAt: number;
+}
+
+interface ReadOnlySessionBucket {
+  readonly pool: Map<string, PooledReadOnlySession>;
+  readonly inFlight: Map<string, Promise<PooledReadOnlySession>>;
+}
+
+const defaultReadOnlySessionBucket: ReadOnlySessionBucket = {
+  pool: new Map(),
+  inFlight: new Map(),
+};
+const readOnlySessionBucketsByTransport = new WeakMap<typeof fetch, ReadOnlySessionBucket>();
+
+function getReadOnlySessionBucket(transport: typeof fetch | undefined): ReadOnlySessionBucket {
+  if (transport === undefined) return defaultReadOnlySessionBucket;
+  let bucket = readOnlySessionBucketsByTransport.get(transport);
+  if (!bucket) {
+    bucket = { pool: new Map(), inFlight: new Map() };
+    readOnlySessionBucketsByTransport.set(transport, bucket);
+  }
+  return bucket;
+}
+
+function isMcpErrorEnvelope(res: Readonly<Record<string, unknown>>): boolean {
+  return (
+    res.isError === true ||
+    res.is_error === true ||
+    res.ok === false ||
+    res.success === false ||
+    (res.error !== undefined && res.error !== null && res.error !== false && res.error !== "")
+  );
+}
+
+function isSessionEvictableError(err: unknown): boolean {
+  return isSessionExpiredControlError(err) || isTransientControlTransportError(err);
+}
+
+function evictOldestReadOnlySession(pool: Map<string, PooledReadOnlySession>) {
+  let oldestKey: string | undefined;
+  let oldestTime = Number.POSITIVE_INFINITY;
+  for (const [entryKey, entry] of pool) {
+    if (entry.lastUsedAt < oldestTime) {
+      oldestTime = entry.lastUsedAt;
+      oldestKey = entryKey;
+    }
+  }
+  if (oldestKey !== undefined) {
+    pool.delete(oldestKey);
+  }
+}
+
+function raceWithAbort<A>(promise: Promise<A>, signal: AbortSignal): Promise<A> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Aborted"));
+  }
+  return new Promise<A>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function initReadOnlyMcpSession(
+  binding: RemoteBinding,
+  token: string,
   transport: typeof fetch | undefined,
-  interrupt: AbortSignal,
-  fn: (client: ReadOnlyRemoteGitClient) => Promise<A>,
-): Promise<A> {
-  const abort = new AbortController();
-  const signal = AbortSignal.any([
-    interrupt,
-    abort.signal,
-    AbortSignal.timeout(READONLY_TIMEOUT_MS),
-  ]);
+  signal: AbortSignal,
+): Promise<PooledReadOnlySession> {
   const sendWithSignal = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     transport,
   });
-  const send = (method: string, params: unknown, notify = false) =>
-    sendWithSignal(method, params, notify, signal);
+  const initRes = await sendWithSignal(
+    "initialize",
+    {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "workspace-git", version: "1" },
+    },
+    false,
+    signal,
+  );
+  if (isMcpErrorEnvelope(initRes) || !parseZxczV1InitCapabilities(initRes)) {
+    throw new Error("Remote runner does not support the zxcz-v1 protocol.");
+  }
+  await sendWithSignal("notifications/initialized", {}, true, signal);
+  const listed = await sendWithSignal("tools/list", {}, false, signal);
+  if (isMcpErrorEnvelope(listed) || !Array.isArray(listed.tools)) {
+    throw new Error("Remote runner failed to list tools.");
+  }
+  const rawTools = new Set<string>();
+  for (const tool of listed.tools) {
+    if (tool && typeof tool === "object" && "name" in tool && typeof tool.name === "string") {
+      rawTools.add(tool.name);
+    }
+  }
+  return {
+    sendWithSignal,
+    rawTools,
+    lastUsedAt: performance.now(),
+  };
+}
+
+function makeReadOnlyGitClient(
+  binding: RemoteBinding,
+  session: PooledReadOnlySession,
+  callSignal: AbortSignal,
+): ReadOnlyRemoteGitClient {
   const policy = workspacePolicy({ ...binding, access: "read-only" });
   const redactDisplayText = (text: string): string => {
     if (text.length === 0) return "";
@@ -1358,90 +1498,185 @@ async function withReadOnlyMcpClient<A>(
     }
   };
 
-  try {
-    const isMcpErrorResult = (res: Readonly<Record<string, unknown>>) =>
-      res.isError === true ||
-      res.is_error === true ||
-      res.ok === false ||
-      res.success === false ||
-      (res.error !== undefined && res.error !== null && res.error !== false && res.error !== "");
-    const initRes = await send("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "workspace-git", version: "1" },
-    });
-    if (isMcpErrorResult(initRes) || !parseZxczV1InitCapabilities(initRes)) {
-      throw new Error("Remote runner does not support the zxcz-v1 protocol.");
+  const callTool = async (tool: string, args: Record<string, unknown>) => {
+    if (!session.rawTools.has(tool)) {
+      throw new Error(`Remote runner does not expose ${tool}.`);
     }
-    await send("notifications/initialized", {}, true);
-    const listed = await send("tools/list", {});
-    if (isMcpErrorResult(listed) || !Array.isArray(listed.tools)) {
-      throw new Error("Remote runner failed to list tools.");
-    }
-    const rawTools = new Set<string>();
-    for (const tool of listed.tools) {
-      if (tool && typeof tool === "object" && "name" in tool && typeof tool.name === "string") {
-        rawTools.add(tool.name);
-      }
-    }
-
-    const callTool = async (tool: string, args: Record<string, unknown>) => {
-      if (!rawTools.has(tool)) {
-        throw new Error(`Remote runner does not expose ${tool}.`);
-      }
-      const res = await send("tools/call", {
+    const res = await session.sendWithSignal(
+      "tools/call",
+      {
         name: tool,
         arguments: { ...args, project: binding.remoteProject },
-      });
-      const sc = extractZxczStructuredContent(res);
-      if (isMcpErrorResult(res) || !sc || !sc.success) {
-        const rawCode =
-          typeof sc?.output.error_kind === "string"
-            ? sc.output.error_kind
-            : typeof sc?.output.reason_code === "string"
-              ? sc.output.reason_code
-              : undefined;
-        const safeCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
-        throw makeUserGitError(
-          safeCode
-            ? `Remote tool '${tool}' failed (${safeCode}).`
-            : `Remote tool '${tool}' returned an error.`,
-        );
-      }
-      return sc.output;
-    };
+      },
+      false,
+      callSignal,
+    );
+    const sc = extractZxczStructuredContent(res);
+    if (isMcpErrorEnvelope(res) || !sc || !sc.success) {
+      const rawCode =
+        typeof sc?.output.error_kind === "string"
+          ? sc.output.error_kind
+          : typeof sc?.output.reason_code === "string"
+            ? sc.output.reason_code
+            : undefined;
+      const safeCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
+      throw makeUserGitError(
+        safeCode
+          ? `Remote tool '${tool}' failed (${safeCode}).`
+          : `Remote tool '${tool}' returned an error.`,
+      );
+    }
+    return sc.output;
+  };
 
-    const readFiles = async (args: Record<string, unknown>) => {
-      if (!rawTools.has("read_files")) {
-        throw new Error("Remote runner does not expose read_files.");
-      }
-      const res = await send("tools/call", {
+  const readFiles = async (args: Record<string, unknown>) => {
+    if (!session.rawTools.has("read_files")) {
+      throw new Error("Remote runner does not expose read_files.");
+    }
+    const res = await session.sendWithSignal(
+      "tools/call",
+      {
         name: "read_files",
         arguments: policy.args("read_files", args),
-      });
-      const sc = extractZxczStructuredContent(res);
-      if (isMcpErrorResult(res) || !sc || !sc.success) {
-        throw new Error("Remote file read failed.");
-      }
-      return sc.output;
-    };
+      },
+      false,
+      callSignal,
+    );
+    const sc = extractZxczStructuredContent(res);
+    if (isMcpErrorEnvelope(res) || !sc || !sc.success) {
+      throw new Error("Remote file read failed.");
+    }
+    return sc.output;
+  };
 
-    const readGitBlob = async (args: {
-      readonly commit: string;
-      readonly path: string;
-      readonly maxResultBytes: number;
-    }) => {
-      return callTool("read_git_blob", {
-        commit: args.commit,
-        path: args.path,
-        max_result_bytes: args.maxResultBytes,
-      });
-    };
+  const readGitBlob = async (args: {
+    readonly commit: string;
+    readonly path: string;
+    readonly maxResultBytes: number;
+  }) => {
+    return callTool("read_git_blob", {
+      commit: args.commit,
+      path: args.path,
+      max_result_bytes: args.maxResultBytes,
+    });
+  };
 
-    return await fn({ rawTools, callTool, readFiles, readGitBlob, redactDisplayText });
-  } finally {
-    abort.abort();
+  return { rawTools: session.rawTools, callTool, readFiles, readGitBlob, redactDisplayText };
+}
+
+function evictExpiredReadOnlySessions(pool: Map<string, PooledReadOnlySession>, now: number) {
+  for (const [entryKey, entry] of pool) {
+    if (now - entry.lastUsedAt > READONLY_SESSION_POOL_IDLE_MS) {
+      pool.delete(entryKey);
+    }
   }
+}
+
+async function acquirePooledReadOnlySession(
+  bucket: ReadOnlySessionBucket,
+  key: string,
+  binding: RemoteBinding,
+  token: string,
+  transport: typeof fetch | undefined,
+  callerSignal: AbortSignal,
+): Promise<{ readonly session: PooledReadOnlySession; readonly reused: boolean }> {
+  const now = performance.now();
+  evictExpiredReadOnlySessions(bucket.pool, now);
+  const existing = bucket.pool.get(key);
+  if (existing) {
+    existing.lastUsedAt = now;
+    bucket.pool.delete(key);
+    bucket.pool.set(key, existing);
+    return { session: existing, reused: true };
+  }
+  let initPromise = bucket.inFlight.get(key);
+  if (!initPromise) {
+    // Keep shared init independent of the first caller's abort signal so sibling callers survive.
+    initPromise = initReadOnlyMcpSession(
+      binding,
+      token,
+      transport,
+      AbortSignal.timeout(READONLY_TIMEOUT_MS),
+    )
+      .then((created) => {
+        evictExpiredReadOnlySessions(bucket.pool, performance.now());
+        while (bucket.pool.size >= READONLY_SESSION_POOL_MAX) {
+          evictOldestReadOnlySession(bucket.pool);
+        }
+        bucket.pool.set(key, created);
+        return created;
+      })
+      .finally(() => {
+        if (bucket.inFlight.get(key) === initPromise) {
+          bucket.inFlight.delete(key);
+        }
+      });
+    // Avoid unhandled rejections if an aborted caller never observes a later init failure.
+    initPromise.catch(() => undefined);
+    bucket.inFlight.set(key, initPromise);
+  }
+  const session = await raceWithAbort(initPromise, callerSignal);
+  return { session, reused: false };
+}
+
+async function withReadOnlyMcpClient<A>(
+  { binding, token }: { readonly binding: RemoteBinding; readonly token: string },
+  transport: typeof fetch | undefined,
+  interrupt: AbortSignal,
+  fn: (client: ReadOnlyRemoteGitClient) => Promise<A>,
+  enableSessionPool?: boolean | undefined,
+): Promise<A> {
+  const usePool = transport === undefined || enableSessionPool === true;
+  if (!usePool) {
+    const abort = new AbortController();
+    const callSignal = AbortSignal.any([
+      interrupt,
+      abort.signal,
+      AbortSignal.timeout(READONLY_TIMEOUT_MS),
+    ]);
+    try {
+      const session = await initReadOnlyMcpSession(binding, token, transport, callSignal);
+      return await fn(makeReadOnlyGitClient(binding, session, callSignal));
+    } finally {
+      abort.abort();
+    }
+  }
+
+  const bucket = getReadOnlySessionBucket(transport);
+  const tokenHash = NodeCrypto.createHash("sha256").update(token).digest("hex");
+  const key = `${binding.mcpEndpoint}\0${binding.remoteProject}\0${tokenHash}`;
+
+  const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(READONLY_TIMEOUT_MS)]);
+  const runAttempt = async (allowEvictRetry: boolean): Promise<A> => {
+    const { session } = await acquirePooledReadOnlySession(
+      bucket,
+      key,
+      binding,
+      token,
+      transport,
+      callSignal,
+    );
+    try {
+      const result = await fn(makeReadOnlyGitClient(binding, session, callSignal));
+      if (bucket.pool.get(key) === session) {
+        session.lastUsedAt = performance.now();
+        bucket.pool.delete(key);
+        bucket.pool.set(key, session);
+      }
+      return result;
+    } catch (err) {
+      const evictable = isSessionEvictableError(err);
+      if (evictable && bucket.pool.get(key) === session) {
+        bucket.pool.delete(key);
+      }
+      if (evictable && allowEvictRetry && !callSignal.aborted) {
+        return runAttempt(false);
+      }
+      throw err;
+    }
+  };
+
+  return runAttempt(true);
 }
 
 export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLocalStatus")(
@@ -1459,75 +1694,105 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
 
     return yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
-          try {
-            const output = await client.callTool("review_changes", {
-              scope: { kind: "workspace" },
-              paths: [STAT_SENTINEL_PATH],
-            });
-            const parsed = parseReviewChangesRecord(output);
-            if (parsed.nonGitProject) {
-              return {
-                isRepo: false,
-                hasPrimaryRemote: false,
-                isDefaultRef: false,
-                refName: null,
-                hasWorkingTreeChanges: false,
-                workingTree: { files: [], insertions: 0, deletions: 0 },
-              } satisfies VcsStatusLocalResult;
-            }
-            let totalInsertions = 0;
-            let totalDeletions = 0;
-            const files = parsed.files
-              .filter((file) => isSafeRelativePath(file.path))
-              .map((file) => {
-                totalInsertions += file.additions;
-                totalDeletions += file.deletions;
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            const toStatusResult = (parsed: ReturnType<typeof parseReadWorkspaceChangesRecord>) => {
+              if (parsed.nonGitProject) {
                 return {
-                  path: file.path,
-                  insertions: file.additions,
-                  deletions: file.deletions,
-                };
-              });
-            return {
-              isRepo: true,
-              hasPrimaryRemote: false,
-              isDefaultRef: parsed.branch === "main" || parsed.branch === "master",
-              refName: parsed.branch,
-              hasWorkingTreeChanges: files.length > 0,
-              workingTree: {
-                files,
-                insertions: totalInsertions,
-                deletions: totalDeletions,
-              },
-            } satisfies VcsStatusLocalResult;
-          } catch {
-            const fallbackOutput = await client.callTool("read_workspace_changes", {});
-            const parsed = parseReadWorkspaceChangesRecord(fallbackOutput);
-            if (parsed.nonGitProject) {
+                  isRepo: false,
+                  hasPrimaryRemote: false,
+                  isDefaultRef: false,
+                  refName: null,
+                  hasWorkingTreeChanges: false,
+                  workingTree: { files: [], insertions: 0, deletions: 0 },
+                } satisfies VcsStatusLocalResult;
+              }
               return {
-                isRepo: false,
+                isRepo: true,
                 hasPrimaryRemote: false,
-                isDefaultRef: false,
-                refName: null,
-                hasWorkingTreeChanges: false,
-                workingTree: { files: [], insertions: 0, deletions: 0 },
+                isDefaultRef: parsed.branch === "main" || parsed.branch === "master",
+                refName: parsed.branch,
+                hasWorkingTreeChanges: parsed.files.length > 0,
+                workingTree: {
+                  files: parsed.files,
+                  insertions: parsed.insertions,
+                  deletions: parsed.deletions,
+                },
               } satisfies VcsStatusLocalResult;
+            };
+
+            let fastParsed: ReturnType<typeof parseReadWorkspaceChangesRecord> | undefined;
+            if (client.rawTools.has("read_workspace_changes")) {
+              try {
+                const wcOutput = await client.callTool("read_workspace_changes", {});
+                fastParsed = parseReadWorkspaceChangesRecord(wcOutput);
+                if (
+                  fastParsed.nonGitProject ||
+                  (!fastParsed.filesTruncated &&
+                    (fastParsed.files.length === 0 || fastParsed.hasLineStats))
+                ) {
+                  return toStatusResult(fastParsed);
+                }
+              } catch (err) {
+                if (!(err instanceof Error && userDetailByError.has(err))) throw err;
+                // Fall through to review_changes only when read_workspace_changes returned a tool-level error.
+              }
             }
-            return {
-              isRepo: true,
-              hasPrimaryRemote: false,
-              isDefaultRef: parsed.branch === "main" || parsed.branch === "master",
-              refName: parsed.branch,
-              hasWorkingTreeChanges: parsed.files.length > 0,
-              workingTree: {
-                files: parsed.files,
-                insertions: parsed.insertions,
-                deletions: parsed.deletions,
-              },
-            } satisfies VcsStatusLocalResult;
-          }
-        }),
+
+            try {
+              const output = await client.callTool("review_changes", {
+                scope: { kind: "workspace" },
+                paths: [STAT_SENTINEL_PATH],
+              });
+              const parsed = parseReviewChangesRecord(output);
+              if (parsed.nonGitProject) {
+                return {
+                  isRepo: false,
+                  hasPrimaryRemote: false,
+                  isDefaultRef: false,
+                  refName: null,
+                  hasWorkingTreeChanges: false,
+                  workingTree: { files: [], insertions: 0, deletions: 0 },
+                } satisfies VcsStatusLocalResult;
+              }
+              let totalInsertions = 0;
+              let totalDeletions = 0;
+              const files = parsed.files
+                .filter((file) => isSafeRelativePath(file.path))
+                .map((file) => {
+                  totalInsertions += file.additions;
+                  totalDeletions += file.deletions;
+                  return {
+                    path: file.path,
+                    insertions: file.additions,
+                    deletions: file.deletions,
+                  };
+                });
+              return {
+                isRepo: true,
+                hasPrimaryRemote: false,
+                isDefaultRef: parsed.branch === "main" || parsed.branch === "master",
+                refName: parsed.branch,
+                hasWorkingTreeChanges: files.length > 0,
+                workingTree: {
+                  files,
+                  insertions: totalInsertions,
+                  deletions: totalDeletions,
+                },
+              } satisfies VcsStatusLocalResult;
+            } catch (err) {
+              if (!(err instanceof Error && userDetailByError.has(err))) throw err;
+              if (fastParsed) return toStatusResult(fastParsed);
+              if (!client.rawTools.has("read_workspace_changes")) throw err;
+              const fallbackOutput = await client.callTool("read_workspace_changes", {});
+              return toStatusResult(parseReadWorkspaceChangesRecord(fallbackOutput));
+            }
+          },
+          options?.enableSessionPool,
+        ),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.readLocalStatus",
@@ -1550,6 +1815,7 @@ async function scanRemoteGitLogForBase(input: {
   readonly initialBranchLabel?: string | null | undefined;
   readonly collectCommits?: boolean | undefined;
   readonly firstParent?: boolean | undefined;
+  readonly preloadedFirstPage?: ParsedLogOutput | undefined;
 }): Promise<{
   readonly baseCommit: string | null;
   readonly headCommit: string | null;
@@ -1577,19 +1843,24 @@ async function scanRemoteGitLogForBase(input: {
   const defaultCandidates = ["main", "master", "origin/main", "origin/master"];
 
   for (let page = 0; page < 10; page += 1) {
-    let logOutput: Record<string, unknown>;
-    try {
-      logOutput = await input.client.callTool("read_git_log", {
-        limit: MAX_BRANCH_LOG_COMMITS,
-        ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
-        ...(headCommit ? { head_commit: headCommit } : {}),
-        ...(input.firstParent ? { first_parent: true } : {}),
-      });
-    } catch (err) {
-      if (page === 0) throw err;
-      break;
+    let log: ParsedLogOutput;
+    if (page === 0 && input.preloadedFirstPage !== undefined) {
+      log = input.preloadedFirstPage;
+    } else {
+      let logOutput: Record<string, unknown>;
+      try {
+        logOutput = await input.client.callTool("read_git_log", {
+          limit: MAX_BRANCH_LOG_COMMITS,
+          ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
+          ...(headCommit ? { head_commit: headCommit } : {}),
+          ...(input.firstParent ? { first_parent: true } : {}),
+        });
+      } catch (err) {
+        if (page === 0) throw err;
+        break;
+      }
+      log = parseReadGitLogRecord(logOutput);
     }
-    const log = parseReadGitLogRecord(logOutput);
     const firstSha = log.commits[0]?.sha;
     const pageHead = headCommit ?? log.headCommit;
     if (
@@ -1711,64 +1982,124 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
 
     return yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
-          let initialBranchLabel: string | null = null;
-          let initialHeadCommit: string | null = null;
-          if (input.baseRef === undefined) {
-            try {
-              const wsOutput = await client.callTool("review_changes", {
-                scope: { kind: "workspace" },
-                paths: [STAT_SENTINEL_PATH],
-              });
-              const parsed = parseReviewChangesRecord(wsOutput);
-              if (parsed.nonGitProject) {
-                return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
-              }
-              initialBranchLabel = parsed.branch;
-              initialHeadCommit = parsed.headCommit;
-            } catch {
-              try {
-                const wcOutput = await client.callTool("read_workspace_changes", {});
-                const wcParsed = parseReadWorkspaceChangesRecord(wcOutput);
-                if (wcParsed.nonGitProject) {
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            let initialBranchLabel: string | null = null;
+            let initialHeadCommit: string | null = null;
+            let preloadedFirstPage: ParsedLogOutput | undefined;
+            if (input.baseRef === undefined) {
+              if (client.rawTools.has("read_workspace_changes")) {
+                let logTransportErr: unknown;
+                const logPromise = client
+                  .callTool("read_git_log", {
+                    limit: MAX_BRANCH_LOG_COMMITS,
+                    first_parent: true,
+                  })
+                  .then((out) => parseReadGitLogRecord(out))
+                  .catch((err: unknown) => {
+                    if (!(err instanceof Error && userDetailByError.has(err))) {
+                      logTransportErr = err;
+                    }
+                    return undefined;
+                  });
+                let wcTransportErr: unknown;
+                const wcPromise = client
+                  .callTool("read_workspace_changes", {})
+                  .then((out) => parseReadWorkspaceChangesRecord(out))
+                  .catch((err: unknown) => {
+                    if (!(err instanceof Error && userDetailByError.has(err))) {
+                      wcTransportErr = err;
+                    }
+                    return undefined;
+                  });
+                const [wcParsed, page0] = await Promise.all([wcPromise, logPromise]);
+                if (wcParsed?.nonGitProject) {
                   return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
                 }
-                initialBranchLabel = wcParsed.branch;
-              } catch {
-                // Fall back to read_git_log ref inspection when workspace status tools are absent.
+                if (wcTransportErr !== undefined) throw wcTransportErr;
+                if (logTransportErr !== undefined) throw logTransportErr;
+                if (wcParsed) {
+                  initialBranchLabel = wcParsed.branch;
+                  initialHeadCommit = wcParsed.headCommit;
+                  const page0Head = page0?.headCommit ?? page0?.commits[0]?.sha ?? null;
+                  if (
+                    page0 !== undefined &&
+                    (initialHeadCommit === null || page0Head === initialHeadCommit)
+                  ) {
+                    preloadedFirstPage = page0;
+                  }
+                } else if (client.rawTools.has("review_changes")) {
+                  try {
+                    const wsOutput = await client.callTool("review_changes", {
+                      scope: { kind: "workspace" },
+                      paths: [STAT_SENTINEL_PATH],
+                    });
+                    const parsed = parseReviewChangesRecord(wsOutput);
+                    if (parsed.nonGitProject) {
+                      return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+                    }
+                    initialBranchLabel = parsed.branch;
+                    initialHeadCommit = parsed.headCommit;
+                  } catch (err) {
+                    if (!(err instanceof Error && userDetailByError.has(err))) throw err;
+                    // Fall back to read_git_log ref inspection when workspace status tools return a tool error.
+                  }
+                }
+              } else if (client.rawTools.has("review_changes")) {
+                try {
+                  const wsOutput = await client.callTool("review_changes", {
+                    scope: { kind: "workspace" },
+                    paths: [STAT_SENTINEL_PATH],
+                  });
+                  const parsed = parseReviewChangesRecord(wsOutput);
+                  if (parsed.nonGitProject) {
+                    return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+                  }
+                  initialBranchLabel = parsed.branch;
+                  initialHeadCommit = parsed.headCommit;
+                } catch (err) {
+                  if (!(err instanceof Error && userDetailByError.has(err))) throw err;
+                  // Fall back to read_git_log ref inspection when workspace status tools return a tool error.
+                }
               }
             }
-          }
-          const scan = await scanRemoteGitLogForBase({
-            client,
-            ...(input.baseRef !== undefined ? { explicitBaseRef: input.baseRef } : {}),
-            initialBranchLabel,
-            initialHeadCommit,
-            collectCommits: true,
-            firstParent: true,
-          });
-          if (input.baseRef !== undefined && !scan.hitBaseRef) {
-            throw makeUserGitError(
-              "Branch range comparison base could not be resolved on the remote runner.",
-            );
-          }
-          if (
-            input.baseRef === undefined &&
-            !scan.hitBaseRef &&
-            scan.logExhausted &&
-            (scan.branchLabel === "main" || scan.branchLabel === "master")
-          ) {
-            return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
-          }
-          return {
-            commits: scan.commits.map((commit) => ({
-              sha: commit.sha,
-              subject: client.redactDisplayText(commit.subject),
-              committedAt: commit.committedAt,
-            })),
-            truncated: scan.commitsCapped || scan.logTruncatedWithoutBase || scan.resultIncomplete,
-          } satisfies ReviewBranchCommitsResult;
-        }),
+            const scan = await scanRemoteGitLogForBase({
+              client,
+              ...(input.baseRef !== undefined ? { explicitBaseRef: input.baseRef } : {}),
+              initialBranchLabel,
+              initialHeadCommit,
+              collectCommits: true,
+              firstParent: true,
+              ...(preloadedFirstPage !== undefined ? { preloadedFirstPage } : {}),
+            });
+            if (input.baseRef !== undefined && !scan.hitBaseRef) {
+              throw makeUserGitError(
+                "Branch range comparison base could not be resolved on the remote runner.",
+              );
+            }
+            if (
+              input.baseRef === undefined &&
+              !scan.hitBaseRef &&
+              scan.logExhausted &&
+              (scan.branchLabel === "main" || scan.branchLabel === "master")
+            ) {
+              return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
+            }
+            return {
+              commits: scan.commits.map((commit) => ({
+                sha: commit.sha,
+                subject: client.redactDisplayText(commit.subject),
+                committedAt: commit.committedAt,
+              })),
+              truncated:
+                scan.commitsCapped || scan.logTruncatedWithoutBase || scan.resultIncomplete,
+            } satisfies ReviewBranchCommitsResult;
+          },
+          options?.enableSessionPool,
+        ),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.getBranchCommits",
@@ -2014,49 +2345,57 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       };
       const rawCommitResult = yield* Effect.tryPromise({
         try: (signal) =>
-          withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
-            const logPromise = client
-              .callTool("read_git_log", {
-                limit: 1,
-                ...(normalizedCommit === "HEAD" ? {} : { head_commit: normalizedCommit }),
-              })
-              .then((out) => parseReadGitLogRecord(out))
-              .catch(() => undefined);
-            const [commitReview, logResult] = await Promise.all([
-              readScopeWithPagination(client, scope),
-              logPromise,
-            ]);
-            const source = commitReview.summary.snapshotSource;
-            const headCommit =
-              source?.requestedHead ??
-              (normalizedCommit === "HEAD"
-                ? (commitReview.summary.headCommit ?? null)
-                : normalizedCommit);
-            const baseCommit = source?.mergeBase ?? source?.requestedBase ?? null;
-            if (!headCommit) {
-              throw makeUserGitError("Selected commit could not be resolved on the remote runner.");
-            }
-            const matchedLog = logResult?.commits.find((c) => c.sha === headCommit);
-            const subject = matchedLog ? client.redactDisplayText(matchedLog.subject).trim() : "";
-            const diffHash = hashReviewSource(commitReview.diff, commitReview.fileStats);
-            return {
-              sources: [
-                {
-                  id: headCommit,
-                  kind: "commit" as const,
-                  title: `Commit ${headCommit.slice(0, 7)}`,
-                  ...(subject ? { commitSubject: subject } : {}),
-                  baseRef: baseCommit,
-                  headRef: headCommit,
-                  diff: commitReview.diff,
-                  files: commitReview.fileStats,
-                  diffHash,
-                  truncated: commitReview.truncated,
-                  ...(deferPatches ? { patchesDeferred: true } : {}),
-                } satisfies ReviewDiffPreviewSource,
-              ],
-            };
-          }),
+          withReadOnlyMcpClient(
+            ctx,
+            options?.transport,
+            signal,
+            async (client) => {
+              const logPromise = client
+                .callTool("read_git_log", {
+                  limit: 1,
+                  ...(normalizedCommit === "HEAD" ? {} : { head_commit: normalizedCommit }),
+                })
+                .then((out) => parseReadGitLogRecord(out))
+                .catch(() => undefined);
+              const [commitReview, logResult] = await Promise.all([
+                readScopeWithPagination(client, scope),
+                logPromise,
+              ]);
+              const source = commitReview.summary.snapshotSource;
+              const headCommit =
+                source?.requestedHead ??
+                (normalizedCommit === "HEAD"
+                  ? (commitReview.summary.headCommit ?? null)
+                  : normalizedCommit);
+              const baseCommit = source?.mergeBase ?? source?.requestedBase ?? null;
+              if (!headCommit) {
+                throw makeUserGitError(
+                  "Selected commit could not be resolved on the remote runner.",
+                );
+              }
+              const matchedLog = logResult?.commits.find((c) => c.sha === headCommit);
+              const subject = matchedLog ? client.redactDisplayText(matchedLog.subject).trim() : "";
+              const diffHash = hashReviewSource(commitReview.diff, commitReview.fileStats);
+              return {
+                sources: [
+                  {
+                    id: headCommit,
+                    kind: "commit" as const,
+                    title: `Commit ${headCommit.slice(0, 7)}`,
+                    ...(subject ? { commitSubject: subject } : {}),
+                    baseRef: baseCommit,
+                    headRef: headCommit,
+                    diff: commitReview.diff,
+                    files: commitReview.fileStats,
+                    diffHash,
+                    truncated: commitReview.truncated,
+                    ...(deferPatches ? { patchesDeferred: true } : {}),
+                  } satisfies ReviewDiffPreviewSource,
+                ],
+              };
+            },
+            options?.enableSessionPool,
+          ),
         catch: (cause) =>
           makeGitCommandError(
             "RemoteGitAdapter.getDiffPreview",
@@ -2075,516 +2414,528 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 
     const rawResult = yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
-          const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
-          const workspaceResult = await readScopeWithPagination(client, { kind: "workspace" });
-          if (workspaceResult.summary.nonGitProject) {
-            return { sources: [], incomplete: false };
-          }
-
-          let resultIncomplete = false;
-          const sources: ReviewDiffPreviewSource[] = [];
-          if (requestedSourceKind !== "branch-range") {
-            const diffHash = hashReviewSource(workspaceResult.diff, workspaceResult.fileStats);
-            sources.push({
-              id: "working-tree",
-              kind: "working-tree",
-              title: "Uncommitted",
-              baseRef: "HEAD",
-              headRef: null,
-              diff: workspaceResult.diff,
-              files: workspaceResult.fileStats,
-              diffHash,
-              truncated: workspaceResult.truncated,
-              ...(deferPatches ? { patchesDeferred: true } : {}),
-            });
-          }
-
-          if (requestedSourceKind !== "working-tree") {
-            const explicitBaseRef = input.baseRef;
-            let headCommit = workspaceResult.summary.headCommit ?? null;
-            let baseCommit =
-              input.mergeBase && HEX_COMMIT_PATTERN.test(input.mergeBase)
-                ? input.mergeBase
-                : explicitBaseRef && HEX_COMMIT_PATTERN.test(explicitBaseRef)
-                  ? explicitBaseRef
-                  : null;
-            let resolvedBaseLabel: string | null = explicitBaseRef ?? null;
-            let branchLabel: string | null = workspaceResult.summary.branch ?? null;
-            let logTruncatedWithoutBase = false;
-
-            if (!baseCommit || !headCommit) {
-              const scan = await scanRemoteGitLogForBase({
-                client,
-                ...(explicitBaseRef !== undefined ? { explicitBaseRef } : {}),
-                initialBaseCommit: baseCommit,
-                initialHeadCommit: headCommit,
-                initialBranchLabel: branchLabel,
-                firstParent: true,
-              });
-              baseCommit = scan.baseCommit;
-              headCommit = scan.headCommit;
-              branchLabel = scan.branchLabel;
-              resolvedBaseLabel = scan.resolvedBaseLabel;
-              logTruncatedWithoutBase = scan.logTruncatedWithoutBase;
-              if (scan.resultIncomplete) resultIncomplete = true;
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
+            const workspaceResult = await readScopeWithPagination(client, { kind: "workspace" });
+            if (workspaceResult.summary.nonGitProject) {
+              return { sources: [], incomplete: false };
             }
 
-            if (explicitBaseRef && !baseCommit) {
-              throw makeUserGitError(
-                "Branch range comparison base could not be resolved on the remote runner.",
-              );
-            }
-
-            if (!baseCommit || !headCommit || baseCommit === headCommit) {
+            let resultIncomplete = false;
+            const sources: ReviewDiffPreviewSource[] = [];
+            if (requestedSourceKind !== "branch-range") {
               const diffHash = hashReviewSource(workspaceResult.diff, workspaceResult.fileStats);
               sources.push({
-                id: "branch-range",
-                kind: "branch-range",
-                title: resolvedBaseLabel ? `Changes vs ${resolvedBaseLabel}` : "Changes",
-                baseRef: resolvedBaseLabel,
-                headRef: branchLabel ?? headCommit ?? "HEAD",
-                ...(baseCommit && HEX_COMMIT_PATTERN.test(baseCommit)
-                  ? { mergeBase: baseCommit }
-                  : {}),
+                id: "working-tree",
+                kind: "working-tree",
+                title: "Uncommitted",
+                baseRef: "HEAD",
+                headRef: null,
                 diff: workspaceResult.diff,
                 files: workspaceResult.fileStats,
                 diffHash,
-                truncated: workspaceResult.truncated || logTruncatedWithoutBase,
-                ...(deferPatches ? { patchesDeferred: true } : {}),
-              });
-            } else {
-              const workspaceOldPaths =
-                pathsFilter !== undefined
-                  ? workspaceResult.rawStatFiles.flatMap((wStat) =>
-                      wStat.oldPath && isSafeRelativePath(wStat.oldPath) ? [wStat.oldPath] : [],
-                    )
-                  : [];
-              const committedPathsFilter =
-                pathsFilter !== undefined
-                  ? Array.from(new Set([...pathsFilter, ...workspaceOldPaths]))
-                  : undefined;
-              const branchDiff = await readScopeWithPagination(
-                client,
-                {
-                  kind: "committed",
-                  base_commit: baseCommit,
-                  head_commit: headCommit,
-                },
-                committedPathsFilter,
-              );
-              let branchWorkspaceStats = [...workspaceResult.rawStatFiles];
-              let branchWorkspaceDiffs = [...workspaceResult.rawDiffFiles];
-              let branchWorkspaceTruncated = workspaceResult.truncated;
-              if (pathsFilter !== undefined) {
-                const extraWorkspacePaths = Array.from(
-                  new Set(
-                    branchDiff.rawStatFiles
-                      .map((cStat) => cStat.path)
-                      .filter(
-                        (candidatePath) =>
-                          isSafeRelativePath(candidatePath) && !pathsFilter.includes(candidatePath),
-                      ),
-                  ),
-                );
-                if (extraWorkspacePaths.length > 0) {
-                  const extraWorkspace = await readScopeWithPagination(
-                    client,
-                    { kind: "workspace" },
-                    extraWorkspacePaths,
-                    true,
-                  );
-                  if (extraWorkspace.truncated) {
-                    branchWorkspaceTruncated = true;
-                  }
-                  const seenStatKeys = new Set(
-                    branchWorkspaceStats.map(
-                      (stat) => `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`,
-                    ),
-                  );
-                  for (const stat of extraWorkspace.rawStatFiles) {
-                    const key = `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`;
-                    if (!seenStatKeys.has(key)) {
-                      seenStatKeys.add(key);
-                      branchWorkspaceStats.push(stat);
-                    }
-                  }
-                  const seenDiffKeys = new Set(
-                    branchWorkspaceDiffs.map((df) => `${df.path}\0${df.oldPath ?? ""}`),
-                  );
-                  for (const df of extraWorkspace.rawDiffFiles) {
-                    const key = `${df.path}\0${df.oldPath ?? ""}`;
-                    if (!seenDiffKeys.has(key)) {
-                      seenDiffKeys.add(key);
-                      branchWorkspaceDiffs.push(df);
-                    }
-                  }
-                }
-              }
-              const cStatByHead = new Map<string, ParsedReviewFileStat>();
-              for (const cStat of branchDiff.rawStatFiles) {
-                cStatByHead.set(cStat.path, cStat);
-              }
-              const renamedSourcePaths = new Set<string>();
-              for (const wStat of branchWorkspaceStats) {
-                if (wStat.status === "renamed" && wStat.oldPath) {
-                  renamedSourcePaths.add(wStat.oldPath);
-                }
-              }
-              const wStatByHead = new Map<string, ParsedReviewFileStat>();
-              const recreatedAtOriginStats: ParsedReviewFileStat[] = [];
-              for (const wStat of branchWorkspaceStats) {
-                if (wStat.oldPath === null && renamedSourcePaths.has(wStat.path)) {
-                  recreatedAtOriginStats.push(wStat);
-                } else {
-                  wStatByHead.set(wStat.oldPath ?? wStat.path, wStat);
-                }
-              }
-              const cDiffByHead = new Map<string, ParsedReviewDiffFile>();
-              for (const cDf of branchDiff.rawDiffFiles) {
-                cDiffByHead.set(cDf.path, cDf);
-              }
-              const wDiffByHead = new Map<string, ParsedReviewDiffFile>();
-              const recreatedAtOriginDiffs = new Map<string, ParsedReviewDiffFile>();
-              for (const wDf of branchWorkspaceDiffs) {
-                if (wDf.oldPath === null && renamedSourcePaths.has(wDf.path)) {
-                  recreatedAtOriginDiffs.set(wDf.path, wDf);
-                } else {
-                  wDiffByHead.set(wDf.oldPath ?? wDf.path, wDf);
-                }
-              }
-
-              const overlappingHeadPaths = Array.from(cStatByHead.keys()).filter((headPath) =>
-                wStatByHead.has(headPath),
-              );
-              let overlapCommittedDiffs = cDiffByHead;
-              let overlapWorkspaceDiffs = wDiffByHead;
-              let overlapTruncated = false;
-              if (deferPatches && !ignoreWhitespace && overlappingHeadPaths.length > 0) {
-                const maxOverlapPaths = 256;
-                const overlapChunkSize = 64;
-                if (overlappingHeadPaths.length > maxOverlapPaths) {
-                  overlapTruncated = true;
-                  resultIncomplete = true;
-                }
-                const targetOverlapPaths = overlappingHeadPaths.slice(0, maxOverlapPaths);
-                overlapCommittedDiffs = new Map<string, ParsedReviewDiffFile>();
-                overlapWorkspaceDiffs = new Map<string, ParsedReviewDiffFile>();
-                for (
-                  let offset = 0;
-                  offset < targetOverlapPaths.length;
-                  offset += overlapChunkSize
-                ) {
-                  const chunk = targetOverlapPaths.slice(offset, offset + overlapChunkSize);
-                  const cOverlapPaths = Array.from(
-                    new Set(
-                      chunk.flatMap((p) => {
-                        const c = cStatByHead.get(p)!;
-                        return c.oldPath ? [c.path, c.oldPath] : [c.path];
-                      }),
-                    ),
-                  );
-                  const wOverlapPaths = Array.from(
-                    new Set(
-                      chunk.flatMap((p) => {
-                        const w = wStatByHead.get(p)!;
-                        return w.oldPath ? [w.path, w.oldPath] : [w.path];
-                      }),
-                    ),
-                  );
-                  const [cOverlap, wOverlap] = await Promise.all([
-                    readScopeWithPagination(
-                      client,
-                      { kind: "committed", base_commit: baseCommit, head_commit: headCommit },
-                      cOverlapPaths,
-                      true,
-                    ),
-                    readScopeWithPagination(client, { kind: "workspace" }, wOverlapPaths, true),
-                  ]);
-                  if (cOverlap.truncated || wOverlap.truncated) {
-                    overlapTruncated = true;
-                    resultIncomplete = true;
-                  }
-                  for (const df of cOverlap.rawDiffFiles) {
-                    overlapCommittedDiffs.set(df.path, df);
-                  }
-                  for (const df of wOverlap.rawDiffFiles) {
-                    if (df.oldPath === null && renamedSourcePaths.has(df.path)) {
-                      recreatedAtOriginDiffs.set(df.path, df);
-                    } else {
-                      overlapWorkspaceDiffs.set(df.oldPath ?? df.path, df);
-                    }
-                  }
-                }
-              }
-
-              const orderedHeadKeys = [
-                ...cStatByHead.keys(),
-                ...Array.from(wStatByHead.keys()).filter((headPath) => !cStatByHead.has(headPath)),
-              ];
-              const combinedFileStats: ReviewDiffFileStat[] = [];
-              const combinedDiffFiles: ParsedReviewDiffFile[] = [];
-
-              for (const headPath of orderedHeadKeys) {
-                const cStat = cStatByHead.get(headPath);
-                const wStat = wStatByHead.get(headPath);
-                if (cStat && !wStat) {
-                  combinedFileStats.push({
-                    path: cStat.path,
-                    previousPath:
-                      cStat.oldPath !== null && isSafeRelativePath(cStat.oldPath)
-                        ? cStat.oldPath
-                        : null,
-                    changeType: mapReviewChangeType(cStat),
-                    additions: cStat.additions,
-                    deletions: cStat.deletions,
-                  });
-                  const cDf = cDiffByHead.get(headPath);
-                  if (cDf) combinedDiffFiles.push(cDf);
-                  continue;
-                }
-                if (!cStat && wStat) {
-                  combinedFileStats.push({
-                    path: wStat.path,
-                    previousPath:
-                      wStat.oldPath !== null && isSafeRelativePath(wStat.oldPath)
-                        ? wStat.oldPath
-                        : null,
-                    changeType: mapReviewChangeType(wStat),
-                    additions: wStat.additions,
-                    deletions: wStat.deletions,
-                  });
-                  const wDf = wDiffByHead.get(headPath);
-                  if (wDf) combinedDiffFiles.push(wDf);
-                  continue;
-                }
-                if (cStat && wStat) {
-                  const existedInBase = cStat.status !== "added" && cStat.kind !== "untracked";
-                  if (!existedInBase && wStat.status === "deleted") {
-                    continue;
-                  }
-                  const finalOldPath = !existedInBase ? wStat.path : (cStat.oldPath ?? cStat.path);
-                  const finalNewPath =
-                    existedInBase && wStat.status === "deleted" ? finalOldPath : wStat.path;
-                  const finalStatus = !existedInBase
-                    ? "added"
-                    : wStat.status === "deleted"
-                      ? "deleted"
-                      : finalOldPath !== finalNewPath
-                        ? "renamed"
-                        : "modified";
-                  const cDf = overlapCommittedDiffs.get(headPath);
-                  const wDf = overlapWorkspaceDiffs.get(headPath);
-                  const cStatAdditions = cStat.status === "deleted" ? 0 : cStat.additions;
-                  const cStatDeletions =
-                    cStat.status === "added" || cStat.kind === "untracked" ? 0 : cStat.deletions;
-                  const wStatAdditions = wStat.status === "deleted" ? 0 : wStat.additions;
-                  const wStatDeletions =
-                    wStat.status === "added" || wStat.kind === "untracked" ? 0 : wStat.deletions;
-                  if (cDf || wDf) {
-                    const cRawCounts = cDf
-                      ? countHunkDiffChanges(cDf.hunks)
-                      : { additions: 0, deletions: 0 };
-                    const wRawCounts = wDf
-                      ? countHunkDiffChanges(wDf.hunks)
-                      : { additions: 0, deletions: 0 };
-                    const cPatchComplete =
-                      cDf !== undefined &&
-                      !cDf.hunks.some((h) => h.truncated) &&
-                      cRawCounts.additions >= cStatAdditions &&
-                      cRawCounts.deletions >= cStatDeletions &&
-                      (cStat.status !== "modified" || cDf.hunks.length > 0);
-                    const wPatchComplete =
-                      wDf !== undefined &&
-                      !wDf.hunks.some((h) => h.truncated) &&
-                      wRawCounts.additions >= wStatAdditions &&
-                      wRawCounts.deletions >= wStatDeletions &&
-                      (wStat.status !== "modified" || wDf.hunks.length > 0);
-                    if (!cPatchComplete || !wPatchComplete) {
-                      overlapTruncated = true;
-                      resultIncomplete = true;
-                    }
-                    let outFile: ParsedReviewDiffFile;
-                    let totalAdditions: number;
-                    let totalDeletions: number;
-                    if ((!cPatchComplete || !wPatchComplete) && finalStatus === "deleted") {
-                      outFile = {
-                        path: finalNewPath,
-                        oldPath: finalOldPath,
-                        status: finalStatus,
-                        hunks: [],
-                      };
-                      totalAdditions = 0;
-                      totalDeletions = Math.max(
-                        0,
-                        wStatDeletions + cStatDeletions - cStatAdditions,
-                      );
-                    } else if ((!cPatchComplete || !wPatchComplete) && finalStatus === "added") {
-                      outFile = {
-                        path: finalNewPath,
-                        oldPath: finalOldPath,
-                        status: finalStatus,
-                        hunks: [],
-                      };
-                      totalAdditions = Math.max(
-                        0,
-                        cStatAdditions + wStatAdditions - wStatDeletions,
-                      );
-                      totalDeletions = 0;
-                    } else {
-                      const unseenAdditions =
-                        Math.max(0, cStatAdditions - cRawCounts.additions) +
-                        Math.max(0, wStatAdditions - wRawCounts.additions);
-                      const unseenDeletions =
-                        Math.max(0, cStatDeletions - cRawCounts.deletions) +
-                        Math.max(0, wStatDeletions - wRawCounts.deletions);
-                      const composed = composeOverlappingDiffFiles(
-                        cDf,
-                        wDf,
-                        finalOldPath,
-                        finalNewPath,
-                        finalStatus,
-                      );
-                      outFile = composed.file;
-                      totalAdditions = composed.additions + unseenAdditions;
-                      totalDeletions = composed.deletions + unseenDeletions;
-                      if (
-                        cPatchComplete &&
-                        wPatchComplete &&
-                        ((cDf?.hunks.length ?? 0) > 0 || (wDf?.hunks.length ?? 0) > 0) &&
-                        finalStatus === "modified" &&
-                        outFile.hunks.length === 0 &&
-                        finalOldPath === finalNewPath &&
-                        totalAdditions === 0 &&
-                        totalDeletions === 0
-                      ) {
-                        continue;
-                      }
-                    }
-                    const statEntry: ParsedReviewFileStat = {
-                      path: finalNewPath,
-                      oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
-                      status: finalStatus,
-                      kind: cStat.kind,
-                      additions: totalAdditions,
-                      deletions: totalDeletions,
-                    };
-                    combinedFileStats.push({
-                      path: finalNewPath,
-                      previousPath: statEntry.oldPath,
-                      changeType: mapReviewChangeType(statEntry),
-                      additions: totalAdditions,
-                      deletions: totalDeletions,
-                    });
-                    if (!deferPatches || ignoreWhitespace) {
-                      combinedDiffFiles.push(outFile);
-                    }
-                  } else {
-                    overlapTruncated = true;
-                    resultIncomplete = true;
-                    const totalAdditions =
-                      finalStatus === "deleted"
-                        ? 0
-                        : finalStatus === "added"
-                          ? Math.max(0, cStatAdditions + wStatAdditions - wStatDeletions)
-                          : cStatAdditions + wStatAdditions;
-                    const totalDeletions =
-                      finalStatus === "added"
-                        ? 0
-                        : finalStatus === "deleted"
-                          ? Math.max(0, wStatDeletions + cStatDeletions - cStatAdditions)
-                          : cStatDeletions + wStatDeletions;
-                    const statEntry: ParsedReviewFileStat = {
-                      path: finalNewPath,
-                      oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
-                      status: finalStatus,
-                      kind: cStat.kind,
-                      additions: totalAdditions,
-                      deletions: totalDeletions,
-                    };
-                    combinedFileStats.push({
-                      path: finalNewPath,
-                      previousPath: statEntry.oldPath,
-                      changeType: mapReviewChangeType(statEntry),
-                      additions: statEntry.additions,
-                      deletions: statEntry.deletions,
-                    });
-                  }
-                }
-              }
-
-              for (const rStat of recreatedAtOriginStats) {
-                combinedFileStats.push({
-                  path: rStat.path,
-                  previousPath: null,
-                  changeType: mapReviewChangeType(rStat),
-                  additions: rStat.additions,
-                  deletions: rStat.deletions,
-                });
-                const rDf = recreatedAtOriginDiffs.get(rStat.path);
-                if (rDf && (!deferPatches || ignoreWhitespace)) combinedDiffFiles.push(rDf);
-              }
-
-              const filteredFileStats =
-                pathsFilter !== undefined
-                  ? combinedFileStats.filter(
-                      (stat) =>
-                        pathsFilter.includes(stat.path) ||
-                        (stat.previousPath !== null && pathsFilter.includes(stat.previousPath)),
-                    )
-                  : combinedFileStats;
-              const filteredDiffFiles =
-                pathsFilter !== undefined
-                  ? combinedDiffFiles.filter(
-                      (df) =>
-                        pathsFilter.includes(df.path) ||
-                        (df.oldPath !== null && pathsFilter.includes(df.oldPath)),
-                    )
-                  : combinedDiffFiles;
-
-              const branchAnyTruncated =
-                branchDiff.truncated || branchWorkspaceTruncated || overlapTruncated;
-              const finalBranchView = ignoreWhitespace
-                ? applyIgnoreWhitespaceToReviewFiles(
-                    filteredFileStats,
-                    filteredDiffFiles,
-                    branchAnyTruncated,
-                  )
-                : { fileStats: filteredFileStats, diffFiles: filteredDiffFiles };
-              const redactedCombinedDiffs = redactDiffFiles(finalBranchView.diffFiles, (text) =>
-                client.redactDisplayText(text),
-              );
-              const synthesized = deferPatches
-                ? { diff: "", truncated: false }
-                : synthesizeUnifiedDiff(redactedCombinedDiffs);
-              const diffHash = hashReviewSource(synthesized.diff, finalBranchView.fileStats);
-              sources.push({
-                id: "branch-range",
-                kind: "branch-range",
-                title: resolvedBaseLabel ? `Changes vs ${resolvedBaseLabel}` : "Changes",
-                baseRef: resolvedBaseLabel,
-                headRef: branchLabel ?? headCommit,
-                ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
-                diff: synthesized.diff,
-                files: finalBranchView.fileStats,
-                diffHash,
-                truncated:
-                  branchDiff.truncated ||
-                  branchWorkspaceTruncated ||
-                  synthesized.truncated ||
-                  overlapTruncated,
+                truncated: workspaceResult.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
               });
             }
-          }
 
-          return {
-            sources: input.sourceKind
-              ? sources.filter((source) => source.kind === input.sourceKind)
-              : sources,
-            incomplete: resultIncomplete,
-          };
-        }),
+            if (requestedSourceKind !== "working-tree") {
+              const explicitBaseRef = input.baseRef;
+              let headCommit = workspaceResult.summary.headCommit ?? null;
+              let baseCommit =
+                input.mergeBase && HEX_COMMIT_PATTERN.test(input.mergeBase)
+                  ? input.mergeBase
+                  : explicitBaseRef && HEX_COMMIT_PATTERN.test(explicitBaseRef)
+                    ? explicitBaseRef
+                    : null;
+              let resolvedBaseLabel: string | null = explicitBaseRef ?? null;
+              let branchLabel: string | null = workspaceResult.summary.branch ?? null;
+              let logTruncatedWithoutBase = false;
+
+              if (!baseCommit || !headCommit) {
+                const scan = await scanRemoteGitLogForBase({
+                  client,
+                  ...(explicitBaseRef !== undefined ? { explicitBaseRef } : {}),
+                  initialBaseCommit: baseCommit,
+                  initialHeadCommit: headCommit,
+                  initialBranchLabel: branchLabel,
+                  firstParent: true,
+                });
+                baseCommit = scan.baseCommit;
+                headCommit = scan.headCommit;
+                branchLabel = scan.branchLabel;
+                resolvedBaseLabel = scan.resolvedBaseLabel;
+                logTruncatedWithoutBase = scan.logTruncatedWithoutBase;
+                if (scan.resultIncomplete) resultIncomplete = true;
+              }
+
+              if (explicitBaseRef && !baseCommit) {
+                throw makeUserGitError(
+                  "Branch range comparison base could not be resolved on the remote runner.",
+                );
+              }
+
+              if (!baseCommit || !headCommit || baseCommit === headCommit) {
+                const diffHash = hashReviewSource(workspaceResult.diff, workspaceResult.fileStats);
+                sources.push({
+                  id: "branch-range",
+                  kind: "branch-range",
+                  title: resolvedBaseLabel ? `Changes vs ${resolvedBaseLabel}` : "Changes",
+                  baseRef: resolvedBaseLabel,
+                  headRef: branchLabel ?? headCommit ?? "HEAD",
+                  ...(baseCommit && HEX_COMMIT_PATTERN.test(baseCommit)
+                    ? { mergeBase: baseCommit }
+                    : {}),
+                  diff: workspaceResult.diff,
+                  files: workspaceResult.fileStats,
+                  diffHash,
+                  truncated: workspaceResult.truncated || logTruncatedWithoutBase,
+                  ...(deferPatches ? { patchesDeferred: true } : {}),
+                });
+              } else {
+                const workspaceOldPaths =
+                  pathsFilter !== undefined
+                    ? workspaceResult.rawStatFiles.flatMap((wStat) =>
+                        wStat.oldPath && isSafeRelativePath(wStat.oldPath) ? [wStat.oldPath] : [],
+                      )
+                    : [];
+                const committedPathsFilter =
+                  pathsFilter !== undefined
+                    ? Array.from(new Set([...pathsFilter, ...workspaceOldPaths]))
+                    : undefined;
+                const branchDiff = await readScopeWithPagination(
+                  client,
+                  {
+                    kind: "committed",
+                    base_commit: baseCommit,
+                    head_commit: headCommit,
+                  },
+                  committedPathsFilter,
+                );
+                let branchWorkspaceStats = [...workspaceResult.rawStatFiles];
+                let branchWorkspaceDiffs = [...workspaceResult.rawDiffFiles];
+                let branchWorkspaceTruncated = workspaceResult.truncated;
+                if (pathsFilter !== undefined) {
+                  const extraWorkspacePaths = Array.from(
+                    new Set(
+                      branchDiff.rawStatFiles
+                        .map((cStat) => cStat.path)
+                        .filter(
+                          (candidatePath) =>
+                            isSafeRelativePath(candidatePath) &&
+                            !pathsFilter.includes(candidatePath),
+                        ),
+                    ),
+                  );
+                  if (extraWorkspacePaths.length > 0) {
+                    const extraWorkspace = await readScopeWithPagination(
+                      client,
+                      { kind: "workspace" },
+                      extraWorkspacePaths,
+                      true,
+                    );
+                    if (extraWorkspace.truncated) {
+                      branchWorkspaceTruncated = true;
+                    }
+                    const seenStatKeys = new Set(
+                      branchWorkspaceStats.map(
+                        (stat) =>
+                          `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`,
+                      ),
+                    );
+                    for (const stat of extraWorkspace.rawStatFiles) {
+                      const key = `${stat.path}\0${stat.oldPath ?? ""}\0${stat.status}\0${stat.kind}`;
+                      if (!seenStatKeys.has(key)) {
+                        seenStatKeys.add(key);
+                        branchWorkspaceStats.push(stat);
+                      }
+                    }
+                    const seenDiffKeys = new Set(
+                      branchWorkspaceDiffs.map((df) => `${df.path}\0${df.oldPath ?? ""}`),
+                    );
+                    for (const df of extraWorkspace.rawDiffFiles) {
+                      const key = `${df.path}\0${df.oldPath ?? ""}`;
+                      if (!seenDiffKeys.has(key)) {
+                        seenDiffKeys.add(key);
+                        branchWorkspaceDiffs.push(df);
+                      }
+                    }
+                  }
+                }
+                const cStatByHead = new Map<string, ParsedReviewFileStat>();
+                for (const cStat of branchDiff.rawStatFiles) {
+                  cStatByHead.set(cStat.path, cStat);
+                }
+                const renamedSourcePaths = new Set<string>();
+                for (const wStat of branchWorkspaceStats) {
+                  if (wStat.status === "renamed" && wStat.oldPath) {
+                    renamedSourcePaths.add(wStat.oldPath);
+                  }
+                }
+                const wStatByHead = new Map<string, ParsedReviewFileStat>();
+                const recreatedAtOriginStats: ParsedReviewFileStat[] = [];
+                for (const wStat of branchWorkspaceStats) {
+                  if (wStat.oldPath === null && renamedSourcePaths.has(wStat.path)) {
+                    recreatedAtOriginStats.push(wStat);
+                  } else {
+                    wStatByHead.set(wStat.oldPath ?? wStat.path, wStat);
+                  }
+                }
+                const cDiffByHead = new Map<string, ParsedReviewDiffFile>();
+                for (const cDf of branchDiff.rawDiffFiles) {
+                  cDiffByHead.set(cDf.path, cDf);
+                }
+                const wDiffByHead = new Map<string, ParsedReviewDiffFile>();
+                const recreatedAtOriginDiffs = new Map<string, ParsedReviewDiffFile>();
+                for (const wDf of branchWorkspaceDiffs) {
+                  if (wDf.oldPath === null && renamedSourcePaths.has(wDf.path)) {
+                    recreatedAtOriginDiffs.set(wDf.path, wDf);
+                  } else {
+                    wDiffByHead.set(wDf.oldPath ?? wDf.path, wDf);
+                  }
+                }
+
+                const overlappingHeadPaths = Array.from(cStatByHead.keys()).filter((headPath) =>
+                  wStatByHead.has(headPath),
+                );
+                let overlapCommittedDiffs = cDiffByHead;
+                let overlapWorkspaceDiffs = wDiffByHead;
+                let overlapTruncated = false;
+                if (deferPatches && !ignoreWhitespace && overlappingHeadPaths.length > 0) {
+                  const maxOverlapPaths = 256;
+                  const overlapChunkSize = 64;
+                  if (overlappingHeadPaths.length > maxOverlapPaths) {
+                    overlapTruncated = true;
+                    resultIncomplete = true;
+                  }
+                  const targetOverlapPaths = overlappingHeadPaths.slice(0, maxOverlapPaths);
+                  overlapCommittedDiffs = new Map<string, ParsedReviewDiffFile>();
+                  overlapWorkspaceDiffs = new Map<string, ParsedReviewDiffFile>();
+                  for (
+                    let offset = 0;
+                    offset < targetOverlapPaths.length;
+                    offset += overlapChunkSize
+                  ) {
+                    const chunk = targetOverlapPaths.slice(offset, offset + overlapChunkSize);
+                    const cOverlapPaths = Array.from(
+                      new Set(
+                        chunk.flatMap((p) => {
+                          const c = cStatByHead.get(p)!;
+                          return c.oldPath ? [c.path, c.oldPath] : [c.path];
+                        }),
+                      ),
+                    );
+                    const wOverlapPaths = Array.from(
+                      new Set(
+                        chunk.flatMap((p) => {
+                          const w = wStatByHead.get(p)!;
+                          return w.oldPath ? [w.path, w.oldPath] : [w.path];
+                        }),
+                      ),
+                    );
+                    const [cOverlap, wOverlap] = await Promise.all([
+                      readScopeWithPagination(
+                        client,
+                        { kind: "committed", base_commit: baseCommit, head_commit: headCommit },
+                        cOverlapPaths,
+                        true,
+                      ),
+                      readScopeWithPagination(client, { kind: "workspace" }, wOverlapPaths, true),
+                    ]);
+                    if (cOverlap.truncated || wOverlap.truncated) {
+                      overlapTruncated = true;
+                      resultIncomplete = true;
+                    }
+                    for (const df of cOverlap.rawDiffFiles) {
+                      overlapCommittedDiffs.set(df.path, df);
+                    }
+                    for (const df of wOverlap.rawDiffFiles) {
+                      if (df.oldPath === null && renamedSourcePaths.has(df.path)) {
+                        recreatedAtOriginDiffs.set(df.path, df);
+                      } else {
+                        overlapWorkspaceDiffs.set(df.oldPath ?? df.path, df);
+                      }
+                    }
+                  }
+                }
+
+                const orderedHeadKeys = [
+                  ...cStatByHead.keys(),
+                  ...Array.from(wStatByHead.keys()).filter(
+                    (headPath) => !cStatByHead.has(headPath),
+                  ),
+                ];
+                const combinedFileStats: ReviewDiffFileStat[] = [];
+                const combinedDiffFiles: ParsedReviewDiffFile[] = [];
+
+                for (const headPath of orderedHeadKeys) {
+                  const cStat = cStatByHead.get(headPath);
+                  const wStat = wStatByHead.get(headPath);
+                  if (cStat && !wStat) {
+                    combinedFileStats.push({
+                      path: cStat.path,
+                      previousPath:
+                        cStat.oldPath !== null && isSafeRelativePath(cStat.oldPath)
+                          ? cStat.oldPath
+                          : null,
+                      changeType: mapReviewChangeType(cStat),
+                      additions: cStat.additions,
+                      deletions: cStat.deletions,
+                    });
+                    const cDf = cDiffByHead.get(headPath);
+                    if (cDf) combinedDiffFiles.push(cDf);
+                    continue;
+                  }
+                  if (!cStat && wStat) {
+                    combinedFileStats.push({
+                      path: wStat.path,
+                      previousPath:
+                        wStat.oldPath !== null && isSafeRelativePath(wStat.oldPath)
+                          ? wStat.oldPath
+                          : null,
+                      changeType: mapReviewChangeType(wStat),
+                      additions: wStat.additions,
+                      deletions: wStat.deletions,
+                    });
+                    const wDf = wDiffByHead.get(headPath);
+                    if (wDf) combinedDiffFiles.push(wDf);
+                    continue;
+                  }
+                  if (cStat && wStat) {
+                    const existedInBase = cStat.status !== "added" && cStat.kind !== "untracked";
+                    if (!existedInBase && wStat.status === "deleted") {
+                      continue;
+                    }
+                    const finalOldPath = !existedInBase
+                      ? wStat.path
+                      : (cStat.oldPath ?? cStat.path);
+                    const finalNewPath =
+                      existedInBase && wStat.status === "deleted" ? finalOldPath : wStat.path;
+                    const finalStatus = !existedInBase
+                      ? "added"
+                      : wStat.status === "deleted"
+                        ? "deleted"
+                        : finalOldPath !== finalNewPath
+                          ? "renamed"
+                          : "modified";
+                    const cDf = overlapCommittedDiffs.get(headPath);
+                    const wDf = overlapWorkspaceDiffs.get(headPath);
+                    const cStatAdditions = cStat.status === "deleted" ? 0 : cStat.additions;
+                    const cStatDeletions =
+                      cStat.status === "added" || cStat.kind === "untracked" ? 0 : cStat.deletions;
+                    const wStatAdditions = wStat.status === "deleted" ? 0 : wStat.additions;
+                    const wStatDeletions =
+                      wStat.status === "added" || wStat.kind === "untracked" ? 0 : wStat.deletions;
+                    if (cDf || wDf) {
+                      const cRawCounts = cDf
+                        ? countHunkDiffChanges(cDf.hunks)
+                        : { additions: 0, deletions: 0 };
+                      const wRawCounts = wDf
+                        ? countHunkDiffChanges(wDf.hunks)
+                        : { additions: 0, deletions: 0 };
+                      const cPatchComplete =
+                        cDf !== undefined &&
+                        !cDf.hunks.some((h) => h.truncated) &&
+                        cRawCounts.additions >= cStatAdditions &&
+                        cRawCounts.deletions >= cStatDeletions &&
+                        (cStat.status !== "modified" || cDf.hunks.length > 0);
+                      const wPatchComplete =
+                        wDf !== undefined &&
+                        !wDf.hunks.some((h) => h.truncated) &&
+                        wRawCounts.additions >= wStatAdditions &&
+                        wRawCounts.deletions >= wStatDeletions &&
+                        (wStat.status !== "modified" || wDf.hunks.length > 0);
+                      if (!cPatchComplete || !wPatchComplete) {
+                        overlapTruncated = true;
+                        resultIncomplete = true;
+                      }
+                      let outFile: ParsedReviewDiffFile;
+                      let totalAdditions: number;
+                      let totalDeletions: number;
+                      if ((!cPatchComplete || !wPatchComplete) && finalStatus === "deleted") {
+                        outFile = {
+                          path: finalNewPath,
+                          oldPath: finalOldPath,
+                          status: finalStatus,
+                          hunks: [],
+                        };
+                        totalAdditions = 0;
+                        totalDeletions = Math.max(
+                          0,
+                          wStatDeletions + cStatDeletions - cStatAdditions,
+                        );
+                      } else if ((!cPatchComplete || !wPatchComplete) && finalStatus === "added") {
+                        outFile = {
+                          path: finalNewPath,
+                          oldPath: finalOldPath,
+                          status: finalStatus,
+                          hunks: [],
+                        };
+                        totalAdditions = Math.max(
+                          0,
+                          cStatAdditions + wStatAdditions - wStatDeletions,
+                        );
+                        totalDeletions = 0;
+                      } else {
+                        const unseenAdditions =
+                          Math.max(0, cStatAdditions - cRawCounts.additions) +
+                          Math.max(0, wStatAdditions - wRawCounts.additions);
+                        const unseenDeletions =
+                          Math.max(0, cStatDeletions - cRawCounts.deletions) +
+                          Math.max(0, wStatDeletions - wRawCounts.deletions);
+                        const composed = composeOverlappingDiffFiles(
+                          cDf,
+                          wDf,
+                          finalOldPath,
+                          finalNewPath,
+                          finalStatus,
+                        );
+                        outFile = composed.file;
+                        totalAdditions = composed.additions + unseenAdditions;
+                        totalDeletions = composed.deletions + unseenDeletions;
+                        if (
+                          cPatchComplete &&
+                          wPatchComplete &&
+                          ((cDf?.hunks.length ?? 0) > 0 || (wDf?.hunks.length ?? 0) > 0) &&
+                          finalStatus === "modified" &&
+                          outFile.hunks.length === 0 &&
+                          finalOldPath === finalNewPath &&
+                          totalAdditions === 0 &&
+                          totalDeletions === 0
+                        ) {
+                          continue;
+                        }
+                      }
+                      const statEntry: ParsedReviewFileStat = {
+                        path: finalNewPath,
+                        oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
+                        status: finalStatus,
+                        kind: cStat.kind,
+                        additions: totalAdditions,
+                        deletions: totalDeletions,
+                      };
+                      combinedFileStats.push({
+                        path: finalNewPath,
+                        previousPath: statEntry.oldPath,
+                        changeType: mapReviewChangeType(statEntry),
+                        additions: totalAdditions,
+                        deletions: totalDeletions,
+                      });
+                      if (!deferPatches || ignoreWhitespace) {
+                        combinedDiffFiles.push(outFile);
+                      }
+                    } else {
+                      overlapTruncated = true;
+                      resultIncomplete = true;
+                      const totalAdditions =
+                        finalStatus === "deleted"
+                          ? 0
+                          : finalStatus === "added"
+                            ? Math.max(0, cStatAdditions + wStatAdditions - wStatDeletions)
+                            : cStatAdditions + wStatAdditions;
+                      const totalDeletions =
+                        finalStatus === "added"
+                          ? 0
+                          : finalStatus === "deleted"
+                            ? Math.max(0, wStatDeletions + cStatDeletions - cStatAdditions)
+                            : cStatDeletions + wStatDeletions;
+                      const statEntry: ParsedReviewFileStat = {
+                        path: finalNewPath,
+                        oldPath: finalOldPath !== finalNewPath ? finalOldPath : null,
+                        status: finalStatus,
+                        kind: cStat.kind,
+                        additions: totalAdditions,
+                        deletions: totalDeletions,
+                      };
+                      combinedFileStats.push({
+                        path: finalNewPath,
+                        previousPath: statEntry.oldPath,
+                        changeType: mapReviewChangeType(statEntry),
+                        additions: statEntry.additions,
+                        deletions: statEntry.deletions,
+                      });
+                    }
+                  }
+                }
+
+                for (const rStat of recreatedAtOriginStats) {
+                  combinedFileStats.push({
+                    path: rStat.path,
+                    previousPath: null,
+                    changeType: mapReviewChangeType(rStat),
+                    additions: rStat.additions,
+                    deletions: rStat.deletions,
+                  });
+                  const rDf = recreatedAtOriginDiffs.get(rStat.path);
+                  if (rDf && (!deferPatches || ignoreWhitespace)) combinedDiffFiles.push(rDf);
+                }
+
+                const filteredFileStats =
+                  pathsFilter !== undefined
+                    ? combinedFileStats.filter(
+                        (stat) =>
+                          pathsFilter.includes(stat.path) ||
+                          (stat.previousPath !== null && pathsFilter.includes(stat.previousPath)),
+                      )
+                    : combinedFileStats;
+                const filteredDiffFiles =
+                  pathsFilter !== undefined
+                    ? combinedDiffFiles.filter(
+                        (df) =>
+                          pathsFilter.includes(df.path) ||
+                          (df.oldPath !== null && pathsFilter.includes(df.oldPath)),
+                      )
+                    : combinedDiffFiles;
+
+                const branchAnyTruncated =
+                  branchDiff.truncated || branchWorkspaceTruncated || overlapTruncated;
+                const finalBranchView = ignoreWhitespace
+                  ? applyIgnoreWhitespaceToReviewFiles(
+                      filteredFileStats,
+                      filteredDiffFiles,
+                      branchAnyTruncated,
+                    )
+                  : { fileStats: filteredFileStats, diffFiles: filteredDiffFiles };
+                const redactedCombinedDiffs = redactDiffFiles(finalBranchView.diffFiles, (text) =>
+                  client.redactDisplayText(text),
+                );
+                const synthesized = deferPatches
+                  ? { diff: "", truncated: false }
+                  : synthesizeUnifiedDiff(redactedCombinedDiffs);
+                const diffHash = hashReviewSource(synthesized.diff, finalBranchView.fileStats);
+                sources.push({
+                  id: "branch-range",
+                  kind: "branch-range",
+                  title: resolvedBaseLabel ? `Changes vs ${resolvedBaseLabel}` : "Changes",
+                  baseRef: resolvedBaseLabel,
+                  headRef: branchLabel ?? headCommit,
+                  ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
+                  diff: synthesized.diff,
+                  files: finalBranchView.fileStats,
+                  diffHash,
+                  truncated:
+                    branchDiff.truncated ||
+                    branchWorkspaceTruncated ||
+                    synthesized.truncated ||
+                    overlapTruncated,
+                  ...(deferPatches ? { patchesDeferred: true } : {}),
+                });
+              }
+            }
+
+            return {
+              sources: input.sourceKind
+                ? sources.filter((source) => source.kind === input.sourceKind)
+                : sources,
+              incomplete: resultIncomplete,
+            };
+          },
+          options?.enableSessionPool,
+        ),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.getDiffPreview",
@@ -2628,109 +2979,115 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
 
     return yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(ctx, options?.transport, signal, async (client) => {
-          const readBlobChecked = async (commit: string, filePath: string): Promise<string> => {
-            const blobOutput = await client.readGitBlob({
-              commit,
-              path: filePath,
-              maxResultBytes: MAX_EXPAND_FILE_BYTES,
-            });
-            if (blobOutput.truncated === true) {
-              throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
-            }
-            if (typeof blobOutput.text !== "string") {
-              throw new Error("Remote git blob response missing text.");
-            }
-            return client.redactDisplayText(blobOutput.text);
-          };
-
-          const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
-            const filesOutput = await client.readFiles({
-              items: [{ path: filePath }],
-              with_line_numbers: false,
-            });
-            const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
-            const first = items ? asJsonRecord(items[0]) : undefined;
-            const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
-            if (!itemOut || typeof itemOut.text !== "string") {
-              throw new Error("Remote file response missing text.");
-            }
-            if (
-              itemOut.has_more === true ||
-              Buffer.byteLength(itemOut.text, "utf8") > MAX_EXPAND_FILE_BYTES
-            ) {
-              throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
-            }
-            return client.redactDisplayText(itemOut.text);
-          };
-
-          const normalizeRevision = (ref: string | null): string | undefined => {
-            if (!ref) return undefined;
-            if (ref === "HEAD") return "HEAD";
-            const lower = ref.toLowerCase();
-            if (SHA256_COMMIT_PATTERN.test(lower)) {
-              throw makeUserGitError(
-                "SHA-256 Git commit IDs are not supported by this remote runner.",
-              );
-            }
-            return SHA1_COMMIT_PATTERN.test(lower) ? lower : undefined;
-          };
-
-          if (input.sourceKind === "commit") {
-            const headRevision = normalizeRevision(input.headRef);
-            const baseRevision = normalizeRevision(input.baseRef);
-            if (input.changeType !== "deleted" && !headRevision) {
-              throw makeUserGitError("Selected commit is invalid or no longer available.");
-            }
-            if (input.changeType !== "new" && !baseRevision) {
-              throw makeUserGitError("Selected commit parent is invalid or unavailable.");
-            }
-            const [oldContents, newContents] = await Promise.all([
-              input.changeType === "new" || !baseRevision || baseRevision === EMPTY_GIT_TREE_SHA1
-                ? Promise.resolve("")
-                : readBlobChecked(baseRevision, input.oldPath),
-              input.changeType === "deleted" || !headRevision
-                ? Promise.resolve("")
-                : readBlobChecked(headRevision, input.newPath),
-            ]);
-            return { oldContents, newContents } satisfies ReviewDiffFileContentsResult;
-          }
-
-          let oldRevision: string | undefined;
-          if (input.changeType !== "new") {
-            if (input.sourceKind === "working-tree") {
-              oldRevision = normalizeRevision(input.baseRef ?? "HEAD");
-              if (!oldRevision) {
-                throw makeUserGitError("Working-tree base revision is invalid.");
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            const readBlobChecked = async (commit: string, filePath: string): Promise<string> => {
+              const blobOutput = await client.readGitBlob({
+                commit,
+                path: filePath,
+                maxResultBytes: MAX_EXPAND_FILE_BYTES,
+              });
+              if (blobOutput.truncated === true) {
+                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
               }
-            } else {
-              oldRevision = normalizeRevision(input.baseRef);
-              if (!oldRevision) {
-                const scan = await scanRemoteGitLogForBase({
-                  client,
-                  ...(input.baseRef ? { explicitBaseRef: input.baseRef } : {}),
-                  firstParent: true,
-                });
-                oldRevision = scan.baseCommit ?? undefined;
+              if (typeof blobOutput.text !== "string") {
+                throw new Error("Remote git blob response missing text.");
+              }
+              return client.redactDisplayText(blobOutput.text);
+            };
+
+            const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
+              const filesOutput = await client.readFiles({
+                items: [{ path: filePath }],
+                with_line_numbers: false,
+              });
+              const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
+              const first = items ? asJsonRecord(items[0]) : undefined;
+              const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
+              if (!itemOut || typeof itemOut.text !== "string") {
+                throw new Error("Remote file response missing text.");
+              }
+              if (
+                itemOut.has_more === true ||
+                Buffer.byteLength(itemOut.text, "utf8") > MAX_EXPAND_FILE_BYTES
+              ) {
+                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+              }
+              return client.redactDisplayText(itemOut.text);
+            };
+
+            const normalizeRevision = (ref: string | null): string | undefined => {
+              if (!ref) return undefined;
+              if (ref === "HEAD") return "HEAD";
+              const lower = ref.toLowerCase();
+              if (SHA256_COMMIT_PATTERN.test(lower)) {
+                throw makeUserGitError(
+                  "SHA-256 Git commit IDs are not supported by this remote runner.",
+                );
+              }
+              return SHA1_COMMIT_PATTERN.test(lower) ? lower : undefined;
+            };
+
+            if (input.sourceKind === "commit") {
+              const headRevision = normalizeRevision(input.headRef);
+              const baseRevision = normalizeRevision(input.baseRef);
+              if (input.changeType !== "deleted" && !headRevision) {
+                throw makeUserGitError("Selected commit is invalid or no longer available.");
+              }
+              if (input.changeType !== "new" && !baseRevision) {
+                throw makeUserGitError("Selected commit parent is invalid or unavailable.");
+              }
+              const [oldContents, newContents] = await Promise.all([
+                input.changeType === "new" || !baseRevision || baseRevision === EMPTY_GIT_TREE_SHA1
+                  ? Promise.resolve("")
+                  : readBlobChecked(baseRevision, input.oldPath),
+                input.changeType === "deleted" || !headRevision
+                  ? Promise.resolve("")
+                  : readBlobChecked(headRevision, input.newPath),
+              ]);
+              return { oldContents, newContents } satisfies ReviewDiffFileContentsResult;
+            }
+
+            let oldRevision: string | undefined;
+            if (input.changeType !== "new") {
+              if (input.sourceKind === "working-tree") {
+                oldRevision = normalizeRevision(input.baseRef ?? "HEAD");
                 if (!oldRevision) {
-                  throw makeUserGitError(
-                    "Branch range comparison base could not be resolved on the remote runner.",
-                  );
+                  throw makeUserGitError("Working-tree base revision is invalid.");
+                }
+              } else {
+                oldRevision = normalizeRevision(input.baseRef);
+                if (!oldRevision) {
+                  const scan = await scanRemoteGitLogForBase({
+                    client,
+                    ...(input.baseRef ? { explicitBaseRef: input.baseRef } : {}),
+                    firstParent: true,
+                  });
+                  oldRevision = scan.baseCommit ?? undefined;
+                  if (!oldRevision) {
+                    throw makeUserGitError(
+                      "Branch range comparison base could not be resolved on the remote runner.",
+                    );
+                  }
                 }
               }
             }
-          }
 
-          const [oldContents, newContents] = await Promise.all([
-            input.changeType === "new" || !oldRevision
-              ? Promise.resolve("")
-              : readBlobChecked(oldRevision, input.oldPath),
-            input.changeType === "deleted"
-              ? Promise.resolve("")
-              : readWorkingTreeChecked(input.newPath),
-          ]);
-          return { oldContents, newContents } satisfies ReviewDiffFileContentsResult;
-        }),
+            const [oldContents, newContents] = await Promise.all([
+              input.changeType === "new" || !oldRevision
+                ? Promise.resolve("")
+                : readBlobChecked(oldRevision, input.oldPath),
+              input.changeType === "deleted"
+                ? Promise.resolve("")
+                : readWorkingTreeChecked(input.newPath),
+            ]);
+            return { oldContents, newContents } satisfies ReviewDiffFileContentsResult;
+          },
+          options?.enableSessionPool,
+        ),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.getDiffFileContents",

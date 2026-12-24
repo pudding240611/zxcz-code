@@ -1020,6 +1020,18 @@ effectIt.effect.each(["pinned", "moved", "later page moved", "later page unknown
             },
           };
         }
+        if (tool === "read_workspace_changes") {
+          return {
+            output: {
+              branch: "feature",
+              head: { commit: summaryHead },
+              clean: true,
+              non_git_project: false,
+              files_truncated: false,
+              files: [],
+            },
+          };
+        }
         expect(tool).toBe("review_changes");
         const scope = args.scope as { kind: string };
         if (scope.kind === "committed") committedScopes.push(scope);
@@ -1056,11 +1068,18 @@ effectIt.effect.each(["pinned", "moved", "later page moved", "later page unknown
           expect(preview?.incomplete).toBe(true);
           expect(committedScopes).toEqual([]);
         }
-        const scanRequests = [
+        const branchLogRequests = [
+          { head: undefined, skip: undefined },
+          ...(response === "pinned" || response === "moved"
+            ? [{ head: summaryHead, skip: undefined }]
+            : []),
+          ...(laterPage ? [{ head: summaryHead, skip: 100 }] : []),
+        ];
+        const previewRequests = [
           { head: summaryHead, skip: undefined },
           ...(laterPage ? [{ head: summaryHead, skip: 100 }] : []),
         ];
-        expect(requests).toEqual([...scanRequests, ...scanRequests]);
+        expect(requests).toEqual([...branchLogRequests, ...previewRequests]);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -1428,3 +1447,702 @@ for (const stop of ["interruption", "deadline"] as const) {
     }).pipe(Effect.provide(NodeServices.layer));
   });
 }
+
+effectIt.effect(
+  "pools verified read-only MCP sessions with singleflight init, token isolation, and retry-once eviction",
+  () =>
+    Effect.gen(function* () {
+      let initCount = 0;
+      let toolsListCount = 0;
+      let failNextToolCallWith404 = false;
+      const seenTokens = new Set<string>();
+      const initStarted = yield* Deferred.make<void>();
+      const releaseInit = Promise.withResolvers<void>();
+      const transport: typeof fetch = async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        seenTokens.add(headers.get("authorization") ?? "");
+        const req = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (req.method === "initialize") {
+          initCount += 1;
+          if (initCount === 1) {
+            Deferred.doneUnsafe(initStarted, Effect.void);
+            await releaseInit.promise;
+          }
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: {},
+                  experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: initCount } },
+                },
+              },
+            },
+            { headers: { "mcp-session-id": `sess-${initCount}` } },
+          );
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          toolsListCount += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              tools: DEFAULT_RAW_TOOLS.map((name) => ({
+                name,
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              })),
+            },
+          });
+        }
+        if (failNextToolCallWith404) {
+          failNextToolCallWith404 = false;
+          return new Response("session expired", { status: 404 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            structuredContent: {
+              success: true,
+              output: {
+                branch: "main",
+                head: { commit: "1".repeat(40) },
+                clean: true,
+                non_git_project: false,
+                files_truncated: false,
+                files: [],
+              },
+              error: null,
+            },
+            content: [{ type: "text", text: "ok" }],
+          },
+        });
+      };
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const firstFiber = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(initStarted);
+        const secondFiber = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+        }).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        releaseInit.resolve();
+        const [first, second] = yield* Effect.all([
+          Fiber.join(firstFiber),
+          Fiber.join(secondFiber),
+        ]);
+        expect(first?.refName).toBe("main");
+        expect(second?.refName).toBe("main");
+        expect(initCount).toBe(1);
+        expect(toolsListCount).toBe(1);
+
+        const third = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+        });
+        expect(third?.isRepo).toBe(true);
+        expect(initCount).toBe(1);
+
+        failNextToolCallWith404 = true;
+        const fourth = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+        });
+        expect(fourth?.refName).toBe("main");
+        expect(initCount).toBe(2);
+        expect(toolsListCount).toBe(2);
+      }).pipe(Effect.provide(fixture.layer));
+
+      const rotated = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const p = yield* Path.Path;
+        const tokenPath = p.join(
+          p.dirname(p.dirname(rotated.placeholder)),
+          "userdata",
+          "secrets",
+          "workspace-proj-remote-1.token",
+        );
+        yield* fs.writeFileString(tokenPath, "tok-rotated-secret\n");
+        yield* fs.chmod(tokenPath, 0o600);
+        const res = yield* readRemoteLocalStatusIfRemote(rotated.placeholder, {
+          transport,
+          enableSessionPool: true,
+        });
+        expect(res?.refName).toBe("main");
+        expect(initCount).toBe(3);
+        expect(seenTokens.size).toBe(2);
+      }).pipe(Effect.provide(rotated.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "uses read_workspace_changes fast path when clean and falls back to review_changes when dirty lacks line stats",
+  () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      let dirty = false;
+      const transport = makeMcpFetch((tool) => {
+        calls.push(tool);
+        if (tool === "read_workspace_changes") {
+          return {
+            output: dirty
+              ? {
+                  branch: "feat/fast",
+                  head: { commit: "2".repeat(40) },
+                  clean: false,
+                  non_git_project: false,
+                  files_truncated: false,
+                  files: [{ path: "a.ts", status: "modified" }],
+                }
+              : {
+                  branch: "main",
+                  head: { commit: "1".repeat(40) },
+                  clean: true,
+                  non_git_project: false,
+                  files_truncated: false,
+                  files: [],
+                },
+          };
+        }
+        expect(tool).toBe("review_changes");
+        return {
+          output: {
+            summary: {
+              branch: "feat/fast",
+              head: { commit: "2".repeat(40) },
+              non_git_project: false,
+            },
+            diff: { files: [], has_more: false, truncated: false },
+            files: [{ path: "a.ts", additions: 4, deletions: 1 }],
+          },
+        };
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const cleanStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+        });
+        expect(cleanStatus?.refName).toBe("main");
+        expect(cleanStatus?.hasWorkingTreeChanges).toBe(false);
+        expect(calls).toEqual(["read_workspace_changes"]);
+
+        calls.length = 0;
+        dirty = true;
+        const dirtyStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+        });
+        expect(dirtyStatus?.refName).toBe("feat/fast");
+        expect(dirtyStatus?.workingTree).toEqual({
+          files: [{ path: "a.ts", insertions: 4, deletions: 1 }],
+          insertions: 4,
+          deletions: 1,
+        });
+        expect(calls).toEqual(["read_workspace_changes", "review_changes"]);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "runs read_workspace_changes and page-0 read_git_log in parallel for getBranchCommits and skips duplicate log calls when head matches",
+  () =>
+    Effect.gen(function* () {
+      const headSha = "3".repeat(40);
+      const mainSha = "4".repeat(40);
+      let logCalls = 0;
+      const transport = makeMcpFetch((tool) => {
+        if (tool === "read_workspace_changes") {
+          return {
+            output: {
+              branch: "feat/parallel",
+              head: { commit: headSha },
+              clean: true,
+              non_git_project: false,
+              files_truncated: false,
+              files: [],
+            },
+          };
+        }
+        if (tool === "read_git_log") {
+          logCalls += 1;
+          return {
+            output: {
+              head_commit: headSha,
+              commits: [
+                {
+                  hash: headSha,
+                  parents: [mainSha],
+                  subject: "feat",
+                  refs: ["HEAD -> feat/parallel"],
+                },
+                { hash: mainSha, parents: [], subject: "base", refs: ["main"] },
+              ],
+              truncated: false,
+            },
+          };
+        }
+        throw new Error(`Unexpected tool call: ${tool}`);
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const commits = yield* readRemoteBranchCommitsIfRemote(
+          { cwd: fixture.placeholder },
+          { transport },
+        );
+        expect(commits?.commits.map((c) => c.sha)).toEqual([headSha]);
+        expect(logCalls).toBe(1);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "isolates aborted singleflight callers, suppresses unhandled init rejections, isolates transport buckets, and evicts oldest lastUsedAt",
+  () =>
+    Effect.gen(function* () {
+      const initStarted = yield* Deferred.make<void>();
+      const releaseInit = Promise.withResolvers<void>();
+      let initCount = 0;
+      const transportA: typeof fetch = async (_url, init) => {
+        const req = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+        if (req.method === "initialize") {
+          initCount += 1;
+          if (initCount === 1) {
+            Deferred.doneUnsafe(initStarted, Effect.void);
+            await releaseInit.promise;
+          }
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: {},
+                  experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: initCount } },
+                },
+              },
+            },
+            { headers: { "mcp-session-id": `sess-a-${initCount}` } },
+          );
+        }
+        if (req.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (req.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              tools: DEFAULT_RAW_TOOLS.map((name) => ({
+                name,
+                inputSchema: { type: "object", properties: { project: { type: "string" } } },
+              })),
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            structuredContent: {
+              success: true,
+              output: {
+                branch: "main",
+                head: { commit: "1".repeat(40) },
+                clean: true,
+                non_git_project: false,
+                files_truncated: false,
+                files: [],
+              },
+              error: null,
+            },
+            content: [{ type: "text", text: "ok" }],
+          },
+        });
+      };
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const firstFiber = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: transportA,
+          enableSessionPool: true,
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(initStarted);
+        const secondFiber = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: transportA,
+          enableSessionPool: true,
+        }).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(firstFiber);
+        releaseInit.resolve();
+        const second = yield* Fiber.join(secondFiber);
+        expect(second?.refName).toBe("main");
+        expect(initCount).toBe(1);
+
+        // Separate transport function uses an independent WeakMap session bucket.
+        let initCountB = 0;
+        const transportB: typeof fetch = async (url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as { method: string };
+          if (req.method === "initialize") initCountB += 1;
+          return transportA(url, init);
+        };
+        const resB = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: transportB,
+          enableSessionPool: true,
+        });
+        expect(resB?.refName).toBe("main");
+        expect(initCountB).toBe(1);
+        expect(initCount).toBe(2);
+      }).pipe(Effect.provide(fixture.layer));
+
+      // Background singleflight init failure after caller interrupt must not raise unhandledRejection.
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        const failInitStarted = yield* Deferred.make<void>();
+        const releaseFailInit = Promise.withResolvers<void>();
+        const failingTransport: typeof fetch = async () => {
+          Deferred.doneUnsafe(failInitStarted, Effect.void);
+          await releaseFailInit.promise;
+          return new Response("boom", { status: 503 });
+        };
+        const failFixture = yield* makeRemoteFixture();
+        const failFiber = yield* readRemoteLocalStatusIfRemote(failFixture.placeholder, {
+          transport: failingTransport,
+          enableSessionPool: true,
+        }).pipe(Effect.provide(failFixture.layer), Effect.forkScoped);
+        yield* Deferred.await(failInitStarted);
+        yield* Fiber.interrupt(failFiber);
+        releaseFailInit.reject(new Error("socket reset"));
+        yield* Effect.yieldNow;
+        yield* Effect.promise(() => Promise.resolve());
+        expect(unhandled).toHaveLength(0);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+
+      // Pool max-size (16) evicts oldest lastUsedAt rather than stale insertion order.
+      let nowMs = 1_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      try {
+        const poolInits: string[] = [];
+        const lruTransport: typeof fetch = async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          const token = headers.get("authorization") ?? "";
+          const req = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string };
+          if (req.method === "initialize") {
+            poolInits.push(token);
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": `sess-${poolInits.length}` } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: DEFAULT_RAW_TOOLS.map((name) => ({
+                  name,
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                })),
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  branch: "main",
+                  head: { commit: "1".repeat(40) },
+                  clean: true,
+                  non_git_project: false,
+                  files_truncated: false,
+                  files: [],
+                },
+                error: null,
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        const lruFixture = yield* makeRemoteFixture();
+        const fs = yield* FileSystem.FileSystem;
+        const p = yield* Path.Path;
+        const tokenPath = p.join(
+          p.dirname(p.dirname(lruFixture.placeholder)),
+          "userdata",
+          "secrets",
+          "workspace-proj-remote-1.token",
+        );
+        const runWithToken = (tok: string) =>
+          Effect.gen(function* () {
+            yield* fs.writeFileString(tokenPath, `${tok}\n`);
+            yield* fs.chmod(tokenPath, 0o600);
+            return yield* readRemoteLocalStatusIfRemote(lruFixture.placeholder, {
+              transport: lruTransport,
+              enableSessionPool: true,
+            }).pipe(Effect.provide(lruFixture.layer));
+          });
+
+        for (let i = 0; i < 16; i += 1) {
+          nowMs += 10;
+          yield* runWithToken(`tok-${i}`);
+        }
+        // Touch tok-0 so tok-1 becomes the oldest lastUsedAt.
+        nowMs += 10;
+        yield* runWithToken("tok-0");
+        // Inserting tok-16 must evict tok-1 while retaining tok-0.
+        nowMs += 10;
+        yield* runWithToken("tok-16");
+        expect(poolInits).toHaveLength(17);
+
+        nowMs += 10;
+        yield* runWithToken("tok-0");
+        expect(poolInits).toHaveLength(17);
+
+        nowMs += 10;
+        yield* runWithToken("tok-1");
+        expect(poolInits).toHaveLength(18);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "retries newly created sessions once on 404, skips retry on 403/readFiles tool errors, and rethrows review_changes transport errors",
+  () =>
+    Effect.gen(function* () {
+      const makeSessionTransport = (
+        onTool: (
+          tool: string,
+          callIndex: number,
+        ) => Response | { readonly output: Record<string, unknown>; readonly success?: boolean },
+        rawTools = DEFAULT_RAW_TOOLS,
+      ) => {
+        let initCount = 0;
+        let toolCallCount = 0;
+        const transport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string };
+          };
+          if (req.method === "initialize") {
+            initCount += 1;
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: { surface: "zxcz-v1", current_admission_seq: initCount },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": `sess-${initCount}` } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: rawTools.map((name) => ({
+                  name,
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                })),
+              },
+            });
+          }
+          toolCallCount += 1;
+          const out = onTool(req.params?.name ?? "", toolCallCount);
+          if (out instanceof Response) return out;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: out.success ?? true,
+                output: out.output,
+                error: out.success === false ? "tool failed" : null,
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+        return {
+          transport,
+          getInitCount: () => initCount,
+          getToolCallCount: () => toolCallCount,
+        };
+      };
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        // 1. Newly created session (reused === false) hitting HTTP 404 on first tool call retries once.
+        const fresh404 = makeSessionTransport((_tool, callIndex) =>
+          callIndex === 1
+            ? new Response("missing session", { status: 404 })
+            : {
+                output: {
+                  branch: "main",
+                  head: { commit: "1".repeat(40) },
+                  clean: true,
+                  non_git_project: false,
+                  files_truncated: false,
+                  files: [],
+                },
+              },
+        );
+        const recovered = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: fresh404.transport,
+          enableSessionPool: true,
+        });
+        expect(recovered?.refName).toBe("main");
+        expect(fresh404.getInitCount()).toBe(2);
+        expect(fresh404.getToolCallCount()).toBe(2);
+
+        // 2. HTTP 403 is non-evictable and must not retry.
+        const forbidden = makeSessionTransport(() => new Response("forbidden", { status: 403 }));
+        const forbiddenErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: forbidden.transport,
+            enableSessionPool: true,
+          }),
+        );
+        expect(forbiddenErr._tag).toBe("GitCommandError");
+        expect(forbidden.getInitCount()).toBe(1);
+        expect(forbidden.getToolCallCount()).toBe(1);
+
+        // 3. Tool-level read_files failure does not trigger eviction or retry.
+        const readFilesFail = makeSessionTransport(() => ({
+          success: false,
+          output: { items: [] },
+        }));
+        const readErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "new",
+              baseRef: null,
+              headRef: "HEAD",
+              oldPath: "a.ts",
+              newPath: "a.ts",
+            },
+            { transport: readFilesFail.transport, enableSessionPool: true },
+          ),
+        );
+        expect(readErr._tag).toBe("GitCommandError");
+        expect(readFilesFail.getInitCount()).toBe(1);
+        expect(readFilesFail.getToolCallCount()).toBe(1);
+
+        // 4. readLocalStatus rethrows review_changes HTTP 404 (recovers via retry) and 503 (fails closed)
+        // even when read_workspace_changes returned dirty files without line stats.
+        const dirtyNoStats = {
+          output: {
+            branch: "feat/dirty",
+            head: { commit: "2".repeat(40) },
+            clean: false,
+            non_git_project: false,
+            files_truncated: false,
+            files: [{ path: "a.ts", status: "modified" }],
+          },
+        };
+        const status404 = makeSessionTransport((tool, idx) => {
+          if (tool === "read_workspace_changes") return dirtyNoStats;
+          if (idx === 2) return new Response("expired", { status: 404 });
+          return {
+            output: {
+              summary: { branch: "feat/dirty", non_git_project: false },
+              diff: { files: [], has_more: false, truncated: false },
+              files: [{ path: "a.ts", additions: 2, deletions: 1 }],
+            },
+          };
+        });
+        const statusAfterRetry = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: status404.transport,
+          enableSessionPool: true,
+        });
+        expect(statusAfterRetry?.workingTree).toEqual({
+          files: [{ path: "a.ts", insertions: 2, deletions: 1 }],
+          insertions: 2,
+          deletions: 1,
+        });
+        expect(status404.getInitCount()).toBe(2);
+
+        const status503 = makeSessionTransport((tool) =>
+          tool === "read_workspace_changes"
+            ? dirtyNoStats
+            : new Response("unavailable", { status: 503 }),
+        );
+        const status503Err = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: status503.transport,
+            enableSessionPool: true,
+          }),
+        );
+        expect(status503Err._tag).toBe("GitCommandError");
+        expect(status503.getInitCount()).toBe(2);
+
+        // 5. getBranchCommits without read_workspace_changes rethrows review_changes transport errors.
+        const commits503 = makeSessionTransport(
+          () => new Response("unavailable", { status: 503 }),
+          ["review_changes", "read_git_log"],
+        );
+        const commits503Err = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder },
+            { transport: commits503.transport, enableSessionPool: true },
+          ),
+        );
+        expect(commits503Err._tag).toBe("GitCommandError");
+        expect(commits503.getInitCount()).toBe(2);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
