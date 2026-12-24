@@ -16923,6 +16923,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* harness.hasPendingBackgroundWork,
           "the notice reached Claude after its last request, so a wake turn is still owed",
         );
+        assert.isFalse(yield* harness.runtime.releaseOnNetworkChange!);
         assert.deepStrictEqual(
           publishedRoster(harness).map((task) => task.taskId),
           [WAKE_TASK_ID],
@@ -16931,6 +16932,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.offerAndWait(wakeTurnInit);
         yield* harness.offerAndWait(wakeAssistant);
         yield* harness.awaitContinuation(1);
+        assert.isFalse(yield* harness.runtime.releaseOnNetworkChange!);
         yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
             threadId: harness.threadId,
@@ -16947,6 +16949,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.offerAndWait(wakeResult);
         yield* harness.awaitTerminal(2);
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.isTrue(yield* harness.runtime.releaseOnNetworkChange!);
         assert.deepStrictEqual(publishedRoster(harness), []);
       }).pipe(
         Effect.provide(

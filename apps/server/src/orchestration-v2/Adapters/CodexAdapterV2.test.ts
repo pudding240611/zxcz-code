@@ -11236,6 +11236,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             event.turnItem.status === "running",
         ),
       );
+      const parentStillWorks = harness.runtime.hasPendingBackgroundWorkForThread!(
+        harness.providerThread,
+      );
+      assert.isTrue(yield* parentStillWorks);
       const providerTurnId = harness.events.find(
         (
           event,
@@ -11253,6 +11257,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       yield* harness.awaitTerminal(1);
       assert.equal(harness.terminalEvents()[0]?.status, "interrupted");
+      assert.isFalse(yield* parentStillWorks);
       const childCommandUpdates = harness.events.filter(
         (
           event,
@@ -11352,6 +11357,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             event.turnItem.status === "running",
         ),
       );
+      const parentStillWorks = harness.runtime.hasPendingBackgroundWorkForThread!(
+        harness.providerThread,
+      );
+      assert.isTrue(yield* parentStillWorks);
       const providerTurnId = harness.events.find(
         (
           event,
