@@ -804,7 +804,8 @@ export function EnvironmentMemorySettings() {
   const environmentId = scope.kind === "environment" ? scope.environmentId : null;
   const canRead = useAtomValue(memoryEnvironment.canRead(environmentId));
   const supportsEnvironmentProfile =
-    environment?.serverConfig?.environment.capabilities.environmentProfile === true;
+    environment?.serverConfig?.environment.capabilities.environmentProfile === true ||
+    environment?.serverConfig?.environment.capabilities.profileRoaming === true;
   const activeProfile =
     environment?.serverConfig?.settings?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
   if (environmentId === null)
