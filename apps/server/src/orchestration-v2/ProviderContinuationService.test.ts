@@ -24,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -93,6 +94,10 @@ const makeGuard = Effect.fnUntraced(function* (completed?: Deferred.Deferred<voi
   };
 });
 
+const layerEmptyOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+  awaitRestartContinuations: () => Effect.void,
+});
+
 function layerTest(input: {
   readonly dispatched: Queue.Queue<unknown>;
   readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
@@ -108,7 +113,12 @@ function layerTest(input: {
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+      Layer.mergeAll(
+        IdAllocator.layer,
+        ProviderContinuationRequests.layer,
+        layerThreads,
+        layerEmptyOutbox,
+      ),
     ),
   );
   return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
@@ -284,7 +294,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerEmptyOutbox,
+            ),
           ),
         );
 
@@ -348,7 +363,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerEmptyOutbox,
+            ),
           ),
         );
 
@@ -397,7 +417,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerEmptyOutbox,
+            ),
           ),
         );
 
@@ -444,7 +469,12 @@ describe("ProviderContinuationService", () => {
         });
         const layerWorker = ProviderContinuationService.layer.pipe(
           Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+            Layer.mergeAll(
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              layerThreads,
+              layerEmptyOutbox,
+            ),
           ),
         );
 
@@ -660,5 +690,59 @@ describe("ProviderContinuationService", () => {
         );
       });
     },
+  );
+
+  it.effect("waits for restart continuations before reading a delegated completion", () =>
+    Effect.gen(function* () {
+      const releaseContinuation = yield* Deferred.make<void>();
+      const waited = yield* Deferred.make<void>();
+      const read = yield* Ref.make(false);
+      const dispatched = yield* Queue.unbounded<unknown>();
+      const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: () =>
+          Ref.set(read, true).pipe(Effect.andThen(Effect.succeed(delegatedProjection()))),
+        dispatch: (command) => Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+      });
+      const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        awaitRestartContinuations: () =>
+          Deferred.succeed(waited, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseContinuation)),
+          ),
+      });
+      const layerWorker = ProviderContinuationService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            ProviderContinuationRequests.layer,
+            layerThreads,
+            layerOutbox,
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer({
+          threadId,
+          providerThreadId,
+          driver,
+          detail: null,
+          delivery: "message_text",
+          delegatedCompletion: {
+            parentRunId,
+            generation: 1,
+            messageId: delegatedMessageId,
+          },
+        });
+        yield* Deferred.await(waited);
+        assert.isFalse(yield* Ref.get(read));
+        yield* Deferred.succeed(releaseContinuation, undefined);
+        yield* Queue.take(dispatched);
+        assert.isTrue(yield* Ref.get(read));
+      }).pipe(
+        Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
+        Effect.scoped,
+      );
+    }),
   );
 });

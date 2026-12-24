@@ -573,6 +573,10 @@ export const validateModelOptions = (
     : Effect.succeed(normalized);
 };
 
+function workingTaskStatus(runStatus: OrchestrationV2Run["status"]) {
+  return runStatus === "queued" || runStatus === "starting" ? runStatus : "running";
+}
+
 function taskStatusForRun(
   run: Pick<OrchestrationV2Run, "status" | "restartCancelledBackgroundWork"> | undefined,
 ): OrchestratorMcpDelegateTaskResult["status"] {
@@ -2184,9 +2188,7 @@ const make = Effect.gen(function* () {
             task.cancelledRunId !== undefined && runStatus === "completed"
             ? "interrupted"
             : runStatus
-          : runStatus === "queued" || runStatus === "starting"
-            ? runStatus
-            : "running";
+          : workingTaskStatus(runStatus);
     const derivedResult =
       task.result !== null
         ? task.result
@@ -2380,9 +2382,10 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
-        ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
-          ? "starting"
-          : "running"
+        ? workingTaskStatus(
+            (yield* remoteDelegation.runStatus(scope, task)) ??
+              (task.status === "pending" ? "queued" : "running"),
+          )
         : task.status === "completed" ||
             task.status === "failed" ||
             task.status === "cancelled" ||
