@@ -4010,6 +4010,22 @@ export const layerWithOptions = (
                 // A session that is kept waits this once, then has a new connection.
                 existing?.internetAddressByThread.set(input.threadId, dead ? now : last);
               }
+              if (
+                existing?.runtime.programReplaced &&
+                existing.busyTurns.size === 0 &&
+                existing.idleFiber !== null &&
+                (yield* existing.runtime.programReplaced)
+              ) {
+                // Re-read after the file check so an active turn or timer change is never preempted.
+                const latest = (yield* Ref.get(sessions)).get(key);
+                if (latest && latest.busyTurns.size === 0 && latest.idleFiber !== null) {
+                  yield* releaseIfStillIdle({
+                    providerSessionId: input.providerSessionId,
+                    idleFiber: latest.idleFiber,
+                  });
+                }
+                existing = (yield* Ref.get(sessions)).get(key);
+              }
               if (existing !== undefined) {
                 const attached = existing.attachedThreadIds.has(input.threadId);
                 if (!attached && !existing.supportsMultipleProviderThreads) {

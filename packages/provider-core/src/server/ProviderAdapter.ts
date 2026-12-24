@@ -642,6 +642,12 @@ export interface ProviderAdapterV2TurnInput {
   readonly resolveLatestMessageText?: () => Effect.Effect<string | null>;
   /** Leading characters of `message.text` that are inline handoff context, not the user's words. */
   readonly inlineContextLength?: number;
+  /**
+   * Run right before the prompt can first reach the provider, after every wait that sends nothing.
+   * A start interrupted before this delivered nothing, so the native session stays usable. If it
+   * fails, fail the start without sending the prompt.
+   */
+  readonly onPromptOffer?: Effect.Effect<void, ProviderAdapterTurnStartError>;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{
@@ -837,6 +843,8 @@ export interface ProviderAdapterV2SessionRuntime {
    * resume the conversation, and pending background work is reported accurately.
    */
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
+  /** Whether something outside zxcz Code deleted or replaced the program this process runs. */
+  readonly programReplaced?: Effect.Effect<boolean>;
   readonly getModelContextWindow?: (
     modelSelection: ModelSelection,
     cwd?: string | null,

@@ -852,6 +852,30 @@ describe("handoff delivery", () => {
     }),
   );
 
+  it.effect("defers pending status until offered runs for inline-only delivery", () =>
+    Effect.gen(function* () {
+      let durable = handoff;
+      const statuses: Array<string> = [];
+      const result = yield* deliverContextHandoffs({
+        handoffs: [durable],
+        providerThread,
+        budget: 16_000,
+        alreadyDeliveredItemIds: new Set(),
+        persist: (value) =>
+          Effect.sync(() => {
+            durable = value;
+            if (value.delivery !== undefined) statuses.push(value.delivery.status);
+          }),
+      });
+      assert.deepEqual(statuses, []);
+      assert.isUndefined(durable.delivery);
+      yield* result.offered;
+      assert.deepEqual(statuses, ["pending"]);
+      yield* result.delivered;
+      assert.deepEqual(statuses, ["pending", "inline"]);
+    }),
+  );
+
   it.effect("fails before delivery when even the coverage marker cannot fit", () =>
     Effect.gen(function* () {
       let calls = 0;

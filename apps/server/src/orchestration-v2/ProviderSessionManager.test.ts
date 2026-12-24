@@ -519,6 +519,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
+    readonly programReplaced?: Effect.Effect<boolean>;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly interruptTurn?: Effect.Effect<void>;
@@ -652,6 +653,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.releaseOnNetworkChange === undefined
             ? {}
             : { releaseOnNetworkChange: options.releaseOnNetworkChange }),
+          ...(options.programReplaced === undefined
+            ? {}
+            : { programReplaced: options.programReplaced }),
           ensureThread: () => unimplemented("ensureThread unused in test"),
           resumeThread: (threadInput) =>
             Ref.update(state, (current) => ({
@@ -752,6 +756,7 @@ function layerTest(input: {
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
+  readonly programReplaced?: Effect.Effect<boolean>;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
   readonly interruptTurn?: Effect.Effect<void>;
@@ -814,6 +819,7 @@ function layerTest(input: {
       ...(input.releaseOnNetworkChange === undefined
         ? {}
         : { releaseOnNetworkChange: input.releaseOnNetworkChange }),
+      ...(input.programReplaced === undefined ? {} : { programReplaced: input.programReplaced }),
       ...(input.hangSessionScopeClose === undefined
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
@@ -7545,6 +7551,41 @@ it.effect.each<{
           ),
         };
       }),
+    );
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 reopens an idle session whose program was replaced", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const replaced = yield* Ref.make(false);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-program-replaced");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const input = { threadId, providerSessionId, modelSelection, runtimePolicy };
+      const first = yield* manager.open(input);
+      assert.strictEqual(yield* manager.open(input), first);
+      yield* Ref.set(replaced, true);
+      const second = yield* manager.open(input);
+      assert.notStrictEqual(second, first);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          capabilities: ExclusiveCapabilities,
+          programReplaced: Ref.get(replaced),
+        }),
+      ),
     );
   }),
 );
