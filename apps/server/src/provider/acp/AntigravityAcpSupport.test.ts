@@ -46,22 +46,21 @@ function makeModelRuntime(
   failure?: EffectAcpErrors.AcpError,
 ) {
   const selections: string[] = [];
-  const setModel = Effect.fn("AntigravityAcpSupportTest.setModel")(function* (model: string) {
-    if (failure) return yield* failure;
-    selections.push(model);
-  });
   const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
     configId: string,
     value: string | boolean,
-    options?: { readonly allowUnlistedValue?: boolean },
+    options?: { readonly allowUnlistedValue?: boolean; readonly resendCurrentValue?: boolean },
   ) {
+    const current = configOptions.find((option) => option.id === configId)?.currentValue;
+    if (current === value && options?.resendCurrentValue !== true) return { configOptions };
     selections.push(
       `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
     );
+    if (failure) return yield* failure;
     return { configOptions };
   });
   return {
-    runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
+    runtime: { getConfigOptions: Effect.succeed(configOptions), setConfigOption },
     selections,
   };
 }
@@ -309,7 +308,7 @@ describe("applyAntigravityAcpModelSelection", () => {
       });
 
       expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+      expect(selections).toEqual(["model=gemini-saved"]);
     }),
   );
 
@@ -339,7 +338,16 @@ describe("applyAntigravityAcpModelSelection", () => {
         mapError: (cause) => cause,
       });
       expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+      expect(selections).toEqual(["model=gemini-saved"]);
+
+      const { runtime: advertised, selections: advertisedSelections } = makeModelRuntime();
+      yield* applyAntigravityAcpModelSelection({
+        runtime: advertised,
+        model: ANTIGRAVITY_DEFAULT_MODEL,
+        defaultModel: "gemini-default",
+        mapError: (cause) => cause,
+      });
+      expect(advertisedSelections).toEqual(["model=gemini-default"]);
 
       const { runtime: other, selections: otherSelections } = makeModelRuntime();
       const fallback = yield* applyAntigravityAcpModelSelection({
@@ -353,24 +361,38 @@ describe("applyAntigravityAcpModelSelection", () => {
     }),
   );
 
-  it.effect.each(["gemini-removed", "Gemini saved", "gemini-saved[reasoning=high]"])(
-    "rejects unavailable or non-native model ID %s without selecting a fallback",
-    (model) =>
-      Effect.gen(function* () {
-        const { runtime, selections } = makeModelRuntime();
-        const error = yield* applyAntigravityAcpModelSelection({
-          runtime,
-          model,
-          mapError: (cause) => cause,
-        }).pipe(Effect.flip);
+  it.effect("lets the agent decide on a model the live session does not list", () =>
+    Effect.gen(function* () {
+      // The agent reports an accepted model as current without adding it to the session's list.
+      const { runtime, selections } = makeModelRuntime([
+        { ...modelConfig, currentValue: "gemini-added-later" },
+      ]);
+      const model = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        model: "gemini-added-later",
+        mapError: (cause) => cause,
+      });
 
-        expect(error).toMatchObject({
-          _tag: "AcpRequestError",
-          code: -32602,
-          errorMessage: expect.stringContaining(`'${model}' is unavailable`),
-        });
-        expect(selections).toEqual([]);
-      }),
+      expect(model).toBe("gemini-added-later");
+      expect(selections).toEqual(["model=gemini-added-later (unlisted)"]);
+    }),
+  );
+
+  it.effect("reports the agent's refusal of an unlisted model without selecting a fallback", () =>
+    Effect.gen(function* () {
+      const refusal = EffectAcpErrors.AcpRequestError.invalidParams(
+        "Unknown model ID: gemini-removed",
+      );
+      const { runtime, selections } = makeModelRuntime([modelConfig], refusal);
+      const error = yield* applyAntigravityAcpModelSelection({
+        runtime,
+        model: "gemini-removed",
+        mapError: (cause) => cause,
+      }).pipe(Effect.flip);
+
+      expect(error).toBe(refusal);
+      expect(selections).toEqual(["model=gemini-removed (unlisted)"]);
+    }),
   );
 
   it.effect("accepts exact model IDs from grouped native options", () =>
@@ -388,7 +410,7 @@ describe("applyAntigravityAcpModelSelection", () => {
       });
 
       expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+      expect(selections).toEqual(["model=gemini-saved"]);
     }),
   );
 
