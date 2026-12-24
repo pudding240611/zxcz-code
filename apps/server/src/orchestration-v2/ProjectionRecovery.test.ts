@@ -1729,3 +1729,101 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
 );
+
+it.effect("expires a runless background approval and cancels its node and card on startup", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const now = yield* DateTime.now;
+    const threadId = yield* createThread("background-approval-expiry");
+    const providerThreadId = ProviderThreadId.make(`provider-thread:${threadId}`);
+    const providerSessionId = ProviderSessionId.make(`session:${threadId}`);
+    const nodeId = NodeId.make(`node:${threadId}:bg-approval`);
+    const requestId = RuntimeRequestId.make(`req:${threadId}:bg-approval`);
+    const itemId = TurnItemId.make(`item:${threadId}:bg-approval`);
+    const rootNodeId = NodeId.make(`node:${threadId}:root`);
+    yield* createRun(threadId, "completed", { providerThreadId, rootNodeId });
+    yield* projections.apply({
+      id: EventId.make(`event:${threadId}:bg-node`),
+      type: "node.updated",
+      threadId,
+      nodeId,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: rootNodeId,
+        rootNodeId,
+        kind: "approval_request",
+        status: "waiting",
+        countsForRun: false,
+        providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: requestId,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make(`event:${threadId}:bg-req`),
+      type: "runtime-request.updated",
+      threadId,
+      nodeId,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: { driver, nativeId: "bg-approval", strength: "strong" },
+        kind: "command",
+        status: "pending",
+        responseCapability: { type: "live", providerSessionId, supportsFeedback: true },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make(`event:${threadId}:bg-item`),
+      type: "turn-item.updated",
+      threadId,
+      nodeId,
+      driver,
+      providerInstanceId,
+      occurredAt: now,
+      payload: {
+        id: itemId,
+        threadId,
+        runId: null,
+        nodeId,
+        providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "approval_request",
+        requestId,
+        requestKind: "command",
+        prompt: "rm -rf build",
+      },
+    });
+
+    yield* recovery.reconcile("startup");
+
+    const projection = yield* projections.getThreadProjection(threadId);
+    assert.equal(projection.runtimeRequests.find((r) => r.id === requestId)?.status, "expired");
+    assert.equal(projection.nodes.find((n) => n.id === nodeId)?.status, "cancelled");
+    assert.equal(projection.turnItems.find((i) => i.id === itemId)?.status, "cancelled");
+  }).pipe(Effect.provide(layerRecoveryTest)),
+);
