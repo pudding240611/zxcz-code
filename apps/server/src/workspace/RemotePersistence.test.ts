@@ -843,4 +843,354 @@ effectIt.layer(NodeServices.layer)("RemotePersistence", (it) => {
         });
       }),
   );
+
+  it.effect(
+    "reconciles a released writer with pending work observe-only when another thread wakes, while preserving same-thread rebind",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir, secretsDir, stateFile, placeholderA } = yield* setupFixture();
+        let jobTerminal = false;
+        const runnerCalls: Array<string> = [];
+        const transport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method?: string;
+            params?: { name?: string };
+          };
+          const id = req.id ?? 1;
+          if (req.method === "initialize") {
+            return Response.json(
+              { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+              { headers: { "mcp-session-id": "s-released-reconcile" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                tools: [
+                  {
+                    name: "list_project_files",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                  {
+                    name: "run_shell",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, command: { type: "string" } },
+                    },
+                  },
+                  {
+                    name: "observe_jobs",
+                    inputSchema: { type: "object", properties: { items: { type: "array" } } },
+                  },
+                  {
+                    name: "stop_job",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, job_id: { type: "string" } },
+                    },
+                  },
+                ],
+              },
+            });
+          }
+          const name = req.params?.name ?? "";
+          runnerCalls.push(name);
+          if (name === "list_project_files") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "README.md\n" }] },
+            });
+          }
+          if (name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text:
+                      "pending\n" +
+                      "stdout:\nrunning child task\n" +
+                      'next: observe_jobs items=[{"after_observation_token":"tok_c1","job_id":"wc_job_child_1"}] wait_secs=55\n',
+                  },
+                ],
+              },
+            });
+          }
+          if (name === "observe_jobs") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: jobTerminal
+                      ? "timeout; exit_code: -1\n" +
+                        "stdout:\nfinished\n" +
+                        "job_id: wc_job_child_1\n" +
+                        "observation_token: tok_c2\n" +
+                        "command_execution_state: timed_out\n" +
+                        "Effects may be incomplete or unknown; inspect the retained Job and target state before retrying.\n" +
+                        "error: job timed out after 20 seconds\n"
+                      : "pending\nstdout:\nstill running\njob_id: wc_job_child_1\ncommand_execution_state: running\n",
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+        };
+
+        const routes = new RemoteRoutes(
+          makeFileBackedRemoteRoutesOptions({
+            stateDir,
+            secretsDir,
+            transport,
+            connectOptions: { stopTimeoutMs: 1_500 },
+          }),
+        );
+        yield* runP(() => routes.loadPersistedState());
+
+        const childProxy1 = yield* runP(() => connectWorkspace(BINDING_A, "test-token", transport));
+        const releaseChild1 = routes.bind(THREAD_A, BINDING_A, childProxy1, RUN_A, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        });
+        yield* runP(() =>
+          childProxy1.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "long-cmd" } },
+          }),
+        );
+        // Normal turn exit (no prepareStop): proxy closes and moves into pendingStopEntries with live proxy.
+        releaseChild1();
+        expect(routes.hasUnreconciledWriter(BINDING_A.remoteProject)).toBe(true);
+        expect(routes.hasUnreconciledWriter(BINDING_A.remoteProject, THREAD_B)).toBe(true);
+        expect(routes.hasUnreconciledWriter(BINDING_A.remoteProject, THREAD_A)).toBe(false);
+
+        // While the job is still running, another thread's reconcileProject is observe-only and fails closed.
+        const stillRunning = yield* runP(() => routes.reconcileProject(BINDING_A.remoteProject));
+        expect(stillRunning.confirmed).toBe(false);
+        expect(stillRunning.detail).toContain("wc_job_child_1");
+        expect(runnerCalls).toContain("observe_jobs");
+        expect(runnerCalls).not.toContain("stop_job");
+        const parentProxy = yield* runP(() => connectWorkspace(BINDING_A, "test-token", transport));
+        expect(() =>
+          routes.bind(THREAD_B, BINDING_A, parentProxy, RUN_B, {
+            projectId: PROJECT_A,
+            cwd: placeholderA,
+          }),
+        ).toThrow(/busy/i);
+
+        // Same-thread rebind still works while the job is active and adopts pending state.
+        const childProxy2 = yield* runP(() => connectWorkspace(BINDING_A, "test-token", transport));
+        const releaseChild2 = routes.bind(THREAD_A, BINDING_A, childProxy2, RUN_A, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        });
+        expect(childProxy2.exportPendingState?.().activeJobIds).toEqual(["wc_job_child_1"]);
+        releaseChild2();
+
+        // Once the job reaches terminal on the runner, reconcileProject confirms and releases the writer lock.
+        jobTerminal = true;
+        const settled = yield* runP(() => routes.reconcileProject(BINDING_A.remoteProject));
+        expect(settled.confirmed).toBe(true);
+        expect(runnerCalls).not.toContain("stop_job");
+        expect(routes.hasUnreconciledWriter(BINDING_A.remoteProject)).toBe(false);
+        expect(routes.hasConfirmedStop(THREAD_A, (o) => o === RUN_A)).toBe(true);
+        yield* runP(() => routes.flushPersistence());
+        expect(yield* fs.exists(stateFile)).toBe(false);
+
+        const releaseParent = routes.bind(THREAD_B, BINDING_A, parentProxy, RUN_B, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        });
+        releaseParent();
+        parentProxy.close();
+        childProxy1.close();
+        childProxy2.close();
+      }),
+  );
+
+  it.effect(
+    "serializes concurrent observe-only reconcileProject and prepareStop without letting stale active observations re-activate a stopped job",
+    () =>
+      Effect.gen(function* () {
+        const { stateDir, secretsDir, placeholderA } = yield* setupFixture();
+        let stopRequested = false;
+        let observeCount = 0;
+        const firstObserveStarted = Promise.withResolvers<void>();
+        const releaseFirstObserve = Promise.withResolvers<void>();
+        const transport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method?: string;
+            params?: { name?: string };
+          };
+          const id = req.id ?? 1;
+          if (req.method === "initialize") {
+            return Response.json(
+              { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+              { headers: { "mcp-session-id": "s-concurrent-stop-reconcile" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                tools: [
+                  {
+                    name: "list_project_files",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                  {
+                    name: "run_shell",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, command: { type: "string" } },
+                    },
+                  },
+                  {
+                    name: "observe_jobs",
+                    inputSchema: { type: "object", properties: { items: { type: "array" } } },
+                  },
+                  {
+                    name: "stop_job",
+                    inputSchema: {
+                      type: "object",
+                      properties: { project: { type: "string" }, job_id: { type: "string" } },
+                    },
+                  },
+                ],
+              },
+            });
+          }
+          const name = req.params?.name ?? "";
+          if (name === "list_project_files") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "README.md\n" }] },
+            });
+          }
+          if (name === "run_shell") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text:
+                      "pending\nstdout:\nrunning\n" +
+                      'next: observe_jobs items=[{"after_observation_token":"tok_r1","job_id":"wc_job_race_1"}] wait_secs=55\n',
+                  },
+                ],
+              },
+            });
+          }
+          if (name === "stop_job") {
+            stopRequested = true;
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: { content: [{ type: "text", text: "stop_effect: requested\n" }] },
+            });
+          }
+          if (name === "observe_jobs") {
+            observeCount += 1;
+            if (observeCount === 1) {
+              firstObserveStarted.resolve();
+              await releaseFirstObserve.promise;
+              return Response.json({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: "pending\nstdout:\nstill running\njob_id: wc_job_race_1\ncommand_execution_state: running\n",
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: stopRequested
+                      ? "stopped; exit_code: -1\njob_id: wc_job_race_1\nobservation_token: tok_r2\ncommand_execution_state: stopped\nerror: job stopped by request\n"
+                      : "pending\njob_id: wc_job_race_1\ncommand_execution_state: running\n",
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+        };
+
+        const routes = new RemoteRoutes(
+          makeFileBackedRemoteRoutesOptions({
+            stateDir,
+            secretsDir,
+            transport,
+            connectOptions: { stopTimeoutMs: 2_000 },
+          }),
+        );
+        yield* runP(() => routes.loadPersistedState());
+        const proxyA = yield* runP(() => connectWorkspace(BINDING_A, "test-token", transport));
+        const releaseA = routes.bind(THREAD_A, BINDING_A, proxyA, RUN_A, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        });
+        yield* runP(() =>
+          proxyA.handle({
+            method: "tools/call",
+            params: { name: "run_shell", arguments: { command: "race-cmd" } },
+          }),
+        );
+        releaseA();
+
+        const reconcilePromise = routes.reconcileProject(BINDING_A.remoteProject);
+        yield* runP(() => firstObserveStarted.promise);
+        // Start prepareStop while observe-only reconcileProject is still awaiting observe_jobs.
+        const stopPromise = routes.prepareStop(THREAD_A);
+        releaseFirstObserve.resolve();
+
+        const [reconcileRes, stopRes] = yield* runP(() =>
+          Promise.all([reconcilePromise, stopPromise]),
+        );
+        expect(reconcileRes.confirmed).toBe(false);
+        expect(stopRes.confirmed).toBe(true);
+        expect(proxyA.hasPendingStopWork?.()).toBe(false);
+        expect(routes.hasPendingStop(THREAD_A)).toBe(false);
+
+        const proxyB = yield* runP(() => connectWorkspace(BINDING_A, "test-token", transport));
+        const releaseB = routes.bind(THREAD_B, BINDING_A, proxyB, RUN_B, {
+          projectId: PROJECT_A,
+          cwd: placeholderA,
+        });
+        releaseB();
+        proxyA.close();
+        proxyB.close();
+      }),
+  );
 });

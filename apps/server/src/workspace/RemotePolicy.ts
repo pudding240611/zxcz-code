@@ -311,6 +311,7 @@ export function workspacePolicy(binding: RemoteBinding) {
   const issued = new Map<string, string>();
   const tokens = new Map<string, string>();
   const ownedJobs = new Set<string>();
+  const pagedJobs = new Set<string>();
   const runnerRegex = new RegExp(
     "(?<![\\w.-])" + escapeRegExp(binding.runnerId) + "(?![\\w.-])",
     "g",
@@ -377,9 +378,17 @@ export function workspacePolicy(binding: RemoteBinding) {
     hasOwnedJob(jobId: string) {
       return ownedJobs.has(jobId);
     },
+    hasPagedJob(jobId: string) {
+      return pagedJobs.has(jobId);
+    },
     recordOwnedJobs(jobIds: Iterable<string>) {
       for (const jobId of jobIds) {
         if (JOB_ID_EXACT.test(jobId)) ownedJobs.add(jobId);
+      }
+    },
+    recordPagedJobs(jobIds: Iterable<string>) {
+      for (const jobId of jobIds) {
+        if (JOB_ID_EXACT.test(jobId)) pagedJobs.add(jobId);
       }
     },
     args(name: string, input: unknown, options?: PolicyArgsOptions) {
@@ -430,7 +439,13 @@ export function workspacePolicy(binding: RemoteBinding) {
           for (const itemKey of Object.keys(itemRecord)) {
             if (!OBSERVE_JOBS_ITEM_KEYS.has(itemKey)) return deny();
           }
-          if (typeof itemRecord.job_id !== "string" || !ownedJobs.has(itemRecord.job_id)) {
+          if (
+            typeof itemRecord.job_id !== "string" ||
+            !(
+              ownedJobs.has(itemRecord.job_id) ||
+              (itemRecord.page === true && pagedJobs.has(itemRecord.job_id))
+            )
+          ) {
             return deny();
           }
         }
@@ -936,7 +951,10 @@ export async function connectWorkspace(
           !itemRec ||
           typeof itemRec.job_id !== "string" ||
           !JOB_ID_EXACT.test(itemRec.job_id) ||
-          !ownsJob(itemRec.job_id)
+          !(
+            ownsJob(itemRec.job_id) ||
+            (scope === "agent" && itemRec.page === true && policy.hasPagedJob(itemRec.job_id))
+          )
         ) {
           return undefined;
         }
@@ -1269,7 +1287,9 @@ export async function connectWorkspace(
       }
     }
     if (isExecuteTool) {
-      policy.recordOwnedJobs(tracker.ingestExecuteOutput(result, opEpoch));
+      const ingested = tracker.ingestExecuteOutput(result, opEpoch);
+      policy.recordOwnedJobs(ingested.ownedJobIds);
+      policy.recordPagedJobs(ingested.pagedJobIds);
     }
     if (abort.signal.aborted) return deny();
     if (jobControl.has(name)) {

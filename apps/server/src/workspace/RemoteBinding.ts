@@ -615,13 +615,27 @@ export class RemoteRoutes {
     this.pruneSettledPendingEntries();
     return this.pendingStopEntries.get(thread)?.needsReconcile === true;
   }
-  hasUnreconciledWriter(remoteProject: string): boolean {
+  private isEntryReconcilable(entry: RouteEntry): boolean {
+    return (
+      entry.needsReconcile ||
+      entry.unconfirmedStop ||
+      entry.proxy === undefined ||
+      (entry.released && this.entryHasPendingWork(entry))
+    );
+  }
+  hasUnreconciledWriter(remoteProject: string, forThreadId?: ThreadId): boolean {
     this.pruneSettledPendingEntries();
     if (this.loadState !== "loaded") return true;
     const holder = this.findPendingWriterEntry(remoteProject);
+    if (holder === undefined) return false;
+    const [holderThreadId, entry] = holder;
+    if (entry.needsReconcile || entry.unconfirmedStop || entry.proxy === undefined) {
+      return true;
+    }
     return (
-      holder !== undefined &&
-      (holder[1].needsReconcile || holder[1].unconfirmedStop || holder[1].proxy === undefined)
+      entry.released &&
+      this.entryHasPendingWork(entry) &&
+      (forThreadId === undefined || holderThreadId !== forThreadId)
     );
   }
   private pruneSettledPendingEntries(): void {
@@ -777,9 +791,66 @@ export class RemoteRoutes {
     if (entry.stopping) return entry.stopping;
     if (entry.reconciling) return entry.reconciling;
     if (entry.proxy) {
-      return entry.unconfirmedStop
-        ? this.stopRouteEntry(thread, entry)
-        : Promise.resolve(NOOP_STOP_RESULT);
+      if (entry.unconfirmedStop) {
+        return this.stopRouteEntry(thread, entry);
+      }
+      if (!entry.released || !this.entryHasPendingWork(entry)) {
+        return Promise.resolve(NOOP_STOP_RESULT);
+      }
+      const proxy = entry.proxy;
+      if (!proxy.reconcilePendingWork) {
+        if (!this.connectPersisted) {
+          return Promise.resolve({
+            attempted: false,
+            confirmed: false,
+            stoppedJobIds: [],
+            detail: "Remote workspace still has pending work.",
+          });
+        }
+        entry.reconciling = this.runPersistedOperation(thread, entry, "reconcile").finally(() => {
+          entry.reconciling = undefined;
+        });
+        return entry.reconciling;
+      }
+      const op: Promise<RemoteStopResult> = proxy
+        .reconcilePendingWork()
+        .catch((): RemoteStopResult => ({
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: "Remote runner did not confirm that pending work settled.",
+        }))
+        .then((result) => {
+          if (entry.reconciling === op) entry.reconciling = undefined;
+          const stillPending = this.entryHasPendingWork(entry);
+          const confirmedClean = result.confirmed && !stillPending && !entry.unconfirmedStop;
+          if (confirmedClean) {
+            entry.needsReconcile = false;
+            if (!this.hasActiveRoute(thread)) {
+              this.recordConfirmedStop(thread, entry.ownerRunId);
+            }
+            if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+              this.pendingStopEntries.delete(thread);
+            }
+            if (entry.released) {
+              this.detachStateListener(entry);
+              this.releaseWriterLock(entry);
+            }
+            if (entry.binding.access === "write") this.persistState(thread);
+            return result;
+          }
+          if (entry.binding.access === "write") this.persistState();
+          return {
+            ...result,
+            confirmed: false,
+            detail: result.detail ?? "Remote workspace still has pending work.",
+          };
+        })
+        .finally(() => {
+          if (entry.reconciling === op) entry.reconciling = undefined;
+        });
+      entry.reconciling = op;
+      return op;
     }
     entry.reconciling = this.runPersistedOperation(thread, entry, "reconcile").finally(() => {
       entry.reconciling = undefined;
@@ -811,42 +882,58 @@ export class RemoteRoutes {
         return entry.stopping;
       }
       const proxy = entry.proxy;
+      const wait = entry.reconciling;
       const hadPendingBeforeStop = entry.unconfirmedStop || Boolean(proxy.hasPendingStopWork?.());
-      entry.stopping = (proxy.stopJobs ? proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT))
-        .catch((): RemoteStopResult => ({
-          attempted: true,
-          confirmed: false,
-          stoppedJobIds: [],
-          detail: "Remote runner did not confirm that running jobs stopped.",
-        }))
-        .then((result) => {
-          entry.stopping = undefined;
-          const stillPending = Boolean(proxy.hasPendingStopWork?.());
-          const confirmedClean = result.confirmed && !stillPending;
-          entry.unconfirmedStop = !confirmedClean;
-          if (confirmedClean) {
-            this.recordConfirmedStop(thread, entry.ownerRunId);
-            if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
-              this.pendingStopEntries.delete(thread);
-            }
-            if (entry.released) {
-              this.detachStateListener(entry);
-              this.releaseWriterLock(entry);
-            }
-            if (entry.binding.access === "write") this.persistState(thread);
-            return result;
-          }
-          this.confirmedStops.delete(thread);
-          this.persistState();
-          return {
-            ...result,
+      const runStop = (): Promise<RemoteStopResult> =>
+        (proxy.stopJobs ? proxy.stopJobs() : Promise.resolve(NOOP_STOP_RESULT))
+          .catch((): RemoteStopResult => ({
+            attempted: true,
             confirmed: false,
-            detail: result.detail ?? "Remote workspace still has pending work.",
-          };
-        })
-        .finally(() => {
-          entry.stopping = undefined;
-        });
+            stoppedJobIds: [],
+            detail: "Remote runner did not confirm that running jobs stopped.",
+          }))
+          .then((result) => {
+            entry.stopping = undefined;
+            const stillPending = Boolean(proxy.hasPendingStopWork?.());
+            const confirmedClean = result.confirmed && !stillPending;
+            entry.unconfirmedStop = !confirmedClean;
+            if (confirmedClean) {
+              this.recordConfirmedStop(thread, entry.ownerRunId);
+              if (this.pendingStopEntries.get(thread)?.lease === entry.lease) {
+                this.pendingStopEntries.delete(thread);
+              }
+              if (entry.released) {
+                this.detachStateListener(entry);
+                this.releaseWriterLock(entry);
+              }
+              if (entry.binding.access === "write") this.persistState(thread);
+              return result;
+            }
+            this.confirmedStops.delete(thread);
+            this.persistState();
+            return {
+              ...result,
+              confirmed: false,
+              detail: result.detail ?? "Remote workspace still has pending work.",
+            };
+          });
+      entry.stopping = (
+        wait
+          ? wait
+              .catch(() => UNCONFIRMED_STOP_RESULT)
+              .then((prev) =>
+                prev.confirmed &&
+                !entry.unconfirmedStop &&
+                !entry.needsReconcile &&
+                !this.entryHasPendingWork(entry) &&
+                this.pendingStopEntries.get(thread)?.lease !== entry.lease
+                  ? prev
+                  : runStop(),
+              )
+          : runStop()
+      ).finally(() => {
+        entry.stopping = undefined;
+      });
       if (hadPendingBeforeStop) {
         this.persistState();
       }
@@ -866,7 +953,7 @@ export class RemoteRoutes {
   async reconcileProject(remoteProject: string): Promise<RemoteStopResult> {
     if (!(await this.ensureReady())) return unconfirmedResult(CORRUPTED_STATE_LOCK_ERROR);
     const holder = this.findPendingWriterEntry(remoteProject);
-    if (!holder || (!holder[1].needsReconcile && !holder[1].unconfirmedStop && holder[1].proxy)) {
+    if (!holder || !this.isEntryReconcilable(holder[1])) {
       return NOOP_STOP_RESULT;
     }
     return this.reconcileRouteEntry(holder[0], holder[1]);

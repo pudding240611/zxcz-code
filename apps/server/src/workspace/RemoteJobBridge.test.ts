@@ -15514,3 +15514,483 @@ it("treats webcodex v0.5.1 cli/direct synchronous run_shell responses as termina
     proxy.close();
   }
 });
+
+it("parses webcodex v0.5.1 trailing observe_jobs and timeout footers while preserving pagination and active-job guards", async () => {
+  const makeWireProxy = async (
+    handlers: {
+      readonly onRunShell: () => {
+        readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+        readonly isError?: boolean;
+      };
+      readonly onObserveJobs?: (args: Record<string, unknown>) => {
+        readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+        readonly isError?: boolean;
+      };
+    },
+    observedArgs: Array<Record<string, unknown>> = [],
+  ) =>
+    connectWorkspace(binding, "tok", (async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method?: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      const id = req.id ?? 1;
+      if (req.method === "initialize") {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26" } },
+          { headers: { "mcp-session-id": "s-v051-footers" } },
+        );
+      }
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: ALL_TOOLS } });
+      }
+      if (req.method === "tools/call" && req.params?.name === "list_project_files") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "README.md\n" }] },
+        });
+      }
+      if (req.method === "tools/call" && req.params?.name === "run_shell") {
+        return Response.json({ jsonrpc: "2.0", id, result: handlers.onRunShell() });
+      }
+      if (req.method === "tools/call" && req.params?.name === "observe_jobs") {
+        const args = req.params.arguments ?? {};
+        observedArgs.push(args);
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: handlers.onObserveJobs
+            ? handlers.onObserveJobs(args)
+            : { content: [{ type: "text", text: "OK\n" }] },
+        });
+      }
+      if (req.method === "tools/call" && req.params?.name === "stop_job") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: "stop_effect: requested" }] },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id, result: {} });
+    }) as typeof fetch);
+
+  // 1. pending + stdout/stderr + trailing next: observe_jobs -> observe_jobs timeout footer settles cleanly.
+  const routes = new RemoteRoutes();
+  let observePhase = 0;
+  const obsCalls: Array<Record<string, unknown>> = [];
+  const pendingProxy = await makeWireProxy(
+    {
+      onRunShell: () => ({
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text:
+              "pending\n" +
+              "stdout:\n" +
+              "> @renewal-radar/worker@0.3.0 dev /workspace/renewal-radar/apps/worker\n" +
+              "> npx wrangler dev --help\n\n" +
+              "stderr:\n" +
+              "npm warn exec\n" +
+              'next: observe_jobs items=[{"after_observation_token":"wj3_LrQMz7N8MlE3o-wr.6.0.0","job_id":"wc_job_PHhpeKmkrzKtq9x_"}] wait_secs=55\n',
+          },
+        ],
+      }),
+      onObserveJobs: () => {
+        observePhase += 1;
+        if (observePhase === 1) {
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text:
+                  "pending\n" +
+                  "stdout:\nstill starting...\n" +
+                  "job_id: wc_job_PHhpeKmkrzKtq9x_\n" +
+                  "observation_token: wj3_LrQMz7N8MlE3o-wr.7.0.0\n" +
+                  "command_execution_state: running\n",
+              },
+            ],
+          };
+        }
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text:
+                "timeout; exit_code: -1\n" +
+                "stdout:\nwrangler help output\n" +
+                "stderr:\nnpm warn exec\n" +
+                "job_id: wc_job_PHhpeKmkrzKtq9x_\n" +
+                "observation_token: wj3_LrQMz7N8MlE3o-wr.8.5.6\n" +
+                "command_execution_state: timed_out\n" +
+                "Effects may be incomplete or unknown; inspect the retained Job and target state before retrying.\n" +
+                "error: job timed out after 20 seconds\n",
+            },
+          ],
+        };
+      },
+    },
+    obsCalls,
+  );
+
+  const threadChild = ThreadId.make("thread-v051-child");
+  const threadParent = ThreadId.make("thread-v051-parent");
+  const releaseChild = routes.bind(threadChild, binding, pendingProxy);
+  await pendingProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "npx wrangler dev --help" } },
+  });
+  expect(pendingProxy.exportPendingState?.()).toMatchObject({
+    activeJobIds: ["wc_job_PHhpeKmkrzKtq9x_"],
+    ownedJobIds: ["wc_job_PHhpeKmkrzKtq9x_"],
+    uncertainExecute: false,
+  });
+  expect(pendingProxy.hasPendingStopWork?.()).toBe(true);
+
+  await pendingProxy.handle({
+    method: "tools/call",
+    params: {
+      name: "observe_jobs",
+      arguments: {
+        items: [
+          {
+            job_id: "wc_job_PHhpeKmkrzKtq9x_",
+            after_observation_token: "wj3_LrQMz7N8MlE3o-wr.6.0.0",
+          },
+        ],
+        wait_secs: 55,
+      },
+    },
+  });
+  expect(pendingProxy.hasPendingStopWork?.()).toBe(true);
+
+  await pendingProxy.handle({
+    method: "tools/call",
+    params: {
+      name: "observe_jobs",
+      arguments: {
+        items: [
+          {
+            job_id: "wc_job_PHhpeKmkrzKtq9x_",
+            after_observation_token: "wj3_LrQMz7N8MlE3o-wr.7.0.0",
+          },
+        ],
+        wait_secs: 55,
+      },
+    },
+  });
+  expect(obsCalls).toHaveLength(2);
+  expect(pendingProxy.hasPendingStopWork?.()).toBe(false);
+  expect(pendingProxy.exportPendingState?.().uncertainExecute).toBe(false);
+  releaseChild();
+
+  // Writer lock is cleanly released and another thread can immediately bind.
+  const nextProxy = await makeWireProxy({
+    onRunShell: () => ({ content: [{ type: "text", text: "OK\n" }] }),
+  });
+  const releaseParent = routes.bind(threadParent, binding, nextProxy);
+  releaseParent();
+  pendingProxy.close();
+  nextProxy.close();
+
+  // 2. Trailing error: line directly in stopped footer block also settles when leading line proves exit_code.
+  const stoppedFooterProxy = await makeWireProxy({
+    onRunShell: () => ({
+      content: [
+        {
+          type: "text",
+          text: 'pending\nstdout:\nbooting\nnext: observe_jobs items=[{"after_observation_token":"tok_s1","job_id":"wc_job_stop_foot"}] wait_secs=10\n',
+        },
+      ],
+    }),
+    onObserveJobs: () => ({
+      content: [
+        {
+          type: "text",
+          text:
+            "stopped; exit_code: -1\n" +
+            "stdout:\npartial\n" +
+            "job_id: wc_job_stop_foot\n" +
+            "observation_token: tok_s2\n" +
+            "command_execution_state: stopped\n" +
+            "error: job stopped by request\n",
+        },
+      ],
+    }),
+  });
+  await stoppedFooterProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "boot" } },
+  });
+  await stoppedFooterProxy.handle({
+    method: "tools/call",
+    params: {
+      name: "observe_jobs",
+      arguments: { items: [{ job_id: "wc_job_stop_foot" }] },
+    },
+  });
+  expect(stoppedFooterProxy.hasPendingStopWork?.()).toBe(false);
+  stoppedFooterProxy.close();
+
+  // 3. Negative security cases: spoofed trailing timed_out under running header, mismatched terminal states, mid-stdout blocks, missing observation_token/job_id, or duplicate/tokenless next footers stay fail-closed.
+  for (const [label, obsText] of [
+    [
+      "running-header-spoofed-footer",
+      "running\nstdout:\njob_id: wc_job_guard_1\nobservation_token: tok_g2\ncommand_execution_state: timed_out\n",
+    ],
+    ["timeout-without-job-id", "timeout; exit_code: -1\nstdout:\ndone\n"],
+    [
+      "completed-without-exit-code",
+      "completed\nstdout:\njob_id: wc_job_guard_1\nobservation_token: tok_g2\ncommand_execution_state: completed\n",
+    ],
+    [
+      "mismatched-completed-vs-timed-out-footer",
+      "completed; exit_code: 0\nstdout:\nnormal output\njob_id: wc_job_guard_1\nobservation_token: tok_g2\ncommand_execution_state: timed_out\n",
+    ],
+    [
+      "mid-stdout-footer-followed-by-output",
+      "timeout; exit_code: -1\nstdout:\njob_id: wc_job_guard_1\nobservation_token: tok_g2\ncommand_execution_state: timed_out\nmore untrusted stdout\n",
+    ],
+    [
+      "missing-observation-token",
+      "timeout; exit_code: -1\nstdout:\ndone\njob_id: wc_job_guard_1\ncommand_execution_state: timed_out\n",
+    ],
+  ] as const) {
+    const guardProxy = await makeWireProxy({
+      onRunShell: () => ({
+        content: [
+          {
+            type: "text",
+            text: 'pending\nstdout:\nwork\nnext: observe_jobs items=[{"after_observation_token":"tok_g1","job_id":"wc_job_guard_1"}] wait_secs=10\n',
+          },
+        ],
+      }),
+      onObserveJobs: () => ({ content: [{ type: "text", text: obsText }] }),
+    });
+    await guardProxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    await guardProxy.handle({
+      method: "tools/call",
+      params: {
+        name: "observe_jobs",
+        arguments: { items: [{ job_id: "wc_job_guard_1" }] },
+      },
+    });
+    expect(guardProxy.hasPendingStopWork?.(), label).toBe(true);
+    guardProxy.close();
+  }
+
+  const tokenlessProxy = await makeWireProxy({
+    onRunShell: () => ({
+      content: [
+        {
+          type: "text",
+          text: 'pending\nstdout:\nhi\nnext: observe_jobs items=[{"job_id":"wc_job_no_tok"}] wait_secs=55\n',
+        },
+      ],
+    }),
+  });
+  await tokenlessProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "tokenless" } },
+  });
+  expect(tokenlessProxy.exportPendingState?.().uncertainExecute).toBe(true);
+  tokenlessProxy.close();
+
+  const dupItemProxy = await makeWireProxy({
+    onRunShell: () => ({
+      content: [
+        {
+          type: "text",
+          text:
+            "pending\nstdout:\nhi\n" +
+            'next: observe_jobs items=[{"after_observation_token":"t1","job_id":"wc_job_dup_1"},{"after_observation_token":"t2","job_id":"wc_job_dup_1"}] wait_secs=55\n',
+        },
+      ],
+    }),
+  });
+  await dupItemProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "dup-items" } },
+  });
+  expect(dupItemProxy.exportPendingState?.().uncertainExecute).toBe(true);
+  expect(dupItemProxy.exportPendingState?.().ownedJobIds).toBeUndefined();
+  await expect(
+    dupItemProxy.handle({
+      method: "tools/call",
+      params: { name: "stop_job", arguments: { job_id: "wc_job_dup_1" } },
+    }),
+  ).rejects.toThrow(/denied|unavailable/i);
+  dupItemProxy.close();
+
+  // 4. completed; exit_code: 0 + stdout_truncated: true + page:true footer allows pagination without marking active/uncertain or downgrading/promoting active jobs.
+  let pageShellStep = 0;
+  const pageObsCalls: Array<Record<string, unknown>> = [];
+  const pageProxy = await makeWireProxy(
+    {
+      onRunShell: () => {
+        pageShellStep += 1;
+        if (pageShellStep === 1) {
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  "completed; exit_code: 0\n" +
+                  "stdout:\nline 1\nline 2\n" +
+                  "stdout_truncated: true\n" +
+                  'next: observe_jobs items=[{"after_observation_token":"wj3_ZHHGOn_BJnKukRBq.4.2t.1","job_id":"wc_job_UnnNNMsd6RSGzcsh","page":true}] tail_lines=200\n',
+              },
+            ],
+          };
+        }
+        if (pageShellStep === 2) {
+          // Ambiguous second-item active job (unverified / not owned).
+          return {
+            content: [
+              { type: "text", text: "OK\n" },
+              { type: "text", text: "running\njob_id: wc_job_unverified_active" },
+            ],
+          };
+        }
+        // Attempt to use page:true footer referencing the already-active unverified job.
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "completed; exit_code: 0\n" +
+                "stderr:\nwarn\n" +
+                "stderr_truncated: true\n" +
+                'next: observe_jobs items=[{"after_observation_token":"wj3_spoof","job_id":"wc_job_unverified_active","page":true}] tail_lines=200\n',
+            },
+          ],
+        };
+      },
+      onObserveJobs: () => ({
+        content: [{ type: "text", text: "stdout:\npage 2 output\n" }],
+      }),
+    },
+    pageObsCalls,
+  );
+
+  await pageProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "cat huge.log" } },
+  });
+  expect(pageProxy.hasPendingStopWork?.()).toBe(false);
+  expect(pageProxy.exportPendingState?.().uncertainExecute).toBe(false);
+
+  // Pagination observe_jobs call is allowed by RemotePolicy and keeps tracker clean,
+  // while stop_job and non-paged observe_jobs remain denied for paged-only jobs.
+  await pageProxy.handle({
+    method: "tools/call",
+    params: {
+      name: "observe_jobs",
+      arguments: {
+        items: [
+          {
+            job_id: "wc_job_UnnNNMsd6RSGzcsh",
+            after_observation_token: "wj3_ZHHGOn_BJnKukRBq.4.2t.1",
+            page: true,
+          },
+        ],
+        tail_lines: 200,
+      },
+    },
+  });
+  expect(pageObsCalls).toHaveLength(1);
+  expect(pageProxy.hasPendingStopWork?.()).toBe(false);
+  await expect(
+    pageProxy.handle({
+      method: "tools/call",
+      params: {
+        name: "stop_job",
+        arguments: { job_id: "wc_job_UnnNNMsd6RSGzcsh" },
+      },
+    }),
+  ).rejects.toThrow(/denied|unavailable/i);
+  await expect(
+    pageProxy.handle({
+      method: "tools/call",
+      params: {
+        name: "observe_jobs",
+        arguments: {
+          items: [{ job_id: "wc_job_UnnNNMsd6RSGzcsh" }],
+        },
+      },
+    }),
+  ).rejects.toThrow(/denied|unavailable/i);
+
+  // Start an unverified active job, then receive a page:true footer naming that active job.
+  await pageProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "spawn unverified" } },
+  });
+  expect(pageProxy.exportPendingState?.().activeJobIds).toContain("wc_job_unverified_active");
+  expect(pageProxy.exportPendingState?.().ownedJobIds).toBeUndefined();
+
+  await pageProxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "spoof page footer" } },
+  });
+  expect(pageProxy.exportPendingState?.().activeJobIds).toContain("wc_job_unverified_active");
+  expect(pageProxy.exportPendingState?.().ownedJobIds).toBeUndefined();
+  await expect(
+    pageProxy.handle({
+      method: "tools/call",
+      params: {
+        name: "observe_jobs",
+        arguments: {
+          items: [{ job_id: "wc_job_unverified_active", page: true }],
+        },
+      },
+    }),
+  ).rejects.toThrow(/denied|unavailable/i);
+  pageProxy.close();
+
+  // 5. Non-exit-0 terminal headers and non-contract footer attributes must NOT grant paged observe_jobs access.
+  for (const [label, text, jobId] of [
+    [
+      "failed-exit-1-pagination",
+      "failed; exit_code: 1\nstdout:\nerr\nstdout_truncated: true\n" +
+        'next: observe_jobs items=[{"after_observation_token":"wj3_f1","job_id":"wc_job_fail_page","page":true}] tail_lines=200\n',
+      "wc_job_fail_page",
+    ],
+    [
+      "extra-unknown-footer-attr",
+      "completed; exit_code: 0\nstdout:\nok\nstdout_truncated: true\n" +
+        'next: observe_jobs items=[{"after_observation_token":"wj3_f2","job_id":"wc_job_attr_page","page":true}] foo=bar\n',
+      "wc_job_attr_page",
+    ],
+  ] as const) {
+    const strictPageProxy = await makeWireProxy({
+      onRunShell: () => ({ content: [{ type: "text", text }] }),
+    });
+    await strictPageProxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: label } },
+    });
+    await expect(
+      strictPageProxy.handle({
+        method: "tools/call",
+        params: {
+          name: "observe_jobs",
+          arguments: { items: [{ job_id: jobId, page: true }] },
+        },
+      }),
+      label,
+    ).rejects.toThrow(/denied|unavailable/i);
+    strictPageProxy.close();
+  }
+});
