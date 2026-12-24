@@ -1,5 +1,13 @@
 import { assert, it } from "@effect/vitest";
-import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  NodeId,
+  ProviderThreadId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -75,5 +83,51 @@ it.effect("places a run-start item ahead of the run's items, then appends once t
     assert.isAbove(recovery, 1_999_999);
     assert.equal(yield* allocate("item:retry-recovery", "run_start"), message + 1);
     assert.equal(yield* allocate("item:reply"), message + 2);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("places a runless approval card after the newest run that left the queue", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const positions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:newest-run");
+    const insertRun = (id: string, ordinal: number, status: string) => sql`
+      INSERT INTO orchestration_v2_projection_runs (
+        run_id, thread_id, ordinal, provider, status, requested_at, payload_json
+      ) VALUES (
+        ${id}, ${threadId}, ${ordinal}, 'claudeAgent', ${status}, ${DateTime.formatIso(now)}, '{}'
+      )
+    `;
+    yield* insertRun("run:1", 1, "completed");
+    yield* insertRun("run:2", 2, "running");
+    yield* insertRun("run:3", 3, "queued");
+    yield* positions.allocate({
+      threadId,
+      turnItemId: TurnItemId.make("item:run-2-msg"),
+      runId: RunId.make("run:2"),
+      runOrdinal: 2,
+    });
+    const normalized = yield* positions.normalize({
+      id: TurnItemId.make("item:bg-approval"),
+      threadId,
+      runId: null,
+      nodeId: NodeId.make("node:bg-approval"),
+      providerThreadId: ProviderThreadId.make("provider-thread:bg"),
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "waiting",
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "approval_request",
+      requestId: RuntimeRequestId.make("req:bg"),
+      requestKind: "command",
+      prompt: "rm -rf build",
+    });
+    assert.equal(normalized.ordinal, 2_000_002);
   }).pipe(Effect.provide(layerTest)),
 );

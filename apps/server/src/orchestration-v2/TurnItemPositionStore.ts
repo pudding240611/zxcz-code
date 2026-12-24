@@ -23,7 +23,8 @@ export interface TurnItemPositionStoreV2Shape {
     readonly runId: RunId | null;
     readonly runOrdinal?: number;
     // `run_start` takes the run's unused first slot, ahead of its items, and appends once it is taken.
-    readonly placement?: "append" | "run_start";
+    // `newest_run` puts an item with no run after the items of the newest run that left the queue.
+    readonly placement?: "append" | "run_start" | "newest_run";
     // Keep an existing position even when it lies outside the run's range.
     readonly keepExisting?: boolean;
   }) => Effect.Effect<number, TurnItemPositionStoreError>;
@@ -61,14 +62,22 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           LIMIT 1
         `;
           const runRows =
-            runId === null || suppliedRunOrdinal !== undefined
+            suppliedRunOrdinal !== undefined
               ? []
-              : yield* sql<{ readonly ordinal: number }>`
-                SELECT ordinal
-                FROM orchestration_v2_projection_runs
-                WHERE thread_id = ${threadId} AND run_id = ${runId}
-                LIMIT 1
-              `;
+              : placement === "newest_run"
+                ? yield* sql<{ readonly ordinal: number }>`
+                    SELECT MAX(ordinal) AS ordinal
+                    FROM orchestration_v2_projection_runs
+                    WHERE thread_id = ${threadId} AND status <> 'queued'
+                  `
+                : runId === null
+                  ? []
+                  : yield* sql<{ readonly ordinal: number }>`
+                      SELECT ordinal
+                      FROM orchestration_v2_projection_runs
+                      WHERE thread_id = ${threadId} AND run_id = ${runId}
+                      LIMIT 1
+                    `;
           const runOrdinal = suppliedRunOrdinal ?? runRows[0]?.ordinal ?? null;
           const lowerBound = runOrdinal === null ? 0 : runOrdinal * 1_000_000;
           const upperBound = runOrdinal === null ? 999_999 : lowerBound + 999_999;
@@ -148,6 +157,17 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           // Queued steers keep their submission order until their run starts (see Orchestrator).
           keepExisting: item.status === "pending",
           ...(runOrdinal === undefined ? {} : { runOrdinal }),
+          // A request that belongs to no run, its reply, and a failed delivery of that reply are
+          // news. Clients would take a position ahead of the first run for history they have not
+          // loaded, and drop it.
+          ...(item.runId === null &&
+          item.nodeId !== null &&
+          (item.type === "approval_request" ||
+            item.type === "user_input_request" ||
+            item.type === "user_message" ||
+            item.type === "error")
+            ? { placement: "newest_run" as const }
+            : {}),
         }).pipe(Effect.map((ordinal) => (item.ordinal === ordinal ? item : { ...item, ordinal })));
       }),
     });
