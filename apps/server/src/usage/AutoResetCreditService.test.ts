@@ -12,6 +12,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -758,4 +759,223 @@ describe("AutoResetCreditService deduplication, warning handling, and backoff", 
       AutoResetCreditService.isAutoResetBackoffActive(entry, match, NOW, NOW + 31 * 60_000),
     );
   });
+
+  it.effect(
+    "redeems all 100%-exhausted CPA accounts with available credits while skipping 92%-99% accounts >3h before expiry",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const sourceId = UsageLimitSourceId.make("cpa-pool");
+        const redeemedAccounts: Array<{ readonly accountId: string; readonly creditId: string }> =
+          [];
+        const makeCpaAccount = (
+          id: string,
+          usedPercent: number,
+          creditId: string,
+          expiryHours: number,
+        ) => ({
+          id,
+          driver: codexDriver,
+          email: `${id}@example.test`,
+          workspaceId: `ws-${id}`,
+          usageLimits: {
+            checkedAt: iso(0),
+            windows: [
+              {
+                id: "secondary",
+                kind: "weekly" as const,
+                label: "Weekly",
+                usedPercent,
+                resetsAt: iso(60),
+              },
+            ],
+            resetCredits: {
+              availableCount: 1,
+              nextCreditId: creditId,
+              nextExpiresAt: iso(expiryHours),
+            },
+          },
+        });
+
+        const snapshot: UsageLimitSourceSnapshot = {
+          id: sourceId,
+          kind: "cliproxy",
+          label: "CPA Pool",
+          endpoint: "https://cpa.example.test",
+          checkedAt: iso(0),
+          accounts: [
+            makeCpaAccount("acct-exhausted-1", 100, "cred-1", 8),
+            makeCpaAccount("acct-exhausted-2", 100, "cred-2", 8),
+            makeCpaAccount("acct-exhausted-3", 100, "cred-3", 8),
+            makeCpaAccount("acct-partial-92", 92, "cred-4", 8),
+            makeCpaAccount("acct-partial-99", 99, "cred-5", 8),
+          ],
+        };
+
+        const settings = {
+          providerInstances: {},
+          usageLimitSources: {
+            [sourceId]: {
+              kind: "cliproxy" as const,
+              url: "https://cpa.example.test",
+              enabled: true,
+              autoRedeemResetCredits: true,
+            },
+          },
+        };
+
+        const layer = AutoResetCreditService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([]),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                getInstance: () => Effect.undefined,
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([snapshot]),
+                consumeResetCredit: (input) =>
+                  Effect.sync(() => {
+                    redeemedAccounts.push({
+                      accountId: input.accountId,
+                      creditId: input.creditId,
+                    });
+                    return { outcome: "reset" as const };
+                  }),
+              }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                clearCooldown: () => Effect.void,
+              }),
+              ServerSettings.layerTest(settings),
+            ),
+          ),
+        );
+
+        const redeemedCount = yield* AutoResetCreditService.AutoResetCreditService.pipe(
+          Effect.flatMap((svc) => svc.evaluateAll()),
+          Effect.provide(layer),
+        );
+        assert.equal(redeemedCount, 3);
+        assert.deepEqual(redeemedAccounts, [
+          { accountId: "acct-exhausted-1", creditId: "cred-1" },
+          { accountId: "acct-exhausted-2", creditId: "cred-2" },
+          { accountId: "acct-exhausted-3", creditId: "cred-3" },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "tryRedeemForFailure resolves URL-matched CPA source when linkedUsageSourceId is unset",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const sourceId = UsageLimitSourceId.make("cpa-url-matched");
+        const instanceId = ProviderInstanceId.make("codex-cpa-auto");
+        const refreshedSources: UsageLimitSourceId[] = [];
+        const redeemed: Array<{
+          readonly sourceId: UsageLimitSourceId;
+          readonly accountId: string;
+        }> = [];
+
+        const provider: ServerProvider = {
+          instanceId,
+          driver: codexDriver,
+          label: "Codex CPA",
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          quotaMode: "linked_source",
+          auth: {
+            status: "authenticated",
+            endpoint: "https://cpa-auto.example.test/v1",
+          },
+          models: [],
+        } as never;
+
+        const snapshot: UsageLimitSourceSnapshot = {
+          id: sourceId,
+          kind: "cliproxy",
+          label: "CPA Auto",
+          endpoint: "https://cpa-auto.example.test",
+          checkedAt: iso(0),
+          accounts: [
+            {
+              id: "acct-auto-1",
+              driver: codexDriver,
+              email: "auto-1@example.test",
+              usageLimits: {
+                checkedAt: iso(0),
+                windows: [
+                  {
+                    id: "secondary",
+                    kind: "weekly",
+                    label: "Weekly",
+                    usedPercent: 100,
+                    resetsAt: iso(60),
+                  },
+                ],
+                resetCredits: {
+                  availableCount: 1,
+                  nextCreditId: "cred-auto-1",
+                  nextExpiresAt: iso(8),
+                },
+              },
+            },
+          ],
+        };
+
+        const layer = AutoResetCreditService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                getInstance: () => Effect.undefined,
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([snapshot]),
+                refreshSource: (id) =>
+                  Effect.sync(() => {
+                    refreshedSources.push(id);
+                  }),
+                consumeResetCredit: (input) =>
+                  Effect.sync(() => {
+                    redeemed.push({ sourceId: input.sourceId, accountId: input.accountId });
+                    return { outcome: "reset" as const };
+                  }),
+              }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                clearCooldown: () => Effect.void,
+              }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                  },
+                },
+                usageLimitSources: {
+                  [sourceId]: {
+                    kind: "cliproxy",
+                    url: "https://cpa-auto.example.test",
+                    enabled: true,
+                    autoRedeemResetCredits: true,
+                  },
+                },
+              }),
+            ),
+          ),
+        );
+
+        const result = yield* AutoResetCreditService.AutoResetCreditService.pipe(
+          Effect.flatMap((svc) => svc.tryRedeemForFailure({ instanceId, failedAtMs: NOW - 1_000 })),
+          Effect.provide(layer),
+        );
+        assert.deepEqual(result, { redeemed: true, outcome: "reset", quotaCleared: true });
+        assert.deepEqual(refreshedSources, [sourceId]);
+        assert.deepEqual(redeemed, [{ sourceId, accountId: "acct-auto-1" }]);
+      }),
+  );
 });

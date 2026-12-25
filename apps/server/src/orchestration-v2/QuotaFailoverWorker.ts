@@ -231,28 +231,24 @@ export const layer = Layer.effectDiscard(
           projection.thread.projectId,
           serverSettings.managedPolicy,
         ) || settings.modelOrchestration.enabled;
-      if (
-        !shouldAttemptQuotaFailover({
+      const canAttemptAutoFailover =
+        shouldAttemptQuotaFailover({
           failedRun,
           failure,
           runs: projection.runs,
           thread: projection.thread,
           isBalanceRelay,
           autoFailoverEnabled,
-        })
-      ) {
-        return;
-      }
-      if (quotaThreadBlocked(projection, failedRun, nowMs)) return;
-
+        }) && !quotaThreadBlocked(projection, failedRun, nowMs);
       const { failoverHops, sameModelTriedInstanceIds, triedRouteKeys } = computeFailoverLineage(
         failedRun,
         projection.runs,
       );
-      if (failoverHops >= MAX_HOT_FAILOVER_HOPS) return;
+      const canResumeFailedRun = canAttemptAutoFailover && failoverHops < MAX_HOT_FAILOVER_HOPS;
 
-      // Try opted-in reset-credit redemption first to preserve the active session and prompt cache.
-      if (failure.class === "usage_limit" && Option.isSome(autoResetOption)) {
+      // Try opted-in reset-credit redemption even when auto-failover is off so exhausted pools recover;
+      // only auto-dispatch a resume turn when auto-failover eligibility, thread state, and hop caps allow it.
+      if (failure.class === "usage_limit" && !isBalanceRelay && Option.isSome(autoResetOption)) {
         const redeemed = yield* autoResetOption.value
           .tryRedeemForFailure({
             instanceId: failedRun.providerInstanceId,
@@ -262,7 +258,7 @@ export const layer = Layer.effectDiscard(
             Effect.timeout("25 seconds"),
             Effect.orElseSucceed(() => ({ redeemed: false, quotaCleared: false })),
           );
-        if (redeemed.redeemed && redeemed.quotaCleared) {
+        if (redeemed.redeemed && redeemed.quotaCleared && canResumeFailedRun) {
           const id = `limit-failover:${threadId}:${failedRun.id}:${failedRun.providerInstanceId}:redeem`;
           yield* orchestrator
             .dispatch({
@@ -289,6 +285,10 @@ export const layer = Layer.effectDiscard(
             );
           return;
         }
+      }
+
+      if (!canResumeFailedRun) {
+        return;
       }
 
       const triedAccountKeys = new Set<string>();

@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Ref from "effect/Ref";
 import {
   HttpClient,
   HttpClientResponse,
@@ -1555,5 +1556,80 @@ it.effect(
         yield* quota.read({ refresh: false, refreshStaleSources: true, maxAgeMs: 60_000 });
         expect(sourceRefreshes).toEqual([staleId, freshId]);
       }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "refreshes only opted-in auto-redeem CPA sources on idle background ticks when host work is allowed",
+  () =>
+    Effect.gen(function* () {
+      const hostWorkAllowed = yield* Ref.make(true);
+      const hits: string[] = [];
+      const initialDone = yield* Deferred.make<void>();
+      const tickHit = yield* Deferred.make<void>();
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* UsageLimitSources.make;
+          yield* Deferred.await(initialDone);
+          hits.length = 0;
+
+          // Advance past the default providerHealthRefreshInterval (10 minutes) with no UI lease.
+          yield* TestClock.adjust("11 minutes");
+          yield* Deferred.await(tickHit);
+          expect(hits).toEqual(["auto-redeem.test"]);
+
+          // When host power is constrained, even opted-in auto-redeem sources do not poll.
+          hits.length = 0;
+          yield* Ref.set(hostWorkAllowed, false);
+          yield* TestClock.adjust("11 minutes");
+          yield* Effect.yieldNow;
+          expect(hits).toEqual([]);
+        }),
+      ).pipe(
+        Effect.provide([
+          ServerSettings.layerTest({
+            usageLimitSources: {
+              [UsageLimitSourceId.make("auto-hub")]: {
+                kind: "cliproxy",
+                url: "https://auto-redeem.test",
+                managementKey: "key-auto",
+                enabled: true,
+                autoRedeemResetCredits: true,
+              },
+              [UsageLimitSourceId.make("ui-only-hub")]: {
+                kind: "cliproxy",
+                url: "https://ui-only.test",
+                managementKey: "key-ui",
+                enabled: true,
+                autoRedeemResetCredits: false,
+              },
+            },
+          }),
+          Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+            shouldRunScopeWork: () => Effect.succeed(false),
+            shouldRunHostWork: Ref.get(hostWorkAllowed),
+          }),
+          Layer.mock(SecretResolver.SecretResolver)({
+            read: () => Effect.succeed([]),
+          }),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request, url) =>
+              Effect.gen(function* () {
+                hits.push(url.hostname);
+                if (hits.includes("auto-redeem.test") && hits.includes("ui-only.test")) {
+                  yield* Deferred.succeed(initialDone, undefined);
+                } else if (yield* Deferred.isDone(initialDone)) {
+                  yield* Deferred.succeed(tickHit, undefined);
+                }
+                return HttpClientResponse.fromWeb(request, Response.json({ files: [] }));
+              }),
+            ),
+          ),
+          NodeCrypto.layer,
+          ResetCreditCoordinator.layerTest,
+        ]),
+      );
     }),
 );

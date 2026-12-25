@@ -910,16 +910,37 @@ export const make = Effect.gen(function* () {
     ),
     Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
   );
+  const hasAutoRedeemCliproxySource = settingsService.getQuotaSettings.pipe(
+    Effect.map(({ settings }) =>
+      Object.values(settings.usageLimitSources).some(
+        (config) =>
+          config.enabled && config.kind === "cliproxy" && config.autoRedeemResetCredits === true,
+      ),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+  const refreshAutoRedeemSources = refreshMatching(
+    (_, config) =>
+      config.enabled && config.kind === "cliproxy" && config.autoRedeemResetCredits === true,
+  );
   yield* Effect.forever(
     interval.pipe(
       Effect.flatMap((wait) => Effect.sleep(Duration.isPositive(wait) ? wait : "60 seconds")),
       Effect.andThen(interval),
       Effect.flatMap((current) =>
         Duration.isPositive(current)
-          ? backgroundPolicy.shouldRunScopeWork({ type: "provider-status" })
-          : Effect.succeed(false),
+          ? Effect.gen(function* () {
+              if (yield* backgroundPolicy.shouldRunScopeWork({ type: "provider-status" })) {
+                yield* refresh;
+                return;
+              }
+              if (!(yield* hasAutoRedeemCliproxySource)) return;
+              if (yield* backgroundPolicy.shouldRunHostWork) {
+                yield* refreshAutoRedeemSources;
+              }
+            })
+          : Effect.void,
       ),
-      Effect.flatMap((shouldRun) => (shouldRun ? refresh : Effect.void)),
       Effect.ignoreCause({ log: true }),
     ),
   ).pipe(Effect.forkScoped);
