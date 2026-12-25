@@ -1271,14 +1271,20 @@ impl ThreadStore {
         let latest_run_output_chars =
             target_run_id.map_or(0, |id| self.run_output_chars.count_for_run(id));
 
-        // Build lookup of approval_request / user_input_request items only when pending requests exist.
+        // Compact snapshots omit local visible items from `turn_items`, so scan
+        // `visible_turn_items` first and let live `turn_items` updates override.
         let mut item_by_req_id: HashMap<&str, &Value> = HashMap::new();
         if proj
             .runtime_requests
             .iter()
             .any(|req| str_field(req, "status") == Some("pending"))
         {
-            for item in &proj.turn_items {
+            for item in proj
+                .visible_turn_items
+                .iter()
+                .map(|row| &row.item)
+                .chain(proj.turn_items.iter())
+            {
                 if matches!(
                     str_field(item, "type"),
                     Some("approval_request" | "user_input_request")
@@ -3363,7 +3369,12 @@ fn refresh_active_visible_turn_items(projection: &mut ThreadProjection) -> Vec<S
 
     let mut interrupt_runs: HashSet<&str> = HashSet::new();
     if !superseded_roots.is_empty() {
-        for item in &projection.turn_items {
+        for item in projection
+            .visible_turn_items
+            .iter()
+            .map(|row| &row.item)
+            .chain(projection.turn_items.iter())
+        {
             if str_field(item, "type") == Some("run_interrupt_request")
                 && let Some(rid) = str_field(item, "runId")
             {
@@ -4206,6 +4217,148 @@ mod tests {
         assert_eq!((msg.request_id.as_str(), msg.response_capability.as_str(), msg.dismissible), ("req-msg", "message", true));
         assert_eq!(msg.questions.len(), 1);
         assert!(msg.questions[0].required);
+    }
+
+    #[test]
+    fn compact_snapshot_hydrates_pending_user_input_and_approval_from_visible_turn_items() {
+        let mut store = ThreadStore::new("t-compact-req");
+        let projection = json!({
+            "thread": { "id": "t-compact-req", "title": "Compact Snapshot Requests" },
+            "runtimeRequests": [
+                { "id": "req-ui-1", "status": "pending", "kind": "user_input",
+                  "createdAt": "2026-12-25T07:00:01Z",
+                  "responseCapability": { "type": "live", "providerSessionId": "ps-1" } },
+                { "id": "req-app-1", "status": "pending", "kind": "approval",
+                  "createdAt": "2026-12-25T07:00:02Z",
+                  "responseCapability": { "type": "live", "providerSessionId": "ps-1" } }
+            ],
+            "turnItems": [],
+            "visibleTurnItems": [
+                {
+                    "position": 0,
+                    "visibility": "local",
+                    "sourceThreadId": "t-compact-req",
+                    "sourceItemId": "item-ui-1",
+                    "item": {
+                        "id": "item-ui-1",
+                        "type": "user_input_request",
+                        "requestId": "req-ui-1",
+                        "questions": [{
+                            "id": "branch_strategy",
+                            "header": "Question 1",
+                            "question": "Which branch strategy?",
+                            "options": [
+                                { "label": "Squash merge first", "description": "Recommended" },
+                                { "label": "Stacked branch", "description": "Keep open" }
+                            ],
+                            "multiSelect": false
+                        }]
+                    }
+                },
+                {
+                    "position": 1,
+                    "visibility": "local",
+                    "sourceThreadId": "t-compact-req",
+                    "sourceItemId": "item-app-1",
+                    "item": {
+                        "id": "item-app-1",
+                        "type": "approval_request",
+                        "requestId": "req-app-1",
+                        "prompt": "Run deploy script?",
+                        "reason": "Modifies remote host",
+                        "options": [
+                            { "label": "Approve", "decision": "approve" },
+                            { "label": "Deny", "decision": "deny" }
+                        ]
+                    }
+                }
+            ],
+            "updatedAt": "2026-12-25T07:00:02Z"
+        });
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: serde_json::value::RawValue::from_string(projection.to_string()).unwrap(),
+                history_cursor: None,
+                has_more_history: false,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+
+        let vm = store.view_model();
+        assert_eq!(vm.pending_requests.len(), 2);
+
+        let ui = &vm.pending_requests[0];
+        assert_eq!(ui.request_id, "req-ui-1");
+        assert_eq!(ui.questions.len(), 1);
+        assert_eq!(ui.questions[0].header, "Question 1");
+        assert_eq!(ui.questions[0].question, "Which branch strategy?");
+        assert_eq!(ui.questions[0].options.len(), 2);
+        assert_eq!(ui.questions[0].options[0].label, "Squash merge first");
+
+        let app = &vm.pending_requests[1];
+        assert_eq!(app.request_id, "req-app-1");
+        assert_eq!(app.prompt.as_deref(), Some("Run deploy script?"));
+        assert_eq!(app.reason.as_deref(), Some("Modifies remote host"));
+        assert_eq!(app.options, vec!["Approve".to_string(), "Deny".to_string()]);
+
+        // Unrelated live turn-item.updated pushes into `turn_items`, making it non-empty,
+        // while the pending requests still live only in `visible_turn_items`.
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event: DomainEvent {
+                    event_type: "turn-item.updated".to_string(),
+                    thread_id: "t-compact-req".to_string(),
+                    payload: json!({
+                        "id": "item-note-1",
+                        "type": "assistant_message",
+                        "text": "Waiting for your answer"
+                    }),
+                    occurred_at: "2026-12-25T07:00:03Z".to_string(),
+                },
+            })
+            .unwrap();
+
+        let vm_after_unrelated = store.view_model();
+        assert_eq!(vm_after_unrelated.pending_requests[0].questions.len(), 1);
+        assert_eq!(
+            vm_after_unrelated.pending_requests[1].prompt.as_deref(),
+            Some("Run deploy script?")
+        );
+
+        // Live turn-item.updated for the pending request itself overrides the snapshot payload.
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 3,
+                event: DomainEvent {
+                    event_type: "turn-item.updated".to_string(),
+                    thread_id: "t-compact-req".to_string(),
+                    payload: json!({
+                        "id": "item-ui-1",
+                        "type": "user_input_request",
+                        "requestId": "req-ui-1",
+                        "questions": [{
+                            "id": "branch_strategy",
+                            "header": "Question 1 (Updated)",
+                            "question": "Updated question?",
+                            "options": [{ "label": "Only option", "description": "Updated" }]
+                        }]
+                    }),
+                    occurred_at: "2026-12-25T07:00:04Z".to_string(),
+                },
+            })
+            .unwrap();
+
+        let vm_after_live_update = store.view_model();
+        assert_eq!(
+            vm_after_live_update.pending_requests[0].questions[0].header,
+            "Question 1 (Updated)"
+        );
+        assert_eq!(
+            vm_after_live_update.pending_requests[0].questions[0].options.len(),
+            1
+        );
     }
 
     #[test]
