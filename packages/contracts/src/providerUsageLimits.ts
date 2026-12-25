@@ -127,10 +127,14 @@ export const UsageLimitSourceAccount = Schema.Struct({
 });
 export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
 
+const FiniteNumber = Schema.Number.check(Schema.isFinite());
+
 export const HttpQuotaAccount = Schema.Struct({
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   providerInstanceId: Schema.optional(ProviderInstanceId),
+  remainingBalanceUsd: Schema.optional(FiniteNumber),
+  totalBalanceUsd: Schema.optional(FiniteNumber),
   windows: Schema.Array(
     Schema.Struct({
       id: ServerProviderUsageWindow.fields.id,

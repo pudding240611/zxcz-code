@@ -714,6 +714,50 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           driver,
           quotaMode: "off",
         });
+
+        yield* serverSettings.updateProviderInstance({
+          operation: "usagePolicy",
+          instanceId,
+          driver,
+          billingKind: "balance_relay",
+          autoRedeemResetCredits: true,
+          routingPriority: 25,
+        });
+        assert.deepStrictEqual((yield* readPersisted).providerInstances[instanceId], {
+          driver,
+          quotaMode: "off",
+          billingKind: "balance_relay",
+          autoRedeemResetCredits: true,
+          routingPriority: 25,
+        });
+        yield* serverSettings.updateProviderInstance({
+          operation: "usagePolicy",
+          instanceId,
+          driver,
+          usageAccess: "allow",
+        });
+        assert.deepStrictEqual((yield* readPersisted).providerInstances[instanceId], {
+          driver,
+          quotaMode: "off",
+          usageAccess: "allow",
+          billingKind: "balance_relay",
+          autoRedeemResetCredits: true,
+          routingPriority: 25,
+        });
+        yield* serverSettings.updateProviderInstance({
+          operation: "usagePolicy",
+          instanceId,
+          driver,
+          billingKind: null,
+          autoRedeemResetCredits: null,
+          routingPriority: null,
+        });
+        const afterClear = (yield* readPersisted).providerInstances[instanceId];
+        assert.deepStrictEqual(afterClear, {
+          driver,
+          quotaMode: "off",
+          usageAccess: "allow",
+        });
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );

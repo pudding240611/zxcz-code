@@ -518,6 +518,10 @@ export function applyServerSettingsPatch(
         }
       }
     }
+    const primaryOrchestratorFallbacks =
+      modelOrchestration.primaryOrchestratorFallbacks !== undefined
+        ? [...modelOrchestration.primaryOrchestratorFallbacks]
+        : current.modelOrchestration.primaryOrchestratorFallbacks;
     const auditReviewers =
       modelOrchestration.auditReviewers !== undefined
         ? [...modelOrchestration.auditReviewers]
@@ -530,6 +534,7 @@ export function applyServerSettingsPatch(
         modelOrchestration.primaryOrchestrator !== undefined
           ? modelOrchestration.primaryOrchestrator
           : current.modelOrchestration.primaryOrchestrator,
+      ...(primaryOrchestratorFallbacks !== undefined ? { primaryOrchestratorFallbacks } : {}),
       roleBindings: baseRoleBindings,
       ...(auditReviewers !== undefined ? { auditReviewers } : {}),
     };
@@ -655,8 +660,24 @@ export function applyServerSettingsPatch(
               Object.entries(usageLimitSourcesPatch).flatMap(([id, patch]) => {
                 if (patch === null || "kind" in patch) return [[id, patch] as const];
                 const existing = current.usageLimitSources[id as UsageLimitSourceId];
-                const { operation: _operation, ...policy } = patch;
-                return existing === undefined ? [] : [[id, { ...existing, ...policy }] as const];
+                const {
+                  operation: _operation,
+                  httpProtocol,
+                  targetInstanceId,
+                  lowBalanceThresholdUsd,
+                  ...policy
+                } = patch;
+                if (existing === undefined) return [];
+                const nextEntry = { ...existing, ...policy };
+                if (httpProtocol === null) delete nextEntry.httpProtocol;
+                else if (httpProtocol !== undefined) nextEntry.httpProtocol = httpProtocol;
+                if (targetInstanceId === null) delete nextEntry.targetInstanceId;
+                else if (targetInstanceId !== undefined)
+                  nextEntry.targetInstanceId = targetInstanceId;
+                if (lowBalanceThresholdUsd === null) delete nextEntry.lowBalanceThresholdUsd;
+                else if (lowBalanceThresholdUsd !== undefined)
+                  nextEntry.lowBalanceThresholdUsd = lowBalanceThresholdUsd;
+                return [[id, nextEntry] as const];
               }),
             ),
           ),

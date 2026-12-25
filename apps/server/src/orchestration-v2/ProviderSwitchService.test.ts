@@ -342,3 +342,58 @@ it.effect(
       ),
     ),
 );
+
+it.effect("releases only non-pooled sessions on same-instance create_with_handoff", () =>
+  Effect.gen(function* () {
+    const service = yield* ProviderSwitch.ProviderSwitchServiceV2;
+    const base = projection();
+    const targetModelSelection = { instanceId: currentInstanceId, model: "gpt-5.2-codex" };
+    const exclusive = yield* service.plan({
+      projection: {
+        ...base,
+        providerSessions: [
+          {
+            ...base.providerSessions[0]!,
+            capabilities: {
+              ...base.providerSessions[0]!.capabilities,
+              sessions: {
+                ...base.providerSessions[0]!.capabilities.sessions,
+                supportsMultipleProviderThreadsPerSession: false,
+              },
+            },
+          },
+        ],
+      },
+      targetModelSelection,
+    });
+    assert.equal(exclusive.transition.type, "create_with_handoff");
+    assert.deepEqual(exclusive.releaseProviderSessionIds, [currentSessionId]);
+
+    const pooled = yield* service.plan({
+      projection: {
+        ...base,
+        providerSessions: [
+          {
+            ...base.providerSessions[0]!,
+            capabilities: {
+              ...base.providerSessions[0]!.capabilities,
+              sessions: {
+                ...base.providerSessions[0]!.capabilities.sessions,
+                supportsMultipleProviderThreadsPerSession: true,
+              },
+            },
+          },
+        ],
+      },
+      targetModelSelection,
+    });
+    assert.equal(pooled.transition.type, "create_with_handoff");
+    assert.deepEqual(pooled.releaseProviderSessionIds, []);
+  }).pipe(
+    Effect.provide(
+      layerTest({ [currentInstanceId]: { continuationKey: "codex:account:primary" } }, () =>
+        Effect.succeed({ type: "create_with_handoff" }),
+      ),
+    ),
+  ),
+);

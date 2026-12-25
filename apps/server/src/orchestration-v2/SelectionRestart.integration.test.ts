@@ -1188,3 +1188,126 @@ it.live.each(accountSwitchModes)(
       }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
     }),
 );
+
+it.live(
+  "creates a new provider thread, session, and handoff on same-instance create_with_handoff",
+  () =>
+    Effect.gen(function* () {
+      const name = "same-instance-create-with-handoff";
+      const cwd = yield* checkpointWorkspace(name);
+      const threadId = ThreadId.make(`thread:${name}`);
+      const state = yield* Ref.make<RestartAdapterState>({
+        activeTurn: null,
+        opened: [],
+        started: [],
+        closedSessionCount: 0,
+        failedReplacementOpen: true,
+      });
+      const messages: Array<string> = [];
+      const base = makeRestartAdapter(state, exclusiveCapabilities, providerInstanceId);
+      const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        ...base,
+        planSelectionTransition: ({ current, target }) =>
+          Effect.succeed(
+            current.model === target.model
+              ? ({ type: "apply_on_next_turn" } as const)
+              : ({ type: "create_with_handoff" } as const),
+          ),
+        openSession: (input) =>
+          base.openSession(input).pipe(
+            Effect.map((session) => ({
+              ...session,
+              startTurn: (turnInput) =>
+                Effect.gen(function* () {
+                  messages.push(turnInput.message.text);
+                  yield* session.startTurn(turnInput);
+                }),
+            })),
+          ),
+      };
+      const layerRegistry = Layer.succeed(ProviderAdapterRegistry.ProviderAdapterRegistryV2, {
+        get: () => Effect.succeed(adapter),
+        list: () => Effect.succeed([providerInstanceId]),
+        getMetadata: () =>
+          Effect.succeed({
+            driver,
+            continuationKey: "codex:home:/exclusive",
+            enabled: true,
+            capabilities: exclusiveCapabilities,
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const firstSelection: ModelSelection = {
+          instanceId: providerInstanceId,
+          model: "complete",
+        };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${name}:create`),
+          threadId,
+          projectId: ProjectId.make(`project:${name}`),
+          title: name,
+          modelSelection: firstSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const dispatch = (step: string, modelSelection: ModelSelection) =>
+          Effect.gen(function* () {
+            const terminal = yield* orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) => event.type === "run.updated" && event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${name}:${step}`),
+              threadId,
+              messageId: MessageId.make(`${name}:${step}`),
+              text: step,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain();
+            yield* Fiber.join(terminal);
+            yield* worker.drain();
+            return yield* orchestrator.getThreadProjection(threadId);
+          });
+        const first = yield* dispatch("first", firstSelection);
+        const originalThread = first.providerThreads.find(
+          (thread) => thread.id === first.thread.activeProviderThreadId,
+        )!;
+        const second = yield* dispatch("second", replacementSelection);
+        const targetThread = second.providerThreads.find(
+          (thread) => thread.id === second.thread.activeProviderThreadId,
+        )!;
+
+        assert.equal((yield* Ref.get(state)).closedSessionCount, 1);
+        assert.notEqual(targetThread.id, originalThread.id);
+        assert.notEqual(targetThread.providerSessionId, originalThread.providerSessionId);
+        assert.lengthOf(second.contextHandoffs, 1);
+        assert.equal(second.runs[1]?.contextHandoffId, second.contextHandoffs[0]!.id);
+        assert.deepEqual(
+          second.turnItems.flatMap((item) =>
+            item.type === "handoff" ? [item.contextHandoffId] : [],
+          ),
+          [second.contextHandoffs[0]!.id],
+        );
+        assert.lengthOf(messages, 2);
+        assert.equal(messages[0], "first");
+        assert.include(messages[1]!, "second");
+        assert.notEqual(messages[1], "second");
+      }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
+    }),
+);

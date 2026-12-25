@@ -1616,22 +1616,56 @@ const make = Effect.gen(function* () {
           });
           if (!healthy || (isDefaultSelection && settings.modelOrchestration.enabled)) {
             const providers = yield* providerRegistry.getProviders;
-            const routed = yield* quotaRoutingOption.value.selectForModel({
-              model: input.modelSelection.model,
-              sourceDriver: providers.find(
-                (entry) => entry.instanceId === input.modelSelection.instanceId,
-              )?.driver,
-              sourceOptions: input.modelSelection.options,
-              preferredInstanceId: input.modelSelection.instanceId,
-              projectId: input.projectId,
-              runtimeMode: input.runtimeMode,
-              remoteWorkspace,
-              allowBalanceRelay: settings.modelOrchestration.enabled,
-              providers,
-              settings,
-            });
-            if (Option.isSome(routed)) {
-              input = { ...input, modelSelection: routed.value.modelSelection };
+            if (isDefaultSelection && settings.modelOrchestration.enabled) {
+              const { chain, exhaustedFallbackSelection } =
+                QuotaRoutingService.resolveDefaultLaunchModelChain({
+                  orchestration: settings.modelOrchestration,
+                  defaultSelection: input.modelSelection,
+                  taskRole: input.initialMessage?.taskRole,
+                });
+              const routed = yield* quotaRoutingOption.value.selectForChain({
+                chain,
+                projectId: input.projectId,
+                runtimeMode: input.runtimeMode,
+                remoteWorkspace,
+                allowBalanceRelay: true,
+                providers,
+                settings,
+              });
+              if (Option.isSome(routed)) {
+                if (routed.value.modelSelection.model !== input.modelSelection.model) {
+                  yield* Effect.logInfo("quota-routing.cross-model-fallback", {
+                    projectId: input.projectId,
+                    fromInstanceId: input.modelSelection.instanceId,
+                    fromModel: input.modelSelection.model,
+                    toInstanceId: routed.value.modelSelection.instanceId,
+                    toModel: routed.value.modelSelection.model,
+                    tier: routed.value.tier,
+                    reason: routed.value.reason,
+                  });
+                }
+                input = { ...input, modelSelection: routed.value.modelSelection };
+              } else {
+                input = { ...input, modelSelection: exhaustedFallbackSelection };
+              }
+            } else {
+              const routed = yield* quotaRoutingOption.value.selectForModel({
+                model: input.modelSelection.model,
+                sourceDriver: providers.find(
+                  (entry) => entry.instanceId === input.modelSelection.instanceId,
+                )?.driver,
+                sourceOptions: input.modelSelection.options,
+                preferredInstanceId: input.modelSelection.instanceId,
+                projectId: input.projectId,
+                runtimeMode: input.runtimeMode,
+                remoteWorkspace,
+                allowBalanceRelay: settings.modelOrchestration.enabled,
+                providers,
+                settings,
+              });
+              if (Option.isSome(routed)) {
+                input = { ...input, modelSelection: routed.value.modelSelection };
+              }
             }
           }
         }

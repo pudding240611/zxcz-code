@@ -1184,4 +1184,72 @@ describe("usageLimitSources setPolicy", () => {
       autoRedeemResetCredits: true,
     });
   });
+
+  it("sets and deletes HTTP quota policy keys when null is patched", () => {
+    const sourceId = UsageLimitSourceId.make("relay-billing");
+    const targetInstanceId = ProviderInstanceId.make("relay-openai");
+    const base = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      usageLimitSources: {
+        [sourceId]: {
+          kind: "http",
+          url: "https://relay.example.test",
+          managementKey: "sk-test",
+          enabled: true,
+        },
+      },
+    });
+    const configured = applyServerSettingsPatch(base, {
+      usageLimitSources: {
+        [sourceId]: {
+          operation: "setPolicy",
+          httpProtocol: "openai_billing",
+          targetInstanceId,
+          lowBalanceThresholdUsd: 2.5,
+        },
+      },
+    });
+    expect(configured.usageLimitSources[sourceId]).toMatchObject({
+      httpProtocol: "openai_billing",
+      targetInstanceId,
+      lowBalanceThresholdUsd: 2.5,
+    });
+    const cleared = applyServerSettingsPatch(configured, {
+      usageLimitSources: {
+        [sourceId]: {
+          operation: "setPolicy",
+          httpProtocol: null,
+          targetInstanceId: null,
+          lowBalanceThresholdUsd: null,
+        },
+      },
+    });
+    expect(cleared.usageLimitSources[sourceId]?.httpProtocol).toBeUndefined();
+    expect(cleared.usageLimitSources[sourceId]?.targetInstanceId).toBeUndefined();
+    expect(cleared.usageLimitSources[sourceId]?.lowBalanceThresholdUsd).toBeUndefined();
+    expect("httpProtocol" in (cleared.usageLimitSources[sourceId] ?? {})).toBe(false);
+    expect("targetInstanceId" in (cleared.usageLimitSources[sourceId] ?? {})).toBe(false);
+    expect("lowBalanceThresholdUsd" in (cleared.usageLimitSources[sourceId] ?? {})).toBe(false);
+  });
+
+  it("preserves primaryOrchestratorFallbacks on unrelated patches and clears on empty array", () => {
+    const fallback = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-sol",
+    };
+    const configured = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      modelOrchestration: {
+        enabled: true,
+        primaryOrchestratorFallbacks: [fallback],
+      },
+    });
+    expect(configured.modelOrchestration.primaryOrchestratorFallbacks).toEqual([fallback]);
+    const unrelated = applyServerSettingsPatch(configured, {
+      modelOrchestration: { autoAdaptEffort: false },
+    });
+    expect(unrelated.modelOrchestration.primaryOrchestratorFallbacks).toEqual([fallback]);
+    const cleared = applyServerSettingsPatch(unrelated, {
+      modelOrchestration: { primaryOrchestratorFallbacks: [] },
+    });
+    expect(cleared.modelOrchestration.primaryOrchestratorFallbacks).toEqual([]);
+  });
 });

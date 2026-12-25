@@ -5002,3 +5002,80 @@ it.effect(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect(
+  "keeps default review launches pinned to the review binding without leaking primary or general fallbacks",
+  () =>
+    Effect.gen(function* () {
+      const codexDriver = ProviderDriverKind.make("codex");
+      const strongId = ProviderInstanceId.make("codex_strong");
+      const weakId = ProviderInstanceId.make("codex_weak");
+      const strongSelection = { instanceId: strongId, model: "gpt-6.2-sol" };
+      const weakSelection = { instanceId: weakId, model: "gpt-5.4-mini" };
+      const strongAdapter = {
+        ...adapter,
+        instanceId: strongId,
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const weakAdapter = {
+        ...adapter,
+        instanceId: weakId,
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const capturedChains = yield* Ref.make<
+        ReadonlyArray<
+          ReadonlyArray<{
+            readonly instanceId: ProviderInstanceId;
+            readonly model: string;
+          }>
+        >
+      >([]);
+      const harness = makeHarness({
+        adapters: [adapter, strongAdapter, weakAdapter],
+        serverSettings: {
+          modelOrchestration: {
+            enabled: true,
+            autoAdaptEffort: true,
+            primaryOrchestrator: modelSelection,
+            primaryOrchestratorFallbacks: [weakSelection],
+            roleBindings: {
+              general: { primary: strongSelection, fallbacks: [weakSelection] },
+            },
+          },
+          providerInstances: {
+            [modelSelection.instanceId]: { driver: codexDriver, enabled: true },
+            [strongId]: { driver: codexDriver, enabled: true },
+            [weakId]: { driver: codexDriver, enabled: true },
+          },
+        },
+        quotaRouting: Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+          isInstanceHealthyForModel: () => Effect.succeed(true),
+          selectForChain: ({ chain }) =>
+            Ref.update(capturedChains, (chains) => [...chains, chain]).pipe(
+              Effect.as(Option.none()),
+            ),
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const launch = yield* ThreadLaunch.ThreadLaunchService;
+        const reviewLaunched = yield* launch.launch({
+          commandId: CommandId.make("cmd:launch-review-strict"),
+          projectId,
+          title: "Review chat",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: {
+            messageId: MessageId.make("msg:launch-review-strict"),
+            text: "Review diff",
+            attachments: [],
+            taskRole: "review",
+          },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        assert.deepEqual(yield* Ref.get(capturedChains), [[strongSelection]]);
+        assert.equal(reviewLaunched.projection.thread.modelSelection.instanceId, strongId);
+        assert.equal(reviewLaunched.projection.thread.modelSelection.model, strongSelection.model);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);

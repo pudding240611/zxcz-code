@@ -413,23 +413,42 @@ const make = Effect.gen(function* () {
               ...(input.model.options === undefined ? {} : { options: input.model.options }),
             };
       if (input.model === undefined && modelSelection !== undefined && quotaRouting !== undefined) {
-        const shouldRoute =
-          defaults.modelOrchestration.enabled ||
-          !(yield* quotaRouting.isInstanceHealthyForModel({
+        const runtimeMode = input.launch?.runtimeMode ?? defaults.defaultRuntimeMode;
+        if (defaults.modelOrchestration.enabled) {
+          const { chain, exhaustedFallbackSelection } =
+            QuotaRoutingService.resolveDefaultLaunchModelChain({
+              orchestration: defaults.modelOrchestration,
+              defaultSelection: modelSelection,
+              taskRole: input.role,
+            });
+          const routed = yield* quotaRouting.selectForChain({
+            chain,
+            projectId,
+            runtimeMode,
+            allowBalanceRelay: true,
+          });
+          modelSelection = Option.isSome(routed)
+            ? routed.value.modelSelection
+            : exhaustedFallbackSelection;
+        } else {
+          const healthy = yield* quotaRouting.isInstanceHealthyForModel({
             instanceId: modelSelection.instanceId,
             model: modelSelection.model,
             projectId,
-          }));
-        if (shouldRoute) {
-          const routed = yield* quotaRouting.selectForModel({
-            model: modelSelection.model,
-            sourceOptions: modelSelection.options,
-            preferredInstanceId: modelSelection.instanceId,
-            projectId,
-            allowBalanceRelay: defaults.modelOrchestration.enabled,
+            runtimeMode,
           });
-          if (Option.isSome(routed)) {
-            modelSelection = routed.value.modelSelection;
+          if (!healthy) {
+            const routed = yield* quotaRouting.selectForModel({
+              model: modelSelection.model,
+              sourceOptions: modelSelection.options,
+              preferredInstanceId: modelSelection.instanceId,
+              projectId,
+              runtimeMode,
+              allowBalanceRelay: false,
+            });
+            if (Option.isSome(routed)) {
+              modelSelection = routed.value.modelSelection;
+            }
           }
         }
       }

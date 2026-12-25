@@ -872,4 +872,414 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it("enforces strict review invariant in resolveOrchestrationModelChain", () => {
+    const primary = { instanceId: ProviderInstanceId.make("p1"), model: "claude-opus-5-5" };
+    const primaryFb = { instanceId: ProviderInstanceId.make("p2"), model: "gemini-4-neon" };
+    const generalPrimary = { instanceId: ProviderInstanceId.make("g1"), model: "gpt-6.2-sol" };
+    const generalFb = { instanceId: ProviderInstanceId.make("g2"), model: "claude-sonnet-4-6" };
+    const reviewPrimary = { instanceId: ProviderInstanceId.make("r1"), model: "gpt-6.2-sol" };
+    const reviewFb = { instanceId: ProviderInstanceId.make("r2"), model: "claude-opus-5-5" };
+
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: primary,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        "primary",
+      ),
+      [primary, primaryFb],
+    );
+    // Strict review invariant: unbound review gets only general.primary, never general.fallbacks or primary fallbacks.
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: primary,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        "review",
+      ),
+      [generalPrimary],
+    );
+    // Bound review gets its own primary + fallbacks.
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: primary,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: {
+            general: { primary: generalPrimary, fallbacks: [generalFb] },
+            review: { primary: reviewPrimary, fallbacks: [reviewFb] },
+          },
+        },
+        "review",
+      ),
+      [reviewPrimary, reviewFb],
+    );
+    // Non-review unbound roles inherit general primary + fallbacks.
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: primary,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        "test",
+      ),
+      [generalPrimary, generalFb],
+    );
+  });
+
+  it("enforces strict review invariant in resolveDefaultLaunchModelChain", () => {
+    const defaultSelection = { instanceId: ProviderInstanceId.make("d1"), model: "gpt-5.4" };
+    const primaryFb = { instanceId: ProviderInstanceId.make("p2"), model: "gpt-5.4-mini" };
+    const generalPrimary = { instanceId: ProviderInstanceId.make("g1"), model: "gpt-6.2-sol" };
+    const generalFb = { instanceId: ProviderInstanceId.make("g2"), model: "gpt-5.4-mini" };
+
+    assert.deepEqual(
+      QuotaRoutingService.resolveDefaultLaunchModelChain({
+        orchestration: {
+          primaryOrchestrator: defaultSelection,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        defaultSelection,
+        taskRole: "review",
+      }),
+      {
+        chain: [generalPrimary],
+        exhaustedFallbackSelection: generalPrimary,
+      },
+    );
+    assert.deepEqual(
+      QuotaRoutingService.resolveDefaultLaunchModelChain({
+        orchestration: {
+          primaryOrchestrator: defaultSelection,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: {},
+        },
+        defaultSelection,
+        taskRole: "review",
+      }),
+      {
+        chain: [defaultSelection],
+        exhaustedFallbackSelection: defaultSelection,
+      },
+    );
+    assert.deepEqual(
+      QuotaRoutingService.resolveDefaultLaunchModelChain({
+        orchestration: {
+          primaryOrchestrator: defaultSelection,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        defaultSelection,
+        taskRole: "test",
+      }),
+      {
+        chain: [generalPrimary, generalFb],
+        exhaustedFallbackSelection: generalPrimary,
+      },
+    );
+    assert.deepEqual(
+      QuotaRoutingService.resolveDefaultLaunchModelChain({
+        orchestration: {
+          primaryOrchestrator: defaultSelection,
+          primaryOrchestratorFallbacks: [primaryFb],
+          roleBindings: { general: { primary: generalPrimary, fallbacks: [generalFb] } },
+        },
+        defaultSelection,
+      }),
+      {
+        chain: [defaultSelection, primaryFb],
+        exhaustedFallbackSelection: defaultSelection,
+      },
+    );
+  });
+
+  it("applies intra-tier routingPriority while keeping Tier 1-3 strictly ahead of Tier 4", () => {
+    const subLow = makeProvider({ id: "sub_low", driver: claudeDriver, models: [opusModel] });
+    const relayA = makeProvider({ id: "relay_a", driver: claudeDriver, models: [opusModel] });
+    const relayB = makeProvider({ id: "relay_b", driver: claudeDriver, models: [opusModel] });
+    const ranked = QuotaRoutingService.rankQuotaCandidates({
+      model: "claude-opus-5-5",
+      providers: [relayA, relayB, subLow],
+      sources: [],
+      settings: {
+        providerInstances: {
+          [subLow.instanceId]: { driver: claudeDriver, enabled: true, routingPriority: -100 },
+          [relayA.instanceId]: {
+            driver: claudeDriver,
+            enabled: true,
+            billingKind: "balance_relay",
+            routingPriority: 10,
+          },
+          [relayB.instanceId]: {
+            driver: claudeDriver,
+            enabled: true,
+            billingKind: "balance_relay",
+            routingPriority: 100,
+          },
+        },
+        projectSettingsOverrides: {},
+      },
+      orchestrationCapableInstanceIds: new Set([
+        subLow.instanceId,
+        relayA.instanceId,
+        relayB.instanceId,
+      ]),
+      cooldowns: new Map(),
+      nowMs: NOW,
+      projectId,
+    });
+    assert.deepEqual(
+      ranked.map((r) => [r.provider.instanceId, r.tier, r.routingPriority]),
+      [
+        ["sub_low", 3, -100],
+        ["relay_b", 4, 100],
+        ["relay_a", 4, 10],
+      ],
+    );
+  });
+
+  it.effect(
+    "matches HTTP relay quotaAccounts before quotaMode off short-circuit, enforces lowBalanceThresholdUsd, treats stale errors as unknown, and clears cooldown on fresh positive balance",
+    () =>
+      Effect.gen(function* () {
+        const relayId = ProviderInstanceId.make("relay_http");
+        const sourceId = UsageLimitSourceId.make("relay_billing");
+        const relayProvider = makeProvider({
+          id: "relay_http",
+          driver: codexDriver,
+          quotaMode: "off",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+        });
+        let sources: ReadonlyArray<UsageLimitSourceSnapshot> = [];
+        const settings = {
+          providerInstances: {
+            [relayId]: {
+              driver: codexDriver,
+              enabled: true,
+              quotaMode: "off",
+              billingKind: "balance_relay" as const,
+            },
+          },
+          projectSettingsOverrides: {},
+          usageLimitSources: {
+            [sourceId]: {
+              kind: "http" as const,
+              httpProtocol: "openai_billing" as const,
+              targetInstanceId: relayId,
+              lowBalanceThresholdUsd: 5,
+              url: "https://relay.example.test",
+              managementKey: "sk-test",
+              enabled: true,
+            },
+          },
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([relayProvider]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.sync(() => sources),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([relayId]),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // Below lowBalanceThresholdUsd (3 <= 5) -> exhausted.
+          sources = [
+            {
+              id: sourceId,
+              kind: "http",
+              label: "Relay Billing",
+              checkedAt: iso(0),
+              accounts: [],
+              quotaAccounts: [
+                {
+                  id: sourceId,
+                  label: "Relay Billing",
+                  providerInstanceId: relayId,
+                  remainingBalanceUsd: 3,
+                  totalBalanceUsd: 100,
+                  windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 97 }],
+                },
+              ],
+            },
+          ];
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: relayId,
+              model: "gpt-6.2-sol",
+              projectId,
+              settings,
+              nowMs: NOW,
+            }),
+          );
+          // Stale/errored source -> unknown (stays routable conservatively rather than exhausted).
+          sources = [
+            {
+              id: sourceId,
+              kind: "http",
+              label: "Relay Billing",
+              checkedAt: iso(0),
+              error: "timeout",
+              accounts: [],
+              quotaAccounts: [
+                {
+                  id: sourceId,
+                  label: "Relay Billing",
+                  providerInstanceId: relayId,
+                  remainingBalanceUsd: 0,
+                  totalBalanceUsd: 100,
+                  windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 100 }],
+                },
+              ],
+            },
+          ];
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: relayId,
+              model: "gpt-6.2-sol",
+              projectId,
+              settings,
+              nowMs: NOW,
+            }),
+          );
+          // Record failure, then publish a fresh positive balance probe -> clears cooldown.
+          yield* router.recordFailure({
+            instanceId: relayId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+            accountWide: true,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: relayId,
+              model: "gpt-6.2-sol",
+              projectId,
+              settings,
+              nowMs: NOW + 30_000,
+            }),
+          );
+          sources = [
+            {
+              id: sourceId,
+              kind: "http",
+              label: "Relay Billing",
+              checkedAt: iso(0.05),
+              accounts: [],
+              quotaAccounts: [
+                {
+                  id: sourceId,
+                  label: "Relay Billing",
+                  providerInstanceId: relayId,
+                  remainingBalanceUsd: 50,
+                  totalBalanceUsd: 100,
+                  windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 50 }],
+                },
+              ],
+            },
+          ];
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: relayId,
+              model: "gpt-6.2-sol",
+              projectId,
+              settings,
+              nowMs: NOW + 4 * 60_000,
+            }),
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "selectForChain keeps unprobed empty-catalog subscription ahead of Tier 4 relay and skips candidates failing validation",
+    () =>
+      Effect.gen(function* () {
+        const unprobedId = ProviderInstanceId.make("sub_unprobed");
+        const relayId = ProviderInstanceId.make("relay_opus");
+        const fbId = ProviderInstanceId.make("sub_fb");
+        const providers: ReadonlyArray<ServerProvider> = [
+          makeProvider({ id: "sub_unprobed", driver: claudeDriver, models: [] }),
+          makeProvider({ id: "relay_opus", driver: claudeDriver, models: [opusModel] }),
+          makeProvider({ id: "sub_fb", driver: agyDriver, models: [geminiModel] }),
+        ];
+        const settings = {
+          providerInstances: {
+            [unprobedId]: { driver: claudeDriver, enabled: true },
+            [relayId]: {
+              driver: claudeDriver,
+              enabled: true,
+              billingKind: "balance_relay" as const,
+            },
+            [fbId]: { driver: agyDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([unprobedId, relayId, fbId]),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const direct = yield* router.selectForChain({
+            chain: [
+              { instanceId: unprobedId, model: "claude-opus-5-5" },
+              { instanceId: fbId, model: "gemini-4-neon" },
+            ],
+            projectId,
+            allowBalanceRelay: true,
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(direct));
+          if (Option.isSome(direct)) {
+            assert.equal(direct.value.modelSelection.instanceId, unprobedId);
+          }
+
+          const fallbackAfterReject = yield* router.selectForChain({
+            chain: [
+              { instanceId: unprobedId, model: "claude-opus-5-5" },
+              { instanceId: fbId, model: "gemini-4-neon" },
+            ],
+            projectId,
+            allowBalanceRelay: true,
+            nowMs: NOW,
+            validateCandidate: (candidate) =>
+              Effect.succeed(
+                candidate.instanceId !== unprobedId && candidate.instanceId !== relayId,
+              ),
+          });
+          assert.isTrue(Option.isSome(fallbackAfterReject));
+          if (Option.isSome(fallbackAfterReject)) {
+            assert.equal(fallbackAfterReject.value.modelSelection.instanceId, fbId);
+            assert.equal(fallbackAfterReject.value.modelSelection.model, "gemini-4-neon");
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

@@ -1,6 +1,11 @@
+import * as NodeDns from "node:dns";
+import * as NodeNet from "node:net";
+
+import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import {
   DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   HttpQuotaResponse,
+  type HttpQuotaAccount,
   UsageLimitSourceError,
   type UsageLimitSourceConsumeResetCreditInput,
   type ProviderConsumeResetCreditResult,
@@ -47,12 +52,179 @@ import { makeCliproxyApi } from "./cliproxyApi.ts";
 import { canReadCpaQuota, resolveLinkedQuotaSourceId } from "./quotaPolicy.ts";
 import { makeQuotaSingleFlight } from "./quotaSingleFlight.ts";
 
+const DAY_MS = 86_400_000;
+const OPENAI_BILLING_UNLIMITED_USD = 100_000_000;
+const BLOCKED_METADATA_HOSTS = new Set(["metadata.google.internal", "metadata.goog"]);
+
+const OpenAiBillingSubscription = Schema.Struct({
+  hard_limit_usd: Schema.optional(Schema.NullOr(Schema.Number)),
+  system_hard_limit_usd: Schema.optional(Schema.NullOr(Schema.Number)),
+  access_until: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+
+const OpenAiBillingUsage = Schema.Struct({
+  total_usage: Schema.Number,
+});
+
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
-const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
+const decodeOpenAiBillingSubscriptionJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OpenAiBillingSubscription),
+);
+const decodeOpenAiBillingUsageJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OpenAiBillingUsage),
+);
+
+export class HttpQuotaClient extends Context.Service<HttpQuotaClient, HttpClient.HttpClient>()(
+  "t3/usage/UsageLimitSources/HttpQuotaClient",
+) {}
+
+export const makeSafeHttpQuotaLookup = (
+  resolveAddresses: (
+    hostname: string,
+    options: NodeDns.LookupAllOptions,
+    callback: (err: NodeJS.ErrnoException | null, addresses: Array<NodeDns.LookupAddress>) => void,
+  ) => void = (hostname, options, callback) => NodeDns.lookup(hostname, options, callback),
+): NodeNet.LookupFunction => {
+  return (hostname, lookupOptions, callback) => {
+    const host = hostname.toLowerCase().replace(/\.+$/, "");
+    if (BLOCKED_METADATA_HOSTS.has(host)) {
+      return callback(
+        Object.assign(new Error(`${hostname} is a blocked metadata host`), {
+          code: "ECONNREFUSED",
+        }),
+        "",
+      );
+    }
+    const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    const ipFamily = NodeNet.isIP(unbracketed);
+    if (ipFamily !== 0) {
+      if (isBlockedMetadataOrUnspecifiedIp(unbracketed)) {
+        return callback(
+          Object.assign(new Error(`${hostname} is a blocked address`), {
+            code: "ECONNREFUSED",
+          }),
+          "",
+        );
+      }
+      if (lookupOptions.all === true) {
+        return callback(null, [{ address: unbracketed, family: ipFamily }]);
+      }
+      return callback(null, unbracketed, ipFamily);
+    }
+    resolveAddresses(hostname, { ...lookupOptions, all: true }, (error, addresses) => {
+      if (error !== null) return callback(error, "");
+      if (
+        addresses.length === 0 ||
+        addresses.some((entry) => isBlockedMetadataOrUnspecifiedIp(entry.address))
+      ) {
+        return callback(
+          Object.assign(new Error(`${hostname} resolved to a blocked address`), {
+            code: "ECONNREFUSED",
+          }),
+          "",
+        );
+      }
+      if (lookupOptions.all === true) return callback(null, addresses);
+      const [first] = addresses;
+      return callback(null, first!.address, first!.family);
+    });
+  };
+};
+
+export const makeHttpQuotaClientLayer = (
+  lookup: NodeNet.LookupFunction = makeSafeHttpQuotaLookup(),
+) =>
+  Layer.effect(HttpQuotaClient, HttpClient.HttpClient).pipe(
+    Layer.provide(NodeHttpClient.layerNodeHttpOptions({ lookup, keepAlive: false })),
+  );
+
+export class HttpQuotaHostResolver extends Context.Reference<{
+  readonly lookup: (
+    hostname: string,
+  ) => Effect.Effect<ReadonlyArray<{ readonly address: string }>, UsageLimitSourceError>;
+}>("t3/usage/HttpQuotaHostResolver", {
+  defaultValue: () => ({
+    lookup: (hostname) =>
+      Effect.tryPromise({
+        try: () => NodeDns.promises.lookup(hostname, { all: true, verbatim: true }),
+        catch: () => new UsageLimitSourceError({ detail: "Blocked HTTP quota source URL." }),
+      }),
+  }),
+}) {}
+
+const isBlockedIpv4 = (host: string): boolean => {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  if (octets.some((octet) => Number.isNaN(octet) || octet < 0 || octet > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  return a === 0 || (a === 169 && b === 254);
+};
+
+const isBlockedMetadataOrUnspecifiedIp = (rawAddress: string): boolean => {
+  const zoneIndex = rawAddress.indexOf("%");
+  const address = (zoneIndex === -1 ? rawAddress : rawAddress.slice(0, zoneIndex)).toLowerCase();
+  const ipType = NodeNet.isIP(address);
+  if (ipType === 4) return isBlockedIpv4(address);
+  if (ipType !== 6) return false;
+  if (address.startsWith("::ffff:")) {
+    const mapped = address.slice("::ffff:".length);
+    if (isBlockedIpv4(mapped)) return true;
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1]!, 16);
+      const lo = Number.parseInt(hexMatch[2]!, 16);
+      return isBlockedIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+  }
+  const normalizedGroups = address.split(":").filter((group) => group.length > 0);
+  if (
+    address === "::" ||
+    (normalizedGroups.length > 0 && normalizedGroups.every((group) => /^0+$/.test(group)))
+  ) {
+    return true;
+  }
+  const firstHextet = address.split(":")[0] ?? "";
+  if (/^[0-9a-f]{1,4}$/.test(firstHextet)) {
+    const value = Number.parseInt(firstHextet, 16);
+    if ((value & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  }
+  return false;
+};
+
+const assertSafeHttpQuotaUrl = Effect.fn("UsageLimitSources.assertSafeHttpQuotaUrl")(function* (
+  url: URL,
+) {
+  const rawHost = url.hostname.toLowerCase();
+  const host = rawHost.replace(/\.+$/, "");
+  if (BLOCKED_METADATA_HOSTS.has(host)) {
+    return yield* new UsageLimitSourceError({ detail: "Blocked HTTP quota source URL." });
+  }
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (NodeNet.isIP(unbracketed) !== 0) {
+    if (isBlockedMetadataOrUnspecifiedIp(unbracketed)) {
+      return yield* new UsageLimitSourceError({ detail: "Blocked HTTP quota source URL." });
+    }
+    return;
+  }
+  const resolver = yield* HttpQuotaHostResolver;
+  const resolved = yield* resolver.lookup(host).pipe(
+    Effect.timeout("3 seconds"),
+    Effect.mapError(() => new UsageLimitSourceError({ detail: "Blocked HTTP quota source URL." })),
+  );
+  if (
+    resolved.length === 0 ||
+    resolved.some((entry) => isBlockedMetadataOrUnspecifiedIp(entry.address))
+  ) {
+    return yield* new UsageLimitSourceError({ detail: "Blocked HTTP quota source URL." });
+  }
+});
+
+const readBoundedText = Effect.fn("UsageLimitSources.readBoundedText")(function* (
   response: HttpClientResponse.HttpClientResponse,
 ) {
   let bytes = 0;
-  const text = yield* response.stream.pipe(
+  return yield* response.stream.pipe(
     Stream.mapEffect((chunk) => {
       bytes += chunk.byteLength;
       return bytes > 1024 * 1024
@@ -71,8 +243,81 @@ const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResp
       (text, chunk) => text + chunk,
     ),
   );
-  return yield* decodeHttpQuotaJson(text);
 });
+
+const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  return yield* decodeHttpQuotaJson(yield* readBoundedText(response));
+});
+
+function normalizeOpenAiBillingBaseUrl(url: URL): string {
+  const path = url.pathname
+    .replace(/\/+$/, "")
+    .replace(/\/v1\/dashboard\/billing\/(?:subscription|usage)$/i, "")
+    .replace(/\/v1$/i, "");
+  return `${url.origin}${path}`;
+}
+
+function formatUtcDate(epochMs: number): string {
+  return DateTime.formatIso(DateTime.makeUnsafe(epochMs)).slice(0, 10);
+}
+
+function buildOpenAiBillingAccount(input: {
+  readonly id: UsageLimitSourceId;
+  readonly config: UsageLimitSourceConfig;
+  readonly subscription: typeof OpenAiBillingSubscription.Type;
+  readonly usage: typeof OpenAiBillingUsage.Type;
+  readonly nowMs: number;
+}): typeof HttpQuotaAccount.Type | null {
+  const rawLimit = input.subscription.hard_limit_usd ?? input.subscription.system_hard_limit_usd;
+  if (
+    rawLimit === null ||
+    rawLimit === undefined ||
+    !Number.isFinite(rawLimit) ||
+    !Number.isFinite(input.usage.total_usage)
+  ) {
+    return null;
+  }
+  const accessUntil = input.subscription.access_until;
+  const expired =
+    accessUntil !== undefined &&
+    accessUntil !== null &&
+    Number.isFinite(accessUntil) &&
+    accessUntil > 0 &&
+    accessUntil * 1000 <= input.nowMs;
+  const usedUsd = Math.max(0, input.usage.total_usage / 100);
+  const unlimited = rawLimit >= OPENAI_BILLING_UNLIMITED_USD;
+  const totalBalanceUsd = Math.max(0, rawLimit);
+  const remainingBalanceUsd = expired
+    ? 0
+    : unlimited
+      ? totalBalanceUsd
+      : Math.max(0, rawLimit - usedUsd);
+  const usedPercent = expired
+    ? 100
+    : unlimited
+      ? 0
+      : rawLimit <= 0
+        ? 100
+        : Math.min(100, Math.max(0, (usedUsd / rawLimit) * 100));
+  return {
+    id: input.id,
+    label: sourceLabel(input.id, input.config),
+    ...(input.config.targetInstanceId === undefined
+      ? {}
+      : { providerInstanceId: input.config.targetInstanceId }),
+    ...(unlimited ? {} : { remainingBalanceUsd, totalBalanceUsd }),
+    windows: [
+      {
+        id: "balance",
+        kind: "other",
+        label: "Balance",
+        usedPercent,
+      },
+    ],
+  };
+}
 
 export class UsageLimitSources extends Context.Service<
   UsageLimitSources,
@@ -158,6 +403,10 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
 export const make = Effect.gen(function* () {
   const api = yield* makeCliproxyApi;
   const http = yield* HttpClient.HttpClient;
+  const httpQuotaClient = Option.getOrElse(
+    yield* Effect.serviceOption(HttpQuotaClient),
+    () => http,
+  );
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
@@ -189,6 +438,7 @@ export const make = Effect.gen(function* () {
   const generations = new Map<UsageLimitSourceId, Generation>();
   const runtimeSourceConfig = ({
     autoRedeemResetCredits: _autoRedeemResetCredits,
+    lowBalanceThresholdUsd: _lowBalanceThresholdUsd,
     ...runtime
   }: UsageLimitSourceConfig) => runtime;
   const sameConfig = (a: UsageLimitSourceConfig, b: UsageLimitSourceConfig | undefined) =>
@@ -216,7 +466,10 @@ export const make = Effect.gen(function* () {
     const managementKey = yield* readManagementKey(id, config);
     if (!(yield* isCurrent)) return undefined;
     if (config.kind === "http") {
-      if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password) {
+      if (!url || !/^https?:$/.test(url.protocol) || url.username || url.password || url.hash) {
+        return { ...base, accounts: [], error: "Invalid HTTP quota source URL." };
+      }
+      if (config.httpProtocol === "openai_billing" && url.search.length > 0) {
         return { ...base, accounts: [], error: "Invalid HTTP quota source URL." };
       }
       if (
@@ -225,10 +478,61 @@ export const make = Effect.gen(function* () {
       ) {
         return { ...base, accounts: [], error: "Could not resolve the quota source token." };
       }
+      if (config.httpProtocol === "openai_billing" && managementKey.length === 0) {
+        return { ...base, accounts: [], error: missingManagementKey(config) };
+      }
+      const hostCheck = yield* assertSafeHttpQuotaUrl(url).pipe(Effect.result);
+      if (hostCheck._tag === "Failure") {
+        return { ...base, accounts: [], error: hostCheck.failure.detail };
+      }
+      if (config.httpProtocol === "openai_billing") {
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const endDate = formatUtcDate(nowMs + DAY_MS);
+        const startDate = formatUtcDate(nowMs + DAY_MS - 99 * DAY_MS);
+        const billingBase = normalizeOpenAiBillingBaseUrl(url);
+        const fetchJson = (targetUrl: string) =>
+          httpQuotaClient
+            .execute(
+              HttpClientRequest.get(targetUrl).pipe(
+                HttpClientRequest.setHeader("Accept", "application/json"),
+                HttpClientRequest.setHeader("Authorization", `Bearer ${managementKey}`),
+              ),
+            )
+            .pipe(
+              Effect.flatMap(HttpClientResponse.filterStatusOk),
+              Effect.flatMap(readBoundedText),
+              Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+            );
+        const result = yield* Effect.all(
+          [
+            fetchJson(`${billingBase}/v1/dashboard/billing/subscription`).pipe(
+              Effect.flatMap(decodeOpenAiBillingSubscriptionJson),
+            ),
+            fetchJson(
+              `${billingBase}/v1/dashboard/billing/usage?start_date=${startDate}&end_date=${endDate}`,
+            ).pipe(Effect.flatMap(decodeOpenAiBillingUsageJson)),
+          ],
+          { concurrency: 2 },
+        ).pipe(Effect.timeout("8 seconds"), Effect.result);
+        if (result._tag === "Failure") {
+          return { ...base, accounts: [], error: "Could not read the HTTP quota source." };
+        }
+        const [subscription, usage] = result.success;
+        const account = buildOpenAiBillingAccount({
+          id,
+          config,
+          subscription,
+          usage,
+          nowMs,
+        });
+        return account !== null
+          ? { ...base, accounts: [], quotaAccounts: [account] }
+          : { ...base, accounts: [], error: "Could not read the HTTP quota source." };
+      }
       const request = HttpClientRequest.get(url).pipe(
         HttpClientRequest.setHeader("Accept", "application/json"),
       );
-      const result = yield* http
+      const result = yield* httpQuotaClient
         .execute(
           managementKey
             ? request.pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${managementKey}`))
@@ -647,6 +951,7 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(UsageLimitSources, make).pipe(
   Layer.provide(SecretResolverLayer.layer),
+  Layer.provide(makeHttpQuotaClientLayer()),
 );
 
 /** A hub returns a usage limit only when every account it routes the model to is spent. */
