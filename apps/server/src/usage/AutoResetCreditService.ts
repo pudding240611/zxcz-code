@@ -37,7 +37,8 @@ import { routineSpan } from "@t3tools/shared/observability";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
-const HIGH_UTILIZATION_PERCENT = 92;
+const EXHAUSTED_UTILIZATION_PERCENT = 100;
+const FAILURE_UTILIZATION_PERCENT = 98;
 const HIGH_UTILIZATION_MIN_RESET_REMAINING_MS = 6 * HOUR_MS;
 const PRE_EXPIRY_WINDOW_MS = 3 * HOUR_MS;
 const NOTHING_TO_RESET_BACKOFF_MS = 30 * MINUTE_MS;
@@ -210,8 +211,12 @@ function eligibleWindows(
   );
 }
 
-function isWindowTriggerAEligible(window: ServerProviderUsageWindow, nowMs: number): boolean {
-  if (window.usedPercent < HIGH_UTILIZATION_PERCENT || window.resetsAt === undefined) return false;
+function isWindowTriggerAEligible(
+  window: ServerProviderUsageWindow,
+  nowMs: number,
+  minUsedPercent: number,
+): boolean {
+  if (window.usedPercent < minUsedPercent || window.resetsAt === undefined) return false;
   const resetMs = Date.parse(window.resetsAt);
   return Number.isFinite(resetMs) && resetMs >= nowMs + HIGH_UTILIZATION_MIN_RESET_REMAINING_MS;
 }
@@ -239,6 +244,7 @@ export function evaluateAutoResetCandidate(input: {
   readonly nowMs: number;
   readonly minCheckedAtMs?: number | undefined;
   readonly allowPreExpiry?: boolean | undefined;
+  readonly minUsedPercent?: number | undefined;
 }): AutoResetEvaluationMatch | null {
   const { limits, driver, nowMs } = input;
   if (!limits || limits.unavailable !== undefined) return null;
@@ -251,6 +257,7 @@ export function evaluateAutoResetCandidate(input: {
   const baseWindows = eligibleWindows(limits, driver);
   if (baseWindows.length === 0) return null;
   const allowPreExpiry = input.allowPreExpiry ?? true;
+  const minUsedPercent = input.minUsedPercent ?? EXHAUSTED_UTILIZATION_PERCENT;
   const creditSignature = `${credits.nextCreditId ?? ""}:${credits.availableCount}`;
 
   if (credits.options !== undefined && credits.options.length > 0) {
@@ -267,7 +274,7 @@ export function evaluateAutoResetCandidate(input: {
       );
       if (covered.length === 0) continue;
       const maxUsed = Math.max(...covered.map((w) => w.usedPercent));
-      if (covered.some((window) => isWindowTriggerAEligible(window, nowMs))) {
+      if (covered.some((window) => isWindowTriggerAEligible(window, nowMs, minUsedPercent))) {
         return {
           trigger: "high_utilization",
           creditId: option.creditId,
@@ -302,7 +309,7 @@ export function evaluateAutoResetCandidate(input: {
   const maxUsed = Math.max(...baseWindows.map((w) => w.usedPercent));
   const creditId = credits.nextCreditId;
   const creditKey = creditId ?? "default";
-  if (baseWindows.some((window) => isWindowTriggerAEligible(window, nowMs))) {
+  if (baseWindows.some((window) => isWindowTriggerAEligible(window, nowMs, minUsedPercent))) {
     return {
       trigger: "high_utilization",
       ...(creditId === undefined ? {} : { creditId }),
@@ -788,6 +795,7 @@ const make = Effect.gen(function* () {
         driver: candidate.driver,
         nowMs,
         minCheckedAtMs: input.failedAtMs,
+        minUsedPercent: FAILURE_UTILIZATION_PERCENT,
       });
       if (!match) continue;
       const result = yield* redeemCandidate(candidate, match, nowMs);

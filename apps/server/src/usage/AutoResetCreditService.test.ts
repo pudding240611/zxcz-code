@@ -28,7 +28,7 @@ const codexDriver = ProviderDriverKind.make("codex");
 const claudeDriver = ProviderDriverKind.make("claudeAgent");
 
 describe("evaluateAutoResetCandidate", () => {
-  it("triggers Trigger A at >=92% with >=6h remaining and suppresses it below 6h or below 92%", () => {
+  it("triggers Trigger A at 100% on sweep (>=6h remaining), suppresses partial usage, and honors failure threshold", () => {
     const baseLimits = (usedPercent: number, resetHours: number): ServerProviderUsageLimits => ({
       checkedAt: iso(0),
       windows: [
@@ -44,15 +44,48 @@ describe("evaluateAutoResetCandidate", () => {
     });
     assert.equal(
       AutoResetCreditService.evaluateAutoResetCandidate({
-        limits: baseLimits(92, 6),
+        limits: baseLimits(100, 6),
         driver: codexDriver,
         nowMs: NOW,
       })?.trigger,
       "high_utilization",
     );
+    // Sweep must not burn remaining weekly quota at 92%–99%.
     assert.isNull(
       AutoResetCreditService.evaluateAutoResetCandidate({
-        limits: baseLimits(95, 5.5),
+        limits: baseLimits(93, 48),
+        driver: codexDriver,
+        nowMs: NOW,
+      }),
+    );
+    assert.isNull(
+      AutoResetCreditService.evaluateAutoResetCandidate({
+        limits: baseLimits(99, 48),
+        driver: codexDriver,
+        nowMs: NOW,
+      }),
+    );
+    // Failure path tolerates slight upstream rounding (e.g. 98%–99%) after live refresh.
+    assert.equal(
+      AutoResetCreditService.evaluateAutoResetCandidate({
+        limits: baseLimits(98, 24),
+        driver: codexDriver,
+        nowMs: NOW,
+        minUsedPercent: 98,
+      })?.trigger,
+      "high_utilization",
+    );
+    assert.isNull(
+      AutoResetCreditService.evaluateAutoResetCandidate({
+        limits: baseLimits(95, 24),
+        driver: codexDriver,
+        nowMs: NOW,
+        minUsedPercent: 98,
+      }),
+    );
+    assert.isNull(
+      AutoResetCreditService.evaluateAutoResetCandidate({
+        limits: baseLimits(100, 5.5),
         driver: codexDriver,
         nowMs: NOW,
       }),
@@ -66,7 +99,7 @@ describe("evaluateAutoResetCandidate", () => {
     );
     assert.isNull(
       AutoResetCreditService.evaluateAutoResetCandidate({
-        limits: baseLimits(98, 48),
+        limits: baseLimits(100, 48),
         driver: codexDriver,
         nowMs: NOW,
         minCheckedAtMs: NOW + 1,
@@ -120,7 +153,7 @@ describe("evaluateAutoResetCandidate", () => {
     const limits: ServerProviderUsageLimits = {
       checkedAt: iso(0),
       windows: [
-        { id: "five_hour", kind: "session", label: "Session", usedPercent: 95, resetsAt: iso(8) },
+        { id: "five_hour", kind: "session", label: "Session", usedPercent: 100, resetsAt: iso(8) },
         {
           id: "seven_day_fable",
           kind: "weekly",
@@ -199,7 +232,7 @@ describe("AutoResetCreditService deduplication, warning handling, and backoff", 
               id: "secondary",
               kind: "weekly",
               label: "Weekly",
-              usedPercent: 96,
+              usedPercent: 100,
               resetsAt: iso(24),
             },
           ],
@@ -349,7 +382,7 @@ describe("AutoResetCreditService deduplication, warning handling, and backoff", 
                       id: "secondary",
                       kind: "weekly",
                       label: "Weekly",
-                      usedPercent: 95,
+                      usedPercent: 100,
                       resetsAt: iso(24),
                     },
                   ],
@@ -489,6 +522,101 @@ describe("AutoResetCreditService deduplication, warning handling, and backoff", 
         );
         assert.deepEqual(revokedResult, { redeemed: false, quotaCleared: false });
         assert.equal(yield* Ref.get(nativeCalls), 0);
+      }),
+  );
+
+  it.effect(
+    "does not redeem at 98% during sweep but redeems at 98% on real limit failure (and skips 93% failure)",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("codex_failure_threshold");
+        const makeLayer = (usedPercent: number, callsRef: Ref.Ref<number>) =>
+          AutoResetCreditService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([
+                    {
+                      instanceId,
+                      driver: codexDriver,
+                      enabled: true,
+                      installed: true,
+                      version: "1.0.0",
+                      status: "ready",
+                      auth: { status: "authenticated", email: "exhaust@example.com" },
+                      checkedAt: iso(0),
+                      models: [],
+                      slashCommands: [],
+                      skills: [],
+                      usageLimits: {
+                        checkedAt: iso(0),
+                        windows: [
+                          {
+                            id: "secondary",
+                            kind: "weekly",
+                            label: "Weekly",
+                            usedPercent,
+                            resetsAt: iso(24),
+                          },
+                        ],
+                        resetCredits: {
+                          availableCount: 1,
+                          nextCreditId: "card-exhaust",
+                          nextExpiresAt: iso(48),
+                        },
+                      },
+                    },
+                  ]),
+                  refreshUsageLimits: () => Effect.void,
+                }),
+                Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                  getInstance: () =>
+                    Effect.succeed({
+                      instanceId,
+                      enabled: true,
+                      consumeResetCredit: () =>
+                        Ref.update(callsRef, (n) => n + 1).pipe(Effect.as("reset" as const)),
+                    } as never),
+                }),
+                Layer.mock(UsageLimitSources.UsageLimitSources)({
+                  current: Effect.succeed([]),
+                }),
+                Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                  clearCooldown: () => Effect.void,
+                }),
+                ServerSettings.layerTest({
+                  providerInstances: {
+                    [instanceId]: {
+                      driver: codexDriver,
+                      autoRedeemResetCredits: true,
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const calls98 = yield* Ref.make(0);
+        const [sweep98, failure98] = yield* AutoResetCreditService.AutoResetCreditService.pipe(
+          Effect.flatMap((svc) =>
+            Effect.all([
+              svc.evaluateAll(),
+              svc.tryRedeemForFailure({ instanceId, failedAtMs: NOW - 1_000 }),
+            ]),
+          ),
+          Effect.provide(makeLayer(98, calls98)),
+        );
+        assert.equal(sweep98, 0);
+        assert.equal(failure98.redeemed, true);
+        assert.equal(yield* Ref.get(calls98), 1);
+
+        const calls93 = yield* Ref.make(0);
+        const failure93 = yield* AutoResetCreditService.AutoResetCreditService.pipe(
+          Effect.flatMap((svc) => svc.tryRedeemForFailure({ instanceId, failedAtMs: NOW - 1_000 })),
+          Effect.provide(makeLayer(93, calls93)),
+        );
+        assert.equal(failure93.redeemed, false);
+        assert.equal(yield* Ref.get(calls93), 0);
       }),
   );
 
