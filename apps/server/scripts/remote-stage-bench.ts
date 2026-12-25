@@ -7,18 +7,50 @@ import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
+import { remoteWorkspaceBindingFile } from "../src/auth/serverInternalPaths.ts";
+import { ServerConfig } from "../src/config.ts";
+import { normalizedBinding } from "../src/workspace/RemoteBinding.ts";
+import {
+  readRemoteDiffPreviewIfRemote,
+  readRemoteLocalStatusIfRemote,
+} from "../src/workspace/RemoteGitAdapter.ts";
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:18481/mcp";
+const PROTECTED_PROD_PORTS = new Set([18480, 3773]);
 const MODE_LITERALS = ["full", "bench"] as const;
 const SamplesSchema = Schema.FiniteFromString.check(
   Schema.isInt(),
   Schema.isGreaterThanOrEqualTo(3),
 );
+const NonNegativeNumberSchema = Schema.FiniteFromString.check(Schema.isGreaterThanOrEqualTo(0));
+const NonNegativeIntSchema = Schema.FiniteFromString.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+);
 const textEncoder = new TextEncoder();
+
+const BenchLatencyEntrySchema = Schema.Struct({
+  samples: Schema.Number,
+  p50Ms: Schema.Number,
+  p95Ms: Schema.Number,
+  minMs: Schema.Number,
+  maxMs: Schema.Number,
+  avgBytes: Schema.Number,
+  totalBytes: Schema.optional(Schema.Number),
+  rpcCount: Schema.optional(Schema.Number),
+});
+
+const BenchBaselineSchema = Schema.fromJsonString(
+  Schema.Struct({
+    latency: Schema.Record(Schema.String, BenchLatencyEntrySchema),
+  }),
+);
+const decodeBenchBaseline = Schema.decodeUnknownEffect(BenchBaselineSchema);
 
 export class RemoteStageBenchError extends Schema.TaggedError<RemoteStageBenchError>()(
   "RemoteStageBenchError",
@@ -31,6 +63,22 @@ export class RemoteStageBenchError extends Schema.TaggedError<RemoteStageBenchEr
   }
 }
 
+export interface RemoteStageBenchThresholds {
+  readonly maxP95RegressionPct: number;
+  readonly maxBytesRegressionPct: number;
+  readonly maxRpcIncrease: number;
+  readonly minBaselineMs: number;
+  readonly minBaselineBytes: number;
+}
+
+export const DEFAULT_BENCH_THRESHOLDS: RemoteStageBenchThresholds = {
+  maxP95RegressionPct: 25,
+  maxBytesRegressionPct: 25,
+  maxRpcIncrease: 0,
+  minBaselineMs: 15,
+  minBaselineBytes: 512,
+};
+
 export interface RemoteStageBenchConfig {
   readonly endpoint: string;
   readonly project: string;
@@ -42,8 +90,11 @@ export interface RemoteStageBenchConfig {
   readonly ordinaryCommit?: string | undefined;
   readonly mergeCommit?: string | undefined;
   readonly mergeParent?: string | undefined;
+  readonly baselinePath?: string | undefined;
+  readonly thresholds?: Partial<RemoteStageBenchThresholds> | undefined;
   readonly outJson?: string | undefined;
   readonly allowNonStage?: boolean | undefined;
+  readonly transport?: typeof fetch | undefined;
 }
 
 export interface RemoteStageBenchLatency {
@@ -53,6 +104,23 @@ export interface RemoteStageBenchLatency {
   readonly minMs: number;
   readonly maxMs: number;
   readonly avgBytes: number;
+  readonly totalBytes: number;
+  readonly rpcCount: number;
+}
+
+export interface RemoteStageBenchRegression {
+  readonly scenario: string;
+  readonly metric: "p95Ms" | "avgBytes" | "rpcCount";
+  readonly baseline: number;
+  readonly current: number;
+  readonly deltaPct?: number | undefined;
+  readonly limit: number;
+}
+
+export interface RemoteStageBenchComparison {
+  readonly regressions: ReadonlyArray<RemoteStageBenchRegression>;
+  readonly newScenarios: ReadonlyArray<string>;
+  readonly missingScenarios: ReadonlyArray<string>;
 }
 
 export interface RemoteStageBenchReport {
@@ -64,13 +132,82 @@ export interface RemoteStageBenchReport {
     { readonly ok: boolean; readonly detail?: string; readonly error?: string }
   >;
   readonly latency: Record<string, RemoteStageBenchLatency>;
+  readonly regressions: ReadonlyArray<RemoteStageBenchRegression>;
   readonly failures: ReadonlyArray<{ readonly name: string; readonly error: string }>;
+}
+
+export function compareBenchBaseline(
+  current: Readonly<Record<string, RemoteStageBenchLatency>>,
+  baseline: Readonly<Record<string, typeof BenchLatencyEntrySchema.Type>>,
+  overrides?: Partial<RemoteStageBenchThresholds>,
+): RemoteStageBenchComparison {
+  const limits: RemoteStageBenchThresholds = { ...DEFAULT_BENCH_THRESHOLDS, ...overrides };
+  const regressions: RemoteStageBenchRegression[] = [];
+  const newScenarios: string[] = [];
+  const missingScenarios: string[] = [];
+
+  for (const scenario of Object.keys(current)) {
+    const cur = current[scenario]!;
+    const base = baseline[scenario];
+    if (!base) {
+      newScenarios.push(scenario);
+      continue;
+    }
+    if (
+      cur.samples >= 10 &&
+      base.samples >= 10 &&
+      base.p95Ms >= limits.minBaselineMs &&
+      base.p95Ms > 0
+    ) {
+      const pct = Math.round(((cur.p95Ms - base.p95Ms) / base.p95Ms) * 1000) / 10;
+      if (pct > limits.maxP95RegressionPct) {
+        regressions.push({
+          scenario,
+          metric: "p95Ms",
+          baseline: base.p95Ms,
+          current: cur.p95Ms,
+          deltaPct: pct,
+          limit: limits.maxP95RegressionPct,
+        });
+      }
+    }
+    if (base.avgBytes >= limits.minBaselineBytes && base.avgBytes > 0) {
+      const pct = Math.round(((cur.avgBytes - base.avgBytes) / base.avgBytes) * 1000) / 10;
+      if (pct > limits.maxBytesRegressionPct) {
+        regressions.push({
+          scenario,
+          metric: "avgBytes",
+          baseline: base.avgBytes,
+          current: cur.avgBytes,
+          deltaPct: pct,
+          limit: limits.maxBytesRegressionPct,
+        });
+      }
+    }
+    if (typeof base.rpcCount === "number" && cur.rpcCount - base.rpcCount > limits.maxRpcIncrease) {
+      regressions.push({
+        scenario,
+        metric: "rpcCount",
+        baseline: base.rpcCount,
+        current: cur.rpcCount,
+        limit: limits.maxRpcIncrease,
+      });
+    }
+  }
+
+  for (const scenario of Object.keys(baseline)) {
+    if (!Object.hasOwn(current, scenario)) {
+      missingScenarios.push(scenario);
+    }
+  }
+  return { regressions, newScenarios, missingScenarios };
 }
 
 interface McpWireResponse {
   readonly status: number;
   readonly ms: number;
   readonly bytes: number;
+  readonly rpcs?: number | undefined;
   readonly error: boolean;
   readonly payload?: Record<string, unknown> | undefined;
 }
@@ -115,11 +252,39 @@ function utf8Bytes(value: string): number {
   return textEncoder.encode(value).byteLength;
 }
 
+function parseEndpointPort(endpoint: string): number | undefined {
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.port) return Number(parsed.port);
+    return parsed.protocol === "https:" ? 443 : parsed.protocol === "http:" ? 80 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function deriveStageBinding(endpoint: string, remoteProject: string) {
+  const parts = remoteProject.split(":");
+  const runnerId = parts[0] === "agent" && parts.length === 3 ? parts[1]! : "";
+  return normalizedBinding({
+    workspaceKind: "remote",
+    backend: "mcp",
+    mcpEndpoint: endpoint,
+    remoteProject,
+    runnerId,
+    access: "read-only",
+  });
+}
+
 async function createSession(
   endpoint: string,
   token: string,
-  overrideHeaders: Readonly<Record<string, string>> = {},
+  options: {
+    readonly remoteProject?: string | undefined;
+    readonly transport?: typeof fetch | undefined;
+    readonly overrideHeaders?: Readonly<Record<string, string>> | undefined;
+  } = {},
 ) {
+  const transportFn = options.transport ?? fetch;
   let reqId = 0;
   let sessionId: string | undefined;
 
@@ -131,7 +296,11 @@ async function createSession(
   ): Promise<McpWireResponse> => {
     const id = ++reqId;
     const t0 = performance.now();
-    const res = await fetch(endpoint, {
+    const projectHeader =
+      method === "initialize" && options.remoteProject
+        ? { "X-WebCodex-MCP-Project": options.remoteProject }
+        : {};
+    const res = await transportFn(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -139,8 +308,9 @@ async function createSession(
         Authorization: `Bearer ${token}`,
         "X-WebCodex-MCP-Surface": "zxcz-v1",
         "X-WebCodex-MCP-Profile": "direct",
+        ...projectHeader,
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
-        ...overrideHeaders,
+        ...options.overrideHeaders,
         ...customHeaders,
       },
       body: JSON.stringify({ jsonrpc: "2.0", ...(notify ? {} : { id }), method, params }),
@@ -204,9 +374,26 @@ function getAdmissionSeq(init: McpWireResponse): number | undefined {
 export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
   config: RemoteStageBenchConfig,
 ) {
+  const endpointPort = parseEndpointPort(config.endpoint);
+  if (endpointPort !== undefined && PROTECTED_PROD_PORTS.has(endpointPort)) {
+    return yield* new RemoteStageBenchError({
+      reason: `Unconditionally refusing stage benchmark against protected production port ${endpointPort}.`,
+    });
+  }
+  const validatedBinding = deriveStageBinding(config.endpoint, config.project);
+  if (!validatedBinding) {
+    return yield* new RemoteStageBenchError({
+      reason: `Endpoint '${config.endpoint}' and project '${config.project}' must form a valid loopback zxcz-v1 remote binding.`,
+    });
+  }
   if (!config.allowNonStage && !/(?:stage|smoke)/i.test(config.project)) {
     return yield* new RemoteStageBenchError({
       reason: `Refusing to run mutating stage probes against non-stage project '${config.project}' without --allow-non-stage.`,
+    });
+  }
+  if (config.baselinePath && config.samples < 10) {
+    return yield* new RemoteStageBenchError({
+      reason: `--baseline requires --samples >= 10 (got ${config.samples}) so P95 is statistically distinct from max.`,
     });
   }
   const fs = yield* FileSystem.FileSystem;
@@ -225,11 +412,142 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
     });
   }
 
+  let baselineLatency: Record<string, typeof BenchLatencyEntrySchema.Type> | undefined;
+  if (config.baselinePath) {
+    const rawBaseline = yield* fs.readFileString(config.baselinePath).pipe(
+      Effect.mapError(
+        (cause) =>
+          new RemoteStageBenchError({
+            reason: `Failed to read baseline file ${config.baselinePath}: ${String(cause)}`,
+          }),
+      ),
+    );
+    const decoded = yield* decodeBenchBaseline(rawBaseline).pipe(
+      Effect.mapError(
+        (cause) =>
+          new RemoteStageBenchError({
+            reason: `Invalid baseline JSON in ${config.baselinePath}: ${String(cause)}`,
+          }),
+      ),
+    );
+    baselineLatency = decoded.latency;
+  }
+
   const logs: Array<{ readonly level: "info" | "error"; readonly message: string }> = [];
   let fenceSeq = 0;
   const nextFenceId = (label: string) =>
     `zxcz_${label}_${Math.trunc(performance.timeOrigin)}_${Math.trunc(performance.now() * 1000)}_${++fenceSeq}`;
   const isBenchError = Schema.is(RemoteStageBenchError);
+
+  const measureGitAdapter = Effect.scoped(
+    Effect.gen(function* () {
+      const tempRoot = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-stage-bench-git-" }),
+      );
+      const projectId = "stage-bench-git";
+      const placeholder = path.join(tempRoot, ".zxcz-remote", projectId);
+      yield* fs.makeDirectory(placeholder, { recursive: true });
+      yield* fs.chmod(placeholder, 0o555);
+      const testLayer = ServerConfig.layerTest(tempRoot, tempRoot).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return yield* Effect.gen(function* () {
+        const serverCfg = yield* ServerConfig;
+        const secretsDir = path.join(serverCfg.stateDir, "secrets");
+        yield* fs.makeDirectory(secretsDir, { recursive: true });
+        const tokenPath = path.join(secretsDir, `workspace-${projectId}.token`);
+        yield* fs.writeFileString(tokenPath, `${token}\n`);
+        yield* fs.chmod(tokenPath, 0o600);
+        const bindingsPath = path.join(serverCfg.stateDir, remoteWorkspaceBindingFile);
+        yield* fs.makeDirectory(path.dirname(bindingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          bindingsPath,
+          JSON.stringify({ projects: { [projectId]: validatedBinding } }),
+        );
+        yield* fs.chmod(bindingsPath, 0o600);
+
+        const baseFetch = config.transport ?? fetch;
+        let stepRpcs = 0;
+        let stepBytes = 0;
+        const makeMeteredTransport = (): typeof fetch => async (url, init) => {
+          stepRpcs += 1;
+          const res = await baseFetch(url, init);
+          const cloned = res.clone();
+          const bodyText = await cloned.text().catch(() => "");
+          stepBytes += utf8Bytes(bodyText);
+          return res;
+        };
+
+        const runMetered = Effect.fnUntraced(function* <A, E>(
+          eff: (transport: typeof fetch) => Effect.Effect<A, E>,
+          transport: typeof fetch,
+        ) {
+          stepRpcs = 0;
+          stepBytes = 0;
+          const t0 = performance.now();
+          yield* eff(transport);
+          return {
+            ms: performance.now() - t0,
+            bytes: stepBytes,
+            rpcs: stepRpcs,
+          };
+        });
+
+        // 1. Cold status (fresh transport, pooled session cold start).
+        const coldTransport = makeMeteredTransport();
+        const coldSample = yield* runMetered(
+          (t) =>
+            readRemoteLocalStatusIfRemote(placeholder, {
+              transport: t,
+              enableSessionPool: true,
+            }),
+          coldTransport,
+        );
+
+        // 2. Warm pooled status & diff refresh (1 uncounted warm-up so rpcCount stays exact).
+        const warmTransport = makeMeteredTransport();
+        yield* readRemoteLocalStatusIfRemote(placeholder, {
+          transport: warmTransport,
+          enableSessionPool: true,
+        });
+        const statusSamples: Array<{ ms: number; bytes: number; rpcs: number }> = [];
+        const diffSamples: Array<{ ms: number; bytes: number; rpcs: number }> = [];
+        for (let i = 0; i < config.samples; i += 1) {
+          statusSamples.push(
+            yield* runMetered(
+              (t) =>
+                readRemoteLocalStatusIfRemote(placeholder, {
+                  transport: t,
+                  enableSessionPool: true,
+                }),
+              warmTransport,
+            ),
+          );
+          diffSamples.push(
+            yield* runMetered(
+              (t) =>
+                readRemoteDiffPreviewIfRemote(
+                  { cwd: placeholder, sourceKind: "working-tree", metadataOnly: true },
+                  { transport: t, enableSessionPool: true },
+                ),
+              warmTransport,
+            ),
+          );
+        }
+        return { coldSample, statusSamples, diffSamples };
+      }).pipe(
+        Effect.provide(testLayer),
+        Effect.ensuring(fs.chmod(placeholder, 0o700).pipe(Effect.ignore)),
+      );
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new RemoteStageBenchError({
+            reason: `RemoteGitAdapter benchmark failed: ${String(cause)}`,
+          }),
+      ),
+    ),
+  );
 
   const report = yield* Effect.tryPromise({
     try: async (): Promise<RemoteStageBenchReport> => {
@@ -253,7 +571,10 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         }
       };
 
-      const sess = await createSession(config.endpoint, token);
+      const sess = await createSession(config.endpoint, token, {
+        remoteProject: config.project,
+        transport: config.transport,
+      });
       const call = (name: string, args: Readonly<Record<string, unknown>> = {}) =>
         sess.post("tools/call", { name, arguments: { project: config.project, ...args } });
 
@@ -275,11 +596,11 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
             : [];
           assertCondition(!names.includes("call_runtime_tool"), "unexpected call_runtime_tool");
           assertCondition(!names.includes("read_tool_manifest"), "unexpected read_tool_manifest");
-          assertCondition(
-            names.length === 19,
-            `expected 19 zxcz-v1 tools, got ${names.length}: ${names.join(",")}`,
-          );
           for (const required of [
+            "apply_patch",
+            "run_shell",
+            "stop_job",
+            "observe_jobs",
             "list_jobs",
             "fence_execution_requests",
             "review_changes",
@@ -293,7 +614,10 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         });
 
         await recordCheck("suite1.auth_and_boundary_fail_closed", async () => {
-          const badTok = await createSession(config.endpoint, "invalid-stage-probe-token");
+          const badTok = await createSession(config.endpoint, "invalid-stage-probe-token", {
+            remoteProject: config.project,
+            transport: config.transport,
+          });
           assertCondition(
             badTok.init.status === 401 || badTok.init.status === 403 || badTok.init.error,
             `bad token unexpectedly returned ${badTok.init.status}`,
@@ -546,36 +870,55 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         });
       }
 
-      const benchOp = async (name: string, fn: (index: number) => Promise<McpWireResponse>) => {
-        const times: number[] = [];
-        let bytesSum = 0;
-        for (let i = 0; i < config.samples; i += 1) {
-          const res = await fn(i);
-          times.push(res.ms);
-          bytesSum += res.bytes;
-        }
+      const recordLatency = (
+        name: string,
+        sampleItems: ReadonlyArray<{
+          readonly ms: number;
+          readonly bytes: number;
+          readonly rpcs: number;
+        }>,
+      ) => {
+        const times = sampleItems.map((item) => item.ms);
+        const bytesSum = sampleItems.reduce((acc, item) => acc + item.bytes, 0);
+        const rpcsSum = sampleItems.reduce((acc, item) => acc + item.rpcs, 0);
+        const count = Math.max(1, sampleItems.length);
         const stats: RemoteStageBenchLatency = {
-          samples: config.samples,
+          samples: sampleItems.length,
           p50Ms: percentile(times, 50),
           p95Ms: percentile(times, 95),
           minMs: Math.round(Math.min(...times) * 10) / 10,
           maxMs: Math.round(Math.max(...times) * 10) / 10,
-          avgBytes: Math.round(bytesSum / config.samples),
+          avgBytes: Math.round(bytesSum / count),
+          totalBytes: Math.round(bytesSum),
+          rpcCount: Math.round((rpcsSum / count) * 100) / 100,
         };
         latency[name] = stats;
         logs.push({
           level: "info",
-          message: `BENCH ${name.padEnd(28)} p50=${stats.p50Ms}ms  p95=${stats.p95Ms}ms  avgBytes=${stats.avgBytes}`,
+          message: `BENCH ${name.padEnd(28)} p50=${stats.p50Ms}ms  p95=${stats.p95Ms}ms  rpcs=${stats.rpcCount}  avgBytes=${stats.avgBytes}`,
         });
+      };
+
+      const benchOp = async (name: string, fn: (index: number) => Promise<McpWireResponse>) => {
+        const sampleItems: Array<{ ms: number; bytes: number; rpcs: number }> = [];
+        for (let i = 0; i < config.samples; i += 1) {
+          const res = await fn(i);
+          sampleItems.push({ ms: res.ms, bytes: res.bytes, rpcs: res.rpcs ?? 1 });
+        }
+        recordLatency(name, sampleItems);
       };
 
       await benchOp("mcp.handshake_3rpc", async () => {
         const t0 = performance.now();
-        const s = await createSession(config.endpoint, token);
+        const s = await createSession(config.endpoint, token, {
+          remoteProject: config.project,
+          transport: config.transport,
+        });
         return {
           status: s.init.status,
           ms: performance.now() - t0,
           bytes: s.init.bytes + (s.tools?.bytes ?? 0),
+          rpcs: 3,
           error: s.init.error,
         };
       });
@@ -591,39 +934,57 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
       );
 
       const benchProbePath = ".zxcz_bench_probe.txt";
-      await call("run_shell", { command: `rm -f ${benchProbePath}` });
-      await call("write_project_file", { path: benchProbePath, content: "init\n" });
-      const initRead = await call("read_files", { items: [{ path: benchProbePath }] });
-      const initItems = asRecord(getStructured(initRead)?.output)?.items;
-      let probeRev =
-        Array.isArray(initItems) &&
-        typeof asRecord(asRecord(initItems[0])?.output)?.read_revision === "number"
-          ? (asRecord(asRecord(initItems[0])?.output)?.read_revision as number)
-          : undefined;
-
-      await benchOp("write_project_file(probe)", async (i) => {
-        const res = await call("write_project_file", {
-          path: benchProbePath,
-          content: `bench-${i}\n`,
-          ...(probeRev !== undefined ? { overwrite: true, expected_read_revision: probeRev } : {}),
-        });
-        const nextRev = asRecord(getStructured(res)?.output)?.read_revision;
-        if (typeof nextRev === "number" && Number.isSafeInteger(nextRev)) {
-          probeRev = nextRev;
-        } else {
-          const rr = await call("read_files", { items: [{ path: benchProbePath }] });
-          const rrItems = asRecord(getStructured(rr)?.output)?.items;
-          const fallbackRev = Array.isArray(rrItems)
-            ? asRecord(asRecord(rrItems[0])?.output)?.read_revision
+      try {
+        await call("run_shell", { command: `rm -f ${benchProbePath}` });
+        await call("write_project_file", { path: benchProbePath, content: "init\n" });
+        const initRead = await call("read_files", { items: [{ path: benchProbePath }] });
+        const initItems = asRecord(getStructured(initRead)?.output)?.items;
+        let probeRev =
+          Array.isArray(initItems) &&
+          typeof asRecord(asRecord(initItems[0])?.output)?.read_revision === "number"
+            ? (asRecord(asRecord(initItems[0])?.output)?.read_revision as number)
             : undefined;
-          probeRev =
-            typeof fallbackRev === "number" && Number.isSafeInteger(fallbackRev)
-              ? fallbackRev
+
+        await benchOp("write_project_file(probe)", async (i) => {
+          const res = await call("write_project_file", {
+            path: benchProbePath,
+            content: `bench-${i}\n`,
+            ...(probeRev !== undefined
+              ? { overwrite: true, expected_read_revision: probeRev }
+              : {}),
+          });
+          const nextRev = asRecord(getStructured(res)?.output)?.read_revision;
+          if (typeof nextRev === "number" && Number.isSafeInteger(nextRev)) {
+            probeRev = nextRev;
+          } else {
+            const rr = await call("read_files", { items: [{ path: benchProbePath }] });
+            const rrItems = asRecord(getStructured(rr)?.output)?.items;
+            const fallbackRev = Array.isArray(rrItems)
+              ? asRecord(asRecord(rrItems[0])?.output)?.read_revision
               : undefined;
-        }
-        return res;
-      });
-      await call("run_shell", { command: `rm -f ${benchProbePath}` });
+            probeRev =
+              typeof fallbackRev === "number" && Number.isSafeInteger(fallbackRev)
+                ? fallbackRev
+                : undefined;
+          }
+          return res;
+        });
+
+        await call("write_project_file", {
+          path: benchProbePath,
+          content: "patch-even\n",
+          overwrite: true,
+        });
+        await benchOp("apply_patch(probe)", async (i) => {
+          const from = i % 2 === 0 ? "patch-even" : "patch-odd";
+          const to = i % 2 === 0 ? "patch-odd" : "patch-even";
+          return call("apply_patch", {
+            patch: `*** Begin Patch\n*** Update File: ${benchProbePath}\n@@\n-${from}\n+${to}\n*** End Patch\n`,
+          });
+        });
+      } finally {
+        await call("run_shell", { command: `rm -f ${benchProbePath}` }).catch(() => undefined);
+      }
 
       await benchOp("get_git_status", () => call("get_git_status", {}));
       await benchOp("read_workspace_changes", () => call("read_workspace_changes", {}));
@@ -637,6 +998,11 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         call("read_git_blob", { commit: "HEAD", path: config.probeFile, max_result_bytes: 65536 }),
       );
       await benchOp("run_shell(echo)", () => call("run_shell", { command: "echo bench" }));
+      await benchOp("run_shell(multiline)", () =>
+        call("run_shell", {
+          command: 'sh -c \'for i in 1 2 3 4 5; do printf "line-%s\\n" "$i"; done\'',
+        }),
+      );
       await benchOp("run_process(uname)", () =>
         call("run_process", { executable: "uname", args: ["-s"] }),
       );
@@ -658,6 +1024,7 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         mode: config.mode,
         suites,
         latency,
+        regressions: [] as ReadonlyArray<RemoteStageBenchRegression>,
         failures,
       };
     },
@@ -666,6 +1033,65 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
         ? cause
         : new RemoteStageBenchError({ reason: `Stage benchmark failed: ${String(cause)}` }),
   });
+
+  const gitBench = yield* measureGitAdapter;
+  const recordAdapterStats = (
+    name: string,
+    items: ReadonlyArray<{ readonly ms: number; readonly bytes: number; readonly rpcs: number }>,
+  ) => {
+    const times = items.map((item) => item.ms);
+    const bytesSum = items.reduce((acc, item) => acc + item.bytes, 0);
+    const rpcsSum = items.reduce((acc, item) => acc + item.rpcs, 0);
+    const count = Math.max(1, items.length);
+    const stats: RemoteStageBenchLatency = {
+      samples: items.length,
+      p50Ms: percentile(times, 50),
+      p95Ms: percentile(times, 95),
+      minMs: Math.round(Math.min(...times) * 10) / 10,
+      maxMs: Math.round(Math.max(...times) * 10) / 10,
+      avgBytes: Math.round(bytesSum / count),
+      totalBytes: Math.round(bytesSum),
+      rpcCount: Math.round((rpcsSum / count) * 100) / 100,
+    };
+    report.latency[name] = stats;
+    logs.push({
+      level: "info",
+      message: `BENCH ${name.padEnd(28)} p50=${stats.p50Ms}ms  p95=${stats.p95Ms}ms  rpcs=${stats.rpcCount}  avgBytes=${stats.avgBytes}`,
+    });
+  };
+  recordAdapterStats("git_adapter.status_cold", [gitBench.coldSample]);
+  recordAdapterStats("git_adapter.status_refresh", gitBench.statusSamples);
+  recordAdapterStats("git_adapter.diff_refresh", gitBench.diffSamples);
+
+  let finalRegressions: ReadonlyArray<RemoteStageBenchRegression> = [];
+  if (baselineLatency) {
+    const compared = compareBenchBaseline(report.latency, baselineLatency, config.thresholds);
+    finalRegressions = compared.regressions;
+    for (const added of compared.newScenarios) {
+      logs.push({ level: "info", message: `INFO  baseline: new scenario '${added}' (skipped)` });
+    }
+    for (const missing of compared.missingScenarios) {
+      logs.push({
+        level: "info",
+        message: `WARN  baseline: scenario '${missing}' absent from current run`,
+      });
+    }
+    for (const reg of compared.regressions) {
+      const deltaLabel =
+        reg.deltaPct !== undefined ? `+${reg.deltaPct}% > ${reg.limit}%` : `limit +${reg.limit}`;
+      logs.push({
+        level: "error",
+        message: `REGR  ${reg.scenario} ${reg.metric}: baseline=${reg.baseline} current=${reg.current} (${deltaLabel})`,
+      });
+    }
+    if (compared.regressions.length === 0) {
+      logs.push({ level: "info", message: "PASS  baseline: no regressions detected" });
+    }
+  }
+  const finalReport: RemoteStageBenchReport = {
+    ...report,
+    regressions: finalRegressions,
+  };
 
   for (const entry of logs) {
     if (entry.level === "error") {
@@ -677,7 +1103,9 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
 
   if (config.outJson) {
     yield* fs.makeDirectory(path.dirname(config.outJson), { recursive: true }).pipe(
-      Effect.andThen(fs.writeFileString(config.outJson, JSON.stringify(report, null, 2) + "\n")),
+      Effect.andThen(
+        fs.writeFileString(config.outJson, JSON.stringify(finalReport, null, 2) + "\n"),
+      ),
       Effect.mapError(
         (cause) =>
           new RemoteStageBenchError({
@@ -687,12 +1115,12 @@ export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
     );
   }
 
-  if (report.failures.length > 0) {
+  if (finalReport.failures.length > 0 || finalReport.regressions.length > 0) {
     return yield* new RemoteStageBenchError({
-      reason: `Remote stage benchmark finished with ${report.failures.length} failure(s).`,
+      reason: `Remote stage benchmark finished with ${finalReport.failures.length} failure(s) and ${finalReport.regressions.length} regression(s).`,
     });
   }
-  return report;
+  return finalReport;
 });
 
 const resolveRequiredOption = (
@@ -760,6 +1188,29 @@ export const remoteStageBenchCommand = Command.make(
       Flag.withDescription("Optional path to write the JSON benchmark report."),
       Flag.optional,
     ),
+    baseline: Flag.String("baseline").pipe(
+      Flag.withDescription(
+        "Optional baseline JSON report path to compare against for regressions.",
+      ),
+      Flag.optional,
+    ),
+    maxP95RegressionPct: Flag.String("max-p95-regression-pct").pipe(
+      Flag.withSchema(NonNegativeNumberSchema),
+      Flag.withDescription("Max allowed P95 latency regression percent vs baseline (default 25)."),
+      Flag.withDefault(DEFAULT_BENCH_THRESHOLDS.maxP95RegressionPct),
+    ),
+    maxBytesRegressionPct: Flag.String("max-bytes-regression-pct").pipe(
+      Flag.withSchema(NonNegativeNumberSchema),
+      Flag.withDescription(
+        "Max allowed avg wire-bytes regression percent vs baseline (default 25).",
+      ),
+      Flag.withDefault(DEFAULT_BENCH_THRESHOLDS.maxBytesRegressionPct),
+    ),
+    maxRpcIncrease: Flag.String("max-rpc-increase").pipe(
+      Flag.withSchema(NonNegativeIntSchema),
+      Flag.withDescription("Max allowed RPC count increase per scenario vs baseline (default 0)."),
+      Flag.withDefault(DEFAULT_BENCH_THRESHOLDS.maxRpcIncrease),
+    ),
     allowNonStage: Flag.Boolean("allow-non-stage").pipe(
       Flag.withDescription(
         "Allow running mutating benchmark probes against a project selector without 'stage' or 'smoke'.",
@@ -800,6 +1251,12 @@ export const remoteStageBenchCommand = Command.make(
         ordinaryCommit: Option.getOrUndefined(args.ordinaryCommit),
         mergeCommit: Option.getOrUndefined(args.mergeCommit),
         mergeParent: Option.getOrUndefined(args.mergeParent),
+        baselinePath: Option.getOrUndefined(args.baseline),
+        thresholds: {
+          maxP95RegressionPct: args.maxP95RegressionPct,
+          maxBytesRegressionPct: args.maxBytesRegressionPct,
+          maxRpcIncrease: args.maxRpcIncrease,
+        },
         outJson: Option.getOrUndefined(args.outJson),
         allowNonStage: args.allowNonStage,
       });
