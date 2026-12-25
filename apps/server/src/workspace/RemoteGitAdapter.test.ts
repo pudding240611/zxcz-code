@@ -14,14 +14,18 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { type RemoteBinding } from "./RemoteBinding.ts";
 import {
+  invalidateRemoteGitCacheForCwd,
   parseReadGitLogOutput,
   parseReadWorkspaceChangesOutput,
   parseReviewChangesOutput,
   readRemoteBranchCommitsIfRemote,
+  readRemoteCapabilitiesIfRemote,
   readRemoteDiffFileContentsIfRemote,
   readRemoteDiffPreviewIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "./RemoteGitAdapter.ts";
+import { invalidateRemoteGitCacheForProject } from "./RemoteGitCache.ts";
+import { connectWorkspace } from "./RemotePolicy.ts";
 
 const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -1076,7 +1080,10 @@ effectIt.effect.each(["pinned", "moved", "later page moved", "later page unknown
           ...(laterPage ? [{ head: summaryHead, skip: 100 }] : []),
         ];
         const previewRequests = [
-          { head: summaryHead, skip: undefined },
+          { head: undefined, skip: undefined },
+          ...(response === "pinned" || response === "moved"
+            ? [{ head: summaryHead, skip: undefined }]
+            : []),
           ...(laterPage ? [{ head: summaryHead, skip: 100 }] : []),
         ];
         expect(requests).toEqual([...branchLogRequests, ...previewRequests]);
@@ -2175,6 +2182,671 @@ effectIt.effect(
         );
         expect(commitLog503Err._tag).toBe("GitCommandError");
         expect(commitLog503.getInitCount()).toBe(2);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "uses initialize supported_tools fast-path to skip tools/list, sends advisory project header, and falls back when absent",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const fastMethods: Array<{
+          readonly method: string;
+          readonly projectHeader: string | null;
+        }> = [];
+        const fastTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+            readonly params?: { readonly name?: string };
+          };
+          const headers = new Headers(init?.headers);
+          fastMethods.push({
+            method: req.method,
+            projectHeader: headers.get("x-webcodex-mcp-project"),
+          });
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: {
+                        surface: "zxcz-v1",
+                        protocol_version: "1.1",
+                        current_admission_seq: 5,
+                        metadata_source: "runner",
+                        os: "linux",
+                        arch: "x86_64",
+                        max_output_bytes: 262144,
+                        supported_tools: ["read_workspace_changes", "review_changes"],
+                        git_snapshot: false,
+                        multi_repo: false,
+                      },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "sess-fast-1" } },
+            );
+          }
+          if (req.method === "tools/list") {
+            throw new Error("tools/list should be skipped when supported_tools is advertised");
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  summary: { branch: "main", non_git_project: false },
+                  files: [],
+                },
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        const status = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: fastTransport,
+          enableSessionPool: true,
+        });
+        expect(status?.refName).toBe("main");
+        const caps = yield* readRemoteCapabilitiesIfRemote(fixture.placeholder, {
+          transport: fastTransport,
+          enableSessionPool: true,
+        });
+        expect(caps?.usedSupportedToolsFastPath).toBe(true);
+        expect(caps?.capabilities.protocolVersion).toBe("1.1");
+        expect(caps?.capabilities.metadataSource).toBe("runner");
+        expect(caps?.capabilities.maxOutputBytes).toBe(262144);
+        expect(caps?.capabilities.gitSnapshot).toBe(false);
+        expect(caps?.capabilities.multiRepo).toBe(false);
+        // Mutating the returned supportedTools Set must not corrupt the pooled session's rawTools.
+        (caps?.capabilities.supportedTools as Set<string> | undefined)?.clear();
+        const statusAfterMutation = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: fastTransport,
+          enableSessionPool: true,
+        });
+        expect(statusAfterMutation?.refName).toBe("main");
+        // Advisory project header sent ONLY on initialize, never on subsequent requests.
+        expect(fastMethods.map((m) => m.method)).toEqual([
+          "initialize",
+          "notifications/initialized",
+          "tools/call",
+          "tools/call",
+        ]);
+        expect(fastMethods[0]?.projectHeader).toBe(binding.remoteProject);
+        expect(fastMethods[1]?.projectHeader).toBeNull();
+        expect(fastMethods[2]?.projectHeader).toBeNull();
+        expect(fastMethods[3]?.projectHeader).toBeNull();
+
+        // Fallback to tools/list when supported_tools is absent (v0.6.0 runner).
+        const legacyMethods: string[] = [];
+        const legacyTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+          };
+          legacyMethods.push(req.method);
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: {},
+                  experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 0 } },
+                },
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { tools: [{ name: "read_workspace_changes" }] },
+          });
+        };
+        const legacyCaps = yield* readRemoteCapabilitiesIfRemote(fixture.placeholder, {
+          transport: legacyTransport,
+          enableSessionPool: true,
+        });
+        expect(legacyCaps?.usedSupportedToolsFastPath).toBe(false);
+        expect(legacyMethods).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "parallelizes workspace review_changes and read_git_log in diffPreview and preserves transport errors before nonGitProject",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const headSha = "a".repeat(40);
+        const baseSha = "b".repeat(40);
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let releaseBarrier!: () => void;
+        const bothStarted = new Promise<void>((resolve) => {
+          releaseBarrier = resolve;
+        });
+
+        const parallelTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+            readonly params?: {
+              readonly name?: string;
+              readonly arguments?: Record<string, unknown>;
+            };
+          };
+          if (req.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          if (req.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: {
+                  tools: {},
+                  experimental: {
+                    zxcz: {
+                      surface: "zxcz-v1",
+                      current_admission_seq: 1,
+                      supported_tools: ["review_changes", "read_git_log"],
+                    },
+                  },
+                },
+              },
+            });
+          }
+          const tool = req.params?.name;
+          const scopeKind = (req.params?.arguments?.scope as { kind?: string } | undefined)?.kind;
+          if ((tool === "review_changes" && scopeKind === "workspace") || tool === "read_git_log") {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            if (inFlight >= 2) releaseBarrier();
+            await bothStarted;
+            inFlight -= 1;
+          }
+          if (tool === "read_git_log") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    head_commit: headSha,
+                    commits: [
+                      {
+                        hash: headSha,
+                        parents: [baseSha],
+                        subject: "feat",
+                        author_date: "2026-01-01T00:00:00Z",
+                        refs: ["HEAD -> feat"],
+                      },
+                      {
+                        hash: baseSha,
+                        parents: [],
+                        subject: "main",
+                        author_date: "2026-01-01T00:00:00Z",
+                        refs: ["main"],
+                      },
+                    ],
+                    truncated: false,
+                  },
+                },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  summary: { branch: "feat", head: { commit: headSha }, non_git_project: false },
+                  diff: { files: [], has_more: false, truncated: false },
+                  files: [],
+                },
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        const preview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: parallelTransport, enableSessionPool: true },
+        );
+        expect(maxInFlight).toBe(2);
+        expect(preview?.sources).toHaveLength(1);
+        expect(preview?.sources[0]?.mergeBase).toBe(baseSha);
+
+        // Transport error on speculative read_git_log must still surface and trigger session retry even when workspace reports non_git_project.
+        let initCalls = 0;
+        let logCalls = 0;
+        const nonGitTransportError: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+            readonly params?: { readonly name?: string };
+          };
+          if (req.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          if (req.method === "initialize") {
+            initCalls += 1;
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: {
+                        surface: "zxcz-v1",
+                        current_admission_seq: 1,
+                        supported_tools: ["review_changes", "read_git_log"],
+                      },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": `sess-ng-${initCalls}` } },
+            );
+          }
+          if (req.params?.name === "read_git_log") {
+            logCalls += 1;
+            if (logCalls === 1) {
+              return new Response("session expired", { status: 404 });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: false,
+                  output: { error_kind: "not_a_git_repo" },
+                },
+                content: [{ type: "text", text: "not a git repo" }],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  summary: { non_git_project: true },
+                  diff: { files: [], has_more: false, truncated: false },
+                  files: [],
+                },
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        const nonGitPreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          { transport: nonGitTransportError, enableSessionPool: true },
+        );
+        expect(initCalls).toBe(2);
+        expect(nonGitPreview?.sources).toEqual([]);
+
+        // Non-Git workspace where read_git_log returns a success envelope without commits must still return empty sources.
+        const nonGitShapePreview = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "branch-range" },
+          {
+            transport: makeMcpFetch(() => ({
+              output: {
+                summary: { non_git_project: true },
+                diff: { files: [], has_more: false, truncated: false },
+                files: [],
+              },
+            })),
+          },
+        );
+        expect(nonGitShapePreview?.sources).toEqual([]);
+
+        // Generic parser/shape error on read_git_log in a real Git repo must fail closed (not be swallowed).
+        const badLogShapeTransport = makeMcpFetch((tool) =>
+          tool === "read_git_log"
+            ? { output: { unexpected: true } }
+            : {
+                output: {
+                  summary: { branch: "feat", head: { commit: headSha }, non_git_project: false },
+                  diff: { files: [], has_more: false, truncated: false },
+                  files: [],
+                },
+              },
+        );
+        const badLogCommitErr = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: fixture.placeholder },
+            { transport: badLogShapeTransport },
+          ),
+        );
+        expect(badLogCommitErr._tag).toBe("GitCommandError");
+        const badLogPreviewErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: fixture.placeholder, sourceKind: "branch-range" },
+            { transport: badLogShapeTransport },
+          ),
+        );
+        expect(badLogPreviewErr._tag).toBe("GitCommandError");
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "caches read-only Git snapshots with single-flight abort isolation, write-overlap retry, key separation, and invalidation",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        let statusCalls = 0;
+        let currentBranch = "main";
+        let gateNextStatus: (() => void) | undefined;
+        let nextStatusGate: Promise<void> | undefined;
+        let statusEntered: (() => void) | undefined;
+
+        const cacheTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+            readonly params?: { readonly name?: string };
+          };
+          if (req.method === "notifications/initialized")
+            return new Response(null, { status: 202 });
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: {
+                        surface: "zxcz-v1",
+                        current_admission_seq: 1,
+                        supported_tools: [
+                          "read_workspace_changes",
+                          "list_project_files",
+                          "edit_project_files",
+                          "list_jobs",
+                          "fence_execution_requests",
+                        ],
+                      },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "sess-cache-1" } },
+            );
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: [
+                  "list_project_files",
+                  "edit_project_files",
+                  "list_jobs",
+                  "fence_execution_requests",
+                ].map((name) => ({
+                  name,
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                })),
+              },
+            });
+          }
+          if (req.params?.name === "edit_project_files") {
+            currentBranch = "after-edit";
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: { success: true, output: { ok: true } },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          }
+          if (req.params?.name === "list_project_files") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: { success: true, output: { entries: [] } },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          }
+          statusCalls += 1;
+          const observedBranch = currentBranch;
+          statusEntered?.();
+          if (nextStatusGate) {
+            const gate = nextStatusGate;
+            nextStatusGate = undefined;
+            await gate;
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  summary: { branch: observedBranch, non_git_project: false },
+                  files: [],
+                },
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        // 1. Cache hit + frozen snapshot.
+        const first = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: cacheTransport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        const second = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport: cacheTransport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(first?.refName).toBe("main");
+        expect(second?.refName).toBe("main");
+        expect(statusCalls).toBe(1);
+        expect(Object.isFrozen(first)).toBe(true);
+
+        // 2. Single-flight coalescing + caller abort isolation: aborting fiber 1 must not abort fiber 2.
+        invalidateRemoteGitCacheForProject(
+          cacheTransport,
+          binding.mcpEndpoint,
+          binding.remoteProject,
+        );
+        nextStatusGate = new Promise<void>((resolve) => {
+          gateNextStatus = resolve;
+        });
+        const enteredPromise = new Promise<void>((resolve) => {
+          statusEntered = resolve;
+        });
+        const fiber1 = yield* Effect.forkChild(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: cacheTransport,
+            enableSessionPool: true,
+            enableReadCache: true,
+          }),
+        );
+        const fiber2 = yield* Effect.forkChild(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport: cacheTransport,
+            enableSessionPool: true,
+            enableReadCache: true,
+          }),
+        );
+        yield* Effect.promise(() => enteredPromise);
+        yield* Fiber.interrupt(fiber1);
+        gateNextStatus!();
+        const res2 = yield* Fiber.join(fiber2);
+        expect(res2?.refName).toBe("main");
+        expect(statusCalls).toBe(2);
+
+        // 3. Write-overlap stale-response protection: read started before write retries once and returns post-write data.
+        invalidateRemoteGitCacheForProject(
+          cacheTransport,
+          binding.mcpEndpoint,
+          binding.remoteProject,
+        );
+        nextStatusGate = new Promise<void>((resolve) => {
+          gateNextStatus = resolve;
+        });
+        const enteredBeforeWrite = new Promise<void>((resolve) => {
+          statusEntered = resolve;
+        });
+        const proxy = yield* Effect.promise(() =>
+          connectWorkspace(binding, "test-secret-token", cacheTransport),
+        );
+        try {
+          const readFiber = yield* Effect.forkChild(
+            readRemoteLocalStatusIfRemote(fixture.placeholder, {
+              transport: cacheTransport,
+              enableSessionPool: true,
+              enableReadCache: true,
+            }),
+          );
+          yield* Effect.promise(() => enteredBeforeWrite);
+          yield* Effect.promise(() =>
+            proxy.handle({
+              method: "tools/call",
+              params: {
+                name: "edit_project_files",
+                arguments: {
+                  changes: [{ path: "a.ts", edits: [{ old_text: "a", new_text: "b" }] }],
+                },
+              },
+            }),
+          );
+          gateNextStatus!();
+          const postWriteStatus = yield* Fiber.join(readFiber);
+          expect(postWriteStatus?.refName).toBe("after-edit");
+          expect(statusCalls).toBe(4);
+        } finally {
+          proxy.close();
+        }
+
+        // 4. invalidateRemoteGitCacheForCwd busts default-bucket cache cleanly without throwing on native paths.
+        yield* invalidateRemoteGitCacheForCwd("/not/a/remote/path");
+        yield* invalidateRemoteGitCacheForCwd(fixture.placeholder);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "separates diffPreview cache keys for sentinel-like baseRef, trackedOnly, completionToken, and file.previousPath",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        let calls = 0;
+        const transport = makeMcpFetch((tool) => {
+          if (tool === "read_git_log") {
+            return {
+              output: {
+                head_commit: "a".repeat(40),
+                commits: [
+                  {
+                    hash: "a".repeat(40),
+                    parents: [],
+                    subject: "feat",
+                    author_date: "2026-01-01T00:00:00Z",
+                    refs: ["HEAD -> feat", "__u"],
+                  },
+                ],
+                truncated: false,
+              },
+            };
+          }
+          calls += 1;
+          return {
+            output: {
+              summary: { branch: "feat", head: { commit: "a".repeat(40) }, non_git_project: false },
+              diff: { files: [], has_more: false, truncated: false },
+              files: [],
+            },
+          };
+        });
+
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree" },
+          { transport, enableReadCache: true },
+        );
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", baseRef: "__u" },
+          { transport, enableReadCache: true },
+        );
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", trackedOnly: true },
+          { transport, enableReadCache: true },
+        );
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", completionToken: "tok-1" },
+          { transport, enableReadCache: true },
+        );
+        yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            file: { path: "b.ts", previousPath: "a.ts", sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: true },
+        );
+        yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            file: { path: "b.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: true },
+        );
+        expect(calls).toBe(6);
+
+        // Repeat first request -> cache hit (calls stays 6).
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree" },
+          { transport, enableReadCache: true },
+        );
+        expect(calls).toBe(6);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

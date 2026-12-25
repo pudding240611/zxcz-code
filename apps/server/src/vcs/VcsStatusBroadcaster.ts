@@ -1104,10 +1104,10 @@ export const make = Effect.gen(function* () {
               branches.get(cwd) ?? { refName: local.refName, isRepo: local.isRepo, revision: 0 }
             );
           }
-          const { observation, refName, isRepo } = yield* readHeadBranch(cwd);
           // HEAD cannot certify working-tree totals, even when it has not moved.
           localRefreshResults.delete(cwd);
           yield* workflow.invalidateLocalStatus(cwd);
+          const { observation, refName, isRepo } = yield* readHeadBranch(cwd);
           yield* Ref.update(cacheRef, (cache) => {
             const previous = cache.get(cwd);
             return previous ? new Map(cache).set(cwd, { ...previous, local: null }) : cache;

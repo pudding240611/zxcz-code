@@ -9,6 +9,11 @@ import {
   type RemoteDiagSink,
 } from "./RemoteDiagnostics.ts";
 import {
+  beginRemoteWrite,
+  endRemoteWrite,
+  invalidateRemoteGitCacheForProject,
+} from "./RemoteGitCache.ts";
+import {
   createRemoteJobTracker,
   extractZxczStructuredContent,
   isSessionExpiredControlError,
@@ -488,6 +493,19 @@ export interface ConnectWorkspaceOptions {
   readonly diag?: RemoteDiagSink | undefined;
 }
 
+export interface ZxczV1InitCapabilities {
+  readonly surface: "zxcz-v1";
+  readonly currentAdmissionSeq: number;
+  readonly protocolVersion?: string | undefined;
+  readonly metadataSource?: "runner" | "server" | undefined;
+  readonly os?: string | undefined;
+  readonly arch?: string | undefined;
+  readonly maxOutputBytes?: number | undefined;
+  readonly supportedTools?: ReadonlySet<string> | undefined;
+  readonly gitSnapshot: boolean;
+  readonly multiRepo: boolean;
+}
+
 export interface RemoteWorkspaceProxy {
   readonly handle: (message: unknown) => Promise<unknown>;
   readonly close: () => void;
@@ -498,6 +516,7 @@ export interface RemoteWorkspaceProxy {
   readonly exportPendingState?: () => RemotePendingWorkState;
   readonly adoptPendingState?: (state: RemotePendingWorkState) => void;
   readonly onStateChange?: (listener: () => void) => () => void;
+  readonly getCapabilities?: () => ZxczV1InitCapabilities;
 }
 
 async function readChunkWithAbort(
@@ -587,9 +606,32 @@ function matchJsonRpcResponse(
   return record(payload.result);
 }
 
+const SAFE_CAPABILITY_LABEL = /^[A-Za-z0-9._+-]{1,64}$/;
+const SAFE_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const MAX_CAPABILITY_TOOLS = 128;
+const MAX_CAPABILITY_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+function parseBoundedCapabilityLabel(value: unknown): string | undefined {
+  return typeof value === "string" && SAFE_CAPABILITY_LABEL.test(value) ? value : undefined;
+}
+
+function parseSupportedToolsCapability(value: unknown): ReadonlySet<string> | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CAPABILITY_TOOLS) {
+    return undefined;
+  }
+  const parsed = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || !SAFE_TOOL_NAME.test(item)) {
+      return undefined;
+    }
+    parsed.add(item);
+  }
+  return parsed.size > 0 ? parsed : undefined;
+}
+
 export function parseZxczV1InitCapabilities(
   initRes: Readonly<Record<string, unknown>>,
-): { readonly currentAdmissionSeq: number } | undefined {
+): ZxczV1InitCapabilities | undefined {
   const capabilities = asOptionalRecord(initRes.capabilities);
   const experimental = asOptionalRecord(capabilities?.experimental);
   const zxcz = asOptionalRecord(experimental?.zxcz);
@@ -602,7 +644,33 @@ export function parseZxczV1InitCapabilities(
   ) {
     return undefined;
   }
-  return { currentAdmissionSeq: zxcz.current_admission_seq };
+  const protocolVersion = parseBoundedCapabilityLabel(zxcz.protocol_version);
+  const metadataSource =
+    zxcz.metadata_source === "runner" || zxcz.metadata_source === "server"
+      ? zxcz.metadata_source
+      : undefined;
+  const os = parseBoundedCapabilityLabel(zxcz.os);
+  const arch = parseBoundedCapabilityLabel(zxcz.arch);
+  const maxOutputBytes =
+    typeof zxcz.max_output_bytes === "number" &&
+    Number.isSafeInteger(zxcz.max_output_bytes) &&
+    zxcz.max_output_bytes > 0 &&
+    zxcz.max_output_bytes <= MAX_CAPABILITY_OUTPUT_BYTES
+      ? zxcz.max_output_bytes
+      : undefined;
+  const supportedTools = parseSupportedToolsCapability(zxcz.supported_tools);
+  return {
+    surface: "zxcz-v1",
+    currentAdmissionSeq: zxcz.current_admission_seq,
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(metadataSource !== undefined ? { metadataSource } : {}),
+    ...(os !== undefined ? { os } : {}),
+    ...(arch !== undefined ? { arch } : {}),
+    ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
+    ...(supportedTools !== undefined ? { supportedTools } : {}),
+    gitSnapshot: zxcz.git_snapshot === true,
+    multiRepo: zxcz.multi_repo === true,
+  };
 }
 
 function stripStructuredContentForModel(
@@ -657,6 +725,7 @@ function extractStreamByteCounts(result: Readonly<Record<string, unknown>>): {
 export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
+  readonly remoteProject?: string | undefined;
   readonly transport?: typeof fetch | undefined;
   readonly maxResponseBytes?: number | undefined;
 }) {
@@ -704,6 +773,12 @@ export function createMcpHttpClient(clientInput: {
     if (onWireMetrics) {
       requestBytes = Buffer.byteLength(body, "utf8");
     }
+    const projectHeader =
+      method === "initialize" &&
+      typeof clientInput.remoteProject === "string" &&
+      clientInput.remoteProject.length > 0
+        ? { "X-WebCodex-MCP-Project": clientInput.remoteProject }
+        : {};
     let response: Response;
     try {
       response = await transportFn(clientInput.mcpEndpoint, {
@@ -716,6 +791,7 @@ export function createMcpHttpClient(clientInput: {
           Authorization: "Bearer " + clientInput.token,
           "X-WebCodex-MCP-Surface": "zxcz-v1",
           "X-WebCodex-MCP-Profile": "direct",
+          ...projectHeader,
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
         body,
@@ -986,6 +1062,7 @@ export async function connectWorkspace(
   const mainClient = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
+    remoteProject: binding.remoteProject,
     transport,
   });
   let controlClient = mainClient;
@@ -1081,6 +1158,7 @@ export async function connectWorkspace(
     ? undefined
     : parseZxczV1InitCapabilities(initRes);
   if (!initCapabilities) return deny();
+  let currentCapabilities = initCapabilities;
   let currentAdmissionSeq = initCapabilities.currentAdmissionSeq;
   const advanceAdmissionSeq = (seq: unknown) => {
     if (
@@ -1243,6 +1321,7 @@ export async function connectWorkspace(
     const candidate = createMcpHttpClient({
       mcpEndpoint: binding.mcpEndpoint,
       token,
+      remoteProject: binding.remoteProject,
       transport,
     });
     const rebuiltInit = await candidate(
@@ -1295,6 +1374,7 @@ export async function connectWorkspace(
     policy.redact(stripStructuredContentForModel(probeRes), { reversible: false });
 
     controlClient = candidate;
+    currentCapabilities = rebuiltCapabilities;
     advanceAdmissionSeq(rebuiltCapabilities.currentAdmissionSeq);
     rawToolNames.clear();
     for (const toolName of parsed.rawToolNames) rawToolNames.add(toolName);
@@ -1452,6 +1532,18 @@ export async function connectWorkspace(
   ) => sendControlInternal(method, params, timeoutMs, "stop", controlOptions);
 
   const stateListeners = new Set<() => void>();
+  let proxyClosed = false;
+  let holdingPendingWorkWrite = false;
+  const syncPendingWorkWrite = (hasPendingWork: boolean) => {
+    const next = proxyClosed ? false : hasPendingWork;
+    if (next === holdingPendingWorkWrite) return;
+    holdingPendingWorkWrite = next;
+    if (next) {
+      beginRemoteWrite(transport, binding.mcpEndpoint, binding.remoteProject);
+    } else {
+      endRemoteWrite(transport, binding.mcpEndpoint, binding.remoteProject);
+    }
+  };
   tracker = createRemoteJobTracker({
     binding,
     projectId,
@@ -1470,6 +1562,8 @@ export async function connectWorkspace(
     executeRecoveryGraceMs:
       options?.executeRecoveryGraceMs ?? options?.mutationRecoveryGraceMs ?? toolTimeoutMs,
     onStateChange: () => {
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
+      invalidateRemoteGitCacheForProject(transport, binding.mcpEndpoint, binding.remoteProject);
       for (const listener of stateListeners) {
         listener();
       }
@@ -1624,74 +1718,85 @@ export async function connectWorkspace(
     let receivedResponse = false;
     let definitiveRejection = false;
     let result: Record<string, unknown>;
+    const trackRemoteWrite = isEditTool || isExecuteTool;
+    if (trackRemoteWrite) {
+      beginRemoteWrite(transport, binding.mcpEndpoint, binding.remoteProject);
+    }
     try {
-      result = isEditTool
-        ? await sendMutation(
-            "tools/call",
-            { name, arguments: callArgs },
-            effectiveTimeoutMs,
-            onWireMetrics,
-          )
-        : jobControl.has(name)
-          ? await sendControlInternal(
+      try {
+        result = isEditTool
+          ? await sendMutation(
               "tools/call",
               { name, arguments: callArgs },
-              effectiveTimeoutMs,
-              "agent",
-              {
-                signal: abort.signal,
-                allowSessionRebuild: true,
-                rebuildBudget: agentControlRebuildBudget,
-                onWireMetrics,
-              },
-            )
-          : await send(
-              "tools/call",
-              { name, arguments: callArgs },
-              false,
               effectiveTimeoutMs,
               onWireMetrics,
-            );
-      receivedResponse = true;
-    } catch (err) {
-      definitiveRejection = isDefinitiveRejectionError(err);
-      if (
-        jobControl.has(name) &&
-        !isTransientControlTransportError(err) &&
-        !isSessionExpiredControlError(err) &&
-        !abort.signal.aborted
-      ) {
-        tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
+            )
+          : jobControl.has(name)
+            ? await sendControlInternal(
+                "tools/call",
+                { name, arguments: callArgs },
+                effectiveTimeoutMs,
+                "agent",
+                {
+                  signal: abort.signal,
+                  allowSessionRebuild: true,
+                  rebuildBudget: agentControlRebuildBudget,
+                  onWireMetrics,
+                },
+              )
+            : await send(
+                "tools/call",
+                { name, arguments: callArgs },
+                false,
+                effectiveTimeoutMs,
+                onWireMetrics,
+              );
+        receivedResponse = true;
+      } catch (err) {
+        definitiveRejection = isDefinitiveRejectionError(err);
+        if (
+          jobControl.has(name) &&
+          !isTransientControlTransportError(err) &&
+          !isSessionExpiredControlError(err) &&
+          !abort.signal.aborted
+        ) {
+          tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
+        }
+        const errKind: RemoteDiagErrorKind =
+          wireMetrics?.errorKind ??
+          (isSessionExpiredControlError(err)
+            ? "session_expired"
+            : isTransientControlTransportError(err)
+              ? "transport_error"
+              : "remote_error");
+        emitToolDiag(errKind === "timeout" ? "timeout" : "error", errKind);
+        throw err;
+      } finally {
+        if (isExecuteTool) {
+          tracker.endExecute(
+            opSeq,
+            (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
+            !receivedResponse && definitiveRejection && !abort.signal.aborted,
+          );
+        } else if (isEditTool) {
+          tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
+        }
       }
-      const errKind: RemoteDiagErrorKind =
-        wireMetrics?.errorKind ??
-        (isSessionExpiredControlError(err)
-          ? "session_expired"
-          : isTransientControlTransportError(err)
-            ? "transport_error"
-            : "remote_error");
-      emitToolDiag(errKind === "timeout" ? "timeout" : "error", errKind);
-      throw err;
-    } finally {
+      if (diag.enabled) {
+        const streamBytes = extractStreamByteCounts(result);
+        stdoutBytes = streamBytes.stdoutBytes;
+        stderrBytes = streamBytes.stderrBytes;
+      }
       if (isExecuteTool) {
-        tracker.endExecute(
-          opSeq,
-          (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
-          !receivedResponse && definitiveRejection && !abort.signal.aborted,
-        );
-      } else if (isEditTool) {
-        tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
+        const ingested = tracker.ingestExecuteOutput(result, opEpoch, opSeq);
+        policy.recordOwnedJobs(ingested.ownedJobIds);
+        policy.recordPagedJobs(ingested.pagedJobIds);
       }
-    }
-    if (diag.enabled) {
-      const streamBytes = extractStreamByteCounts(result);
-      stdoutBytes = streamBytes.stdoutBytes;
-      stderrBytes = streamBytes.stderrBytes;
-    }
-    if (isExecuteTool) {
-      const ingested = tracker.ingestExecuteOutput(result, opEpoch, opSeq);
-      policy.recordOwnedJobs(ingested.ownedJobIds);
-      policy.recordPagedJobs(ingested.pagedJobIds);
+    } finally {
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
+      if (trackRemoteWrite) {
+        endRemoteWrite(transport, binding.mcpEndpoint, binding.remoteProject);
+      }
     }
     if (abort.signal.aborted) {
       emitToolDiag("cancelled", "aborted");
@@ -1699,6 +1804,7 @@ export async function connectWorkspace(
     }
     if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
     }
     const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result)) {
@@ -1722,18 +1828,32 @@ export async function connectWorkspace(
   if (!initialProbe) return deny();
   await call(initialProbe.name, initialProbe.args, true);
   return {
-    close: () => abort.abort(),
+    close: () => {
+      proxyClosed = true;
+      syncPendingWorkWrite(false);
+      abort.abort();
+    },
     fenceStop: () => {
       tracker.fence();
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
       abort.abort();
     },
     hasPendingStopWork: () => tracker.hasPendingStopWork(),
-    stopJobs: () => tracker.stopJobs(),
-    reconcilePendingWork: () => tracker.reconcilePendingWork(),
+    stopJobs: async () => {
+      const stopRes = await tracker.stopJobs();
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
+      return stopRes;
+    },
+    reconcilePendingWork: async () => {
+      const recRes = await tracker.reconcilePendingWork();
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
+      return recRes;
+    },
     exportPendingState: () => tracker.exportPendingState(),
     adoptPendingState: (state: RemotePendingWorkState) => {
       tracker.adoptPendingState(state);
       policy.recordOwnedJobs(state.ownedJobIds ?? []);
+      syncPendingWorkWrite(tracker.hasPendingStopWork());
     },
     onStateChange: (listener: () => void) => {
       stateListeners.add(listener);
@@ -1741,6 +1861,7 @@ export async function connectWorkspace(
         stateListeners.delete(listener);
       };
     },
+    getCapabilities: () => currentCapabilities,
     async handle(message: unknown) {
       const { method, params } = record(message);
       if (method === "initialize")

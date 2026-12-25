@@ -37,6 +37,14 @@ import {
   type RemoteDiagSink,
 } from "./RemoteDiagnostics.ts";
 import {
+  encodeCacheNullableString,
+  encodeCacheOptionalBoolean,
+  encodeCacheOptionalString,
+  invalidateRemoteGitCacheForProject,
+  isDefaultRemoteTransport,
+  runCachedRemoteGitRead,
+} from "./RemoteGitCache.ts";
+import {
   isSessionExpiredControlError,
   isTransientControlTransportError,
 } from "./RemoteJobBridge.ts";
@@ -47,6 +55,7 @@ import {
   parseZxczV1InitCapabilities,
   scrubBranding,
   workspacePolicy,
+  type ZxczV1InitCapabilities,
 } from "./RemotePolicy.ts";
 
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -72,6 +81,13 @@ interface RemoteGitTransportOptions {
   readonly commitParentPolicy?: RemoteCommitParentPolicy | undefined;
   readonly enableSessionPool?: boolean | undefined;
   readonly diag?: RemoteDiagSink | undefined;
+  readonly enableReadCache?: boolean | undefined;
+  readonly readCacheTtlMs?: number | undefined;
+}
+
+export interface RemoteWorkspaceCapabilitySnapshot {
+  readonly capabilities: ZxczV1InitCapabilities;
+  readonly usedSupportedToolsFastPath: boolean;
 }
 
 interface ParsedLogCommit {
@@ -1373,6 +1389,8 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
 
 interface ReadOnlyRemoteGitClient {
   readonly rawTools: ReadonlySet<string>;
+  readonly capabilities: ZxczV1InitCapabilities;
+  readonly usedSupportedToolsFastPath: boolean;
   readonly callTool: (
     tool: string,
     args: Record<string, unknown>,
@@ -1392,6 +1410,8 @@ const READONLY_SESSION_POOL_IDLE_MS = 60_000;
 interface PooledReadOnlySession {
   readonly sendWithSignal: ReturnType<typeof createMcpHttpClient>;
   readonly rawTools: ReadonlySet<string>;
+  readonly capabilities: ZxczV1InitCapabilities;
+  readonly usedSupportedToolsFastPath: boolean;
   lastUsedAt: number;
 }
 
@@ -1407,11 +1427,12 @@ const defaultReadOnlySessionBucket: ReadOnlySessionBucket = {
 const readOnlySessionBucketsByTransport = new WeakMap<typeof fetch, ReadOnlySessionBucket>();
 
 function getReadOnlySessionBucket(transport: typeof fetch | undefined): ReadOnlySessionBucket {
-  if (transport === undefined) return defaultReadOnlySessionBucket;
-  let bucket = readOnlySessionBucketsByTransport.get(transport);
+  if (isDefaultRemoteTransport(transport)) return defaultReadOnlySessionBucket;
+  const custom = transport!;
+  let bucket = readOnlySessionBucketsByTransport.get(custom);
   if (!bucket) {
     bucket = { pool: new Map(), inFlight: new Map() };
-    readOnlySessionBucketsByTransport.set(transport, bucket);
+    readOnlySessionBucketsByTransport.set(custom, bucket);
   }
   return bucket;
 }
@@ -1475,6 +1496,7 @@ async function initReadOnlyMcpSession(
   const sendWithSignal = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
+    remoteProject: binding.remoteProject,
     transport,
   });
   const callInitStep = async (
@@ -1533,7 +1555,10 @@ async function initReadOnlyMcpSession(
     },
     false,
   );
-  if (isMcpErrorEnvelope(initRes) || !parseZxczV1InitCapabilities(initRes)) {
+  const capabilities = isMcpErrorEnvelope(initRes)
+    ? undefined
+    : parseZxczV1InitCapabilities(initRes);
+  if (!capabilities) {
     if (diag.enabled) {
       diag.emit({
         event: "remote.git_adapter",
@@ -1550,6 +1575,16 @@ async function initReadOnlyMcpSession(
     throw new Error("Remote runner does not support the zxcz-v1 protocol.");
   }
   await callInitStep("notifications/initialized", {}, true);
+  const advertisedTools = capabilities.supportedTools;
+  if (advertisedTools && advertisedTools.size > 0) {
+    return {
+      sendWithSignal,
+      rawTools: new Set(advertisedTools),
+      capabilities,
+      usedSupportedToolsFastPath: true,
+      lastUsedAt: performance.now(),
+    };
+  }
   const listStartedAt = diag.enabled ? performance.now() : 0;
   const listed = await callInitStep("tools/list", {}, false);
   if (isMcpErrorEnvelope(listed) || !Array.isArray(listed.tools)) {
@@ -1577,6 +1612,8 @@ async function initReadOnlyMcpSession(
   return {
     sendWithSignal,
     rawTools,
+    capabilities,
+    usedSupportedToolsFastPath: false,
     lastUsedAt: performance.now(),
   };
 }
@@ -1772,7 +1809,15 @@ function makeReadOnlyGitClient(
     });
   };
 
-  return { rawTools: session.rawTools, callTool, readFiles, readGitBlob, redactDisplayText };
+  return {
+    rawTools: session.rawTools,
+    capabilities: session.capabilities,
+    usedSupportedToolsFastPath: session.usedSupportedToolsFastPath,
+    callTool,
+    readFiles,
+    readGitBlob,
+    redactDisplayText,
+  };
 }
 
 function evictExpiredReadOnlySessions(pool: Map<string, PooledReadOnlySession>, now: number) {
@@ -1835,6 +1880,7 @@ async function acquirePooledReadOnlySession(
 }
 
 type RemoteGitOperationPhase =
+  | "git_rpc"
   | "read_local_status"
   | "read_branch_commits"
   | "read_diff_preview"
@@ -1892,7 +1938,7 @@ async function withReadOnlyMcpClient<A>(
   };
 
   const runCore = async (): Promise<A> => {
-    const usePool = transport === undefined || enableSessionPool === true;
+    const usePool = isDefaultRemoteTransport(transport) || enableSessionPool === true;
     if (!usePool) {
       const abort = new AbortController();
       const callSignal = AbortSignal.any([
@@ -1980,6 +2026,172 @@ async function withReadOnlyMcpClient<A>(
   }
 }
 
+function hashRemoteToken(token: string): string {
+  return NodeCrypto.createHash("sha256").update(token).digest("hex");
+}
+
+function makeLocalStatusCacheKey(binding: RemoteBinding, token: string): string {
+  return JSON.stringify([
+    "localStatus",
+    binding.mcpEndpoint,
+    binding.remoteProject,
+    hashRemoteToken(token),
+  ]);
+}
+
+function makeBranchCommitsCacheKey(
+  binding: RemoteBinding,
+  token: string,
+  input: ReviewBranchCommitsInput,
+): string {
+  return JSON.stringify([
+    "branchCommits",
+    binding.mcpEndpoint,
+    binding.remoteProject,
+    hashRemoteToken(token),
+    encodeCacheOptionalString(input.baseRef),
+  ]);
+}
+
+function makeDiffPreviewCacheKey(
+  binding: RemoteBinding,
+  token: string,
+  input: ReviewDiffPreviewInput,
+  commitParentPolicy: RemoteCommitParentPolicy | undefined,
+): string {
+  return JSON.stringify([
+    "diffPreview",
+    binding.mcpEndpoint,
+    binding.remoteProject,
+    hashRemoteToken(token),
+    encodeCacheOptionalString(input.baseRef),
+    encodeCacheOptionalString(input.mergeBase),
+    encodeCacheOptionalString(input.commitSha),
+    encodeCacheOptionalBoolean(input.ignoreWhitespace),
+    encodeCacheOptionalString(input.sourceKind),
+    encodeCacheOptionalBoolean(input.trackedOnly),
+    encodeCacheOptionalString(input.completionToken),
+    encodeCacheOptionalBoolean(input.metadataOnly),
+    input.file === undefined
+      ? ["u"]
+      : [
+          "f",
+          encodeCacheOptionalString(input.file.path),
+          encodeCacheNullableString(input.file.previousPath),
+          encodeCacheOptionalString(input.file.sourceKind),
+          encodeCacheOptionalString(input.file.changeType),
+        ],
+    commitParentPolicy === undefined
+      ? ["u"]
+      : [
+          "p",
+          encodeCacheOptionalString(commitParentPolicy.policy),
+          encodeCacheOptionalString(commitParentPolicy.parentCommit),
+        ],
+  ]);
+}
+
+function runWithOptionalRemoteReadCache<A>(input: {
+  readonly ctx: { readonly binding: RemoteBinding; readonly token: string };
+  readonly options?: RemoteGitTransportOptions | undefined;
+  readonly signal: AbortSignal;
+  readonly cacheKey: string;
+  readonly isCacheable?: ((value: NoInfer<A>) => boolean) | undefined;
+  readonly fn: (client: ReadOnlyRemoteGitClient) => Promise<A>;
+  readonly opDiag?: {
+    readonly phase: RemoteGitOperationPhase;
+    readonly fileCount?: ((result: A) => number | undefined) | undefined;
+  };
+}): Promise<A> {
+  const useCache =
+    isDefaultRemoteTransport(input.options?.transport) || input.options?.enableReadCache === true;
+  if (!useCache) {
+    return withReadOnlyMcpClient(
+      input.ctx,
+      input.options?.transport,
+      input.signal,
+      input.fn,
+      input.options?.enableSessionPool,
+      input.opDiag,
+    );
+  }
+  return runCachedRemoteGitRead({
+    transport: input.options?.transport,
+    mcpEndpoint: input.ctx.binding.mcpEndpoint,
+    remoteProject: input.ctx.binding.remoteProject,
+    cacheKey: input.cacheKey,
+    ttlMs: input.options?.readCacheTtlMs,
+    callerSignal: input.signal,
+    isCacheable: input.isCacheable,
+    // Keep shared single-flight I/O independent of the first caller's abort signal.
+    run: () =>
+      withReadOnlyMcpClient(
+        input.ctx,
+        input.options?.transport,
+        new AbortController().signal,
+        input.fn,
+        input.options?.enableSessionPool,
+        input.opDiag,
+      ),
+  });
+}
+
+export const invalidateRemoteGitCacheForCwd = Effect.fn(
+  "RemoteGitAdapter.invalidateReadCacheForCwd",
+)(function* (cwd: string, captured?: CapturedRemoteServices | undefined) {
+  const inspected = yield* inspectRemoteWorkspaceCwd(cwd, captured);
+  if (inspected.kind !== "remote-valid") return;
+  invalidateRemoteGitCacheForProject(
+    undefined,
+    inspected.binding.mcpEndpoint,
+    inspected.binding.remoteProject,
+  );
+});
+
+export const readRemoteCapabilitiesIfRemote = Effect.fn("RemoteGitAdapter.readCapabilities")(
+  function* (
+    cwd: string,
+    options?: RemoteGitTransportOptions,
+  ): Effect.fn.Return<RemoteWorkspaceCapabilitySnapshot | null, GitCommandError> {
+    const ctx = yield* resolveRemoteContext(
+      "RemoteGitAdapter.readCapabilities",
+      "remote initialize",
+      cwd,
+      "git_rpc",
+      options?.capturedServices,
+      options?.diag,
+    );
+    if (!ctx) return null;
+
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => ({
+            capabilities: {
+              ...client.capabilities,
+              ...(client.capabilities.supportedTools !== undefined
+                ? { supportedTools: new Set(client.capabilities.supportedTools) }
+                : {}),
+            },
+            usedSupportedToolsFastPath: client.usedSupportedToolsFastPath,
+          }),
+          options?.enableSessionPool,
+        ),
+      catch: (cause) =>
+        makeGitCommandError(
+          "RemoteGitAdapter.readCapabilities",
+          "remote initialize",
+          cwd,
+          resolveGitErrorDetail(cause, "Failed to negotiate remote workspace capabilities."),
+          cause,
+        ),
+    });
+  },
+);
+
 export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLocalStatus")(
   function* (
     cwd: string,
@@ -1995,13 +2207,15 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
     );
     if (!ctx) return null;
 
+    const cacheKey = makeLocalStatusCacheKey(ctx.binding, ctx.token);
     return yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(
+        runWithOptionalRemoteReadCache({
           ctx,
-          options?.transport,
+          options,
           signal,
-          async (client) => {
+          cacheKey,
+          fn: async (client) => {
             const toStatusResult = (parsed: ReturnType<typeof parseReadWorkspaceChangesRecord>) => {
               if (parsed.nonGitProject) {
                 return {
@@ -2094,12 +2308,11 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
               return toStatusResult(parseReadWorkspaceChangesRecord(fallbackOutput));
             }
           },
-          options?.enableSessionPool,
-          {
+          opDiag: {
             phase: "read_local_status",
             fileCount: (res) => res.workingTree.files.length,
           },
-        ),
+        }),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.readLocalStatus",
@@ -2290,19 +2503,23 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
     );
     if (!ctx) return null;
 
+    const cacheKey = makeBranchCommitsCacheKey(ctx.binding, ctx.token, input);
     return yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(
+        runWithOptionalRemoteReadCache<ReviewBranchCommitsResult>({
           ctx,
-          options?.transport,
+          options,
           signal,
-          async (client) => {
+          cacheKey,
+          isCacheable: (result) => !result.truncated,
+          fn: async (client) => {
             let initialBranchLabel: string | null = null;
             let initialHeadCommit: string | null = null;
             let preloadedFirstPage: ParsedLogOutput | undefined;
             if (input.baseRef === undefined) {
               if (client.rawTools.has("read_workspace_changes")) {
-                let logTransportErr: unknown;
+                let logEvictableErr: unknown;
+                let logOtherErr: unknown;
                 const logPromise = client
                   .callTool("read_git_log", {
                     limit: MAX_BRANCH_LOG_COMMITS,
@@ -2310,8 +2527,10 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                   })
                   .then((out) => parseReadGitLogRecord(out))
                   .catch((err: unknown) => {
-                    if (!(err instanceof Error && userDetailByError.has(err))) {
-                      logTransportErr = err;
+                    if (isSessionEvictableError(err)) {
+                      logEvictableErr = err;
+                    } else if (!(err instanceof Error && userDetailByError.has(err))) {
+                      logOtherErr = err;
                     }
                     return undefined;
                   });
@@ -2326,11 +2545,12 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                     return undefined;
                   });
                 const [wcParsed, page0] = await Promise.all([wcPromise, logPromise]);
+                if (wcTransportErr !== undefined) throw wcTransportErr;
+                if (logEvictableErr !== undefined) throw logEvictableErr;
                 if (wcParsed?.nonGitProject) {
                   return { commits: [], truncated: false } satisfies ReviewBranchCommitsResult;
                 }
-                if (wcTransportErr !== undefined) throw wcTransportErr;
-                if (logTransportErr !== undefined) throw logTransportErr;
+                if (logOtherErr !== undefined) throw logOtherErr;
                 if (wcParsed) {
                   initialBranchLabel = wcParsed.branch;
                   initialHeadCommit = wcParsed.headCommit;
@@ -2408,12 +2628,11 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                 scan.commitsCapped || scan.logTruncatedWithoutBase || scan.resultIncomplete,
             } satisfies ReviewBranchCommitsResult;
           },
-          options?.enableSessionPool,
-          {
+          opDiag: {
             phase: "read_branch_commits",
             fileCount: (res) => res.commits.length,
           },
-        ),
+        }),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.getBranchCommits",
@@ -2659,13 +2878,15 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           ? { parent_commit: policy.parentCommit.toLowerCase() }
           : {}),
       };
+      const cacheKey = makeDiffPreviewCacheKey(ctx.binding, ctx.token, input, policy);
       const rawCommitResult = yield* Effect.tryPromise({
         try: (signal) =>
-          withReadOnlyMcpClient(
+          runWithOptionalRemoteReadCache({
             ctx,
-            options?.transport,
+            options,
             signal,
-            async (client) => {
+            cacheKey,
+            fn: async (client) => {
               let logTransportErr: unknown;
               const logPromise = client.rawTools.has("read_git_log")
                 ? client
@@ -2719,13 +2940,12 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 ],
               };
             },
-            options?.enableSessionPool,
-            {
+            opDiag: {
               phase: "read_diff_preview",
               fileCount: (res) =>
                 res.sources.reduce((sum, src) => sum + (src.files?.length ?? 0), 0),
             },
-          ),
+          }),
         catch: (cause) =>
           makeGitCommandError(
             "RemoteGitAdapter.getDiffPreview",
@@ -2742,17 +2962,81 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       };
     }
 
+    const diffCacheKey = makeDiffPreviewCacheKey(
+      ctx.binding,
+      ctx.token,
+      input,
+      options?.commitParentPolicy,
+    );
     const rawResult = yield* Effect.tryPromise({
       try: (signal) =>
-        withReadOnlyMcpClient(
+        runWithOptionalRemoteReadCache<{
+          readonly sources: ReviewDiffPreviewSource[];
+          readonly incomplete: boolean;
+        }>({
           ctx,
-          options?.transport,
+          options,
           signal,
-          async (client) => {
+          cacheKey: diffCacheKey,
+          isCacheable: (result) => !result.incomplete,
+          fn: async (client) => {
             const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
-            const workspaceResult = await readScopeWithPagination(client, { kind: "workspace" });
+            const explicitBaseIsHex =
+              (input.mergeBase !== undefined && HEX_COMMIT_PATTERN.test(input.mergeBase)) ||
+              (input.baseRef !== undefined && HEX_COMMIT_PATTERN.test(input.baseRef));
+            const shouldPrefetchGitLog =
+              requestedSourceKind !== "working-tree" &&
+              !explicitBaseIsHex &&
+              client.rawTools.has("read_git_log");
+
+            let workspaceResult: Awaited<ReturnType<typeof readScopeWithPagination>>;
+            let prefetchedLogPage: ParsedLogOutput | undefined;
+            let prefetchedLogOtherError: unknown;
+            if (shouldPrefetchGitLog) {
+              const workspacePromise = readScopeWithPagination(client, { kind: "workspace" });
+              const logPromise = client
+                .callTool("read_git_log", {
+                  limit: MAX_BRANCH_LOG_COMMITS,
+                  first_parent: true,
+                })
+                .then((out) => ({
+                  value: parseReadGitLogRecord(out) as ParsedLogOutput | undefined,
+                  evictableError: undefined as unknown,
+                  otherError: undefined as unknown,
+                }))
+                .catch((err: unknown) => ({
+                  value: undefined as ParsedLogOutput | undefined,
+                  evictableError: isSessionEvictableError(err) ? err : undefined,
+                  otherError:
+                    !isSessionEvictableError(err) &&
+                    !(err instanceof Error && userDetailByError.has(err))
+                      ? err
+                      : undefined,
+                }));
+              const [workspaceSettled, logSettled] = await Promise.allSettled([
+                workspacePromise,
+                logPromise,
+              ]);
+              if (workspaceSettled.status === "rejected") {
+                throw workspaceSettled.reason;
+              }
+              if (logSettled.status === "rejected") {
+                throw logSettled.reason;
+              }
+              if (logSettled.value.evictableError !== undefined) {
+                throw logSettled.value.evictableError;
+              }
+              workspaceResult = workspaceSettled.value;
+              prefetchedLogPage = logSettled.value.value;
+              prefetchedLogOtherError = logSettled.value.otherError;
+            } else {
+              workspaceResult = await readScopeWithPagination(client, { kind: "workspace" });
+            }
             if (workspaceResult.summary.nonGitProject) {
               return { sources: [], incomplete: false };
+            }
+            if (prefetchedLogOtherError !== undefined) {
+              throw prefetchedLogOtherError;
             }
 
             let resultIncomplete = false;
@@ -2787,6 +3071,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               let logTruncatedWithoutBase = false;
 
               if (!baseCommit || !headCommit) {
+                const prefetchedHead =
+                  prefetchedLogPage?.headCommit ?? prefetchedLogPage?.commits[0]?.sha ?? null;
+                const matchingPrefetch =
+                  prefetchedLogPage !== undefined &&
+                  (headCommit === null || prefetchedHead === headCommit)
+                    ? prefetchedLogPage
+                    : undefined;
                 const scan = await scanRemoteGitLogForBase({
                   client,
                   ...(explicitBaseRef !== undefined ? { explicitBaseRef } : {}),
@@ -2794,6 +3085,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   initialHeadCommit: headCommit,
                   initialBranchLabel: branchLabel,
                   firstParent: true,
+                  ...(matchingPrefetch !== undefined
+                    ? { preloadedFirstPage: matchingPrefetch }
+                    : {}),
                 });
                 baseCommit = scan.baseCommit;
                 headCommit = scan.headCommit;
@@ -3264,12 +3558,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               incomplete: resultIncomplete,
             };
           },
-          options?.enableSessionPool,
-          {
+          opDiag: {
             phase: "read_diff_preview",
             fileCount: (res) => res.sources.reduce((sum, src) => sum + (src.files?.length ?? 0), 0),
           },
-        ),
+        }),
       catch: (cause) =>
         makeGitCommandError(
           "RemoteGitAdapter.getDiffPreview",
