@@ -24,6 +24,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import {
   formatDuration,
+  formatQuotaBalancePair,
   limitsNotice,
   providerReportedQuotaTitle,
   quotaLinkIssueLabel,
@@ -351,22 +352,28 @@ function QuotaMiniCard({
   tick,
   resetLabel,
   tooltip,
+  valueText,
+  ariaValue,
+  neutral,
 }: {
   readonly label: string;
   readonly left: number;
   readonly tick: number | null;
   readonly resetLabel: string | null;
   readonly tooltip: ReactNode;
+  readonly valueText?: string;
+  readonly ariaValue?: string;
+  readonly neutral?: boolean;
 }) {
   const gt = useGT();
-  const tone = quotaTone(left);
+  const tone = neutral ? null : quotaTone(left);
   return (
     <Tooltip>
       <TooltipTrigger
         render={
           <Link
             to="/usage"
-            aria-label={gt("{label}: {left}% left", { label, left })}
+            aria-label={ariaValue ?? gt("{label}: {left}% left", { label, left })}
             className="flex flex-col gap-1.5 rounded-xl border border-border/60 bg-muted/40 px-2.5 py-2 outline-none transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:border-white/[0.08] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
           />
         }
@@ -383,7 +390,7 @@ function QuotaMiniCard({
                   : "text-foreground",
             )}
           >
-            {left}%
+            {valueText ?? `${left}%`}
           </span>
         </div>
         <div
@@ -424,13 +431,20 @@ function WindowQuotaMiniCard({
   window,
   now,
   accountLabel,
+  remainingBalanceUsd,
+  totalBalanceUsd,
+  unlimited,
 }: {
   readonly window: ServerProviderUsageWindow;
   readonly now: number;
   readonly accountLabel?: string;
+  readonly remainingBalanceUsd?: number;
+  readonly totalBalanceUsd?: number;
+  readonly unlimited?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useLocale();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const left = remainingPercent(window);
   const pace = paceOf(window, now);
@@ -438,16 +452,29 @@ function WindowQuotaMiniCard({
   const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
   const resetDuration =
     window.resetsAt && resetsAt > now ? formatDuration(resetsAt - now, m) : null;
+  const balanceText = unlimited
+    ? gt("Unlimited")
+    : formatQuotaBalancePair({ remainingBalanceUsd, totalBalanceUsd }, locale);
   return (
     <QuotaMiniCard
       label={window.label}
-      left={left}
-      tick={timeLeft}
+      left={unlimited ? 100 : left}
+      tick={unlimited ? null : timeLeft}
       resetLabel={resetDuration}
+      {...(balanceText !== null ? { valueText: balanceText } : {})}
+      {...(unlimited
+        ? { ariaValue: gt("{label}: Unlimited", { label: window.label }), neutral: true }
+        : balanceText !== null
+          ? { ariaValue: gt("{label}: {balance}", { label: window.label, balance: balanceText }) }
+          : {})}
       tooltip={
         <>
           <span className="text-foreground">
-            {gt("{label}: {left}% left", { label: window.label, left })}
+            {unlimited
+              ? gt("{label}: Unlimited", { label: window.label })
+              : balanceText !== null
+                ? gt("{label}: {balance}", { label: window.label, balance: balanceText })
+                : gt("{label}: {left}% left", { label: window.label, left })}
           </span>
           {accountLabel ? <span className="text-muted-foreground">{accountLabel}</span> : null}
           {pace && timeLeft !== null ? (
@@ -586,13 +613,7 @@ export function ThreadTelemetryHud({
     ? resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now)
     : null;
   const provider = providers.find(({ instanceId }) => instanceId === providerInstanceId);
-  const quotas =
-    !showQuotas ||
-    provider?.quotaMode === "off" ||
-    provider?.quotaMode === "local_estimate" ||
-    provider?.driver === "antigravity"
-      ? []
-      : resolveThreadHttpQuotas(providerInstanceId, sources);
+  const quotas = showQuotas ? resolveThreadHttpQuotas(provider ?? providerInstanceId, sources) : [];
   const showTelemetry = hasTurnTelemetryData(liveTelemetry);
   const visibleContextWindow = showContext ? contextWindow : null;
 
@@ -707,18 +728,31 @@ export function ThreadTelemetryHud({
 
           {quotas.length > 0 ? (
             <div className="grid grid-cols-2 gap-1.5">
-              {quotas.map(({ key, accountLabel, window }) => (
-                <WindowQuotaMiniCard
-                  key={key}
-                  window={window}
-                  now={now}
-                  accountLabel={accountLabel}
-                />
-              ))}
+              {quotas.map(
+                ({
+                  key,
+                  accountLabel,
+                  window,
+                  remainingBalanceUsd,
+                  totalBalanceUsd,
+                  unlimited,
+                }) => (
+                  <WindowQuotaMiniCard
+                    key={key}
+                    window={window}
+                    now={now}
+                    accountLabel={accountLabel}
+                    {...(remainingBalanceUsd !== undefined ? { remainingBalanceUsd } : {})}
+                    {...(totalBalanceUsd !== undefined ? { totalBalanceUsd } : {})}
+                    {...(unlimited ? { unlimited } : {})}
+                  />
+                ),
+              )}
             </div>
           ) : null}
 
-          {resolved?.kind === "linkIssue" ? (
+          {resolved?.kind === "linkIssue" &&
+          (quotas.length === 0 || resolved.issue !== "missing") ? (
             <p className="text-xs text-muted-foreground">
               {quotaLinkIssueLabel(resolved.issue, m)}
             </p>
@@ -763,12 +797,10 @@ function ThreadTelemetryFloatingPillWhenLimitsPresent(
   const provider = (props.providers ?? []).find(
     ({ instanceId }) => instanceId === (props.providerInstanceId ?? null),
   );
-  const quotas =
-    provider?.quotaMode === "off" ||
-    provider?.quotaMode === "local_estimate" ||
-    provider?.driver === "antigravity"
-      ? []
-      : resolveThreadHttpQuotas(props.providerInstanceId ?? null, props.sources ?? []);
+  const quotas = resolveThreadHttpQuotas(
+    provider ?? props.providerInstanceId ?? null,
+    props.sources ?? [],
+  );
   if (!resolved && quotas.length === 0) {
     return null;
   }

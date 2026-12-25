@@ -241,4 +241,63 @@ describe("resolveThreadHttpQuotas", () => {
     ).toEqual(["Work plan"]);
     expect(resolveThreadHttpQuotas(null, [source])).toEqual([]);
   });
+
+  it("ignores quotaMode for relays, excludes Antigravity, and includes balance metadata", () => {
+    const balanceWindow = {
+      id: "balance",
+      kind: "other",
+      label: "Balance",
+      usedPercent: 25,
+    } as const;
+    const unlimitedWindow = {
+      id: "balance",
+      kind: "other",
+      label: "Balance",
+      usedPercent: 0,
+    } as const;
+    const source: UsageLimitSourceSnapshot = {
+      id: UsageLimitSourceId.make("relay"),
+      kind: "http",
+      label: "Relay",
+      checkedAt,
+      accounts: [],
+      quotaAccounts: [
+        {
+          id: "paid",
+          label: "Paid relay",
+          providerInstanceId: instanceId,
+          remainingBalanceUsd: 75,
+          totalBalanceUsd: 100,
+          windows: [balanceWindow],
+        },
+        {
+          id: "unlimited",
+          label: "Unlimited relay",
+          providerInstanceId: instanceId,
+          windows: [unlimitedWindow],
+        },
+      ],
+    };
+    const offClaude: ServerProvider = { ...claudeInstance(unsupported), quotaMode: "off" };
+    expect(resolveThreadHttpQuotas(offClaude, [source])).toEqual([
+      {
+        key: JSON.stringify(["relay", "paid", "balance"]),
+        accountLabel: "Paid relay",
+        window: balanceWindow,
+        remainingBalanceUsd: 75,
+        totalBalanceUsd: 100,
+      },
+      {
+        key: JSON.stringify(["relay", "unlimited", "balance"]),
+        accountLabel: "Unlimited relay",
+        window: unlimitedWindow,
+        unlimited: true,
+      },
+    ]);
+    const agy: ServerProvider = {
+      ...offClaude,
+      driver: ProviderDriverKind.make("antigravity"),
+    };
+    expect(resolveThreadHttpQuotas(agy, [source])).toEqual([]);
+  });
 });

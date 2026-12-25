@@ -150,6 +150,31 @@ const AUTO_SETTLE_SETTING_KEYS: ReadonlySet<string> = new Set([
   "snoozeLimitedThreads",
 ]);
 
+function mergeServerSettingsPatches(
+  base: ServerSettingsPatch,
+  next: ServerSettingsPatch,
+): ServerSettingsPatch {
+  if (!base.modelOrchestration || !next.modelOrchestration) {
+    return { ...base, ...next };
+  }
+  const roleBindingPatches =
+    base.modelOrchestration.roleBindingPatches || next.modelOrchestration.roleBindingPatches
+      ? {
+          ...base.modelOrchestration.roleBindingPatches,
+          ...next.modelOrchestration.roleBindingPatches,
+        }
+      : undefined;
+  return {
+    ...base,
+    ...next,
+    modelOrchestration: {
+      ...base.modelOrchestration,
+      ...next.modelOrchestration,
+      ...(roleBindingPatches !== undefined ? { roleBindingPatches } : {}),
+    },
+  };
+}
+
 function planServerSettingsWrites(
   targets: readonly ScopedMobileSettingsTarget[],
   projectSelected: boolean,
@@ -226,7 +251,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       const queued = queuedPatch.current;
       queuedPatch.current = {
         key: targetsKey,
-        patch: queued?.key === targetsKey ? { ...queued.patch, ...patch } : patch,
+        patch: queued?.key === targetsKey ? mergeServerSettingsPatches(queued.patch, patch) : patch,
       };
       return;
     }
@@ -250,7 +275,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       queuedPatch.current = null;
       // These targets may not show this write yet, so send it again with the
       // queued patch; project overrides are replaced whole.
-      if (queued?.key === targetsKey) write({ ...patch, ...queued.patch });
+      if (queued?.key === targetsKey) write(mergeServerSettingsPatches(patch, queued.patch));
     });
   };
   const clearProjectOverrides = () => {
@@ -505,6 +530,116 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                                       destructive: true,
                                       onConfirm: () =>
                                         write({ modelOrchestration: { auditReviewers: [] } }),
+                                    });
+                                  }}
+                                />
+                              </View>
+                            );
+                          })()}
+                          {(() => {
+                            const primaryFallbacks =
+                              reference?.settings.modelOrchestration.primaryOrchestratorFallbacks ??
+                              [];
+                            const primaryFallbacksUniform =
+                              reference !== null &&
+                              displayTargets.every(
+                                (entry) =>
+                                  JSON.stringify(
+                                    entry.settings.modelOrchestration
+                                      .primaryOrchestratorFallbacks ?? [],
+                                  ) === JSON.stringify(primaryFallbacks),
+                              );
+                            const summaryValue = !primaryFallbacksUniform
+                              ? gt("Mixed")
+                              : primaryFallbacks.length === 0
+                                ? gt("None")
+                                : primaryFallbacks.map((entry) => entry.model).join(", ");
+                            return (
+                              <View className="border-t border-border-subtle">
+                                <SettingsRow
+                                  icon="arrow.uturn.forward"
+                                  label={gt("Primary fallback models")}
+                                  value={summaryValue}
+                                  valuePosition="below"
+                                  disabled={
+                                    disabledFor("modelOrchestration") ||
+                                    !primaryFallbacksUniform ||
+                                    primaryFallbacks.length === 0
+                                  }
+                                  onPress={() => {
+                                    Dialog.confirm({
+                                      title: gt("Reset primary fallback models?"),
+                                      message: gt(
+                                        "Clears backup models configured for the primary orchestrator.",
+                                      ),
+                                      confirmText: gt("Reset"),
+                                      destructive: true,
+                                      onConfirm: () =>
+                                        write({
+                                          modelOrchestration: {
+                                            primaryOrchestratorFallbacks: [],
+                                          },
+                                        }),
+                                    });
+                                  }}
+                                />
+                              </View>
+                            );
+                          })()}
+                          {(() => {
+                            const roleBindings =
+                              reference?.settings.modelOrchestration.roleBindings ?? {};
+                            const roleBindingsUniform =
+                              reference !== null &&
+                              displayTargets.every(
+                                (entry) =>
+                                  JSON.stringify(entry.settings.modelOrchestration.roleBindings) ===
+                                  JSON.stringify(roleBindings),
+                              );
+                            const rolesWithFallbacks = Object.entries(roleBindings).filter(
+                              ([, binding]) => (binding.fallbacks?.length ?? 0) > 0,
+                            );
+                            const summaryValue = !roleBindingsUniform
+                              ? gt("Mixed")
+                              : rolesWithFallbacks.length === 0
+                                ? gt("None")
+                                : rolesWithFallbacks
+                                    .map(
+                                      ([role, binding]) =>
+                                        `${role}: ${(binding.fallbacks ?? []).map((entry) => entry.model).join(", ")}`,
+                                    )
+                                    .join(" · ");
+                            return (
+                              <View className="border-t border-border-subtle">
+                                <SettingsRow
+                                  icon="list.number"
+                                  label={gt("Specialist fallback models")}
+                                  value={summaryValue}
+                                  valuePosition="below"
+                                  disabled={
+                                    disabledFor("modelOrchestration") ||
+                                    !roleBindingsUniform ||
+                                    rolesWithFallbacks.length === 0
+                                  }
+                                  onPress={() => {
+                                    Dialog.confirm({
+                                      title: gt("Reset specialist fallback models?"),
+                                      message: gt(
+                                        "Clears backup models configured for specialist roles while keeping their primary models.",
+                                      ),
+                                      confirmText: gt("Reset"),
+                                      destructive: true,
+                                      onConfirm: () =>
+                                        write({
+                                          modelOrchestration: {
+                                            roleBindingPatches: Object.fromEntries(
+                                              rolesWithFallbacks.map(([role, binding]) => [
+                                                role,
+                                                { primary: binding.primary },
+                                              ]),
+                                            ),
+                                          },
+                                        }),
                                     });
                                   }}
                                 />

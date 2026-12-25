@@ -4,6 +4,7 @@ import {
   type ServerProvider,
   type ServerProviderUsageEstimate,
   type ServerProviderUsageLimits,
+  type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import {
@@ -17,7 +18,11 @@ import {
   resolveInstanceQuotaSource,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
-import { limitsNotice, localUsageEstimate } from "@t3tools/shared/usageLimitsCopy";
+import {
+  isUnlimitedHttpBalanceWindow,
+  limitsNotice,
+  localUsageEstimate,
+} from "@t3tools/shared/usageLimitsCopy";
 
 export type ThreadDetailsLimits =
   | {
@@ -70,11 +75,27 @@ export function resolveThreadDetailsLimits(
   return own ? { kind: "instance", limits: own } : null;
 }
 
+export interface ThreadHttpQuota {
+  readonly key: string;
+  readonly accountLabel: string;
+  readonly window: ServerProviderUsageWindow;
+  readonly remainingBalanceUsd?: number;
+  readonly totalBalanceUsd?: number;
+  readonly unlimited?: boolean;
+}
+
 export function resolveThreadHttpQuotas(
-  providerInstanceId: ProviderInstanceId | null,
+  providerOrInstanceId: ServerProvider | ProviderInstanceId | null,
   sources: UsageLimitSourceSnapshots,
-) {
-  if (providerInstanceId === null) return [];
+): ReadonlyArray<ThreadHttpQuota> {
+  if (providerOrInstanceId === null) return [];
+  if (typeof providerOrInstanceId !== "string" && providerOrInstanceId.driver === "antigravity") {
+    return [];
+  }
+  const providerInstanceId =
+    typeof providerOrInstanceId === "string"
+      ? providerOrInstanceId
+      : providerOrInstanceId.instanceId;
   return sources.flatMap((source) =>
     source.kind === "http"
       ? (source.quotaAccounts ?? []).flatMap((account) =>
@@ -83,6 +104,13 @@ export function resolveThreadHttpQuotas(
                 key: JSON.stringify([source.id, account.id, window.id]),
                 accountLabel: account.label,
                 window,
+                ...(account.remainingBalanceUsd !== undefined
+                  ? { remainingBalanceUsd: account.remainingBalanceUsd }
+                  : {}),
+                ...(account.totalBalanceUsd !== undefined
+                  ? { totalBalanceUsd: account.totalBalanceUsd }
+                  : {}),
+                ...(isUnlimitedHttpBalanceWindow(account, window) ? { unlimited: true } : {}),
               }))
             : [],
         )

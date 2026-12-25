@@ -34,7 +34,8 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 - **Quota mode** is set per provider instance in **Settings → Providers**, independently of history access. The available modes depend on the provider.
 - **In chat**: Run `/usage-limits` in the composer to view limits or a local estimate without running the agent, or enable **Settings → Appearance → Thread details → Usage limits** (web/desktop).
-- **Reset credits**: Click an account segment/row to inspect plan details and redeem banked Codex/Claude reset credits via **Use reset** (Claude resets unavailable on macOS Keychain logins).
+- **Reset credits**: Click an account segment/row to inspect plan details and redeem banked Codex/Claude reset credits via **Use reset** (Claude resets unavailable on macOS Keychain logins). You can also enable **Auto-redeem reset credits** on provider-reported subscription accounts in **Settings → Providers**, or on Codex-enabled CLIProxyAPI hubs in **Settings → Providers → Usage providers**.
+- **Billing kind and routing priority**: For Codex, Claude, and Antigravity instances, **Settings → Providers** lets you classify each account as **Subscription** or **Balance relay** (automatic by default for Antigravity API-key and Agent Platform auth) and set a **Routing priority** (`-100` to `100`) as a tie-breaker within the same quota tier.
 - **Provider notes**:
   - **OpenCode**: OpenCode 2 servers with usage reporting show Go allowances and Console budgets for the connected workspace. Local servers can also report Go usage from a Go API key (`OPENCODE_API_KEY`).
   - **Cursor**: Reports monthly Auto + API quotas via `CURSOR_AUTH_TOKEN` or default-endpoint sign-in/`CURSOR_API_KEY`.
@@ -84,3 +85,5 @@ Open **Settings → Providers → Usage providers → Add HTTP source** with a G
 ```
 
 `kind` is `session`, `weekly`, `monthly`, or `other`. Setting `providerInstanceId` binds the quota windows to that instance's thread details card.
+
+For OpenAI-compatible balance relays, pick **OpenAI-compatible billing** when adding an HTTP quota source, enter the relay base URL (without query strings or `#` fragments) and API key, and optionally choose a **Target provider instance** and **Low balance threshold (USD)**. Remaining balances appear on **Usage → Limits** and in the web/desktop thread details card and telemetry HUD.

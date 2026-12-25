@@ -19,3 +19,4 @@ zxcz Code supports running parallel agents—either spawned natively by a provid
 - **Permissions**: A delegated subagent can never exceed its parent thread's [permission mode](./permission-modes.md).
 - **PR watching**: Subagents cannot watch pull requests—the parent thread watches PRs instead.
 - **Linked machines**: Delegating to a linked machine runs a regular thread on that host and wakes the parent when done; you can watch it live (read-only) without pairing directly ([Read a linked machine's threads](./remote-access.md#read-a-linked-machines-threads)).
+- **Model orchestration and fallbacks**: In **Settings → Threads → Model orchestration**, you can configure up to three ordered **Fallback models** after the primary orchestrator (when set to a specific model) and after each bound specialist role. Review specialists stay isolated from general and primary fallbacks so code audits are not silently downgraded.

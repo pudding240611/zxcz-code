@@ -492,6 +492,95 @@ describe("AutoResetCreditService deduplication, warning handling, and backoff", 
       }),
   );
 
+  it.effect("skips balance_relay instances even when autoRedeemResetCredits is enabled", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("relay-codex");
+      const provider = {
+        instanceId,
+        driver: codexDriver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready" as const,
+        auth: { status: "authenticated" as const, email: "relay@example.com" },
+        checkedAt: iso(0),
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: iso(0),
+          windows: [
+            {
+              id: "secondary",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 98,
+              resetsAt: iso(24),
+            },
+          ],
+          resetCredits: { availableCount: 1, nextCreditId: "card-relay" },
+        },
+      };
+      const settings = {
+        providerInstances: {
+          [instanceId]: {
+            driver: codexDriver,
+            enabled: true,
+            billingKind: "balance_relay" as const,
+            autoRedeemResetCredits: true,
+          },
+        },
+        usageLimitSources: {},
+      } as never;
+
+      const nativeCalls = yield* Ref.make(0);
+      const refreshCalls = yield* Ref.make(0);
+      const layer = AutoResetCreditService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([provider]),
+              refreshUsageLimits: () => Ref.update(refreshCalls, (n) => n + 1),
+            }),
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () =>
+                Effect.succeed({
+                  instanceId,
+                  enabled: true,
+                  consumeResetCredit: () =>
+                    Ref.update(nativeCalls, (n) => n + 1).pipe(Effect.as("reset" as const)),
+                } as never),
+            }),
+            Layer.mock(UsageLimitSources.UsageLimitSources)({
+              current: Effect.succeed([]),
+            }),
+            Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+              clearCooldown: () => Effect.void,
+            }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed(settings),
+            }),
+          ),
+        ),
+      );
+
+      const [redeemedCount, failureResult] =
+        yield* AutoResetCreditService.AutoResetCreditService.pipe(
+          Effect.flatMap((svc) =>
+            Effect.all([
+              svc.evaluateAll(),
+              svc.tryRedeemForFailure({ instanceId, failedAtMs: NOW - 1_000 }),
+            ]),
+          ),
+          Effect.provide(layer),
+        );
+      assert.equal(redeemedCount, 0);
+      assert.deepEqual(failureResult, { redeemed: false, quotaCleared: false });
+      assert.equal(yield* Ref.get(refreshCalls), 0);
+      assert.equal(yield* Ref.get(nativeCalls), 0);
+    }),
+  );
+
   it("applies nothingToReset 30m backoff with 5m floor and +10% usage early re-check", () => {
     const match: AutoResetCreditService.AutoResetEvaluationMatch = {
       trigger: "high_utilization",

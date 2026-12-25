@@ -1,4 +1,5 @@
 import {
+  resolveProviderBillingKind,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditInput,
   type ProviderConsumeResetCreditOutcome,
@@ -455,6 +456,7 @@ function collectAutoResetCandidates(input: {
       ? input.settings.providerInstances[provider.instanceId]
       : undefined;
     if (config?.autoRedeemResetCredits !== true) continue;
+    if (resolveProviderBillingKind(config, provider.driver) === "balance_relay") continue;
     if (provider.quotaMode === "linked_source") continue;
     if (!provider.usageLimits?.resetCredits) continue;
     const identity = candidateIdentity({
@@ -599,7 +601,12 @@ const make = Effect.gen(function* () {
               liveSettings.usageLimitSources[candidate.sourceId]?.autoRedeemResetCredits === true
             : candidate.instanceId !== undefined &&
               Object.hasOwn(liveSettings.providerInstances, candidate.instanceId) &&
-              liveSettings.providerInstances[candidate.instanceId]?.autoRedeemResetCredits === true;
+              liveSettings.providerInstances[candidate.instanceId]?.autoRedeemResetCredits ===
+                true &&
+              resolveProviderBillingKind(
+                liveSettings.providerInstances[candidate.instanceId],
+                candidate.driver,
+              ) !== "balance_relay";
         if (!stillOptedIn) {
           return { redeemed: false, quotaCleared: false };
         }
@@ -737,9 +744,13 @@ const make = Effect.gen(function* () {
     const failedProvider = beforeProviders.find((p) => p.instanceId === input.instanceId);
     if (!failedProvider) return { redeemed: false, quotaCleared: false };
     const linkedSourceId = failedProvider.linkedUsageSourceId;
-    const instanceOptedIn =
-      Object.hasOwn(settings.providerInstances, input.instanceId) &&
-      settings.providerInstances[input.instanceId]?.autoRedeemResetCredits === true;
+    const instanceConfig = Object.hasOwn(settings.providerInstances, input.instanceId)
+      ? settings.providerInstances[input.instanceId]
+      : undefined;
+    if (resolveProviderBillingKind(instanceConfig, failedProvider.driver) === "balance_relay") {
+      return { redeemed: false, quotaCleared: false };
+    }
+    const instanceOptedIn = instanceConfig?.autoRedeemResetCredits === true;
     const sourceOptedIn =
       linkedSourceId !== undefined &&
       Object.hasOwn(settings.usageLimitSources, linkedSourceId) &&

@@ -12,9 +12,13 @@ const state = vi.hoisted(() => ({
   enabled: false,
   autoAdaptEffort: true,
   primaryOrchestrator: null as { instanceId: ProviderInstanceId; model: string } | null,
+  primaryOrchestratorFallbacks: [] as Array<{ instanceId: ProviderInstanceId; model: string }>,
   roleBindings: {} as Record<
     string,
-    { primary: { instanceId: ProviderInstanceId; model: string } }
+    {
+      primary: { instanceId: ProviderInstanceId; model: string };
+      fallbacks?: Array<{ instanceId: ProviderInstanceId; model: string }>;
+    }
   >,
   mixed: false,
   updateSettings: vi.fn<(patch: ScopedSettingsPatch) => void>(),
@@ -50,6 +54,7 @@ vi.mock(import("./useScopedSettings"), async (original) => ({
       enabled: state.enabled,
       autoAdaptEffort: state.autoAdaptEffort,
       primaryOrchestrator: state.primaryOrchestrator,
+      primaryOrchestratorFallbacks: state.primaryOrchestratorFallbacks,
       roleBindings: state.roleBindings,
     },
   })) as never,
@@ -147,6 +152,27 @@ describe("ModelOrchestrationSettingsSection", () => {
     await page.getByRole("button", { name: "Reset Review specialist to inherit" }).click();
     expect(state.updateSettings).toHaveBeenCalledWith({
       modelOrchestration: { roleBindingPatches: { review: null } },
+    });
+  });
+
+  it("hides primary fallbacks when primary is default and clears them on primary reset", async () => {
+    state.enabled = true;
+    state.primaryOrchestrator = null;
+    state.primaryOrchestratorFallbacks = [];
+    state.roleBindings = {};
+    state.updateSettings.mockReset();
+
+    const { rerender } = await render(<ModelOrchestrationSettingsSection />);
+    await expect.element(page.getByText("Fallback models")).not.toBeInTheDocument();
+
+    state.primaryOrchestrator = { instanceId: codexId, model: "gpt-5.4" };
+    state.primaryOrchestratorFallbacks = [{ instanceId: codexId, model: "gpt-6-astra" }];
+    await rerender(<ModelOrchestrationSettingsSection />);
+
+    await expect.element(page.getByText("Fallback models")).toBeVisible();
+    await page.getByRole("button", { name: "Reset primary orchestrator model to default" }).click();
+    expect(state.updateSettings).toHaveBeenCalledWith({
+      modelOrchestration: { primaryOrchestrator: null, primaryOrchestratorFallbacks: [] },
     });
   });
 });

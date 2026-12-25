@@ -987,7 +987,7 @@ const NonNegativeFinite = Schema.Number.check(Schema.isFinite(), Schema.isGreate
 
 export const UsageLimitSourceConfig = Schema.Struct({
   kind: Schema.Literals(["cliproxy", "http"]),
-  httpProtocol: Schema.optionalKey(HttpQuotaProtocol),
+  httpProtocol: ForwardCompatibleOptional(HttpQuotaProtocol),
   targetInstanceId: Schema.optionalKey(ProviderInstanceId),
   lowBalanceThresholdUsd: Schema.optionalKey(NonNegativeFinite),
   label: Schema.optional(TrimmedNonEmptyString),

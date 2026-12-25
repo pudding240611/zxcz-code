@@ -513,7 +513,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/threads",
     scope: "environment",
     searchTerms: [
-      msg("orchestration specialist model routing design review research test general"),
+      msg(
+        "orchestration specialist model routing design review research test general fallback chain backup failover",
+      ),
     ],
   },
   {
@@ -1137,7 +1139,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       msg(
-        "usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove",
+        "usage sources CLIProxyAPI CLI proxy hub quota subscription limits management key add remove relay billing openai balance threshold priority auto redeem",
       ),
     ],
     providerSettingsOnly: true,
