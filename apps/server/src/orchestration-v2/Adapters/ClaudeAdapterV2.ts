@@ -7204,6 +7204,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         );
         // A gateway's relative reset counts from the result's arrival, not its replay.
         const bufferedResultArrivals = new WeakMap<SDKMessage, DateTime.Utc>();
+        const bufferedWakeSources = new WeakMap<SDKMessage, ClaudeLiveQueryContext["query"]>();
         const wakeBuffers = yield* Ref.make(
           new Map<
             string,
@@ -7926,9 +7927,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const releaseHeldTurnNotifications = Effect.fnUntraced(function* (
           nativeThreadId: string,
           answered?: SDKMessage,
+          skipTurnId?: OrchestrationV2ProviderTurn["id"],
         ) {
           const held = heldTurnNotificationsByNativeThread.get(nativeThreadId);
           if (held === undefined) return;
+          if (skipTurnId !== undefined && held.turn.providerTurnId === skipTurnId) return;
           // A task-notification result answers only the held notice of its run; one naming no run
           // (a Monitor event) answers only notices from a CLI that reports no run ids.
           const wake =
@@ -11088,10 +11091,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
           }
           const liveQuery = yield* Ref.get(queryContext);
+          // Agents and background tasks outlive a failed turn while the process that ran it stays open.
+          const processKeepsTasks =
+            input.status === "failed" &&
+            liveQuery !== null &&
+            !liveQuery.stopping &&
+            liveQuery.lastTurn === input.context;
+          // Agents do not outlive a stalled turn, whose process we are closing, or a replayed failure
+          // from a process that has since exited.
+          const resultSource = input.result && bufferedWakeSources.get(input.result);
+          const agentsContinue =
+            processKeepsTasks &&
+            requested.status === "failed" &&
+            (resultSource === undefined || resultSource === liveQuery.query);
           const runningChildThreadIds = new Set(
             [...(yield* Ref.get(sessionSubagentsByTaskId)).values()].flatMap((subagent) =>
               subagent.task.status === "running" &&
               (input.status === "completed" ||
+                agentsContinue ||
                 (liveQuery !== null && subagent.task.runId !== input.context.input.runId)) &&
               liveQuery?.subagentsFromEarlierProcesses.has(subagent) !== true
                 ? [subagent.childThreadId]
@@ -11251,6 +11268,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       }),
                   threadDisposition,
                   ...(promptDropped ? { promptDropped: true as const } : {}),
+                  ...(agentsContinue && runningChildThreadIds.size > 0
+                    ? { childTurnsContinue: true as const }
+                    : {}),
                 }
               : {
                   type: "turn.terminal",
@@ -11306,12 +11326,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const nativeThreadId =
                   input.context.input.providerThread.nativeThreadRef?.nativeId ?? null;
                 const liveQuery = yield* Ref.get(queryContext);
-                // Background tasks outlive a failed turn while the process that ran it stays open.
-                const processKeepsTasks =
-                  input.status === "failed" &&
-                  liveQuery !== null &&
-                  !liveQuery.stopping &&
-                  liveQuery.lastTurn === input.context;
                 if (nativeThreadId !== null) {
                   const held = heldTurnNotificationsByNativeThread.get(nativeThreadId);
                   if (held !== undefined && held.turn !== input.context) {
@@ -11417,7 +11431,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
           yield* clearUnansweredRequestWatch(input.context);
-          if (input.status === "completed") {
+          if (input.status === "completed" || agentsContinue) {
             settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
           } else {
             settledTurnByNativeThread.delete(input.context.nativeThreadId);
@@ -11628,8 +11642,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const bufferWakeMessage = Effect.fnUntraced(function* (wakeInput: {
           readonly nativeThreadId: string;
           readonly message: SDKMessage;
+          readonly source?: ClaudeLiveQueryContext["query"];
         }) {
           const message = wakeInput.message;
+          if (wakeInput.source !== undefined) {
+            bufferedWakeSources.set(message, wakeInput.source);
+          }
           // A notice whose wake ends in this lifecycle result gets no model turn of its own.
           if (isClaudeEmptyTaskNotificationSuccess(message)) {
             yield* releaseHeldTurnNotifications(wakeInput.nativeThreadId, message);
@@ -12390,6 +12408,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (context === null) {
               yield* bufferWakeMessage({
                 nativeThreadId: liveQuery.nativeThreadId,
+                source: liveQuery.query,
                 message,
               });
               return;
@@ -12468,7 +12487,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* applyWorkflowProgressWithoutTurn(message);
             // Buffer wake evidence before clearing the task from the roster.
             if (message.type === "system" && message.subtype === "task_notification") {
-              yield* bufferWakeMessage({ nativeThreadId: liveQuery.nativeThreadId, message });
+              yield* bufferWakeMessage({
+                nativeThreadId: liveQuery.nativeThreadId,
+                source: liveQuery.query,
+                message,
+              });
               yield* applyBackgroundTaskRosterMessage({
                 nativeThreadId: liveQuery.nativeThreadId,
                 message,
@@ -12511,7 +12534,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 message,
                 activeContext: null,
               });
-              yield* bufferWakeMessage({ nativeThreadId: liveQuery.nativeThreadId, message });
+              yield* bufferWakeMessage({
+                nativeThreadId: liveQuery.nativeThreadId,
+                source: liveQuery.query,
+                message,
+              });
             }
             return;
           }
@@ -12527,6 +12554,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
               ) {
                 heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              }
+              // A wake's tool call can start before this turn's prompt reaches Claude and return after.
+              // Its result joins the buffered call, or the wake's run would replay the call as failed.
+              const resultIds = new Set(
+                claudeToolResultBlocksFromUserMessage(message).map((block) => block.tool_use_id),
+              );
+              const buffered = (yield* Ref.get(wakeBuffers)).get(liveQuery.nativeThreadId);
+              if (
+                !bufferedWakeSources.has(message) &&
+                buffered?.messages.some((entry) =>
+                  claudeToolUseBlocksFromAssistantMessage(entry).some((toolUse) =>
+                    resultIds.has(toolUse.id),
+                  ),
+                )
+              ) {
+                yield* bufferWakeMessage({
+                  nativeThreadId: liveQuery.nativeThreadId,
+                  source: liveQuery.query,
+                  message,
+                });
+                return;
               }
             }
             const lifecycle = claudePromptLifecycle(message);
@@ -14286,6 +14334,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               for (const frame of [...held, message]) {
                 yield* bufferWakeMessage({
                   nativeThreadId: liveQuery.nativeThreadId,
+                  source: liveQuery.query,
                   message: frame,
                 });
               }
@@ -16126,12 +16175,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
                   return;
                 }
-                // Replay results last to avoid rebuffering later frames. An empty turn's result must not settle a newer running turn.
+                // Replay the settling result last to avoid rebuffering later frames. A completed turn's result must not settle a newer running turn.
                 const lastResultIndex = drained.findLastIndex((entry) => entry.type === "result");
                 const tailResult = drained[lastResultIndex];
-                const emptyTurnBeforeNextTurn =
+                const newerTurnRunning =
                   tailResult?.type === "result" &&
-                  tailResult.num_turns === 0 &&
                   !tailResult.is_error &&
                   terminalStatusFromResult(tailResult) === "completed" &&
                   drained
@@ -16143,8 +16191,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   (entry) =>
                     entry.type === "result" && !isClaudeEmptyTaskNotificationSuccess(entry),
                 );
-                const lastResult =
-                  drained[replayResultIndex === -1 ? lastResultIndex : replayResultIndex];
+                const settlingResult = newerTurnRunning
+                  ? undefined
+                  : drained[replayResultIndex === -1 ? lastResultIndex : replayResultIndex];
                 const opaqueReplayTombstones = taskIdSetForNativeThread(
                   yield* Ref.get(opaqueBackgroundTaskReplayTombstonesByNativeThread),
                   nativeThreadId,
@@ -16163,6 +16212,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }
                   if (entry.type !== "result") {
                     yield* handleSdkMessage({ query: querySession.query, message: entry });
+                  } else if (entry !== settlingResult) {
+                    // Its turn is part of this run: keep its usage and release the notice it answered.
+                    context.heldResult = entry;
+                    absorbHeldResult(context);
+                    yield* releaseHeldTurnNotifications(
+                      nativeThreadId,
+                      entry,
+                      context.providerTurnId,
+                    );
                   }
                   yield* Ref.update(wakeBuffers, (current) => {
                     const buffered = current.get(nativeThreadId);
@@ -16179,8 +16237,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     return next;
                   });
                 }
-                if (lastResult !== undefined && !emptyTurnBeforeNextTurn) {
-                  yield* handleSdkMessage({ query: querySession.query, message: lastResult });
+                if (settlingResult !== undefined) {
+                  yield* handleSdkMessage({ query: querySession.query, message: settlingResult });
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                   return;
                 }
