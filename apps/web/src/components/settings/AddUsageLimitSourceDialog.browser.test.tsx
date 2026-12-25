@@ -3,6 +3,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
+// The popup sits above the dialog's backdrop only with the app's styles.
+import "../../index.css";
 
 const updateSettings = vi.hoisted(() => vi.fn());
 
