@@ -1,6 +1,7 @@
 import {
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
+  resolveProviderBillingKind,
   type IsoDateTime,
   type ModelOrchestrationTaskRole,
   type ModelSelection,
@@ -8,7 +9,6 @@ import {
   type ProjectId,
   type ProviderBillingKind,
   type ProviderDriverKind,
-  type ProviderInstanceConfig,
   type ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -54,6 +54,7 @@ const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
 const COOLDOWN_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS] as const;
 const REMOTE_SUPPORTED_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort", "thought_level"] as const;
+const MAX_ORCHESTRATION_FALLBACKS = 3;
 const EFFORT_PREFERENCE: Readonly<Record<string, ReadonlyArray<string>>> = {
   ultrathink: ["ultrathink", "ultra", "max", "xhigh", "high", "medium", "low"],
   ultra: ["ultra", "ultrathink", "max", "xhigh", "high", "medium", "low"],
@@ -198,7 +199,7 @@ export function resolveOrchestrationModelChain(
     if (orchestration.primaryOrchestrator !== null) {
       raw.push(
         orchestration.primaryOrchestrator,
-        ...(orchestration.primaryOrchestratorFallbacks ?? []),
+        ...(orchestration.primaryOrchestratorFallbacks ?? []).slice(0, MAX_ORCHESTRATION_FALLBACKS),
       );
     }
   } else if (role === "review") {
@@ -206,7 +207,7 @@ export function resolveOrchestrationModelChain(
       ? orchestration.roleBindings.review
       : undefined;
     if (review !== undefined) {
-      raw.push(review.primary, ...(review.fallbacks ?? []));
+      raw.push(review.primary, ...(review.fallbacks ?? []).slice(0, MAX_ORCHESTRATION_FALLBACKS));
     } else {
       const general = Object.hasOwn(orchestration.roleBindings, "general")
         ? orchestration.roleBindings.general
@@ -221,13 +222,16 @@ export function resolveOrchestrationModelChain(
       ? orchestration.roleBindings[role]
       : undefined;
     if (binding !== undefined) {
-      raw.push(binding.primary, ...(binding.fallbacks ?? []));
+      raw.push(binding.primary, ...(binding.fallbacks ?? []).slice(0, MAX_ORCHESTRATION_FALLBACKS));
     } else {
       const general = Object.hasOwn(orchestration.roleBindings, "general")
         ? orchestration.roleBindings.general
         : undefined;
       if (general !== undefined) {
-        raw.push(general.primary, ...(general.fallbacks ?? []));
+        raw.push(
+          general.primary,
+          ...(general.fallbacks ?? []).slice(0, MAX_ORCHESTRATION_FALLBACKS),
+        );
       }
     }
   }
@@ -284,26 +288,7 @@ export function resolveDefaultLaunchModelChain(input: {
   };
 }
 
-export function resolveProviderBillingKind(
-  config: ProviderInstanceConfig | undefined,
-  driver: ProviderDriverKind,
-): ProviderBillingKind {
-  if (config?.billingKind === "subscription" || config?.billingKind === "balance_relay") {
-    return config.billingKind;
-  }
-  if (
-    driver === "antigravity" &&
-    config?.config !== null &&
-    typeof config?.config === "object" &&
-    !Array.isArray(config.config)
-  ) {
-    const authMethod = (config.config as { readonly authMethod?: unknown }).authMethod;
-    if (authMethod === "gemini-api-key" || authMethod === "agent-platform") {
-      return "balance_relay";
-    }
-  }
-  return "subscription";
-}
+export { resolveProviderBillingKind };
 
 export function isRelayBalanceExhaustedFailure(
   failure: Pick<OrchestrationV2ProviderFailure, "class" | "code" | "message">,

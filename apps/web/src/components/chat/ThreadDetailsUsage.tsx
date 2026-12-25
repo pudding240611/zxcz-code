@@ -15,6 +15,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import {
   formatDuration,
+  formatQuotaBalancePair,
   limitsNotice,
   providerReportedQuotaTitle,
   quotaLinkIssueLabel,
@@ -79,12 +80,7 @@ export function ThreadDetailsUsage({
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
   const provider = providers.find(({ instanceId }) => instanceId === providerInstanceId);
-  const quotas =
-    provider?.quotaMode === "off" ||
-    provider?.quotaMode === "local_estimate" ||
-    provider?.driver === "antigravity"
-      ? []
-      : resolveThreadHttpQuotas(providerInstanceId, sources);
+  const quotas = resolveThreadHttpQuotas(provider ?? providerInstanceId, sources);
   if (!resolved && quotas.length === 0) return null;
 
   return (
@@ -117,12 +113,22 @@ export function ThreadDetailsUsage({
               (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
                 <InstanceRows limits={resolved.limits} now={now} />
               )}
-          {quotas.map(({ key, accountLabel, window }) => (
-            <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
-          ))}
+          {quotas.map(
+            ({ key, accountLabel, window, remainingBalanceUsd, totalBalanceUsd, unlimited }) => (
+              <LimitRow
+                key={key}
+                window={window}
+                now={now}
+                accountLabel={accountLabel}
+                {...(remainingBalanceUsd !== undefined ? { remainingBalanceUsd } : {})}
+                {...(totalBalanceUsd !== undefined ? { totalBalanceUsd } : {})}
+                {...(unlimited ? { unlimited } : {})}
+              />
+            ),
+          )}
         </div>
       )}
-      {resolved?.kind === "linkIssue" ? (
+      {resolved?.kind === "linkIssue" && (quotas.length === 0 || resolved.issue !== "missing") ? (
         <p className="text-xs text-muted-foreground">{quotaLinkIssueLabel(resolved.issue, m)}</p>
       ) : null}
       {resolved?.kind === "pool" && resolved.incomplete ? (
@@ -230,31 +236,51 @@ function LimitRow({
   window,
   now,
   accountLabel,
+  remainingBalanceUsd,
+  totalBalanceUsd,
+  unlimited,
 }: {
   readonly window: ServerProviderUsageWindow;
   readonly now: number;
   readonly accountLabel?: string;
+  readonly remainingBalanceUsd?: number;
+  readonly totalBalanceUsd?: number;
+  readonly unlimited?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useLocale();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const left = remainingPercent(window);
   const pace = paceOf(window, now);
   const timeLeft = paceRemainingPercent(window, now);
   const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  const balanceText = unlimited
+    ? gt("Unlimited")
+    : formatQuotaBalancePair({ remainingBalanceUsd, totalBalanceUsd }, locale);
   return (
     <UsageRow
       label={window.label}
-      fill={left}
-      tone={limitTone(left)}
-      tick={timeLeft}
-      value={`${left}%`}
-      ariaValue={gt("{left}% left", { left })}
+      fill={unlimited ? 100 : left}
+      tone={unlimited ? null : limitTone(left)}
+      tick={unlimited ? null : timeLeft}
+      value={balanceText ?? `${left}%`}
+      ariaValue={
+        unlimited
+          ? gt("Unlimited")
+          : balanceText !== null
+            ? gt("{label}: {balance}", { label: window.label, balance: balanceText })
+            : gt("{left}% left", { left })
+      }
       opensUsage
       tooltip={
         <>
           <span className="text-foreground">
-            {gt("{label}: {left}% left", { label: window.label, left })}
+            {unlimited
+              ? gt("{label}: Unlimited", { label: window.label })
+              : balanceText !== null
+                ? gt("{label}: {balance}", { label: window.label, balance: balanceText })
+                : gt("{label}: {left}% left", { label: window.label, left })}
           </span>
           {accountLabel ? <span className="text-muted-foreground">{accountLabel}</span> : null}
           {pace && timeLeft !== null ? (

@@ -641,7 +641,7 @@ describe("QuotaRoutingService pure helpers", () => {
     });
     assert.equal(
       QuotaRoutingService.resolveProviderBillingKind(
-        { driver: agyDriver, config: { authMethod: "gemini-api-key" } },
+        { config: { authMethod: "gemini-api-key" } },
         agyDriver,
       ),
       "balance_relay",
@@ -997,6 +997,36 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         chain: [defaultSelection, primaryFb],
         exhaustedFallbackSelection: defaultSelection,
       },
+    );
+    const reviewPrimary = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-review" };
+    const extra1 = { instanceId: ProviderInstanceId.make("codex"), model: "extra-1" };
+    const extra2 = { instanceId: ProviderInstanceId.make("codex"), model: "extra-2" };
+    const extra3 = { instanceId: ProviderInstanceId.make("codex"), model: "extra-3" };
+    const extra4 = { instanceId: ProviderInstanceId.make("codex"), model: "extra-4" };
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: defaultSelection,
+          primaryOrchestratorFallbacks: [extra1, extra2, extra3, extra4],
+          roleBindings: {
+            review: { primary: reviewPrimary, fallbacks: [extra1, extra2, extra3, extra4] },
+          },
+        },
+        "primary",
+      ),
+      [defaultSelection, extra1, extra2, extra3],
+    );
+    assert.deepEqual(
+      QuotaRoutingService.resolveOrchestrationModelChain(
+        {
+          primaryOrchestrator: defaultSelection,
+          roleBindings: {
+            review: { primary: reviewPrimary, fallbacks: [extra1, extra2, extra3, extra4] },
+          },
+        },
+        "review",
+      ),
+      [reviewPrimary, extra1, extra2, extra3],
     );
   });
 

@@ -25,6 +25,8 @@ import {
   collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
+  formatQuotaBalancePair,
+  isUnlimitedHttpBalanceWindow,
   latestAntigravityQuotaCheck,
   linkedQuotaSourceLabels,
   linkedQuotaSourceTitle,
@@ -33,7 +35,7 @@ import {
   quotaWindowLabel,
   quotaLinkIssueLabel,
 } from "@t3tools/shared/usageLimitsCopy";
-import { msg, T, useGT, useMessages, Var } from "gt-react-native";
+import { msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
 import { Fragment, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useNowMinuteMs } from "../../lib/clock";
@@ -433,6 +435,7 @@ export function UsageLimitsSection({
   const pools = collectLimitPools(collectLimitAccounts(filtered), now);
   const quotaSources = collectHttpQuotaSources(filtered);
   const m = useMessages();
+  const locale = useLocale();
   const notices = collectLimitNotices(filtered, m);
   const externalLinks = collectExternalUsageLinks(filtered, m);
   const estimates = collectLocalUsageEstimates(filtered);
@@ -496,23 +499,36 @@ export function UsageLimitsSection({
       {quotaSources.map((source) => (
         <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
           <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
-          {source.quotaAccounts?.map((account) => (
-            <View key={account.id} className="gap-1">
-              <Text className="text-sm font-t3-medium text-foreground">{account.label}</Text>
-              {account.windows.map((window) => {
-                const reset = resetLabels(window, now, m);
-                return (
-                  <View key={window.id} className="flex-row justify-between gap-3">
-                    <Text className="shrink text-sm text-foreground-muted">{window.label}</Text>
-                    <Text className="text-sm text-foreground-muted">
-                      {gt("{remaining}% left", { remaining: remainingPercent(window) })}
-                      {reset ? ` · ${reset.compact}` : ""}
-                    </Text>
-                  </View>
-                );
-              })}
-            </View>
-          ))}
+          {source.quotaAccounts?.map((account) => {
+            const balance = formatQuotaBalancePair(account, locale);
+            return (
+              <View key={account.id} className="gap-1">
+                <View className="flex-row items-baseline justify-between gap-3">
+                  <Text className="shrink text-sm font-t3-medium text-foreground">
+                    {account.label}
+                  </Text>
+                  {balance !== null ? (
+                    <Text className="text-sm font-t3-medium text-foreground">{balance}</Text>
+                  ) : null}
+                </View>
+                {account.windows.map((window) => {
+                  const reset = resetLabels(window, now, m);
+                  const unlimited = isUnlimitedHttpBalanceWindow(account, window);
+                  return (
+                    <View key={window.id} className="flex-row justify-between gap-3">
+                      <Text className="shrink text-sm text-foreground-muted">{window.label}</Text>
+                      <Text className="text-sm text-foreground-muted">
+                        {unlimited
+                          ? gt("Unlimited")
+                          : gt("{remaining}% left", { remaining: remainingPercent(window) })}
+                        {reset ? ` · ${reset.compact}` : ""}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+            );
+          })}
         </View>
       ))}
       {pools.map((pool) => {

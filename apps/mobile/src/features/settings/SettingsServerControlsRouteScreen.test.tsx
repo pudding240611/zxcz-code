@@ -119,7 +119,23 @@ vi.mock("./components/SettingsSwitchRow", () => ({
     </button>
   ),
 }));
-vi.mock("./components/SettingsRow", () => ({ SettingsRow: () => null }));
+vi.mock("./components/SettingsRow", () => ({
+  SettingsRow: ({
+    label,
+    value,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    value?: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button disabled={disabled} onClick={onPress}>
+      {value !== undefined ? `${label}: ${value}` : label}
+    </button>
+  ),
+}));
 vi.mock("./components/BranchNamingSettings", () => ({
   BranchNamingSettings: (props: { onChange: (patch: ServerSettingsPatch) => void }) => {
     mocks.branchNaming.onChange = props.onChange;
@@ -256,5 +272,60 @@ describe("SettingsServerControlsRouteScreen", () => {
         },
       },
     });
+  });
+
+  it("deep-merges queued modelOrchestration patches", async () => {
+    const pending = Promise.withResolvers<AsyncResult.Success<void>>();
+    mocks.updateSettings.mockReturnValueOnce(pending.promise);
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+    const toggle = (label: string) =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+        (button) => button.textContent === label,
+      )!;
+
+    act(() => {
+      toggle("Role-based multi-model orchestration").click();
+      toggle("Self-learning quota and effort pacing").click();
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledOnce();
+    await act(async () => pending.resolve(AsyncResult.success(undefined)));
+
+    expect(mocks.updateSettings).toHaveBeenLastCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          modelOrchestration: { enabled: true, autoAdaptEffort: false },
+        },
+      },
+    });
+  });
+
+  it("guards mixed fallback resets across environments", () => {
+    const envA = environment("a", "A");
+    const envB = environment("b", "B");
+    envA.serverConfig.settings.modelOrchestration = {
+      ...envA.serverConfig.settings.modelOrchestration,
+      primaryOrchestratorFallbacks: [{ instanceId: "codex" as never, model: "gpt-5.4" }],
+      roleBindings: {
+        review: {
+          primary: { instanceId: "codex" as never, model: "gpt-5.4" },
+          fallbacks: [{ instanceId: "codex" as never, model: "gpt-6-astra" }],
+        },
+      },
+    };
+    mocks.targets = [envA, envB];
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")];
+    const primaryFallbackBtn = buttons.find((button) =>
+      button.textContent?.startsWith("Primary fallback models:"),
+    )!;
+    const specialistFallbackBtn = buttons.find((button) =>
+      button.textContent?.startsWith("Specialist fallback models:"),
+    )!;
+    expect(primaryFallbackBtn.textContent).toContain("Mixed");
+    expect(primaryFallbackBtn.disabled).toBe(true);
+    expect(specialistFallbackBtn.textContent).toContain("Mixed");
+    expect(specialistFallbackBtn.disabled).toBe(true);
   });
 });

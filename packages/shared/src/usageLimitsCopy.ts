@@ -1,4 +1,6 @@
 import type {
+  HttpQuotaAccount,
+  ProviderBillingKind,
   ProviderQuotaMode,
   ProviderConsumeResetCreditInput,
   ServerProvider,
@@ -11,6 +13,7 @@ import type {
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
+import { formatUsd } from "./usageFormat.ts";
 import {
   collectExternalUsageLinks as collectExternalUsageLinksWith,
   cursorUsageWindowDetails as cursorUsageWindowDetailsBase,
@@ -27,6 +30,43 @@ import {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+export function providerBillingKindLabel(
+  billingKind: ProviderBillingKind,
+  resolve: MFunctionType = mFallback,
+): string {
+  switch (billingKind) {
+    case "subscription":
+      return resolve(msg("Subscription"));
+    case "balance_relay":
+      return resolve(msg("Balance relay"));
+  }
+}
+
+/** @public */
+export function formatQuotaBalancePair(
+  account: Pick<typeof HttpQuotaAccount.Type, "remainingBalanceUsd" | "totalBalanceUsd">,
+  locale?: string,
+): string | null {
+  if (account.remainingBalanceUsd === undefined) return null;
+  const remaining = formatUsd(account.remainingBalanceUsd, locale);
+  return account.totalBalanceUsd !== undefined
+    ? `${remaining} / ${formatUsd(account.totalBalanceUsd, locale)}`
+    : remaining;
+}
+
+/** @public */
+export function isUnlimitedHttpBalanceWindow(
+  account: Pick<typeof HttpQuotaAccount.Type, "remainingBalanceUsd" | "totalBalanceUsd">,
+  window: Pick<ServerProviderUsageWindow, "id" | "usedPercent">,
+): boolean {
+  return (
+    account.remainingBalanceUsd === undefined &&
+    account.totalBalanceUsd === undefined &&
+    window.id === "balance" &&
+    window.usedPercent === 0
+  );
+}
 
 export function quotaModeLabel(
   mode: ProviderQuotaMode,

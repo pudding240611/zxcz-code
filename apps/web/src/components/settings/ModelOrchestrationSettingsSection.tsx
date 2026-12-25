@@ -41,6 +41,8 @@ interface RoleDescriptor {
   readonly description: string;
 }
 
+const MAX_FALLBACK_MODELS = 3;
+
 const ORCHESTRATION_ROLES: ReadonlyArray<RoleDescriptor> = [
   {
     role: "design",
@@ -55,7 +57,9 @@ const ORCHESTRATION_ROLES: ReadonlyArray<RoleDescriptor> = [
   {
     role: "review",
     title: msg("Review specialist"),
-    description: msg("Used for delegated code audits and review checks."),
+    description: msg(
+      "Used for delegated code audits and review checks. Never falls back to general or primary models.",
+    ),
   },
   {
     role: "research",
@@ -133,13 +137,72 @@ export function ModelOrchestrationSettingsSection() {
     primaryAnchor?.model,
   );
 
+  const sameModel = (a: ModelSelection, b: ModelSelection) =>
+    a.instanceId === b.instanceId && a.model === b.model;
+
   const setPrimaryOrchestrator = (next: ModelSelection | null, toastTitle: string) => {
     const reason = next ? modelDisabledReason(next.instanceId, next.model) : null;
     if (reason) {
       toastManager.add({ type: "error", title: toastTitle, description: reason });
       return;
     }
-    updateOrchestration({ primaryOrchestrator: next });
+    if (next === null) {
+      updateOrchestration({ primaryOrchestrator: null, primaryOrchestratorFallbacks: [] });
+      return;
+    }
+    const existingFallbacks = orchestration.primaryOrchestratorFallbacks ?? [];
+    const nextFallbacks = existingFallbacks.filter((entry) => !sameModel(entry, next));
+    updateOrchestration(
+      nextFallbacks.length === existingFallbacks.length
+        ? { primaryOrchestrator: next }
+        : { primaryOrchestrator: next, primaryOrchestratorFallbacks: nextFallbacks },
+    );
+  };
+
+  const primaryFallbacks = orchestration.primaryOrchestratorFallbacks ?? [];
+  const updatePrimaryFallbacks = (nextFallbacks: ReadonlyArray<ModelSelection>) => {
+    updateOrchestration({ primaryOrchestratorFallbacks: [...nextFallbacks] });
+  };
+
+  const validateFallbackModel = (candidate: ModelSelection): boolean => {
+    const reason = modelDisabledReason(candidate.instanceId, candidate.model);
+    if (!reason) return true;
+    toastManager.add({
+      type: "error",
+      title: gt("Fallback model not saved"),
+      description: reason,
+    });
+    return false;
+  };
+
+  const addPrimaryFallback = (instanceId: ModelSelection["instanceId"], model: string) => {
+    const primary = orchestration.primaryOrchestrator;
+    if (!primary || primaryFallbacks.length >= MAX_FALLBACK_MODELS) return;
+    const nextSelection = pickModelSelection(null, instanceId, model);
+    if (!validateFallbackModel(nextSelection)) return;
+    if (
+      sameModel(primary, nextSelection) ||
+      primaryFallbacks.some((entry) => sameModel(entry, nextSelection))
+    ) {
+      return;
+    }
+    updatePrimaryFallbacks([...primaryFallbacks, nextSelection]);
+  };
+
+  const replacePrimaryFallback = (index: number, next: ModelSelection) => {
+    const primary = orchestration.primaryOrchestrator;
+    if (!primary || !validateFallbackModel(next)) return;
+    if (
+      sameModel(primary, next) ||
+      primaryFallbacks.some((entry, idx) => idx !== index && sameModel(entry, next))
+    ) {
+      return;
+    }
+    updatePrimaryFallbacks(primaryFallbacks.map((entry, idx) => (idx === index ? next : entry)));
+  };
+
+  const removePrimaryFallback = (index: number) => {
+    updatePrimaryFallbacks(primaryFallbacks.filter((_, idx) => idx !== index));
   };
 
   const setRolePrimary = (role: ModelOrchestrationTaskRole, next: ModelSelection | null) => {
@@ -159,11 +222,73 @@ export function ModelOrchestrationSettingsSection() {
       return;
     }
     const existing = orchestration.roleBindings[role];
-    const binding: ModelOrchestrationRoleBinding = {
-      ...existing,
-      primary: next,
-    };
+    const nextFallbacks = (existing?.fallbacks ?? []).filter((entry) => !sameModel(entry, next));
+    const binding: ModelOrchestrationRoleBinding =
+      nextFallbacks.length > 0 ? { primary: next, fallbacks: nextFallbacks } : { primary: next };
     updateOrchestration({ roleBindingPatches: { [role]: binding } });
+  };
+
+  const updateRoleFallbacks = (
+    role: ModelOrchestrationTaskRole,
+    primary: ModelSelection,
+    nextFallbacks: ReadonlyArray<ModelSelection>,
+  ) => {
+    const binding: ModelOrchestrationRoleBinding =
+      nextFallbacks.length > 0 ? { primary, fallbacks: [...nextFallbacks] } : { primary };
+    updateOrchestration({ roleBindingPatches: { [role]: binding } });
+  };
+
+  const addRoleFallback = (
+    role: ModelOrchestrationTaskRole,
+    primary: ModelSelection,
+    fallbacks: ReadonlyArray<ModelSelection>,
+    instanceId: ModelSelection["instanceId"],
+    model: string,
+  ) => {
+    if (fallbacks.length >= MAX_FALLBACK_MODELS) return;
+    const nextSelection = pickModelSelection(null, instanceId, model);
+    if (!validateFallbackModel(nextSelection)) return;
+    if (
+      sameModel(primary, nextSelection) ||
+      fallbacks.some((entry) => sameModel(entry, nextSelection))
+    ) {
+      return;
+    }
+    updateRoleFallbacks(role, primary, [...fallbacks, nextSelection]);
+  };
+
+  const replaceRoleFallback = (
+    role: ModelOrchestrationTaskRole,
+    primary: ModelSelection,
+    fallbacks: ReadonlyArray<ModelSelection>,
+    index: number,
+    next: ModelSelection,
+  ) => {
+    if (!validateFallbackModel(next)) return;
+    if (
+      sameModel(primary, next) ||
+      fallbacks.some((entry, idx) => idx !== index && sameModel(entry, next))
+    ) {
+      return;
+    }
+    updateRoleFallbacks(
+      role,
+      primary,
+      fallbacks.map((entry, idx) => (idx === index ? next : entry)),
+    );
+  };
+
+  const removeRoleFallback = (
+    role: ModelOrchestrationTaskRole,
+    primary: ModelSelection,
+    fallbacks: ReadonlyArray<ModelSelection>,
+    index: number,
+  ) => {
+    updateRoleFallbacks(
+      role,
+      primary,
+      fallbacks.filter((_, idx) => idx !== index),
+    );
   };
 
   const auditReviewers = orchestration.auditReviewers ?? [];
@@ -337,8 +462,110 @@ export function ModelOrchestrationSettingsSection() {
             }
           />
 
+          {orchestration.primaryOrchestrator !== null && primaryAnchor ? (
+            <SettingsRow
+              serverScoped
+              settingKeys={["modelOrchestration"]}
+              id="model-orchestration-primary-fallbacks"
+              title={gt("Fallback models")}
+              description={gt(
+                "Tried in order when the primary model is unavailable or out of quota.",
+              )}
+              resetAction={
+                primaryFallbacks.length > 0 ? (
+                  <SettingResetButton
+                    ariaLabel={gt("Reset fallback models")}
+                    onClick={() => updatePrimaryFallbacks([])}
+                  />
+                ) : null
+              }
+              control={
+                <div className="flex min-w-0 flex-col items-end gap-2">
+                  {primaryFallbacks.map((fallback, index) => {
+                    const fallbackEntry = entries.find(
+                      (entry) => entry.instanceId === fallback.instanceId,
+                    );
+                    const fallbackModelOptions = getCustomModelOptionsByInstance(
+                      settings,
+                      providers,
+                      fallback.instanceId,
+                      fallback.model,
+                    );
+                    return (
+                      <div
+                        key={`${fallback.instanceId}:${fallback.model}`}
+                        className="flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+                      >
+                        <ProviderModelPicker
+                          environmentId={representative?.environmentId ?? null}
+                          activeInstanceId={fallback.instanceId}
+                          model={fallback.model}
+                          lockedProvider={null}
+                          instanceEntries={entries}
+                          modelOptionsByInstance={fallbackModelOptions}
+                          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                          triggerAriaLabel={gt("Primary fallback model {index}", {
+                            index: index + 1,
+                          })}
+                          getModelDisabledReason={modelDisabledReason}
+                          onInstanceModelChange={(instanceId, model) =>
+                            replacePrimaryFallback(
+                              index,
+                              pickModelSelection(fallback, instanceId, model),
+                            )
+                          }
+                        />
+                        {fallbackEntry ? (
+                          <TraitsPicker
+                            provider={fallbackEntry.driverKind}
+                            models={fallbackEntry.models}
+                            model={fallback.model}
+                            modelOptions={fallback.options ?? []}
+                            allowPromptInjectedEffort={false}
+                            triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                            onModelOptionsChange={(options) =>
+                              replacePrimaryFallback(
+                                index,
+                                createModelSelection(fallback.instanceId, fallback.model, options),
+                              )
+                            }
+                          />
+                        ) : null}
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={gt("Remove primary fallback model")}
+                          onClick={() => removePrimaryFallback(index)}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    );
+                  })}
+                  {primaryFallbacks.length < MAX_FALLBACK_MODELS ? (
+                    <ProviderModelPicker
+                      environmentId={representative?.environmentId ?? null}
+                      activeInstanceId={primaryAnchor.instanceId}
+                      model={primaryAnchor.model}
+                      lockedProvider={null}
+                      instanceEntries={entries}
+                      modelOptionsByInstance={primaryModelOptions}
+                      triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                      triggerAriaLabel={gt("Add primary fallback model")}
+                      triggerLabel={gt("Add fallback")}
+                      getModelDisabledReason={modelDisabledReason}
+                      onInstanceModelChange={addPrimaryFallback}
+                    />
+                  ) : null}
+                </div>
+              }
+            />
+          ) : null}
+
           {ORCHESTRATION_ROLES.map((descriptor) => {
             const bound = orchestration.roleBindings[descriptor.role]?.primary ?? null;
+            const roleFallbacks = orchestration.roleBindings[descriptor.role]?.fallbacks ?? [];
             const roleAnchor = bound ?? primaryAnchor;
             const roleEntry = roleAnchor
               ? entries.find((entry) => entry.instanceId === roleAnchor.instanceId)
@@ -368,46 +595,161 @@ export function ModelOrchestrationSettingsSection() {
                 }
                 control={
                   roleAnchor ? (
-                    <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-                      <ProviderModelPicker
-                        environmentId={representative?.environmentId ?? null}
-                        activeInstanceId={roleAnchor.instanceId}
-                        model={roleAnchor.model}
-                        lockedProvider={null}
-                        instanceEntries={entries}
-                        modelOptionsByInstance={roleModelOptions}
-                        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                        triggerAriaLabel={titleText}
-                        {...(bound === null
-                          ? { triggerLabel: gt("Inherit", { $context: "use the inherited value" }) }
-                          : {})}
-                        getModelDisabledReason={modelDisabledReason}
-                        onInstanceModelChange={(instanceId, model) =>
-                          setRolePrimary(
-                            descriptor.role,
-                            pickModelSelection(bound, instanceId, model),
-                          )
-                        }
-                      />
-                      {bound !== null && roleEntry ? (
-                        <TraitsPicker
-                          provider={roleEntry.driverKind}
-                          models={roleEntry.models}
+                    <div className="flex min-w-0 flex-col items-end gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+                        <ProviderModelPicker
+                          environmentId={representative?.environmentId ?? null}
+                          activeInstanceId={roleAnchor.instanceId}
                           model={roleAnchor.model}
-                          modelOptions={roleAnchor.options ?? []}
-                          allowPromptInjectedEffort={false}
+                          lockedProvider={null}
+                          instanceEntries={entries}
+                          modelOptionsByInstance={roleModelOptions}
                           triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                          onModelOptionsChange={(options) =>
+                          triggerAriaLabel={titleText}
+                          {...(bound === null
+                            ? {
+                                triggerLabel: gt("Inherit", {
+                                  $context: "use the inherited value",
+                                }),
+                              }
+                            : {})}
+                          getModelDisabledReason={modelDisabledReason}
+                          onInstanceModelChange={(instanceId, model) =>
                             setRolePrimary(
                               descriptor.role,
-                              createModelSelection(
-                                roleAnchor.instanceId,
-                                roleAnchor.model,
-                                options,
-                              ),
+                              pickModelSelection(bound, instanceId, model),
                             )
                           }
                         />
+                        {bound !== null && roleEntry ? (
+                          <TraitsPicker
+                            provider={roleEntry.driverKind}
+                            models={roleEntry.models}
+                            model={roleAnchor.model}
+                            modelOptions={roleAnchor.options ?? []}
+                            allowPromptInjectedEffort={false}
+                            triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                            onModelOptionsChange={(options) =>
+                              setRolePrimary(
+                                descriptor.role,
+                                createModelSelection(
+                                  roleAnchor.instanceId,
+                                  roleAnchor.model,
+                                  options,
+                                ),
+                              )
+                            }
+                          />
+                        ) : null}
+                      </div>
+                      {bound !== null ? (
+                        <div className="flex min-w-0 flex-col items-end gap-1.5">
+                          {roleFallbacks.map((fallback, index) => {
+                            const fallbackEntry = entries.find(
+                              (entry) => entry.instanceId === fallback.instanceId,
+                            );
+                            const fallbackModelOptions = getCustomModelOptionsByInstance(
+                              settings,
+                              providers,
+                              fallback.instanceId,
+                              fallback.model,
+                            );
+                            return (
+                              <div
+                                key={`${fallback.instanceId}:${fallback.model}`}
+                                className="flex min-w-0 flex-wrap items-center justify-end gap-1.5"
+                              >
+                                <span className="text-xs text-muted-foreground">
+                                  {gt("Fallback {index}", { index: index + 1 })}
+                                </span>
+                                <ProviderModelPicker
+                                  environmentId={representative?.environmentId ?? null}
+                                  activeInstanceId={fallback.instanceId}
+                                  model={fallback.model}
+                                  lockedProvider={null}
+                                  instanceEntries={entries}
+                                  modelOptionsByInstance={fallbackModelOptions}
+                                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                                  triggerAriaLabel={gt("Fallback model {index} for {role}", {
+                                    index: index + 1,
+                                    role: descriptor.role,
+                                  })}
+                                  getModelDisabledReason={modelDisabledReason}
+                                  onInstanceModelChange={(instanceId, model) =>
+                                    replaceRoleFallback(
+                                      descriptor.role,
+                                      bound,
+                                      roleFallbacks,
+                                      index,
+                                      pickModelSelection(fallback, instanceId, model),
+                                    )
+                                  }
+                                />
+                                {fallbackEntry ? (
+                                  <TraitsPicker
+                                    provider={fallbackEntry.driverKind}
+                                    models={fallbackEntry.models}
+                                    model={fallback.model}
+                                    modelOptions={fallback.options ?? []}
+                                    allowPromptInjectedEffort={false}
+                                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                                    onModelOptionsChange={(options) =>
+                                      replaceRoleFallback(
+                                        descriptor.role,
+                                        bound,
+                                        roleFallbacks,
+                                        index,
+                                        createModelSelection(
+                                          fallback.instanceId,
+                                          fallback.model,
+                                          options,
+                                        ),
+                                      )
+                                    }
+                                  />
+                                ) : null}
+                                <Button
+                                  type="button"
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  aria-label={gt("Remove fallback model for {role}", {
+                                    role: descriptor.role,
+                                  })}
+                                  onClick={() =>
+                                    removeRoleFallback(descriptor.role, bound, roleFallbacks, index)
+                                  }
+                                >
+                                  <XIcon className="size-3.5" />
+                                </Button>
+                              </div>
+                            );
+                          })}
+                          {roleFallbacks.length < MAX_FALLBACK_MODELS ? (
+                            <ProviderModelPicker
+                              environmentId={representative?.environmentId ?? null}
+                              activeInstanceId={bound.instanceId}
+                              model={bound.model}
+                              lockedProvider={null}
+                              instanceEntries={entries}
+                              modelOptionsByInstance={roleModelOptions}
+                              triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                              triggerAriaLabel={gt("Add fallback model for {role}", {
+                                role: descriptor.role,
+                              })}
+                              triggerLabel={gt("Add fallback")}
+                              getModelDisabledReason={modelDisabledReason}
+                              onInstanceModelChange={(instanceId, model) =>
+                                addRoleFallback(
+                                  descriptor.role,
+                                  bound,
+                                  roleFallbacks,
+                                  instanceId,
+                                  model,
+                                )
+                              }
+                            />
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   ) : (

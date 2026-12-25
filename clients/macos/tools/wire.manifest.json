@@ -199,7 +199,7 @@
       "name": "server.getConfig",
       "stream": false,
       "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "4b86a5a20af7bfce",
+      "resultHash": "79daf46529cc7428",
       "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },
@@ -240,7 +240,7 @@
       "stream": true,
       "paramsHash": "4da6e9a7c3389835",
       "resultHash": "98001f6127416f77",
-      "streamHash": "06b3c6e1f55f3870",
+      "streamHash": "03e0f4cded37a946",
       "errorsHash": "74234e98afe7498f"
     },
     {

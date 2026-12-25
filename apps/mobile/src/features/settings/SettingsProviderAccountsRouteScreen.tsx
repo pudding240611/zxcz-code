@@ -10,11 +10,14 @@ import {
 import {
   AuthProvidersManageScope,
   ProviderDriverKind,
+  ProviderRoutingPriority,
   isManagedDriverAllowed,
   providerQuotaModes,
   providerSupportsUsageHistory,
+  resolveProviderBillingKind,
   resolveProviderQuotaMode,
   type ProviderAuthResponse,
+  type ProviderBillingKind,
   type ServerProvider,
   type UsageLimitSourceId,
 } from "@t3tools/contracts";
@@ -22,6 +25,7 @@ import { quotaSourceChoices, resolveInstanceQuotaSource } from "@t3tools/shared/
 import {
   antigravityQuotaModeDescription,
   localUsageEstimate,
+  providerBillingKindLabel,
   quotaLinkIssueLabel,
   quotaModeLabel,
 } from "@t3tools/shared/usageLimitsCopy";
@@ -56,6 +60,13 @@ import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
+
+const CORE_ROUTABLE_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
+const ROUTING_PRIORITY_PRESETS: ReadonlyArray<{ readonly id: string; readonly value: number }> = [
+  { id: "priority:50", value: 50 },
+  { id: "priority:0", value: 0 },
+  { id: "priority:-50", value: -50 },
+];
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
@@ -143,7 +154,9 @@ function EnvironmentProviders({
       {providers
         .filter(
           ({ driver }) =>
-            providerSupportsUsageHistory(driver) || providerQuotaModes(driver).length > 1,
+            providerSupportsUsageHistory(driver) ||
+            providerQuotaModes(driver).length > 1 ||
+            CORE_ROUTABLE_DRIVERS.has(driver),
         )
         .map((provider) => (
           <ProviderUsageSettings
@@ -170,7 +183,12 @@ function ProviderUsageSettings({
   const { instanceId, driver } = provider;
   const instance = environment.serverConfig.settings.providerInstances[instanceId] ?? { driver };
   const modes = providerQuotaModes(driver);
+  const isCoreRoutableDriver = CORE_ROUTABLE_DRIVERS.has(driver);
+  const supportsAutoRedeem = driver === "codex" || driver === "claudeAgent";
   const mode = resolveProviderQuotaMode(driver, instance.quotaMode, provider.auth.endpoint);
+  const effectiveBillingKind = resolveProviderBillingKind(instance, driver);
+  const autoRedeemEligible =
+    supportsAutoRedeem && effectiveBillingKind !== "balance_relay" && mode === "provider_reported";
   const antigravity = driver === "antigravity";
   const estimate = mode === "local_estimate" ? localUsageEstimate(provider) : undefined;
   const reported =
@@ -226,6 +244,78 @@ function ProviderUsageSettings({
             title: allow ? gt("Deny usage history access") : gt("Allow usage history access"),
             attributes: { disabled: uneditable },
           },
+        ]
+      : []),
+    ...(isCoreRoutableDriver
+      ? [
+          {
+            id: "billing",
+            title: gt("Billing kind"),
+            subactions: [
+              {
+                id: "billing:auto",
+                title: gt("Automatic"),
+                state: instance.billingKind === undefined ? ("on" as const) : ("off" as const),
+                attributes: { disabled: uneditable },
+              },
+              ...(["subscription", "balance_relay"] as const).map((kind: ProviderBillingKind) => ({
+                id: `billing:${kind}`,
+                title: providerBillingKindLabel(kind, resolve),
+                state: instance.billingKind === kind ? ("on" as const) : ("off" as const),
+                attributes: { disabled: uneditable },
+              })),
+            ],
+          },
+          {
+            id: "priority",
+            title: gt("Routing priority"),
+            subactions: [
+              ...ROUTING_PRIORITY_PRESETS.map((preset) => ({
+                id: preset.id,
+                title: preset.value > 0 ? `+${preset.value}` : String(preset.value),
+                state:
+                  instance.routingPriority === preset.value ? ("on" as const) : ("off" as const),
+                attributes: { disabled: uneditable },
+              })),
+              {
+                id: "priority:auto",
+                title: gt("Default (0)"),
+                state: instance.routingPriority === undefined ? ("on" as const) : ("off" as const),
+                attributes: { disabled: uneditable },
+              },
+            ],
+          },
+        ]
+      : []),
+    ...(supportsAutoRedeem
+      ? [
+          {
+            id: "auto-redeem",
+            title:
+              autoRedeemEligible && instance.autoRedeemResetCredits === true
+                ? gt("Disable auto-redeem reset credits")
+                : gt("Enable auto-redeem reset credits"),
+            subtitle:
+              effectiveBillingKind === "balance_relay"
+                ? gt("Not used for balance-relay accounts.")
+                : mode === "linked_source"
+                  ? gt("Controlled by the linked CLIProxyAPI hub.")
+                  : mode === "off"
+                    ? gt(
+                        "Enable provider-reported quota to allow automatic reset-credit redemption.",
+                      )
+                    : undefined,
+            attributes: { disabled: uneditable || !autoRedeemEligible },
+          },
+          ...(instance.autoRedeemResetCredits !== undefined
+            ? [
+                {
+                  id: "auto-redeem:reset",
+                  title: gt("Reset auto-redeem to default"),
+                  attributes: { disabled: uneditable },
+                },
+              ]
+            : []),
         ]
       : []),
     ...(modes.length > 1
@@ -293,6 +383,79 @@ function ProviderUsageSettings({
       });
       setSaving(false);
       if (!linked.enabled && canRefresh && result._tag === "Success") void refreshSource(linkedId);
+      return;
+    }
+    if (
+      event === "billing:auto" ||
+      event === "billing:subscription" ||
+      event === "billing:balance_relay"
+    ) {
+      setSaving(true);
+      await mutate({
+        environmentId,
+        input: {
+          patch: {},
+          providerInstanceMutation: {
+            ...mutation,
+            billingKind:
+              event === "billing:auto"
+                ? null
+                : event === "billing:subscription"
+                  ? "subscription"
+                  : "balance_relay",
+          },
+        },
+      });
+      setSaving(false);
+      return;
+    }
+    const priorityPreset = ROUTING_PRIORITY_PRESETS.find((preset) => preset.id === event);
+    if (event === "priority:auto" || priorityPreset) {
+      setSaving(true);
+      await mutate({
+        environmentId,
+        input: {
+          patch: {},
+          providerInstanceMutation: {
+            ...mutation,
+            routingPriority:
+              event === "priority:auto"
+                ? null
+                : ProviderRoutingPriority.make(priorityPreset!.value),
+          },
+        },
+      });
+      setSaving(false);
+      return;
+    }
+    if (event === "auto-redeem" && autoRedeemEligible) {
+      setSaving(true);
+      await mutate({
+        environmentId,
+        input: {
+          patch: {},
+          providerInstanceMutation: {
+            ...mutation,
+            autoRedeemResetCredits: !(instance.autoRedeemResetCredits === true),
+          },
+        },
+      });
+      setSaving(false);
+      return;
+    }
+    if (event === "auto-redeem:reset") {
+      setSaving(true);
+      await mutate({
+        environmentId,
+        input: {
+          patch: {},
+          providerInstanceMutation: {
+            ...mutation,
+            autoRedeemResetCredits: null,
+          },
+        },
+      });
+      setSaving(false);
       return;
     }
     const choice = choices.find(({ id }) => event === `source:${id}`);

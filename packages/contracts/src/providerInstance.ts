@@ -85,6 +85,27 @@ export function resolveProviderQuotaMode(
     : "off";
 }
 
+export function resolveProviderBillingKind(
+  config: Pick<ProviderInstanceConfig, "billingKind" | "config"> | undefined,
+  driver: ProviderDriverKind,
+): ProviderBillingKind {
+  if (config?.billingKind === "subscription" || config?.billingKind === "balance_relay") {
+    return config.billingKind;
+  }
+  if (
+    driver === "antigravity" &&
+    config?.config !== null &&
+    typeof config?.config === "object" &&
+    !Array.isArray(config.config)
+  ) {
+    const authMethod = (config.config as { readonly authMethod?: unknown }).authMethod;
+    if (authMethod === "gemini-api-key" || authMethod === "agent-platform") {
+      return "balance_relay";
+    }
+  }
+  return "subscription";
+}
+
 export const ProviderInstanceEnvironmentVariableName = TrimmedNonEmptyString.check(
   Schema.isMaxLength(ENVIRONMENT_VARIABLE_NAME_MAX_CHARS),
   Schema.isPattern(ENVIRONMENT_VARIABLE_NAME_PATTERN),

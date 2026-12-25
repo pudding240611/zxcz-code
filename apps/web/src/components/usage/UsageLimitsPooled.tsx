@@ -17,7 +17,7 @@ import {
   remainingPercent,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
-import { T, Var, useGT, useMessages } from "gt-react";
+import { T, Var, useGT, useLocale, useMessages } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { AlertTriangleIcon, ExternalLinkIcon, TicketIcon } from "lucide-react";
 import {
@@ -60,7 +60,9 @@ import {
   collectLocalUsageEstimates,
   cursorUsageWindowDetails,
   formatDuration,
+  formatQuotaBalancePair,
   formatResetsIn,
+  isUnlimitedHttpBalanceWindow,
   latestAntigravityQuotaCheck,
   linkedQuotaSourceLabels,
   linkedQuotaSourceTitle,
@@ -773,6 +775,7 @@ export function UsageLimitsPooled({
   readonly now: number;
 }) {
   const gt = useGT();
+  const locale = useLocale();
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const [filter, setFilter] = useState("all");
@@ -863,26 +866,39 @@ export function UsageLimitsPooled({
       {quotaSources.map((source) => (
         <section key={source.key} className="space-y-3 rounded-xl border p-4">
           <h2 className="text-sm font-medium">{source.label}</h2>
-          {source.quotaAccounts?.map((account) => (
-            <div key={account.id} className="space-y-1">
-              <h3 className="text-sm font-medium">{account.label}</h3>
-              {account.windows.map((window) => {
-                const reset = formatResetsIn(window, now, m);
-                return (
-                  <div
-                    key={window.id}
-                    className="flex justify-between gap-3 text-sm text-muted-foreground"
-                  >
-                    <span>{window.label}</span>
-                    <span>
-                      {gt("{remaining}% left", { remaining: remainingPercent(window) })}
-                      {reset ? ` · ${reset}` : ""}
+          {source.quotaAccounts?.map((account) => {
+            const balance = formatQuotaBalancePair(account, locale);
+            return (
+              <div key={account.id} className="space-y-1">
+                <div className="flex items-baseline justify-between gap-3">
+                  <h3 className="text-sm font-medium">{account.label}</h3>
+                  {balance !== null ? (
+                    <span className="text-sm font-medium tabular-nums text-foreground">
+                      {balance}
                     </span>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
+                  ) : null}
+                </div>
+                {account.windows.map((window) => {
+                  const reset = formatResetsIn(window, now, m);
+                  const unlimited = isUnlimitedHttpBalanceWindow(account, window);
+                  return (
+                    <div
+                      key={window.id}
+                      className="flex justify-between gap-3 text-sm text-muted-foreground"
+                    >
+                      <span>{window.label}</span>
+                      <span>
+                        {unlimited
+                          ? gt("Unlimited")
+                          : gt("{remaining}% left", { remaining: remainingPercent(window) })}
+                        {reset ? ` · ${reset}` : ""}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
         </section>
       ))}
       {externalLinks.map((link) => (
