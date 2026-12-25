@@ -135,7 +135,7 @@
       "name": "orchestration.launchThread",
       "stream": false,
       "paramsHash": "a5962f575d8704f7",
-      "resultHash": "68ddffa9f3d8b540",
+      "resultHash": "8bbeec37cb954bc0",
       "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },
@@ -199,7 +199,7 @@
       "name": "server.getConfig",
       "stream": false,
       "paramsHash": "4f53cda18c2baa0c",
-      "resultHash": "d89efc8f585af796",
+      "resultHash": "d536b7c99475bd83",
       "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },
@@ -240,7 +240,7 @@
       "stream": true,
       "paramsHash": "4da6e9a7c3389835",
       "resultHash": "98001f6127416f77",
-      "streamHash": "c5617dd2d13a9166",
+      "streamHash": "a8293b42dcaf7361",
       "errorsHash": "74234e98afe7498f"
     },
     {
