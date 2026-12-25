@@ -282,6 +282,37 @@ describe("threadRepositorySections", () => {
     ).toEqual([{ repositoryPath: "/work/api", name: "api", cwd: "/wt/api" }]);
   });
 
+  it("merges discovered remote sub-repositories with tracked folders without duplicating paths", () => {
+    const folders = [{ path: "/remote/proj/api", name: "api", state: "git" as const }];
+    expect(
+      threadGitRepositories({
+        changed: [],
+        taskFolder: null,
+        folders,
+        remoteSubRepos: [{ path: "api" }, { path: "services/worker" }],
+        threadCwd: "/remote/proj/",
+      }),
+    ).toEqual([
+      { repositoryPath: "/remote/proj/api", name: "api", cwd: "/remote/proj/api" },
+      {
+        repositoryPath: "/remote/proj/services/worker",
+        name: "services/worker",
+        cwd: "/remote/proj/services/worker",
+        remoteSubRepo: true,
+      },
+    ]);
+    // Single-repo or empty sub-repos add no extra entries.
+    expect(
+      threadGitRepositories({
+        changed: [],
+        taskFolder: null,
+        folders: null,
+        remoteSubRepos: [],
+        threadCwd: "/remote/proj",
+      }),
+    ).toEqual([]);
+  });
+
   it("lists a task folder's worktrees, changed first, and never a shared checkout", () => {
     const taskFolder = {
       root: "/wt/task",

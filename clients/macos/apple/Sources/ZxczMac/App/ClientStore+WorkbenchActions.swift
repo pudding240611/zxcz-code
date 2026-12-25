@@ -871,6 +871,32 @@ extension ClientStore {
         }
     }
 
+    func fetchVcsStatusLocal(
+        cwd: String,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async -> VcsSubRepoDiscovery? {
+        do {
+            let status = try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+                try core.refreshVcsStatusLocal(environmentId: env, cwd: cwd)
+            }
+            return VcsSubRepoDiscovery(
+                isRootRepo: status.isRepo,
+                subRepos: status.subRepos.map {
+                    VcsSubRepoSummary(
+                        path: $0.path,
+                        branch: $0.branch,
+                        clean: $0.clean,
+                        dirtyCount: Int($0.dirtyCount)
+                    )
+                },
+                truncated: status.subReposTruncated
+            )
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - Server Environment TimeZone (matches Web `server.getConfig -> environment.timeZone`)
 
     func refreshServerTimeZone(environmentId: String) {

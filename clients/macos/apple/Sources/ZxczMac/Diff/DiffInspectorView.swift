@@ -289,15 +289,16 @@ struct InlineThreadChanges: View {
                     scope = .allTurns
                 }
             }
-            controller.setWorkspaceRoot(workspaceRoot)
+            controller.setRootWorkspace(workspaceRoot)
             loadCheckpointTurns()
+            refreshSubRepos()
             triggerRefresh()
             loadRefsIfNeeded()
         }
         .onDisappear {
             turnDiffTask?.cancel()
             turnDiffTask = nil
-            controller.invalidate()
+            controller.invalidateAll()
         }
         .onChange(of: scope) { _, _ in
             selectedFileID = nil
@@ -317,11 +318,12 @@ struct InlineThreadChanges: View {
             }
         }
         .onChange(of: workspaceRoot) { _, updatedRoot in
-            controller.setWorkspaceRoot(updatedRoot)
+            controller.setRootWorkspace(updatedRoot)
             selectedFileID = nil
             if updatedRoot == nil, scope.isLiveGit {
                 scope = .allTurns
             }
+            refreshSubRepos()
             triggerRefresh()
             loadRefsIfNeeded(force: true)
         }
@@ -341,7 +343,11 @@ struct InlineThreadChanges: View {
         HStack(spacing: 8) {
             scopeMenu
 
-            if let cwd = workspaceRoot {
+            if !controller.isRootRepo && !controller.subRepos.isEmpty {
+                subRepoMenu
+            }
+
+            if let cwd = controller.workspaceRoot, !controller.isViewingSubRepo {
                 branchMenu(cwd: cwd)
 
                 Button {
@@ -417,7 +423,10 @@ struct InlineThreadChanges: View {
             .buttonStyle(.plain)
             .help(showFileTree ? "Switch to flat file list" : "Switch to hierarchical file tree")
 
-            Button(action: triggerRefresh) {
+            Button(action: {
+                refreshSubRepos()
+                triggerRefresh()
+            }) {
                 Label("Refresh Changes", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
             }
             .buttonStyle(.borderless)
@@ -444,6 +453,7 @@ struct InlineThreadChanges: View {
                 } label: {
                     scopeMenuLabel("Branch Diff", active: scope == .branchRange)
                 }
+                .disabled(controller.isViewingSubRepo)
                 Divider()
             }
 
@@ -500,6 +510,52 @@ struct InlineThreadChanges: View {
         } else {
             Text(title)
         }
+    }
+
+    private var subRepoMenu: some View {
+        Menu {
+            ForEach(controller.subRepos) { repo in
+                Button {
+                    if controller.selectSubRepo(repo.path) {
+                        selectedFileID = nil
+                        if scope != .workingTree {
+                            scope = .workingTree
+                        } else {
+                            triggerRefresh()
+                        }
+                    }
+                } label: {
+                    let detail = repo.branch.map { "\(repo.path) (\($0))" } ?? repo.path
+                    if controller.selectedSubRepoPath == repo.path {
+                        Label(detail, systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: detail)
+                    }
+                }
+            }
+            if controller.subReposTruncated {
+                Divider()
+                Text("Additional repositories were omitted.")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "folder.badge.gearshape")
+                    .font(.system(size: 10))
+                Text(verbatim: controller.selectedSubRepoPath ?? controller.subRepos.first?.path ?? "Repo")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(theme.bgSubtle, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Select repository inside this multi-repository workspace")
     }
 
     private func branchMenu(cwd: String) -> some View {
@@ -785,7 +841,31 @@ struct InlineThreadChanges: View {
         }
     }
 
+    private func refreshSubRepos() {
+        let envId = store.activeProfile?.environmentId
+        let generation = store.connectionGeneration
+        controller.refreshSubRepos(
+            fetch: { rootCwd in
+                await store.fetchVcsStatusLocal(cwd: rootCwd, environmentId: envId, on: generation)
+            },
+            onEffectiveRootChanged: {
+                selectedFileID = nil
+                if controller.isViewingSubRepo {
+                    if scope != .workingTree {
+                        scope = .workingTree
+                    } else {
+                        triggerRefresh()
+                    }
+                } else {
+                    triggerRefresh()
+                    loadRefsIfNeeded(force: true)
+                }
+            }
+        )
+    }
+
     private func loadRefsIfNeeded(force: Bool = false) {
+        guard !controller.isViewingSubRepo else { return }
         let envId = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         controller.loadRefs(force: force) { cwd in

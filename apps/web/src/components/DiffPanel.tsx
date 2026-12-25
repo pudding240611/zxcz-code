@@ -347,12 +347,16 @@ export default function DiffPanel({
         : threadChangedRepositories(repositoryStructure.projection),
     taskFolder: taskFolderQuery.data?.taskFolder ?? null,
     folders: projectFoldersQuery.data?.folders ?? null,
+    remoteSubRepos: !threadFolderIsRepo ? (gitStatusQuery.data?.subRepos ?? null) : null,
     threadCwd: activeCwd ?? null,
   });
   const [gitRepositoryPath, setGitRepositoryPath] = useState<string | null>(null);
   const gitRepository =
     gitRepositories.find((repository) => repository.repositoryPath === gitRepositoryPath) ??
     (threadFolderIsRepo ? null : (gitRepositories[0] ?? null));
+  const isRemoteSubRepo = gitRepository?.remoteSubRepo === true;
+  const remoteSubReposTruncated =
+    !threadFolderIsRepo && gitStatusQuery.data?.subReposTruncated === true;
   const gitCwd = gitRepository?.cwd ?? activeCwd;
   const isGitRepo = threadFolderIsRepo || gitRepository !== null;
   const turnDiffSummaries = useThreadCheckpointSummaries(routeThreadRef);
@@ -369,20 +373,27 @@ export default function DiffPanel({
   // A plain folder holding tracked repositories has no branch or working tree of its own; every
   // way into the panel lands on its latest turn.
   const turnDiffsOnly = !isGitRepo && hasRepositoryChanges;
-  const diffSelection: DiffPanelSelection =
+  const baseDiffSelection: DiffPanelSelection =
     turnDiffsOnly &&
     latestTurn !== undefined &&
     storedDiffSelection.kind !== "turn" &&
     storedDiffSelection.kind !== "tool-call"
       ? { kind: "turn", turnId: latestTurn.runId, filePath: null, revealRequestId: 0 }
       : storedDiffSelection;
+  // Remote sub-repositories only support working-tree diffs; route any branch/commit selection to unstaged.
+  const diffSelection: DiffPanelSelection =
+    isRemoteSubRepo && (baseDiffSelection.kind === "branch" || baseDiffSelection.kind === "commit")
+      ? { kind: "unstaged" }
+      : baseDiffSelection;
   const rememberedBaseRef = useDiffPanelStore((state) =>
     selectThreadBranchBaseRef(state, panelThreadRef),
   );
   const toolCallSelection = diffSelection.kind === "tool-call" ? diffSelection : null;
   // Turn and git diffs name files from the repository root; a tool call's diff names them as
   // its provider recorded them, absolute or relative to the workspace.
-  const diffPathRepositoryRoot = toolCallSelection ? undefined : activeRepositoryRoot;
+  const diffPathRepositoryRoot = toolCallSelection
+    ? undefined
+    : (gitRepository?.cwd ?? activeRepositoryRoot);
   const isGitSelection =
     diffSelection.kind === "branch" ||
     diffSelection.kind === "unstaged" ||
@@ -489,7 +500,7 @@ export default function DiffPanel({
   const branchDiffPreview = useEnvironmentQuery(branchDiffPreviewAtom, messages);
   const branchDiffPreviewIsPending = useEnvironmentQueryRefresh(branchDiffPreviewAtom).isPending;
   const branchCommitsQuery = useEnvironmentQuery(
-    visible && isGitRepo && canReadFiles && activeThread && gitCwd
+    visible && isGitRepo && !isRemoteSubRepo && canReadFiles && activeThread && gitCwd
       ? reviewEnvironment.branchCommits({
           environmentId: activeThread.environmentId,
           input: {
@@ -673,7 +684,8 @@ export default function DiffPanel({
     }
     return currentLoadDiffFiles(fileDiff);
   });
-  const canSelectBranchBase = canReadFiles && canRefreshGitDiff && selectedGitScope === "branch";
+  const canSelectBranchBase =
+    canReadFiles && canRefreshGitDiff && !isRemoteSubRepo && selectedGitScope === "branch";
   const branchRefsCwd = branchDiffPreview.data?.cwd ?? gitCwd;
   const localBranchRefs = useEnvironmentQuery(
     canSelectBranchBase && activeThread && branchRefsCwd
@@ -952,6 +964,12 @@ export default function DiffPanel({
     const nextPath = value === THREAD_FOLDER ? null : value;
     if (nextPath === (gitRepository?.repositoryPath ?? null)) return;
     setGitRepositoryPath(nextPath);
+    const nextRepo = gitRepositories.find((repository) => repository.repositoryPath === nextPath);
+    if (nextRepo?.remoteSubRepo) {
+      selectBranchBaseRef(null);
+      selectGitScope("unstaged");
+      return;
+    }
     // A commit or base ref of the repository being left means nothing in the next one.
     if (selectedCommitSha === null && rememberedBaseRef === null) return;
     selectBranchBaseRef(null);
@@ -1039,7 +1057,7 @@ export default function DiffPanel({
             <DropdownMenuRadioGroup value={selectedScopeValue} onValueChange={selectScopeValue}>
               {turnDiffsOnly ? null : (
                 <>
-                  <DropdownMenuRadioItem value="branch" closeOnClick>
+                  <DropdownMenuRadioItem value="branch" closeOnClick disabled={isRemoteSubRepo}>
                     <span>
                       <T>Changes</T>
                     </span>
@@ -1090,6 +1108,10 @@ export default function DiffPanel({
             {turnDiffsOnly ? null : (
               <DropdownMenuSub
                 onOpenChange={(open) => {
+                  if (isRemoteSubRepo) {
+                    setOpenCommitMenu(null);
+                    return;
+                  }
                   setOpenCommitMenu(open ? (branchCommitsQuery.data ?? null) : null);
                   if (!open) return;
                   // The menu keeps the list it opened with; the refreshed one shows next time.
@@ -1100,91 +1122,103 @@ export default function DiffPanel({
                   <T>Commits</T>
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent className="max-h-80 max-w-96">
-                  <DropdownMenuRadioGroup
-                    value={selectedCommitValue}
-                    onValueChange={selectScopeValue}
-                  >
-                    {branchCommits?.commits.map((commit) => {
-                      const commitUrl = projectCommitUrl(commitLinkIdentity, commit.sha);
-                      return (
-                        <div
-                          key={commit.sha}
-                          className={cn(
-                            "flex items-center rounded-sm hover:bg-accent has-data-highlighted:bg-accent has-focus-visible:bg-accent [&_[data-checked]]:bg-transparent [&_[data-highlighted]]:bg-transparent",
-                            selectedCommitSha === commit.sha && "bg-foreground/[0.08]",
-                          )}
-                        >
-                          <SharedTooltipTrigger
-                            render={
-                              <DropdownMenuRadioItem
-                                className="min-w-0 flex-1"
-                                value={`commit:${commit.sha}`}
-                                closeOnClick
-                              />
-                            }
-                            label={commit.subject}
-                            side="right"
-                            className="max-w-80"
-                          >
-                            <span className="flex items-center gap-3">
-                              <span className="min-w-0 flex-1 truncate">{commit.subject}</span>
-                              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                                {formatRelativeTimeLabel(commit.committedAt, undefined, messages)}
-                              </span>
-                            </span>
-                          </SharedTooltipTrigger>
-                          {commitUrl ? (
-                            <DropdownMenuItem
-                              className="shrink-0"
-                              render={
-                                <a
-                                  href={commitUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={gt("Open commit {sha}", {
-                                    sha: commit.sha.slice(0, 7),
-                                  })}
-                                />
-                              }
-                              onClick={(event) => openCommitUrl(event, commitUrl)}
+                  {isRemoteSubRepo ? (
+                    <DropdownMenuItem disabled>
+                      <T>Only uncommitted changes are supported for remote sub-repositories.</T>
+                    </DropdownMenuItem>
+                  ) : (
+                    <>
+                      <DropdownMenuRadioGroup
+                        value={selectedCommitValue}
+                        onValueChange={selectScopeValue}
+                      >
+                        {branchCommits?.commits.map((commit) => {
+                          const commitUrl = projectCommitUrl(commitLinkIdentity, commit.sha);
+                          return (
+                            <div
+                              key={commit.sha}
+                              className={cn(
+                                "flex items-center rounded-sm hover:bg-accent has-data-highlighted:bg-accent has-focus-visible:bg-accent [&_[data-checked]]:bg-transparent [&_[data-highlighted]]:bg-transparent",
+                                selectedCommitSha === commit.sha && "bg-foreground/[0.08]",
+                              )}
                             >
-                              <span className="font-mono text-xs text-muted-foreground underline underline-offset-4">
-                                {commit.sha.slice(0, 7)}
-                              </span>
-                            </DropdownMenuItem>
-                          ) : (
-                            <span className="shrink-0 px-2 font-mono text-xs text-muted-foreground">
-                              {commit.sha.slice(0, 7)}
-                            </span>
+                              <SharedTooltipTrigger
+                                render={
+                                  <DropdownMenuRadioItem
+                                    className="min-w-0 flex-1"
+                                    value={`commit:${commit.sha}`}
+                                    closeOnClick
+                                  />
+                                }
+                                label={commit.subject}
+                                side="right"
+                                className="max-w-80"
+                              >
+                                <span className="flex items-center gap-3">
+                                  <span className="min-w-0 flex-1 truncate">{commit.subject}</span>
+                                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                                    {formatRelativeTimeLabel(
+                                      commit.committedAt,
+                                      undefined,
+                                      messages,
+                                    )}
+                                  </span>
+                                </span>
+                              </SharedTooltipTrigger>
+                              {commitUrl ? (
+                                <DropdownMenuItem
+                                  className="shrink-0"
+                                  render={
+                                    <a
+                                      href={commitUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={gt("Open commit {sha}", {
+                                        sha: commit.sha.slice(0, 7),
+                                      })}
+                                    />
+                                  }
+                                  onClick={(event) => openCommitUrl(event, commitUrl)}
+                                >
+                                  <span className="font-mono text-xs text-muted-foreground underline underline-offset-4">
+                                    {commit.sha.slice(0, 7)}
+                                  </span>
+                                </DropdownMenuItem>
+                              ) : (
+                                <span className="shrink-0 px-2 font-mono text-xs text-muted-foreground">
+                                  {commit.sha.slice(0, 7)}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </DropdownMenuRadioGroup>
+                      {branchCommitsQuery.error ? (
+                        <DropdownMenuItem disabled>{branchCommitsQuery.error}</DropdownMenuItem>
+                      ) : !canReadFiles ? (
+                        <DropdownMenuItem disabled>
+                          {fileAccess.isPending
+                            ? gt("Checking file access...")
+                            : (fileAccess.error ?? gt("This connection cannot read local diffs."))}
+                        </DropdownMenuItem>
+                      ) : branchCommits === null ? (
+                        <DropdownMenuItem disabled>
+                          <T>Loading commits...</T>
+                        </DropdownMenuItem>
+                      ) : branchCommits.commits.length === 0 ? (
+                        <DropdownMenuItem disabled>
+                          <T>No commits on this branch.</T>
+                        </DropdownMenuItem>
+                      ) : branchCommits.truncated ? (
+                        <DropdownMenuItem disabled>
+                          {gt(
+                            "{count, plural, one {Showing latest {count} commits} other {Showing latest {count} commits}}",
+                            { count: branchCommits.commits.length },
                           )}
-                        </div>
-                      );
-                    })}
-                  </DropdownMenuRadioGroup>
-                  {branchCommitsQuery.error ? (
-                    <DropdownMenuItem disabled>{branchCommitsQuery.error}</DropdownMenuItem>
-                  ) : !canReadFiles ? (
-                    <DropdownMenuItem disabled>
-                      {fileAccess.isPending
-                        ? gt("Checking file access...")
-                        : (fileAccess.error ?? gt("This connection cannot read local diffs."))}
-                    </DropdownMenuItem>
-                  ) : branchCommits === null ? (
-                    <DropdownMenuItem disabled>
-                      <T>Loading commits...</T>
-                    </DropdownMenuItem>
-                  ) : branchCommits.commits.length === 0 ? (
-                    <DropdownMenuItem disabled>
-                      <T>No commits on this branch.</T>
-                    </DropdownMenuItem>
-                  ) : branchCommits.truncated ? (
-                    <DropdownMenuItem disabled>
-                      {gt(
-                        "{count, plural, one {Showing latest {count} commits} other {Showing latest {count} commits}}",
-                        { count: branchCommits.commits.length },
-                      )}
-                    </DropdownMenuItem>
-                  ) : null}
+                        </DropdownMenuItem>
+                      ) : null}
+                    </>
+                  )}
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
             )}
@@ -1222,6 +1256,11 @@ export default function DiffPanel({
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
+              {remoteSubReposTruncated ? (
+                <DropdownMenuItem disabled>
+                  <T>Additional repositories were omitted.</T>
+                </DropdownMenuItem>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         )}

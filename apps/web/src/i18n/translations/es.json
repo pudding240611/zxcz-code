@@ -2386,8 +2386,10 @@
     }
   ],
   "cb6401c0e520f909": "Commits",
+  "e9cfa4fb5acce159": "Only uncommitted changes are supported for remote sub-repositories.",
   "edde0b7e8a04b15b": "Cargando commits...",
   "847e680908469878": "No hay commits en esta rama.",
+  "97ab538a658303f4": "Additional repositories were omitted.",
   "fb8a1e48976d91c6": "Todos los repositorios",
   "b05ec52a0eda3bc3": "vs.",
   "9c21691ac8882b97": "Rama",

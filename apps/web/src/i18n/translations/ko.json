@@ -2386,8 +2386,10 @@
     }
   ],
   "cb6401c0e520f909": "커밋",
+  "e9cfa4fb5acce159": "Only uncommitted changes are supported for remote sub-repositories.",
   "edde0b7e8a04b15b": "커밋을 불러오는 중...",
   "847e680908469878": "이 브랜치에 커밋이 없습니다.",
+  "97ab538a658303f4": "Additional repositories were omitted.",
   "fb8a1e48976d91c6": "모든 저장소",
   "b05ec52a0eda3bc3": "vs",
   "9c21691ac8882b97": "브랜치",

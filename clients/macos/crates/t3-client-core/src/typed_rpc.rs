@@ -11,7 +11,8 @@ use t3_wire::typed_rpc::{
     ProjectSearchContentsInput, ProjectSearchContentsResult, ProjectSearchEntriesInput,
     ProjectUpdateCommand, SearchThreadsInput, SearchThreadsResult,
     SourceControlLookupRepositoryInput, SourceControlRepositoryInfoWire, ThreadForkCommand,
-    VcsListRefsInput, VcsListRefsResult, VcsPullInput, VcsSwitchRefInput, rpc_methods,
+    VcsListRefsInput, VcsListRefsResult, VcsPullInput, VcsRefreshStatusInput,
+    VcsStatusLocalWireResult, VcsSwitchRefInput, rpc_methods,
 };
 use t3_wire::{DispatchMode, thread_simple_command, thread_snooze_command, thread_unsnooze_command};
 
@@ -105,6 +106,22 @@ pub struct FfiGitRef {
     pub current: bool,
     pub is_default: bool,
     pub is_remote: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVcsSubRepositorySummary {
+    pub path: String,
+    pub branch: Option<String>,
+    pub clean: bool,
+    pub dirty_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVcsStatusLocal {
+    pub is_repo: bool,
+    pub ref_name: Option<String>,
+    pub sub_repos: Vec<FfiVcsSubRepositorySummary>,
+    pub sub_repos_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -462,6 +479,35 @@ impl T3ClientCore {
         let _: serde_json::Value =
             self.call_typed_rpc(&environment_id, rpc_methods::VCS_PULL, &input)?;
         Ok(())
+    }
+
+    pub fn refresh_vcs_status_local(
+        &self,
+        environment_id: String,
+        cwd: String,
+    ) -> Result<FfiVcsStatusLocal, CoreError> {
+        let input = VcsRefreshStatusInput {
+            cwd,
+            local_only: Some(true),
+        };
+        let res: VcsStatusLocalWireResult =
+            self.call_typed_rpc(&environment_id, rpc_methods::VCS_REFRESH_STATUS, &input)?;
+        Ok(FfiVcsStatusLocal {
+            is_repo: res.is_repo,
+            ref_name: res.ref_name,
+            sub_repos: res
+                .sub_repos
+                .into_iter()
+                .filter(|item| !item.path.trim().is_empty())
+                .map(|item| FfiVcsSubRepositorySummary {
+                    path: item.path,
+                    branch: item.branch,
+                    clean: item.clean,
+                    dirty_count: item.dirty_count,
+                })
+                .collect(),
+            sub_repos_truncated: res.sub_repos_truncated,
+        })
     }
 
     // MARK: - Orchestration

@@ -179,7 +179,95 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(!controller.isLoadingLive)
 }
 
+@MainActor private func checkSubRepoDiscoverySelectionAndFallback() async {
+    let controller = LiveGitChangesController<String, String>(workspaceRoot: "/remote/workspace")
+    controller.liveDiff = "stale-root-diff"
+    controller.gitRefs = ["stale-branch"]
+    var changedCount = 0
+
+    let t1 = controller.refreshSubRepos(
+        fetch: { root in
+            precondition(root == "/remote/workspace")
+            return VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 2),
+                    VcsSubRepoSummary(path: "services/api", branch: "dev", clean: true, dirtyCount: 0),
+                ],
+                truncated: true
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 }
+    )!
+    await t1.value
+    precondition(!controller.isRootRepo)
+    precondition(controller.isViewingSubRepo)
+    precondition(controller.selectedSubRepoPath == "frontend")
+    precondition(controller.workspaceRoot == "/remote/workspace/frontend")
+    precondition(controller.subReposTruncated)
+    precondition(controller.liveDiff == nil && controller.gitRefs.isEmpty)
+    precondition(changedCount == 1)
+
+    // Switch sub-repo clears stale diff and updates effective workspaceRoot.
+    controller.liveDiff = "frontend-diff"
+    precondition(controller.selectSubRepo("services/api"))
+    precondition(controller.workspaceRoot == "/remote/workspace/services/api")
+    precondition(controller.liveDiff == nil)
+
+    // Selected sub-repo disappears -> falls back to remaining first sub-repo.
+    let t2 = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "main", clean: true, dirtyCount: 0),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 }
+    )!
+    await t2.value
+    precondition(controller.selectedSubRepoPath == "frontend")
+    precondition(controller.workspaceRoot == "/remote/workspace/frontend")
+    precondition(!controller.subReposTruncated)
+    precondition(changedCount == 2)
+
+    // Root becomes a repo -> resets back to root workspace cleanly.
+    let t3 = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(isRootRepo: true, subRepos: [], truncated: false)
+        },
+        onEffectiveRootChanged: { changedCount += 1 }
+    )!
+    await t3.value
+    precondition(controller.isRootRepo)
+    precondition(!controller.isViewingSubRepo)
+    precondition(controller.selectedSubRepoPath == nil)
+    precondition(controller.workspaceRoot == "/remote/workspace")
+    precondition(changedCount == 3)
+
+    // Stale sub-repo discovery after setRootWorkspace is discarded.
+    let staleGate = UncancellableGate()
+    let staleTask = controller.refreshSubRepos { _ in
+        await staleGate.wait()
+        return VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [VcsSubRepoSummary(path: "ghost", branch: "main", clean: true, dirtyCount: 0)],
+            truncated: false
+        )
+    }!
+    await staleGate.waitUntilStarted()
+    controller.setRootWorkspace("/remote/other")
+    staleGate.finish()
+    await staleTask.value
+    precondition(controller.workspaceRoot == "/remote/other")
+    precondition(controller.subRepos.isEmpty)
+    precondition(controller.selectedSubRepoPath == nil)
+}
+
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()
 await checkStaleSwitchBranchRefsCannotOverwriteNewCheckout()
 await checkStaleErrorAndModeSwitchDoNotOverwriteNewerResult()
+await checkSubRepoDiscoverySelectionAndFallback()
 print("Live Git changes generation isolation tests passed.")
