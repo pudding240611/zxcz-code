@@ -264,7 +264,16 @@ export function applyProviderInstanceMutation(
   } else if (mutation.operation === "remove") {
     delete providerInstances[mutation.instanceId];
   } else {
-    const { instanceId, driver, usageAccess, quotaMode, linkedUsageSourceId } = mutation;
+    const {
+      instanceId,
+      driver,
+      usageAccess,
+      billingKind,
+      autoRedeemResetCredits,
+      routingPriority,
+      quotaMode,
+      linkedUsageSourceId,
+    } = mutation;
     const current = providerInstances[instanceId];
     if (current?.driver === driver || (current === undefined && String(instanceId) === driver)) {
       const next = {
@@ -272,6 +281,13 @@ export function applyProviderInstanceMutation(
         ...(usageAccess === undefined ? {} : { usageAccess }),
         ...(quotaMode === undefined ? {} : { quotaMode }),
       };
+      if (billingKind === null) delete next.billingKind;
+      else if (billingKind !== undefined) next.billingKind = billingKind;
+      if (autoRedeemResetCredits === null) delete next.autoRedeemResetCredits;
+      else if (autoRedeemResetCredits !== undefined)
+        next.autoRedeemResetCredits = autoRedeemResetCredits;
+      if (routingPriority === null) delete next.routingPriority;
+      else if (routingPriority !== undefined) next.routingPriority = routingPriority;
       if (linkedUsageSourceId !== undefined) {
         delete next.linkedUsageSourceId;
         delete next.linkedUsageSourceEndpoint;

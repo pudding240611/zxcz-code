@@ -5167,6 +5167,133 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect(
+    "never downgrades an unbound review role to general.fallbacks or primaryOrchestratorFallbacks",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const generalPrimaryId = ProviderInstanceId.make("codex-general-primary");
+        const generalFallbackId = ProviderInstanceId.make("codex-general-fallback");
+        const primaryFbId = ProviderInstanceId.make("codex-primary-fallback");
+        const parentSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+        const generalPrimary = { instanceId: generalPrimaryId, model: "gpt-6.2-sol" };
+        const generalFallback = { instanceId: generalFallbackId, model: "gpt-5.4-mini" };
+        const primaryFallback = { instanceId: primaryFbId, model: "gpt-5.4-mini" };
+        const settings = ServerSettings.layerTest({
+          modelOrchestration: {
+            enabled: true,
+            autoAdaptEffort: false,
+            primaryOrchestrator: parentSelection,
+            primaryOrchestratorFallbacks: [primaryFallback],
+            roleBindings: {
+              general: { primary: generalPrimary, fallbacks: [generalFallback] },
+            },
+          },
+          providerInstances: {
+            [generalPrimaryId]: { driver, enabled: true },
+            [generalFallbackId]: { driver, enabled: true },
+            [primaryFbId]: { driver, enabled: true },
+          },
+        });
+        const delegated: Array<
+          Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>
+        > = [];
+        const now = yield* DateTime.now;
+        const spentWindow = {
+          id: "primary",
+          kind: "session" as const,
+          label: "Session",
+          usedPercent: 100,
+          resetsAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+        };
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: parentSelection.instanceId,
+          model: parentSelection.model,
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(delegated.length > 0 ? [task] : [], parentSelection)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "delegated_task.request") delegated.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [
+                    {
+                      event: {
+                        type: "subagent.updated",
+                        payload: task,
+                      },
+                    },
+                  ],
+                } as never;
+              }),
+          }),
+          settings,
+          providerRegistryLayer([
+            providerSnapshot({ instanceId: codexInstanceId, driver, model: parentSelection.model }),
+            {
+              ...providerSnapshot({
+                instanceId: generalPrimaryId,
+                driver,
+                model: generalPrimary.model,
+              }),
+              usageLimits: {
+                checkedAt: DateTime.formatIso(now),
+                windows: [spentWindow],
+              },
+            },
+            providerSnapshot({
+              instanceId: generalFallbackId,
+              driver,
+              model: generalFallback.model,
+            }),
+            providerSnapshot({ instanceId: primaryFbId, driver, model: primaryFallback.model }),
+          ]),
+          adapterRegistryLayer([codexInstanceId, generalPrimaryId, generalFallbackId, primaryFbId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(QuotaEffortLearner.QuotaEffortLearner)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Audit diff.",
+            role: "review",
+            mode: "async",
+          });
+          // Must fall back to parent model instead of downgrading to general.fallbacks or primaryOrchestratorFallbacks.
+          assert.equal(delegated[0]?.modelSelection.instanceId, codexInstanceId);
+          assert.equal(delegated[0]?.modelSelection.model, parentSelection.model);
+
+          yield* service.delegateTask(scope, {
+            task: "Write unit tests.",
+            role: "test",
+            mode: "async",
+          });
+          assert.equal(delegated[1]?.modelSelection.instanceId, generalFallbackId);
+          assert.equal(delegated[1]?.modelSelection.model, generalFallback.model);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
+  it.effect(
     "inherits delegated options, merges overrides, and resets on explicit clearing or a new target",
     () =>
       Effect.gen(function* () {

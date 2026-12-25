@@ -1,3 +1,4 @@
+import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
@@ -19,7 +20,13 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import {
+  HttpClient,
+  HttpClientResponse,
+  HttpRouter,
+  HttpServer,
+  HttpServerResponse,
+} from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -295,11 +302,374 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
         shouldRunScopeWork: () => Effect.succeed(false),
       }),
       Layer.succeed(HttpClient.HttpClient, client),
+      Layer.succeed(UsageLimitSources.HttpQuotaHostResolver, {
+        lookup: () => Effect.succeed([{ address: "198.51.100.10" }]),
+      }),
       NodeCrypto.layer,
       ResetCreditCoordinator.layerTest,
     ]),
   );
 });
+
+it.effect(
+  "probes openai_billing relays in parallel with normalized URLs, finite clamped math, and SSRF guards",
+  () => {
+    const relayId = ProviderInstanceId.make("relay-openai");
+    const okSource = UsageLimitSourceId.make("relay-ok");
+    const expiredSource = UsageLimitSourceId.make("relay-expired");
+    const zeroLimitSource = UsageLimitSourceId.make("relay-zero");
+    const unlimitedSource = UsageLimitSourceId.make("relay-unlimited");
+    const overdrawnSource = UsageLimitSourceId.make("relay-overdrawn");
+    const noKeySource = UsageLimitSourceId.make("relay-nokey");
+    const querySource = UsageLimitSourceId.make("relay-query");
+    const metadataSource = UsageLimitSourceId.make("relay-metadata");
+    const rebindSource = UsageLimitSourceId.make("relay-rebind");
+    const loopbackSource = UsageLimitSourceId.make("relay-loopback");
+    const seenUrls: string[] = [];
+
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() => {
+        seenUrls.push(url.href);
+        if (url.hostname === "ok.relay.test") {
+          expect(request.headers.authorization).toBe("Bearer sk-ok");
+          if (url.pathname === "/proxy/v1/dashboard/billing/subscription") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ hard_limit_usd: 100, access_until: 0 }),
+            );
+          }
+          expect(url.pathname).toBe("/proxy/v1/dashboard/billing/usage");
+          expect(url.searchParams.get("start_date")).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+          expect(url.searchParams.get("end_date")).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+          // 2500 cents = $25 used -> $75 remaining (25%).
+          return HttpClientResponse.fromWeb(request, Response.json({ total_usage: 2500 }));
+        }
+        if (url.hostname === "expired.relay.test") {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              url.pathname.endsWith("/subscription")
+                ? { hard_limit_usd: 50, access_until: 1_700_000_000 }
+                : { total_usage: 0 },
+            ),
+          );
+        }
+        if (url.hostname === "zero.relay.test") {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              url.pathname.endsWith("/subscription") ? { hard_limit_usd: 0 } : { total_usage: 100 },
+            ),
+          );
+        }
+        if (url.hostname === "unlimited.relay.test") {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              url.pathname.endsWith("/subscription")
+                ? { system_hard_limit_usd: 100_000_000 }
+                : { total_usage: 500 },
+            ),
+          );
+        }
+        if (url.hostname === "overdrawn.relay.test") {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              url.pathname.endsWith("/subscription")
+                ? { hard_limit_usd: 10 }
+                : { total_usage: 1500 },
+            ),
+          );
+        }
+        if (url.hostname === "127.0.0.1") {
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              url.pathname.endsWith("/subscription")
+                ? { hard_limit_usd: 20 }
+                : { total_usage: 500 },
+            ),
+          );
+        }
+        return HttpClientResponse.fromWeb(request, Response.json({}, { status: 404 }));
+      }),
+    );
+
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-24T12:00:00.000Z"));
+      const sources = yield* UsageLimitSources.make;
+      yield* sources.refresh;
+      const byId = new Map((yield* sources.current).map((item) => [item.id, item]));
+
+      expect(byId.get(okSource)?.quotaAccounts).toEqual([
+        {
+          id: okSource,
+          label: "ok.relay.test",
+          providerInstanceId: relayId,
+          remainingBalanceUsd: 75,
+          totalBalanceUsd: 100,
+          windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 25 }],
+        },
+      ]);
+      // Expired access_until must omit resetsAt so routing never treats it as resetPassed.
+      expect(byId.get(expiredSource)?.quotaAccounts?.[0]).toEqual({
+        id: expiredSource,
+        label: "expired.relay.test",
+        remainingBalanceUsd: 0,
+        totalBalanceUsd: 50,
+        windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 100 }],
+      });
+      expect(byId.get(zeroLimitSource)?.quotaAccounts?.[0]).toMatchObject({
+        remainingBalanceUsd: 0,
+        totalBalanceUsd: 0,
+        windows: [{ usedPercent: 100 }],
+      });
+      expect(byId.get(unlimitedSource)?.quotaAccounts?.[0]).toEqual({
+        id: unlimitedSource,
+        label: "unlimited.relay.test",
+        windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 0 }],
+      });
+      expect(byId.get(overdrawnSource)?.quotaAccounts?.[0]).toMatchObject({
+        remainingBalanceUsd: 0,
+        totalBalanceUsd: 10,
+        windows: [{ usedPercent: 100 }],
+      });
+      expect(byId.get(noKeySource)?.error).toBe("No management key configured.");
+      expect(byId.get(querySource)?.error).toBe("Invalid HTTP quota source URL.");
+      expect(byId.get(metadataSource)?.error).toBe("Blocked HTTP quota source URL.");
+      expect(byId.get(rebindSource)?.error).toBe("Blocked HTTP quota source URL.");
+      expect(byId.get(loopbackSource)?.quotaAccounts?.[0]).toMatchObject({
+        remainingBalanceUsd: 15,
+        totalBalanceUsd: 20,
+        windows: [{ usedPercent: 25 }],
+      });
+      expect(
+        seenUrls.some((href) => href.includes("169.254") || href.includes("rebind.relay.test")),
+      ).toBe(false);
+    }).pipe(
+      Effect.provide([
+        Layer.succeed(SecretResolver.SecretResolver, {
+          label: (provider) => Effect.succeed(provider),
+          read: (references) => Effect.succeed(references.map(() => undefined)),
+          invalidate: () => Effect.void,
+        }),
+        ServerSettings.layerTest({
+          usageLimitSources: {
+            [okSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              targetInstanceId: relayId,
+              url: "https://ok.relay.test/proxy/v1/dashboard/billing/subscription/",
+              managementKey: "sk-ok",
+              enabled: true,
+            },
+            [expiredSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://expired.relay.test/v1",
+              managementKey: "sk-exp",
+              enabled: true,
+            },
+            [zeroLimitSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://zero.relay.test",
+              managementKey: "sk-zero",
+              enabled: true,
+            },
+            [unlimitedSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://unlimited.relay.test",
+              managementKey: "sk-unlim",
+              enabled: true,
+            },
+            [overdrawnSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://overdrawn.relay.test",
+              managementKey: "sk-over",
+              enabled: true,
+            },
+            [noKeySource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://nokey.relay.test",
+              managementKey: "",
+              enabled: true,
+            },
+            [querySource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://ok.relay.test/v1?foo=bar",
+              managementKey: "sk-q",
+              enabled: true,
+            },
+            [metadataSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "http://[::ffff:169.254.169.254]/v1",
+              managementKey: "sk-meta",
+              enabled: true,
+            },
+            [rebindSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "https://rebind.relay.test/v1",
+              managementKey: "sk-rebind",
+              enabled: true,
+            },
+            [loopbackSource]: {
+              kind: "http",
+              httpProtocol: "openai_billing",
+              url: "http://127.0.0.1:3000/v1",
+              managementKey: "sk-local",
+              enabled: true,
+            },
+          },
+        }),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+        }),
+        Layer.succeed(HttpClient.HttpClient, client),
+        Layer.succeed(UsageLimitSources.HttpQuotaHostResolver, {
+          lookup: (hostname) =>
+            Effect.succeed(
+              hostname === "rebind.relay.test"
+                ? [{ address: "169.254.169.254" }]
+                : [{ address: "198.51.100.10" }],
+            ),
+        }),
+        NodeCrypto.layer,
+        ResetCreditCoordinator.layerTest,
+      ]),
+    );
+  },
+);
+
+it.effect(
+  "blocks DNS rebinding at socket connect and never follows HTTP redirects to metadata hosts",
+  () =>
+    Effect.gen(function* () {
+      const hits: string[] = [];
+      yield* HttpRouter.serve(
+        Layer.mergeAll(
+          HttpRouter.add(
+            "GET",
+            "/v1/dashboard/billing/subscription",
+            Effect.sync(() => {
+              hits.push("subscription");
+              return HttpServerResponse.text(
+                JSON.stringify({ hard_limit_usd: 100, access_until: 0 }),
+                { contentType: "application/json" },
+              );
+            }),
+          ),
+          HttpRouter.add(
+            "GET",
+            "/v1/dashboard/billing/usage",
+            Effect.sync(() => {
+              hits.push("usage");
+              return HttpServerResponse.text(JSON.stringify({ total_usage: 500 }), {
+                contentType: "application/json",
+              });
+            }),
+          ),
+          HttpRouter.add(
+            "GET",
+            "/redirect-quota",
+            Effect.sync(() => {
+              hits.push("redirect");
+              return HttpServerResponse.redirect("http://169.254.169.254/latest/meta-data/");
+            }),
+          ),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.build);
+      const port = new URL(HttpServer.formatAddress((yield* HttpServer.HttpServer).address)).port;
+      const rebindSource = UsageLimitSourceId.make("relay-rebind-socket");
+      const redirectSource = UsageLimitSourceId.make("relay-redirect-socket");
+      let lookupCount = 0;
+      let rebound = false;
+
+      const safeLookup = UsageLimitSources.makeSafeHttpQuotaLookup((hostname, _opts, cb) => {
+        if (hostname === "rebind.socket.test") {
+          lookupCount += 1;
+          return cb(null, [
+            {
+              address: rebound ? "169.254.169.254" : "127.0.0.1",
+              family: 4,
+            },
+          ]);
+        }
+        return cb(null, [{ address: "127.0.0.1", family: 4 }]);
+      });
+
+      const { firstById, secondById, reboundHits } = yield* Effect.gen(function* () {
+        const sources = yield* UsageLimitSources.make;
+        yield* sources.refresh;
+        const firstById = new Map((yield* sources.current).map((item) => [item.id, item]));
+        rebound = true;
+        hits.length = 0;
+        yield* sources.refresh;
+        const secondById = new Map((yield* sources.current).map((item) => [item.id, item]));
+        return { firstById, secondById, reboundHits: [...hits] };
+      }).pipe(
+        Effect.provide([
+          UsageLimitSources.makeHttpQuotaClientLayer(safeLookup),
+          Layer.succeed(UsageLimitSources.HttpQuotaHostResolver, {
+            lookup: () => Effect.succeed([{ address: "127.0.0.1" }]),
+          }),
+          Layer.succeed(SecretResolver.SecretResolver, {
+            label: (provider) => Effect.succeed(provider),
+            read: (references) => Effect.succeed(references.map(() => undefined)),
+            invalidate: () => Effect.void,
+          }),
+          ServerSettings.layerTest({
+            usageLimitSources: {
+              [rebindSource]: {
+                kind: "http",
+                httpProtocol: "openai_billing",
+                url: `http://rebind.socket.test:${port}/v1`,
+                managementKey: "sk-rebind",
+                enabled: true,
+              },
+              [redirectSource]: {
+                kind: "http",
+                url: `http://127.0.0.1:${port}/redirect-quota`,
+                managementKey: "sk-redirect",
+                enabled: true,
+              },
+            },
+          }),
+          Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+            shouldRunScopeWork: () => Effect.succeed(false),
+          }),
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("Expected HttpQuotaClient to be used")),
+          ),
+          NodeCrypto.layer,
+          ResetCreditCoordinator.layerTest,
+        ]),
+      );
+
+      expect(lookupCount).toBeGreaterThanOrEqual(4);
+      expect(firstById.get(rebindSource)?.quotaAccounts?.[0]).toMatchObject({
+        remainingBalanceUsd: 95,
+        totalBalanceUsd: 100,
+      });
+      expect(secondById.get(rebindSource)?.error).toBe("Could not read the HTTP quota source.");
+      expect(secondById.get(rebindSource)?.quotaAccounts).toBeUndefined();
+      expect(secondById.get(redirectSource)?.error).toBe("Could not read the HTTP quota source.");
+      expect(secondById.get(redirectSource)?.quotaAccounts).toBeUndefined();
+      // Neither rebound billing call may reach the server, and redirect is never followed.
+      expect(reboundHits).toContain("redirect");
+      expect(reboundHits).not.toContain("subscription");
+      expect(reboundHits).not.toContain("usage");
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
 
 it.effect("reads a management key from its secret provider", () => {
   const authorizations: Array<string | undefined> = [];

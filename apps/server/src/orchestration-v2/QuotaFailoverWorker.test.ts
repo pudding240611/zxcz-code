@@ -256,7 +256,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
             assert.equal(first.creationSource, "server");
             assert.equal(
               first.commandId,
-              CommandId.make(`limit-failover:${threadId}:${rootRunId}:${aPro}`),
+              CommandId.make(`limit-failover:${threadId}:${rootRunId}:${aPro}:redeem`),
             );
           }
 
@@ -528,5 +528,250 @@ describe("QuotaFailoverWorker reactive flow", () => {
           }
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect(
+    "falls back across models on the same Antigravity instance (3p -> gemini) when no same-model route remains",
+    () =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const nowIso = DateTime.formatIso(now);
+        const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 5 }));
+        const providers: ReadonlyArray<ServerProvider> = [
+          {
+            instanceId: aPro,
+            driver: agyDriver,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated", email: "pro@example.com" },
+            checkedAt: nowIso,
+            models: [
+              { slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null },
+              { slug: "gemini-4-neon", name: "Gemini", isCustom: false, capabilities: null },
+            ],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [
+                {
+                  id: "3p-5h",
+                  kind: "session",
+                  label: "3P",
+                  usedPercent: 100,
+                  resetsAt: resetIso,
+                },
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini",
+                  usedPercent: 15,
+                  resetsAt: resetIso,
+                },
+              ],
+            },
+          },
+        ];
+        const failedRun = makeRun({
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const baseDeps = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({
+            current: Effect.succeed([]),
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([aPro]),
+          }),
+          ServerSettings.layerTest({
+            modelOrchestration: {
+              enabled: true,
+              autoAdaptEffort: true,
+              primaryOrchestrator: { instanceId: aPro, model: "claude-opus-5-5" },
+              primaryOrchestratorFallbacks: [{ instanceId: aPro, model: "gemini-4-neon" }],
+              roleBindings: {},
+            },
+            providerInstances: {
+              [aPro]: { driver: agyDriver, enabled: true },
+            },
+          }),
+        );
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread({ providerInstanceId: aPro }),
+                    runs: [failedRun],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: rootRunId,
+                        nodeId: failedRun.rootNodeId,
+                        ordinal: 1,
+                        updatedAt: now,
+                        id: "item:err-3p",
+                        failure: usageLimitFailure,
+                      },
+                    ],
+                  } as never),
+              }),
+              QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+              baseDeps,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "message.dispatch");
+          if (cmd.type === "message.dispatch") {
+            assert.equal(cmd.modelSelection?.instanceId, aPro);
+            assert.equal(cmd.modelSelection?.model, "gemini-4-neon");
+            assert.equal(
+              cmd.commandId,
+              CommandId.make(`limit-failover:${threadId}:${rootRunId}:${aPro}:gemini-4-neon`),
+            );
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("retries next candidate when orchestrator.dispatch rejects a candidate", () =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<unknown>();
+      const attempts = yield* Ref.make<ReadonlyArray<string>>([]);
+      const succeeded = yield* Deferred.make<void>();
+      const agyDriver = ProviderDriverKind.make("antigravity");
+      const nowIso = DateTime.formatIso(now);
+      const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 5 }));
+      const aThird = ProviderInstanceId.make("antigravity_a3");
+      const providers: ReadonlyArray<ServerProvider> = [aPro, aUltra, aThird].map((instanceId) => ({
+        instanceId,
+        driver: agyDriver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated", email: `${instanceId}@example.com` },
+        checkedAt: nowIso,
+        models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: nowIso,
+          windows: [
+            {
+              id: "3p-5h",
+              kind: "session",
+              label: "3P",
+              usedPercent: instanceId === aPro ? 100 : 10,
+              resetsAt: resetIso,
+            },
+          ],
+        },
+      }));
+      const failedRun = makeRun({
+        providerInstanceId: aPro,
+        modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+      });
+      const baseDeps = Layer.mergeAll(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(providers),
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+        }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([aPro, aUltra, aThird]),
+        }),
+        ServerSettings.layerTest({
+          modelOrchestration: {
+            enabled: true,
+            autoAdaptEffort: true,
+            primaryOrchestrator: null,
+            roleBindings: {},
+          },
+          providerInstances: {
+            [aPro]: { driver: agyDriver, enabled: true },
+            [aUltra]: { driver: agyDriver, enabled: true },
+            [aThird]: { driver: agyDriver, enabled: true },
+          },
+        }),
+      );
+      const layer = QuotaFailoverWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch" || !command.modelSelection) {
+                    return {} as never;
+                  }
+                  const id = command.modelSelection.instanceId;
+                  yield* Ref.update(attempts, (list) => [...list, id]);
+                  if (id === aUltra) {
+                    return yield* Effect.fail(
+                      new Error("wrapped ProviderSwitchPlanError") as never,
+                    );
+                  }
+                  yield* Deferred.succeed(succeeded, undefined);
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadRecords: () =>
+                Effect.succeed({
+                  thread: makeThread({ providerInstanceId: aPro }),
+                  runs: [failedRun],
+                  runtimeRequests: [],
+                  providerThreads: [],
+                  turnItems: [
+                    {
+                      type: "error",
+                      status: "failed",
+                      runId: rootRunId,
+                      nodeId: failedRun.rootNodeId,
+                      ordinal: 1,
+                      updatedAt: now,
+                      id: "item:err-retry",
+                      failure: usageLimitFailure,
+                    },
+                  ],
+                } as never),
+            }),
+            QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+            baseDeps,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+        yield* Deferred.await(succeeded);
+        assert.deepEqual(yield* Ref.get(attempts), [aUltra, aThird]);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

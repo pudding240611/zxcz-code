@@ -29,6 +29,11 @@ export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
 export const ProviderBillingKind = Schema.Literals(["subscription", "balance_relay"]);
 export type ProviderBillingKind = typeof ProviderBillingKind.Type;
 
+export const ProviderRoutingPriority = Schema.Int.check(
+  Schema.isBetween({ minimum: -100, maximum: 100 }),
+);
+export type ProviderRoutingPriority = typeof ProviderRoutingPriority.Type;
+
 export function providerSupportsUsageHistory(driver: ProviderDriverKind): boolean {
   return [
     "antigravity",
@@ -139,6 +144,7 @@ export const ProviderInstanceConfig = Schema.Struct({
   usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
   billingKind: ForwardCompatibleOptional(ProviderBillingKind),
   autoRedeemResetCredits: Schema.optionalKey(Schema.Boolean),
+  routingPriority: Schema.optionalKey(ProviderRoutingPriority),
   // Preserve unknown modes across versions and let the policy treat them as Off.
   quotaMode: Schema.optionalKey(TrimmedNonEmptyString),
   linkedUsageSourceId: Schema.optionalKey(UsageLimitSourceId),
@@ -175,6 +181,9 @@ export const ProviderInstanceMutation = Schema.Union([
     instanceId: ProviderInstanceId,
     driver: ProviderDriverKind,
     usageAccess: Schema.optionalKey(ProviderUsageAccess),
+    billingKind: Schema.optionalKey(Schema.NullOr(ProviderBillingKind)),
+    autoRedeemResetCredits: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+    routingPriority: Schema.optionalKey(Schema.NullOr(ProviderRoutingPriority)),
     quotaMode: Schema.optionalKey(ProviderQuotaMode),
     linkedUsageSourceId: Schema.optionalKey(Schema.NullOr(UsageLimitSourceId)),
   }),

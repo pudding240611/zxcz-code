@@ -2,6 +2,7 @@ import {
   isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
   type IsoDateTime,
+  type ModelOrchestrationTaskRole,
   type ModelSelection,
   type OrchestrationV2ProviderFailure,
   type ProjectId,
@@ -81,6 +82,9 @@ interface CooldownEntry {
   readonly consecutiveFailures: number;
 }
 
+type RoutingSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides"> &
+  Partial<Pick<ServerSettings, "usageLimitSources">>;
+
 interface RankedQuotaCandidate {
   readonly provider: ServerProvider;
   readonly modelSlug: string;
@@ -88,6 +92,7 @@ interface RankedQuotaCandidate {
   readonly billingKind: ProviderBillingKind;
   readonly accountIdentity: ProviderAccountIdentity;
   readonly tier: QuotaRoutingTier;
+  readonly routingPriority: number;
   readonly pressure: 0 | 1 | 2 | 3;
   readonly creditExpiresAtMs: number;
   readonly urgency: number;
@@ -128,11 +133,28 @@ interface SelectForModelInput {
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
-  readonly settings?:
-    | Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">
-    | undefined;
+  readonly settings?: RoutingSettings | undefined;
   readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly nowMs?: number | undefined;
+}
+
+interface SelectForChainInput {
+  readonly chain: ReadonlyArray<ModelSelection>;
+  readonly projectId: ProjectId | null;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly remoteWorkspace?: boolean | undefined;
+  readonly allowBalanceRelay?: boolean | undefined;
+  readonly maxAgeMs?: number | undefined;
+  readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+  readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
+  readonly settings?: RoutingSettings | undefined;
+  readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+  readonly nowMs?: number | undefined;
+  readonly validateCandidate?: (
+    selection: ModelSelection,
+    provider: ServerProvider,
+    descriptors: ReadonlyArray<ProviderOptionDescriptor>,
+  ) => Effect.Effect<boolean>;
 }
 
 interface IsInstanceHealthyInput {
@@ -144,9 +166,7 @@ interface IsInstanceHealthyInput {
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
-  readonly settings?:
-    | Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">
-    | undefined;
+  readonly settings?: RoutingSettings | undefined;
   readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly nowMs?: number | undefined;
 }
@@ -164,6 +184,104 @@ interface ClearCooldownInput {
   readonly instanceId?: ProviderInstanceId | undefined;
   readonly sourceId?: UsageLimitSourceId | undefined;
   readonly accountKey?: string | undefined;
+}
+
+export function resolveOrchestrationModelChain(
+  orchestration: Pick<
+    ServerSettings["modelOrchestration"],
+    "primaryOrchestrator" | "primaryOrchestratorFallbacks" | "roleBindings"
+  >,
+  role: ModelOrchestrationTaskRole | "primary",
+): ReadonlyArray<ModelSelection> {
+  const raw: Array<ModelSelection> = [];
+  if (role === "primary") {
+    if (orchestration.primaryOrchestrator !== null) {
+      raw.push(
+        orchestration.primaryOrchestrator,
+        ...(orchestration.primaryOrchestratorFallbacks ?? []),
+      );
+    }
+  } else if (role === "review") {
+    const review = Object.hasOwn(orchestration.roleBindings, "review")
+      ? orchestration.roleBindings.review
+      : undefined;
+    if (review !== undefined) {
+      raw.push(review.primary, ...(review.fallbacks ?? []));
+    } else {
+      const general = Object.hasOwn(orchestration.roleBindings, "general")
+        ? orchestration.roleBindings.general
+        : undefined;
+      if (general !== undefined) {
+        // Strict review invariant: never inherit general.fallbacks or primary fallbacks.
+        raw.push(general.primary);
+      }
+    }
+  } else {
+    const binding = Object.hasOwn(orchestration.roleBindings, role)
+      ? orchestration.roleBindings[role]
+      : undefined;
+    if (binding !== undefined) {
+      raw.push(binding.primary, ...(binding.fallbacks ?? []));
+    } else {
+      const general = Object.hasOwn(orchestration.roleBindings, "general")
+        ? orchestration.roleBindings.general
+        : undefined;
+      if (general !== undefined) {
+        raw.push(general.primary, ...(general.fallbacks ?? []));
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const deduped: Array<ModelSelection> = [];
+  for (const entry of raw) {
+    const key = `${entry.instanceId}\0${entry.model}\0${JSON.stringify(entry.options ?? [])}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(entry);
+  }
+  return deduped;
+}
+
+export function resolveDefaultLaunchModelChain(input: {
+  readonly orchestration: Pick<
+    ServerSettings["modelOrchestration"],
+    "primaryOrchestrator" | "primaryOrchestratorFallbacks" | "roleBindings"
+  >;
+  readonly defaultSelection: ModelSelection;
+  readonly taskRole?: ModelOrchestrationTaskRole | undefined;
+}): {
+  readonly chain: ReadonlyArray<ModelSelection>;
+  readonly exhaustedFallbackSelection: ModelSelection;
+} {
+  if (input.taskRole === "review") {
+    const reviewChain = resolveOrchestrationModelChain(input.orchestration, "review");
+    const chain = reviewChain.length > 0 ? reviewChain : [input.defaultSelection];
+    return {
+      chain,
+      exhaustedFallbackSelection: reviewChain[0] ?? input.defaultSelection,
+    };
+  }
+  if (input.taskRole !== undefined) {
+    const roleChain = resolveOrchestrationModelChain(input.orchestration, input.taskRole);
+    if (roleChain.length > 0) {
+      return {
+        chain: roleChain,
+        exhaustedFallbackSelection: roleChain[0]!,
+      };
+    }
+  }
+  const primaryChain = resolveOrchestrationModelChain(input.orchestration, "primary");
+  return {
+    chain: [
+      input.defaultSelection,
+      ...primaryChain.filter(
+        (entry) =>
+          entry.instanceId !== input.defaultSelection.instanceId ||
+          entry.model !== input.defaultSelection.model,
+      ),
+    ],
+    exhaustedFallbackSelection: input.defaultSelection,
+  };
 }
 
 export function resolveProviderBillingKind(
@@ -597,13 +715,133 @@ function assessLimitsReading(
   };
 }
 
+function assessHttpRelayQuota(
+  provider: ServerProvider,
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  settings: RoutingSettings,
+  nowMs: number,
+  maxAgeMs: number,
+): {
+  readonly assessment: ReadingAssessment;
+  readonly latestCheckedAtMs: number | null;
+  readonly hasFreshNonExhausted: boolean;
+} | null {
+  const matched: Array<{
+    readonly source: UsageLimitSourceSnapshot;
+    readonly account: NonNullable<UsageLimitSourceSnapshot["quotaAccounts"]>[number];
+  }> = [];
+  for (const source of sources) {
+    if (source.kind !== "http" || !source.quotaAccounts) continue;
+    for (const account of source.quotaAccounts) {
+      if (account.providerInstanceId === provider.instanceId) {
+        matched.push({ source, account });
+      }
+    }
+  }
+  if (matched.length === 0) return null;
+
+  const unknown: ReadingAssessment = {
+    status: "unknown",
+    tier1CreditExpiresAtMs: null,
+    tier2Eligible: false,
+    urgency: 0,
+    earliestResetsAtMs: Number.POSITIVE_INFINITY,
+    headroomPct: 100,
+    score: 0,
+    reason: "Relay quota is unknown or stale.",
+  };
+
+  let bestAvailable: ReadingAssessment | null = null;
+  let sawUnknown = false;
+  let exhaustedAssessment: ReadingAssessment | null = null;
+  let latestCheckedAtMs: number | null = null;
+  let hasFreshNonExhausted = false;
+
+  for (const { source, account } of matched) {
+    if (source.error !== undefined || source.paused === true || source.pending === true) {
+      sawUnknown = true;
+      continue;
+    }
+    const checkedAtMs = Date.parse(source.checkedAt);
+    if (
+      !Number.isFinite(checkedAtMs) ||
+      checkedAtMs < nowMs - maxAgeMs ||
+      checkedAtMs > nowMs + MINUTE_MS
+    ) {
+      sawUnknown = true;
+      continue;
+    }
+    latestCheckedAtMs =
+      latestCheckedAtMs === null ? checkedAtMs : Math.max(latestCheckedAtMs, checkedAtMs);
+    const threshold = settings.usageLimitSources?.[source.id]?.lowBalanceThresholdUsd;
+    const balanceExhausted =
+      account.remainingBalanceUsd !== undefined &&
+      (account.remainingBalanceUsd <= 0 ||
+        (threshold !== undefined && account.remainingBalanceUsd <= threshold));
+    let windowExhausted = false;
+    let headroomPct = 100;
+    let earliestResetsAtMs = Number.POSITIVE_INFINITY;
+    for (const window of account.windows) {
+      const resetMs = Date.parse(window.resetsAt ?? "");
+      const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+      const effectiveUsed = resetPassed ? 0 : window.usedPercent;
+      headroomPct = Math.min(headroomPct, Math.min(100, Math.max(0, 100 - effectiveUsed)));
+      if (!resetPassed && Number.isFinite(resetMs)) {
+        earliestResetsAtMs = Math.min(earliestResetsAtMs, resetMs);
+      }
+      if (effectiveUsed >= 100 && !resetPassed) {
+        windowExhausted = true;
+      }
+    }
+    if (balanceExhausted || windowExhausted) {
+      exhaustedAssessment = {
+        status: "exhausted",
+        tier1CreditExpiresAtMs: null,
+        tier2Eligible: false,
+        urgency: 0,
+        earliestResetsAtMs,
+        headroomPct: 0,
+        score: 0,
+        reason: "Relay balance is exhausted or below threshold.",
+      };
+      continue;
+    }
+    hasFreshNonExhausted = true;
+    const candidate: ReadingAssessment = {
+      status: "available",
+      tier1CreditExpiresAtMs: null,
+      tier2Eligible: false,
+      urgency: 0,
+      earliestResetsAtMs,
+      headroomPct,
+      score: (0.55 * headroomPct) / 100,
+      reason: "Relay balance available.",
+    };
+    if (bestAvailable === null || candidate.score > bestAvailable.score) {
+      bestAvailable = candidate;
+    }
+  }
+
+  return {
+    assessment: bestAvailable ?? (sawUnknown ? unknown : (exhaustedAssessment ?? unknown)),
+    latestCheckedAtMs,
+    hasFreshNonExhausted,
+  };
+}
+
 function assessProviderQuota(
   provider: ServerProvider,
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  settings: RoutingSettings,
   model: string,
   nowMs: number,
   maxAgeMs: number,
 ): ReadingAssessment | "empty_pool" {
+  // HTTP relay balance accounts attach to instances whose quotaMode is typically "off" or "local_estimate".
+  const httpQuota = assessHttpRelayQuota(provider, sources, settings, nowMs, maxAgeMs);
+  if (httpQuota !== null) {
+    return httpQuota.assessment;
+  }
   if (provider.quotaMode === "off" || provider.quotaMode === "local_estimate") {
     return assessLimitsReading(undefined, provider.driver, model, nowMs, maxAgeMs);
   }
@@ -664,10 +902,20 @@ function cooldownKey(entityKey: string, scope: string): string {
 function cooldownClearedByFreshProbe(
   entry: CooldownEntry,
   provider: ServerProvider,
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  settings: RoutingSettings,
   model: string,
   nowMs: number,
   maxAgeMs: number,
 ): boolean {
+  const httpQuota = assessHttpRelayQuota(provider, sources, settings, nowMs, maxAgeMs);
+  if (httpQuota !== null) {
+    return (
+      httpQuota.latestCheckedAtMs !== null &&
+      httpQuota.latestCheckedAtMs > entry.failedAtMs &&
+      httpQuota.hasFreshNonExhausted
+    );
+  }
   if (provider.quotaMode === "linked_source" || provider.quotaMode === "off") return false;
   const limits = provider.usageLimits;
   if (!limits || limits.unavailable !== undefined) return false;
@@ -686,6 +934,8 @@ function activeCooldownFor(
   cooldowns: ReadonlyMap<string, CooldownEntry>,
   provider: ServerProvider,
   identity: ProviderAccountIdentity,
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  settings: RoutingSettings,
   model: string,
   nowMs: number,
   maxAgeMs: number,
@@ -701,7 +951,9 @@ function activeCooldownFor(
   for (const key of lookupKeys) {
     const entry = cooldowns.get(key);
     if (!entry || entry.cooldownUntilMs <= nowMs) continue;
-    if (cooldownClearedByFreshProbe(entry, provider, model, nowMs, maxAgeMs)) continue;
+    if (cooldownClearedByFreshProbe(entry, provider, sources, settings, model, nowMs, maxAgeMs)) {
+      continue;
+    }
     if (latest === undefined || entry.cooldownUntilMs > latest.cooldownUntilMs) {
       latest = entry;
     }
@@ -713,7 +965,7 @@ export function rankQuotaCandidates(input: {
   readonly model: string;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
-  readonly settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;
+  readonly settings: RoutingSettings;
   readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
   readonly cooldowns: ReadonlyMap<string, CooldownEntry>;
   readonly nowMs: number;
@@ -784,6 +1036,8 @@ export function rankQuotaCandidates(input: {
         input.cooldowns,
         provider,
         identity,
+        input.sources,
+        input.settings,
         resolvedModel.slug,
         input.nowMs,
         maxAgeMs,
@@ -794,6 +1048,7 @@ export function rankQuotaCandidates(input: {
     const assessment = assessProviderQuota(
       provider,
       input.sources,
+      input.settings,
       resolvedModel.slug,
       input.nowMs,
       maxAgeMs,
@@ -809,6 +1064,7 @@ export function rankQuotaCandidates(input: {
             ? 2
             : 3;
     const pressure = pressureOrder[assessment.status];
+    const routingPriority = instanceConfig?.routingPriority ?? 0;
     ranked.push({
       provider,
       modelSlug: resolvedModel.slug,
@@ -816,6 +1072,7 @@ export function rankQuotaCandidates(input: {
       billingKind,
       accountIdentity: identity,
       tier,
+      routingPriority,
       pressure,
       creditExpiresAtMs: assessment.tier1CreditExpiresAtMs ?? Number.POSITIVE_INFINITY,
       urgency: assessment.urgency,
@@ -837,13 +1094,14 @@ export function rankQuotaCandidates(input: {
   return ranked
     .toSorted((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.routingPriority !== b.routingPriority) return b.routingPriority - a.routingPriority;
+      if (a.isPreferred !== b.isPreferred) return Number(b.isPreferred) - Number(a.isPreferred);
       if (a.tier === 1) {
         return (
           a.creditExpiresAtMs - b.creditExpiresAtMs ||
           a.pressure - b.pressure ||
           b.urgency - a.urgency ||
           Number(b.sameDriver) - Number(a.sameDriver) ||
-          Number(b.isPreferred) - Number(a.isPreferred) ||
           a.configIndex - b.configIndex
         );
       }
@@ -853,7 +1111,6 @@ export function rankQuotaCandidates(input: {
           a.earliestResetsAtMs - b.earliestResetsAtMs ||
           b.headroomPct - a.headroomPct ||
           Number(b.sameDriver) - Number(a.sameDriver) ||
-          Number(b.isPreferred) - Number(a.isPreferred) ||
           a.configIndex - b.configIndex
         );
       }
@@ -861,7 +1118,6 @@ export function rankQuotaCandidates(input: {
         a.pressure - b.pressure ||
         b.score - a.score ||
         Number(b.sameDriver) - Number(a.sameDriver) ||
-        Number(b.isPreferred) - Number(a.isPreferred) ||
         a.configIndex - b.configIndex
       );
     })
@@ -873,6 +1129,9 @@ export class QuotaRoutingService extends Context.Service<
   {
     readonly selectForModel: (
       input: SelectForModelInput,
+    ) => Effect.Effect<Option.Option<QuotaRouteSelection>>;
+    readonly selectForChain: (
+      input: SelectForChainInput,
     ) => Effect.Effect<Option.Option<QuotaRouteSelection>>;
     readonly isInstanceHealthyForModel: (input: IsInstanceHealthyInput) => Effect.Effect<boolean>;
     readonly recordFailure: (input: RecordFailureInput) => Effect.Effect<void>;
@@ -894,9 +1153,7 @@ const make = Effect.gen(function* () {
   const loadContext = Effect.fnUntraced(function* (input: {
     readonly providers?: ReadonlyArray<ServerProvider> | undefined;
     readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
-    readonly settings?:
-      | Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">
-      | undefined;
+    readonly settings?: RoutingSettings | undefined;
     readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
     readonly nowMs?: number | undefined;
   }) {
@@ -935,6 +1192,166 @@ const make = Effect.gen(function* () {
       accountIdentity: winner.accountIdentity,
       reason: winner.reason,
     });
+  });
+
+  const selectForChain: QuotaRoutingService["Service"]["selectForChain"] = Effect.fn(
+    "QuotaRoutingService.selectForChain",
+  )(function* (input) {
+    if (input.chain.length === 0) return Option.none();
+    const ctx = yield* loadContext(input);
+    const cooldowns = yield* Ref.get(cooldownsRef);
+    const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+    const allowBalanceRelay = input.allowBalanceRelay ?? true;
+    const validate = input.validateCandidate;
+
+    for (const entry of input.chain) {
+      const entryProvider = ctx.providers.find(
+        (candidate) => candidate.instanceId === entry.instanceId,
+      );
+      const ranked = rankQuotaCandidates({
+        model: entry.model,
+        ...(entryProvider === undefined ? {} : { sourceDriver: entryProvider.driver }),
+        preferredInstanceId: entry.instanceId,
+        projectId: input.projectId,
+        ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+        ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+        allowBalanceRelay,
+        maxAgeMs,
+        ...ctx,
+        cooldowns,
+      });
+
+      const tryDirectEmptyCatalog = Effect.fnUntraced(function* () {
+        if (entryProvider === undefined || entryProvider.models.length > 0) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        if (input.remoteWorkspace === true && !REMOTE_SUPPORTED_DRIVERS.has(entryProvider.driver)) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        if (
+          !entryProvider.enabled ||
+          !entryProvider.installed ||
+          !isProviderAvailable(entryProvider) ||
+          entryProvider.status === "error" ||
+          entryProvider.status === "disabled" ||
+          entryProvider.auth.status === "unauthenticated" ||
+          !ctx.orchestrationCapableInstanceIds.has(entryProvider.instanceId) ||
+          !resolveProjectProviderInstanceEnabled(
+            ctx.settings,
+            input.projectId,
+            entryProvider.instanceId,
+          )
+        ) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        if (
+          input.runtimeMode !== undefined &&
+          entryProvider.supportedRuntimeModes !== undefined &&
+          entryProvider.supportedRuntimeModes.length > 0 &&
+          !entryProvider.supportedRuntimeModes.includes(input.runtimeMode)
+        ) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        const instanceConfig = Object.hasOwn(
+          ctx.settings.providerInstances,
+          entryProvider.instanceId,
+        )
+          ? ctx.settings.providerInstances[entryProvider.instanceId]
+          : undefined;
+        const billingKind = resolveProviderBillingKind(instanceConfig, entryProvider.driver);
+        if (billingKind === "balance_relay" && !allowBalanceRelay) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        const identity = resolveProviderAccountIdentity(entryProvider, ctx.sources);
+        if (
+          activeCooldownFor(
+            cooldowns,
+            entryProvider,
+            identity,
+            ctx.sources,
+            ctx.settings,
+            entry.model,
+            ctx.nowMs,
+            maxAgeMs,
+          ) !== undefined
+        ) {
+          return Option.none<QuotaRouteSelection>();
+        }
+        const assessment = assessProviderQuota(
+          entryProvider,
+          ctx.sources,
+          ctx.settings,
+          entry.model,
+          ctx.nowMs,
+          maxAgeMs,
+        );
+        if (assessment === "empty_pool" || assessment.status === "exhausted") {
+          return Option.none<QuotaRouteSelection>();
+        }
+        const valid = validate ? yield* validate(entry, entryProvider, []) : true;
+        if (!valid) return Option.none<QuotaRouteSelection>();
+        return Option.some<QuotaRouteSelection>({
+          modelSelection: entry,
+          provider: entryProvider,
+          tier:
+            billingKind === "balance_relay"
+              ? 4
+              : assessment.tier1CreditExpiresAtMs !== null
+                ? 1
+                : assessment.tier2Eligible
+                  ? 2
+                  : 3,
+          accountIdentity: identity,
+          reason: "Configured instance has no advertised catalog yet.",
+        });
+      });
+
+      const subRanked = ranked.filter((candidate) => candidate.tier < 4);
+      const relayRanked = ranked.filter((candidate) => candidate.tier === 4);
+
+      const tryCandidates = Effect.fnUntraced(function* (
+        list: ReadonlyArray<RankedQuotaCandidate>,
+      ) {
+        for (const candidate of list) {
+          const isSameInstance = candidate.provider.instanceId === entry.instanceId;
+          const options = isSameInstance
+            ? entry.options
+            : translateModelOptionsForTarget({
+                sourceOptions: entry.options,
+                targetDescriptors: candidate.descriptors,
+              });
+          const modelSelection: ModelSelection = {
+            instanceId: candidate.provider.instanceId,
+            model: candidate.modelSlug,
+            ...(options === undefined ? {} : { options }),
+          };
+          const valid = validate
+            ? yield* validate(modelSelection, candidate.provider, candidate.descriptors)
+            : true;
+          if (!valid) continue;
+          return Option.some<QuotaRouteSelection>({
+            modelSelection,
+            provider: candidate.provider,
+            tier: candidate.tier,
+            accountIdentity: candidate.accountIdentity,
+            reason: candidate.reason,
+          });
+        }
+        return Option.none<QuotaRouteSelection>();
+      });
+
+      const subPick = yield* tryCandidates(subRanked);
+      if (Option.isSome(subPick)) return subPick;
+
+      // Keep unprobed direct subscription ahead of Tier 4 balance relays.
+      const directPick = yield* tryDirectEmptyCatalog();
+      if (Option.isSome(directPick) && directPick.value.tier < 4) return directPick;
+
+      const relayPick = yield* tryCandidates(relayRanked);
+      if (Option.isSome(relayPick)) return relayPick;
+      if (Option.isSome(directPick)) return directPick;
+    }
+    return Option.none();
   });
 
   const isInstanceHealthyForModel: QuotaRoutingService["Service"]["isInstanceHealthyForModel"] =
@@ -1072,6 +1489,7 @@ const make = Effect.gen(function* () {
 
   return QuotaRoutingService.of({
     selectForModel,
+    selectForChain,
     isInstanceHealthyForModel,
     recordFailure,
     clearCooldown,

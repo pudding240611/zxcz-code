@@ -980,8 +980,16 @@ export const AntigravitySettings = makeProviderSettingsSchema(
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
+export const HttpQuotaProtocol = Schema.Literals(["zxcz_http_v1", "openai_billing"]);
+export type HttpQuotaProtocol = typeof HttpQuotaProtocol.Type;
+
+const NonNegativeFinite = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0));
+
 export const UsageLimitSourceConfig = Schema.Struct({
   kind: Schema.Literals(["cliproxy", "http"]),
+  httpProtocol: Schema.optionalKey(HttpQuotaProtocol),
+  targetInstanceId: Schema.optionalKey(ProviderInstanceId),
+  lowBalanceThresholdUsd: Schema.optionalKey(NonNegativeFinite),
   label: Schema.optional(TrimmedNonEmptyString),
   url: TrimmedNonEmptyString,
   managementKey: SettingsSecretValue.pipe(
@@ -1448,6 +1456,8 @@ export const ModelOrchestrationSettings = Schema.Struct({
   enabled: Schema.Boolean,
   autoAdaptEffort: Schema.Boolean,
   primaryOrchestrator: Schema.NullOr(ModelSelection),
+  /** Ordered fallback models tried after `primaryOrchestrator` when orchestrating or launching defaults. */
+  primaryOrchestratorFallbacks: Schema.optionalKey(Schema.Array(ModelSelection)),
   roleBindings: Schema.Record(Schema.String, ModelOrchestrationRoleBinding),
   /** Optional pool of distinct models for cross-model code/diff auditing (`/audit` and Diff panel). */
   auditReviewers: Schema.optionalKey(Schema.Array(ModelSelection)),
@@ -1458,6 +1468,7 @@ export const ModelOrchestrationSettingsPatch = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
   autoAdaptEffort: Schema.optionalKey(Schema.Boolean),
   primaryOrchestrator: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  primaryOrchestratorFallbacks: Schema.optionalKey(Schema.Array(ModelSelection)),
   roleBindings: Schema.optionalKey(Schema.Record(Schema.String, ModelOrchestrationRoleBinding)),
   roleBindingPatches: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.NullOr(ModelOrchestrationRoleBinding)),
@@ -2133,6 +2144,9 @@ export const ServerSettingsPatch = Schema.Struct({
             enabled: Schema.optionalKey(Schema.Boolean),
             allowedProviders: Schema.optionalKey(ForwardCompatibleArray(ProviderDriverKind)),
             autoRedeemResetCredits: Schema.optionalKey(Schema.Boolean),
+            httpProtocol: Schema.optionalKey(Schema.NullOr(HttpQuotaProtocol)),
+            targetInstanceId: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
+            lowBalanceThresholdUsd: Schema.optionalKey(Schema.NullOr(NonNegativeFinite)),
           }),
         ]),
       ),

@@ -78,6 +78,7 @@ const runtimeConfig = ({
   usageAccess: _usageAccess,
   billingKind: _billingKind,
   autoRedeemResetCredits: _autoRedeemResetCredits,
+  routingPriority: _routingPriority,
   quotaMode: _quotaMode,
   linkedUsageSourceId: _linkedUsageSourceId,
   linkedUsageSourceEndpoint: _linkedUsageSourceEndpoint,

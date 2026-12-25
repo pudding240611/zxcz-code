@@ -1485,9 +1485,17 @@ const make = Effect.gen(function* () {
       );
     if (!quotaRouting) return selection;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-    const shouldRoute =
-      settings.modelOrchestration.enabled ||
-      !(yield* quotaRouting.isInstanceHealthyForModel({
+    const primaryChain = settings.modelOrchestration.enabled
+      ? QuotaRoutingService.resolveOrchestrationModelChain(settings.modelOrchestration, "primary")
+      : [];
+    const chain = [
+      selection,
+      ...primaryChain.filter(
+        (entry) => entry.instanceId !== selection.instanceId || entry.model !== selection.model,
+      ),
+    ];
+    if (!settings.modelOrchestration.enabled) {
+      const healthy = yield* quotaRouting.isInstanceHealthyForModel({
         instanceId: selection.instanceId,
         model: selection.model,
         projectId: project.id,
@@ -1495,15 +1503,26 @@ const make = Effect.gen(function* () {
         settings,
         orchestrationCapableInstanceIds,
         nowMs: now,
-      }));
-    if (!shouldRoute) return selection;
-    const routed = yield* quotaRouting.selectForModel({
-      model: selection.model,
-      sourceDriver: providers.find((entry) => entry.instanceId === selection.instanceId)?.driver,
-      sourceOptions: selection.options,
-      preferredInstanceId: selection.instanceId,
+      });
+      if (healthy) return selection;
+      const routed = yield* quotaRouting.selectForModel({
+        model: selection.model,
+        sourceDriver: providers.find((entry) => entry.instanceId === selection.instanceId)?.driver,
+        sourceOptions: selection.options,
+        preferredInstanceId: selection.instanceId,
+        projectId: project.id,
+        allowBalanceRelay: false,
+        providers,
+        settings,
+        orchestrationCapableInstanceIds,
+        nowMs: now,
+      });
+      return Option.isSome(routed) ? routed.value.modelSelection : selection;
+    }
+    const routed = yield* quotaRouting.selectForChain({
+      chain,
       projectId: project.id,
-      allowBalanceRelay: settings.modelOrchestration.enabled,
+      allowBalanceRelay: true,
       providers,
       settings,
       orchestrationCapableInstanceIds,
@@ -1850,125 +1869,89 @@ const make = Effect.gen(function* () {
     const routing = input.settings.modelOrchestration;
     const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
     let specialist: ModelSelection | undefined;
-    const binding =
+    const roleChain =
       routing.enabled &&
       input.skipProjectEnablementFilter !== true &&
       requestedInstanceId === undefined &&
       requestedDriver === undefined &&
       input.target?.model === undefined
-        ? input.role !== undefined
-          ? ((Object.hasOwn(routing.roleBindings, role) ? routing.roleBindings[role] : undefined) ??
-            (Object.hasOwn(routing.roleBindings, "general")
-              ? routing.roleBindings.general
-              : undefined))
-          : routing.primaryOrchestrator !== null
-            ? { primary: routing.primaryOrchestrator }
-            : undefined
-        : undefined;
+        ? QuotaRoutingService.resolveOrchestrationModelChain(
+            routing,
+            input.role !== undefined ? input.role : "primary",
+          )
+        : [];
     const now = yield* Clock.currentTimeMillis;
     const remoteWorkspace = input.remoteWorkspace === true;
-    if (binding) {
-      for (const selection of [binding.primary, ...(binding.fallbacks ?? [])]) {
-        const provider = input.providers.find(
-          (candidate) => candidate.instanceId === selection.instanceId,
-        );
+    const validateChainSelection = Effect.fn("OrchestratorMcpService.validateChainSelection")(
+      function* (
+        selection: ModelSelection,
+        provider: ServerProvider,
+        fallbackDescriptors?: NonNullable<
+          ServerProvider["models"][number]["capabilities"]
+        >["optionDescriptors"],
+      ) {
         const selectionModel =
-          provider !== undefined
-            ? (antigravitySuffixedModel(provider, selection.model)?.model ?? selection.model)
-            : selection.model;
-        const advertised =
-          provider !== undefined ? advertisedModel(provider, selectionModel) : undefined;
-        const directUsable =
-          provider !== undefined &&
-          providerConstraints(provider, orchestrationCapableInstanceIds.has(selection.instanceId))
-            .length === 0 &&
-          resolveProjectProviderInstanceEnabled(
-            input.settings,
-            input.parent.thread.projectId,
-            selection.instanceId,
-          ) &&
-          (provider.models.length === 0 || advertised !== undefined) &&
-          (quotaRouting !== undefined
-            ? yield* quotaRouting.isInstanceHealthyForModel({
-                instanceId: selection.instanceId,
-                model: advertised?.slug ?? selectionModel,
-                projectId: input.parent.thread.projectId,
-                runtimeMode: input.parent.thread.runtimeMode,
-                remoteWorkspace,
-                providers: input.providers,
-                settings: input.settings,
-                orchestrationCapableInstanceIds,
-                nowMs: now,
-              })
-            : !exhaustedUsageWindow(provider, now, advertised?.slug ?? selectionModel));
-        if (provider && directUsable) {
-          const validOptions = yield* Effect.option(
-            validateModelOptions(provider, selectionModel, selection.options),
-          );
-          if (Option.isSome(validOptions)) {
-            if (input.skipAgentModeRefusal === true) {
-              specialist = selection;
-              break;
-            }
-            const modeAllowed = yield* Effect.option(
-              refuseAgentModePick({
-                callerRuntimeMode: input.parent.thread.runtimeMode,
-                picked: validOptions.value,
-                descriptors: advertised?.capabilities?.optionDescriptors ?? [],
-                held:
-                  selection.instanceId === input.parent.thread.modelSelection.instanceId
-                    ? input.parent.thread.modelSelection.options
-                    : undefined,
-              }),
-            );
-            if (Option.isSome(modeAllowed)) {
-              specialist = selection;
-              break;
-            }
-          }
+          antigravitySuffixedModel(provider, selection.model)?.model ?? selection.model;
+        const advertised = advertisedModel(provider, selectionModel);
+        const validOptions = yield* Effect.option(
+          validateModelOptions(provider, selectionModel, selection.options),
+        );
+        if (Option.isNone(validOptions)) return false;
+        if (input.skipAgentModeRefusal === true) return true;
+        const modeAllowed = yield* Effect.option(
+          refuseAgentModePick({
+            callerRuntimeMode: input.parent.thread.runtimeMode,
+            picked: validOptions.value,
+            descriptors: advertised?.capabilities?.optionDescriptors ?? fallbackDescriptors ?? [],
+            held:
+              selection.instanceId === input.parent.thread.modelSelection.instanceId
+                ? input.parent.thread.modelSelection.options
+                : undefined,
+          }),
+        );
+        return Option.isSome(modeAllowed);
+      },
+    );
+    if (roleChain.length > 0) {
+      if (quotaRouting !== undefined) {
+        const routed = yield* quotaRouting.selectForChain({
+          chain: roleChain,
+          projectId: input.parent.thread.projectId,
+          runtimeMode: input.parent.thread.runtimeMode,
+          remoteWorkspace,
+          allowBalanceRelay: routing.enabled,
+          providers: input.providers,
+          settings: input.settings,
+          orchestrationCapableInstanceIds,
+          nowMs: now,
+          validateCandidate: (candidate, candidateProvider, descriptors) =>
+            validateChainSelection(candidate, candidateProvider, descriptors),
+        });
+        if (Option.isSome(routed)) {
+          specialist = routed.value.modelSelection;
         }
-        if (quotaRouting !== undefined) {
-          const routed = yield* quotaRouting.selectForModel({
-            model: selectionModel,
-            sourceDriver: provider?.driver,
-            sourceOptions: selection.options,
-            preferredInstanceId: selection.instanceId,
-            projectId: input.parent.thread.projectId,
-            runtimeMode: input.parent.thread.runtimeMode,
-            remoteWorkspace,
-            allowBalanceRelay: routing.enabled,
-            providers: input.providers,
-            settings: input.settings,
-            orchestrationCapableInstanceIds,
-            nowMs: now,
-          });
-          if (Option.isSome(routed)) {
-            const candidate = routed.value.modelSelection;
-            const candidateProvider = routed.value.provider;
-            const candidateAdvertised = advertisedModel(candidateProvider, candidate.model);
-            const validOptions = yield* Effect.option(
-              validateModelOptions(candidateProvider, candidate.model, candidate.options),
-            );
-            if (Option.isSome(validOptions)) {
-              const modeAllowed =
-                input.skipAgentModeRefusal === true
-                  ? Option.some(undefined)
-                  : yield* Effect.option(
-                      refuseAgentModePick({
-                        callerRuntimeMode: input.parent.thread.runtimeMode,
-                        picked: validOptions.value,
-                        descriptors: candidateAdvertised?.capabilities?.optionDescriptors ?? [],
-                        held:
-                          candidate.instanceId === input.parent.thread.modelSelection.instanceId
-                            ? input.parent.thread.modelSelection.options
-                            : undefined,
-                      }),
-                    );
-              if (Option.isSome(modeAllowed)) {
-                specialist = candidate;
-                break;
-              }
-            }
+      } else {
+        for (const selection of roleChain) {
+          const provider = input.providers.find(
+            (candidate) => candidate.instanceId === selection.instanceId,
+          );
+          if (!provider) continue;
+          const selectionModel =
+            antigravitySuffixedModel(provider, selection.model)?.model ?? selection.model;
+          const advertised = advertisedModel(provider, selectionModel);
+          const directUsable =
+            providerConstraints(provider, orchestrationCapableInstanceIds.has(selection.instanceId))
+              .length === 0 &&
+            resolveProjectProviderInstanceEnabled(
+              input.settings,
+              input.parent.thread.projectId,
+              selection.instanceId,
+            ) &&
+            (provider.models.length === 0 || advertised !== undefined) &&
+            !exhaustedUsageWindow(provider, now, advertised?.slug ?? selectionModel);
+          if (directUsable && (yield* validateChainSelection(selection, provider))) {
+            specialist = selection;
+            break;
           }
         }
       }
