@@ -15012,6 +15012,133 @@ it.layer(makeLayerTest({ autoResumeLimitedThreads: true }))("usage-limit recover
       }
     }),
   );
+
+  it.effect("enforces server-only provenance and preserves lineage on quotaFailoverOfRunId", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("failover:server-only");
+      const projectId = ProjectId.make("failover:project:server-only");
+      yield* seedProject({
+        projectId,
+        title: "Failover project",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("failover:create"),
+        threadId,
+        projectId,
+        title: "Failover thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("failover:initial"),
+        threadId,
+        messageId: MessageId.make("failover:initial"),
+        text: "Review this change.",
+        attachments: [],
+        taskRole: "review",
+        outputSchema: { type: "object" },
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const initialRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* events.write({
+        commandId: CommandId.make("failover:mark-failed"),
+        events: [
+          {
+            id: EventId.make("failover:run-failed"),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...initialRun, status: "failed", completedAt: now },
+          },
+          {
+            id: EventId.make("failover:turn-item-error"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("failover:turn-item-error"),
+              type: "error",
+              threadId,
+              runId: initialRun.id,
+              nodeId: initialRun.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "failed",
+              title: "Usage limit reached",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                code: "usageLimitExceeded",
+                retryable: null,
+              },
+            },
+          },
+        ],
+      });
+
+      const forged = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("failover:forged"),
+          messageId: MessageId.make("failover:forged"),
+          threadId,
+          quotaFailoverOfRunId: initialRun.id,
+          modelSelection: { instanceId: alternateInstanceId, model: "gpt-5.5" },
+          text: "Continue where you left off.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.flip);
+      assert.equal(forged._tag, "OrchestratorDispatchError");
+      assert.include(String(forged.cause), "server-only");
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("failover:hop1"),
+        messageId: MessageId.make("failover:hop1"),
+        threadId,
+        quotaFailoverOfRunId: initialRun.id,
+        modelSelection: { instanceId: alternateInstanceId, model: "gpt-5.5" },
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(after.runs, 2);
+      const failoverRun = after.runs[1]!;
+      assert.equal(failoverRun.providerInstanceId, alternateInstanceId);
+      assert.equal(failoverRun.quotaFailoverOfRunId, initialRun.id);
+      assert.isUndefined(failoverRun.quotaContinuation);
+      assert.equal(failoverRun.taskRole, "review");
+      assert.deepEqual(failoverRun.outputSchema, { type: "object" });
+    }),
+  );
 });
 
 const queueResumeDisabledInstanceProjectId = ProjectId.make(

@@ -1155,3 +1155,33 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
     ).toBeNull();
   });
 });
+
+describe("usageLimitSources setPolicy", () => {
+  it("persists autoRedeemResetCredits without dropping other source fields", () => {
+    const sourceId = UsageLimitSourceId.make("cpa-main");
+    const base = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      usageLimitSources: {
+        [sourceId]: {
+          kind: "cliproxy",
+          url: "https://hub.example.test",
+          managementKey: "secret",
+          enabled: true,
+        },
+      },
+    });
+    const updated = applyServerSettingsPatch(base, {
+      usageLimitSources: {
+        [sourceId]: {
+          operation: "setPolicy",
+          autoRedeemResetCredits: true,
+        },
+      },
+    });
+    expect(updated.usageLimitSources[sourceId]).toMatchObject({
+      kind: "cliproxy",
+      url: "https://hub.example.test",
+      enabled: true,
+      autoRedeemResetCredits: true,
+    });
+  });
+});

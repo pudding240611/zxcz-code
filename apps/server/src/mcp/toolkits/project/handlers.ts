@@ -33,6 +33,7 @@ import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import * as QuotaRoutingService from "../../../usage/QuotaRoutingService.ts";
 import {
   resolveProjectFileBackedSetting,
   resolveProjectSettings,
@@ -467,7 +468,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         // project's effective defaults, as the composer does. Its mode stays
         // within the ceiling it was approved with.
         const projectDefaults = caller === undefined ? projectSettings : undefined;
-        const modelSelection =
+        let modelSelection =
           validatedModelSelection ??
           launchedModel ??
           caller?.modelSelection ??
@@ -484,6 +485,42 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               }).selection
             : null) ??
           undefined;
+        if (
+          !replaying &&
+          validatedModelSelection === undefined &&
+          launchedModel === undefined &&
+          caller === undefined &&
+          projectDefaults !== undefined &&
+          modelSelection !== undefined
+        ) {
+          const quotaRoutingOption = yield* Effect.serviceOption(
+            QuotaRoutingService.QuotaRoutingService,
+          );
+          if (Option.isSome(quotaRoutingOption)) {
+            const quotaRouting = quotaRoutingOption.value;
+            const shouldRoute =
+              projectDefaults.modelOrchestration.enabled ||
+              !(yield* quotaRouting.isInstanceHealthyForModel({
+                instanceId: modelSelection.instanceId,
+                model: modelSelection.model,
+                projectId,
+                runtimeMode: input.runtimeMode ?? projectDefaults.defaultRuntimeMode,
+              }));
+            if (shouldRoute) {
+              const routed = yield* quotaRouting.selectForModel({
+                model: modelSelection.model,
+                sourceOptions: modelSelection.options,
+                preferredInstanceId: modelSelection.instanceId,
+                projectId,
+                runtimeMode: input.runtimeMode ?? projectDefaults.defaultRuntimeMode,
+                allowBalanceRelay: projectDefaults.modelOrchestration.enabled,
+              });
+              if (Option.isSome(routed)) {
+                modelSelection = routed.value.modelSelection;
+              }
+            }
+          }
+        }
         if (modelSelection === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",

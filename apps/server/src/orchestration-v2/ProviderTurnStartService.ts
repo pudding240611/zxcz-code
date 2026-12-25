@@ -2553,6 +2553,7 @@ export const layer: Layer.Layer<
             !manualResume &&
             run.restartContinuationOfRunId === undefined &&
             run.usageLimitContinuationOfRunId === undefined &&
+            run.quotaFailoverOfRunId === undefined &&
             run.workflowOwner === undefined &&
             run.delegatedTaskId === undefined;
           // The native resume RPC can succeed while persisted input still rejects every turn.

@@ -167,7 +167,9 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as AntigravityUsageEstimate from "./usage/AntigravityUsageEstimate.ts";
+import * as AutoResetCreditService from "./usage/AutoResetCreditService.ts";
 import * as QuotaEffortLearner from "./usage/QuotaEffortLearner.ts";
+import * as QuotaRoutingService from "./usage/QuotaRoutingService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
@@ -739,6 +741,15 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
       Layer.provide(ProjectionStoreV2.layer),
       Layer.provide(layerPullRequestService),
       Layer.provide(RuntimeLayer.layerProjectService),
+    ),
+  ),
+  Layer.provideMerge(
+    AutoResetCreditService.layer.pipe(
+      Layer.provideMerge(
+        QuotaRoutingService.layer.pipe(
+          Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+        ),
+      ),
     ),
   ),
 );

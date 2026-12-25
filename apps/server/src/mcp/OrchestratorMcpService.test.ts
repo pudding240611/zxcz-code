@@ -78,6 +78,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -5643,6 +5645,131 @@ describe("OrchestratorMcpService provider resolution", () => {
       assert.equal(error.code, "invalid_request");
       assert.include(error.message, "Unknown option bogus");
     }),
+  );
+
+  it.effect(
+    "routes delegate_task with target.model away from an exhausted parent instance via QuotaRoutingService",
+    () =>
+      Effect.gen(function* () {
+        const nowIso = "2026-09-13T00:00:00.000Z";
+        const resetIso = "2026-09-13T05:00:00.000Z";
+        yield* TestClock.setTime(Date.parse(nowIso));
+        const siblingInstanceId = ProviderInstanceId.make("codex_alt");
+        const commands: Array<{
+          readonly modelSelection?: { readonly instanceId?: string; readonly model?: string };
+        }> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: siblingInstanceId,
+          model: "gpt-5.4",
+          status: "running",
+          result: null,
+        };
+        const codexDriver = ProviderDriverKind.make("codex");
+        const providers: ReadonlyArray<ServerProvider> = [
+          {
+            ...providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            checkedAt: nowIso,
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [
+                {
+                  id: "primary",
+                  kind: "session",
+                  label: "Session",
+                  usedPercent: 100,
+                  resetsAt: resetIso,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+          {
+            ...providerSnapshot({
+              instanceId: siblingInstanceId,
+              driver: codexDriver,
+              model: "gpt-5.4",
+            }),
+            checkedAt: nowIso,
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [
+                {
+                  id: "primary",
+                  kind: "session",
+                  label: "Session",
+                  usedPercent: 10,
+                  resetsAt: resetIso,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+        ];
+        const baseDeps = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(
+                  command as {
+                    readonly modelSelection?: {
+                      readonly instanceId?: string;
+                      readonly model?: string;
+                    };
+                  },
+                );
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [codexInstanceId]: { driver: codexDriver, enabled: true },
+              [siblingInstanceId]: { driver: codexDriver, enabled: true },
+            },
+          }),
+          providerRegistryLayer(providers),
+          adapterRegistryLayer([codexInstanceId, siblingInstanceId]),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({
+            current: Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const deps = Layer.provideMerge(QuotaRoutingService.layer, baseDeps);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Handle overflow.",
+            target: yield* decodeTarget({ model: "gpt-5.4" }),
+            mode: "async",
+            clientRequestId: "quota-routing-sibling",
+          });
+          assert.equal(commands[0]?.modelSelection?.instanceId, siblingInstanceId);
+          assert.equal(commands[0]?.modelSelection?.model, "gpt-5.4");
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(deps))));
+      }),
   );
 
   it.effect(

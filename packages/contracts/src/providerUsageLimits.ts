@@ -45,6 +45,8 @@ export const ServerProviderResetCreditOption = Schema.Struct({
   description: TrimmedNonEmptyString,
   availableCount: NonNegativeInt,
   expiresAt: Schema.optional(IsoDateTime),
+  /** Usage window ids cleared by this grant, or `"*"` for a full reset. */
+  windowIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ServerProviderResetCreditOption = typeof ServerProviderResetCreditOption.Type;
 

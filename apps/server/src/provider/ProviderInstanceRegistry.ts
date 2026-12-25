@@ -76,6 +76,8 @@ const runtimeConfig = ({
   displayName: _displayName,
   accentColor: _accentColor,
   usageAccess: _usageAccess,
+  billingKind: _billingKind,
+  autoRedeemResetCredits: _autoRedeemResetCredits,
   quotaMode: _quotaMode,
   linkedUsageSourceId: _linkedUsageSourceId,
   linkedUsageSourceEndpoint: _linkedUsageSourceEndpoint,

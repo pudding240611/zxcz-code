@@ -122,6 +122,7 @@ export function withCreationProvenance(
       const {
         workflowOwner: _workflowOwner,
         usageLimitContinuationOfRunId: _usageLimitContinuationOfRunId,
+        quotaFailoverOfRunId: _quotaFailoverOfRunId,
         usageLimitRecoveryRequestId: _usageLimitRecoveryRequestId,
         ...rest
       } = command;

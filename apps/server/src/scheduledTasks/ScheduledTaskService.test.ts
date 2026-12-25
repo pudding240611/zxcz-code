@@ -37,6 +37,8 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
@@ -1431,4 +1433,84 @@ it.effect("a task paused while the scheduler checks for a queued run does not st
       assert.deepEqual(yield* handoff, Option.some("accepted"));
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "fails over a fresh scheduled task away from an unhealthy instance without mutating the saved task",
+  () =>
+    Effect.gen(function* () {
+      const configuredId = ProviderInstanceId.make("codex");
+      const healthyId = ProviderInstanceId.make("codex_healthy");
+      const launchedSelections: Array<{
+        readonly instanceId: ProviderInstanceId;
+        readonly model: string;
+      }> = [];
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest({
+              modelOrchestration: {
+                enabled: false,
+                autoAdaptEffort: true,
+                primaryOrchestrator: null,
+                roleBindings: {},
+              },
+            }),
+            Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+              isInstanceHealthyForModel: ({ instanceId }) =>
+                Effect.succeed(instanceId !== configuredId),
+              selectForModel: ({ model }) =>
+                Effect.succeedSome({
+                  modelSelection: { instanceId: healthyId, model },
+                  provider: {} as never,
+                  tier: 2,
+                  accountIdentity: { key: "codex:email:healthy", kind: "single" },
+                  reason: "failover",
+                }),
+            }),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+              launch: (input) =>
+                Effect.sync(() => {
+                  launchedSelections.push(input.modelSelection);
+                  return {
+                    threadId: ThreadId.make("thread:launched-failover"),
+                    resumed: false,
+                  } as never;
+                }),
+            }),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          id: ScheduledTaskId.make("task:quota-failover"),
+          title: "Daily summary",
+          prompt: "Summarize changes",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: ProjectId.make("project:test"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: configuredId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const runResult = yield* service.runNow({ id: task.id });
+        assert.equal(runResult.threadId, ThreadId.make("thread:launched-failover"));
+        assert.deepEqual(launchedSelections, [{ instanceId: healthyId, model: "gpt-5.4" }]);
+        const persisted = (yield* service.list()).tasks.find(
+          (candidate) => candidate.id === task.id,
+        );
+        assert.deepEqual(persisted?.modelSelection, { instanceId: configuredId, model: "gpt-5.4" });
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
