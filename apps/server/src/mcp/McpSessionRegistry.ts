@@ -1,4 +1,5 @@
 import { RemoteRoutes } from "../workspace/RemoteBinding.ts";
+import { RemoteDiagnostics } from "../workspace/RemoteDiagnostics.ts";
 import { makeFileBackedRemoteRoutesOptions } from "../workspace/RemotePersistence.ts";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -103,14 +104,16 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const remoteDiag = Option.getOrUndefined(yield* Effect.serviceOption(RemoteDiagnostics));
   const remoteRoutes = Option.isSome(serverConfig)
     ? new RemoteRoutes(
         makeFileBackedRemoteRoutesOptions({
           stateDir: serverConfig.value.stateDir,
           secretsDir: serverConfig.value.secretsDir,
+          ...(remoteDiag ? { diag: remoteDiag } : {}),
         }),
       )
-    : new RemoteRoutes();
+    : new RemoteRoutes(remoteDiag ? { diag: remoteDiag } : undefined);
   yield* Effect.promise(() => remoteRoutes.loadPersistedState());
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
   const { now } = options;

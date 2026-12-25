@@ -30,6 +30,13 @@ import {
   type RemoteBinding,
 } from "./RemoteBinding.ts";
 import {
+  DISABLED_REMOTE_DIAG_SINK,
+  RemoteDiagnostics,
+  type McpWireMetrics,
+  type RemoteDiagErrorKind,
+  type RemoteDiagSink,
+} from "./RemoteDiagnostics.ts";
+import {
   isSessionExpiredControlError,
   isTransientControlTransportError,
 } from "./RemoteJobBridge.ts";
@@ -64,6 +71,7 @@ interface RemoteGitTransportOptions {
   readonly capturedServices?: CapturedRemoteServices | undefined;
   readonly commitParentPolicy?: RemoteCommitParentPolicy | undefined;
   readonly enableSessionPool?: boolean | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
 }
 
 interface ParsedLogCommit {
@@ -1286,22 +1294,45 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
   operation: string,
   command: string,
   rawCwd: string,
+  phase: RemoteGitOperationPhase,
   captured?: CapturedRemoteServices | undefined,
+  explicitDiag?: RemoteDiagSink | undefined,
 ) {
+  const diag =
+    explicitDiag ??
+    Option.getOrUndefined(yield* Effect.serviceOption(RemoteDiagnostics)) ??
+    (captured?.remoteDiag ? Option.getOrUndefined(captured.remoteDiag) : undefined) ??
+    DISABLED_REMOTE_DIAG_SINK;
+  const startedAt = diag.enabled ? performance.now() : 0;
+  const failContext = (detail: string, runnerId = "unknown", projectId?: string) => {
+    if (diag.enabled) {
+      diag.emit({
+        event: "remote.git_adapter",
+        phase,
+        runnerId,
+        projectId,
+        durationMs: Math.max(0, performance.now() - startedAt),
+        rpcCount: 0,
+        outcome: "error",
+        errorKind: "remote_error",
+      });
+    }
+    return makeGitCommandError(operation, command, rawCwd, detail);
+  };
+
   const inspected = yield* inspectRemoteWorkspaceCwd(rawCwd, captured);
   if (inspected.kind === "native") {
     return null;
   }
   if (inspected.kind === "remote-invalid") {
-    return yield* makeGitCommandError(operation, command, rawCwd, inspected.detail);
+    return yield* failContext(inspected.detail);
   }
   const validated = normalizedBinding(inspected.binding);
   if (!validated) {
-    return yield* makeGitCommandError(
-      operation,
-      command,
-      rawCwd,
+    return yield* failContext(
       "Remote workspace binding is invalid.",
+      "unknown",
+      inspected.projectId,
     );
   }
   const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
@@ -1314,11 +1345,10 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
     captured ? captured.serverConfig : Option.none(),
   );
   if (Option.isNone(fsOpt) || Option.isNone(pathOpt) || Option.isNone(configOpt)) {
-    return yield* makeGitCommandError(
-      operation,
-      command,
-      rawCwd,
+    return yield* failContext(
       "Remote workspace configuration is unavailable.",
+      validated.runnerId,
+      inspected.projectId,
     );
   }
   const token = yield* readValidatedRemoteToken(inspected.cwd, inspected.projectId).pipe(
@@ -1326,11 +1356,10 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
     Effect.provideService(Path.Path, pathOpt.value),
     Effect.provideService(ServerConfig, configOpt.value),
     Effect.mapError(() =>
-      makeGitCommandError(
-        operation,
-        command,
-        rawCwd,
+      failContext(
         "Remote workspace placeholder directory or token is invalid or unavailable.",
+        validated.runnerId,
+        inspected.projectId,
       ),
     ),
   );
@@ -1338,6 +1367,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
     ...inspected,
     binding: { ...validated, access: "read-only" as const } satisfies RemoteBinding,
     token,
+    diag,
   };
 });
 
@@ -1439,13 +1469,62 @@ async function initReadOnlyMcpSession(
   token: string,
   transport: typeof fetch | undefined,
   signal: AbortSignal,
+  diag: RemoteDiagSink = DISABLED_REMOTE_DIAG_SINK,
+  projectId?: string,
 ): Promise<PooledReadOnlySession> {
   const sendWithSignal = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     transport,
   });
-  const initRes = await sendWithSignal(
+  const callInitStep = async (
+    method: "initialize" | "notifications/initialized" | "tools/list",
+    params: unknown,
+    notify: boolean,
+  ): Promise<Record<string, unknown>> => {
+    const startedAt = diag.enabled ? performance.now() : 0;
+    let wire: McpWireMetrics | undefined;
+    try {
+      return await sendWithSignal(
+        method,
+        params,
+        notify,
+        signal,
+        diag.enabled
+          ? (metrics) => {
+              wire = metrics;
+            }
+          : undefined,
+      );
+    } catch (err) {
+      if (diag.enabled && (method === "initialize" || method === "tools/list")) {
+        const errorKind: RemoteDiagErrorKind =
+          wire?.errorKind ??
+          (isSessionExpiredControlError(err)
+            ? "session_expired"
+            : isTransientControlTransportError(err)
+              ? "transport_error"
+              : "remote_error");
+        diag.emit({
+          event: "remote.git_adapter",
+          phase: "git_rpc",
+          runnerId: binding.runnerId,
+          projectId,
+          toolName: method,
+          durationMs: Math.max(0, performance.now() - startedAt),
+          mcpRttMs: wire?.mcpRttMs,
+          requestBytes: wire?.requestBytes,
+          responseBytes: wire?.responseBytes,
+          sessionReused: false,
+          outcome: errorKind === "timeout" ? "timeout" : "error",
+          errorKind,
+        });
+      }
+      throw err;
+    }
+  };
+  const initStartedAt = diag.enabled ? performance.now() : 0;
+  const initRes = await callInitStep(
     "initialize",
     {
       protocolVersion: "2025-03-26",
@@ -1453,14 +1532,40 @@ async function initReadOnlyMcpSession(
       clientInfo: { name: "workspace-git", version: "1" },
     },
     false,
-    signal,
   );
   if (isMcpErrorEnvelope(initRes) || !parseZxczV1InitCapabilities(initRes)) {
+    if (diag.enabled) {
+      diag.emit({
+        event: "remote.git_adapter",
+        phase: "git_rpc",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "initialize",
+        durationMs: Math.max(0, performance.now() - initStartedAt),
+        sessionReused: false,
+        outcome: "error",
+        errorKind: "protocol_error",
+      });
+    }
     throw new Error("Remote runner does not support the zxcz-v1 protocol.");
   }
-  await sendWithSignal("notifications/initialized", {}, true, signal);
-  const listed = await sendWithSignal("tools/list", {}, false, signal);
+  await callInitStep("notifications/initialized", {}, true);
+  const listStartedAt = diag.enabled ? performance.now() : 0;
+  const listed = await callInitStep("tools/list", {}, false);
   if (isMcpErrorEnvelope(listed) || !Array.isArray(listed.tools)) {
+    if (diag.enabled) {
+      diag.emit({
+        event: "remote.git_adapter",
+        phase: "git_rpc",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "tools/list",
+        durationMs: Math.max(0, performance.now() - listStartedAt),
+        sessionReused: false,
+        outcome: "error",
+        errorKind: "protocol_error",
+      });
+    }
     throw new Error("Remote runner failed to list tools.");
   }
   const rawTools = new Set<string>();
@@ -1476,12 +1581,39 @@ async function initReadOnlyMcpSession(
   };
 }
 
+interface GitRpcDiagContext {
+  readonly diag: RemoteDiagSink;
+  readonly projectId?: string | undefined;
+  readonly sessionReused: boolean;
+  readonly onRpc: () => void;
+}
+
+function extractGitOutputFileCount(
+  tool: string,
+  output: Readonly<Record<string, unknown>>,
+): number | undefined {
+  if (tool === "review_changes" || tool === "read_workspace_changes") {
+    if (Array.isArray(output.files)) return output.files.length;
+    const diff = asJsonRecord(output.diff);
+    if (Array.isArray(diff?.files)) return diff.files.length;
+  }
+  if (tool === "read_files" && Array.isArray(output.items)) {
+    return output.items.length;
+  }
+  if (tool === "read_git_log" && Array.isArray(output.commits)) {
+    return output.commits.length;
+  }
+  return undefined;
+}
+
 function makeReadOnlyGitClient(
   binding: RemoteBinding,
   session: PooledReadOnlySession,
   callSignal: AbortSignal,
+  rpcDiag: GitRpcDiagContext,
 ): ReadOnlyRemoteGitClient {
   const policy = workspacePolicy({ ...binding, access: "read-only" });
+  const diag = rpcDiag.diag;
   const redactDisplayText = (text: string): string => {
     if (text.length === 0) return "";
     const neutralized = scrubBranding(text).replace(
@@ -1496,21 +1628,70 @@ function makeReadOnlyGitClient(
     }
   };
 
+  const emitRpc = (
+    tool: string,
+    startedAt: number,
+    wire: McpWireMetrics | undefined,
+    outcome: "ok" | "error" | "timeout",
+    errorKind?: RemoteDiagErrorKind,
+    fileCount?: number,
+  ) => {
+    if (!diag.enabled) return;
+    diag.emit({
+      event: "remote.git_adapter",
+      phase: "git_rpc",
+      runnerId: binding.runnerId,
+      projectId: rpcDiag.projectId,
+      toolName: tool,
+      durationMs: Math.max(0, performance.now() - startedAt),
+      mcpRttMs: wire?.mcpRttMs,
+      requestBytes: wire?.requestBytes,
+      responseBytes: wire?.responseBytes,
+      fileCount,
+      sessionReused: rpcDiag.sessionReused,
+      outcome,
+      errorKind: outcome === "ok" ? undefined : (errorKind ?? wire?.errorKind ?? "remote_error"),
+    });
+  };
+
   const callTool = async (tool: string, args: Record<string, unknown>) => {
+    const startedAt = diag.enabled ? performance.now() : 0;
     if (!session.rawTools.has(tool)) {
+      emitRpc(tool, startedAt, undefined, "error", "tool_unavailable");
       throw new Error(`Remote runner does not expose ${tool}.`);
     }
-    const res = await session.sendWithSignal(
-      "tools/call",
-      {
-        name: tool,
-        arguments: { ...args, project: binding.remoteProject },
-      },
-      false,
-      callSignal,
-    );
+    rpcDiag.onRpc();
+    let wire: McpWireMetrics | undefined;
+    let res: Record<string, unknown>;
+    try {
+      res = await session.sendWithSignal(
+        "tools/call",
+        {
+          name: tool,
+          arguments: { ...args, project: binding.remoteProject },
+        },
+        false,
+        callSignal,
+        diag.enabled
+          ? (metrics) => {
+              wire = metrics;
+            }
+          : undefined,
+      );
+    } catch (err) {
+      const errKind: RemoteDiagErrorKind =
+        wire?.errorKind ??
+        (isSessionExpiredControlError(err)
+          ? "session_expired"
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "remote_error");
+      emitRpc(tool, startedAt, wire, errKind === "timeout" ? "timeout" : "error", errKind);
+      throw err;
+    }
     const sc = extractZxczStructuredContent(res);
     if (isMcpErrorEnvelope(res) || !sc || !sc.success) {
+      emitRpc(tool, startedAt, wire, "error", "tool_error");
       const rawCode =
         typeof sc?.output.error_kind === "string"
           ? sc.output.error_kind
@@ -1524,26 +1705,58 @@ function makeReadOnlyGitClient(
           : `Remote tool '${tool}' returned an error.`,
       );
     }
+    emitRpc(tool, startedAt, wire, "ok", undefined, extractGitOutputFileCount(tool, sc.output));
     return sc.output;
   };
 
   const readFiles = async (args: Record<string, unknown>) => {
+    const startedAt = diag.enabled ? performance.now() : 0;
     if (!session.rawTools.has("read_files")) {
+      emitRpc("read_files", startedAt, undefined, "error", "tool_unavailable");
       throw new Error("Remote runner does not expose read_files.");
     }
-    const res = await session.sendWithSignal(
-      "tools/call",
-      {
-        name: "read_files",
-        arguments: policy.args("read_files", args),
-      },
-      false,
-      callSignal,
-    );
+    rpcDiag.onRpc();
+    let wire: McpWireMetrics | undefined;
+    let res: Record<string, unknown>;
+    try {
+      res = await session.sendWithSignal(
+        "tools/call",
+        {
+          name: "read_files",
+          arguments: policy.args("read_files", args),
+        },
+        false,
+        callSignal,
+        diag.enabled
+          ? (metrics) => {
+              wire = metrics;
+            }
+          : undefined,
+      );
+    } catch (err) {
+      const errKind: RemoteDiagErrorKind =
+        wire?.errorKind ??
+        (isSessionExpiredControlError(err)
+          ? "session_expired"
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "remote_error");
+      emitRpc("read_files", startedAt, wire, errKind === "timeout" ? "timeout" : "error", errKind);
+      throw err;
+    }
     const sc = extractZxczStructuredContent(res);
     if (isMcpErrorEnvelope(res) || !sc || !sc.success) {
+      emitRpc("read_files", startedAt, wire, "error", "tool_error");
       throw new Error("Remote file read failed.");
     }
+    emitRpc(
+      "read_files",
+      startedAt,
+      wire,
+      "ok",
+      undefined,
+      extractGitOutputFileCount("read_files", sc.output),
+    );
     return sc.output;
   };
 
@@ -1577,6 +1790,8 @@ async function acquirePooledReadOnlySession(
   token: string,
   transport: typeof fetch | undefined,
   callerSignal: AbortSignal,
+  diag: RemoteDiagSink = DISABLED_REMOTE_DIAG_SINK,
+  projectId?: string,
 ): Promise<{ readonly session: PooledReadOnlySession; readonly reused: boolean }> {
   const now = performance.now();
   evictExpiredReadOnlySessions(bucket.pool, now);
@@ -1595,6 +1810,8 @@ async function acquirePooledReadOnlySession(
       token,
       transport,
       AbortSignal.timeout(READONLY_TIMEOUT_MS),
+      diag,
+      projectId,
     )
       .then((created) => {
         evictExpiredReadOnlySessions(bucket.pool, performance.now());
@@ -1617,64 +1834,150 @@ async function acquirePooledReadOnlySession(
   return { session, reused: false };
 }
 
+type RemoteGitOperationPhase =
+  | "read_local_status"
+  | "read_branch_commits"
+  | "read_diff_preview"
+  | "read_file_contents";
+
 async function withReadOnlyMcpClient<A>(
-  { binding, token }: { readonly binding: RemoteBinding; readonly token: string },
+  {
+    binding,
+    token,
+    projectId,
+    diag = DISABLED_REMOTE_DIAG_SINK,
+  }: {
+    readonly binding: RemoteBinding;
+    readonly token: string;
+    readonly projectId?: string | undefined;
+    readonly diag?: RemoteDiagSink | undefined;
+  },
   transport: typeof fetch | undefined,
   interrupt: AbortSignal,
   fn: (client: ReadOnlyRemoteGitClient) => Promise<A>,
   enableSessionPool?: boolean | undefined,
+  opDiag?: {
+    readonly phase: RemoteGitOperationPhase;
+    readonly fileCount?: ((result: A) => number | undefined) | undefined;
+  },
 ): Promise<A> {
-  const usePool = transport === undefined || enableSessionPool === true;
-  if (!usePool) {
-    const abort = new AbortController();
-    const callSignal = AbortSignal.any([
-      interrupt,
-      abort.signal,
-      AbortSignal.timeout(READONLY_TIMEOUT_MS),
-    ]);
-    try {
-      const session = await initReadOnlyMcpSession(binding, token, transport, callSignal);
-      return await fn(makeReadOnlyGitClient(binding, session, callSignal));
-    } finally {
-      abort.abort();
-    }
-  }
-
-  const bucket = getReadOnlySessionBucket(transport);
-  const tokenHash = NodeCrypto.createHash("sha256").update(token).digest("hex");
-  const key = `${binding.mcpEndpoint}\0${binding.remoteProject}\0${tokenHash}`;
-
-  const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(READONLY_TIMEOUT_MS)]);
-  const runAttempt = async (allowEvictRetry: boolean): Promise<A> => {
-    const { session } = await acquirePooledReadOnlySession(
-      bucket,
-      key,
-      binding,
-      token,
-      transport,
-      callSignal,
-    );
-    try {
-      const result = await fn(makeReadOnlyGitClient(binding, session, callSignal));
-      if (bucket.pool.get(key) === session) {
-        session.lastUsedAt = performance.now();
-        bucket.pool.delete(key);
-        bucket.pool.set(key, session);
-      }
-      return result;
-    } catch (err) {
-      const evictable = isSessionEvictableError(err);
-      if (evictable && bucket.pool.get(key) === session) {
-        bucket.pool.delete(key);
-      }
-      if (evictable && allowEvictRetry && !callSignal.aborted) {
-        return runAttempt(false);
-      }
-      throw err;
-    }
+  const opStartedAt = diag.enabled && opDiag ? performance.now() : 0;
+  let rpcCount = 0;
+  let lastSessionReused = false;
+  const onRpc = () => {
+    rpcCount += 1;
+  };
+  const emitOp = (outcome: "ok" | "error", result?: A, err?: unknown) => {
+    if (!diag.enabled || !opDiag) return;
+    const errorKind: RemoteDiagErrorKind | undefined =
+      outcome === "ok"
+        ? undefined
+        : isSessionExpiredControlError(err)
+          ? "session_expired"
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "remote_error";
+    diag.emit({
+      event: "remote.git_adapter",
+      phase: opDiag.phase,
+      runnerId: binding.runnerId,
+      projectId,
+      durationMs: Math.max(0, performance.now() - opStartedAt),
+      rpcCount,
+      fileCount: outcome === "ok" && result !== undefined ? opDiag.fileCount?.(result) : undefined,
+      sessionReused: lastSessionReused,
+      outcome,
+      errorKind,
+    });
   };
 
-  return runAttempt(true);
+  const runCore = async (): Promise<A> => {
+    const usePool = transport === undefined || enableSessionPool === true;
+    if (!usePool) {
+      const abort = new AbortController();
+      const callSignal = AbortSignal.any([
+        interrupt,
+        abort.signal,
+        AbortSignal.timeout(READONLY_TIMEOUT_MS),
+      ]);
+      try {
+        const session = await initReadOnlyMcpSession(
+          binding,
+          token,
+          transport,
+          callSignal,
+          diag,
+          projectId,
+        );
+        lastSessionReused = false;
+        return await fn(
+          makeReadOnlyGitClient(binding, session, callSignal, {
+            diag,
+            projectId,
+            sessionReused: false,
+            onRpc,
+          }),
+        );
+      } finally {
+        abort.abort();
+      }
+    }
+
+    const bucket = getReadOnlySessionBucket(transport);
+    const tokenHash = NodeCrypto.createHash("sha256").update(token).digest("hex");
+    const key = `${binding.mcpEndpoint}\0${binding.remoteProject}\0${tokenHash}`;
+
+    const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(READONLY_TIMEOUT_MS)]);
+    const runAttempt = async (allowEvictRetry: boolean): Promise<A> => {
+      const { session, reused } = await acquirePooledReadOnlySession(
+        bucket,
+        key,
+        binding,
+        token,
+        transport,
+        callSignal,
+        diag,
+        projectId,
+      );
+      lastSessionReused = reused;
+      try {
+        const result = await fn(
+          makeReadOnlyGitClient(binding, session, callSignal, {
+            diag,
+            projectId,
+            sessionReused: reused,
+            onRpc,
+          }),
+        );
+        if (bucket.pool.get(key) === session) {
+          session.lastUsedAt = performance.now();
+          bucket.pool.delete(key);
+          bucket.pool.set(key, session);
+        }
+        return result;
+      } catch (err) {
+        const evictable = isSessionEvictableError(err);
+        if (evictable && bucket.pool.get(key) === session) {
+          bucket.pool.delete(key);
+        }
+        if (evictable && allowEvictRetry && !callSignal.aborted) {
+          return runAttempt(false);
+        }
+        throw err;
+      }
+    };
+
+    return runAttempt(true);
+  };
+
+  try {
+    const result = await runCore();
+    emitOp("ok", result);
+    return result;
+  } catch (err) {
+    emitOp("error", undefined, err);
+    throw err;
+  }
 }
 
 export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLocalStatus")(
@@ -1686,7 +1989,9 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
       "RemoteGitAdapter.readLocalStatus",
       "remote review_changes",
       cwd,
+      "read_local_status",
       options?.capturedServices,
+      options?.diag,
     );
     if (!ctx) return null;
 
@@ -1790,6 +2095,10 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
             }
           },
           options?.enableSessionPool,
+          {
+            phase: "read_local_status",
+            fileCount: (res) => res.workingTree.files.length,
+          },
         ),
       catch: (cause) =>
         makeGitCommandError(
@@ -1975,7 +2284,9 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
       "RemoteGitAdapter.getBranchCommits",
       "remote read_git_log",
       input.cwd,
+      "read_branch_commits",
       options?.capturedServices,
+      options?.diag,
     );
     if (!ctx) return null;
 
@@ -2098,6 +2409,10 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
             } satisfies ReviewBranchCommitsResult;
           },
           options?.enableSessionPool,
+          {
+            phase: "read_branch_commits",
+            fileCount: (res) => res.commits.length,
+          },
         ),
       catch: (cause) =>
         makeGitCommandError(
@@ -2123,7 +2438,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       "RemoteGitAdapter.getDiffPreview",
       "remote review_changes",
       input.cwd,
+      "read_diff_preview",
       options?.capturedServices,
+      options?.diag,
     );
     if (!ctx) return null;
 
@@ -2403,6 +2720,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               };
             },
             options?.enableSessionPool,
+            {
+              phase: "read_diff_preview",
+              fileCount: (res) =>
+                res.sources.reduce((sum, src) => sum + (src.files?.length ?? 0), 0),
+            },
           ),
         catch: (cause) =>
           makeGitCommandError(
@@ -2943,6 +3265,10 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             };
           },
           options?.enableSessionPool,
+          {
+            phase: "read_diff_preview",
+            fileCount: (res) => res.sources.reduce((sum, src) => sum + (src.files?.length ?? 0), 0),
+          },
         ),
       catch: (cause) =>
         makeGitCommandError(
@@ -2972,7 +3298,9 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
       "RemoteGitAdapter.getDiffFileContents",
       "remote read_git_blob",
       input.cwd,
+      "read_file_contents",
       options?.capturedServices,
+      options?.diag,
     );
     if (!ctx) return null;
 
@@ -3095,6 +3423,9 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
             return { oldContents, newContents } satisfies ReviewDiffFileContentsResult;
           },
           options?.enableSessionPool,
+          {
+            phase: "read_file_contents",
+          },
         ),
       catch: (cause) =>
         makeGitCommandError(

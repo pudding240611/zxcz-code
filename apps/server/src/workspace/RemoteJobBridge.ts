@@ -1,4 +1,11 @@
 import type { RemoteBinding } from "./RemoteBinding.ts";
+import {
+  DISABLED_REMOTE_DIAG_SINK,
+  type McpWireMetrics,
+  type RemoteDiagErrorKind,
+  type RemoteDiagFenceVerdict,
+  type RemoteDiagSink,
+} from "./RemoteDiagnostics.ts";
 
 export interface RemoteStopResult {
   readonly attempted: boolean;
@@ -10,6 +17,7 @@ export interface RemoteStopResult {
 export interface RemoteControlCallOptions {
   readonly allowSessionRebuild?: boolean | undefined;
   readonly rebuildBudget?: { remaining: number } | undefined;
+  readonly onWireMetrics?: ((metrics: McpWireMetrics) => void) | undefined;
 }
 
 export interface RemotePendingExecution {
@@ -326,6 +334,8 @@ function isPureTransientControlFailure(
 
 export function createRemoteJobTracker(input: {
   readonly binding: RemoteBinding;
+  readonly projectId?: string | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
   readonly rawToolNames: ReadonlySet<string>;
   readonly canDiscoverJobs?: (() => boolean) | undefined;
   readonly canFenceExecutions?: (() => boolean) | undefined;
@@ -342,6 +352,7 @@ export function createRemoteJobTracker(input: {
   readonly executeRecoveryGraceMs?: number | undefined;
   readonly onStateChange?: (() => void) | undefined;
 }): RemoteJobTracker {
+  const diag = input.diag ?? DISABLED_REMOTE_DIAG_SINK;
   const notifyStateChange = () => {
     try {
       input.onStateChange?.();
@@ -1064,6 +1075,90 @@ export function createRemoteJobTracker(input: {
       ? input.canFenceExecutions()
       : input.rawToolNames.has("fence_execution_requests");
 
+  const emitControlRpcDiag = (
+    phase: "list_jobs" | "stop_job" | "observe_jobs" | "fence_execution_requests",
+    durationMs: number,
+    wire: McpWireMetrics | undefined,
+    outcome: "ok" | "error" | "timeout",
+    errorKind?: RemoteDiagErrorKind,
+  ) => {
+    if (!diag.enabled) return;
+    diag.emit({
+      event: "remote.job_bridge",
+      phase,
+      runnerId: input.binding.runnerId,
+      projectId: input.projectId,
+      toolName: phase,
+      durationMs,
+      mcpRttMs: wire?.mcpRttMs,
+      requestBytes: wire?.requestBytes,
+      responseBytes: wire?.responseBytes,
+      outcome,
+      errorKind: errorKind ?? (outcome === "ok" ? undefined : (wire?.errorKind ?? "remote_error")),
+    });
+  };
+
+  const emitFenceVerdictDiag = (
+    verdict: RemoteDiagFenceVerdict,
+    outcome: "ok" | "unconfirmed" | "error",
+  ) => {
+    if (!diag.enabled) return;
+    diag.emit({
+      event: "remote.job_bridge",
+      phase: "fence_verdict",
+      runnerId: input.binding.runnerId,
+      projectId: input.projectId,
+      toolName: "fence_execution_requests",
+      durationMs: 0,
+      outcome,
+      fenceVerdict: verdict,
+    });
+  };
+
+  const callControlMeasured = async (
+    phase: "list_jobs" | "stop_job" | "observe_jobs" | "fence_execution_requests",
+    params: unknown,
+    timeoutMs: number,
+    controlOptions?: RemoteControlCallOptions,
+  ): Promise<{
+    readonly result: Record<string, unknown>;
+    readonly startedAt: number;
+    readonly wire: McpWireMetrics | undefined;
+  }> => {
+    const startedAt = diag.enabled ? performance.now() : 0;
+    let wire: McpWireMetrics | undefined;
+    const nextOptions: RemoteControlCallOptions | undefined = diag.enabled
+      ? {
+          ...controlOptions,
+          onWireMetrics: (metrics) => {
+            wire = metrics;
+          },
+        }
+      : controlOptions;
+    try {
+      const result = await input.sendControl("tools/call", params, timeoutMs, nextOptions);
+      return { result, startedAt, wire };
+    } catch (err) {
+      if (diag.enabled) {
+        const errorKind: RemoteDiagErrorKind =
+          wire?.errorKind ??
+          (isSessionExpiredControlError(err)
+            ? "session_expired"
+            : isTransientControlTransportError(err)
+              ? "transport_error"
+              : "remote_error");
+        emitControlRpcDiag(
+          phase,
+          Math.max(0, performance.now() - startedAt),
+          wire,
+          errorKind === "timeout" ? "timeout" : "error",
+          errorKind,
+        );
+      }
+      throw err;
+    }
+  };
+
   const listActiveProjectJobs = async (
     timeoutMs: number,
     controlOptions?: RemoteControlCallOptions,
@@ -1078,8 +1173,8 @@ export function createRemoteJobTracker(input: {
       return { available: false, ok: false, truncated: false, ids: [], recoveringIds: [] };
     }
     try {
-      const result = await input.sendControl(
-        "tools/call",
+      const { result, startedAt, wire } = await callControlMeasured(
+        "list_jobs",
         {
           name: "list_jobs",
           arguments: {
@@ -1092,6 +1187,13 @@ export function createRemoteJobTracker(input: {
         controlOptions,
       );
       if (isControlMcpResultFailure(result)) {
+        emitControlRpcDiag(
+          "list_jobs",
+          diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+          wire,
+          "error",
+          "tool_error",
+        );
         return { available: true, ok: false, truncated: false, ids: [], recoveringIds: [] };
       }
       const sc = extractZxczStructuredContent(result);
@@ -1101,6 +1203,13 @@ export function createRemoteJobTracker(input: {
         !Array.isArray(sc.output.jobs) ||
         typeof sc.output.truncated !== "boolean"
       ) {
+        emitControlRpcDiag(
+          "list_jobs",
+          diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+          wire,
+          "error",
+          "protocol_error",
+        );
         return { available: true, ok: false, truncated: false, ids: [], recoveringIds: [] };
       }
       const ids: string[] = [];
@@ -1109,13 +1218,34 @@ export function createRemoteJobTracker(input: {
         const job = asJsonRecord(rawJob);
         const id = typeof job?.job_id === "string" ? job.job_id : undefined;
         if (!job || !id || !isValidRemoteJobId(id)) {
+          emitControlRpcDiag(
+            "list_jobs",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "error",
+            "protocol_error",
+          );
           return { available: true, ok: false, truncated: false, ids: [], recoveringIds: [] };
         }
         if (job.project !== undefined && job.project !== input.binding.remoteProject) {
+          emitControlRpcDiag(
+            "list_jobs",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "error",
+            "protocol_error",
+          );
           return { available: true, ok: false, truncated: false, ids: [], recoveringIds: [] };
         }
         const state = classifyOrthogonalJobState(job);
         if (state === "invalid") {
+          emitControlRpcDiag(
+            "list_jobs",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "error",
+            "protocol_error",
+          );
           return { available: true, ok: false, truncated: false, ids: [], recoveringIds: [] };
         }
         if (state === "active") {
@@ -1125,6 +1255,12 @@ export function createRemoteJobTracker(input: {
           }
         }
       }
+      emitControlRpcDiag(
+        "list_jobs",
+        diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+        wire,
+        "ok",
+      );
       return {
         available: true,
         ok: true,
@@ -1179,8 +1315,8 @@ export function createRemoteJobTracker(input: {
       }
       const batch = snapshot.slice(offset, offset + MAX_FENCE_BATCH_SIZE);
       try {
-        const result = await input.sendControl(
-          "tools/call",
+        const { result, startedAt, wire } = await callControlMeasured(
+          "fence_execution_requests",
           {
             name: "fence_execution_requests",
             arguments: {
@@ -1195,6 +1331,12 @@ export function createRemoteJobTracker(input: {
           controlOptions,
         );
         if (isSuperseded?.()) {
+          emitControlRpcDiag(
+            "fence_execution_requests",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "ok",
+          );
           return { ok: false, unresolvedCount: pendingExecutions.size, discoveredJobIds };
         }
         const sc = extractZxczStructuredContent(result);
@@ -1204,6 +1346,13 @@ export function createRemoteJobTracker(input: {
           !sc.success ||
           !Array.isArray(sc.output.items)
         ) {
+          emitControlRpcDiag(
+            "fence_execution_requests",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "error",
+            "tool_error",
+          );
           unresolvedCount += batch.length;
           failureDetail ??= "fence_execution_requests returned an invalid response.";
           continue;
@@ -1225,10 +1374,23 @@ export function createRemoteJobTracker(input: {
           outcomeById.set(id, item);
         }
         if (duplicate) {
+          emitControlRpcDiag(
+            "fence_execution_requests",
+            diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+            wire,
+            "error",
+            "protocol_error",
+          );
           unresolvedCount += batch.length;
           failureDetail ??= "fence_execution_requests returned duplicate or malformed items.";
           continue;
         }
+        emitControlRpcDiag(
+          "fence_execution_requests",
+          diag.enabled ? Math.max(0, performance.now() - startedAt) : 0,
+          wire,
+          "ok",
+        );
         for (const requested of batch) {
           const outcome = outcomeById.get(requested.clientRequestId);
           const status = typeof outcome?.status === "string" ? outcome.status : undefined;
@@ -1243,17 +1405,26 @@ export function createRemoteJobTracker(input: {
                 requested.sentAfterSeq >= minRetainedSeq));
           if (status === "job_assigned") {
             if (!jobId) {
+              emitFenceVerdictDiag("job_assigned", "error");
               unresolvedCount += 1;
               failureDetail ??= "fence_execution_requests returned job_assigned without a job_id.";
               continue;
             }
+            emitFenceVerdictDiag("job_assigned", "ok");
             confirmedProjectJobIds.add(jobId);
             setJobActive(jobId, reconcileId);
             if (!discoveredJobIds.includes(jobId)) discoveredJobIds.push(jobId);
             pendingExecutions.delete(requested.clientRequestId);
           } else if (isSettledStatus) {
+            const verdict: RemoteDiagFenceVerdict =
+              status === "completed_sync"
+                ? "completed_sync"
+                : status === "rejected_pre_dispatch"
+                  ? "rejected_pre_dispatch"
+                  : "fenced_not_admitted";
             if (rawJobId !== undefined && rawJobId !== null) {
               if (!jobId) {
+                emitFenceVerdictDiag(verdict, "error");
                 unresolvedCount += 1;
                 failureDetail ??= "fence_execution_requests returned an invalid job_id.";
                 continue;
@@ -1262,6 +1433,7 @@ export function createRemoteJobTracker(input: {
               setJobActive(jobId, reconcileId);
               if (!discoveredJobIds.includes(jobId)) discoveredJobIds.push(jobId);
             }
+            emitFenceVerdictDiag(verdict, "ok");
             pendingExecutions.delete(requested.clientRequestId);
           } else {
             unresolvedCount += 1;
@@ -1271,8 +1443,10 @@ export function createRemoteJobTracker(input: {
               status === "fenced_cancelled"
             ) {
               const effectiveStatus = status === "fenced_cancelled" ? "evicted_unknown" : status;
+              emitFenceVerdictDiag(effectiveStatus, "unconfirmed");
               failureDetail ??= `Interrupted execution is ${effectiveStatus}; holding writer lock fail-closed.`;
             } else {
+              emitFenceVerdictDiag("unknown", "error");
               failureDetail ??=
                 "fence_execution_requests returned an unrecognized admission state.";
             }
@@ -1345,12 +1519,33 @@ export function createRemoteJobTracker(input: {
   ): Promise<RemoteStopResult> => {
     const startStopGeneration = stopGeneration;
     const isSupersededReconcile = () => observeOnly && stopGeneration !== startStopGeneration;
-    const supersededResult = (): RemoteStopResult => ({
-      attempted: true,
-      confirmed: false,
-      stoppedJobIds: [],
-      detail: "Remote workspace reconciliation was superseded.",
-    });
+    const stopSessionStartedAt = diag.enabled ? performance.now() : 0;
+    let observePollCount = 0;
+    const emitStopSummary = (result: RemoteStopResult, superseded = false): RemoteStopResult => {
+      if (diag.enabled && (result.attempted || !result.confirmed || observePollCount > 0)) {
+        diag.emit({
+          event: "remote.job_bridge",
+          phase: observeOnly ? "reconcile" : "stop_session",
+          runnerId: input.binding.runnerId,
+          projectId: input.projectId,
+          durationMs: Math.max(0, performance.now() - stopSessionStartedAt),
+          pollCount: observePollCount,
+          outcome: result.confirmed ? "ok" : superseded ? "cancelled" : "unconfirmed",
+          errorKind: result.confirmed || superseded ? undefined : "unconfirmed_stop",
+        });
+      }
+      return result;
+    };
+    const supersededResult = (): RemoteStopResult =>
+      emitStopSummary(
+        {
+          attempted: true,
+          confirmed: false,
+          stoppedJobIds: [],
+          detail: "Remote workspace reconciliation was superseded.",
+        },
+        true,
+      );
     try {
       if (!hasPendingStopWork()) {
         return { attempted: false, confirmed: true, stoppedJobIds: [] };
@@ -1575,8 +1770,12 @@ export function createRemoteJobTracker(input: {
           }
           const stopEpoch = currentExecuteEpoch;
           try {
-            const stopRes = await input.sendControl(
-              "tools/call",
+            const {
+              result: stopRes,
+              startedAt: stopCallStartedAt,
+              wire: stopWire,
+            } = await callControlMeasured(
+              "stop_job",
               {
                 name: "stop_job",
                 arguments: {
@@ -1590,13 +1789,27 @@ export function createRemoteJobTracker(input: {
             );
             const sc = extractZxczStructuredContent(stopRes);
             if (!sc || !sc.success || isControlMcpResultFailure(stopRes)) {
-              if (sc?.output.error_kind === "runner_unavailable_recovering") {
+              const recovering = sc?.output.error_kind === "runner_unavailable_recovering";
+              emitControlRpcDiag(
+                "stop_job",
+                diag.enabled ? Math.max(0, performance.now() - stopCallStartedAt) : 0,
+                stopWire,
+                "error",
+                recovering ? "runner_recovering" : "tool_error",
+              );
+              if (recovering) {
                 recoveringJobIds.add(jobId);
                 recoveringThisRun.add(jobId);
                 setJobActive(jobId, reconcileId);
               }
               stopFailedIds.add(jobId);
             } else {
+              emitControlRpcDiag(
+                "stop_job",
+                diag.enabled ? Math.max(0, performance.now() - stopCallStartedAt) : 0,
+                stopWire,
+                "ok",
+              );
               const st = classifyStopJobState(sc.output);
               if (st === "terminal" && (jobActiveEpoch.get(jobId) ?? 0) <= stopEpoch) {
                 setJobTerminal(jobId);
@@ -1629,9 +1842,14 @@ export function createRemoteJobTracker(input: {
             const batch = pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
             const waitSecs = Math.max(1, Math.min(observeOnly ? 2 : 5, Math.ceil(budget / 1_000)));
             const observeEpoch = currentExecuteEpoch;
+            observePollCount += 1;
             try {
-              const observed = await input.sendControl(
-                "tools/call",
+              const {
+                result: observed,
+                startedAt: observeStartedAt,
+                wire: observeWire,
+              } = await callControlMeasured(
+                "observe_jobs",
                 {
                   name: "observe_jobs",
                   arguments: {
@@ -1644,17 +1862,36 @@ export function createRemoteJobTracker(input: {
                 stopControlOptions,
               );
               if (isSupersededReconcile()) {
+                emitControlRpcDiag(
+                  "observe_jobs",
+                  diag.enabled ? Math.max(0, performance.now() - observeStartedAt) : 0,
+                  observeWire,
+                  "ok",
+                );
                 return { hasStopTool: true, newlyDiscoveredIds: [] };
               }
               const sc = extractZxczStructuredContent(observed);
               const items =
                 sc?.success && Array.isArray(sc.output.items) ? sc.output.items : undefined;
               if (!sc || !sc.success || isControlMcpResultFailure(observed) || !items) {
+                emitControlRpcDiag(
+                  "observe_jobs",
+                  diag.enabled ? Math.max(0, performance.now() - observeStartedAt) : 0,
+                  observeWire,
+                  "error",
+                  isPureTransientControlFailure(sc, observed) ? "runner_recovering" : "tool_error",
+                );
                 if (!isPureTransientControlFailure(sc, observed)) {
                   for (const jobId of batch) markJobContradicted(jobId, reconcileId);
                 }
                 continue;
               }
+              emitControlRpcDiag(
+                "observe_jobs",
+                diag.enabled ? Math.max(0, performance.now() - observeStartedAt) : 0,
+                observeWire,
+                "ok",
+              );
               const itemByJobId = new Map<string, Record<string, unknown>>();
               for (const rawItem of items) {
                 const rec = asJsonRecord(rawItem);
@@ -1768,7 +2005,7 @@ export function createRemoteJobTracker(input: {
       if (targets.size > 0) {
         const abortResult = await runStopPasses(Array.from(targets));
         if (isSupersededReconcile()) return supersededResult();
-        if (abortResult) return abortResult;
+        if (abortResult) return emitStopSummary(abortResult);
       }
 
       if (uncertainMutation && !hasUnsettledMutations()) {
@@ -1836,7 +2073,7 @@ export function createRemoteJobTracker(input: {
           lastConfirmedCleanSeq = Math.max(lastConfirmedCleanSeq, stopSnapshotSeq);
         }
         if (!hasPendingStopWork()) {
-          return {
+          return emitStopSummary({
             attempted:
               !observeOnly ||
               targets.size > 0 ||
@@ -1845,7 +2082,7 @@ export function createRemoteJobTracker(input: {
               hadPendingMutation,
             confirmed: true,
             stoppedJobIds,
-          };
+          });
         }
       }
 
@@ -1874,12 +2111,12 @@ export function createRemoteJobTracker(input: {
                       : observeUnavailable
                         ? `Remote runner cannot confirm terminal state for ${unresolvedIds.length} job(s): observe_jobs is unavailable.`
                         : `Remote runner did not confirm ${observeOnly ? "terminal state" : "stop"} for ${unresolvedIds.length} job(s): ${unresolvedIds.join(", ")}.`;
-      return {
+      return emitStopSummary({
         attempted: true,
         confirmed: false,
         stoppedJobIds,
         detail: safeDetail(reason),
-      };
+      });
     } finally {
       if (reconcileId !== undefined && inFlightReconcile?.id === reconcileId) {
         inFlightReconcile = undefined;

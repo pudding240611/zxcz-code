@@ -2,6 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  DISABLED_REMOTE_DIAG_SINK,
+  type McpWireMetrics,
+  type RemoteDiagErrorKind,
+  type RemoteDiagOutcome,
+  type RemoteDiagSink,
+} from "./RemoteDiagnostics.ts";
+import {
   createRemoteJobTracker,
   extractZxczStructuredContent,
   isSessionExpiredControlError,
@@ -477,6 +484,8 @@ export interface ConnectWorkspaceOptions {
   readonly stopTimeoutMs?: number | undefined;
   readonly mutationRecoveryGraceMs?: number | undefined;
   readonly executeRecoveryGraceMs?: number | undefined;
+  readonly projectId?: string | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
 }
 
 export interface RemoteWorkspaceProxy {
@@ -618,6 +627,33 @@ function stripStructuredContentForModel(
   return modelResult;
 }
 
+function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
+  const reason = signal.reason;
+  if (
+    reason &&
+    typeof reason === "object" &&
+    "name" in reason &&
+    (reason as { readonly name?: unknown }).name === "TimeoutError"
+  ) {
+    return "timeout";
+  }
+  return "aborted";
+}
+
+function extractStreamByteCounts(result: Readonly<Record<string, unknown>>): {
+  readonly stdoutBytes?: number | undefined;
+  readonly stderrBytes?: number | undefined;
+} {
+  const sc = extractZxczStructuredContent(result);
+  if (!sc) return {};
+  const stdout = sc.output.stdout;
+  const stderr = sc.output.stderr;
+  return {
+    ...(typeof stdout === "string" ? { stdoutBytes: Buffer.byteLength(stdout, "utf8") } : {}),
+    ...(typeof stderr === "string" ? { stderrBytes: Buffer.byteLength(stderr, "utf8") } : {}),
+  };
+}
+
 export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
@@ -628,10 +664,46 @@ export function createMcpHttpClient(clientInput: {
   const maxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let session: string | undefined;
   let id = 0;
-  return async (method: string, params: unknown, notify: boolean, signal: AbortSignal) => {
+  return async (
+    method: string,
+    params: unknown,
+    notify: boolean,
+    signal: AbortSignal,
+    onWireMetrics?: (metrics: McpWireMetrics) => void,
+  ) => {
     const requestId = ++id;
-    if (signal.aborted) return denyDefinitive();
+    const startedAt = onWireMetrics ? performance.now() : 0;
+    let body = "";
+    let requestBytes = 0;
+    let responseBytes: number | undefined;
+    let metricsEmitted = false;
+    const emitMetrics = (ok: boolean, errorKind?: RemoteDiagErrorKind) => {
+      if (!onWireMetrics || metricsEmitted) return;
+      metricsEmitted = true;
+      onWireMetrics({
+        method,
+        mcpRttMs: Math.max(0, performance.now() - startedAt),
+        requestBytes,
+        ...(responseBytes !== undefined ? { responseBytes } : {}),
+        ok,
+        ...(ok ? {} : { errorKind: errorKind ?? "remote_error" }),
+      });
+    };
+
+    if (signal.aborted) {
+      emitMetrics(false, classifyAbortErrorKind(signal));
+      return denyDefinitive();
+    }
     const requestSession = method === "initialize" ? undefined : session;
+    body = JSON.stringify({
+      jsonrpc: "2.0",
+      ...(notify ? {} : { id: requestId }),
+      method,
+      params,
+    });
+    if (onWireMetrics) {
+      requestBytes = Buffer.byteLength(body, "utf8");
+    }
     let response: Response;
     try {
       response = await transportFn(clientInput.mcpEndpoint, {
@@ -646,14 +718,10 @@ export function createMcpHttpClient(clientInput: {
           "X-WebCodex-MCP-Profile": "direct",
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          ...(notify ? {} : { id: requestId }),
-          method,
-          params,
-        }),
+        body,
       });
     } catch (err) {
+      emitMetrics(false, signal.aborted ? classifyAbortErrorKind(signal) : "transport_error");
       if (isDefinitiveRejectionError(err)) throw err;
       throw markTransientControlTransportError(err);
     }
@@ -661,6 +729,7 @@ export function createMcpHttpClient(clientInput: {
       // Release the failed response without waiting for its stream to shut down.
       void response.body?.cancel().catch(() => {});
       if (response.status === 404 && requestSession !== undefined) {
+        emitMetrics(false, "session_expired");
         return denySessionExpired();
       }
       // Client 4xx errors other than 408/429 are definitive rejections; server/gateway statuses stay ambiguous.
@@ -673,6 +742,17 @@ export function createMcpHttpClient(clientInput: {
         response.status === 408 ||
         response.status === 429 ||
         (response.status >= 500 && response.status < 600);
+      const httpErrorKind: RemoteDiagErrorKind =
+        response.status === 408
+          ? "timeout"
+          : response.status === 429
+            ? "http_429"
+            : definitiveClientStatus
+              ? "http_4xx"
+              : response.status >= 500 && response.status < 600
+                ? "http_5xx"
+                : "remote_error";
+      emitMetrics(false, httpErrorKind);
       return definitiveClientStatus
         ? denyDefinitive()
         : transientHttpStatus
@@ -685,13 +765,36 @@ export function createMcpHttpClient(clientInput: {
     }
     if (notify) {
       await response.body?.cancel().catch(() => {});
+      responseBytes = 0;
+      emitMetrics(true);
       return {};
     }
     const reader = response.body?.getReader();
-    if (!reader) return deny();
+    if (!reader) {
+      emitMetrics(false, "protocol_error");
+      return deny();
+    }
     const decoder = new TextDecoder();
     const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
     let bytes = 0;
+    responseBytes = 0;
+    const matchWithMetrics = (
+      payload: Record<string, unknown>,
+    ): Record<string, unknown> | undefined => {
+      try {
+        return matchJsonRpcResponse(payload, requestId);
+      } catch (err) {
+        emitMetrics(
+          false,
+          isDefinitiveRejectionError(err)
+            ? "jsonrpc_rejected"
+            : isTransientControlTransportError(err)
+              ? "jsonrpc_server_error"
+              : "protocol_error",
+        );
+        throw err;
+      }
+    };
     try {
       if (!sse) {
         let text = "";
@@ -699,13 +802,22 @@ export function createMcpHttpClient(clientInput: {
           const part = await readChunkWithAbort(reader, signal);
           if (part.done) break;
           bytes += part.value.byteLength;
-          if (bytes > maxBytes) return deny();
+          responseBytes = bytes;
+          if (bytes > maxBytes) {
+            emitMetrics(false, "response_too_large");
+            return deny();
+          }
           text += decoder.decode(part.value, { stream: true });
         }
         text += decoder.decode();
         const payload = record(parseWorkspaceJson(text));
-        const matched = matchJsonRpcResponse(payload, requestId);
-        return matched ?? deny();
+        const matched = matchWithMetrics(payload);
+        if (matched === undefined) {
+          emitMetrics(false, "protocol_error");
+          return deny();
+        }
+        emitMetrics(true);
+        return matched;
       }
       let buffer = "";
       let pendingCarriageReturn = false;
@@ -714,7 +826,11 @@ export function createMcpHttpClient(clientInput: {
         let chunk = part.done ? decoder.decode() : decoder.decode(part.value, { stream: true });
         if (!part.done) {
           bytes += part.value.byteLength;
-          if (bytes > maxBytes) return deny();
+          responseBytes = bytes;
+          if (bytes > maxBytes) {
+            emitMetrics(false, "response_too_large");
+            return deny();
+          }
         }
         if (pendingCarriageReturn) {
           chunk = "\r" + chunk;
@@ -731,8 +847,11 @@ export function createMcpHttpClient(clientInput: {
           buffer = buffer.slice(separator + 2);
           const payload = parseSseEventPayload(eventText);
           if (payload !== undefined) {
-            const matched = matchJsonRpcResponse(payload, requestId);
-            if (matched !== undefined) return matched;
+            const matched = matchWithMetrics(payload);
+            if (matched !== undefined) {
+              emitMetrics(true);
+              return matched;
+            }
           }
           separator = buffer.indexOf("\n\n");
         }
@@ -740,13 +859,27 @@ export function createMcpHttpClient(clientInput: {
           if (buffer.trim().length > 0) {
             const payload = parseSseEventPayload(buffer);
             if (payload !== undefined) {
-              const matched = matchJsonRpcResponse(payload, requestId);
-              if (matched !== undefined) return matched;
+              const matched = matchWithMetrics(payload);
+              if (matched !== undefined) {
+                emitMetrics(true);
+                return matched;
+              }
             }
           }
+          emitMetrics(false, "protocol_error");
           return deny();
         }
       }
+    } catch (err) {
+      emitMetrics(
+        false,
+        signal.aborted
+          ? classifyAbortErrorKind(signal)
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "protocol_error",
+      );
+      throw err;
     } finally {
       await reader.cancel().catch(() => {});
     }
@@ -844,6 +977,8 @@ export async function connectWorkspace(
   options?: ConnectWorkspaceOptions,
 ) {
   const policy = workspacePolicy(binding);
+  const diag = options?.diag ?? DISABLED_REMOTE_DIAG_SINK;
+  const projectId = options?.projectId;
   const requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const toolTimeoutMs = options?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   const executeTimeoutMs = options?.executeTimeoutMs ?? DEFAULT_EXECUTE_TIMEOUT_MS;
@@ -860,7 +995,13 @@ export async function connectWorkspace(
     | undefined;
   const agentControlRebuildBudget = { remaining: MAX_AGENT_CONTROL_SESSION_REBUILDS };
 
-  const send = (method: string, params: unknown, notify = false, timeoutMs = requestTimeoutMs) => {
+  const send = (
+    method: string,
+    params: unknown,
+    notify = false,
+    timeoutMs = requestTimeoutMs,
+    onWireMetrics?: (metrics: McpWireMetrics) => void,
+  ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
       return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
@@ -870,14 +1011,20 @@ export async function connectWorkspace(
       params,
       notify,
       AbortSignal.any([abort.signal, AbortSignal.timeout(boundedTimeoutMs)]),
+      onWireMetrics,
     );
   };
-  const sendMutation = (method: string, params: unknown, timeoutMs = toolTimeoutMs) => {
+  const sendMutation = (
+    method: string,
+    params: unknown,
+    timeoutMs = toolTimeoutMs,
+    onWireMetrics?: (metrics: McpWireMetrics) => void,
+  ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
       return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
     }
-    return mainClient(method, params, false, AbortSignal.timeout(boundedTimeoutMs));
+    return mainClient(method, params, false, AbortSignal.timeout(boundedTimeoutMs), onWireMetrics);
   };
 
   const parseToolList = (rawTools: ReadonlyArray<unknown>) => {
@@ -1230,7 +1377,13 @@ export async function connectWorkspace(
       if (rebuildMissingDiscovery) {
         return denySessionExpired();
       }
-      return await clientBefore(method, initialParams, false, makeSignal(boundedMs));
+      return await clientBefore(
+        method,
+        initialParams,
+        false,
+        makeSignal(boundedMs),
+        controlOptions?.onWireMetrics,
+      );
     } catch (err) {
       if (
         !isSessionExpiredError(err) ||
@@ -1281,7 +1434,13 @@ export async function connectWorkspace(
       if (retryRemainingMs <= 0) return denyTransient();
 
       const retryParams = prepareControlParams(revalidated.kind, params, retryRemainingMs);
-      return await controlClient(method, retryParams, false, makeSignal(retryRemainingMs));
+      return await controlClient(
+        method,
+        retryParams,
+        false,
+        makeSignal(retryRemainingMs),
+        controlOptions?.onWireMetrics,
+      );
     }
   };
 
@@ -1295,6 +1454,8 @@ export async function connectWorkspace(
   const stateListeners = new Set<() => void>();
   tracker = createRemoteJobTracker({
     binding,
+    projectId,
+    diag,
     rawToolNames,
     canDiscoverJobs: () =>
       rawToolNames.has("list_jobs") || (initialHadListJobs && controlSessionEpoch > 0),
@@ -1315,15 +1476,61 @@ export async function connectWorkspace(
     },
   });
   const call = async (name: string, args: unknown, failOnToolError = false) => {
+    const callStartedAt = diag.enabled ? performance.now() : 0;
+    const callPhase = failOnToolError ? ("init_probe" as const) : ("agent_call" as const);
+    let wireMetrics: McpWireMetrics | undefined;
+    let leaseWaitMs: number | undefined;
+    let redactionMs: number | undefined;
+    let stdoutBytes: number | undefined;
+    let stderrBytes: number | undefined;
+    const onWireMetrics = diag.enabled
+      ? (metrics: McpWireMetrics) => {
+          wireMetrics = metrics;
+        }
+      : undefined;
+    const emitToolDiag = (outcome: RemoteDiagOutcome, errorKind?: RemoteDiagErrorKind) => {
+      if (!diag.enabled) return;
+      diag.emit({
+        event: "remote.tool_call",
+        phase: callPhase,
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: name,
+        durationMs: Math.max(0, performance.now() - callStartedAt),
+        mcpRttMs: wireMetrics?.mcpRttMs,
+        redactionMs,
+        requestBytes: wireMetrics?.requestBytes,
+        responseBytes: wireMetrics?.responseBytes,
+        stdoutBytes,
+        stderrBytes,
+        leaseWaitMs,
+        outcome,
+        errorKind:
+          outcome === "ok" ? undefined : (errorKind ?? wireMetrics?.errorKind ?? "remote_error"),
+      });
+    };
+
     const injectProject = jobControl.has(name)
       ? controlToolInjectProject.get(name)
       : toolInjectProject.get(name);
-    if (injectProject === undefined) return deny();
-    if (abort.signal.aborted || tracker.isFenced()) return denyDefinitive();
+    if (injectProject === undefined) {
+      emitToolDiag("denied", "tool_unavailable");
+      return deny();
+    }
+    if (abort.signal.aborted || tracker.isFenced()) {
+      emitToolDiag("denied", tracker.isFenced() ? "fenced" : "aborted");
+      return denyDefinitive();
+    }
     const timeoutMs = execute.has(name) ? executeTimeoutMs : toolTimeoutMs;
     const isExecuteTool = execute.has(name);
     const isEditTool = edit.has(name);
-    const preparedArgs = policy.args(name, args, { injectProject });
+    let preparedArgs: Record<string, unknown>;
+    try {
+      preparedArgs = policy.args(name, args, { injectProject });
+    } catch (err) {
+      emitToolDiag("denied", "remote_error");
+      throw err;
+    }
     const requestedJobControlIds = jobControl.has(name)
       ? extractRequestedJobControlIds(name, record(preparedArgs))
       : [];
@@ -1334,15 +1541,34 @@ export async function connectWorkspace(
     if (isEditTool || isExecuteTool) {
       const deadlineMs = performance.now() + Math.floor(timeoutMs);
       if (!(Math.floor(deadlineMs - performance.now()) > 0)) {
+        emitToolDiag("timeout", "timeout");
         return denyDefinitive("Remote workspace request timed out.");
       }
+      const slotStartedAt = diag.enabled ? performance.now() : 0;
       const slot = await tracker.acquireWriteSlot(
         isEditTool ? "mutation" : "execute",
         timeoutMs,
         abort.signal,
         deadlineMs,
       );
+      const slotWait = diag.enabled ? Math.max(0, performance.now() - slotStartedAt) : 0;
+      if (diag.enabled) leaseWaitMs = slotWait;
       if (!slot.ok) {
+        if (diag.enabled) {
+          diag.emit({
+            event: "remote.write_lease",
+            phase: "operation_slot_reject",
+            runnerId: binding.runnerId,
+            projectId,
+            toolName: name,
+            durationMs: slotWait,
+            leaseKind: "operation_slot",
+            leaseWaitMs: slotWait,
+            outcome: slot.reason === "timeout" ? "timeout" : "denied",
+            errorKind: slot.reason,
+          });
+        }
+        emitToolDiag(slot.reason === "timeout" ? "timeout" : "denied", slot.reason);
         return slot.reason === "uncertain_mutation"
           ? denyDefinitive(
               "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
@@ -1351,11 +1577,29 @@ export async function connectWorkspace(
             ? denyDefinitive("Remote workspace request timed out.")
             : denyDefinitive();
       }
+      if (diag.enabled) {
+        diag.emit({
+          event: "remote.write_lease",
+          phase: "operation_slot_acquire",
+          runnerId: binding.runnerId,
+          projectId,
+          toolName: name,
+          durationMs: slotWait,
+          leaseKind: "operation_slot",
+          leaseWaitMs: slotWait,
+          outcome: "ok",
+        });
+      }
       const remainingBeforeSend = Math.floor(deadlineMs - performance.now());
       if (abort.signal.aborted || tracker.isFenced() || !(remainingBeforeSend > 0)) {
         if (isExecuteTool) tracker.endExecute(slot.seq, false);
         else tracker.endMutation(slot.seq, false);
-        return abort.signal.aborted || tracker.isFenced()
+        const abortedOrFenced = abort.signal.aborted || tracker.isFenced();
+        emitToolDiag(
+          abortedOrFenced ? "denied" : "timeout",
+          tracker.isFenced() ? "fenced" : abort.signal.aborted ? "aborted" : "timeout",
+        );
+        return abortedOrFenced
           ? denyDefinitive()
           : denyDefinitive("Remote workspace request timed out.");
       }
@@ -1382,7 +1626,12 @@ export async function connectWorkspace(
     let result: Record<string, unknown>;
     try {
       result = isEditTool
-        ? await sendMutation("tools/call", { name, arguments: callArgs }, effectiveTimeoutMs)
+        ? await sendMutation(
+            "tools/call",
+            { name, arguments: callArgs },
+            effectiveTimeoutMs,
+            onWireMetrics,
+          )
         : jobControl.has(name)
           ? await sendControlInternal(
               "tools/call",
@@ -1393,9 +1642,16 @@ export async function connectWorkspace(
                 signal: abort.signal,
                 allowSessionRebuild: true,
                 rebuildBudget: agentControlRebuildBudget,
+                onWireMetrics,
               },
             )
-          : await send("tools/call", { name, arguments: callArgs }, false, effectiveTimeoutMs);
+          : await send(
+              "tools/call",
+              { name, arguments: callArgs },
+              false,
+              effectiveTimeoutMs,
+              onWireMetrics,
+            );
       receivedResponse = true;
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
@@ -1407,6 +1663,14 @@ export async function connectWorkspace(
       ) {
         tracker.noteCorruptedJobControlCall(requestedJobControlIds, name);
       }
+      const errKind: RemoteDiagErrorKind =
+        wireMetrics?.errorKind ??
+        (isSessionExpiredControlError(err)
+          ? "session_expired"
+          : isTransientControlTransportError(err)
+            ? "transport_error"
+            : "remote_error");
+      emitToolDiag(errKind === "timeout" ? "timeout" : "error", errKind);
       throw err;
     } finally {
       if (isExecuteTool) {
@@ -1419,21 +1683,40 @@ export async function connectWorkspace(
         tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
       }
     }
+    if (diag.enabled) {
+      const streamBytes = extractStreamByteCounts(result);
+      stdoutBytes = streamBytes.stdoutBytes;
+      stderrBytes = streamBytes.stderrBytes;
+    }
     if (isExecuteTool) {
       const ingested = tracker.ingestExecuteOutput(result, opEpoch, opSeq);
       policy.recordOwnedJobs(ingested.ownedJobIds);
       policy.recordPagedJobs(ingested.pagedJobIds);
     }
-    if (abort.signal.aborted) return deny();
+    if (abort.signal.aborted) {
+      emitToolDiag("cancelled", "aborted");
+      return deny();
+    }
     if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
     }
     const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result)) {
-      if (failOnToolError) return deny();
-      return policy.redact(modelResult, { reversible: false });
+      if (failOnToolError) {
+        emitToolDiag("error", "tool_error");
+        return deny();
+      }
+      const redactStart = diag.enabled ? performance.now() : 0;
+      const redacted = policy.redact(modelResult, { reversible: false });
+      if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
+      emitToolDiag("error", "tool_error");
+      return redacted;
     }
-    return policy.redact(modelResult, { reversible: sourceRead.has(name) });
+    const redactStart = diag.enabled ? performance.now() : 0;
+    const redacted = policy.redact(modelResult, { reversible: sourceRead.has(name) });
+    if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
+    emitToolDiag("ok");
+    return redacted;
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();
