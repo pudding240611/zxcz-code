@@ -98,6 +98,7 @@ function layerTestFor(state: {
   headPathCalls?: number;
   failLocalStatus?: boolean;
   onLocalStatusFailure?: Effect.Effect<void>;
+  localStatusByCwd?: (cwd: string) => VcsStatusLocalResult;
 }) {
   return VcsStatusBroadcaster.layer.pipe(
     Layer.provideMerge(
@@ -114,13 +115,15 @@ function layerTestFor(state: {
     ),
     Layer.provide(
       Layer.mock(GitWorkflowService.GitWorkflowService)({
-        localStatus: (_input, options) =>
+        localStatus: (input, options) =>
           Effect.suspend(() => {
             state.localStatusCalls += 1;
             const includeBranchChanges = options?.includeBranchChanges !== false;
             state.localStatusBranchChanges?.push(includeBranchChanges);
-            const { branchChanges: _branchChanges, ...withoutBranchChanges } =
-              state.currentLocalStatus;
+            const activeLocal = state.localStatusByCwd
+              ? state.localStatusByCwd(input.cwd)
+              : state.currentLocalStatus;
+            const { branchChanges: _branchChanges, ...withoutBranchChanges } = activeLocal;
             if (state.failLocalStatus) {
               return (state.onLocalStatusFailure ?? Effect.void).pipe(
                 Effect.andThen(
@@ -135,7 +138,7 @@ function layerTestFor(state: {
               );
             }
             return (state.beforeLocalStatus ?? Effect.void).pipe(
-              Effect.as(includeBranchChanges ? state.currentLocalStatus : withoutBranchChanges),
+              Effect.as(includeBranchChanges ? activeLocal : withoutBranchChanges),
             );
           }),
         repositoryRoot: () => Effect.sync(() => (state.currentLocalStatus.isRepo ? "/repo" : null)),
@@ -2894,3 +2897,64 @@ it.effect("does not replay older queued branches after a new subscriber snapshot
     yield* Fiber.join(subscriber);
   }).pipe(Effect.provide(layerTestFor(state)));
 });
+
+it.effect(
+  "refreshLocalStatus fans out to tracked sub-repo subscribers without matching sibling prefixes",
+  () => {
+    const state = newState();
+    const refreshedCwds: Array<string> = [];
+    let subDirty = false;
+    state.localStatusByCwd = (cwd) => {
+      refreshedCwds.push(cwd);
+      if (cwd === "/workspace/frontend") {
+        return {
+          ...baseLocalStatus,
+          refName: "feat/ui",
+          hasWorkingTreeChanges: subDirty,
+          workingTree: {
+            files: subDirty ? [{ path: "App.tsx", insertions: 2, deletions: 0 }] : [],
+            insertions: subDirty ? 2 : 0,
+            deletions: 0,
+          },
+        };
+      }
+      if (cwd === "/workspace2/app") {
+        return { ...baseLocalStatus, refName: "sibling", hasWorkingTreeChanges: false };
+      }
+      return { ...baseLocalStatus, isRepo: false, refName: null, hasWorkingTreeChanges: false };
+    };
+    return Effect.gen(function* () {
+      const b = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const subEvents = yield* Queue.unbounded<unknown>();
+      const siblingEvents = yield* Queue.unbounded<unknown>();
+      const subFiber = yield* b
+        .streamStatus({ cwd: "/workspace/frontend", includeRemote: false })
+        .pipe(
+          Stream.tap((event) => Queue.offer(subEvents, event)),
+          Stream.take(2),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      const siblingFiber = yield* b
+        .streamStatus({ cwd: "/workspace2/app", includeRemote: false })
+        .pipe(
+          Stream.tap((event) => Queue.offer(siblingEvents, event)),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      yield* Queue.take(subEvents);
+      yield* Queue.take(siblingEvents);
+      yield* Fiber.join(siblingFiber);
+
+      refreshedCwds.length = 0;
+      subDirty = true;
+      yield* b.refreshLocalStatus("/workspace");
+      const updated = yield* Queue.take(subEvents);
+      assert.equal((updated as { readonly _tag?: string })._tag, "localUpdated");
+      assert.include(refreshedCwds, "/workspace/frontend");
+      assert.notInclude(refreshedCwds, "/workspace2/app");
+      yield* Fiber.join(subFiber);
+    }).pipe(Effect.provide(layerTestFor(state)));
+  },
+);

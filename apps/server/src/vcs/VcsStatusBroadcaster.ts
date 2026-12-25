@@ -591,6 +591,53 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const fanOutSubRepoLocalRefresh = Effect.fn("VcsStatusBroadcaster.fanOutSubRepoLocalRefresh")(
+    function* (rootCwd: string) {
+      if (rootCwd === "/" || rootCwd.length === 0) return;
+      const prefix = rootCwd.endsWith("/") ? rootCwd : `${rootCwd}/`;
+      const cachedMap = yield* Ref.get(cacheRef);
+      const childCwds = new Set<string>();
+      for (const key of detailedSubscribers.keys()) {
+        if (key.startsWith(prefix)) childCwds.add(key);
+      }
+      for (const key of cachedMap.keys()) {
+        if (key.startsWith(prefix)) childCwds.add(key);
+      }
+      for (const key of branches.keys()) {
+        if (key.startsWith(prefix)) childCwds.add(key);
+      }
+      for (const childCwd of childCwds) {
+        upstreamReads.delete(childCwd);
+        if (detailedSubscribers.has(childCwd)) {
+          yield* refreshLocalStatusCore(childCwd).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("VCS sub-repository status refresh failed", {
+                cwdLength: childCwd.length,
+                ...remoteRefreshFailureDiagnostics(cause),
+              }),
+            ),
+          );
+        } else {
+          localRefreshResults.delete(childCwd);
+          yield* Ref.update(cacheRef, (cache) => {
+            const previous = cache.get(childCwd);
+            return previous ? new Map(cache).set(childCwd, { ...previous, local: null }) : cache;
+          });
+          if (branches.has(childCwd)) {
+            yield* refreshBranchStatusCore(childCwd).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("VCS sub-repository branch refresh failed", {
+                  cwdLength: childCwd.length,
+                  ...remoteRefreshFailureDiagnostics(cause),
+                }),
+              ),
+            );
+          }
+        }
+      }
+    },
+  );
+
   const refreshLocalStatus: VcsStatusBroadcaster["Service"]["refreshLocalStatus"] = Effect.fn(
     "VcsStatusBroadcaster.refreshLocalStatus",
   )(function* (rawCwd) {
@@ -620,6 +667,7 @@ export const make = Effect.gen(function* () {
         upstreamReads.set(cwd, divergence.details);
       }
     }
+    yield* fanOutSubRepoLocalRefresh(cwd);
     return local;
   });
 
@@ -817,12 +865,14 @@ export const make = Effect.gen(function* () {
         [workflow.readRefSnapshot(cwd), refreshLocalStatusCore(cwd)],
         { concurrency: "unbounded" },
       );
+      yield* fanOutSubRepoLocalRefresh(cwd);
       // Never cache a remote here: readers take `value: null` as "read and found no PR".
       const parts = yield* getStatusParts(cwd);
       return withRefsDigest(mergeGitStatusParts(parts.local, parts.remote), refs);
     }
     const refsBeforeLocalRead = yield* workflow.readStatusRefreshRefs(cwd);
     yield* refreshLocalStatusCore(cwd);
+    yield* fanOutSubRepoLocalRefresh(cwd);
     const { status, refs } = yield* refreshRemoteAndLocalTotals(cwd, rawCwd, refsBeforeLocalRead);
     return withRefsDigest(
       status,

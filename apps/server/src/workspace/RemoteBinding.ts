@@ -65,6 +65,75 @@ export function isRemotePlaceholderPath(cwd: string | null | undefined): boolean
   return typeof cwd === "string" && cwd.split(/[\\/]/).includes(".zxcz-remote");
 }
 
+const MAX_REMOTE_SUB_REPO_PATH_BYTES = 256;
+const MAX_REMOTE_SUB_REPO_DEPTH = 8;
+
+export function validateRemoteSubRepoPath(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (
+    trimmed.length === 0 ||
+    Buffer.byteLength(trimmed, "utf8") > MAX_REMOTE_SUB_REPO_PATH_BYTES ||
+    trimmed.startsWith("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  if (segments.length === 0 || segments.length > MAX_REMOTE_SUB_REPO_DEPTH) return null;
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      segment.toLowerCase() === ".git"
+    ) {
+      return null;
+    }
+  }
+  return segments.join("/");
+}
+
+function splitPlaceholderSubRepoPath(
+  rawInput: string,
+  normalizedCwd: string,
+  projectId: string,
+  sep: string,
+): { readonly placeholderRoot: string; readonly subRepo: string } | null {
+  if (
+    !SAFE_PROJECT_ID.test(projectId) ||
+    !normalizedCwd.startsWith("/") ||
+    normalizedCwd.includes("\0") ||
+    normalizedCwd.includes("\\") ||
+    rawInput.includes("\0") ||
+    (sep !== "\\" && rawInput.includes("\\"))
+  ) {
+    return null;
+  }
+  // Inspect raw input segments before path.resolve collapses `..` or `.` across project boundaries.
+  const rawSegments = rawInput.split(sep === "\\" ? /[\\/]/ : "/");
+  for (const segment of rawSegments) {
+    if (segment === "." || segment === ".." || segment.toLowerCase() === ".git") {
+      return null;
+    }
+  }
+  const segments = normalizedCwd.split("/");
+  let markerIdx = -1;
+  for (let i = 1; i < segments.length - 2; i++) {
+    if (segments[i] === ".zxcz-remote" && segments[i + 1] === projectId) {
+      markerIdx = i;
+    }
+  }
+  if (markerIdx === -1) return null;
+  const placeholderRoot = segments.slice(0, markerIdx + 2).join("/");
+  if (!isValidPlaceholderPath(placeholderRoot, projectId)) return null;
+  const subRepo = validateRemoteSubRepoPath(segments.slice(markerIdx + 2).join("/"));
+  if (!subRepo) return null;
+  return { placeholderRoot, subRepo };
+}
+
 function isValidPlaceholderPath(cwd: string | undefined, projectId: string): boolean {
   if (
     typeof cwd !== "string" ||
@@ -1396,8 +1465,13 @@ type RemoteWorkspaceInspection =
       readonly kind: "remote-valid";
       readonly projectId: ProjectId;
       readonly cwd: string;
+      readonly subRepo?: string | undefined;
       readonly binding: RemoteBinding;
     };
+
+interface InspectRemoteWorkspaceCwdOptions {
+  readonly allowSubRepo?: boolean | undefined;
+}
 
 function isSameOrInsidePath(path: Path.Path, root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
@@ -1604,6 +1678,7 @@ export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteSer
 export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(function* (
   rawInputCwd: string,
   captured?: CapturedRemoteServices | undefined,
+  options?: InspectRemoteWorkspaceCwdOptions | undefined,
 ): Effect.fn.Return<RemoteWorkspaceInspection> {
   const fsOpt = Option.orElse(yield* Effect.serviceOption(FileSystem.FileSystem), () =>
     captured ? captured.fileSystem : Option.none(),
@@ -1768,15 +1843,32 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
       detail: "Remote workspace binding is missing, retired, or invalid.",
     };
   }
-  if (!isValidPlaceholderPath(normalizedCwd, resolvedProjectId) || normalizedCwd !== realCwd) {
+  if (normalizedCwd !== realCwd) {
     return {
       kind: "remote-invalid",
       detail: "Remote workspace root must be an unescaped .zxcz-remote placeholder directory.",
     };
   }
+  let placeholderRoot = normalizedCwd;
+  let subRepo: string | undefined;
+  if (!isValidPlaceholderPath(normalizedCwd, resolvedProjectId)) {
+    const split =
+      options?.allowSubRepo === true
+        ? splitPlaceholderSubRepoPath(rawCwd, normalizedCwd, resolvedProjectId, path.sep)
+        : null;
+    if (!split) {
+      return {
+        kind: "remote-invalid",
+        detail: "Remote workspace root must be an unescaped .zxcz-remote placeholder directory.",
+      };
+    }
+    placeholderRoot = split.placeholderRoot;
+    subRepo = split.subRepo;
+  }
   if (
     matchedProject &&
-    path.resolve(expandHomeIfPresent(matchedProject.workspaceRoot, effectiveHome)) !== normalizedCwd
+    path.resolve(expandHomeIfPresent(matchedProject.workspaceRoot, effectiveHome)) !==
+      placeholderRoot
   ) {
     return {
       kind: "remote-invalid",
@@ -1786,7 +1878,8 @@ export const inspectRemoteWorkspaceCwd = Effect.fn("RemoteBinding.inspectCwd")(f
   return {
     kind: "remote-valid",
     projectId: resolvedProjectId,
-    cwd: normalizedCwd,
+    cwd: placeholderRoot,
+    ...(subRepo !== undefined ? { subRepo } : {}),
     binding,
   };
 });

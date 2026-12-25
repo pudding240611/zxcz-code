@@ -45,6 +45,7 @@ import {
 } from "../workspace/RemoteBinding.ts";
 import {
   invalidateRemoteGitCacheForCwd,
+  readRemoteBranchStatusIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "../workspace/RemoteGitAdapter.ts";
 
@@ -353,6 +354,11 @@ export const make = Effect.gen(function* () {
       capturedServices: capturedRemoteServices,
     });
 
+  const readRemoteBranchStatus = (cwd: string) =>
+    readRemoteBranchStatusIfRemote(cwd, {
+      capturedServices: capturedRemoteServices,
+    });
+
   const readNativeRepositoryRoot = Effect.fn("GitWorkflowService.readNativeRepositoryRoot")(
     function* (cwd: string) {
       return yield* registry.detect({ cwd }).pipe(
@@ -401,10 +407,16 @@ export const make = Effect.gen(function* () {
 
   return GitWorkflowService.of({
     repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function* (cwd) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind === "remote-valid") {
-        const remoteLocal = yield* readRemoteLocalStatus(cwd);
-        return remoteLocal?.isRepo ? inspected.cwd : null;
+        const remoteBranch = yield* readRemoteBranchStatus(cwd);
+        return remoteBranch?.isRepo
+          ? inspected.subRepo
+            ? `${inspected.cwd}/${inspected.subRepo}`
+            : inspected.cwd
+          : null;
       }
       if (inspected.kind === "remote-invalid") {
         return yield* new GitManagerError({
@@ -480,23 +492,28 @@ export const make = Effect.gen(function* () {
       );
     }),
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
-      const remoteLocal = yield* readRemoteLocalStatus(cwd);
-      if (remoteLocal !== null) {
-        return remoteLocal.refName;
+      const remoteBranch = yield* readRemoteBranchStatus(cwd);
+      if (remoteBranch !== null) {
+        return remoteBranch.refName;
       }
       return yield* readNativeCurrentBranch(cwd);
     }),
     branchStatus: Effect.fn("GitWorkflowService.branchStatus")(function* (cwd) {
-      const remoteLocal = yield* readRemoteLocalStatus(cwd);
-      if (remoteLocal !== null) {
-        return { refName: remoteLocal.refName, isRepo: remoteLocal.isRepo };
+      const remoteBranch = yield* readRemoteBranchStatus(cwd);
+      if (remoteBranch !== null) {
+        return {
+          refName: remoteBranch.refName,
+          isRepo: remoteBranch.isRepo ?? remoteBranch.refName !== null,
+        };
       }
       const refName = yield* readNativeCurrentBranch(cwd);
       const isRepo = refName !== null || (yield* readNativeRepositoryRoot(cwd)) !== null;
       return { refName, isRepo };
     }),
     upstreamDivergence: Effect.fn("GitWorkflowService.upstreamDivergence")(function* (cwd) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind !== "native") return null;
       const details = yield* git.statusDetailsRemote(cwd, { refreshUpstream: false });
       return details.hasUpstream && details.branch !== null
@@ -509,7 +526,9 @@ export const make = Effect.gen(function* () {
         : null;
     }),
     remoteStatus: Effect.fn("GitWorkflowService.remoteStatus")(function* (input, options) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(input.cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(input.cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind !== "native") return null;
       return yield* detectGitRepositoryForStatus("GitWorkflowService.remoteStatus", input.cwd).pipe(
         Effect.flatMap((isGitRepository) =>
@@ -523,19 +542,25 @@ export const make = Effect.gen(function* () {
     }),
     invalidateRemoteStatus: gitManager.invalidateRemoteStatus,
     readStatusRefreshRefs: Effect.fn("GitWorkflowService.readStatusRefreshRefs")(function* (cwd) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind !== "native") return "remote";
       return yield* git.readStatusRefreshRefs(cwd);
     }),
     readStatusPoll: Effect.fn("GitWorkflowService.readStatusPoll")(
       function* (cwd, expectedBranch, refreshUpstream) {
-        const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+        const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+          allowSubRepo: true,
+        });
         if (inspected.kind !== "native") return null;
         return yield* git.readStatusPoll(cwd, expectedBranch, refreshUpstream);
       },
     ),
     readRefSnapshot: Effect.fn("GitWorkflowService.readRefSnapshot")(function* (cwd, refs) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind !== "native") return null;
       return yield* git.readRefSnapshot(cwd, refs);
     }),
@@ -544,7 +569,9 @@ export const make = Effect.gen(function* () {
       yield* invalidateRemoteGitCacheForCwd(cwd, capturedRemoteServices);
     }),
     headPath: Effect.fn("GitWorkflowService.headPath")(function* (cwd) {
-      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
+      const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices, {
+        allowSubRepo: true,
+      });
       if (inspected.kind !== "native") return null;
       // Clients keep watching threads whose worktree was removed; spawning there fails noisily.
       if (!(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))) return null;

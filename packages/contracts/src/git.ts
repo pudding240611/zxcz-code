@@ -221,6 +221,20 @@ const VcsStatusChangeRequest = Schema.Struct({
   updatedAt: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
+const VcsSubRepoPath = TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(256));
+
+export const VcsSubRepositorySummary = Schema.Struct({
+  path: VcsSubRepoPath,
+  branch: Schema.NullOr(GitRefName),
+  head: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  upstream: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  aheadCount: Schema.optional(NonNegativeInt),
+  behindCount: Schema.optional(NonNegativeInt),
+  clean: Schema.Boolean,
+  dirtyCount: NonNegativeInt,
+});
+export type VcsSubRepositorySummary = typeof VcsSubRepositorySummary.Type;
+
 const VcsStatusLocalShape = {
   isRepo: Schema.Boolean,
   sourceControlProvider: Schema.optional(SourceControlProviderInfo),
@@ -249,6 +263,9 @@ const VcsStatusLocalShape = {
       deletions: NonNegativeInt,
     }),
   ),
+  // Immediate child Git repositories discovered when the workspace root is a non-Git parent folder.
+  subRepos: Schema.optional(Schema.Array(VcsSubRepositorySummary)),
+  subReposTruncated: Schema.optional(Schema.Boolean),
 };
 
 const VcsStatusRemoteShape = {
