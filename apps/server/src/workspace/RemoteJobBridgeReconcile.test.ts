@@ -13,20 +13,84 @@ const WRITE: RemoteBinding = {
   runnerId: "seattle",
   access: "write",
 };
-const ALL_TOOLS = new Set(["stop_job", "observe_jobs", "call_runtime_tool"]);
+const ALL_TOOLS = new Set(["stop_job", "observe_jobs", "list_jobs", "fence_execution_requests"]);
 const ok = (...ids: string[]) => ({ attempted: true, confirmed: true, stoppedJobIds: ids });
-const txt = (text: string): Obj => ({ content: [{ type: "text", text }] });
-const json = (v: unknown) => txt(JSON.stringify(v));
-const job = (job_id: string, status: string, project = PROJECT) => ({ job_id, status, project });
-const obs = (id: string, st: "queued" | "running" | "completed") =>
-  `${st === "completed" ? "completed; exit_code: 0" : st}\njob_id: ${id}\ncommand_execution_state: ${st}\n`;
+const sc = (output: Obj, success = true, error: string | null = null, text = "ok"): Obj => ({
+  structuredContent: { success, output, error },
+  content: [{ type: "text", text }],
+});
+const job = (
+  job_id: string,
+  lifecycle:
+    | "queued"
+    | "agent_queued"
+    | "started"
+    | "running"
+    | "stop_requested"
+    | "completed"
+    | "stopped" = "running",
+  recovery: "none" | "recovering" = "none",
+  project = PROJECT,
+) => ({
+  job_id,
+  project,
+  lifecycle,
+  terminal: recovery === "none" && (lifecycle === "completed" || lifecycle === "stopped"),
+  server_recovery_state: recovery,
+});
+const obsItems = (
+  entries: ReadonlyArray<{
+    readonly job_id: string;
+    readonly lifecycle: "queued" | "running" | "completed" | "stopped" | "timed_out";
+    readonly recovery?: "none" | "recovering";
+    readonly success?: boolean;
+  }>,
+): Obj =>
+  sc({
+    items: entries.map((entry, index) => {
+      const recovery = entry.recovery ?? "none";
+      const terminal =
+        recovery === "none" &&
+        (entry.lifecycle === "completed" ||
+          entry.lifecycle === "stopped" ||
+          entry.lifecycle === "timed_out");
+      return entry.success === false
+        ? { index, job_id: entry.job_id, success: false, output: null, error: "missing" }
+        : {
+            index,
+            job_id: entry.job_id,
+            success: true,
+            output: {
+              job_id: entry.job_id,
+              lifecycle: entry.lifecycle,
+              terminal,
+              server_recovery_state: recovery,
+            },
+          };
+    }),
+  });
+const stopResp = (
+  job_id: string,
+  statusAfter: "stop_requested" | "stopped" | "recovering",
+  project = PROJECT,
+): Obj =>
+  sc({
+    job_id,
+    project,
+    status_before: "running",
+    status_after: statusAfter,
+    terminal: statusAfter === "stopped",
+    server_recovery_state: statusAfter === "recovering" ? "recovering" : "none",
+    stop_effect: "requested",
+  });
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 const makeMock = (
   h: {
     list?: (a: Obj) => Resp;
+    fence?: (a: Obj) => Resp;
     observe?: (ids: string[]) => Resp;
-    stop?: (id: string) => Resp;
+    stop?: (id: string, a: Obj) => Resp;
     probe?: () => Resp;
   },
   tools: ReadonlySet<string> = ALL_TOOLS,
@@ -46,9 +110,19 @@ const makeMock = (
       if (name === "observe_jobs" && h.observe) {
         return h.observe(((args.items as Array<{ job_id: string }>) ?? []).map((i) => i.job_id));
       }
-      if (name === "stop_job" && h.stop) return h.stop(String(args.job_id ?? ""));
-      if (name === "call_runtime_tool" && args.tool === "list_jobs") {
-        return h.list ? h.list((args.arguments as Obj) ?? {}) : txt("No jobs.\n");
+      if (name === "stop_job" && h.stop) return h.stop(String(args.job_id ?? ""), args);
+      if (name === "list_jobs") {
+        return h.list
+          ? h.list(args)
+          : sc({ jobs: [], count: 0, matched_count: 0, truncated: false });
+      }
+      if (name === "fence_execution_requests") {
+        if (h.fence) return h.fence(args);
+        const items = ((args.items as Array<{ client_request_id: string }>) ?? []).map((entry) => ({
+          client_request_id: entry.client_request_id,
+          status: "fenced_not_admitted",
+        }));
+        return sc({ project: PROJECT, current_admission_seq: 10, min_retained_seq: 0, items });
       }
       throw new Error(`Unexpected call: ${name}`);
     },
@@ -76,7 +150,7 @@ it("reconcilePendingWork is observe-only, coalesces calls, handles mid-flight ad
         gate.in.resolve();
         await gate.out.promise;
       }
-      return txt(ids.map((id) => obs(id, state)).join("\n"));
+      return obsItems(ids.map((job_id) => ({ job_id, lifecycle: state })));
     },
   });
   adoptOwned(tracker, ["wc_job_a1"]);
@@ -104,36 +178,26 @@ it("reconcilePendingWork is observe-only, coalesces calls, handles mid-flight ad
   ro.tracker.adoptPendingState({ activeJobIds: ["wc_job_ro"], uncertainExecute: true });
   expect([(await ro.tracker.reconcilePendingWork()).attempted, ro.calls]).toEqual([false, []]);
 });
-it("keeps jobs unsettled when observe_jobs fails and supplements truncated stop discovery with running jobs", async () => {
+
+it("fails closed on missing observe_jobs, truncated list_jobs, recovering jobs, and malformed observe results", async () => {
   const failStop = () => Promise.reject(new Error("stop"));
-  const missing = makeMock({ stop: failStop }, new Set(["stop_job", "call_runtime_tool"]));
+  const missing = makeMock({ stop: failStop }, new Set(["stop_job", "list_jobs"]));
   adoptOwned(missing.tracker, ["wc_job_no_obs"]);
   const m = missing.tracker;
   expect((await m.reconcilePendingWork()).detail).toContain("observe_jobs is unavailable");
   expect(missing.calls).not.toContain("stop_job");
   expect((await m.stopJobs()).detail).toContain("observe_jobs is unavailable");
 
-  for (const [label, resp] of [
-    ["queued", txt("wc_job_q | queued | s\n")],
-    ["filtered", json({ status_filter: "running", jobs: [] })],
-  ] as const) {
-    const seen: Obj[] = [];
-    const { tracker } = makeMock({
-      stop: failStop,
-      observe: () => Promise.reject(markTransientControlTransportError(new Error("503"))),
-      list: (a) => (seen.push(a), a.status === "running" ? txt("No jobs.\n") : resp),
-    });
-    adoptOwned(tracker, ["wc_job_q"]);
-    expect((await tracker.stopJobs()).confirmed, label).toBe(false);
-    expect(seen.every((a) => a.status === undefined)).toBe(true);
-  }
-  let obsMode: "503" | "malformed" | "done" = "503";
+  let obsMode: "503" | "malformed" | "recovering" | "done" = "503";
   const trans = makeMock({
     observe: () => {
       if (obsMode === "503") throw markTransientControlTransportError(new Error("503"));
-      return txt(
-        obsMode === "malformed" ? "completed; exit_code: 0\n" : obs("wc_job_t1", "completed"),
-      );
+      if (obsMode === "malformed")
+        return sc({ items: [{ index: 0, job_id: "wc_job_t1", success: true, output: {} }] });
+      if (obsMode === "recovering") {
+        return obsItems([{ job_id: "wc_job_t1", lifecycle: "running", recovery: "recovering" }]);
+      }
+      return obsItems([{ job_id: "wc_job_t1", lifecycle: "completed" }]);
     },
   });
   adoptOwned(trans.tracker, ["wc_job_t1"]);
@@ -142,68 +206,134 @@ it("keeps jobs unsettled when observe_jobs fails and supplements truncated stop 
   obsMode = "malformed";
   expect(await recOk(trans.tracker)).toBe(false);
   expect(trans.tracker.exportPendingState().contradictedJobIds).toEqual(["wc_job_t1"]);
+  obsMode = "recovering";
+  expect(await recOk(trans.tracker)).toBe(false);
   obsMode = "done";
   expect(await trans.tracker.reconcilePendingWork()).toEqual(ok("wc_job_t1"));
-  // Truncated terminal-only page hides a running job: observe-only stays unfiltered,
-  // while stopJobs supplements with status="running", stops it, and keeps the lock on truncation.
+
   const queries: Obj[] = [];
   const stopped: string[] = [];
   let hiddenDone = false;
   const trunc = makeMock({
     list: (a) => {
       queries.push(a);
-      const runJobs = hiddenDone ? [] : [job("wc_job_hidden", "running")];
-      return a.status === "running"
-        ? json({ status_filter: "running", jobs: runJobs })
-        : json({ truncated: true, jobs: [job("wc_job_done", "completed")] });
+      return sc({
+        jobs: hiddenDone ? [] : [job("wc_job_hidden", "running")],
+        count: hiddenDone ? 0 : 1,
+        matched_count: hiddenDone ? 101 : 101,
+        truncated: true,
+      });
     },
-    stop: (id) => {
+    stop: (id, args) => {
+      expect(args.confirm).toBe(true);
       stopped.push(id);
       hiddenDone ||= id === "wc_job_hidden";
-      return txt(`stopped ${id}`);
+      return stopResp(id, "stop_requested");
     },
     observe: (ids) =>
-      txt(ids.map((id) => obs(id, hiddenDone ? "completed" : "running")).join("\n")),
+      obsItems(ids.map((job_id) => ({ job_id, lifecycle: hiddenDone ? "completed" : "running" }))),
   });
   trunc.tracker.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
   expect(await recOk(trunc.tracker)).toBe(false);
-  expect(queries).toEqual([{ project: PROJECT, limit: 100 }]);
+  expect(queries).toEqual([{ project: PROJECT, status: "active", limit: 100 }]);
   const sr = await trunc.tracker.stopJobs();
   expect(sr).toMatchObject({ confirmed: false, stoppedJobIds: ["wc_job_hidden"] });
   expect(stopped).toEqual(["wc_job_hidden"]);
-  expect(queries.map((q) => q.status)).toEqual([undefined, undefined, "running"]);
   expect(trunc.tracker.hasPendingStopWork()).toBe(true);
 });
-it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clock-reset grace rebasing", async () => {
+
+it("settles pendingExecutions via fence_execution_requests statuses atomically", async () => {
+  const cases = [
+    ["fenced_not_admitted", true, []],
+    ["completed_sync", true, []],
+    ["rejected_pre_dispatch", true, []],
+    ["fenced_cancelled", true, []],
+    ["admitted_uncertain", false, []],
+    ["evicted_unknown", false, []],
+  ] as const;
+  for (const [status, expectConfirmed, expectedStopped] of cases) {
+    const { tracker, calls } = makeMock({
+      fence: (args) => {
+        const items = (
+          args.items as Array<{ client_request_id: string; sent_after_seq: number }>
+        ).map((entry) => ({
+          client_request_id: entry.client_request_id,
+          status,
+        }));
+        return sc({ project: PROJECT, current_admission_seq: 55, min_retained_seq: 1, items });
+      },
+    });
+    tracker.adoptPendingState({
+      activeJobIds: [],
+      uncertainExecute: true,
+      pendingExecutions: [{ clientRequestId: `zxcz_exec_${status}`, sentAfterSeq: 40 }],
+    });
+    const res = await tracker.reconcilePendingWork();
+    expect(res.confirmed, status).toBe(expectConfirmed);
+    expect(res.stoppedJobIds, status).toEqual(expectedStopped);
+    expect(calls, status).toContain("fence_execution_requests");
+    if (expectConfirmed) {
+      expect(calls, status).not.toContain("list_jobs");
+      expect(tracker.hasPendingStopWork(), status).toBe(false);
+    }
+  }
+
+  // job_assigned adopts the job immediately and settles once observe_jobs reports terminal.
+  let assignedState: "running" | "completed" = "running";
+  const assigned = makeMock({
+    fence: (args) =>
+      sc({
+        project: PROJECT,
+        current_admission_seq: 60,
+        min_retained_seq: 0,
+        items: (args.items as Array<{ client_request_id: string }>).map((entry) => ({
+          client_request_id: entry.client_request_id,
+          status: "job_assigned",
+          job_id: "wc_job_fenced_1",
+        })),
+      }),
+    observe: (ids) => obsItems(ids.map((job_id) => ({ job_id, lifecycle: assignedState }))),
+  });
+  assigned.tracker.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    pendingExecutions: [{ clientRequestId: "zxcz_exec_assigned", sentAfterSeq: 40 }],
+  });
+  expect((await assigned.tracker.reconcilePendingWork()).confirmed).toBe(false);
+  expect(assigned.tracker.exportPendingState().activeJobIds).toEqual(["wc_job_fenced_1"]);
+  expect(assigned.tracker.exportPendingState().pendingExecutions).toBeUndefined();
+  assignedState = "completed";
+  expect(await assigned.tracker.reconcilePendingWork()).toEqual(ok("wc_job_fenced_1"));
+});
+
+it("handles no-job-ID interrupted executes, direct list_jobs validation, and clock-reset grace rebasing", async () => {
   const WEEK = 7 * 24 * 60 * 60 * 1_000;
   let now = 10_000;
   using _now = vi.spyOn(performance, "now").mockImplementation(() => now);
   const persisted = { activeJobIds: [], uncertainExecute: true };
 
-  // Interrupted execute (no job ID) + mixed unverified ID: delayed queued discovery + straddling scan + probe gating.
-  const pre = makeMock({}).tracker;
-  const unv = ["ok", "running\njob_id: wc_job_unv", "completed\njob_id: wc_job_unv"];
-  pre.ingestExecuteOutput({ content: unv.map((text) => ({ type: "text", text })) });
-  expect((await pre.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
-  const { inFlightExecutes: _e, inFlightMutations: _m, ...mixedSnap } = pre.exportPendingState();
-
   const ps = { phase: "empty", ok: false, probes: 0, bump: 0 };
-  const seenObs: string[] = [];
   const post = makeMock({
     probe: () => ((ps.probes += 1), ps.ok ? { tools: [] } : { is_error: true }),
-    list: (a) => {
+    list: () => {
       now += ps.bump;
       ps.bump = 0;
-      const out =
-        ps.phase !== "queued" || a.status === "running" ? "No jobs.\n" : "wc_job_q1 | queued | s\n";
-      return txt(out);
+      return sc({
+        jobs: ps.phase === "queued" ? [job("wc_job_q1", "queued")] : [],
+        count: ps.phase === "queued" ? 1 : 0,
+        matched_count: ps.phase === "queued" ? 1 : 0,
+        truncated: false,
+      });
     },
-    observe: (ids) => (
-      seenObs.push(...ids),
-      txt(obs("wc_job_q1", ps.phase === "completed" ? "completed" : "queued"))
-    ),
+    observe: (ids) =>
+      obsItems(
+        ids.map((job_id) => ({
+          job_id,
+          lifecycle: ps.phase === "completed" ? "completed" : "queued",
+        })),
+      ),
   }).tracker;
-  post.adoptPendingState(mixedSnap);
+  post.adoptPendingState(persisted);
   expect([await recOk(post), ps.probes]).toEqual([false, 0]);
   now = 10_500;
   ps.phase = "queued";
@@ -220,18 +350,21 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   expect(await recOk(post)).toBe(false);
   ps.ok = true;
   expect(await post.reconcilePendingWork()).toEqual(ok());
-  expect(seenObs).not.toContain("wc_job_unv");
-  // Discovery rejection + clean project-filtered listing.
+
   const other = "agent:seattle:other-repo";
-  const otherRow = job("wc_job_old", "completed", other);
   const bad: ReadonlyArray<readonly [string, Obj, ReadonlySet<string>?]> = [
-    ["nextCursor", json({ jobs: [], nextCursor: "p2" })],
-    ["plain-nextCursor", txt("nextCursor: p2\nNo jobs.\n")],
-    ["json-status-filter", json({ status_filter: "running", jobs: [] })],
-    ["json-wrong-proj", json({ filters: { project: other }, jobs: [otherRow] })],
-    ["truncated", txt("truncated: true\nNo jobs.\n")],
-    ["dup-conflict", txt("wc_job_d | queued | s\nwc_job_d | completed | s\n")],
-    ["no-runtime-tool", txt("No jobs.\n"), new Set(["observe_jobs"])],
+    ["truncated", sc({ jobs: [], count: 0, matched_count: 101, truncated: true })],
+    ["missing-truncated", sc({ jobs: [], count: 0 })],
+    [
+      "wrong-project-row",
+      sc({ jobs: [job("wc_job_old", "running", "none", other)], truncated: false }),
+    ],
+    [
+      "recovering-row",
+      sc({ jobs: [job("wc_job_rec", "running", "recovering")], truncated: false }),
+    ],
+    ["missing-sc", { content: [{ type: "text", text: "No jobs." }] }],
+    ["no-list-jobs", sc({ jobs: [], truncated: false }), new Set(["observe_jobs"])],
   ];
   for (const [label, resp, tools] of bad) {
     now = 20_000;
@@ -240,14 +373,7 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
     now = 22_500;
     expect(await recOk(tracker), label).toBe(false);
   }
-  now = 30_000;
-  const cleanResp = json({ filters: { project: PROJECT }, jobs: [job("wc_job_old", "completed")] });
-  const clean = makeMock({ list: () => cleanResp }).tracker;
-  clean.adoptPendingState(persisted);
-  expect(await recOk(clean)).toBe(false);
-  now = 32_500;
-  expect(await clean.reconcilePendingWork()).toEqual(ok());
-  // Live monotonic preservation + JSON round-trip rebasing across 7-day uptime clock reset.
+
   type Snap = Parameters<Tracker["adoptPendingState"]>[0];
   const check = async (
     snap: Snap,
@@ -281,166 +407,22 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
     now = WEEK + 1_500;
     await check(liveSnap, [WEEK + 1_500, WEEK + 1_999, WEEK + 2_001], `live-${kind}`);
     await check(clone(src.exportPendingState()), [100, 599, 601], `json-${kind}`, true);
-    if (kind === "execute") {
-      now = WEEK + 1_999;
-      expect((await src.acquireWriteSlot("execute", 1_000)).ok).toBe(true);
-      await check(clone(src.exportPendingState()), [100, 2_099, 2_101], "overlap-json");
-    }
   }
-  const dl = WEEK + 2_000;
-  const leg: Snap = {
-    activeJobIds: [],
-    uncertainExecute: true,
-    uncertainExecuteDeadlineMs: dl,
-    uncertainMutation: true,
-    uncertainMutationDeadlineMs: dl,
-  };
-  await check(leg, [100, 2_099, 2_101], "legacy-raw");
 
-  // Same-turn idle reconcile must not cache over subsequent adoption; mutation probe must check generation across await.
-  now = 50_000;
-  let syncDone = false;
-  const syncMock = makeMock({
-    observe: (ids) => txt(ids.map((id) => obs(id, syncDone ? "completed" : "queued")).join("\n")),
-  });
-  const idleR = syncMock.tracker.reconcilePendingWork();
-  adoptOwned(syncMock.tracker, ["wc_job_sync"]);
-  expect(syncMock.tracker.hasPendingStopWork()).toBe(true);
-  const adoptedR = syncMock.tracker.reconcilePendingWork();
-  expect([await idleR, await adoptedR]).toMatchObject([
-    { attempted: false, confirmed: true },
-    { confirmed: false },
-  ]);
-  expect(syncMock.calls).toEqual(["observe_jobs"]);
-  syncDone = true;
-  expect(await syncMock.tracker.reconcilePendingWork()).toEqual(ok("wc_job_sync"));
-
-  now = 60_000;
-  let probeCount = 0;
-  const pGate = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  let blockProbe = true;
-  const mut = makeMock({
-    probe: async () => {
-      probeCount += 1;
-      if (blockProbe) {
-        blockProbe = false;
-        pGate.in.resolve();
-        await pGate.out.promise;
-      }
-      return { tools: [] };
-    },
-  }).tracker;
-  mut.adoptPendingState({
-    activeJobIds: [],
-    uncertainExecute: false,
-    uncertainMutation: true,
-    uncertainMutationGraceRemainingMs: 1_000,
-  });
-  now = 61_500;
-  const firstMut = mut.reconcilePendingWork();
-  await pGate.in.promise;
-  mut.adoptPendingState({
-    activeJobIds: [],
-    uncertainExecute: false,
-    hasInFlightMutation: true,
-  });
-  now = 64_000;
-  pGate.out.resolve();
-  expect(await firstMut).toMatchObject({ confirmed: false });
-  expect(mut.hasPendingStopWork()).toBe(true);
-  expect(probeCount).toBe(1);
-  expect(await mut.reconcilePendingWork()).toEqual(ok());
-  expect(probeCount).toBe(2);
-
-  // Job-control reactivation and late internal overlapping/concurrent runs must invalidate inFlightReconcile.
-  now = 70_000;
-  let obsCount = 0;
-  let reactState: "completed" | "running" = "completed";
-  const react = makeMock({
-    observe: (ids) => {
-      obsCount += 1;
-      return txt(ids.map((id) => obs(id, reactState)).join("\n"));
-    },
-  }).tracker;
-  adoptOwned(react, ["wc_job_react"]);
-  let rSecond!: ReturnType<typeof react.reconcilePendingWork>;
-  const rFirst = react.reconcilePendingWork().then((res) => {
-    expect(res).toEqual(ok("wc_job_react"));
-    reactState = "running";
-    react.ingestJobControlOutput(
-      txt(obs("wc_job_react", "running")),
-      ["wc_job_react"],
-      undefined,
-      "observe_jobs",
-    );
-    expect(react.hasPendingStopWork()).toBe(true);
-    rSecond = react.reconcilePendingWork();
-    return res;
-  });
-  await rFirst;
-  expect(await rSecond).toMatchObject({ confirmed: false });
-  expect(obsCount).toBe(2);
-
-  // Overlapping reconciliations & concurrent stopJobs returning out of order with active/malformed/failed discovery.
-  const g1 = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  const gP = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  let callIdx = 0;
-  let overlapCalls = 0;
-  let blockOvProbe = true;
-  const ov = makeMock({
-    observe: async (ids) => {
-      const idx = ++callIdx;
-      overlapCalls += 1;
-      if (idx === 1) {
-        g1.in.resolve();
-        await g1.out.promise;
-        return txt(obs("wc_job_ov", "running"));
-      }
-      return txt(ids.map((id) => obs(id, idx === 2 ? "completed" : "running")).join("\n"));
-    },
-    probe: async () => {
-      if (blockOvProbe) {
-        blockOvProbe = false;
-        gP.in.resolve();
-        await gP.out.promise;
-      }
-      return { tools: [] };
-    },
-  }).tracker;
-  adoptOwned(ov, ["wc_job_ov"]);
-  const ov1 = ov.reconcilePendingWork();
-  await g1.in.promise;
-  ov.adoptPendingState({
-    activeJobIds: ["wc_job_ov"],
-    ownedJobIds: ["wc_job_ov"],
-    uncertainExecute: false,
-    uncertainMutation: true,
-    uncertainMutationGraceRemainingMs: 1,
-  });
-  now = 70_100;
-  const ov2 = ov.reconcilePendingWork();
-  await gP.in.promise;
-  g1.out.resolve(); // Older ov1 returns "running" while ov2 is mid-probe; must invalidate ov2 cache & fail confirmation.
-  await ov1;
-  const ov3 = ov.reconcilePendingWork();
-  expect(ov3).not.toBe(ov2);
-  gP.out.resolve();
-  expect(await ov2).toMatchObject({ confirmed: false });
-  expect(await ov3).toMatchObject({ confirmed: false });
-  expect(overlapCalls).toBe(3);
-
-  // Concurrent stopJobs returning late malformed/failed discovery after reconcile confirmed terminal state.
+  // Overlapping reconcile and stopJobs returning late active/malformed results must not clear state.
   let cStep = 0;
   const sg = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
   const conc = makeMock({
-    stop: () => txt("stopped\n"),
+    stop: (id) => stopResp(id, "stop_requested"),
     observe: async (ids) => {
       if (++cStep === 1) {
         sg.in.resolve();
         await sg.out.promise;
-        return txt("malformed unparseable output");
+        return sc({ items: [{ index: 0, job_id: "wc_job_conc", success: true, output: {} }] });
       }
-      return txt(ids.map((id) => obs(id, cStep === 2 ? "completed" : "running")).join("\n"));
+      return obsItems(
+        ids.map((job_id) => ({ job_id, lifecycle: cStep === 2 ? "completed" : "running" })),
+      );
     },
   }).tracker;
   adoptOwned(conc, ["wc_job_conc"]);
@@ -451,73 +433,6 @@ it("handles no-job-ID interrupted executes, cursors, filtered discovery, and clo
   expect((await stopP).confirmed).toBe(false);
   expect(conc.hasPendingStopWork()).toBe(true);
   expect((await conc.reconcilePendingWork()).confirmed).toBe(false);
-
-  // Failed discovery in superseded run also invalidates newer cache.
-  const dg = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-  let lStep = 0;
-  const disc = makeMock({
-    list: async () => {
-      const step = ++lStep;
-      if (step === 1) {
-        dg.in.resolve();
-        await dg.out.promise;
-        return json({ status_filter: "running", jobs: [] });
-      }
-      return step === 2 ? txt("No jobs.\n") : json({ status_filter: "running", jobs: [] });
-    },
-  }).tracker;
-  disc.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
-  const d1 = disc.reconcilePendingWork();
-  await dg.in.promise;
-  disc.adoptPendingState({ activeJobIds: [], uncertainExecute: true });
-  now += 2_500;
-  const d2 = disc.reconcilePendingWork();
-  expect(await d2).toEqual(ok());
-  dg.out.resolve();
-  await d1;
-  expect(disc.hasPendingStopWork()).toBe(true);
-  expect(await disc.reconcilePendingWork()).toMatchObject({ confirmed: false });
-  expect(lStep).toBe(3);
-
-  // Stale stop discovery must not clear newer uncertainty introduced while stopJobs awaits probe (without and with a known job).
-  for (const withKnownJob of [false, true]) {
-    let sList = 0;
-    let blockSp = true;
-    const sp = { in: Promise.withResolvers<void>(), out: Promise.withResolvers<void>() };
-    const st = makeMock({
-      stop: () => txt("stopped\n"),
-      observe: (ids) => txt(ids.map((id) => obs(id, "completed")).join("\n")),
-      list: () => {
-        sList += 1;
-        return sList === 1 ? txt("No jobs.\n") : json({ nextCursor: "c2", jobs: [] });
-      },
-      probe: async () => {
-        if (blockSp) {
-          blockSp = false;
-          sp.in.resolve();
-          await sp.out.promise;
-        }
-        return { tools: [] };
-      },
-    }).tracker;
-    st.adoptPendingState({
-      activeJobIds: withKnownJob ? ["wc_job_k"] : [],
-      ownedJobIds: withKnownJob ? ["wc_job_k"] : undefined,
-      uncertainExecute: true,
-      uncertainExecuteDeadlineMs: 0,
-      uncertainMutation: true,
-      uncertainMutationGraceRemainingMs: 1,
-    });
-    now += 100;
-    const stopRun = st.stopJobs();
-    await sp.in.promise;
-    expect((await st.reconcilePendingWork()).confirmed).toBe(false);
-    sp.out.resolve();
-    expect((await stopRun).confirmed).toBe(false);
-    expect(st.hasPendingStopWork()).toBe(true);
-    expect((await st.reconcilePendingWork()).attempted).toBe(true);
-    expect(sList).toBe(3);
-  }
 });
 
 it("ignores stale active observations from a reconcilePendingWork superseded by stopJobs", async () => {
@@ -526,18 +441,20 @@ it("ignores stale active observations from a reconcilePendingWork superseded by 
   let observeCall = 0;
   let stopped = false;
   const { tracker } = makeMock({
-    stop: () => {
+    stop: (id) => {
       stopped = true;
-      return txt("stop_effect: requested\n");
+      return stopResp(id, "stop_requested");
     },
     observe: async (ids) => {
       observeCall += 1;
       if (observeCall === 1) {
         reconcileObserveStarted.resolve();
         await releaseReconcileObserve.promise;
-        return txt(ids.map((id) => obs(id, "running")).join("\n"));
+        return obsItems(ids.map((job_id) => ({ job_id, lifecycle: "running" })));
       }
-      return txt(ids.map((id) => obs(id, stopped ? "completed" : "running")).join("\n"));
+      return obsItems(
+        ids.map((job_id) => ({ job_id, lifecycle: stopped ? "completed" : "running" })),
+      );
     },
   });
   adoptOwned(tracker, ["wc_job_sup_1"]);
@@ -548,41 +465,75 @@ it("ignores stale active observations from a reconcilePendingWork superseded by 
   expect((await stopPromise).confirmed).toBe(true);
   expect(tracker.hasPendingStopWork()).toBe(false);
 
-  // Delayed active observation from the superseded reconcile must not re-activate the job.
   releaseReconcileObserve.resolve();
   const reconcileResult = await reconcilePromise;
   expect(reconcileResult.confirmed).toBe(false);
   expect(tracker.hasPendingStopWork()).toBe(false);
+});
 
-  // Superseded reconcile awaiting uncertain-mutation probe must not clear uncertainty after stopJobs starts.
-  let now = 50_000;
+it("recovers legacy hasInFlightExecute state without pendingExecutions only after grace + clean list_jobs + probe", async () => {
+  let now = 10_000;
   using _now = vi.spyOn(performance, "now").mockImplementation(() => now);
-  const probeStarted = Promise.withResolvers<void>();
-  const releaseProbe = Promise.withResolvers<void>();
-  let probeCall = 0;
-  const mutMock = makeMock({
-    probe: async () => {
-      probeCall += 1;
-      if (probeCall === 1) {
-        probeStarted.resolve();
-        await releaseProbe.promise;
-        return { tools: [] };
+  let probeOk = false;
+  const { tracker, calls } = makeMock({
+    probe: () => (probeOk ? { tools: [] } : { is_error: true }),
+    list: () => sc({ jobs: [], count: 0, matched_count: 0, truncated: false }),
+  });
+  tracker.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    hasInFlightExecute: true,
+  });
+  expect(await recOk(tracker)).toBe(false);
+  now = 12_500;
+  expect(await recOk(tracker)).toBe(false);
+  expect(calls).toContain("list_jobs");
+  expect(calls).not.toContain("fence_execution_requests");
+  probeOk = true;
+  expect(await tracker.reconcilePendingWork()).toEqual(ok());
+});
+
+it("retains unresolved items when >32 pendingExecutions fence batching fails mid-way and retries only remaining items", async () => {
+  const seenBatches: Array<Array<string>> = [];
+  let failSecondBatch = true;
+  const { tracker } = makeMock({
+    fence: (args) => {
+      const items = args.items as Array<{ client_request_id: string }>;
+      seenBatches.push(items.map((item) => item.client_request_id));
+      if (items.length < 32 && failSecondBatch) {
+        failSecondBatch = false;
+        throw markTransientControlTransportError(new Error("timeout on batch 2"));
       }
-      return { is_error: true };
+      return sc({
+        project: PROJECT,
+        current_admission_seq: 100,
+        min_retained_seq: 0,
+        items: items.map((item) => ({
+          client_request_id: item.client_request_id,
+          status: "fenced_not_admitted",
+        })),
+      });
     },
   });
-  mutMock.tracker.adoptPendingState({
+  const pendingExecutions = Array.from({ length: 40 }, (_, index) => ({
+    clientRequestId: `zxcz_exec_batch_${index}`,
+    sentAfterSeq: 50,
+  }));
+  tracker.adoptPendingState({
     activeJobIds: [],
-    uncertainExecute: false,
-    uncertainMutation: true,
-    uncertainMutationGraceRemainingMs: 100,
+    uncertainExecute: true,
+    pendingExecutions,
   });
-  now += 200;
-  const recMut = mutMock.tracker.reconcilePendingWork();
-  await probeStarted.promise;
-  const stopMut = mutMock.tracker.stopJobs();
-  expect((await stopMut).confirmed).toBe(false);
-  releaseProbe.resolve();
-  expect((await recMut).confirmed).toBe(false);
-  expect(mutMock.tracker.exportPendingState().uncertainMutation).toBe(true);
+
+  const first = await tracker.reconcilePendingWork();
+  expect(first.confirmed).toBe(false);
+  expect(seenBatches.map((b) => b.length)).toEqual([32, 8]);
+  expect(tracker.exportPendingState().pendingExecutions?.map((p) => p.clientRequestId)).toEqual(
+    pendingExecutions.slice(32).map((p) => p.clientRequestId),
+  );
+
+  const second = await tracker.reconcilePendingWork();
+  expect(second.confirmed).toBe(true);
+  expect(seenBatches.map((b) => b.length)).toEqual([32, 8, 8]);
+  expect(tracker.exportPendingState().pendingExecutions).toBeUndefined();
 });

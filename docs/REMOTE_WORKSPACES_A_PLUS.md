@@ -30,35 +30,39 @@ The runner must independently enforce project scope and deny access outside its 
 2. **MCP Policy & Redaction Adapter** exposes the `workspace` remote tools plus an explicit
    project-scoped orchestration allowlist (`orchestrator_capabilities`, `delegate_task`,
    `task_status`, `task_cancel`, `background_wait`, `thread_read`, `thread_send`,
-   `thread_wait`, `thread_interrupt`), and sends `X-WebCodex-MCP-Surface: cli` and
-   `X-WebCodex-MCP-Profile: direct`. Host, worktree, browser, preview, scheduled-task,
-   cross-project, and linked-environment tools remain fail-closed. Bind every remote call
-   server-side. Reject conflicting selectors before forwarding. `X-WebCodex-MCP-Project` is a
-   preference and grants no authority. Preserve exact `read_revision` values and edit text.
-   Restore only placeholders issued for that scope. No additional branding or sensitive host
-   information may reach the model. Isolate the provider process too, with a restricted home,
-   tools and network. Output filtering is defense in depth. Reuse only focused redaction rules
-   and fixtures from `a041539c32`.
-3. **Remote Git Adapter** reads status, diffs and previews directly over MCP for the right-hand
-   Diff panel. Selected-commit diffs fail closed on `webcodex v0.5.1` (whose `read_git_log`
-   omits parent SHAs / first-parent semantics and whose `review_changes` cannot diff root
-   commits). Local checkpoints, rollback, host filesystem/directory access, local Git
+   `thread_wait`, `thread_interrupt`), and sends `X-WebCodex-MCP-Surface: zxcz-v1` and
+   `X-WebCodex-MCP-Profile: direct`. Handshake verifies `capabilities.experimental.zxcz`
+   (`surface: "zxcz-v1"` and `current_admission_seq`) and fails closed otherwise. Adapters
+   consume and validate `structuredContent` internally, then strip `structuredContent` before
+   forwarding redacted `content[0].text` to the model. Host, worktree, browser, preview,
+   scheduled-task, cross-project, and linked-environment tools remain fail-closed. Bind every
+   remote call server-side. Reject conflicting selectors before forwarding.
+   `X-WebCodex-MCP-Project` is a preference and grants no authority. Preserve exact
+   `read_revision` values and edit text. Restore only placeholders issued for that scope. No
+   additional branding or sensitive host information may reach the model. Isolate the provider
+   process too, with a restricted home, tools and network. Output filtering is defense in depth.
+   Reuse only focused redaction rules and fixtures from `a041539c32`.
+3. **Remote Git Adapter** calls `review_changes`, `read_workspace_changes`, `read_git_log`
+   (including `parents` / `first_parent`), and `read_git_blob` directly over `zxcz-v1` MCP
+   (without `call_runtime_tool` wrapping) for the right-hand Diff panel. Selected-commit diffs
+   handle ordinary commits, root commits (against the empty Git tree), and merge commits with
+   explicit `parent_policy` (`first_parent` or `exact`, failing closed when missing). Diff file
+   expansion uses `read_git_blob` for historical revisions and `read_files` for working-tree
+   files. Local checkpoints, rollback, host filesystem/directory access, local Git
    mutations/worktrees, and local host terminals fail closed for remote workspaces.
 4. **Remote Job Bridge** connects `thread.stop`, Force Stop, and abandoned-turn recovery to
-   `stop_job` and `observe_jobs` (plus mid-flight `list_jobs` discovery) and confirms terminal
-   state before releasing the exclusive writer lock. Enforce exclusive writes on the runner even
-   after a disconnect or workbench restart. Synchronous file mutations hold writer exclusion
-   until settled (or, if transport drops mid-edit, until the tool-timeout grace window elapses
-   and a runner control probe succeeds, while definitive pre-execution rejections release immediately).
-   Interrupted or transport-dropped command executions hold writer exclusion under the same
-   runner contract until settled: webcodex v0.5.1 exposes no request-ID query or runner-side
-   lease, so `list_jobs` cannot attribute a running `wc_job_*` to a specific interrupted request,
-   and each `run_shell`/`run_process` request is assumed to register any job (or finish
-   synchronously) within the tool-timeout grace window. Stops during the grace window still
-   discover and stop running jobs, but do not release the writer lock early; release requires a
-   complete `list_jobs` started after the grace window elapses, confirmation that all discovered
-   jobs are terminal, and a successful runner control probe (while definitive pre-execution
-   rejections release immediately).
+   direct `stop_job`, `observe_jobs`, `list_jobs(status: "active")`, and
+   `fence_execution_requests` (without `call_runtime_tool` wrapping) and confirms terminal
+   state before releasing the exclusive writer lock. Each `run_shell`/`run_process` sends a
+   hub-minted `client_request_id` and pre-dispatch `sent_after_seq` watermark so interrupted
+   executions can be atomically queried and tombstoned via `fence_execution_requests`
+   (`admitted_uncertain` and `evicted_unknown` fail closed, and `fenced_not_admitted` prevents
+   late in-flight arrivals from executing). Job state uses orthogonal `lifecycle`, `terminal`,
+   and `server_recovery_state` (`recovering` fails closed); `list_jobs` returning
+   `truncated: true` fails closed. Enforce exclusive writes on the runner even after a
+   disconnect or workbench restart. Synchronous file mutations hold writer exclusion until
+   settled (or, if transport drops mid-edit, until the tool-timeout grace window elapses and a
+   runner control probe succeeds, while definitive pre-execution rejections release immediately).
 
 Keep deployment, runner upgrades and credentials outside the integration. Never restore
 the managed Hub, installer or deep integration removed by PR #22. Legacy placeholder

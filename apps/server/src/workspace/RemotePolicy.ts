@@ -1,5 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
+
 import {
   createRemoteJobTracker,
+  extractZxczStructuredContent,
   isSessionExpiredControlError,
   isTransientControlTransportError,
   markSessionExpiredControlError,
@@ -7,7 +11,9 @@ import {
   type RemoteControlCallOptions,
   type RemotePendingWorkState,
   type RemoteStopResult,
+  type ZxczStructuredContent,
 } from "./RemoteJobBridge.ts";
+export { extractZxczStructuredContent, type ZxczStructuredContent };
 import {
   exposeReadRevisionStrings,
   parseWorkspaceJson,
@@ -40,7 +46,7 @@ const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Z][A-Za-z0-9_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
 const HOST_PATH_LITERAL =
-  /(?:\/home\/[^/\s:"'<>)]+|\/Users\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname)|[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -96,17 +102,16 @@ const GENERIC_USER_WORDS = new Set([
 
 const read = new Set([
   "read_files",
-  "read_file",
   "list_project_files",
   "read_project_overview",
-  "search_project_files",
   "search_project_texts",
   "get_git_status",
 ]);
-const sourceRead = new Set(["read_files", "read_file"]);
+const sourceRead = new Set(["read_files"]);
 const edit = new Set(["edit_project_files", "apply_patch", "write_project_file"]);
 const execute = new Set(["run_shell", "run_process"]);
 const jobControl = new Set(["observe_jobs", "stop_job"]);
+const HUB_CONTROL_PROJECT_TOOLS = new Set(["list_jobs", "fence_execution_requests"]);
 
 const REMOTE_TOOL_NAMES: ReadonlyArray<string> = [...read, ...edit, ...execute, ...jobControl];
 const REMOTE_ORCHESTRATION_TOOL_NAMES: ReadonlyArray<string> = [
@@ -149,7 +154,7 @@ const PLACEHOLDER_GLOBAL =
 const IRREVERSIBLE_TEST = /⟦redacted⟧/u;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const SELECTOR_KEY =
-  /^(?:(?:source|target|remote)?(?:project|workspace|runner|agent|environment|hub|tenant)(?:id|name|slug|key|ref|target|root|path|uri|scope|host)?|resources?(?:id|uri)?|uris?|targeturi|sourceuri|mcpendpoint|endpoint|hostid|sessionid|mcpsessionid|proto|constructor|prototype)$/i;
+  /^(?:(?:source|target|remote)?(?:project|workspace|runner|agent|environment|hub|tenant)(?:id|name|slug|key|ref|target|root|path|uri|scope|host)?|resources?(?:id|uri)?|uris?|targeturi|sourceuri|mcpendpoint|endpoint|hostid|sessionid|mcpsessionid|clientrequestid|sentafterseq|proto|constructor|prototype)$/i;
 const PATH_KEY =
   /(?:path|paths|file|files|filename|filenames|dir|dirs|directory|directories|folder|folders|cwd|workdir|workingdir|workingdirectory|root|roots)$/i;
 const EDIT_CONTENT_KEY =
@@ -330,7 +335,9 @@ export function workspacePolicy(binding: RemoteBinding) {
     if (PLACEHOLDER_TEST.test(text)) return deny();
     const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
     const users = Array.from(
-      text.matchAll(/(?:\/(?:home|Users)\/|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g),
+      text.matchAll(
+        /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g,
+      ),
       (m) => m[1],
     );
     let result = text
@@ -571,6 +578,46 @@ function matchJsonRpcResponse(
   return record(payload.result);
 }
 
+export function parseZxczV1InitCapabilities(
+  initRes: Readonly<Record<string, unknown>>,
+): { readonly currentAdmissionSeq: number } | undefined {
+  const capabilities = asOptionalRecord(initRes.capabilities);
+  const experimental = asOptionalRecord(capabilities?.experimental);
+  const zxcz = asOptionalRecord(experimental?.zxcz);
+  if (
+    !zxcz ||
+    zxcz.surface !== "zxcz-v1" ||
+    typeof zxcz.current_admission_seq !== "number" ||
+    !Number.isSafeInteger(zxcz.current_admission_seq) ||
+    zxcz.current_admission_seq < 0
+  ) {
+    return undefined;
+  }
+  return { currentAdmissionSeq: zxcz.current_admission_seq };
+}
+
+function stripStructuredContentForModel(
+  result: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const modelResult: Record<string, unknown> = {};
+  if (result.isError === true) modelResult.isError = true;
+  if (result.is_error === true) modelResult.is_error = true;
+  if (result.ok === false) modelResult.ok = false;
+  if (result.success === false) modelResult.success = false;
+  if (
+    result.error !== undefined &&
+    result.error !== null &&
+    result.error !== false &&
+    result.error !== ""
+  ) {
+    modelResult.error = result.error;
+  }
+  if (Object.hasOwn(result, "content")) {
+    modelResult.content = result.content;
+  }
+  return modelResult;
+}
+
 export function createMcpHttpClient(clientInput: {
   readonly mcpEndpoint: string;
   readonly token: string;
@@ -595,7 +642,7 @@ export function createMcpHttpClient(clientInput: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Authorization: "Bearer " + clientInput.token,
-          "X-WebCodex-MCP-Surface": "cli",
+          "X-WebCodex-MCP-Surface": "zxcz-v1",
           "X-WebCodex-MCP-Profile": "direct",
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
@@ -839,11 +886,12 @@ export async function connectWorkspace(
     const publicTools = rawTools.flatMap((raw) => {
       const { name, description, inputSchema } = record(raw);
       if (typeof name !== "string") return [];
-      parsedRawToolNames.add(name);
-      if (!policy.allowed(name)) return [];
       const schema = record(inputSchema);
       const properties = record(schema.properties);
       const hasProject = Object.hasOwn(properties, "project");
+      if (HUB_CONTROL_PROJECT_TOOLS.has(name) && !hasProject) return [];
+      parsedRawToolNames.add(name);
+      if (!policy.allowed(name)) return [];
       if (!hasProject && name !== "observe_jobs") return [];
       if (hasProject) {
         delete properties.project;
@@ -882,7 +930,21 @@ export async function connectWorkspace(
     capabilities: {},
     clientInfo: info,
   });
-  if (isMcpResultErrorEnvelope(initRes)) return deny();
+  const initCapabilities = isMcpResultErrorEnvelope(initRes)
+    ? undefined
+    : parseZxczV1InitCapabilities(initRes);
+  if (!initCapabilities) return deny();
+  let currentAdmissionSeq = initCapabilities.currentAdmissionSeq;
+  const advanceAdmissionSeq = (seq: unknown) => {
+    if (
+      typeof seq === "number" &&
+      Number.isSafeInteger(seq) &&
+      seq >= 0 &&
+      seq > currentAdmissionSeq
+    ) {
+      currentAdmissionSeq = seq;
+    }
+  };
   await send("notifications/initialized", {}, true);
   const list = await send("tools/list", {});
   if (isMcpResultErrorEnvelope(list) || !Array.isArray(list.tools)) return deny();
@@ -894,7 +956,11 @@ export async function connectWorkspace(
   const initialHadStopJob =
     rawToolNames.has("stop_job") && controlToolInjectProject.get("stop_job") === true;
   const initialHadObserveJobs = rawToolNames.has("observe_jobs");
-  const initialHadRuntimeTool = rawToolNames.has("call_runtime_tool");
+  const initialHadListJobs = rawToolNames.has("list_jobs");
+  const initialHadFenceTool = rawToolNames.has("fence_execution_requests");
+  if (binding.access === "write" && (!initialHadListJobs || !initialHadFenceTool)) {
+    return deny();
+  }
 
   let tracker!: ReturnType<typeof createRemoteJobTracker>;
 
@@ -906,6 +972,7 @@ export async function connectWorkspace(
   ):
     | { readonly kind: "tools_list" }
     | { readonly kind: "list_jobs" }
+    | { readonly kind: "fence_execution_requests" }
     | { readonly kind: "stop_job" }
     | { readonly kind: "observe_jobs" }
     | undefined => {
@@ -932,6 +999,7 @@ export async function connectWorkspace(
         args.project !== binding.remoteProject ||
         typeof args.job_id !== "string" ||
         !JOB_ID_EXACT.test(args.job_id) ||
+        (args.confirm !== undefined && args.confirm !== true) ||
         !ownsJob(args.job_id)
       ) {
         return undefined;
@@ -961,32 +1029,63 @@ export async function connectWorkspace(
       }
       return { kind: "observe_jobs" };
     }
-    if (req.name === "call_runtime_tool" && scope === "stop") {
-      if (requireControlTool && !rawToolNames.has("call_runtime_tool")) {
+    if (req.name === "list_jobs" && scope === "stop") {
+      if (requireControlTool && !rawToolNames.has("list_jobs")) {
         return undefined;
       }
-      const nested = asOptionalRecord(args.arguments);
       if (
-        args.tool !== "list_jobs" ||
-        !nested ||
-        nested.project !== binding.remoteProject ||
-        (nested.status !== undefined && nested.status !== "running") ||
-        (nested.limit !== undefined &&
-          (!Number.isInteger(nested.limit) ||
-            (nested.limit as number) < 1 ||
-            (nested.limit as number) > 100)) ||
-        Object.keys(nested).some((k) => k !== "project" && k !== "status" && k !== "limit")
+        args.project !== binding.remoteProject ||
+        (args.status !== undefined && args.status !== "active") ||
+        (args.limit !== undefined &&
+          (!Number.isInteger(args.limit) ||
+            (args.limit as number) < 1 ||
+            (args.limit as number) > 256)) ||
+        Object.keys(args).some((k) => k !== "project" && k !== "status" && k !== "limit")
       ) {
         return undefined;
       }
       return { kind: "list_jobs" };
+    }
+    if (req.name === "fence_execution_requests" && scope === "stop") {
+      if (requireControlTool && !rawToolNames.has("fence_execution_requests")) {
+        return undefined;
+      }
+      if (
+        args.project !== binding.remoteProject ||
+        !Array.isArray(args.items) ||
+        args.items.length < 1 ||
+        args.items.length > 32 ||
+        Object.keys(args).some((k) => k !== "project" && k !== "items")
+      ) {
+        return undefined;
+      }
+      for (const item of args.items) {
+        const itemRec = asOptionalRecord(item);
+        if (
+          !itemRec ||
+          typeof itemRec.client_request_id !== "string" ||
+          !/^[A-Za-z0-9._:-]{1,128}$/.test(itemRec.client_request_id) ||
+          typeof itemRec.sent_after_seq !== "number" ||
+          !Number.isSafeInteger(itemRec.sent_after_seq) ||
+          itemRec.sent_after_seq < 0 ||
+          Object.keys(itemRec).some((k) => k !== "client_request_id" && k !== "sent_after_seq")
+        ) {
+          return undefined;
+        }
+      }
+      return { kind: "fence_execution_requests" };
     }
     return undefined;
   };
 
   const performControlSessionRebuild = async (
     maxTimeoutMs: number,
-    requiredKind: "tools_list" | "list_jobs" | "stop_job" | "observe_jobs",
+    requiredKind:
+      | "tools_list"
+      | "list_jobs"
+      | "fence_execution_requests"
+      | "stop_job"
+      | "observe_jobs",
   ): Promise<void> => {
     const deadlineMs = performance.now() + Math.max(1, Math.floor(maxTimeoutMs));
     const stepSignal = (capMs: number): AbortSignal => {
@@ -1009,7 +1108,12 @@ export async function connectWorkspace(
       false,
       stepSignal(requestTimeoutMs),
     );
-    if (isMcpResultErrorEnvelope(rebuiltInit)) return deny();
+    const rebuiltCapabilities = isMcpResultErrorEnvelope(rebuiltInit)
+      ? undefined
+      : parseZxczV1InitCapabilities(rebuiltInit);
+    if (!rebuiltCapabilities) {
+      return deny();
+    }
     await candidate("notifications/initialized", {}, true, stepSignal(requestTimeoutMs));
     const rebuiltList = await candidate("tools/list", {}, false, stepSignal(requestTimeoutMs));
     if (isMcpResultErrorEnvelope(rebuiltList) || !Array.isArray(rebuiltList.tools)) return deny();
@@ -1017,13 +1121,17 @@ export async function connectWorkspace(
     const candidateHasStopJob =
       parsed.rawToolNames.has("stop_job") && parsed.toolInjectProject.get("stop_job") === true;
     const candidateHasObserveJobs = parsed.rawToolNames.has("observe_jobs");
-    const candidateHasRuntimeTool = parsed.rawToolNames.has("call_runtime_tool");
+    const candidateHasListJobs = parsed.rawToolNames.has("list_jobs");
+    const candidateHasFenceTool = parsed.rawToolNames.has("fence_execution_requests");
     if (
       (initialHadStopJob && !candidateHasStopJob) ||
       (initialHadObserveJobs && !candidateHasObserveJobs) ||
+      (initialHadListJobs && !candidateHasListJobs) ||
+      (initialHadFenceTool && !candidateHasFenceTool) ||
       (requiredKind === "stop_job" && !candidateHasStopJob) ||
       (requiredKind === "observe_jobs" && !candidateHasObserveJobs) ||
-      (requiredKind === "list_jobs" && !candidateHasRuntimeTool)
+      (requiredKind === "list_jobs" && !candidateHasListJobs) ||
+      (requiredKind === "fence_execution_requests" && !candidateHasFenceTool)
     ) {
       return deny();
     }
@@ -1037,9 +1145,10 @@ export async function connectWorkspace(
       stepSignal(toolTimeoutMs),
     );
     if (isMcpResultErrorEnvelope(probeRes)) return deny();
-    policy.redact(probeRes, { reversible: false });
+    policy.redact(stripStructuredContentForModel(probeRes), { reversible: false });
 
     controlClient = candidate;
+    advanceAdmissionSeq(rebuiltCapabilities.currentAdmissionSeq);
     rawToolNames.clear();
     for (const toolName of parsed.rawToolNames) rawToolNames.add(toolName);
     controlToolInjectProject.clear();
@@ -1050,7 +1159,7 @@ export async function connectWorkspace(
   };
 
   const prepareControlParams = (
-    kind: "tools_list" | "list_jobs" | "stop_job" | "observe_jobs",
+    kind: "tools_list" | "list_jobs" | "fence_execution_requests" | "stop_job" | "observe_jobs",
     params: unknown,
     remainingMs?: number,
   ): unknown => {
@@ -1102,10 +1211,13 @@ export async function connectWorkspace(
         const fallbackValidated =
           controlOptions?.allowSessionRebuild === true &&
           !controlOptions.signal?.aborted &&
-          initialHadRuntimeTool
+          (initialHadListJobs || initialHadFenceTool)
             ? validateControlRequest(method, params, scope, false)
             : undefined;
-        if (fallbackValidated?.kind === "list_jobs") {
+        if (
+          fallbackValidated?.kind === "list_jobs" ||
+          fallbackValidated?.kind === "fence_execution_requests"
+        ) {
           rebuildMissingDiscovery = true;
         } else {
           return denyDefinitive();
@@ -1185,7 +1297,11 @@ export async function connectWorkspace(
     binding,
     rawToolNames,
     canDiscoverJobs: () =>
-      rawToolNames.has("call_runtime_tool") || (initialHadRuntimeTool && controlSessionEpoch > 0),
+      rawToolNames.has("list_jobs") || (initialHadListJobs && controlSessionEpoch > 0),
+    canFenceExecutions: () =>
+      rawToolNames.has("fence_execution_requests") ||
+      (initialHadFenceTool && controlSessionEpoch > 0),
+    onAdmissionSeq: advanceAdmissionSeq,
     sendControl,
     redactIrreversible: (text) => String(policy.redactMetadata(scrubBranding(text))),
     stopTimeoutMs: options?.stopTimeoutMs,
@@ -1249,16 +1365,28 @@ export async function connectWorkspace(
       }
       effectiveTimeoutMs = remainingBeforeSend;
     }
+    const callArgs = isExecuteTool
+      ? (() => {
+          const clientRequestId = `zxcz_exec_${NodeCrypto.randomUUID()}`;
+          const sentAfterSeq = currentAdmissionSeq;
+          tracker.beginExecuteAttempt(opSeq, clientRequestId, sentAfterSeq);
+          return {
+            ...record(preparedArgs),
+            client_request_id: clientRequestId,
+            sent_after_seq: sentAfterSeq,
+          };
+        })()
+      : preparedArgs;
     let receivedResponse = false;
     let definitiveRejection = false;
     let result: Record<string, unknown>;
     try {
       result = isEditTool
-        ? await sendMutation("tools/call", { name, arguments: preparedArgs }, effectiveTimeoutMs)
+        ? await sendMutation("tools/call", { name, arguments: callArgs }, effectiveTimeoutMs)
         : jobControl.has(name)
           ? await sendControlInternal(
               "tools/call",
-              { name, arguments: preparedArgs },
+              { name, arguments: callArgs },
               effectiveTimeoutMs,
               "agent",
               {
@@ -1267,7 +1395,7 @@ export async function connectWorkspace(
                 rebuildBudget: agentControlRebuildBudget,
               },
             )
-          : await send("tools/call", { name, arguments: preparedArgs }, false, effectiveTimeoutMs);
+          : await send("tools/call", { name, arguments: callArgs }, false, effectiveTimeoutMs);
       receivedResponse = true;
     } catch (err) {
       definitiveRejection = isDefinitiveRejectionError(err);
@@ -1285,13 +1413,14 @@ export async function connectWorkspace(
         tracker.endExecute(
           opSeq,
           (!receivedResponse && !definitiveRejection) || abort.signal.aborted,
+          !receivedResponse && definitiveRejection && !abort.signal.aborted,
         );
       } else if (isEditTool) {
         tracker.endMutation(opSeq, !receivedResponse && !definitiveRejection);
       }
     }
     if (isExecuteTool) {
-      const ingested = tracker.ingestExecuteOutput(result, opEpoch);
+      const ingested = tracker.ingestExecuteOutput(result, opEpoch, opSeq);
       policy.recordOwnedJobs(ingested.ownedJobIds);
       policy.recordPagedJobs(ingested.pagedJobIds);
     }
@@ -1299,11 +1428,12 @@ export async function connectWorkspace(
     if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
     }
+    const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result)) {
       if (failOnToolError) return deny();
-      return policy.redact(result, { reversible: false });
+      return policy.redact(modelResult, { reversible: false });
     }
-    return policy.redact(result, { reversible: sourceRead.has(name) });
+    return policy.redact(modelResult, { reversible: sourceRead.has(name) });
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();

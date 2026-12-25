@@ -343,7 +343,7 @@ describe("ReviewService", () => {
   );
 
   it.effect(
-    "fails closed with VcsUnsupportedOperationError for remote selected-commit diff previews without touching local VCS",
+    "routes remote selected-commit diff previews through zxcz-v1 review_changes without touching local VCS",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -355,6 +355,8 @@ describe("ReviewService", () => {
         const secretsDir = `${stateDir}/secrets`;
         const projectId = "project-0";
         const placeholder = `${baseDir}/.zxcz-remote/${projectId}`;
+        const commitSha = "c62b5df321bfbefc15e8d5f06e4d0b1804782651";
+        const parentSha = "1111111111111111111111111111111111111111";
         yield* fs.makeDirectory(secretsDir, { recursive: true });
         yield* fs.makeDirectory(placeholder, { recursive: true });
         yield* fs.chmod(placeholder, 0o555);
@@ -377,15 +379,141 @@ describe("ReviewService", () => {
           }),
         );
 
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = (async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "review-commit-sess" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: [
+                  {
+                    name: "review_changes",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                  {
+                    name: "read_git_log",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                ],
+              },
+            });
+          }
+          if (req.params?.name === "read_git_log") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    head_commit: commitSha,
+                    commits: [
+                      {
+                        hash: commitSha,
+                        parents: [parentSha],
+                        subject: "fix: remote commit preview",
+                        author_date: "2026-12-24T00:00:00Z",
+                        refs: [],
+                      },
+                    ],
+                    truncated: false,
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  continuation: null,
+                  snapshot: {
+                    source: {
+                      kind: "commit",
+                      requested_base: parentSha,
+                      requested_head: commitSha,
+                      merge_base: parentSha,
+                    },
+                  },
+                  diff: {
+                    has_more: false,
+                    truncated: false,
+                    files: [
+                      {
+                        path: "src/app.ts",
+                        old_path: "src/app.ts",
+                        status: "modified",
+                        hunks: [
+                          {
+                            diff: "@@ -1 +1 @@\n-old\n+new",
+                            header: "@@ -1 +1 @@",
+                            truncated: false,
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                  files: [
+                    {
+                      path: "src/app.ts",
+                      previous_path: null,
+                      status: "modified",
+                      kind: "tracked",
+                      additions: 1,
+                      deletions: 1,
+                    },
+                  ],
+                  summary: { branch: null, non_git_project: false },
+                },
+                error: null,
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        }) as typeof fetch;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            globalThis.fetch = prevFetch;
+          }),
+        );
+
         const detectCalls: Array<{ readonly cwd: string }> = [];
-        const error = yield* Effect.gen(function* () {
+        const preview = yield* Effect.gen(function* () {
           const service = yield* ReviewService.ReviewService;
-          return yield* service
-            .getDiffPreview({
-              cwd: placeholder,
-              commitSha: "c62b5df321bfbefc15e8d5f06e4d0b1804782651",
-            })
-            .pipe(Effect.flip);
+          return yield* service.getDiffPreview({
+            cwd: placeholder,
+            commitSha,
+          });
         }).pipe(
           Effect.provide(
             layer({
@@ -397,8 +525,11 @@ describe("ReviewService", () => {
           ),
         );
 
-        assert.strictEqual(error._tag, "VcsUnsupportedOperationError");
-        assert.match("detail" in error ? error.detail : "", /not supported by this remote runner/);
+        assert.strictEqual(preview.sources.length, 1);
+        assert.strictEqual(preview.sources[0]?.kind, "commit");
+        assert.strictEqual(preview.sources[0]?.headRef, commitSha);
+        assert.strictEqual(preview.sources[0]?.baseRef, parentSha);
+        assert.strictEqual(preview.sources[0]?.commitSubject, "fix: remote commit preview");
         assert.deepStrictEqual(detectCalls, []);
       }).pipe(Effect.provide(NodeServices.layer)),
   );

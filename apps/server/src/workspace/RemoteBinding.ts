@@ -29,10 +29,13 @@ const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const MAX_TOKEN_FILE_BYTES = 4096;
 
+const LOOPBACK_MCP_ENDPOINT_PATTERN =
+  /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{0,3}|[1-5]\d{4}|6(?:[0-4]\d{3}|5(?:[0-4]\d{2}|5(?:[0-2]\d|3[0-5]))))\/mcp$/;
+
 const bindingSchema = Schema.Struct({
   workspaceKind: Schema.Literal("remote"),
   backend: Schema.Literal("mcp"),
-  mcpEndpoint: Schema.Literal("http://127.0.0.1:18480/mcp"),
+  mcpEndpoint: Schema.String.check(Schema.isPattern(LOOPBACK_MCP_ENDPOINT_PATTERN)),
   remoteProject: Schema.String,
   runnerId: Schema.String,
   access: Schema.Literals(["write", "read-only"]),
@@ -207,6 +210,7 @@ function persistedToPendingState(
   const hasSpecific =
     p.activeJobIds.length > 0 ||
     (p.contradictedJobIds?.length ?? 0) > 0 ||
+    (p.pendingExecutions?.length ?? 0) > 0 ||
     p.uncertainMutation === true ||
     p.hasInFlightMutation === true;
   const uncertainExecute = p.uncertainExecute || !hasSpecific;
@@ -218,6 +222,9 @@ function persistedToPendingState(
     ownedJobIds: p.ownedJobIds ? [...p.ownedJobIds] : undefined,
     confirmedProjectJobIds: p.confirmedProjectJobIds ? [...p.confirmedProjectJobIds] : undefined,
     contradictedJobIds: p.contradictedJobIds ? [...p.contradictedJobIds] : undefined,
+    ...(p.pendingExecutions?.length
+      ? { pendingExecutions: p.pendingExecutions.map((item) => ({ ...item })) }
+      : {}),
     uncertainExecute,
     hasInFlightExecute: p.hasInFlightExecute,
     uncertainExecuteGraceRemainingMs: execGrace,
@@ -444,6 +451,7 @@ export class RemoteRoutes {
       p !== undefined &&
       (p.activeJobIds.length > 0 ||
         (p.contradictedJobIds?.length ?? 0) > 0 ||
+        (p.pendingExecutions?.length ?? 0) > 0 ||
         p.uncertainExecute ||
         p.uncertainMutation === true ||
         p.hasInFlightExecute === true ||
@@ -478,6 +486,9 @@ export class RemoteRoutes {
     const contradictedJobIds = exp?.contradictedJobIds?.length
       ? [...exp.contradictedJobIds]
       : undefined;
+    const pendingExecutions = exp?.pendingExecutions?.length
+      ? exp.pendingExecutions.map((item) => ({ ...item }))
+      : undefined;
     const unconfirmedStop = entry.unconfirmedStop || entry.stopping !== undefined;
     if (
       !unconfirmedStop &&
@@ -485,6 +496,7 @@ export class RemoteRoutes {
       !pendingWork &&
       activeJobIds.length === 0 &&
       !contradictedJobIds &&
+      !pendingExecutions &&
       !uncertainExecute &&
       !uncertainMutation
     ) {
@@ -517,6 +529,7 @@ export class RemoteRoutes {
         ? { confirmedProjectJobIds: [...exp.confirmedProjectJobIds] }
         : {}),
       ...(contradictedJobIds ? { contradictedJobIds } : {}),
+      ...(pendingExecutions ? { pendingExecutions } : {}),
       uncertainExecute,
       ...(inFlightExec ? { hasInFlightExecute: true } : {}),
       ...(execGrace !== undefined ? { uncertainExecuteGraceRemainingMs: execGrace } : {}),
