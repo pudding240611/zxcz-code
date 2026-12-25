@@ -441,25 +441,24 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     )(
       function* (creditId) {
         if (!(yield* quotaAllowed)) return "noCredit" as const;
-        const current = yield* snapshot.getSnapshot;
-        const credits = current.usageLimits?.resetCredits;
-        const grantId =
-          creditId === undefined
-            ? credits?.nextCreditId
-            : credits?.options?.some((option) => option.creditId === creditId)
-              ? creditId
-              : undefined;
-        if (!grantId || !current.version) return "noCredit" as const;
-        const version = current.version;
         return yield* resetCreditCoordinator.redeem(
           configDir,
           (requestId) =>
             Effect.gen(function* () {
               if (!(yield* quotaAllowed)) return "noCredit" as const;
+              const current = yield* snapshot.getSnapshot;
+              const credits = current.usageLimits?.resetCredits;
+              const grantId =
+                creditId === undefined
+                  ? credits?.nextCreditId
+                  : credits?.options?.some((option) => option.creditId === creditId)
+                    ? creditId
+                    : undefined;
+              if (!grantId || !current.version) return "noCredit" as const;
               return yield* ClaudeResetCredits.consumeClaudeResetCredit({
                 configDir,
                 accountConfigPath,
-                version,
+                version: current.version,
                 grantId,
                 requestId,
               });

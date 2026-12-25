@@ -1,3 +1,6 @@
+import * as ServerConfig from "../config.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -18,6 +21,7 @@ import {
   type ProviderDriverKind,
   type ProviderInteractionMode,
   ProjectId,
+  resolveProjectProviderInstanceEnabled,
   type RunId,
   type RuntimeMode,
   type ScheduledTaskId,
@@ -327,6 +331,8 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const quotaRoutingOption = yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService);
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
@@ -1552,6 +1558,83 @@ const make = Effect.gen(function* () {
           input,
           "create-thread",
         )(new PrivateMemoryThreads.PrivateMemoryThreadError({ reason: "denied" }));
+      }
+      if (
+        Option.isSome(quotaRoutingOption) &&
+        Option.isNone(launchReceipt) &&
+        input.reuseExistingThread !== true &&
+        input.importedNativeThread === undefined &&
+        input.linkOrigin === undefined &&
+        input.delegatedFrom === undefined &&
+        input.workflowRun === undefined &&
+        input.initialMessage?.scheduledTaskId === undefined &&
+        input.createdBy === "user" &&
+        input.creationSource !== "mcp"
+      ) {
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const projectDefault = resolveProjectSettings(settings, input.projectId, project).settings
+          .defaultModelSelection;
+        const primaryOrchestrator = settings.modelOrchestration.enabled
+          ? settings.modelOrchestration.primaryOrchestrator
+          : null;
+        const isDefaultSelection =
+          (projectDefault !== null &&
+            input.modelSelection.instanceId === projectDefault.instanceId &&
+            input.modelSelection.model === projectDefault.model) ||
+          (primaryOrchestrator !== null &&
+            input.modelSelection.instanceId === primaryOrchestrator.instanceId &&
+            input.modelSelection.model === primaryOrchestrator.model);
+        const instanceProjectEnabled = resolveProjectProviderInstanceEnabled(
+          settings,
+          input.projectId,
+          input.modelSelection.instanceId,
+        );
+        if (isDefaultSelection || instanceProjectEnabled) {
+          let remoteWorkspace = RemoteBinding.isRemotePlaceholderPath(project.workspaceRoot);
+          if (!remoteWorkspace && Option.isSome(serverConfigOption)) {
+            const bindings = yield* RemoteBinding.loadBindings().pipe(
+              Effect.provideService(ServerConfig.ServerConfig, serverConfigOption.value),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.option,
+            );
+            remoteWorkspace = Option.isNone(bindings)
+              ? true
+              : RemoteBinding.isRemoteProjectOrPlaceholder(
+                  bindings.value,
+                  input.projectId,
+                  project.workspaceRoot,
+                );
+          }
+          const healthy = yield* quotaRoutingOption.value.isInstanceHealthyForModel({
+            instanceId: input.modelSelection.instanceId,
+            model: input.modelSelection.model,
+            projectId: input.projectId,
+            runtimeMode: input.runtimeMode,
+            remoteWorkspace,
+            settings,
+          });
+          if (!healthy || (isDefaultSelection && settings.modelOrchestration.enabled)) {
+            const providers = yield* providerRegistry.getProviders;
+            const routed = yield* quotaRoutingOption.value.selectForModel({
+              model: input.modelSelection.model,
+              sourceDriver: providers.find(
+                (entry) => entry.instanceId === input.modelSelection.instanceId,
+              )?.driver,
+              sourceOptions: input.modelSelection.options,
+              preferredInstanceId: input.modelSelection.instanceId,
+              projectId: input.projectId,
+              runtimeMode: input.runtimeMode,
+              remoteWorkspace,
+              allowBalanceRelay: settings.modelOrchestration.enabled,
+              providers,
+              settings,
+            });
+            if (Option.isSome(routed)) {
+              input = { ...input, modelSelection: routed.value.modelSelection };
+            }
+          }
+        }
       }
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,

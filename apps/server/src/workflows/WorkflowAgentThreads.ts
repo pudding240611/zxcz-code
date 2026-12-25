@@ -22,6 +22,7 @@ import {
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -175,6 +176,9 @@ const make = Effect.gen(function* () {
   const iteration = Option.getOrUndefined(yield* Effect.serviceOption(IterationSteps));
   const adapters = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderAdapterRegistry.ProviderAdapterRegistryV2),
+  );
+  const quotaRouting = Option.getOrUndefined(
+    yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService),
   );
   const threadIssues = yield* ThreadIssueService.ThreadIssueService;
   // A tracker that is down must not cost the step its agent.
@@ -393,7 +397,7 @@ const make = Effect.gen(function* () {
         workspace?.type === "existing_worktree" ? workspace.branch : undefined,
       );
       const defaults = yield* projectDefaults(projectId);
-      const modelSelection: ModelSelection | undefined =
+      let modelSelection: ModelSelection | undefined =
         input.model === undefined
           ? (resolveNewThreadModelSelection({
               defaultSelection: defaults.defaultModelSelection,
@@ -408,6 +412,27 @@ const make = Effect.gen(function* () {
               model: input.model.model,
               ...(input.model.options === undefined ? {} : { options: input.model.options }),
             };
+      if (input.model === undefined && modelSelection !== undefined && quotaRouting !== undefined) {
+        const shouldRoute =
+          defaults.modelOrchestration.enabled ||
+          !(yield* quotaRouting.isInstanceHealthyForModel({
+            instanceId: modelSelection.instanceId,
+            model: modelSelection.model,
+            projectId,
+          }));
+        if (shouldRoute) {
+          const routed = yield* quotaRouting.selectForModel({
+            model: modelSelection.model,
+            sourceOptions: modelSelection.options,
+            preferredInstanceId: modelSelection.instanceId,
+            projectId,
+            allowBalanceRelay: defaults.modelOrchestration.enabled,
+          });
+          if (Option.isSome(routed)) {
+            modelSelection = routed.value.modelSelection;
+          }
+        }
+      }
       if (modelSelection === undefined) {
         return yield* new WorkflowAgentError({
           reason: `Project ${input.project} has no default model. Give the agent step a \`model\`.`,

@@ -101,6 +101,13 @@ export const refreshAfterRedemption = Effect.fn("resetCreditCoordinator.refreshA
   },
 );
 
+export const makeFallback: Effect.Effect<ResetCreditCoordinator["Service"]> = make.pipe(
+  Effect.provideService(
+    SecureRandom.SecureRandom,
+    SecureRandom.make((size) => globalThis.crypto.getRandomValues(new Uint8Array(size))),
+  ),
+);
+
 export const layer = Layer.effect(ResetCreditCoordinator, make);
 
 export const layerTest = Layer.effect(

@@ -990,6 +990,7 @@ export const UsageLimitSourceConfig = Schema.Struct({
   ),
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   allowedProviders: Schema.optionalKey(ForwardCompatibleArray(ProviderDriverKind)),
+  autoRedeemResetCredits: Schema.optionalKey(Schema.Boolean),
 });
 export type UsageLimitSourceConfig = typeof UsageLimitSourceConfig.Type;
 
@@ -2131,6 +2132,7 @@ export const ServerSettingsPatch = Schema.Struct({
             operation: Schema.Literal("setPolicy"),
             enabled: Schema.optionalKey(Schema.Boolean),
             allowedProviders: Schema.optionalKey(ForwardCompatibleArray(ProviderDriverKind)),
+            autoRedeemResetCredits: Schema.optionalKey(Schema.Boolean),
           }),
         ]),
       ),

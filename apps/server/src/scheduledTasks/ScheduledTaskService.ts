@@ -58,6 +58,8 @@ import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -537,6 +539,8 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const quotaRoutingOption = yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService);
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const webhookPolicyOrganization = ManagedPolicy.deniedBy(managedPolicy, "webhookTasks");
     // Existing webhook tasks stay stored but report why they do not run.
     const webhookPolicyBlock =
@@ -1192,6 +1196,33 @@ export const layer = Layer.effect(
               }),
             );
 
+        const launchModelSelection =
+          active.threadId !== null || Option.isNone(quotaRoutingOption)
+            ? active.modelSelection
+            : yield* Effect.gen(function* () {
+                const quotaRouting = quotaRoutingOption.value;
+                const orchestrationEnabled = Option.isSome(serverSettingsOption)
+                  ? (yield* serverSettingsOption.value.getSettings).modelOrchestration.enabled
+                  : false;
+                const shouldRoute =
+                  orchestrationEnabled ||
+                  !(yield* quotaRouting.isInstanceHealthyForModel({
+                    instanceId: active.modelSelection.instanceId,
+                    model: active.modelSelection.model,
+                    projectId: active.projectId,
+                    runtimeMode: active.runtimeMode,
+                  }));
+                if (!shouldRoute) return active.modelSelection;
+                const routed = yield* quotaRouting.selectForModel({
+                  model: active.modelSelection.model,
+                  sourceOptions: active.modelSelection.options,
+                  preferredInstanceId: active.modelSelection.instanceId,
+                  projectId: active.projectId,
+                  runtimeMode: active.runtimeMode,
+                  allowBalanceRelay: orchestrationEnabled,
+                });
+                return Option.isSome(routed) ? routed.value.modelSelection : active.modelSelection;
+              });
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
         const result =
           active.threadId === null
@@ -1202,7 +1233,7 @@ export const layer = Layer.effect(
                     projectId: active.projectId,
                     title: active.title,
                     titleRenamed: true,
-                    modelSelection: active.modelSelection,
+                    modelSelection: launchModelSelection,
                     runtimeMode: active.runtimeMode,
                     interactionMode: active.interactionMode,
                     workspaceStrategy: active.workspaceStrategy,

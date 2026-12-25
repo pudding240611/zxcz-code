@@ -24,6 +24,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ResetCreditCoordinator from "../provider/resetCreditCoordinator.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkflowQuota from "../workflows/WorkflowQuota.ts";
@@ -60,6 +61,7 @@ it.effect("skips disabled sources before resolving management credentials", () =
         HttpClient.make(() => Effect.die("Unexpected network request")),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   ),
 );
@@ -131,6 +133,7 @@ it.effect("coalesces a targeted refresh with startup and discards a replaced end
         read: (references) => Effect.succeed(references.map(() => undefined)),
       }),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -216,6 +219,7 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
         HttpClient.make(() => Effect.die("Unexpected network request")),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   ),
 );
@@ -292,6 +296,7 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
       }),
       Layer.succeed(HttpClient.HttpClient, client),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -358,6 +363,7 @@ it.effect("reads a management key from its secret provider", () => {
         ),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -498,6 +504,7 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
         ),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -606,6 +613,7 @@ it.effect("manual redemption invalidates a refused account read across hub alias
       }),
       Layer.succeed(HttpClient.HttpClient, http),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });

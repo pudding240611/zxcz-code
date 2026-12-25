@@ -1,6 +1,8 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as QuotaFailoverWorker from "./QuotaFailoverWorker.ts";
+import * as AutoResetCreditService from "../usage/AutoResetCreditService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -485,6 +487,10 @@ export const layerProduction = Layer.mergeAll(
       ),
     ),
   ),
+  QuotaFailoverWorker.layer.pipe(
+    Layer.provide(Layer.merge(ProjectionStore.layer, layerOrchestratorProvided)),
+  ),
+  AutoResetCreditService.layerWorker,
   layerProviderContinuationWorkerProvided,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,

@@ -5,6 +5,7 @@ import {
   quotaThreadBlocked,
   quotaThreadClosed,
 } from "./usageLimitRecovery.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import type {
   OrchestrationV2ThreadLinkMetadata,
@@ -983,7 +984,8 @@ function mayStartSubagentFollowup(
   return (
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
-    command.usageLimitContinuationOfRunId !== undefined
+    command.usageLimitContinuationOfRunId !== undefined ||
+    command.quotaFailoverOfRunId !== undefined
   );
 }
 
@@ -8183,6 +8185,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.manualContinuationOfRunId,
               command.restartContinuationOfRunId,
               command.usageLimitContinuationOfRunId,
+              command.quotaFailoverOfRunId,
               command.steerFollowUpOfRunId,
               ...(command.dispatchMode.type === "steer_active" ||
               command.dispatchMode.type === "restart_active"
@@ -8325,6 +8328,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
+        });
+        return;
+      }
+    }
+    if (command.quotaFailoverOfRunId !== undefined) {
+      if (command.createdBy !== "agent" || command.creationSource !== "server") {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Quota failover continuations are server-only.",
+        });
+      }
+      const latest = latestExecutedRun(projection.runs);
+      const run =
+        latest?.id === command.quotaFailoverOfRunId && latest.status === "failed" ? latest : null;
+      const failure = latestRootProviderFailure(run, projection.turnItems);
+      const { parentThreadId, relationshipToParent } = projection.thread.lineage;
+      const parentUnavailable =
+        relationshipToParent === "subagent" &&
+        parentThreadId !== null &&
+        (yield* projectionStore.getThread(parentThreadId).pipe(
+          Effect.map(quotaThreadClosed),
+          Effect.orElseSucceed(() => true),
+        ));
+      const shell = threadShellFromProjection(projection);
+      const now = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(now);
+      const stopReached =
+        run !== null && (yield* stopReachedRun(command, command.threadId, run.id));
+      const settings =
+        run !== null ? yield* serverSettings.getSettings.pipe(Effect.orDie) : undefined;
+      const failedDriver =
+        run?.providerThreadId == null
+          ? undefined
+          : projection.providerThreads.find((candidate) => candidate.id === run.providerThreadId)
+              ?.driver;
+      const isBalanceRelay =
+        run !== null &&
+        settings !== undefined &&
+        failedDriver !== undefined &&
+        QuotaRoutingService.resolveProviderBillingKind(
+          settings.providerInstances[run.providerInstanceId],
+          failedDriver,
+        ) === "balance_relay";
+      const eligibleFailure =
+        failure !== null &&
+        (failure.class === "usage_limit" ||
+          (isBalanceRelay && QuotaRoutingService.isRelayBalanceExhaustedFailure(failure)));
+      if (
+        run === null ||
+        !eligibleFailure ||
+        backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? []) ||
+        projection.thread.limitRecovery?.cancelled === true ||
+        projection.runs.some((candidate) => candidate.status === "queued") ||
+        quotaThreadBlocked(projection, run, nowMs) ||
+        parentUnavailable ||
+        stopReached ||
+        (yield* projectionStore
+          .quotaRecoveryHasNewerInput(command.threadId, run.id)
+          .pipe(mapDispatchError(command)))
+      ) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: now,
+          payload: projection.thread,
         });
         return;
       }
@@ -8630,6 +8702,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const continuedRunId =
       command.restartContinuationOfRunId ??
       command.usageLimitContinuationOfRunId ??
+      command.quotaFailoverOfRunId ??
       command.manualContinuationOfRunId;
     const continuedRun =
       continuedRunId === undefined
@@ -9285,6 +9358,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.quotaFailoverOfRunId === undefined
+          ? {}
+          : { quotaFailoverOfRunId: command.quotaFailoverOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
         ...runOptions,
@@ -9724,6 +9800,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(command.quotaFailoverOfRunId === undefined
+          ? {}
+          : { quotaFailoverOfRunId: command.quotaFailoverOfRunId }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -10567,6 +10646,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+      ...(command.quotaFailoverOfRunId === undefined
+        ? {}
+        : { quotaFailoverOfRunId: command.quotaFailoverOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...runOptions,
@@ -11362,6 +11444,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.notification === undefined &&
         command.createdBy !== "user" &&
         command.usageLimitContinuationOfRunId === undefined &&
+        command.quotaFailoverOfRunId === undefined &&
         command.senderThreadId !== undefined &&
         command.senderThreadId !== parentThreadId)
     )
@@ -19105,6 +19188,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.restartContinuationOfRunId === undefined &&
       command.manualContinuationOfRunId === undefined &&
       command.usageLimitContinuationOfRunId === undefined &&
+      command.quotaFailoverOfRunId === undefined &&
       command.steerFollowUpOfRunId === undefined &&
       command.delegatedCompletion === undefined &&
       command.freshContext !== true &&

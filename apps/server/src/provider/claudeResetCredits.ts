@@ -105,14 +105,27 @@ const isFutureTimestamp = (value: string, nowMs: number) => {
 // Claude Code's own grouping: a grant that gives back weekly usage is a Fable reset, else its
 // declared type, else what it clears.
 const RESET_KINDS = {
-  session: { label: "5-hour reset", description: "Refills your 5-hour limit." },
-  weekly: { label: "Weekly reset", description: "Refills your weekly limit." },
+  session: {
+    label: "5-hour reset",
+    description: "Refills your 5-hour limit.",
+    windowIds: ["five_hour"],
+  },
+  weekly: {
+    label: "Weekly reset",
+    description: "Refills your weekly limit.",
+    windowIds: ["seven_day"],
+  },
   fable: {
     label: "Fable reset",
     description:
       "Refills your Fable allowance and gives back what Fable used on your weekly limit. It doesn't reset your whole week.",
+    windowIds: ["seven_day_fable"],
   },
-  full: { label: "Full reset", description: "Refills your 5-hour and weekly limits." },
+  full: {
+    label: "Full reset",
+    description: "Refills your 5-hour and weekly limits.",
+    windowIds: ["*"],
+  },
 } as const;
 type ResetKind = keyof typeof RESET_KINDS;
 
@@ -161,7 +174,9 @@ export function claudeResetCreditsToContract(
       return [
         {
           creditId: target.id,
-          ...RESET_KINDS[kind],
+          label: RESET_KINDS[kind].label,
+          description: RESET_KINDS[kind].description,
+          windowIds: [...RESET_KINDS[kind].windowIds],
           availableCount: grants.reduce((sum, grant) => sum + grant.resets_left, 0),
           ...(optionExpiresAt ? { expiresAt: optionExpiresAt } : {}),
         },

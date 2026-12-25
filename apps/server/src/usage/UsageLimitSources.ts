@@ -25,6 +25,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -35,6 +36,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ResetCreditCoordinator from "../provider/resetCreditCoordinator.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
@@ -159,6 +161,12 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+  const resetCreditCoordinatorOption = yield* Effect.serviceOption(
+    ResetCreditCoordinator.ResetCreditCoordinator,
+  );
+  const resetCreditCoordinator = Option.isSome(resetCreditCoordinatorOption)
+    ? resetCreditCoordinatorOption.value
+    : yield* ResetCreditCoordinator.makeFallback;
   const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
     id: UsageLimitSourceId,
     config: UsageLimitSourceConfig,
@@ -179,8 +187,12 @@ export const make = Effect.gen(function* () {
     readonly retired: Deferred.Deferred<void>;
   };
   const generations = new Map<UsageLimitSourceId, Generation>();
+  const runtimeSourceConfig = ({
+    autoRedeemResetCredits: _autoRedeemResetCredits,
+    ...runtime
+  }: UsageLimitSourceConfig) => runtime;
   const sameConfig = (a: UsageLimitSourceConfig, b: UsageLimitSourceConfig | undefined) =>
-    b?.enabled === true && Equal.equals(a, b);
+    b?.enabled === true && Equal.equals(runtimeSourceConfig(a), runtimeSourceConfig(b));
   const settingsChanges = yield* settingsService.subscribeQuotaSettings;
   const scope = yield* Scope.Scope;
 
@@ -336,7 +348,6 @@ export const make = Effect.gen(function* () {
     );
   });
   const runRefresh = yield* makeQuotaSingleFlight<object>();
-  const redemptionLock = yield* Semaphore.make(1);
   const refreshSlots = yield* Semaphore.make(4);
   const isCurrentGeneration = (id: UsageLimitSourceId, generation: Generation) =>
     settingsService.getQuotaSettings.pipe(
@@ -464,86 +475,116 @@ export const make = Effect.gen(function* () {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
     const endpoint = canonicalCpaManagementEndpoint(config.url);
-    const result = yield* api
-      .consume(
-        { url: config.url, managementKey, allowedProviders: config.allowedProviders, isCurrent },
-        input.accountId,
-        input.creditId,
+    const coordinatorKey = `cpa:${endpoint ?? input.sourceId}:${input.accountId}`;
+    let lastWarning: string | undefined;
+    const outcome = yield* resetCreditCoordinator
+      .redeem(coordinatorKey, () =>
+        Effect.gen(function* () {
+          lastWarning = undefined;
+          const consumed = yield* api
+            .consume(
+              {
+                url: config.url,
+                managementKey,
+                allowedProviders: config.allowedProviders,
+                isCurrent,
+              },
+              input.accountId,
+              input.creditId,
+            )
+            .pipe(
+              Effect.tap((outcome) => {
+                if (outcome.outcome !== "reset" && outcome.outcome !== "alreadyRedeemed")
+                  return Effect.void;
+                return settingsService
+                  .withQuotaSettingsSnapshot(
+                    Effect.fnUntraced(function* (current) {
+                      yield* syncGenerations(current);
+                      if (
+                        !sameConfig(config, current.settings.usageLimitSources[input.sourceId]) ||
+                        current.credentialVersion(input.sourceId) !== version
+                      )
+                        return;
+                      for (const [id, generation] of generations) {
+                        if (
+                          id === input.sourceId ||
+                          (endpoint !== undefined &&
+                            generation.config.kind === "cliproxy" &&
+                            canonicalCpaManagementEndpoint(generation.config.url) === endpoint)
+                        ) {
+                          generations.set(id, { ...generation, retired: Deferred.makeUnsafe() });
+                          yield* Deferred.succeed(generation.retired, undefined);
+                        }
+                      }
+                      const previous = yield* Ref.get(stateRef);
+                      const seat = previous
+                        .find(({ id }) => id === input.sourceId)
+                        ?.accounts.find(({ id }) => id === input.accountId);
+                      const redeemed = (account: UsageLimitSourceSnapshot["accounts"][number]) =>
+                        account.driver === "codex" &&
+                        (seat === undefined ||
+                          account.id === input.accountId ||
+                          (seat.workspaceId !== undefined &&
+                            seat.workspaceId === account.workspaceId) ||
+                          (seat.email !== undefined && seat.email === account.email));
+                      yield* publish(
+                        previous.map((source) =>
+                          source.id === input.sourceId ||
+                          (endpoint !== undefined && source.endpoint === endpoint)
+                            ? {
+                                ...source,
+                                accounts: source.accounts.map((account) => {
+                                  if (!redeemed(account)) return account;
+                                  const { lastKnownLimits: _stale, ...current } = account;
+                                  return {
+                                    ...current,
+                                    usageLimits: {
+                                      checkedAt: account.usageLimits.checkedAt,
+                                      windows: [],
+                                      unavailable: { reason: "probeFailed" },
+                                    },
+                                  };
+                                }),
+                                ...(source.staleAccounts === undefined
+                                  ? {}
+                                  : {
+                                      staleAccounts: source.staleAccounts.filter(
+                                        (account) => !redeemed(account),
+                                      ),
+                                    }),
+                              }
+                            : source,
+                        ),
+                      );
+                    }),
+                  )
+                  .pipe(Effect.ignore);
+              }),
+              Effect.uninterruptible,
+            );
+          lastWarning = consumed.warning;
+          return consumed.outcome;
+        }),
       )
       .pipe(
-        Effect.tap((outcome) => {
-          if (outcome.outcome !== "reset" && outcome.outcome !== "alreadyRedeemed")
-            return Effect.void;
-          return settingsService
-            .withQuotaSettingsSnapshot(
-              Effect.fnUntraced(function* (current) {
-                yield* syncGenerations(current);
-                if (
-                  !sameConfig(config, current.settings.usageLimitSources[input.sourceId]) ||
-                  current.credentialVersion(input.sourceId) !== version
-                )
-                  return;
-                for (const [id, generation] of generations) {
-                  if (
-                    id === input.sourceId ||
-                    (endpoint !== undefined &&
-                      generation.config.kind === "cliproxy" &&
-                      canonicalCpaManagementEndpoint(generation.config.url) === endpoint)
-                  ) {
-                    generations.set(id, { ...generation, retired: Deferred.makeUnsafe() });
-                    yield* Deferred.succeed(generation.retired, undefined);
-                  }
-                }
-                const previous = yield* Ref.get(stateRef);
-                const seat = previous
-                  .find(({ id }) => id === input.sourceId)
-                  ?.accounts.find(({ id }) => id === input.accountId);
-                const redeemed = (account: UsageLimitSourceSnapshot["accounts"][number]) =>
-                  account.driver === "codex" &&
-                  (seat === undefined ||
-                    account.id === input.accountId ||
-                    (seat.workspaceId !== undefined && seat.workspaceId === account.workspaceId) ||
-                    (seat.email !== undefined && seat.email === account.email));
-                yield* publish(
-                  previous.map((source) =>
-                    source.id === input.sourceId ||
-                    (endpoint !== undefined && source.endpoint === endpoint)
-                      ? {
-                          ...source,
-                          accounts: source.accounts.map((account) => {
-                            if (!redeemed(account)) return account;
-                            const { lastKnownLimits: _stale, ...current } = account;
-                            return {
-                              ...current,
-                              usageLimits: {
-                                checkedAt: account.usageLimits.checkedAt,
-                                windows: [],
-                                unavailable: { reason: "probeFailed" },
-                              },
-                            };
-                          }),
-                          ...(source.staleAccounts === undefined
-                            ? {}
-                            : {
-                                staleAccounts: source.staleAccounts.filter(
-                                  (account) => !redeemed(account),
-                                ),
-                              }),
-                        }
-                      : source,
-                  ),
-                );
+        Effect.catchTags({
+          PlatformError: () =>
+            Effect.fail(
+              new UsageLimitSourceError({
+                detail: "Could not coordinate the reset-credit redemption.",
               }),
-            )
-            .pipe(Effect.ignore);
+            ),
         }),
-        Effect.uninterruptible,
       );
+    const result: ProviderConsumeResetCreditResult = {
+      outcome,
+      ...(lastWarning === undefined ? {} : { warning: lastWarning }),
+    };
     if (yield* isCurrent) {
       yield* endpoint === undefined ? refreshSource(input.sourceId) : refreshEndpoint(endpoint);
     }
     return result;
-  }, redemptionLock.withPermits(1));
+  });
 
   yield* settingsChanges.pipe(
     Stream.runForEach(

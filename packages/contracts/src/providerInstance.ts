@@ -26,6 +26,9 @@ export type ProviderInstanceId = typeof ProviderInstanceId.Type;
 export const ProviderUsageAccess = Schema.Literals(["allow", "deny"]);
 export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
 
+export const ProviderBillingKind = Schema.Literals(["subscription", "balance_relay"]);
+export type ProviderBillingKind = typeof ProviderBillingKind.Type;
+
 export function providerSupportsUsageHistory(driver: ProviderDriverKind): boolean {
   return [
     "antigravity",
@@ -134,6 +137,8 @@ export const ProviderInstanceConfig = Schema.Struct({
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
   enabled: Schema.optionalKey(Schema.Boolean),
   usageAccess: ForwardCompatibleOptional(ProviderUsageAccess),
+  billingKind: ForwardCompatibleOptional(ProviderBillingKind),
+  autoRedeemResetCredits: Schema.optionalKey(Schema.Boolean),
   // Preserve unknown modes across versions and let the policy treat them as Off.
   quotaMode: Schema.optionalKey(TrimmedNonEmptyString),
   linkedUsageSourceId: Schema.optionalKey(UsageLimitSourceId),

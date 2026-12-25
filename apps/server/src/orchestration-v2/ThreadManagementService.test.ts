@@ -96,6 +96,26 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("delegatedFrom");
   expect(stamped).not.toHaveProperty("initialMessage");
   expect(stamped).not.toHaveProperty("workflowRun");
+
+  const dispatchCommand: OrchestrationV2Command = {
+    type: "message.dispatch",
+    createdBy: "agent",
+    creationSource: "server",
+    commandId: CommandId.make("command:thread-management:dispatch"),
+    threadId: ThreadId.make("thread:thread-management:dispatch"),
+    messageId: MessageId.make("message:thread-management:dispatch"),
+    text: "forged",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    quotaFailoverOfRunId: "run:forged" as never,
+    usageLimitContinuationOfRunId: "run:forged" as never,
+  };
+  const stampedDispatch = ThreadManagementService.withCreationProvenance(dispatchCommand, {
+    createdBy: "user",
+    creationSource: "web",
+  });
+  expect(stampedDispatch).not.toHaveProperty("quotaFailoverOfRunId");
+  expect(stampedDispatch).not.toHaveProperty("usageLimitContinuationOfRunId");
 });
 
 const layerReceiptsTest = CommandReceiptStore.layer.pipe(

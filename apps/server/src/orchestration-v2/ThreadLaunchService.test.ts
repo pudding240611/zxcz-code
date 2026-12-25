@@ -100,6 +100,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as ThreadHandlers from "../mcp/toolkits/thread/handlers.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
@@ -172,6 +173,7 @@ interface HarnessOptions {
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly getLaunchSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
+  readonly quotaRouting?: Layer.Layer<QuotaRoutingService.QuotaRoutingService>;
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
   readonly dispatch?: (
@@ -341,6 +343,7 @@ function makeHarness(options: HarnessOptions = {}) {
           : Layer.mock(ServerSettings.ServerSettingsService)({
               getSettings: options.getLaunchSettings,
             }),
+        options.quotaRouting ?? Layer.empty,
       ),
     ),
   );
@@ -4914,6 +4917,88 @@ it.effect(
             }),
           );
         assert.isTrue(sent.run.projectCommandsRestricted);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect(
+  "routes default user launches away from unhealthy instances while preserving explicit healthy selections",
+  () =>
+    Effect.gen(function* () {
+      const siblingId = ProviderInstanceId.make("codex_alt");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const altAdapter = {
+        ...adapter,
+        instanceId: siblingId,
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const selectCalls = yield* Ref.make(0);
+      const harness = makeHarness({
+        adapters: [adapter, altAdapter, claudeAdapter],
+        serverSettings: {
+          modelOrchestration: {
+            enabled: false,
+            autoAdaptEffort: true,
+            primaryOrchestrator: null,
+            roleBindings: {},
+          },
+          providerInstances: {
+            [modelSelection.instanceId]: { driver: codexDriver, enabled: true },
+            [siblingId]: { driver: codexDriver, enabled: true },
+            [claudeModelSelection.instanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+            },
+          },
+        },
+        quotaRouting: Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+          isInstanceHealthyForModel: ({ instanceId }) =>
+            Effect.succeed(instanceId !== modelSelection.instanceId),
+          selectForModel: ({ model }) =>
+            Ref.update(selectCalls, (n) => n + 1).pipe(
+              Effect.as(
+                Option.some({
+                  modelSelection: { instanceId: siblingId, model },
+                  provider: {} as never,
+                  tier: 2,
+                  accountIdentity: { key: "codex:email:alt", kind: "single" },
+                  reason: "failover",
+                }),
+              ),
+            ),
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const launch = yield* ThreadLaunch.ThreadLaunchService;
+        const defaultLaunched = yield* launch.launch({
+          commandId: CommandId.make("cmd:launch-default-routed"),
+          projectId,
+          title: "Default chat",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        assert.equal(defaultLaunched.projection.thread.modelSelection.instanceId, siblingId);
+        assert.equal(yield* Ref.get(selectCalls), 1);
+
+        const explicitLaunched = yield* launch.launch({
+          commandId: CommandId.make("cmd:launch-explicit-kept"),
+          projectId,
+          title: "Explicit chat",
+          modelSelection: claudeModelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        assert.equal(
+          explicitLaunched.projection.thread.modelSelection.instanceId,
+          claudeModelSelection.instanceId,
+        );
+        assert.equal(yield* Ref.get(selectCalls), 1);
       }).pipe(Effect.provide(harness.layer));
     }),
 );
