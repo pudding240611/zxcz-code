@@ -120,6 +120,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Panels/ProjectCloneHelpers.swift \
             Tests/ProjectCloneHelpers/main.swift -o "$RUNNER_TEMP/project-clone-helpers-check"
           "$RUNNER_TEMP/project-clone-helpers-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/Settings/ProfileRoamingHelpers.swift \
+            Tests/ProfileRoamingHelpers/main.swift -o "$RUNNER_TEMP/profile-roaming-helpers-check"
+          "$RUNNER_TEMP/profile-roaming-helpers-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple

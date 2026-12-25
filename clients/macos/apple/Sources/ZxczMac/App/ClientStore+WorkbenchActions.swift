@@ -1112,4 +1112,82 @@ extension ClientStore {
             return (instanceId: instanceId, model: model, optionsSummary: optSummary)
         }
     }
+
+    // MARK: - Profile Roaming & Peer Links
+
+    func fetchProfileRoaming(
+        profile: String? = nil,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> FfiProfileRoamingBundle {
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.getProfileRoaming(environmentId: env, profile: profile)
+        }
+    }
+
+    func saveProfileRoaming(
+        profile: String,
+        expectedRevision: UInt64,
+        personalInstructions: String?,
+        skills: [FfiRoamingSkill],
+        mcpTemplates: [FfiRoamingMcpTemplate],
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> FfiProfileRoamingBundle {
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.saveProfileRoaming(
+                environmentId: env,
+                profile: profile,
+                expectedRevision: expectedRevision,
+                personalInstructions: personalInstructions,
+                skills: skills,
+                mcpTemplates: mcpTemplates
+            )
+        }
+    }
+
+    func clearProfileRoaming(
+        profile: String,
+        expectedRevision: UInt64,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> FfiProfileRoamingBundle {
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.clearProfileRoaming(
+                environmentId: env,
+                profile: profile,
+                expectedRevision: expectedRevision
+            )
+        }
+    }
+
+    func pushProfileRoaming(
+        profile: String,
+        expectedRevision: UInt64,
+        targetEnvironmentId: String,
+        expectedTargetRevision: UInt64? = nil,
+        forceOverwrite: Bool? = nil,
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> FfiProfileRoamingPushResult {
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.pushProfileRoaming(
+                environmentId: env,
+                profile: profile,
+                expectedRevision: expectedRevision,
+                targetEnvironmentId: targetEnvironmentId,
+                expectedTargetRevision: expectedTargetRevision,
+                forceOverwrite: forceOverwrite
+            )
+        }
+    }
+
+    func fetchPeerLinks(
+        environmentId: String? = nil,
+        on generation: UUID? = nil
+    ) async throws -> [FfiPeerLinkSummary] {
+        try await runTypedCore(environmentId: environmentId, on: generation) { core, env in
+            try core.listPeerLinks(environmentId: env)
+        }
+    }
 }

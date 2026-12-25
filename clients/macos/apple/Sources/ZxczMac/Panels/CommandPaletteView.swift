@@ -3,6 +3,7 @@ import SwiftUI
 struct CommandPaletteView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
 
     @State private var query = ""
     @State private var navigation = PaletteNavigation()
@@ -40,6 +41,20 @@ struct CommandPaletteView: View {
             ResultItem(id: .command("dispatch"), title: "Open Dispatch Proposals", subtitle: "Triage", icon: "tray.full") {
                 dismiss()
                 store.openControlCenter(.dispatch)
+            },
+            ResultItem(
+                id: .command("environment-profile"),
+                title: "Open Environment Profile & Roaming",
+                subtitle: "AGENTS.md · Skills · MCP",
+                icon: "person.text.rectangle"
+            ) {
+                dismiss()
+                store.pendingSettingsSection = SettingsSection.serverEnvironmentProfile.rawValue
+                openSettings()
+                NotificationCenter.default.post(
+                    name: Notification.Name("zxcz.openSettingsSection"),
+                    object: SettingsSection.serverEnvironmentProfile.rawValue
+                )
             },
         ])
         if !store.isSwitchingPrimaryThread {

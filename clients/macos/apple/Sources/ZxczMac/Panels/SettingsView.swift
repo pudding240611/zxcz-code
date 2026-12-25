@@ -52,6 +52,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case serverGeneral
     case serverThreads
     case serverProviders
+    case serverEnvironmentProfile
     case serverSkillsMcp
     case serverProjects
     case serverKeybindings
@@ -66,6 +67,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverGeneral: "General"
         case .serverThreads: "Threads"
         case .serverProviders: "Providers"
+        case .serverEnvironmentProfile: "Environment Profile"
         case .serverSkillsMcp: "Skills & MCP"
         case .serverProjects: "Projects & Worktrees"
         case .serverKeybindings: "Keybindings"
@@ -80,6 +82,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .serverGeneral: "slider.horizontal.3"
         case .serverThreads: "text.bubble"
         case .serverProviders: "cpu"
+        case .serverEnvironmentProfile: "person.text.rectangle"
         case .serverSkillsMcp: "puzzlepiece.extension"
         case .serverProjects: "folder.badge.gearshape"
         case .serverKeybindings: "keyboard"
@@ -89,7 +92,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     static var macSections: [SettingsSection] { [.macAppearance, .macGeneralChat] }
     static var serverSections: [SettingsSection] {
-        [.serverGeneral, .serverThreads, .serverProviders, .serverSkillsMcp, .serverProjects, .serverKeybindings, .serverEnvironments]
+        [.serverGeneral, .serverThreads, .serverProviders, .serverEnvironmentProfile, .serverSkillsMcp, .serverProjects, .serverKeybindings, .serverEnvironments]
     }
 }
 
@@ -160,12 +163,18 @@ struct SettingsView: View {
         .tint(theme.accent)
         .preferredColorScheme(prefs.appearanceMode.colorScheme)
         .onAppear {
+            if let pending = store.pendingSettingsSection,
+               let sec = SettingsSection(rawValue: pending) {
+                selection = sec
+                store.pendingSettingsSection = nil
+            }
             loadServerSettingsIfNeeded()
             seedServerDraftsIfNeeded(force: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("zxcz.openSettingsSection"))) { note in
             if let raw = note.object as? String, let sec = SettingsSection(rawValue: raw) {
                 selection = sec
+                store.pendingSettingsSection = nil
             }
         }
         .onChange(of: store.connectionGeneration) { _, _ in
@@ -388,6 +397,8 @@ struct SettingsView: View {
                     serverThreadsPane
                 case .serverProviders:
                     serverProvidersPane
+                case .serverEnvironmentProfile:
+                    ProfileRoamingPane()
                 case .serverSkillsMcp:
                     serverSkillsMcpPane
                 case .serverProjects:

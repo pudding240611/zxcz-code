@@ -73,6 +73,10 @@ pub struct EnvironmentCapabilities {
     pub attachment_uploads: Option<bool>,
     #[serde(default)]
     pub thread_settlement: Option<bool>,
+    #[serde(default)]
+    pub environment_profile: Option<bool>,
+    #[serde(default)]
+    pub profile_roaming: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -1336,7 +1340,36 @@ pub fn validate_server_settings_patch(patch: &Value) -> Result<(), String> {
             ));
         }
     }
+    if let Some(ep) = obj.get("environmentProfile") {
+        let Some(ep_obj) = ep.as_object() else {
+            return Err("environmentProfile must be an object.".to_string());
+        };
+        if let Some(v) = ep_obj.get("profile") {
+            let Some(s) = v.as_str() else {
+                return Err("environmentProfile.profile must be a string.".to_string());
+            };
+            if !is_valid_environment_profile_id(s) {
+                return Err(format!(
+                    "Invalid environmentProfile.profile '{s}'; expected lowercase slug matching ^[a-z0-9][a-z0-9_-]{{0,31}}$."
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_valid_environment_profile_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
 pub fn optimization_proposals_triage_payload(
@@ -1635,6 +1668,15 @@ mod tests {
         })).is_err());
         assert!(validate_server_settings_patch(&serde_json::json!({
             "agentFeedback": { "mode": "transcript" }
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "environmentProfile": { "profile": "work_team-1" }
+        })).is_ok());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "environmentProfile": { "profile": "Work" }
+        })).is_err());
+        assert!(validate_server_settings_patch(&serde_json::json!({
+            "environmentProfile": { "profile": "" }
         })).is_err());
     }
 
