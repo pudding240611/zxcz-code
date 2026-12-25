@@ -14,7 +14,12 @@ const parseSafeReadRevision = (value: unknown): number | undefined => {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 };
 
-export const parseWorkspaceJson = (text: string): unknown => JSON.parse(text);
+export const parseWorkspaceJson = (text: string): unknown =>
+  JSON.parse(text, (key, value: unknown, context) =>
+    REVISION_FIELDS.has(key) && typeof value === "number" && !Number.isSafeInteger(value)
+      ? (context.source ?? value)
+      : value,
+  );
 
 export const rewriteReadRevisionArgument = (value: unknown): number | undefined =>
   parseSafeReadRevision(value);

@@ -43,6 +43,7 @@ export interface RemoteStageBenchConfig {
   readonly mergeCommit?: string | undefined;
   readonly mergeParent?: string | undefined;
   readonly outJson?: string | undefined;
+  readonly allowNonStage?: boolean | undefined;
 }
 
 export interface RemoteStageBenchLatency {
@@ -203,6 +204,11 @@ function getAdmissionSeq(init: McpWireResponse): number | undefined {
 export const runRemoteStageBench = Effect.fn("RemoteStageBench.run")(function* (
   config: RemoteStageBenchConfig,
 ) {
+  if (!config.allowNonStage && !/(?:stage|smoke)/i.test(config.project)) {
+    return yield* new RemoteStageBenchError({
+      reason: `Refusing to run mutating stage probes against non-stage project '${config.project}' without --allow-non-stage.`,
+    });
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const token = (yield* fs.readFileString(config.tokenFile).pipe(
@@ -754,6 +760,12 @@ export const remoteStageBenchCommand = Command.make(
       Flag.withDescription("Optional path to write the JSON benchmark report."),
       Flag.optional,
     ),
+    allowNonStage: Flag.Boolean("allow-non-stage").pipe(
+      Flag.withDescription(
+        "Allow running mutating benchmark probes against a project selector without 'stage' or 'smoke'.",
+      ),
+      Flag.withDefault(false),
+    ),
   },
   (args) =>
     Effect.gen(function* () {
@@ -789,6 +801,7 @@ export const remoteStageBenchCommand = Command.make(
         mergeCommit: Option.getOrUndefined(args.mergeCommit),
         mergeParent: Option.getOrUndefined(args.mergeParent),
         outJson: Option.getOrUndefined(args.outJson),
+        allowNonStage: args.allowNonStage,
       });
     }),
 ).pipe(

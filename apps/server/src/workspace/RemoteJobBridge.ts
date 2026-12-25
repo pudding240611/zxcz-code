@@ -160,7 +160,6 @@ const SETTLED_FENCE_STATUSES = new Set([
   "fenced_not_admitted",
   "completed_sync",
   "rejected_pre_dispatch",
-  "fenced_cancelled",
 ]);
 
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
@@ -635,6 +634,7 @@ export function createRemoteJobTracker(input: {
           return { ownedJobIds: [], pagedJobIds: [] };
         }
         if (output.server_recovery_state === "recovering") recoveringJobIds.add(validJobId);
+        else if (output.server_recovery_state === "none") recoveringJobIds.delete(validJobId);
         setJobActive(validJobId);
         clearAttemptPendingExecution(tokenSeq);
         return { ownedJobIds: [validJobId], pagedJobIds: [] };
@@ -659,6 +659,8 @@ export function createRemoteJobTracker(input: {
         ownedJobIds.add(validJobId);
         if (output.server_recovery_state === "recovering") {
           recoveringJobIds.add(validJobId);
+        } else if (output.server_recovery_state === "none") {
+          recoveringJobIds.delete(validJobId);
         }
         setJobActive(validJobId);
         clearAttemptPendingExecution(tokenSeq);
@@ -756,7 +758,14 @@ export function createRemoteJobTracker(input: {
             changed = true;
           }
         } else if (state === "active") {
-          if (sc.output.status_after === "recovering") recoveringJobIds.add(id);
+          if (
+            sc.output.status_after === "recovering" ||
+            sc.output.server_recovery_state === "recovering"
+          ) {
+            recoveringJobIds.add(id);
+          } else {
+            recoveringJobIds.delete(id);
+          }
           setJobActive(id);
           changed = true;
         } else {
@@ -818,6 +827,8 @@ export function createRemoteJobTracker(input: {
       } else if (state === "active") {
         if (entryOutput.server_recovery_state === "recovering") {
           recoveringJobIds.add(id);
+        } else {
+          recoveringJobIds.delete(id);
         }
         setJobActive(id);
         changed = true;
@@ -1198,6 +1209,9 @@ export function createRemoteJobTracker(input: {
           continue;
         }
         recordAdmissionSeq(sc.output.current_admission_seq);
+        const minRetainedSeq = isValidSentAfterSeq(sc.output.min_retained_seq)
+          ? sc.output.min_retained_seq
+          : undefined;
         const outcomeById = new Map<string, Record<string, unknown>>();
         let duplicate = false;
         for (const rawItem of sc.output.items) {
@@ -1221,6 +1235,12 @@ export function createRemoteJobTracker(input: {
           const rawJobId = outcome?.job_id;
           const jobId =
             typeof rawJobId === "string" && isValidRemoteJobId(rawJobId) ? rawJobId : undefined;
+          const isSettledStatus =
+            status !== undefined &&
+            (SETTLED_FENCE_STATUSES.has(status) ||
+              (status === "fenced_cancelled" &&
+                minRetainedSeq !== undefined &&
+                requested.sentAfterSeq >= minRetainedSeq));
           if (status === "job_assigned") {
             if (!jobId) {
               unresolvedCount += 1;
@@ -1231,7 +1251,7 @@ export function createRemoteJobTracker(input: {
             setJobActive(jobId, reconcileId);
             if (!discoveredJobIds.includes(jobId)) discoveredJobIds.push(jobId);
             pendingExecutions.delete(requested.clientRequestId);
-          } else if (status !== undefined && SETTLED_FENCE_STATUSES.has(status)) {
+          } else if (isSettledStatus) {
             if (rawJobId !== undefined && rawJobId !== null) {
               if (!jobId) {
                 unresolvedCount += 1;
@@ -1245,8 +1265,13 @@ export function createRemoteJobTracker(input: {
             pendingExecutions.delete(requested.clientRequestId);
           } else {
             unresolvedCount += 1;
-            if (status === "admitted_uncertain" || status === "evicted_unknown") {
-              failureDetail ??= `Interrupted execution is ${status}; holding writer lock fail-closed.`;
+            if (
+              status === "admitted_uncertain" ||
+              status === "evicted_unknown" ||
+              status === "fenced_cancelled"
+            ) {
+              const effectiveStatus = status === "fenced_cancelled" ? "evicted_unknown" : status;
+              failureDetail ??= `Interrupted execution is ${effectiveStatus}; holding writer lock fail-closed.`;
             } else {
               failureDetail ??=
                 "fence_execution_requests returned an unrecognized admission state.";
@@ -1464,11 +1489,17 @@ export function createRemoteJobTracker(input: {
             scanUncertainGeneration = Math.max(scanUncertainGeneration, scanGeneration);
           }
           if (activeList.available && activeList.ok) {
+            const recoveringSet = new Set(activeList.recoveringIds);
             for (const id of activeList.ids) {
               confirmedProjectJobIds.add(id);
               unverifiedActiveIds.delete(id);
               targets.add(id);
               setJobActive(id, reconcileId);
+              if (recoveringSet.has(id)) {
+                recoveringJobIds.add(id);
+              } else {
+                recoveringJobIds.delete(id);
+              }
             }
             for (const id of activeList.recoveringIds) {
               recoveringJobIds.add(id);
@@ -1507,6 +1538,7 @@ export function createRemoteJobTracker(input: {
       const confirmedIds = new Set<string>();
       const unconfirmedIds = new Set<string>();
       const observedActiveIds = new Set<string>();
+      const recoveringThisRun = new Set<string>();
       let observeUnavailable = false;
       let totalStopCalls = 0;
 
@@ -1533,7 +1565,7 @@ export function createRemoteJobTracker(input: {
         const stopConfirmedIds = new Set<string>();
         const stopFailedIds = new Set<string>();
         for (const jobId of observeOnly ? [] : actionableIds) {
-          if (recoveringJobIds.has(jobId)) {
+          if (recoveringThisRun.has(jobId)) {
             stopFailedIds.add(jobId);
             continue;
           }
@@ -1560,6 +1592,7 @@ export function createRemoteJobTracker(input: {
             if (!sc || !sc.success || isControlMcpResultFailure(stopRes)) {
               if (sc?.output.error_kind === "runner_unavailable_recovering") {
                 recoveringJobIds.add(jobId);
+                recoveringThisRun.add(jobId);
                 setJobActive(jobId, reconcileId);
               }
               stopFailedIds.add(jobId);
@@ -1570,9 +1603,15 @@ export function createRemoteJobTracker(input: {
                 stopConfirmedIds.add(jobId);
                 confirmedIds.add(jobId);
                 unconfirmedIds.delete(jobId);
-              } else if (sc.output.status_after === "recovering") {
+              } else if (
+                sc.output.status_after === "recovering" ||
+                sc.output.server_recovery_state === "recovering"
+              ) {
                 recoveringJobIds.add(jobId);
+                recoveringThisRun.add(jobId);
                 stopFailedIds.add(jobId);
+              } else if (st === "active") {
+                recoveringJobIds.delete(jobId);
               }
             }
           } catch {
@@ -1639,6 +1678,8 @@ export function createRemoteJobTracker(input: {
                 } else if (evaluatedState === "active") {
                   if (out.server_recovery_state === "recovering") {
                     recoveringJobIds.add(jobId);
+                  } else {
+                    recoveringJobIds.delete(jobId);
                   }
                   setJobActive(jobId, reconcileId);
                   observedActiveIds.add(jobId);
@@ -1672,10 +1713,16 @@ export function createRemoteJobTracker(input: {
             discoveryFailed = true;
             markUncertainExecute(reconcileId);
           } else {
+            const recoveringSet = new Set(recheck.recoveringIds);
             for (const id of recheck.ids) {
               confirmedProjectJobIds.add(id);
               unverifiedActiveIds.delete(id);
               setJobActive(id, reconcileId);
+              if (recoveringSet.has(id)) {
+                recoveringJobIds.add(id);
+              } else {
+                recoveringJobIds.delete(id);
+              }
               confirmedIds.delete(id);
               unconfirmedIds.add(id);
               if (!actionableIds.includes(id) && !newlyDiscoveredIds.includes(id)) {

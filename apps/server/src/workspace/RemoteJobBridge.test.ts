@@ -544,6 +544,8 @@ it("falls back to list_jobs(status: active) when fence_execution_requests transi
 
 it("fails closed on server_recovery_state: recovering and runner_unavailable_recovering", async () => {
   let recovering = true;
+  let stoppedByStopJob = false;
+  let stopJobCalls = 0;
   const proxy = await connectWorkspace(
     binding,
     "tok",
@@ -575,16 +577,23 @@ it("fails closed on server_recovery_state: recovering and runner_unavailable_rec
         });
       }
       if (name === "stop_job") {
+        stopJobCalls += 1;
+        if (recovering) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: scResult(
+              { error_kind: "runner_unavailable_recovering", status_after: "recovering" },
+              false,
+              "runner recovering",
+            ),
+          });
+        }
+        stoppedByStopJob = true;
         return Response.json({
           jsonrpc: "2.0",
           id: req.id,
-          result: recovering
-            ? scResult(
-                { error_kind: "runner_unavailable_recovering", status_after: "recovering" },
-                false,
-                "runner recovering",
-              )
-            : stopResultPayload("wc_job_rec1", "stopped"),
+          result: stopResultPayload("wc_job_rec1", "stopped"),
         });
       }
       if (name === "observe_jobs") {
@@ -594,7 +603,7 @@ it("fails closed on server_recovery_state: recovering and runner_unavailable_rec
           result: obsResult([
             {
               job_id: "wc_job_rec1",
-              lifecycle: recovering ? "running" : "stopped",
+              lifecycle: stoppedByStopJob ? "stopped" : "running",
               recovery: recovering ? "recovering" : "none",
             },
           ]),
@@ -610,8 +619,12 @@ it("fails closed on server_recovery_state: recovering and runner_unavailable_rec
     params: { name: "run_shell", arguments: { command: "long" } },
   });
   expect((await proxy.stopJobs()).confirmed).toBe(false);
+  expect(stopJobCalls).toBe(1);
+  // Once runner recovery completes while the job is still running, the next stopJobs() retries stop_job.
   recovering = false;
   expect((await proxy.stopJobs()).confirmed).toBe(true);
+  expect(stopJobCalls).toBe(2);
+  expect(stoppedByStopJob).toBe(true);
   proxy.close();
 });
 
@@ -1150,5 +1163,77 @@ it("fails closed on malformed structuredContent and ignores spoofed stdout job I
     }),
   ).rejects.toThrow();
   expect((await proxy.stopJobs()).confirmed).toBe(false);
+  proxy.close();
+});
+
+it("treats fenced_cancelled below min_retained_seq as evicted_unknown, scans active jobs, and stops them without releasing early", async () => {
+  let fenceCall = 0;
+  let listCalls = 0;
+  const stoppedIds: string[] = [];
+  const proxy = await connectWorkspace(binding, "tok", async (_url, init) => {
+    const req = parseReq(init);
+    if (req.method === "initialize") {
+      return Response.json(
+        { jsonrpc: "2.0", id: req.id, result: initResult(10) },
+        { headers: { "mcp-session-id": "s-evicted-race" } },
+      );
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") {
+      return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+    }
+    const name = req.params?.name ?? "";
+    const args = req.params?.arguments ?? {};
+    if (name === "fence_execution_requests") {
+      fenceCall += 1;
+      const items = (args.items as Array<{ client_request_id: string }>).map((item) => ({
+        client_request_id: item.client_request_id,
+        status: fenceCall === 1 ? "evicted_unknown" : "fenced_cancelled",
+      }));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: fenceResult(items as never, 12, 10),
+      });
+    }
+    if (name === "list_jobs") {
+      listCalls += 1;
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: listJobsResult([
+          {
+            job_id: "wc_job_evicted_active",
+            lifecycle: "running",
+            recovery: "none",
+          },
+        ]),
+      });
+    }
+    if (name === "stop_job") {
+      const id = String(args.job_id);
+      stoppedIds.push(id);
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: stopResultPayload(id, "stopped"),
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id: req.id, result: scResult({ files: [] }) });
+  });
+
+  proxy.adoptPendingState({
+    activeJobIds: [],
+    uncertainExecute: true,
+    pendingExecutions: [{ clientRequestId: "zxcz_exec_evicted_race", sentAfterSeq: 5 }],
+  });
+  const rec = await proxy.reconcilePendingWork();
+  expect(rec.confirmed).toBe(false);
+
+  const stopRes = await proxy.stopJobs();
+  expect(stopRes.confirmed).toBe(false);
+  expect(listCalls).toBeGreaterThanOrEqual(2);
+  expect(stoppedIds).toContain("wc_job_evicted_active");
+  expect(proxy.hasPendingStopWork()).toBe(true);
   proxy.close();
 });

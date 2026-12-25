@@ -46,7 +46,7 @@ const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Z][A-Za-z0-9_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
 const HOST_PATH_LITERAL =
-  /(?:(?<![A-Za-z0-9_.-])(?:\/home\/[^/\s:"'<>)]+|\/Users\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))|(?<![A-Za-z0-9_./\\-])[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -336,7 +336,7 @@ export function workspacePolicy(binding: RemoteBinding) {
     const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
     const users = Array.from(
       text.matchAll(
-        /(?:(?<![A-Za-z0-9_.-])\/(?:home|Users)\/|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g,
+        /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g,
       ),
       (m) => m[1],
     );

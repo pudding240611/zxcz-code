@@ -2115,9 +2115,12 @@ it("does not redact relative workspace paths containing /root, /home/, or /Users
   expect(policy.redactMetadata(safeRelative)).toBe(safeRelative);
 
   const realHostPaths =
-    '/root/.bashrc PATH=/usr/bin:/root/bin file:///home/alice/a HOME=/Users/bob "/private/tmp/a" C:\\Users\\carol\\file.txt';
+    '/root/.bashrc PATH=/usr/bin:/root/bin file:///home/alice/a HOME=/Users/bob "/private/tmp/a" C:\\Users\\carol\\file.txt /System/Volumes/Data/Users/dana/project/a.ts /mnt/home/erin/repo/b.ts \\\\?\\C:\\Users\\dave\\work\\c.ts';
   const redacted = policy.redactMetadata(realHostPaths) as string;
   expect(redacted).not.toMatch(
-    /\/root\/|\/home\/alice|alice|\/Users\/bob|bob|\/private\/tmp|carol/,
+    /\/root\/|\/home\/alice|alice|\/Users\/bob|bob|\/private\/tmp|carol|\/System\/Volumes\/Data\/Users\/dana|dana|\/mnt\/home\/erin|erin|\\\\\?\\C:\\Users\\dave|dave/,
   );
+
+  const preserved = "https://example.com/Users/guide packages/home/index.ts";
+  expect(policy.redactMetadata(preserved)).toBe(preserved);
 });
