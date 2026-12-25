@@ -142,16 +142,7 @@ export function invalidateRemoteGitCacheForProject(
   bumpScopeGeneration(bucket, scopeKey);
 }
 
-export function clearRemoteGitCache(transport?: typeof fetch | undefined): void {
-  const bucket = getCacheBucket(transport);
-  bucket.entries.clear();
-  bucket.inFlight.clear();
-  bucket.scopes.clear();
-  bucket.nextGeneration += 1;
-  bucket.evictedGenerationFloor = bucket.nextGeneration;
-}
-
-export function deepFreezeCacheValue<T>(value: T): T {
+function deepFreezeCacheValue<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Object.isFrozen(value)) return value;
   if (Array.isArray(value)) {
