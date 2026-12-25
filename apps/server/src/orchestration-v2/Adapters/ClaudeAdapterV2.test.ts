@@ -11129,32 +11129,49 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       name: "an unflagged result with surrounding whitespace",
       isError: false,
       result: "  API Error: 400 Request rejected by a safeguard.\n",
-      expected: "API Error: 400 Request rejected by a safeguard.",
+      expected: "Claude Code: API Error: 400 Request rejected by a safeguard.",
     },
     {
       name: "a secret crossing the truncation boundary",
       isError: true,
       result: `API Error: 400 ${"x".repeat(440)} {"token":"${"synthetic-secret".repeat(100)}"} ${"y".repeat(100)}`,
-      expected: `API Error: 400 ${"x".repeat(440)} {"token":"[REDACTED]"} `.padEnd(500, "y"),
+      expected: `Claude Code: API Error: 400 ${"x".repeat(440)} {"token":"[REDACTED]"} `.padEnd(
+        500,
+        "y",
+      ),
     },
     {
       name: "an emoji crossing the truncation boundary",
       isError: true,
-      result: `API Error: 400 ${"x".repeat(484)}\u{1F680} rejected by the upstream provider`,
-      expected: `API Error: 400 ${"x".repeat(484)}`,
+      result: `API Error: 400 ${"x".repeat(471)}\u{1F680} rejected by the upstream provider`,
+      expected: `Claude Code: API Error: 400 ${"x".repeat(471)}`,
     },
     {
-      name: "ordinary assistant text",
-      isError: true,
+      name: "ordinary assistant text (unflagged)",
+      isError: false,
       result: "I found three files.",
       expected: "Claude gave up after repeated API errors.",
+    },
+    {
+      name: "error Claude Code words itself",
+      isError: true,
+      result: "Credit balance is too low",
+      expected: "Claude Code: Credit balance is too low",
+    },
+    {
+      name: "HTTP 413, which zxcz Code words itself",
+      isError: true,
+      result: "API Error: 413 Request Entity Too Large",
+      apiErrorStatus: 413,
+      expected:
+        "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.",
     },
     {
       name: "a listed non-diagnostic error",
       isError: true,
       result: "API Error: 400 Request rejected.",
       errors: ["[ede_diagnostic] internal detail", "Tool execution failed: EACCES"],
-      expected: "Tool execution failed: EACCES",
+      expected: "Claude Code: Tool execution failed: EACCES",
     },
     {
       name: "an HTTP 529 overload",
@@ -11206,7 +11223,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           CLAUDE_CONFIG_DIR: "/synthetic/no-claude-config",
           ...(row.baseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: row.baseUrl }),
         },
-        expected: row.expected ?? result,
+        expected: row.expected ?? `Claude Code: ${result}`,
       };
     }),
   ])("reports terminal API error text for $name", (input) =>
@@ -11359,7 +11376,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const terminal = yield* Queue.take(harness.terminalReceipts);
       assert.equal(terminal.status, "failed");
       if (terminal.status !== "failed") return;
-      assert.equal(terminal.failure.message, cliText);
+      assert.equal(terminal.failure.message, `Claude Code: ${cliText}`);
       assert.equal(terminal.failure.code, "api_error_403");
     }).pipe(
       Effect.provide(
@@ -11541,6 +11558,127 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ],
         });
         assert.equal(rolledBack.providerThread.nativeConversationHeadRef?.nativeId, mainUuid);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  // Claude Code <2.1.326 drops a reply holding only thinking when loading a session, so rollback targets the prior tool result.
+  it.effect.each([
+    { version: "2.1.324", expectedHead: "toolResult" },
+    { version: "2.1.326", expectedHead: "thinking" },
+  ] as const)(
+    "Claude Code $version rolls back a turn stopped after post-tool thinking to $expectedHead",
+    ({ version, expectedHead }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (sdkMessages) => Queue.shutdown(sdkMessages),
+          freshQueueOnReopen: true,
+        });
+        const now = yield* DateTime.now;
+        const uuids = {
+          toolResult: "00000000-0000-4000-8000-000000034753",
+          thinking: "00000000-0000-4000-8000-000000034754",
+        };
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(`attempt-claude-thinking-rollback-${version}`),
+            text: "Run the command, then think.",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "init",
+            uuid: "00000000-0000-4000-8000-000000034750",
+            session_id: WAKE_NATIVE_SESSION,
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: "00000000-0000-4000-8000-000000034751",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: "msg-thinking-tool-1",
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu_34753",
+                  name: "Bash",
+                  input: { command: "echo hi" },
+                },
+              ],
+            },
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "user",
+            uuid: uuids.toolResult,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "toolu_34753", content: "hi" }],
+            },
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: uuids.thinking,
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: "msg-thinking-only-2",
+              role: "assistant",
+              content: [{ type: "thinking", thinking: "Next step.", signature: "signature" }],
+            },
+          }),
+        );
+        const turn = lastProviderTurn(harness.events);
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: turn.id,
+        });
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "interrupted");
+        const finalTurn = lastProviderTurn(harness.events);
+        const rolledBack = yield* harness.runtime.rollbackThread({
+          providerThread: harness.providerThread,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make(`cp-thinking-only-${version}`),
+            appRunOrdinal: 1,
+            providerTurn: finalTurn,
+          },
+          providerThreadTurns: [
+            finalTurn,
+            {
+              ...finalTurn,
+              id: ProviderTurnId.make(`next-thinking-${version}`),
+              ordinal: 2,
+            },
+          ],
+        });
+        assert.equal(
+          rolledBack.providerThread.nativeConversationHeadRef?.nativeId,
+          uuids[expectedHead],
+        );
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -12183,7 +12321,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         terminal.failure.message,
         expectedLimit
           ? "Claude usage limit reached. Send the message again once the limit resets."
-          : "Claude gave up after repeated API errors.",
+          : "Claude Code: API Error",
       );
     }).pipe(
       Effect.provide(

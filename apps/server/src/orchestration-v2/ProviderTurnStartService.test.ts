@@ -4166,6 +4166,62 @@ effectIt.effect("fails the run instead of replacing a native thread another clie
   }),
 );
 
+effectIt.effect(
+  "does not fall back to a fresh session when an imported session with no turns run here fails to resume",
+  () =>
+    Effect.gen(function* () {
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        resumeFailure: new ProviderAdapter.ProviderAdapterResumeThreadError({
+          driver: ProviderDriverKind.make("codex"),
+          providerThreadId: ProviderThreadId.make("new-provider-thread"),
+          providerSessionId: ProviderSessionId.make("import-session"),
+          cause: new Error("session not found"),
+        }),
+      });
+      const initial = harness.projection();
+      const target = initial.providerThreads.at(-1)!;
+      const importedId = idAllocator.derive.providerThread({
+        driver: target.driver,
+        providerInstanceId: target.providerInstanceId,
+        nativeThreadId: target.nativeThreadRef?.nativeId ?? "native-resume-thread",
+      });
+      harness.setProjection({
+        ...initial,
+        providerThreads: initial.providerThreads.map((thread) =>
+          thread.id === target.id ? { ...thread, id: importedId, forkedFrom: null } : thread,
+        ),
+        runs: initial.runs.map((run) =>
+          run.providerThreadId === target.id ? { ...run, providerThreadId: importedId } : run,
+        ),
+        attempts: initial.attempts.map((attempt) =>
+          attempt.providerThreadId === target.id
+            ? { ...attempt, providerThreadId: importedId }
+            : attempt,
+        ),
+        nodes: initial.nodes.map((node) =>
+          node.providerThreadId === target.id ? { ...node, providerThreadId: importedId } : node,
+        ),
+      });
+
+      yield* harness.start;
+
+      expect(harness.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          initialNativeThreadId: "native-resume-thread",
+          requireExistingSession: true,
+        }),
+      );
+      expect(harness.fallbackEnsureThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().providerThreads.at(-1)?.nativeThreadRef?.nativeId).toBe(
+        "native-resume-thread",
+      );
+    }).pipe(Effect.provide(IdAllocator.layer)),
+);
+
 effectIt.effect("does not mistake a failed state read for a superseded run", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({ text: "Continue", failReadsAfterRunning: true });

@@ -1,3 +1,4 @@
+import { parseSemver } from "@t3tools/shared/semver";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { recordCodexSteers } from "./CodexSteerReceipts.ts";
@@ -968,7 +969,23 @@ function codexReplayPreamble(input: {
       frame: {
         id: 2,
         method: "thread/start",
-        params: { config: CodexAdapterV2.CODEX_THREAD_CONFIG },
+        params: {
+          config: {
+            ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+            ...(() => {
+              const parsed = input.serverVersion ? parseSemver(input.serverVersion) : null;
+              return parsed !== null &&
+                (parsed.major > 0 ||
+                  parsed.minor > 164 ||
+                  (parsed.minor === 164 && parsed.prerelease.length === 0))
+                ? {
+                    "features.mcp_tool_list_changed": true,
+                    suppress_unstable_features_warning: true,
+                  }
+                : {};
+            })(),
+          },
+        },
       },
     },
     {
@@ -4005,6 +4022,56 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }),
   );
 
+  it.effect.each([
+    { version: "0.163.0", enabled: false },
+    { version: "0.164.0-alpha.1", enabled: false },
+    { version: "0.164.0", enabled: true },
+  ] as const)(
+    "enables features.mcp_tool_list_changed on Codex $version: $enabled",
+    ({ version, enabled }) =>
+      Effect.gen(function* () {
+        const nativeThreadId = `mcp-refresh-${version}`;
+        const capturedStartConfigs: Array<Record<string, unknown>> = [];
+        const transcript = makeCodexReplayTranscript({
+          scenario: `mcp-tool-list-changed-${version}`,
+          entries: codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "unused",
+            prompt: "unused",
+            serverVersion: version,
+          }).slice(0, 5),
+        });
+        yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/start") {
+              capturedStartConfigs.push(
+                ((params as { readonly config?: Record<string, unknown> })?.config ?? {}) as Record<
+                  string,
+                  unknown
+                >,
+              );
+            }
+          }),
+        );
+        assert.equal(capturedStartConfigs.length, 1);
+        if (enabled) {
+          assert.equal(capturedStartConfigs[0]?.["features.mcp_tool_list_changed"], true);
+          assert.equal(capturedStartConfigs[0]?.["suppress_unstable_features_warning"], true);
+        } else {
+          assert.notProperty(capturedStartConfigs[0], "features.mcp_tool_list_changed");
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("waits for native start before interrupting an acknowledged queued turn", () =>
     Effect.gen(function* () {
       const nativeThreadId = "early-stop-thread";
@@ -5630,23 +5697,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         hasT3Mcp: true,
       });
-      const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" }).map(
-        (entry) =>
-          entry.type === "emit_inbound" && entry.label === "initialize"
-            ? {
-                ...entry,
-                frame: {
-                  id: 1,
-                  result: {
-                    userAgent: "zxcz Code/0.171.0",
-                    codexHome: "/tmp/codex-home",
-                    platformFamily: "unix",
-                    platformOs: "macos",
-                  },
-                },
-              }
-            : entry,
-      );
+      const entries = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId,
+        prompt: "work",
+        serverVersion: "0.171.0",
+      });
       const transcript = makeCodexReplayTranscript({
         scenario: "kept-context",
         entries: [
