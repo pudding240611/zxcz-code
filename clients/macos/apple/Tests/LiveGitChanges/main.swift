@@ -379,6 +379,51 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(controller.subRepos.isEmpty)
     precondition(controller.selectedSubRepoPath == nil)
     precondition(controller.workspaceRoot == "/remote/workspace/")
+
+    // Distinct UTF-8 spellings (NFC vs NFD) must not collapse under Swift canonical String equality.
+    let nfc = "caf\u{00E9}"
+    let nfd = "cafe\u{0301}"
+    var unicodeRootChanges = 0
+    let tUnicode = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: nfc, branch: "nfc", clean: true, dirtyCount: 0),
+                    VcsSubRepoSummary(path: nfd, branch: "nfd", clean: false, dirtyCount: 1),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { unicodeRootChanges += 1 }
+    )!
+    await tUnicode.value
+    precondition(controller.subRepos.count == 2)
+    precondition(controller.subRepos[0].id != controller.subRepos[1].id)
+    precondition(controller.isSubRepoSelected(nfc) && !controller.isSubRepoSelected(nfd))
+    precondition(controller.selectedSubRepoBranch == "nfc")
+    precondition(controller.selectSubRepo(nfd))
+    precondition(controller.isSubRepoSelected(nfd) && !controller.isSubRepoSelected(nfc))
+    precondition(controller.selectedSubRepoBranch == "nfd")
+    precondition(Controller.pathsEqualExactUTF8(controller.workspaceRoot, "/remote/workspace/\(nfd)"))
+    precondition(!controller.selectSubRepo(nfd))
+
+    let tUnicodeFallback = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: nfc, branch: "nfc", clean: true, dirtyCount: 0),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { unicodeRootChanges += 1 }
+    )!
+    await tUnicodeFallback.value
+    precondition(controller.isSubRepoSelected(nfc))
+    precondition(Controller.pathsEqualExactUTF8(controller.workspaceRoot, "/remote/workspace/\(nfc)"))
+    precondition(unicodeRootChanges == 2)
 }
 
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()

@@ -531,7 +531,7 @@ struct InlineThreadChanges: View {
                 } label: {
                     let base = repo.branch.map { "\(repo.path) (\($0))" } ?? repo.path
                     let detail = (!repo.clean && repo.dirtyCount > 0) ? "\(base) · \(repo.dirtyCount)" : base
-                    if controller.selectedSubRepoPath == repo.path {
+                    if controller.isSubRepoSelected(repo.path) {
                         Label(detail, systemImage: "checkmark")
                     } else {
                         Text(verbatim: detail)

@@ -7,7 +7,21 @@ struct VcsSubRepoSummary: Identifiable, Hashable, Sendable {
     let clean: Bool
     let dirtyCount: Int
 
-    var id: String { path }
+    var id: [UInt8] { Array(path.utf8) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path.utf8.elementsEqual(rhs.path.utf8)
+            && lhs.branch == rhs.branch
+            && lhs.clean == rhs.clean
+            && lhs.dirtyCount == rhs.dirtyCount
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(Array(path.utf8))
+        hasher.combine(branch)
+        hasher.combine(clean)
+        hasher.combine(dirtyCount)
+    }
 }
 
 struct VcsSubRepoDiscovery: Equatable, Sendable {
@@ -65,7 +79,11 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     var selectedSubRepoSummary: VcsSubRepoSummary? {
         guard !isRootRepo, let selectedSubRepoPath else { return nil }
-        return subRepos.first(where: { $0.path == selectedSubRepoPath })
+        return subRepos.first(where: { Self.pathsEqualExactUTF8($0.path, selectedSubRepoPath) })
+    }
+
+    func isSubRepoSelected(_ path: String) -> Bool {
+        Self.pathsEqualExactUTF8(selectedSubRepoPath, path)
     }
 
     var selectedSubRepoBranch: String? {
@@ -108,10 +126,22 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         return trimmed
     }
 
+    static func pathsEqualExactUTF8(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (a?, b?):
+            return a.utf8.elementsEqual(b.utf8)
+        default:
+            return false
+        }
+    }
+
     static func sanitizeSubRepos(_ rawSubRepos: [VcsSubRepoSummary]) -> [VcsSubRepoSummary] {
-        var seen = Set<String>()
+        var seen = Set<[UInt8]>()
         return rawSubRepos.compactMap { repo in
-            guard let path = normalizeSafeSubRepoPath(repo.path), seen.insert(path).inserted else {
+            guard let path = normalizeSafeSubRepoPath(repo.path),
+                  seen.insert(Array(path.utf8)).inserted else {
                 return nil
             }
             return VcsSubRepoSummary(path: path, branch: repo.branch, clean: repo.clean, dirtyCount: repo.dirtyCount)
@@ -127,7 +157,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     }
 
     func setRootWorkspace(_ nextRoot: String?) {
-        guard nextRoot != rootWorkspacePath else { return }
+        guard !Self.pathsEqualExactUTF8(nextRoot, rootWorkspacePath) else { return }
         rootGeneration &+= 1
         subReposGeneration &+= 1
         subReposTask?.cancel()
@@ -146,11 +176,11 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         guard !isRootRepo, let root = rootWorkspacePath else { return false }
         guard let rawPath = path,
               let normalizedPath = Self.normalizeSafeSubRepoPath(rawPath),
-              subRepos.contains(where: { $0.path == normalizedPath }),
+              subRepos.contains(where: { Self.pathsEqualExactUTF8($0.path, normalizedPath) }),
               let joinedRoot = Self.joinSubRepoPath(root: root, subRepo: normalizedPath) else {
             return false
         }
-        guard selectedSubRepoPath != normalizedPath else { return false }
+        guard !Self.pathsEqualExactUTF8(selectedSubRepoPath, normalizedPath) else { return false }
         selectedSubRepoPath = normalizedPath
         setWorkspaceRoot(joinedRoot)
         return true
@@ -179,7 +209,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             guard let self,
                   self.rootGeneration == expectedRootGen,
                   self.subReposGeneration == expectedSubGen,
-                  self.rootWorkspacePath == root else { return }
+                  Self.pathsEqualExactUTF8(self.rootWorkspacePath, root) else { return }
             self.isRefreshingSubRepos = false
             guard let discovery else { return }
 
@@ -197,7 +227,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             } else {
                 let nextSelected: String
                 if let current = previousSubRepo,
-                   sanitizedSubRepos.contains(where: { $0.path == current }) {
+                   sanitizedSubRepos.contains(where: { Self.pathsEqualExactUTF8($0.path, current) }) {
                     nextSelected = current
                 } else {
                     nextSelected = sanitizedSubRepos[0].path
@@ -211,7 +241,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 }
             }
 
-            if self.workspaceRoot != previousEffective {
+            if !Self.pathsEqualExactUTF8(self.workspaceRoot, previousEffective) {
                 onEffectiveRootChanged?()
             } else if !self.isRootRepo, self.selectedSubRepoSummary != previousSummary {
                 onSubRepoSummaryChanged?()
@@ -222,7 +252,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     }
 
     func setWorkspaceRoot(_ nextRoot: String?) {
-        guard nextRoot != workspaceRoot else { return }
+        guard !Self.pathsEqualExactUTF8(nextRoot, workspaceRoot) else { return }
         invalidate()
         workspaceRoot = nextRoot
     }
@@ -283,7 +313,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.diffGeneration == expectedDiff,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.liveDiff = fetched
                 self.liveError = nil
                 self.isLoadingLive = false
@@ -291,7 +321,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.diffGeneration == expectedDiff,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.liveDiff = nil
                 self.liveError = "Live git diff unavailable: \(error.localizedDescription)"
                 self.isLoadingLive = false
@@ -317,7 +347,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             guard let self,
                   self.checkoutGeneration == expectedCheckout,
                   self.refsGeneration == expectedRefs,
-                  self.workspaceRoot == cwd else { return }
+                  Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
             self.gitRefs = fetched
         }
         refsTask = task
@@ -332,7 +362,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         fetchRefs: @escaping @MainActor (String) async -> [RefValue],
         onSwitched: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
-        guard workspaceRoot == cwd else { return nil }
+        guard Self.pathsEqualExactUTF8(workspaceRoot, cwd) else { return nil }
         actionTask?.cancel()
         let expectedCheckout = checkoutGeneration
         actionGeneration &+= 1
@@ -346,14 +376,14 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.refsGeneration &+= 1
                 let expectedRefs = self.refsGeneration
                 let fetchedRefs = await fetchRefs(cwd)
                 guard self.checkoutGeneration == expectedCheckout,
                       self.refsGeneration == expectedRefs,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitRefs = fetchedRefs
                 self.gitStatusNote = "Switched to \(refName)"
                 self.isGitBusy = false
@@ -362,7 +392,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Switch failed"
                 self.isGitBusy = false
             }
@@ -377,7 +407,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         pull: @escaping @MainActor (String) async throws -> Void,
         onPulled: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
-        guard workspaceRoot == cwd else { return nil }
+        guard Self.pathsEqualExactUTF8(workspaceRoot, cwd) else { return nil }
         actionTask?.cancel()
         let expectedCheckout = checkoutGeneration
         actionGeneration &+= 1
@@ -391,7 +421,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Pulled"
                 self.isGitBusy = false
                 onPulled()
@@ -399,7 +429,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Pull failed"
                 self.isGitBusy = false
             }
