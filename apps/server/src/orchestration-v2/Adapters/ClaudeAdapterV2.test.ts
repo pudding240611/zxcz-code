@@ -12413,6 +12413,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       result:
         "API Error: Server is temporarily limiting requests (not your usage limit) · All credentials for model claude-opus-5-5 are cooling down (last error: rate_limit_error: This request would exceed your account's rate limit. Please try again later.) (reset after 2h26m17s)",
     },
+    {
+      status: 429,
+      cooldown: "long context credits error is not a limit",
+      seconds: 0,
+      proxy: false,
+      sdkResetSeconds: 3600,
+      result:
+        "API Error: Request rejected (429) · Usage credits are required for long context requests. (retry after 2s)",
+    },
+    {
+      status: 429,
+      cooldown: "credits-only model is not a limit",
+      seconds: 0,
+      proxy: false,
+      sdkResetSeconds: 3600,
+      apiError: "model_requires_usage_credits",
+      result: "Fable 5.2 requires usage credits. Switch to another model to continue.",
+    },
+    {
+      status: 429,
+      cooldown: "credits frame keeps an earlier limit",
+      seconds: 3600,
+      proxy: true,
+      sdkResetSeconds: 3600,
+      creditsFrame: true,
+      result:
+        "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later.",
+    },
   ])("recovers wrapped gateway limits with status $status and cooldown $cooldown", (input) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -12448,21 +12476,38 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
             ]
           : []),
+        ...("creditsFrame" in input && input.creditsFrame
+          ? [
+              claudeSdkFrame({
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "rejected",
+                  rateLimitType: "five_hour",
+                  errorCode: "credits_required",
+                },
+                uuid: "00000000-0000-4000-8000-000000000658",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            ]
+          : []),
         makeAssistantErrorFrame({
           uuid: "00000000-0000-4000-8000-000000000652",
           error: input.proxy ? "rate_limit" : "server_error",
         }),
-        makeResultFrame({
-          uuid: "00000000-0000-4000-8000-000000000653",
-          result:
-            input.result ??
-            (input.proxy
-              ? `API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (reset after ${input.cooldown}) (last error: rate_limit_error: Please try again later.)`
-              : `API Error: ${input.status} [claude/claude-opus-5-5] [429]: {"type":"error","error":{"type":"${input.errorType ?? "rate_limit_error"}","message":"Please try again later."}} (reset after ${input.cooldown}).`),
-          terminalReason: "api_error",
-          isError: true,
-          apiErrorStatus: input.status,
-        }),
+        {
+          ...makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000653",
+            result:
+              input.result ??
+              (input.proxy
+                ? `API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (reset after ${input.cooldown}) (last error: rate_limit_error: Please try again later.)`
+                : `API Error: ${input.status} [claude/claude-opus-5-5] [429]: {"type":"error","error":{"type":"${input.errorType ?? "rate_limit_error"}","message":"Please try again later."}} (reset after ${input.cooldown}).`),
+            terminalReason: "api_error",
+            isError: true,
+            apiErrorStatus: input.status,
+          }),
+          ...("apiError" in input ? { api_error: input.apiError } : {}),
+        },
       ]);
       const terminal = yield* Queue.take(harness.terminalReceipts);
       assert.equal(terminal.status, "failed");
