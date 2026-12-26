@@ -16,6 +16,30 @@ struct VcsSubRepoDiscovery: Equatable, Sendable {
     let truncated: Bool
 }
 
+private let maxSubRepoPathBytes = 256
+private let maxSubRepoDepth = 8
+
+private func isJsTrimWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x0009...0x000D, 0x0020, 0x00A0, 0x1680,
+         0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+        return true
+    default:
+        return false
+    }
+}
+
+private func trimJsWhitespace(_ value: String) -> String {
+    var trimmed = value
+    while let first = trimmed.unicodeScalars.first, isJsTrimWhitespace(first) {
+        trimmed.unicodeScalars.removeFirst()
+    }
+    while let last = trimmed.unicodeScalars.last, isJsTrimWhitespace(last) {
+        trimmed.unicodeScalars.removeLast()
+    }
+    return trimmed
+}
+
 /// Generation-guarded controller for live Git diff, refs, branch switching, pull, and multi-repo sub-repository discovery.
 /// Prevents delayed responses from an earlier checkout or source mode from overwriting a newer checkout's state.
 @Observable
@@ -65,12 +89,9 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         self.workspaceRoot = workspaceRoot
     }
 
-    private static let maxSubRepoPathBytes = 256
-    private static let maxSubRepoDepth = 8
-
     static func normalizeSafeSubRepoPath(_ rawPath: String) -> String? {
         let slash: Unicode.Scalar = "/"
-        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = trimJsWhitespace(rawPath)
         while trimmed.unicodeScalars.last == slash { trimmed.unicodeScalars.removeLast() }
         guard !trimmed.isEmpty,
               trimmed.utf8.count <= maxSubRepoPathBytes,
@@ -81,7 +102,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         let segments = trimmed.unicodeScalars.split(separator: slash, omittingEmptySubsequences: false)
         guard !segments.isEmpty, segments.count <= maxSubRepoDepth,
               segments.allSatisfy({ seg in
-                  let s = String(seg)
+                  let s = String(String.UnicodeScalarView(seg))
                   return !s.isEmpty && s != "." && s != ".." && s.lowercased() != ".git"
               }) else { return nil }
         return trimmed

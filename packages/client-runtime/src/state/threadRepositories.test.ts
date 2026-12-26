@@ -684,6 +684,7 @@ describe("normalizeSafeRemoteSubRepoPath and threadGitRepositories", () => {
     ["apps/.git", null],
     [".git/hooks", null],
     ["%2e%2e", "%2e%2e"],
+    ["\u0085repo", "\u0085repo"],
     ["frontend", "frontend"],
     ["services/api", "services/api"],
     ["services/api/", "services/api"],

@@ -62,7 +62,11 @@ import { useAppearanceCodeSurface } from "../settings/appearance/useAppearanceCo
 import { useReviewDiffData } from "./useReviewDiffData";
 import { useReviewDiffPrewarming } from "./useReviewDiffPrewarming";
 import { useReviewFileVisibility } from "./reviewFileVisibility";
-import { formatRemoteSubRepoLabel, type MobileRemoteSubRepo } from "./remoteSubRepos";
+import {
+  formatRemoteSubRepoLabel,
+  resolveRemoteSubRepoScopedSectionId,
+  type MobileRemoteSubRepo,
+} from "./remoteSubRepos";
 import { useReviewSections } from "./useReviewSections";
 import { useNativeReviewDiffBridge } from "./useNativeReviewDiffBridge";
 import { useReviewCommentSelectionController } from "./useReviewCommentSelectionController";
@@ -579,6 +583,11 @@ export function ReviewSheet(props: ReviewSheetProps) {
     repositorySelection !== null && repositorySelection.sectionId === selectedSection?.id
       ? (repositoryGroups?.find((group) => group.key === repositorySelection.key) ?? null)
       : null;
+  const remoteSubRepoPath = selectedRemoteSubRepo?.path ?? null;
+  const scopedSectionId = resolveRemoteSubRepoScopedSectionId({
+    section: selectedSection,
+    remoteSubRepoPath,
+  });
   const {
     headerDiffSummary,
     nativeReviewDiffData,
@@ -594,6 +603,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     environmentId,
     cwd: activeDiffCwd,
     selectedSection,
+    remoteSubRepoPath,
     draftMessage,
     draftContext,
     repositoryFilter:
@@ -629,14 +639,14 @@ export function ReviewSheet(props: ReviewSheetProps) {
   // Hidden files keep their viewed and expanded state for when they are shown again.
   const fileVisibility = useReviewFileVisibility({
     threadKey: reviewCache.threadKey,
-    sectionId: selectedSection?.id ?? null,
+    sectionId: scopedSectionId,
     files: allFiles,
     sectionFiles,
-    cachedExpandedFileIds: selectedSection?.id
-      ? reviewCache.expandedFileIdsBySection[selectedSection.id]
+    cachedExpandedFileIds: scopedSectionId
+      ? reviewCache.expandedFileIdsBySection[scopedSectionId]
       : undefined,
-    cachedViewedFileIds: selectedSection?.id
-      ? reviewCache.viewedFileIdsBySection[selectedSection.id]
+    cachedViewedFileIds: scopedSectionId
+      ? reviewCache.viewedFileIdsBySection[scopedSectionId]
       : undefined,
   });
   const { collapsedFileIds, toggleExpandedFile, toggleViewedFile, viewedFileIds } = fileVisibility;
@@ -644,6 +654,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     environmentId,
     threadId,
     selectedSection,
+    remoteSubRepoPath,
     nativeReviewDiffData,
   });
   const reviewContentKey = selectedSection
@@ -709,7 +720,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     <ReviewFileNavigator
       ref={reviewFileNavigatorRef}
       files={nativeReviewDiffData.files}
-      sectionId={selectedSection?.id ?? null}
+      sectionId={scopedSectionId}
       onSelectFile={(fileId) => void handleSelectFile(fileId)}
     />
   );
@@ -865,7 +876,10 @@ export function ReviewSheet(props: ReviewSheetProps) {
         remoteSubRepos={remoteSubRepos}
         selectedRemoteSubRepo={selectedRemoteSubRepo}
         remoteSubReposTruncated={remoteSubReposTruncated}
-        onSelectRemoteSubRepo={selectRemoteSubRepo}
+        onSelectRemoteSubRepo={(subRepoPath) => {
+          commentSelection.clearSelection();
+          selectRemoteSubRepo(subRepoPath);
+        }}
         onRefreshRemoteSubRepos={refreshRemoteSubRepos}
         displayedFilePaths={nativeReviewDiffData.files.map((file) => file.path)}
         onSelectRepository={handleSelectRepository}

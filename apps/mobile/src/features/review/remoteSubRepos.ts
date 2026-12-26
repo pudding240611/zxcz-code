@@ -4,6 +4,9 @@ import {
 } from "@t3tools/client-runtime/state/thread-repositories";
 import type { VcsStatusResult } from "@t3tools/contracts";
 
+import type { ReviewInlineComment } from "./reviewCommentSelection";
+import type { ReviewSectionItem } from "./reviewModel";
+
 export interface MobileRemoteSubRepo {
   readonly path: string;
   readonly cwd: string;
@@ -92,4 +95,53 @@ export function formatRemoteSubRepoLabel(
   repo: Pick<MobileRemoteSubRepo, "path" | "branch">,
 ): string {
   return repo.branch ? `${repo.path} (${repo.branch})` : repo.path;
+}
+
+const MAX_REVIEW_COMMENT_SECTION_ID_LENGTH = 255;
+
+function hashSubRepoPath(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let index = 0; index < value.length; index += 1) {
+    h1 = Math.imul(h1 ^ value.charCodeAt(index), 0x01000193);
+    h2 = Math.imul(h2 ^ value.charCodeAt(value.length - 1 - index), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function resolveRemoteSubRepoScopedSectionId(input: {
+  readonly section: Pick<ReviewSectionItem, "id" | "kind"> | null;
+  readonly remoteSubRepoPath: string | null;
+}): string | null {
+  const { section, remoteSubRepoPath } = input;
+  if (!section) return null;
+  if (section.kind === "turn" || !remoteSubRepoPath) return section.id;
+  const scoped = `${section.id}:sub-repo:${remoteSubRepoPath}`;
+  if (scoped.length <= MAX_REVIEW_COMMENT_SECTION_ID_LENGTH) {
+    return scoped;
+  }
+  const prefix = `${section.id}:sub-repo:${hashSubRepoPath(remoteSubRepoPath)}:`;
+  return `${prefix}${remoteSubRepoPath.slice(0, MAX_REVIEW_COMMENT_SECTION_ID_LENGTH - prefix.length)}`;
+}
+
+export function resolveRemoteSubRepoScopedSectionTitle(input: {
+  readonly section: Pick<ReviewSectionItem, "title" | "kind"> | null;
+  readonly remoteSubRepoPath: string | null;
+}): string | null {
+  const { section, remoteSubRepoPath } = input;
+  if (!section) return null;
+  if (section.kind === "turn" || !remoteSubRepoPath) return section.title;
+  return `${section.title} · ${remoteSubRepoPath}`;
+}
+
+export function filterReviewInlineCommentsForSection(input: {
+  readonly comments: ReadonlyArray<ReviewInlineComment>;
+  readonly section: Pick<ReviewSectionItem, "id" | "kind"> | null;
+  readonly remoteSubRepoPath: string | null;
+}): ReadonlyArray<ReviewInlineComment> {
+  const scopedSectionId = resolveRemoteSubRepoScopedSectionId(input);
+  if (!scopedSectionId || input.comments.length === 0) {
+    return [];
+  }
+  return input.comments.filter((comment) => comment.sectionId === scopedSectionId);
 }

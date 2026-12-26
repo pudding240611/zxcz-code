@@ -325,6 +325,8 @@ private final class UncancellableGate: @unchecked Sendable {
         precondition(Controller.joinSubRepoPath(root: "/remote/workspace", subRepo: path) == nil)
     }
     precondition(Controller.normalizeSafeSubRepoPath("%2e%2e") == "%2e%2e")
+    precondition(Controller.normalizeSafeSubRepoPath("\u{0085}repo") == "\u{0085}repo")
+    precondition(Controller.normalizeSafeSubRepoPath("\u{0009}  services/api/ \u{FEFF}") == "services/api")
     precondition(Controller.normalizeSafeSubRepoPath("a/b/c/d/e/f/g/h") == "a/b/c/d/e/f/g/h")
     precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "a", count: 256)) != nil)
     precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "\u{4E2D}", count: 85) + "a") != nil)
