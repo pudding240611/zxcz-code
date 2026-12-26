@@ -1312,4 +1312,108 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "spreads concurrent sibling subagents across healthy same-model accounts and avoids draining a heavily used preferred account (#423)",
+    () =>
+      Effect.gen(function* () {
+        const makeCodex = (id: string, used5h: number, used7d: number) =>
+          makeProvider({
+            id,
+            driver: codexDriver,
+            models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+            windows: [
+              {
+                id: "primary",
+                kind: "session",
+                label: "5h",
+                usedPercent: used5h,
+                resetsAt: iso(5),
+                windowDurationMins: 300,
+              },
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "7d",
+                usedPercent: used7d,
+                resetsAt: iso(168),
+                windowDurationMins: 10_080,
+              },
+            ],
+          });
+
+        const c1 = makeCodex("codex", 0, 0);
+        const c2 = makeCodex("codex-2", 0, 0);
+        const c3 = makeCodex("codex-3", 0, 0);
+        const c4 = makeCodex("codex-4", 0, 0);
+        let providers = [c1, c2, c3, c4];
+        const settings = {
+          providerInstances: {
+            [c1.instanceId]: { driver: codexDriver, enabled: true },
+            [c2.instanceId]: { driver: codexDriver, enabled: true },
+            [c3.instanceId]: { driver: codexDriver, enabled: true },
+            [c4.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.sync(() => providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([c1.instanceId, c2.instanceId, c3.instanceId, c4.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const picks: Array<string> = [];
+          for (let i = 0; i < 4; i++) {
+            const pick = yield* router.selectForModel({
+              model: "gpt-6.2-sol",
+              sourceDriver: codexDriver,
+              preferredInstanceId: c1.instanceId,
+              balanceScopeKey: "parent-thread-1",
+              softAvoidInstanceId: c1.instanceId,
+              projectId,
+              nowMs: NOW + i * 1_000,
+            });
+            assert.isTrue(Option.isSome(pick));
+            if (Option.isSome(pick)) {
+              picks.push(pick.value.modelSelection.instanceId);
+            }
+          }
+          // Subagents spread away from parent's codex first, covering all 4 accounts without piling onto one.
+          assert.deepEqual(picks, ["codex-2", "codex-3", "codex-4", "codex"]);
+
+          // When preferred codex is heavily used (65%) and codex-3 is fresh (0%), pick codex-3.
+          providers = [
+            makeCodex("codex", 65, 50),
+            makeCodex("codex-2", 40, 40),
+            makeCodex("codex-3", 0, 0),
+            makeCodex("codex-4", 30, 30),
+          ];
+          const headroomPick = yield* router.selectForModel({
+            model: "gpt-6.2-sol",
+            sourceDriver: codexDriver,
+            preferredInstanceId: c1.instanceId,
+            projectId,
+            nowMs: NOW + 10 * 60_000,
+          });
+          assert.isTrue(Option.isSome(headroomPick));
+          if (Option.isSome(headroomPick)) {
+            assert.equal(headroomPick.value.modelSelection.instanceId, "codex-3");
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

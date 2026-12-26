@@ -1495,16 +1495,6 @@ const make = Effect.gen(function* () {
       ),
     ];
     if (!settings.modelOrchestration.enabled) {
-      const healthy = yield* quotaRouting.isInstanceHealthyForModel({
-        instanceId: selection.instanceId,
-        model: selection.model,
-        projectId: project.id,
-        providers,
-        settings,
-        orchestrationCapableInstanceIds,
-        nowMs: now,
-      });
-      if (healthy) return selection;
       const routed = yield* quotaRouting.selectForModel({
         model: selection.model,
         sourceDriver: providers.find((entry) => entry.instanceId === selection.instanceId)?.driver,
@@ -1916,6 +1906,8 @@ const make = Effect.gen(function* () {
       if (quotaRouting !== undefined) {
         const routed = yield* quotaRouting.selectForChain({
           chain: roleChain,
+          balanceScopeKey: input.parent.thread.id,
+          softAvoidInstanceId: input.parent.thread.modelSelection.instanceId,
           projectId: input.parent.thread.projectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
@@ -1976,6 +1968,8 @@ const make = Effect.gen(function* () {
           sourceDriver: requestedDriver ?? inheritedDriver,
           sourceOptions: input.target.options,
           preferredInstanceId: inherited.instanceId,
+          balanceScopeKey: input.parent.thread.id,
+          softAvoidInstanceId: inherited.instanceId,
           projectId: input.parent.thread.projectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
@@ -1993,38 +1987,27 @@ const make = Effect.gen(function* () {
           }
         }
       } else if (requestedDriver === undefined) {
-        const parentHealthy = yield* quotaRouting.isInstanceHealthyForModel({
-          instanceId: inherited.instanceId,
+        const routed = yield* quotaRouting.selectForModel({
           model: inherited.model,
+          sourceDriver: inheritedDriver,
+          sourceOptions: inherited.options,
+          preferredInstanceId: inherited.instanceId,
+          balanceScopeKey: input.parent.thread.id,
+          softAvoidInstanceId: inherited.instanceId,
           projectId: input.parent.thread.projectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
+          allowBalanceRelay: routing.enabled,
           providers: input.providers,
           settings: input.settings,
           orchestrationCapableInstanceIds,
           nowMs: now,
         });
-        if (!parentHealthy) {
-          const routed = yield* quotaRouting.selectForModel({
-            model: inherited.model,
-            sourceDriver: inheritedDriver,
-            sourceOptions: inherited.options,
-            preferredInstanceId: inherited.instanceId,
-            projectId: input.parent.thread.projectId,
-            runtimeMode: input.parent.thread.runtimeMode,
-            remoteWorkspace,
-            allowBalanceRelay: routing.enabled,
-            providers: input.providers,
-            settings: input.settings,
-            orchestrationCapableInstanceIds,
-            nowMs: now,
-          });
-          if (Option.isSome(routed)) {
-            instanceId = routed.value.modelSelection.instanceId;
-            routedModelOverride = routed.value.modelSelection.model;
-            if (input.target?.options === undefined) {
-              routedSelectionOptions = routed.value.modelSelection.options;
-            }
+        if (Option.isSome(routed)) {
+          instanceId = routed.value.modelSelection.instanceId;
+          routedModelOverride = routed.value.modelSelection.model;
+          if (input.target?.options === undefined) {
+            routedSelectionOptions = routed.value.modelSelection.options;
           }
         }
       }
