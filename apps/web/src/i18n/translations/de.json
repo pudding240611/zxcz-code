@@ -1621,6 +1621,7 @@
   "2efbbd9bb89efd31": "In {editor} öffnen",
   "67fd3c00f56c013d": "{targetPath} kann nicht geöffnet werden, weil keine Umgebung ausgewählt ist.",
   "f683a9f4ff08d092": "Kein verfügbarer Editor kann {targetPath} in der Umgebung {environmentId} öffnen.",
+  "660e84b2ec95e62b": "Diese Verbindung darf in dieser Umgebung keine Dateien lesen.",
   "a9b663922945a4fa": "Diese Verbindung kann in dieser Umgebung keinen Editor öffnen.",
   "0e573160f73e19bc": "Die Datei ist nicht verfügbar.",
   "868596d482a1a2bd": "Öffnen",
@@ -6010,7 +6011,9 @@
   "bc03e11dd5872fd5": "Bild aus dem Arbeitsbereich kann nicht geladen werden.",
   "078f2b8cc66de67c": "Dateivorschau kann nicht geladen werden.",
   "fa1583b41113bf2e": "Dateizugriff wird geprüft...",
+  "51c2e1ef829a678f": "Schreibgeschützte Vorschau. Vertrauliche Inhalte wurden geschwärzt.",
   "94e68b57b9d38925": "Schreibgeschützte Verbindung. Nicht gespeicherte Änderungen bleiben erhalten, bis Schreibzugriff zurückkehrt.",
+  "3c74c19289e72cec": "Öffne eine Datei unter Änderungen oder im Gespräch, um sie in der Vorschau anzusehen.",
   "944f4dc367eea775": [
     "Versuchter Pfad",
     {
@@ -6118,6 +6121,7 @@
   "27585a7a71173774": "Z. {start} bis Z. {end}",
   "d34e80f69dc6f8ac": "Der Pfad ist ein Verzeichnis oder eine Spezialdatei, keine normale Datei.",
   "e7db07db10325fb0": "Die Datei ist binär und kann nicht als Text angezeigt werden.",
+  "5d3c20b630a2c719": "Die Datei überschreitet das Größenlimit für die Remote-Vorschau.",
   "98de7fbcf514dac7": "Der angeforderte Pfad liegt außerhalb des Arbeitsbereichs.",
   "fa347e700afd8d04": "Der Pfad verweist auf einen Ort außerhalb des Arbeitsbereichs.",
   "2d6da78ecabfd210": "Auf den Arbeitsbereichsordner konnte nicht zugegriffen werden.",

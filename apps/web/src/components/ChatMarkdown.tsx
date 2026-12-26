@@ -71,6 +71,7 @@ import {
 import { mediaUrlReference } from "@t3tools/client-runtime/media-reference";
 import { mediaKindFromPath, mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 import { InlineAudioPreview } from "./files/InlineAudioPreview";
+import { isRemoteWorkspacePlaceholder } from "./files/filePreviewMode";
 import { HostImageUrlContext } from "./chat/hostImageUrl";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -968,6 +969,7 @@ function useChatMarkdownState(
     if (
       fileLinkMeta.workspaceLookupPath === null ||
       !cwd ||
+      isRemoteWorkspacePlaceholder(cwd) ||
       workspaceLinkLookupQuery(panelPath, cwd) === null
     ) {
       openAt(panelPath);
@@ -992,13 +994,16 @@ function useChatMarkdownState(
     copyMarkdown: string,
     mediaSource?: string,
   ) => {
+    const isRemoteFile = cwd !== undefined && isRemoteWorkspacePlaceholder(cwd);
     const resolveHostPath = () =>
-      resolveMarkdownFileHostPath({
-        meta: fileLinkMeta,
-        cwd,
-        findWorkspaceMatch: () => findWorkspaceFileMatch(fileLinkMeta),
-      });
-    const isAppBundle = isMacOS && fileLinkMeta.filePath.endsWith(".app");
+      isRemoteFile
+        ? Promise.resolve({ absolutePath: fileLinkMeta.filePath, matched: false })
+        : resolveMarkdownFileHostPath({
+            meta: fileLinkMeta,
+            cwd,
+            findWorkspaceMatch: () => findWorkspaceFileMatch(fileLinkMeta),
+          });
+    const isAppBundle = !isRemoteFile && isMacOS && fileLinkMeta.filePath.endsWith(".app");
     const canOpenApp =
       environmentId !== null &&
       isAppBundle &&
@@ -1007,6 +1012,7 @@ function useChatMarkdownState(
       availableEditors.includes("file-manager");
     const mediaPath = mediaSource ?? fileLinkMeta.filePath;
     const canPreviewMedia =
+      !isRemoteFile &&
       mediaMimeTypeFromExtension(
         fileLinkMeta.basename.slice(fileLinkMeta.basename.lastIndexOf(".")),
       ) !== null;
@@ -1017,7 +1023,7 @@ function useChatMarkdownState(
 
     return (
       <MarkdownFileLink
-        environmentId={environmentId}
+        environmentId={isRemoteFile ? null : environmentId}
         href={fileLinkMeta.targetPath}
         targetPath={fileLinkMeta.targetPath}
         iconPath={
@@ -1048,7 +1054,7 @@ function useChatMarkdownState(
                   environmentId,
                   input: { cwd: (await resolveHostPath()).absolutePath, editor: "file-manager" },
                 })
-            : canUseShellActions
+            : !isRemoteFile && canUseShellActions
               ? async () =>
                   openInPreferredEditor(
                     markdownFileEditorTarget(fileLinkMeta, await resolveHostPath()),
@@ -1069,12 +1075,13 @@ function useChatMarkdownState(
         }
         openInEditorMenuLabel={canOpenApp ? gt("Open app") : preferredEditorMenuLabel}
         onReveal={
-          canUseShellActions && revealInFileManagerLabel !== undefined
+          !isRemoteFile && canUseShellActions && revealInFileManagerLabel !== undefined
             ? async () => revealFileInFileManager((await resolveHostPath()).absolutePath)
             : undefined
         }
         revealLabel={revealInFileManagerLabel}
         onOpenInBrowser={
+          !isRemoteFile &&
           threadRef &&
           canOperatePreview &&
           isPreviewAvailableFor(threadRef.environmentId) &&

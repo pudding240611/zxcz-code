@@ -1,4 +1,5 @@
 import {
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   EnvironmentId,
@@ -9,17 +10,35 @@ import { assert, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
   allowed: new Set<string>(),
+  readable: new Set<string>(),
+  params: {} as Record<string, string>,
+  draftSession: vi.fn(),
+  openFile: vi.fn(),
   run: vi.fn(),
   getPreference: vi.fn(),
   setPreference: vi.fn(),
 }));
 
-vi.mock("react", () => ({ useCallback: (callback: unknown) => callback }));
+vi.mock("@tanstack/react-router", () => ({
+  useRouter: () => ({ state: { matches: [{ params: state.params }] } }),
+}));
+vi.mock("./composerDraftStore", () => ({
+  useComposerDraftStore: { getState: () => ({ getDraftSession: state.draftSession }) },
+}));
+vi.mock("./rightPanelStore", () => ({
+  useRightPanelStore: { getState: () => ({ openFile: state.openFile }) },
+}));
+vi.mock("./state/entities", () => ({
+  readThreadShell: () => ({ projectId: "project", worktreePath: null }),
+  readProject: () => ({ workspaceRoot: "/work/.zxcz-remote/project" }),
+}));
 vi.mock("./state/shell", () => ({ shellEnvironment: { openInEditor: "openInEditor" } }));
 vi.mock("./state/use-atom-command", () => ({ useAtomCommand: () => state.run }));
 vi.mock("./state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
-    scope === AuthOrchestrationOperateScope && state.allowed.has(environmentId),
+    scope === AuthFilesystemReadScope
+      ? state.readable.has(environmentId)
+      : scope === AuthOrchestrationOperateScope && state.allowed.has(environmentId),
 }));
 vi.mock("./hooks/useLocalStorage", () => ({
   getLocalStorageItem: state.getPreference,
@@ -34,9 +53,54 @@ const secondary = EnvironmentId.make("secondary");
 
 beforeEach(() => {
   state.allowed.clear();
+  state.readable.clear();
+  state.params = {};
+  state.draftSession.mockReset();
+  state.openFile.mockReset();
   state.run.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.getPreference.mockReset().mockReturnValue(null);
   state.setPreference.mockReset();
+});
+
+it("opens a remote sub-repository file relative to its active workspace without a shell command", async () => {
+  state.readable.add(secondary);
+  state.params = { environmentId: secondary, threadId: "thread" };
+  const open = useOpenInPreferredEditor(secondary, []);
+  const result = await open("/work/.zxcz-remote/project/services/api/src/main.ts");
+  expect(result).toMatchObject({ _tag: "Success", value: "remote-preview" });
+  expect(state.openFile).toHaveBeenCalledExactlyOnceWith(
+    { environmentId: secondary, threadId: "thread" },
+    "services/api/src/main.ts",
+    undefined,
+  );
+
+  const outsideWorkspace = await open("/work/.zxcz-remote/other/src/main.ts");
+  expect(outsideWorkspace._tag).toBe("Failure");
+  state.readable.clear();
+  const denied = await open("/work/.zxcz-remote/project/src/main.ts");
+  assert(denied._tag === "Failure");
+  expect(Cause.squash(denied.cause)).toMatchObject({ requiredScope: AuthFilesystemReadScope });
+  expect(state.openFile).toHaveBeenCalledTimes(1);
+  expect(state.run).not.toHaveBeenCalled();
+});
+
+it("opens a sub-repository file in the current remote draft", async () => {
+  state.readable.add(secondary);
+  state.params = { draftId: "draft" };
+  state.draftSession.mockReturnValue({
+    environmentId: secondary,
+    threadId: "draft-thread",
+    projectId: "project",
+    worktreePath: null,
+  });
+  const open = useOpenInPreferredEditor(secondary, []);
+  await open("/work/.zxcz-remote/project/api/main.ts");
+  expect(state.openFile).toHaveBeenCalledExactlyOnceWith(
+    { environmentId: secondary, threadId: "draft-thread" },
+    "api/main.ts",
+    undefined,
+  );
+  expect(state.run).not.toHaveBeenCalled();
 });
 
 it("does not use another environment's grant or change preferences when denied", async () => {

@@ -1621,6 +1621,7 @@
   "2efbbd9bb89efd31": "Öppna i {editor}",
   "67fd3c00f56c013d": "Kan inte öppna {targetPath} eftersom ingen miljö är vald.",
   "f683a9f4ff08d092": "Ingen tillgänglig redigerare kan öppna {targetPath} i miljön {environmentId}.",
+  "660e84b2ec95e62b": "Den här anslutningen kan inte läsa filer i den här miljön.",
   "a9b663922945a4fa": "Den här anslutningen kan inte öppna en redigerare i den här miljön.",
   "0e573160f73e19bc": "Filen är inte tillgänglig.",
   "868596d482a1a2bd": "Öppna",
@@ -6010,7 +6011,9 @@
   "bc03e11dd5872fd5": "Det gick inte att läsa in bilden från arbetsytan.",
   "078f2b8cc66de67c": "Det gick inte att läsa in förhandsvisningen av filen.",
   "fa1583b41113bf2e": "Kontrollerar filåtkomst...",
+  "51c2e1ef829a678f": "Skrivskyddad förhandsvisning med känsligt innehåll maskerat.",
   "94e68b57b9d38925": "Skrivskyddad anslutning. Osparade ändringar behålls tills skrivåtkomsten är tillbaka.",
+  "3c74c19289e72cec": "Öppna en fil från Ändringar eller konversationen för att förhandsvisa den.",
   "944f4dc367eea775": [
     "Försökte med sökvägen",
     {
@@ -6118,6 +6121,7 @@
   "27585a7a71173774": "L{start} till L{end}",
   "d34e80f69dc6f8ac": "Sökvägen är en katalog eller specialfil, inte en vanlig fil.",
   "e7db07db10325fb0": "Filen är binär och kan inte visas som text.",
+  "5d3c20b630a2c719": "Filen överskrider storleksgränsen för fjärrförhandsvisning.",
   "98de7fbcf514dac7": "Den begärda sökvägen ligger utanför arbetsytan.",
   "fa347e700afd8d04": "Sökvägen leder till en plats utanför arbetsytan.",
   "2d6da78ecabfd210": "Det gick inte att komma åt arbetsytans mapp.",

@@ -10,6 +10,7 @@ import {
 
 import { contextMenuSourceOf } from "./contextMenuSource";
 import { resolveDiffPathForWorkspace } from "./diffFileActions";
+import { isRemoteWorkspacePlaceholder } from "./components/files/filePreviewMode";
 import {
   revealInFileExplorerLabelForKind,
   revealInFileExplorerLabelForOs,
@@ -49,6 +50,7 @@ export interface FileContextMenuTarget {
 }
 
 export function resolveFileContextMenuAbsolutePath(target: FileContextMenuTarget): string | null {
+  if (target.workspaceRoot && isRemoteWorkspacePlaceholder(target.workspaceRoot)) return null;
   const workspaceFilePath = resolveDiffPathForWorkspace({
     filePath: target.filePath,
     workspaceRoot: target.workspaceRoot,

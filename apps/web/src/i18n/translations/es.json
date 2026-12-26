@@ -1621,6 +1621,7 @@
   "2efbbd9bb89efd31": "Abrir en {editor}",
   "67fd3c00f56c013d": "No se puede abrir {targetPath} porque no hay ningún entorno seleccionado.",
   "f683a9f4ff08d092": "Ningún editor disponible puede abrir {targetPath} en el entorno {environmentId}.",
+  "660e84b2ec95e62b": "Esta conexión no puede leer archivos en este entorno.",
   "a9b663922945a4fa": "Esta conexión no puede abrir un editor en este entorno.",
   "0e573160f73e19bc": "El archivo no está disponible.",
   "868596d482a1a2bd": "Abrir",
@@ -6009,7 +6010,9 @@
   "bc03e11dd5872fd5": "No se puede cargar la imagen del espacio de trabajo.",
   "078f2b8cc66de67c": "No se puede cargar la vista previa del archivo.",
   "fa1583b41113bf2e": "Comprobando el acceso a los archivos...",
+  "51c2e1ef829a678f": "Vista previa de solo lectura con el contenido sensible oculto.",
   "94e68b57b9d38925": "Conexión de solo lectura. Las ediciones sin guardar se conservan hasta que vuelva el acceso de escritura.",
+  "3c74c19289e72cec": "Abre un archivo desde Cambios o desde la conversación para ver su vista previa.",
   "944f4dc367eea775": [
     "Ruta intentada",
     {
@@ -6117,6 +6120,7 @@
   "27585a7a71173774": "L{start} a L{end}",
   "d34e80f69dc6f8ac": "La ruta es un directorio o un archivo especial, no un archivo normal.",
   "e7db07db10325fb0": "El archivo es binario y no se puede mostrar como texto.",
+  "5d3c20b630a2c719": "El archivo supera el límite de tamaño de la vista previa remota.",
   "98de7fbcf514dac7": "La ruta solicitada está fuera del espacio de trabajo.",
   "fa347e700afd8d04": "La ruta lleva a una ubicación fuera del espacio de trabajo.",
   "2d6da78ecabfd210": "No se pudo acceder a la carpeta del espacio de trabajo.",

@@ -131,6 +131,7 @@ import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { projectFileCacheKey } from "./fileContentRevision";
 import {
   filePreviewReadErrorMessage,
+  isRemoteWorkspacePlaceholder,
   isMarkdownPreviewFile,
   resolveFilePreviewPath,
   shouldShowFileExplorer,
@@ -1315,29 +1316,35 @@ export default function FilePreviewPanel({
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
-  const isVideo = relativePath !== null && isWorkspaceVideoPreviewPath(relativePath);
-  const isAudio = relativePath !== null && !isVideo && isWorkspaceAudioPreviewPath(relativePath);
-  const isImage = relativePath !== null && !isVideo && isWorkspaceImagePreviewPath(relativePath);
-  const isMedia = isImage || isVideo || isAudio;
-  const isPdf = relativePath !== null && isPdfPreviewFile(relativePath);
-  const isDocument =
-    relativePath !== null &&
-    (binaryPreviewKind({ name: relativePath }) !== null ||
-      officePreviewKind({ name: relativePath }) !== null ||
-      isWorkspaceFontPreviewPath(relativePath));
-  const isHtml = relativePath !== null && !isPdf && isBrowserPreviewFile(relativePath);
   const isHostFile =
     attachment !== undefined || (relativePath !== null && isHostPath(relativePath));
   const fileAccess = useFilesystemReadAccess(environmentId, m);
   const { canReadFiles } = fileAccess;
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
+  const remotePreview = attachment === undefined && isRemoteWorkspacePlaceholder(cwd);
   const file = useProjectFileQuery(
     environmentId,
     cwd,
     relativePath,
     attachment === undefined && relativePath !== null,
     m,
+    remotePreview,
   );
+  const isRemoteFile = remotePreview || file.data?.remotePreview === true;
+  const richPreviewPath = isRemoteFile ? null : relativePath;
+  const isVideo = richPreviewPath !== null && isWorkspaceVideoPreviewPath(richPreviewPath);
+  const isAudio =
+    richPreviewPath !== null && !isVideo && isWorkspaceAudioPreviewPath(richPreviewPath);
+  const isImage =
+    richPreviewPath !== null && !isVideo && isWorkspaceImagePreviewPath(richPreviewPath);
+  const isMedia = isImage || isVideo || isAudio;
+  const isPdf = richPreviewPath !== null && isPdfPreviewFile(richPreviewPath);
+  const isDocument =
+    richPreviewPath !== null &&
+    (binaryPreviewKind({ name: richPreviewPath }) !== null ||
+      officePreviewKind({ name: richPreviewPath }) !== null ||
+      isWorkspaceFontPreviewPath(richPreviewPath));
+  const isHtml = richPreviewPath !== null && !isPdf && isBrowserPreviewFile(richPreviewPath);
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
@@ -1361,11 +1368,13 @@ export default function FilePreviewPanel({
   // Everything preview-related keys off previewPath; a folder has no preview.
   const previewPath = isFolder ? null : relativePath;
   const [explorerOpen, setExplorerOpen] = useState(initialExplorerOpen);
-  const showExplorer = shouldShowFileExplorer({
-    relativePath: previewPath,
-    explorerOpen,
-    attachmentOpen: attachment !== undefined,
-  });
+  const showExplorer =
+    !isRemoteFile &&
+    shouldShowFileExplorer({
+      relativePath: previewPath,
+      explorerOpen,
+      attachmentOpen: attachment !== undefined,
+    });
   const [renderMarkdownPreferred, setRenderMarkdownPreferred] = useLocalStorage(
     RENDER_MARKDOWN_STORAGE_KEY,
     false,
@@ -1389,8 +1398,8 @@ export default function FilePreviewPanel({
     null,
   );
   const breadcrumbRef = useRef<HTMLDivElement>(null);
-  const isMarkdown = previewPath ? isMarkdownPreviewFile(previewPath) : false;
-  const isMermaid = previewPath !== null && /\.(mmd|mermaid)$/i.test(previewPath);
+  const isMarkdown = !isRemoteFile && previewPath ? isMarkdownPreviewFile(previewPath) : false;
+  const isMermaid = !isRemoteFile && previewPath !== null && /\.(mmd|mermaid)$/i.test(previewPath);
   const [renderMermaidPreferred, setRenderMermaidPreferred] = useLocalStorage(
     RENDER_MERMAID_STORAGE_KEY,
     true,
@@ -1398,7 +1407,9 @@ export default function FilePreviewPanel({
     LEGACY_RENDER_MERMAID_STORAGE_KEYS,
   );
   const tableDelimiter =
-    previewPath && attachment === undefined ? filePreviewDelimiter({ name: previewPath }) : null;
+    !isRemoteFile && previewPath && attachment === undefined
+      ? filePreviewDelimiter({ name: previewPath })
+      : null;
   const revealHandled =
     revealLine === null ||
     (handledReveal?.path === relativePath && handledReveal.requestId === revealRequestId);
@@ -1431,6 +1442,7 @@ export default function FilePreviewPanel({
     !isDocument;
   const mayOpenEditor =
     previewPath !== null &&
+    !isRemoteFile &&
     !isHostFile &&
     canWriteFiles &&
     file.error === null &&
@@ -1453,6 +1465,7 @@ export default function FilePreviewPanel({
       : null;
   const showsLargeText =
     previewPath !== null &&
+    !isRemoteFile &&
     attachment === undefined &&
     !isMedia &&
     !renderBrowserFile &&
@@ -1522,6 +1535,7 @@ export default function FilePreviewPanel({
         : setRenderBrowserFilePreferred;
   const canOpenInBrowser =
     canOperatePreview &&
+    !isRemoteFile &&
     previewPath !== null &&
     attachment === undefined &&
     !isVideo &&
@@ -1551,7 +1565,7 @@ export default function FilePreviewPanel({
       (isFolder || (!isMedia && !isPdf && !isDocument)) &&
       !selectedFilePending
       ? revisionedQuery(
-          getProjectFileQueryAtom(environmentId, cwd, relativePath),
+          getProjectFileQueryAtom(environmentId, cwd, relativePath, remotePreview),
           workspaceMutationId,
         )
       : NO_FILE_REVISION_ATOM,
@@ -1639,19 +1653,24 @@ export default function FilePreviewPanel({
             data-file-breadcrumbs
           >
             <div className="flex h-full w-max min-w-full items-center text-xs">
-              <FileBreadcrumbs
-                cwd={cwd}
-                environmentId={environmentId}
-                onNavigateFolder={navigateToFolder}
-                onOpenFile={onOpenFile}
-                projectName={projectName}
-                relativePath={breadcrumbPath}
-                trail={breadcrumbTrail}
-                workspaceMutationId={workspaceMutationId}
-              />
+              {isRemoteFile ? (
+                <span className="px-2 font-mono">{breadcrumbPath || projectName}</span>
+              ) : (
+                <FileBreadcrumbs
+                  cwd={cwd}
+                  environmentId={environmentId}
+                  onNavigateFolder={navigateToFolder}
+                  onOpenFile={onOpenFile}
+                  projectName={projectName}
+                  relativePath={breadcrumbPath}
+                  trail={breadcrumbTrail}
+                  workspaceMutationId={workspaceMutationId}
+                />
+              )}
             </div>
           </ScrollArea>
-          {absolutePath &&
+          {!isRemoteFile &&
+          absolutePath &&
           (environmentId === primaryEnvironmentId ||
             environmentId === hostEnvironmentId ||
             remoteOpenState.mode !== "local-exec") ? (
@@ -1724,7 +1743,7 @@ export default function FilePreviewPanel({
               <Globe2 className="size-3.5" />
             </FileSurfaceAction>
           ) : null}
-          {!isHostFile && previewPath !== null ? (
+          {!isRemoteFile && !isHostFile && previewPath !== null ? (
             <FileSurfaceAction
               label={explorerOpen ? gt("Hide file explorer") : gt("Show file explorer")}
               pressed={explorerOpen}
@@ -1735,7 +1754,11 @@ export default function FilePreviewPanel({
           ) : null}
         </div>
       ) : null}
-      {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
+      {relativePath && isRemoteFile ? (
+        <div className="shrink-0 border-b px-3 py-1.5 text-2xs text-muted-foreground">
+          <T>Read-only preview with sensitive content redacted.</T>
+        </div>
+      ) : relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
         <div className="shrink-0 border-b px-3 py-1.5 text-2xs text-muted-foreground">
           <T>Read-only connection. Unsaved edits are kept until write access returns.</T>
         </div>
@@ -1754,6 +1777,11 @@ export default function FilePreviewPanel({
         </div>
       ) : null}
       <div className="flex min-h-0 flex-1 overflow-hidden">
+        {isRemoteFile && previewPath === null ? (
+          <div className="m-auto p-4 text-center text-xs text-muted-foreground">
+            <T>Open a file from Changes or the conversation to preview it.</T>
+          </div>
+        ) : null}
         <div
           className={cn("min-w-0 flex-1 flex-col overflow-hidden", previewPath ? "flex" : "hidden")}
         >
@@ -1846,6 +1874,7 @@ export default function FilePreviewPanel({
             />
           ) : relativePath &&
             absolutePath &&
+            !isRemoteFile &&
             (isDocument || file.readError?.failure === "binary_file") ? (
             <WorkspaceDocumentPreview
               key={`${environmentId}:${absolutePath}`}
@@ -1878,7 +1907,7 @@ export default function FilePreviewPanel({
                     </T>
                   </p>
                 ) : null}
-                {!isHostFile ? (
+                {!isRemoteFile && !isHostFile ? (
                   <p className="text-muted-foreground">
                     <T>
                       Workspace folder:{" "}
@@ -1919,7 +1948,7 @@ export default function FilePreviewPanel({
                 text={file.data.contents}
                 delimiter={tableDelimiter}
               />
-            ) : file.data.truncated || isHostFile || !canWriteFiles ? (
+            ) : isRemoteFile || file.data.truncated || isHostFile || !canWriteFiles ? (
               <SourceFilePreview
                 name={relativePath}
                 text={file.data.contents}

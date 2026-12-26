@@ -25,6 +25,11 @@ Use [A+](../REMOTE_WORKSPACES_A_PLUS.md) for a Mac or VPS without AI accounts.
 Clients connect to the workbench. Only its authenticated adapter contacts the isolated runner
 through the MCP server. Project bindings are independent of client routes and peer identities.
 
+Remote text previews use the authenticated project reader's `filesystem:read` scope and explicitly
+request a bounded runner `read_files` call. The response is redacted for display. Workspace
+placeholders remain unavailable to the hub's local file reader, editor and asset routes, and a
+remote preview never falls back to those paths.
+
 ## Optional peer links between hubs
 
 A [peer link](../../apps/server/src/peer/PeerLinks.ts) lets one environment's agents work in another

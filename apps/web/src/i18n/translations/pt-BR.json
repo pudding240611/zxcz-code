@@ -1621,6 +1621,7 @@
   "2efbbd9bb89efd31": "Abrir no {editor}",
   "67fd3c00f56c013d": "Não é possível abrir {targetPath} porque nenhum ambiente está selecionado.",
   "f683a9f4ff08d092": "Nenhum editor disponível consegue abrir {targetPath} no ambiente {environmentId}.",
+  "660e84b2ec95e62b": "Esta conexão não pode ler arquivos neste ambiente.",
   "a9b663922945a4fa": "Esta conexão não pode abrir um editor neste ambiente.",
   "0e573160f73e19bc": "O arquivo não está disponível.",
   "868596d482a1a2bd": "Abrir",
@@ -6009,7 +6010,9 @@
   "bc03e11dd5872fd5": "Não foi possível carregar a imagem do workspace.",
   "078f2b8cc66de67c": "Não foi possível carregar a pré-visualização do arquivo.",
   "fa1583b41113bf2e": "Verificando acesso aos arquivos...",
+  "51c2e1ef829a678f": "Prévia somente leitura com o conteúdo sensível ocultado.",
   "94e68b57b9d38925": "Conexão somente leitura. As edições não salvas são mantidas até o acesso de gravação voltar.",
+  "3c74c19289e72cec": "Abra um arquivo em Alterações ou na conversa para ver a prévia.",
   "944f4dc367eea775": [
     "Caminho tentado",
     {
@@ -6117,6 +6120,7 @@
   "27585a7a71173774": "L{start} a L{end}",
   "d34e80f69dc6f8ac": "O caminho é um diretório ou arquivo especial, não um arquivo comum.",
   "e7db07db10325fb0": "O arquivo é binário e não pode ser exibido como texto.",
+  "5d3c20b630a2c719": "O arquivo excede o limite de tamanho da prévia remota.",
   "98de7fbcf514dac7": "O caminho solicitado está fora do workspace.",
   "fa347e700afd8d04": "O caminho leva a um local fora do workspace.",
   "2d6da78ecabfd210": "Não foi possível acessar a pasta do workspace.",

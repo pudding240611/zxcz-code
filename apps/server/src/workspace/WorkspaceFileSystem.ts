@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as RemoteBinding from "./RemoteBinding.ts";
+import { readRemoteFilePreview, RemoteFilePreviewError } from "./RemoteFilePreview.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
@@ -123,6 +124,14 @@ export class WorkspaceFileSystem extends Context.Service<
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+    >;
+    readonly previewFile: (
+      input: ProjectReadFileInput,
+    ) => Effect.Effect<
+      ProjectReadFileResult,
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | RemoteFilePreviewError
     >;
     /** Writes inside a known workspace only. */
     readonly writeFile: (
@@ -755,7 +764,30 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const previewFile: WorkspaceFileSystem["Service"]["previewFile"] = Effect.fn(
+    "WorkspaceFileSystem.previewFile",
+  )(function* (input) {
+    if (input.remotePreview === true) {
+      if (
+        input.allowMissing === true ||
+        isNetworkPath(input.cwd) ||
+        !RemoteBinding.isRemotePlaceholderPath(input.cwd)
+      ) {
+        return yield* new RemoteFilePreviewError({ failure: "workspace_path_outside_root" });
+      }
+      yield* knownWorkspaces
+        .assertContains(input.cwd)
+        .pipe(
+          Effect.mapError(
+            () => new RemoteFilePreviewError({ failure: "workspace_path_outside_root" }),
+          ),
+        );
+      return yield* readRemoteFilePreview(input, { capturedServices: capturedRemoteServices });
+    }
+    return yield* readFile(input);
+  });
+
+  return WorkspaceFileSystem.of({ getMetadata, readFile, previewFile, writeFile });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

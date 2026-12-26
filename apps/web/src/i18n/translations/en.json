@@ -1621,6 +1621,7 @@
   "2efbbd9bb89efd31": "Open in {editor}",
   "67fd3c00f56c013d": "Cannot open {targetPath} because no environment is selected.",
   "f683a9f4ff08d092": "No available editor can open {targetPath} in environment {environmentId}.",
+  "660e84b2ec95e62b": "This connection cannot read files on this environment.",
   "a9b663922945a4fa": "This connection cannot open an editor on this environment.",
   "0e573160f73e19bc": "The file is unavailable.",
   "868596d482a1a2bd": "Open",
@@ -6011,7 +6012,9 @@
   "bc03e11dd5872fd5": "Unable to load workspace image.",
   "078f2b8cc66de67c": "Unable to load file preview.",
   "fa1583b41113bf2e": "Checking file access...",
+  "51c2e1ef829a678f": "Read-only preview with sensitive content redacted.",
   "94e68b57b9d38925": "Read-only connection. Unsaved edits are kept until write access returns.",
+  "3c74c19289e72cec": "Open a file from Changes or the conversation to preview it.",
   "944f4dc367eea775": [
     "Attempted path",
     {
@@ -6119,6 +6122,7 @@
   "27585a7a71173774": "L{start} to L{end}",
   "d34e80f69dc6f8ac": "The path is a directory or special file, not a regular file.",
   "e7db07db10325fb0": "The file is binary and cannot be displayed as text.",
+  "5d3c20b630a2c719": "The file exceeds the remote preview size limit.",
   "98de7fbcf514dac7": "The requested path is outside the workspace.",
   "fa347e700afd8d04": "The path resolves to a location outside the workspace.",
   "2d6da78ecabfd210": "The workspace folder could not be accessed.",

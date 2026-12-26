@@ -7,11 +7,16 @@ import { m, type MessageResolver } from "~/i18n/messages";
 
 export function resolveFilePreviewPath(path: string | null, cwd: string): string | null {
   if (path === null) return null;
-  return path === "." || workspaceRelativeFilePath(path, cwd) === "." ? null : path;
+  const relativePath = workspaceRelativeFilePath(path, cwd);
+  if (path === "." || relativePath === ".") return null;
+  return isRemoteWorkspacePlaceholder(cwd) ? (relativePath ?? path) : path;
 }
 
 export const isMarkdownPreviewFile = (path: string): boolean =>
   /\.(?:md|mdx|markdown|mdown|mkd)$/i.test(path);
+
+export const isRemoteWorkspacePlaceholder = (cwd: string): boolean =>
+  cwd.split(/[\\/]/).includes(".zxcz-remote");
 
 export function filePreviewReadErrorMessage(
   error: ProjectReadFileError,
@@ -22,6 +27,8 @@ export function filePreviewReadErrorMessage(
       return resolve(msg("The path is a directory or special file, not a regular file."));
     case "binary_file":
       return resolve(msg("The file is binary and cannot be displayed as text."));
+    case "preview_too_large":
+      return resolve(msg("The file exceeds the remote preview size limit."));
     case "workspace_path_outside_root":
       return resolve(msg("The requested path is outside the workspace."));
     case "resolved_path_outside_root":

@@ -484,6 +484,7 @@ export const ProjectReadFileInput = Schema.Struct({
   relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
   // Optional files can be absent without failing the read.
   allowMissing: Schema.optional(Schema.Boolean),
+  remotePreview: Schema.optional(Schema.Literal(true)),
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
@@ -494,6 +495,7 @@ export const ProjectReadFileResult = Schema.Struct({
   truncated: Schema.Boolean,
   // Omitted by older servers; false only for an absent optional file.
   exists: Schema.optional(Schema.Boolean),
+  remotePreview: Schema.optional(Schema.Literal(true)),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
@@ -502,6 +504,7 @@ export const ProjectFileFailure = Schema.Literals([
   "resolved_path_outside_root",
   "path_not_file",
   "binary_file",
+  "preview_too_large",
   "operation_failed",
 ]);
 export type ProjectFileFailure = typeof ProjectFileFailure.Type;

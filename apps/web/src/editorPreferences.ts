@@ -1,10 +1,13 @@
 import {
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   EDITORS,
   EditorId,
   EnvironmentAuthorizationError,
   EnvironmentId,
 } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useRouter } from "@tanstack/react-router";
 import {
   mapAtomCommandResult,
   type AtomCommandFailure,
@@ -12,15 +15,21 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { parseFileUrlHref, splitFilePathPosition } from "@t3tools/shared/fileLinks";
 import { safeDecodeURIComponent } from "@t3tools/shared/markdownLinks";
+import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "./hooks/useLocalStorage";
+import { isRemoteWorkspacePlaceholder } from "./components/files/filePreviewMode";
+import { useComposerDraftStore } from "./composerDraftStore";
 import { m } from "./i18n/messages";
+import { useRightPanelStore } from "./rightPanelStore";
+import { readProject, readThreadShell } from "./state/entities";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { readEnvironmentScope } from "./state/session";
+import { resolveThreadRouteTarget } from "./threadRoutes";
 
 const LAST_EDITOR_KEY = "zxcz:last-editor";
 
@@ -93,6 +102,7 @@ export function useOpenInPreferredEditor(
   availableEditors: readonly EditorId[],
   projectRoot?: string,
 ) {
+  const router = useRouter();
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
@@ -102,7 +112,7 @@ export function useOpenInPreferredEditor(
     targetPath: string,
   ): Promise<
     AtomCommandResult<
-      EditorId,
+      EditorId | "remote-preview",
       | OpenInEditorError
       | PreferredEditorEnvironmentRequiredError
       | PreferredEditorUnavailableError
@@ -117,6 +127,53 @@ export function useOpenInPreferredEditor(
           }),
         ),
       );
+    }
+    const uri = /^file:\/\//iu.test(targetPath) ? parseFileUrlHref(targetPath) : null;
+    const filePath = uri ? safeDecodeURIComponent(uri.path) : targetPath;
+    const { line, column } = uri ? splitFilePathPosition("", uri.hash) : {};
+    if (isRemoteWorkspacePlaceholder(filePath)) {
+      if (!readEnvironmentScope(environmentId, AuthFilesystemReadScope)) {
+        return AsyncResult.failure(
+          Cause.fail(
+            new EnvironmentAuthorizationError({
+              requiredScope: AuthFilesystemReadScope,
+              message: m(msg("This connection cannot read files on this environment.")),
+            }),
+          ),
+        );
+      }
+      const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+      const draft =
+        target?.kind === "draft"
+          ? useComposerDraftStore.getState().getDraftSession(target.draftId)
+          : null;
+      const threadRef =
+        target?.kind === "server"
+          ? target.threadRef
+          : draft
+            ? scopeThreadRef(draft.environmentId, draft.threadId)
+            : null;
+      const thread =
+        threadRef?.environmentId === environmentId ? (draft ?? readThreadShell(threadRef)) : null;
+      const cwd = thread
+        ? (thread.worktreePath ??
+          readProject({ environmentId, projectId: thread.projectId })?.workspaceRoot)
+        : null;
+      const relativePath =
+        cwd && isRemoteWorkspacePlaceholder(cwd) ? workspaceRelativeFilePath(filePath, cwd) : null;
+      if (threadRef === null || relativePath === null || relativePath === ".") {
+        return AsyncResult.failure(
+          Cause.fail(
+            new PreferredEditorUnavailableError({
+              environmentId,
+              targetPath,
+              availableEditorIds: [],
+            }),
+          ),
+        );
+      }
+      useRightPanelStore.getState().openFile(threadRef, relativePath, line);
+      return AsyncResult.success("remote-preview");
     }
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
       return AsyncResult.failure(
@@ -140,12 +197,10 @@ export function useOpenInPreferredEditor(
         ),
       );
     }
-    const uri = /^file:\/\//iu.test(targetPath) ? parseFileUrlHref(targetPath) : null;
-    const { line, column } = uri ? splitFilePathPosition("", uri.hash) : {};
     const result = await openInEditor({
       environmentId,
       input: {
-        cwd: uri ? safeDecodeURIComponent(uri.path) : targetPath,
+        cwd: filePath,
         ...(uri ? { position: { line, column } } : {}),
         editor,
         ...(projectRoot ? { projectRoot } : {}),
