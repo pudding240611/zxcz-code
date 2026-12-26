@@ -10391,6 +10391,123 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
     },
   );
+
+  it.effect(
+    "Stop ends a native subagent still running after the main turn finishes without waking the parent",
+    () =>
+      Effect.gen(function* () {
+        const childInterrupted = yield* Deferred.make<void>();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: RESUME_SCENARIO,
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId: RESUME_NATIVE_THREAD,
+                nativeTurnId: RESUME_NATIVE_TURN,
+                prompt: RESUME_PROMPT,
+              }),
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: RESUME_NATIVE_THREAD,
+                    turnId: RESUME_NATIVE_TURN,
+                    item: {
+                      type: "subAgentActivity",
+                      id: "call-outliving-spawn",
+                      kind: "started",
+                      agentThreadId: RESUME_CHILD_THREAD,
+                      agentPath: "/root/worker",
+                    },
+                    completedAtMs: 1782622441000,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: RESUME_CHILD_THREAD,
+                    turn: { id: "worker-turn", status: "inProgress", items: [] },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: RESUME_NATIVE_THREAD,
+                    turn: { id: RESUME_NATIVE_TURN, status: "completed", items: [] },
+                  },
+                },
+              },
+              {
+                type: "expect_outbound" as const,
+                frame: {
+                  id: 4,
+                  method: "turn/interrupt",
+                  params: { threadId: RESUME_CHILD_THREAD, turnId: "worker-turn" },
+                },
+              },
+              {
+                type: "emit_inbound" as const,
+                frame: { id: 4, result: {} },
+              },
+              {
+                type: "emit_inbound" as const,
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: RESUME_CHILD_THREAD,
+                    // Even a child that settles as failed during Stop must not trigger a parent continuation.
+                    turn: { id: "worker-turn", status: "failed", items: [] },
+                  },
+                },
+              },
+            ],
+          }),
+          (event) =>
+            event.type === "subagent.updated" && event.subagent.status !== "running"
+              ? Deferred.succeed(childInterrupted, undefined)
+              : Effect.void,
+        );
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-codex-stop-outliving-subagent"),
+            text: RESUME_PROMPT,
+          }),
+        );
+        yield* harness.firstTerminal;
+        const terminal = harness.terminalEvents()[0]!;
+        assert.equal(terminal.status, "completed");
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: terminal.providerTurnId,
+          requestRuntimeRestart: true,
+        });
+        yield* Deferred.await(childInterrupted);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.lengthOf(harness.continuationRequests, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
   it.effect("stops a completed run's background command without a client-supplied run", () => {
     const transcript = makeBackgroundStopTranscript(true);
     return Effect.gen(function* () {
