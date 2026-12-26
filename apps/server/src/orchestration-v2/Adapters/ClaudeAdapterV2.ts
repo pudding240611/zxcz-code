@@ -14164,7 +14164,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               context.rejectedRateLimitTypes.size > 0 || context.latestAssistantRateLimit !== null;
             const creditsRequired =
               isClaudeCreditsRequiredResult(message) ||
-              (context.nonResettingRateLimitSeen && !hasRealRateLimit);
+              (context.nonResettingRateLimitSeen &&
+                !hasRealRateLimit &&
+                message.subtype === "success" &&
+                message.api_error_status === 429);
             const usageLimited =
               !creditsRequired &&
               context.authenticationFailureMessage === undefined &&

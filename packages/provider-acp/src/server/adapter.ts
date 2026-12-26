@@ -7534,29 +7534,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             return;
           }
-          if (
-            context !== null &&
-            update.sessionUpdate === "tool_call" &&
-            !acpPostSettleContinuationOfferEvidence(notification, flavor)
-          ) {
-            const tracked = yield* Ref.get(interruptedToolCallIds);
-            if (
-              tracked !== null &&
-              tracked.sessionId === notification.sessionId &&
-              tracked.ids.has(update.toolCallId)
-            ) {
-              const ids = new Set(tracked.ids);
-              ids.delete(update.toolCallId);
-              yield* Ref.set(interruptedToolCallIds, { ...tracked, ids });
-            }
+          if (context === null && (yield* Ref.get(stoppedRunQuarantine))) {
+            return;
+          }
+          if (yield* suppressInterruptedToolWake(notification)) {
+            return;
           }
           if (context === null) {
-            if (yield* Ref.get(stoppedRunQuarantine)) {
-              return;
-            }
-            if (yield* suppressInterruptedToolWake(notification)) {
-              return;
-            }
             const bufferOutcome = yield* bufferPostSettleWake(notification);
             // Completed roots retain subscribers and can project terminals now; interrupted roots may lack runId ownership.
             const carryover = yield* Ref.get(carryoverSubagents);

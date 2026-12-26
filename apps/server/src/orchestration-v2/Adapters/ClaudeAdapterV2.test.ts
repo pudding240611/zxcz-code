@@ -12457,6 +12457,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assistantCreditsFrame: true,
       result: "API Error: 429 generic assistant credits rejection",
     },
+    {
+      status: 529,
+      cooldown: "529 overload after credits_required frame stays retryable",
+      seconds: 0,
+      proxy: false,
+      creditsFrame: true,
+      expectedRetryable: true,
+      result: "API Error: 529 overloaded_error",
+    },
   ])("recovers wrapped gateway limits with status $status and cooldown $cooldown", (input) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -12560,6 +12569,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
       } else {
         assert.equal(terminal.failure.resetAt, input.proxy ? null : undefined);
+        if ("expectedRetryable" in input) {
+          assert.equal(terminal.failure.retryable, input.expectedRetryable);
+        }
       }
     }).pipe(
       Effect.provide(

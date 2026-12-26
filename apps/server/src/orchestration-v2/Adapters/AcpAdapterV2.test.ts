@@ -16055,6 +16055,16 @@ describe("AcpAdapterV2", () => {
                     yield* Deferred.succeed(promptOptions.dispatched, undefined);
                   }
                   if (++promptCount > 1) {
+                    const sid = getSessionId();
+                    // Late failure for turn 1's cancelled tool arriving during turn 2 must be dropped.
+                    yield* getHandler()!({
+                      sessionId: sid,
+                      update: {
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "sched-2",
+                        status: "failed",
+                      },
+                    });
                     return { stopReason: "end_turn" as const };
                   }
                   const sid = getSessionId();
@@ -16107,9 +16117,26 @@ describe("AcpAdapterV2", () => {
           });
           assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "interrupted");
 
-          // Start and complete a subsequent turn on the same session before late updates arrive.
+          // Start and complete a subsequent turn on the same session; turn 2 must not project turn 1's late tool update.
+          const turn2EventsFiber = yield* s.runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
           yield* s.start(2, "steered follow-up");
-          assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+          const turn2Events = Array.from(yield* Fiber.join(turn2EventsFiber));
+          assert.isTrue(
+            turn2Events.some(
+              (event) => event.type === "turn.terminal" && event.status === "completed",
+            ),
+          );
+          assert.isFalse(
+            turn2Events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.nativeItemRef?.nativeId === "sched-2",
+            ),
+          );
 
           // Late completion/failure updates for turn 1's cancelled tools must still not wake.
           yield* s.emitUpdate({
