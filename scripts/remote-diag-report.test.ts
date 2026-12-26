@@ -9,9 +9,13 @@ import * as Path from "effect/Path";
 
 import {
   buildRemoteDiagReport,
+  formatRemoteDiagDigestJson,
+  formatRemoteDiagDigestMarkdown,
   formatRemoteDiagReportJson,
   formatRemoteDiagReportMarkdown,
+  parseRunnerMetricsSnapshot,
   resolveDefaultDiagFilePath,
+  validateReportOptions,
 } from "./remote-diag-report.ts";
 
 function jsonl(...items: ReadonlyArray<unknown>): string {
@@ -246,5 +250,197 @@ describe("remote-diag-report", () => {
           );
         }).pipe(Effect.provide(NodeServices.layer)),
       ),
+  );
+
+  effectIt.effect(
+    "filters 7-day window deterministically, ranks top-3 optimization candidates, flags >32KB payload bloat, and parses bounded runner metrics safely",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-rdiag-digest-" });
+          const activePath = path.join(tempDir, "remote-diag.jsonl");
+          const metricsPath = path.join(tempDir, "runner.metrics");
+          const nowMs = Date.parse("2026-12-25T12:00:00.000Z");
+
+          yield* fs.writeFileString(
+            activePath,
+            jsonl(
+              // 8 days old -> excluded from 7-day window
+              {
+                ts: "2026-12-17T11:59:59.000Z",
+                event: "remote.tool_call",
+                phase: "agent_call",
+                runnerId: "seattle-stage",
+                toolName: "run_shell",
+                durationMs: 9999,
+                responseBytes: 120_000,
+                outcome: "ok",
+              },
+              // Invalid timestamp -> excluded & counted in invalidTimestamps + parseErrors
+              {
+                ts: "not-a-timestamp",
+                event: "remote.tool_call",
+                phase: "agent_call",
+                runnerId: "seattle-stage",
+                toolName: "read_files",
+                durationMs: 100,
+                outcome: "ok",
+              },
+              // Within 7-day window: oversized run_shell output (>32KB) + high cumulative wait
+              {
+                ts: "2026-12-24T12:00:00.000Z",
+                event: "remote.tool_call",
+                phase: "agent_call",
+                runnerId: "seattle-stage",
+                client_id: "client-seattle",
+                toolName: "run_shell",
+                durationMs: 4200,
+                responseBytes: 80_000,
+                stdoutBytes: 76_000,
+                stderrBytes: 2_000,
+                outcome: "ok",
+                // Arbitrary secret-like field must never be echoed into digest or JSON
+                command: "cat /etc/shadow && echo SECRET_TOKEN_SHOULD_NOT_APPEAR",
+              },
+              {
+                ts: "2026-12-24T12:05:00.000Z",
+                event: "remote.tool_call",
+                phase: "agent_call",
+                runnerId: "seattle-stage",
+                client_id: "client-seattle",
+                toolName: "search_project_texts",
+                durationMs: 900,
+                responseBytes: 48_000,
+                outcome: "ok",
+              },
+              {
+                ts: "2026-12-24T12:10:00.000Z",
+                event: "remote.job_bridge",
+                phase: "stop_session",
+                runnerId: "seattle-stage",
+                durationMs: 3100,
+                outcome: "unconfirmed",
+                errorKind: "unconfirmed_stop",
+              },
+              {
+                ts: "2026-12-24T12:15:00.000Z",
+                event: "remote.write_lease",
+                phase: "route_lock_reject",
+                runnerId: "seattle-stage",
+                durationMs: 5,
+                leaseKind: "route_lock",
+                outcome: "busy",
+                errorKind: "workspace_busy",
+              },
+              // Unsafe runner/client labels must be sanitized
+              {
+                ts: "2026-12-24T12:20:00.000Z",
+                event: "remote.tool_call",
+                phase: "agent_call",
+                runnerId: "evil|runner`name",
+                client_id: "bad/client secret",
+                toolName: "secret_tool_xyz",
+                durationMs: 50,
+                responseBytes: 1024,
+                outcome: "ok",
+              },
+            ),
+          );
+
+          yield* fs.writeFileString(
+            metricsPath,
+            [
+              "# HELP webcodex_runner_jobs_total Total jobs",
+              'webcodex_runner_jobs_total{client_id="client-seattle"} 42',
+              'zxcz_runner_reconnects_total{client_id="client-seattle"} 3',
+              // Disallowed metric prefix, NaN, and arbitrary labels must be ignored
+              'process_secret_token{token="leak"} 1',
+              'webcodex_runner_bad_value{client_id="client-seattle"} NaN',
+            ].join("\n"),
+          );
+
+          const report = yield* buildRemoteDiagReport({
+            filePath: activePath,
+            sinceDays: 7,
+            nowMs,
+            payloadBloatThresholdBytes: 32_768,
+            metricsFilePath: metricsPath,
+          });
+
+          expect(report.totalRecords).toBe(5);
+          expect(report.skippedByTimeWindow).toBe(1);
+          expect(report.invalidTimestamps).toBe(1);
+          expect(report.parseErrors).toBe(1);
+
+          const digest = report.frictionDigest;
+          expect(digest.topOptimizationCandidates).toHaveLength(3);
+          // Ranked deterministically by impactScoreMs: unconfirmed_stop (5000) > slow_tool run_shell (4200) > ...
+          expect(digest.topOptimizationCandidates[0]?.category).toBe("unconfirmed_stop");
+          expect(digest.topOptimizationCandidates[0]?.impactScoreMs).toBe(5000);
+          expect(digest.topOptimizationCandidates[1]?.category).toBe("slow_tool");
+          expect(digest.topOptimizationCandidates[1]?.target).toBe("run_shell");
+
+          expect(digest.topPayloadOffenders[0]).toMatchObject({
+            runnerId: "seattle-stage",
+            toolName: "run_shell",
+            oversizedCalls: 1,
+            maxPayloadBytes: 80_000,
+            totalStdoutBytes: 76_000,
+            totalStderrBytes: 2_000,
+            estimatedTokens: 20_000,
+          });
+          expect(digest.topPayloadOffenders[1]).toMatchObject({
+            toolName: "search_project_texts",
+            oversizedCalls: 1,
+            maxPayloadBytes: 48_000,
+          });
+
+          expect(digest.runnerMetrics?.series).toEqual([
+            { metric: "webcodex_runner_jobs_total", clientId: "client-seattle", value: 42 },
+            { metric: "zxcz_runner_reconnects_total", clientId: "client-seattle", value: 3 },
+          ]);
+
+          // Redaction safety: secrets, raw commands, raw paths, and unsafe labels never leak into Markdown or JSON
+          const md = formatRemoteDiagDigestMarkdown(report);
+          const json = formatRemoteDiagDigestJson(report);
+          const fullJson = formatRemoteDiagReportJson(report);
+          expect(md).toContain("## Top 3 Optimization Candidates");
+          expect(md).toContain("## Top 5 Tool Payload Bloat Offenders");
+          expect(md).toContain("## Runner Metrics Snapshot");
+          expect(md).not.toContain("SECRET_TOKEN_SHOULD_NOT_APPEAR");
+          expect(md).not.toContain("evil|runner");
+          expect(md).not.toContain("secret_tool_xyz");
+          expect(md).not.toContain("process_secret_token");
+          expect(json).not.toContain("SECRET_TOKEN_SHOULD_NOT_APPEAR");
+          expect(json).not.toContain("evil|runner");
+          expect(json).not.toContain("secret_tool_xyz");
+          expect(fullJson).not.toContain(tempDir);
+          expect(fullJson).toContain('"remote-diag.jsonl"');
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
+  );
+
+  effectIt.effect("validates CLI option bounds and handles empty/corrupt inputs cleanly", () =>
+    Effect.gen(function* () {
+      const badDaysZero = yield* validateReportOptions({ sinceDays: 0 }).pipe(Effect.result);
+      expect(badDaysZero._tag).toBe("Failure");
+      const badDaysLarge = yield* validateReportOptions({ sinceDays: 999 }).pipe(Effect.result);
+      expect(badDaysLarge._tag).toBe("Failure");
+      const badBloat = yield* validateReportOptions({ payloadBloatThresholdBytes: 10 }).pipe(
+        Effect.result,
+      );
+      expect(badBloat._tag).toBe("Failure");
+      const okOpts = yield* validateReportOptions({
+        sinceDays: 7,
+        payloadBloatThresholdBytes: 32_768,
+      });
+      expect(okOpts).toEqual({ sinceDays: 7, payloadBloatThresholdBytes: 32_768 });
+
+      const metrics = parseRunnerMetricsSnapshot("not-valid\nwebcodex_runner_ok 1\n");
+      expect(metrics.series).toEqual([{ metric: "webcodex_runner_ok", clientId: null, value: 1 }]);
+      expect(metrics.skippedLines).toBe(1);
+    }),
   );
 });
