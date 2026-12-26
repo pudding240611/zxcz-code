@@ -12,13 +12,18 @@ import { expect, it, vi } from "vite-plus/test";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
-import { type RemoteBinding } from "./RemoteBinding.ts";
+import {
+  inspectRemoteWorkspaceCwd,
+  type RemoteBinding,
+  validateRemoteSubRepoPath,
+} from "./RemoteBinding.ts";
 import {
   invalidateRemoteGitCacheForCwd,
   parseReadGitLogOutput,
   parseReadWorkspaceChangesOutput,
   parseReviewChangesOutput,
   readRemoteBranchCommitsIfRemote,
+  readRemoteBranchStatusIfRemote,
   readRemoteCapabilitiesIfRemote,
   readRemoteDiffFileContentsIfRemote,
   readRemoteDiffPreviewIfRemote,
@@ -2850,3 +2855,557 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it("validateRemoteSubRepoPath enforces strict POSIX relative path bounds", () => {
+  expect(validateRemoteSubRepoPath("frontend")).toBe("frontend");
+  expect(validateRemoteSubRepoPath("packages/web/")).toBe("packages/web");
+  expect(validateRemoteSubRepoPath("a/b/c/d/e/f/g/h")).toBe("a/b/c/d/e/f/g/h");
+  for (const bad of [
+    "",
+    "   ",
+    "/",
+    "/etc",
+    "../escape",
+    "a/../b",
+    ".",
+    "./a",
+    ".git",
+    ".GIT",
+    "packages/.Git",
+    "a\\b",
+    "C:foo",
+    "foo:bar",
+    "bad\nname",
+    "a/b/c/d/e/f/g/h/i",
+    "x".repeat(257),
+    "é".repeat(129),
+  ]) {
+    expect(validateRemoteSubRepoPath(bad), JSON.stringify(bad)).toBeNull();
+  }
+});
+
+effectIt.effect(
+  "inspectRemoteWorkspaceCwd keeps allowSubRepo opt-in and rejects raw traversal segments before resolve",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const subCwd = `${fixture.placeholder}/frontend`;
+        // Default allowSubRepo=false rejects sub-repo paths.
+        const rejectedDefault = yield* inspectRemoteWorkspaceCwd(subCwd);
+        expect(rejectedDefault.kind).toBe("remote-invalid");
+
+        // Opt-in allowSubRepo=true accepts clean sub-repo path and splits subRepo cleanly.
+        const allowed = yield* inspectRemoteWorkspaceCwd(subCwd, undefined, { allowSubRepo: true });
+        expect(allowed).toMatchObject({
+          kind: "remote-valid",
+          cwd: fixture.placeholder,
+          subRepo: "frontend",
+        });
+
+        // Pre-resolve traversal segments (`..`, `.`, `.GIT`) must still fail closed even when allowSubRepo=true.
+        for (const bad of [
+          `${fixture.placeholder}/a/../frontend`,
+          `${fixture.placeholder}/./frontend`,
+          `${fixture.placeholder}/.GIT`,
+          `${fixture.placeholder}/frontend\\sub`,
+        ]) {
+          const res = yield* inspectRemoteWorkspaceCwd(bad, undefined, { allowSubRepo: true });
+          expect(res.kind, bad).toBe("remote-invalid");
+        }
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+function makeMockMcpTransport(
+  onToolCall: (name: string, args: Record<string, unknown>) => Record<string, unknown>,
+  options?: {
+    readonly rawTools?: ReadonlyArray<string>;
+    readonly initCapabilities?: Record<string, unknown>;
+  },
+): typeof fetch {
+  const rawTools = options?.rawTools ?? DEFAULT_RAW_TOOLS;
+  return async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method?: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    if (req.method === "initialize") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            protocolVersion: "2025-11-25",
+            capabilities: options?.initCapabilities ?? {
+              experimental: {
+                zxcz: {
+                  surface: "zxcz-v1",
+                  current_admission_seq: 1,
+                },
+              },
+            },
+            serverInfo: { name: "mock-runner", version: "0.6.1" },
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "mcp-session-id": "mock-sess-c2b1",
+          },
+        },
+      );
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { tools: rawTools.map((name) => ({ name })) },
+      });
+    }
+    if (req.method === "tools/call" && req.params?.name) {
+      const output = onToolCall(req.params.name, req.params.arguments ?? {});
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: { success: true, output },
+          content: [{ type: "text", text: JSON.stringify(output) }],
+        },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+}
+
+effectIt.effect(
+  "readRemoteBranchStatusIfRemote uses 1-RTT get_git_status when git_snapshot is supported and falls back on legacy runners",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+        const snapshotTransport = makeMockMcpTransport(
+          (name, args) => {
+            calls.push({ tool: name, args });
+            if (name === "get_git_status") {
+              if (args.sub_repo === "frontend") {
+                return {
+                  is_git_repo: true,
+                  sub_repo: "frontend",
+                  branch: "feat/ui",
+                  clean: false,
+                  stdout: " M app.tsx\n",
+                };
+              }
+              return {
+                is_git_repo: true,
+                branch: "main",
+                clean: true,
+                stdout: "",
+              };
+            }
+            throw new Error(`unexpected tool ${name}`);
+          },
+          {
+            rawTools: ["get_git_status", "read_workspace_changes"],
+            initCapabilities: {
+              experimental: {
+                zxcz: {
+                  surface: "zxcz-v1",
+                  protocol_version: "1.1",
+                  current_admission_seq: 1,
+                  metadata_source: "runner",
+                  supported_tools: ["get_git_status", "read_workspace_changes"],
+                  git_snapshot: true,
+                  multi_repo: true,
+                },
+              },
+            },
+          },
+        );
+
+        const rootBranch = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: snapshotTransport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(rootBranch).toEqual({ refName: "main", isRepo: true });
+
+        const subBranch = yield* readRemoteBranchStatusIfRemote(`${fixture.placeholder}/frontend`, {
+          transport: snapshotTransport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(subBranch).toEqual({ refName: "feat/ui", isRepo: true });
+        expect(calls).toEqual([
+          { tool: "get_git_status", args: { project: binding.remoteProject } },
+          {
+            tool: "get_git_status",
+            args: { project: binding.remoteProject, sub_repo: "frontend" },
+          },
+        ]);
+
+        // Legacy runner without git_snapshot falls back gracefully for root and fails closed for sub_repo.
+        const legacyCalls: string[] = [];
+        const legacyTransport = makeMockMcpTransport(
+          (name) => {
+            legacyCalls.push(name);
+            if (name === "read_workspace_changes") {
+              return { branch: "legacy-main", clean: true, files: [] };
+            }
+            throw new Error(`unexpected tool ${name}`);
+          },
+          { rawTools: ["read_workspace_changes"] },
+        );
+        const legacyBranch = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: legacyTransport,
+        });
+        expect(legacyBranch).toEqual({ refName: "legacy-main", isRepo: true });
+        expect(legacyCalls).toEqual(["read_workspace_changes"]);
+
+        const legacySubErr = yield* Effect.flip(
+          readRemoteBranchStatusIfRemote(`${fixture.placeholder}/frontend`, {
+            transport: legacyTransport,
+          }),
+        );
+        expect(legacySubErr.detail).toContain("multi-repository sub_repo targeting");
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "supports multi-repo parent discovery, sub_repo local status/diff/file expansion, and fail-closed boundaries",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+        const transport = makeMockMcpTransport(
+          (name, args) => {
+            calls.push({ tool: name, args });
+            if (name === "read_workspace_changes") {
+              if (args.sub_repo === "frontend") {
+                return {
+                  branch: "feat/web",
+                  sub_repo: "frontend",
+                  clean: false,
+                  files: [
+                    {
+                      path: "src/App.tsx",
+                      status: "modified",
+                      kind: "text",
+                      additions: 3,
+                      deletions: 1,
+                    },
+                    {
+                      path: "src/New.tsx",
+                      status: "untracked",
+                      kind: "text",
+                      additions: 2,
+                      deletions: 0,
+                    },
+                  ],
+                  ...(args.include_diff === true
+                    ? {
+                        hunks: [
+                          {
+                            path: "src/App.tsx",
+                            status: "modified",
+                            hunks: [
+                              {
+                                header: "@@ -1,2 +1,4 @@",
+                                diff: "@@ -1,2 +1,4 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;\n+const c = 4;",
+                                truncated: false,
+                              },
+                            ],
+                          },
+                        ],
+                        hunks_truncated: false,
+                      }
+                    : {}),
+                };
+              }
+              return {
+                non_git_project: true,
+                sub_repos: [
+                  {
+                    path: "frontend",
+                    branch: "feat/web",
+                    head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    upstream: "origin/feat/web",
+                    ahead: 2,
+                    behind: 1,
+                    clean: false,
+                    dirty_count: 2,
+                  },
+                  {
+                    path: "../escape",
+                    branch: "evil",
+                    clean: true,
+                    dirty_count: 0,
+                  },
+                  {
+                    path: "backend",
+                    branch: "bad..ref",
+                    head: "   ",
+                    ahead: -5,
+                    behind: 1.5,
+                    clean: true,
+                    dirty_count: 0,
+                  },
+                ],
+                sub_repos_truncated: true,
+              };
+            }
+            if (name === "read_files") {
+              const items = args.items as Array<{ path: string }>;
+              return {
+                items: items.map((item) => ({
+                  success: true,
+                  output: { text: `content of ${item.path}\n`, has_more: false },
+                })),
+              };
+            }
+            throw new Error(`unexpected tool ${name}`);
+          },
+          {
+            rawTools: ["get_git_status", "read_workspace_changes", "read_files"],
+            initCapabilities: {
+              experimental: {
+                zxcz: {
+                  surface: "zxcz-v1",
+                  protocol_version: "1.1",
+                  current_admission_seq: 1,
+                  metadata_source: "runner",
+                  supported_tools: ["get_git_status", "read_workspace_changes", "read_files"],
+                  git_snapshot: true,
+                  multi_repo: true,
+                },
+              },
+            },
+          },
+        );
+
+        // 1. Non-Git parent root returns sanitized subRepos & subReposTruncated.
+        const rootStatus = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(rootStatus?.isRepo).toBe(false);
+        expect(rootStatus?.subReposTruncated).toBe(true);
+        expect(rootStatus?.subRepos).toEqual([
+          {
+            path: "frontend",
+            branch: "feat/web",
+            head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            upstream: "origin/feat/web",
+            aheadCount: 2,
+            behindCount: 1,
+            clean: false,
+            dirtyCount: 2,
+          },
+          {
+            path: "backend",
+            branch: null,
+            aheadCount: 0,
+            behindCount: 0,
+            clean: true,
+            dirtyCount: 0,
+          },
+        ]);
+
+        // 2. Sub-repo local status preserves exact insertions/deletions and sets workingTree.rootPath.
+        const subStatus = yield* readRemoteLocalStatusIfRemote(`${fixture.placeholder}/frontend`, {
+          transport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(subStatus).toEqual({
+          isRepo: true,
+          hasPrimaryRemote: false,
+          isDefaultRef: false,
+          refName: "feat/web",
+          hasWorkingTreeChanges: true,
+          workingTree: {
+            rootPath: `${fixture.placeholder}/frontend`,
+            files: [
+              { path: "src/App.tsx", insertions: 3, deletions: 1 },
+              { path: "src/New.tsx", insertions: 2, deletions: 0 },
+            ],
+            insertions: 5,
+            deletions: 1,
+          },
+        });
+        expect(subStatus?.subRepos).toBeUndefined();
+
+        // 3. Sub-repo working-tree diff preview renders hunks in 1 RTT (including ignoreWhitespace).
+        const subDiff = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: `${fixture.placeholder}/frontend`, sourceKind: "working-tree" },
+          { transport, enableSessionPool: true, enableReadCache: true },
+        );
+        expect(subDiff?.sources).toHaveLength(1);
+        expect(subDiff?.sources[0]?.kind).toBe("working-tree");
+        expect(subDiff?.sources[0]?.files).toHaveLength(2);
+        expect(subDiff?.sources[0]?.files?.[0]?.previousPath).toBeNull();
+        expect(subDiff?.sources[0]?.diff).toContain("diff --git a/src/App.tsx b/src/App.tsx");
+        expect(subDiff?.sources[0]?.diff).toContain("+const b = 3;");
+
+        const subDiffIgnoreWs = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: `${fixture.placeholder}/frontend`,
+            sourceKind: "working-tree",
+            ignoreWhitespace: true,
+          },
+          { transport, enableSessionPool: true, enableReadCache: true },
+        );
+        expect(subDiffIgnoreWs?.sources).toHaveLength(1);
+
+        // 4. Unsupported sub-repo scopes fail closed explicitly (including omitted sourceKind + baseRef/mergeBase).
+        const branchDiffErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: `${fixture.placeholder}/frontend`, sourceKind: "branch-range" },
+            { transport, enableSessionPool: true },
+          ),
+        );
+        expect(branchDiffErr.detail).toContain("Only working-tree diffs");
+
+        const baseRefImplicitErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: `${fixture.placeholder}/frontend`, baseRef: "main" },
+            { transport, enableSessionPool: true },
+          ),
+        );
+        expect(baseRefImplicitErr.detail).toContain("Only working-tree diffs");
+
+        const mergeBaseImplicitErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: `${fixture.placeholder}/frontend`,
+              mergeBase: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            },
+            { transport, enableSessionPool: true },
+          ),
+        );
+        expect(mergeBaseImplicitErr.detail).toContain("Only working-tree diffs");
+
+        const commitsErr = yield* Effect.flip(
+          readRemoteBranchCommitsIfRemote(
+            { cwd: `${fixture.placeholder}/frontend` },
+            { transport, enableSessionPool: true },
+          ),
+        );
+        expect(commitsErr.detail).toContain("Branch commit history is not supported");
+
+        // 5. Sub-repo file expansion supports working-tree new files and fails closed on modified files.
+        const newFileContents = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: `${fixture.placeholder}/frontend`,
+            sourceKind: "working-tree",
+            changeType: "new",
+            oldPath: "src/New.tsx",
+            newPath: "src/New.tsx",
+            baseRef: "HEAD",
+            headRef: null,
+          },
+          { transport, enableSessionPool: true },
+        );
+        expect(newFileContents).toEqual({
+          oldContents: "",
+          newContents: "content of frontend/src/New.tsx\n",
+        });
+
+        const modifiedFileErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: `${fixture.placeholder}/frontend`,
+              sourceKind: "working-tree",
+              changeType: "change",
+              oldPath: "src/App.tsx",
+              newPath: "src/App.tsx",
+              baseRef: "HEAD",
+              headRef: null,
+            },
+            { transport, enableSessionPool: true },
+          ),
+        );
+        expect(modifiedFileErr.detail).toContain("Full-file context expansion is not supported");
+
+        // 6. Invalidating via sub-repo cwd clears the project cache.
+        yield* invalidateRemoteGitCacheForCwd(`${fixture.placeholder}/frontend`);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it("parseReadWorkspaceChangesOutput allows exit_code 128 on non_git_project but rejects other non-zero exit codes", () => {
+  const nonGitParsed = parseReadWorkspaceChangesOutput(
+    JSON.stringify({
+      success: true,
+      error: null,
+      output: {
+        exit_code: 128,
+        non_git_project: true,
+        git_available: false,
+        sub_repos: [
+          { path: "repo-alpha", branch: "main", clean: false, dirty_count: 2 },
+          { path: "repo-beta", branch: "main", clean: true, dirty_count: 0 },
+        ],
+        sub_repos_truncated: false,
+      },
+    }),
+  );
+  expect(nonGitParsed.nonGitProject).toBe(true);
+  expect(nonGitParsed.subRepos).toHaveLength(2);
+  expect(nonGitParsed.subRepos[0]).toMatchObject({
+    path: "repo-alpha",
+    branch: "main",
+    clean: false,
+    dirtyCount: 2,
+  });
+
+  expect(() =>
+    parseReadWorkspaceChangesOutput(
+      JSON.stringify({
+        success: true,
+        error: null,
+        output: { exit_code: 128, non_git_project: false, files: [] },
+      }),
+    ),
+  ).toThrow();
+
+  expect(() =>
+    parseReadWorkspaceChangesOutput(
+      JSON.stringify({
+        success: true,
+        error: null,
+        output: { exit_code: 1, non_git_project: true, sub_repos: [] },
+      }),
+    ),
+  ).toThrow();
+});
+
+it("sanitizeRemoteBranch preserves Unicode whitespace consistent with GitRefName while rejecting ASCII whitespace", () => {
+  const unicodeBranch = parseReadWorkspaceChangesOutput(
+    JSON.stringify({
+      success: true,
+      error: null,
+      output: { branch: "feat/\u00a0nb-space", files: [] },
+    }),
+  );
+  expect(unicodeBranch.branch).toBe("feat/\u00a0nb-space");
+
+  const asciiSpaceBranch = parseReadWorkspaceChangesOutput(
+    JSON.stringify({
+      success: true,
+      error: null,
+      output: { branch: "feat/has space", files: [] },
+    }),
+  );
+  expect(asciiSpaceBranch.branch).toBeNull();
+});

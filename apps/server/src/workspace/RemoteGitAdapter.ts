@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   GitCommandError,
+  GitRefName,
   type ReviewBranchCommitsInput,
   type ReviewBranchCommitsResult,
   type ReviewDiffChangeType,
@@ -12,7 +13,9 @@ import {
   type ReviewDiffPreviewInput,
   type ReviewDiffPreviewResult,
   type ReviewDiffPreviewSource,
+  type VcsBranchStatus,
   type VcsStatusLocalResult,
+  type VcsSubRepositorySummary,
   VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
@@ -21,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
 import {
   type CapturedRemoteServices,
@@ -28,6 +32,7 @@ import {
   normalizedBinding,
   readValidatedRemoteToken,
   type RemoteBinding,
+  validateRemoteSubRepoPath,
 } from "./RemoteBinding.ts";
 import {
   DISABLED_REMOTE_DIAG_SINK,
@@ -69,6 +74,126 @@ const MAX_REVIEW_PAGES = 4;
 const MAX_REVIEW_PATCH_BYTES = 512 * 1024;
 const READONLY_TIMEOUT_MS = 20_000;
 const MAX_EXPAND_FILE_BYTES = 180 * 1024;
+const MAX_REMOTE_SUB_REPOS = 32;
+const isGitRefName = Schema.is(GitRefName);
+
+const INVALID_GIT_REF_PATTERN = /[\x20\x09-\x0d~^:?*[\\\x00-\x1f\x7f]|\.\.|@\{|\/\//;
+
+function sanitizeRemoteBranch(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(/^[\x20\x09-\x0d]+|[\x20\x09-\x0d]+$/g, "");
+  const cleaned = trimmed === "" || trimmed === "null" ? null : trimmed;
+  if (
+    cleaned === null ||
+    !isGitRefName(cleaned) ||
+    INVALID_GIT_REF_PATTERN.test(cleaned) ||
+    cleaned.startsWith("/") ||
+    cleaned.endsWith("/") ||
+    cleaned.startsWith(".") ||
+    cleaned.endsWith(".")
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+function sanitizeOptionalBoundedString(raw: unknown, maxLength: number): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= maxLength ? trimmed : null;
+}
+
+function sanitizeNonNegativeInt(raw: unknown): number {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0;
+}
+
+function sanitizeRemoteSubRepos(raw: unknown): ReadonlyArray<VcsSubRepositorySummary> {
+  if (!Array.isArray(raw)) return [];
+  const results: Array<VcsSubRepositorySummary> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (results.length >= MAX_REMOTE_SUB_REPOS) break;
+    const rec = asJsonRecord(item);
+    if (!rec) continue;
+    const validPath = typeof rec.path === "string" ? validateRemoteSubRepoPath(rec.path) : null;
+    if (!validPath || seen.has(validPath)) continue;
+    seen.add(validPath);
+    const head = sanitizeOptionalBoundedString(rec.head, 64);
+    const upstream = sanitizeOptionalBoundedString(rec.upstream, 256);
+    results.push({
+      path: validPath,
+      branch: sanitizeRemoteBranch(rec.branch),
+      ...(head !== null ? { head } : {}),
+      ...(upstream !== null ? { upstream } : {}),
+      aheadCount: sanitizeNonNegativeInt(rec.ahead),
+      behindCount: sanitizeNonNegativeInt(rec.behind),
+      clean: rec.clean === true,
+      dirtyCount: sanitizeNonNegativeInt(rec.dirty_count),
+    });
+  }
+  return results;
+}
+
+function parseDiffFilesArray(rawFiles: unknown): ReadonlyArray<ParsedReviewDiffFile> {
+  if (!Array.isArray(rawFiles)) return [];
+  const diffFiles: ParsedReviewDiffFile[] = [];
+  for (const rawFile of rawFiles) {
+    const df = asJsonRecord(rawFile);
+    const filePath = typeof df?.path === "string" ? df.path : "";
+    if (!filePath) continue;
+    const hunks: ParsedReviewHunk[] = [];
+    if (Array.isArray(df?.hunks)) {
+      for (const rawHunk of df.hunks) {
+        const hunk = asJsonRecord(rawHunk);
+        if (typeof hunk?.diff !== "string") continue;
+        hunks.push({
+          diff: hunk.diff,
+          header:
+            typeof hunk.header === "string" ? hunk.header : (hunk.diff.split("\n", 1)[0] ?? ""),
+          truncated: hunk.truncated === true,
+        });
+      }
+    }
+    diffFiles.push({
+      path: filePath,
+      oldPath:
+        typeof df?.old_path === "string" && df.old_path.trim().length > 0
+          ? df.old_path.trim()
+          : null,
+      status: typeof df?.status === "string" ? df.status : "modified",
+      hunks,
+    });
+  }
+  return diffFiles;
+}
+
+function parseGitSnapshotRecord(record: Readonly<Record<string, unknown>>): {
+  readonly isRepo: boolean;
+  readonly refName: string | null;
+  readonly subRepos: ReadonlyArray<VcsSubRepositorySummary>;
+  readonly subReposTruncated: boolean;
+} {
+  if (hasGatewayErrorRecord(record)) {
+    throw makeUserGitError(extractGatewayErrorDetail(record));
+  }
+  if (typeof record.is_git_repo !== "boolean") {
+    throw new Error("Unrecognized remote git snapshot response.");
+  }
+  if (!record.is_git_repo) {
+    return {
+      isRepo: false,
+      refName: null,
+      subRepos: sanitizeRemoteSubRepos(record.sub_repos),
+      subReposTruncated: record.sub_repos_truncated === true,
+    };
+  }
+  return {
+    isRepo: true,
+    refName: sanitizeRemoteBranch(record.branch),
+    subRepos: [],
+    subReposTruncated: false,
+  };
+}
 
 export interface RemoteCommitParentPolicy {
   readonly policy: "first_parent" | "exact";
@@ -185,13 +310,19 @@ function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boolean {
+  const nonGitExitCodeAllowed = record.non_git_project === true || record.is_git_repo === false;
+  const exitCode = record.exit_code ?? record.exitCode;
+  const hasUnexpectedExitCode =
+    exitCode !== undefined &&
+    exitCode !== null &&
+    exitCode !== 0 &&
+    !(nonGitExitCodeAllowed && exitCode === 128);
   if (
     record.success === false ||
     record.ok === false ||
     record.isError === true ||
     record.is_error === true ||
-    (record.exit_code !== undefined && record.exit_code !== null && record.exit_code !== 0) ||
-    (record.exitCode !== undefined && record.exitCode !== null && record.exitCode !== 0) ||
+    hasUnexpectedExitCode ||
     (record.error !== undefined &&
       record.error !== null &&
       record.error !== false &&
@@ -304,6 +435,11 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     readonly insertions: number;
     readonly deletions: number;
   }>;
+  readonly fileStats: ReadonlyArray<ParsedReviewFileStat>;
+  readonly diffFiles: ReadonlyArray<ParsedReviewDiffFile>;
+  readonly diffTruncated: boolean;
+  readonly subRepos: ReadonlyArray<VcsSubRepositorySummary>;
+  readonly subReposTruncated: boolean;
   readonly insertions: number;
   readonly deletions: number;
 } {
@@ -323,6 +459,12 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
       filesTruncated: false,
       hasLineStats: true,
       files: [],
+      fileStats: [],
+      diffFiles: [],
+      diffTruncated: false,
+      subRepos: sanitizeRemoteSubRepos(record.sub_repos ?? summaryObj?.sub_repos),
+      subReposTruncated:
+        record.sub_repos_truncated === true || summaryObj?.sub_repos_truncated === true,
       insertions: 0,
       deletions: 0,
     };
@@ -339,6 +481,7 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     readonly insertions: number;
     readonly deletions: number;
   }> = [];
+  const fileStats: Array<ParsedReviewFileStat> = [];
   for (const rawFile of rawFiles) {
     const file = asJsonRecord(rawFile);
     const filePath = typeof file?.path === "string" ? file.path : "";
@@ -356,11 +499,22 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     if (rawIns === undefined || rawDel === undefined) {
       hasLineStats = false;
     }
-    const insertions = rawIns ?? 0;
-    const deletions = rawDel ?? 0;
+    const insertions = sanitizeNonNegativeInt(rawIns);
+    const deletions = sanitizeNonNegativeInt(rawDel);
     totalInsertions += insertions;
     totalDeletions += deletions;
     files.push({ path: filePath, insertions, deletions });
+    fileStats.push({
+      path: filePath,
+      oldPath:
+        typeof file?.old_path === "string" && file.old_path.trim().length > 0
+          ? file.old_path.trim()
+          : null,
+      status: typeof file?.status === "string" ? file.status : "modified",
+      kind: typeof file?.kind === "string" ? file.kind : "text",
+      additions: insertions,
+      deletions,
+    });
   }
   const branchRaw =
     typeof record.branch === "string"
@@ -371,14 +525,27 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
   const headObj = asJsonRecord(record.head) ?? asJsonRecord(summaryObj?.head);
   const headRaw = typeof headObj?.commit === "string" ? headObj.commit.trim().toLowerCase() : "";
   const headCommit = HEX_COMMIT_PATTERN.test(headRaw) ? headRaw : null;
+  const diffObj = asJsonRecord(record.diff);
+  const diffFiles = parseDiffFilesArray(
+    Array.isArray(record.hunks) ? record.hunks : diffObj?.files,
+  );
   return {
-    branch: branchRaw === null ? null : stripOptionalNull(branchRaw),
+    branch: sanitizeRemoteBranch(branchRaw),
     headCommit,
     clean: record.clean === true || summaryObj?.clean === true,
     nonGitProject: false,
     filesTruncated: record.files_truncated === true || summaryObj?.files_truncated === true,
     hasLineStats,
     files,
+    fileStats,
+    diffFiles,
+    diffTruncated:
+      record.hunks_truncated === true ||
+      record.output_truncated === true ||
+      record.truncated === true ||
+      diffObj?.truncated === true,
+    subRepos: [],
+    subReposTruncated: false,
     insertions: totalInsertions,
     deletions: totalDeletions,
   };
@@ -1313,6 +1480,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
   phase: RemoteGitOperationPhase,
   captured?: CapturedRemoteServices | undefined,
   explicitDiag?: RemoteDiagSink | undefined,
+  options?: { readonly allowSubRepo?: boolean | undefined },
 ) {
   const diag =
     explicitDiag ??
@@ -1336,7 +1504,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
     return makeGitCommandError(operation, command, rawCwd, detail);
   };
 
-  const inspected = yield* inspectRemoteWorkspaceCwd(rawCwd, captured);
+  const inspected = yield* inspectRemoteWorkspaceCwd(rawCwd, captured, options);
   if (inspected.kind === "native") {
     return null;
   }
@@ -2030,18 +2198,38 @@ function hashRemoteToken(token: string): string {
   return NodeCrypto.createHash("sha256").update(token).digest("hex");
 }
 
-function makeLocalStatusCacheKey(binding: RemoteBinding, token: string): string {
+function makeBranchStatusCacheKey(
+  binding: RemoteBinding,
+  token: string,
+  subRepo: string | undefined,
+): string {
+  return JSON.stringify([
+    "branchStatus",
+    binding.mcpEndpoint,
+    binding.remoteProject,
+    hashRemoteToken(token),
+    encodeCacheOptionalString(subRepo),
+  ]);
+}
+
+function makeLocalStatusCacheKey(
+  binding: RemoteBinding,
+  token: string,
+  subRepo: string | undefined,
+): string {
   return JSON.stringify([
     "localStatus",
     binding.mcpEndpoint,
     binding.remoteProject,
     hashRemoteToken(token),
+    encodeCacheOptionalString(subRepo),
   ]);
 }
 
 function makeBranchCommitsCacheKey(
   binding: RemoteBinding,
   token: string,
+  subRepo: string | undefined,
   input: ReviewBranchCommitsInput,
 ): string {
   return JSON.stringify([
@@ -2049,6 +2237,7 @@ function makeBranchCommitsCacheKey(
     binding.mcpEndpoint,
     binding.remoteProject,
     hashRemoteToken(token),
+    encodeCacheOptionalString(subRepo),
     encodeCacheOptionalString(input.baseRef),
   ]);
 }
@@ -2056,6 +2245,7 @@ function makeBranchCommitsCacheKey(
 function makeDiffPreviewCacheKey(
   binding: RemoteBinding,
   token: string,
+  subRepo: string | undefined,
   input: ReviewDiffPreviewInput,
   commitParentPolicy: RemoteCommitParentPolicy | undefined,
 ): string {
@@ -2064,6 +2254,7 @@ function makeDiffPreviewCacheKey(
     binding.mcpEndpoint,
     binding.remoteProject,
     hashRemoteToken(token),
+    encodeCacheOptionalString(subRepo),
     encodeCacheOptionalString(input.baseRef),
     encodeCacheOptionalString(input.mergeBase),
     encodeCacheOptionalString(input.commitSha),
@@ -2139,7 +2330,7 @@ function runWithOptionalRemoteReadCache<A>(input: {
 export const invalidateRemoteGitCacheForCwd = Effect.fn(
   "RemoteGitAdapter.invalidateReadCacheForCwd",
 )(function* (cwd: string, captured?: CapturedRemoteServices | undefined) {
-  const inspected = yield* inspectRemoteWorkspaceCwd(cwd, captured);
+  const inspected = yield* inspectRemoteWorkspaceCwd(cwd, captured, { allowSubRepo: true });
   if (inspected.kind !== "remote-valid") return;
   invalidateRemoteGitCacheForProject(
     undefined,
@@ -2192,6 +2383,81 @@ export const readRemoteCapabilitiesIfRemote = Effect.fn("RemoteGitAdapter.readCa
   },
 );
 
+export const readRemoteBranchStatusIfRemote = Effect.fn("RemoteGitAdapter.readBranchStatus")(
+  function* (
+    cwd: string,
+    options?: RemoteGitTransportOptions,
+  ): Effect.fn.Return<(VcsBranchStatus & { readonly isRepo: boolean }) | null, GitCommandError> {
+    const ctx = yield* resolveRemoteContext(
+      "RemoteGitAdapter.readBranchStatus",
+      "remote get_git_status",
+      cwd,
+      "read_local_status",
+      options?.capturedServices,
+      options?.diag,
+      { allowSubRepo: true },
+    );
+    if (!ctx) return null;
+
+    const cacheKey = makeBranchStatusCacheKey(ctx.binding, ctx.token, ctx.subRepo);
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        runWithOptionalRemoteReadCache<VcsBranchStatus & { readonly isRepo: boolean }>({
+          ctx,
+          options,
+          signal,
+          cacheKey,
+          fn: async (client) => {
+            if (ctx.subRepo !== undefined) {
+              if (
+                !client.capabilities.gitSnapshot ||
+                !client.capabilities.multiRepo ||
+                !client.rawTools.has("get_git_status")
+              ) {
+                throw makeUserGitError(
+                  "Remote runner does not support multi-repository sub_repo targeting.",
+                );
+              }
+              const output = await client.callTool("get_git_status", { sub_repo: ctx.subRepo });
+              const parsed = parseGitSnapshotRecord(output);
+              return { refName: parsed.refName, isRepo: parsed.isRepo } satisfies VcsBranchStatus;
+            }
+            if (client.capabilities.gitSnapshot && client.rawTools.has("get_git_status")) {
+              const output = await client.callTool("get_git_status", {});
+              const parsed = parseGitSnapshotRecord(output);
+              return { refName: parsed.refName, isRepo: parsed.isRepo } satisfies VcsBranchStatus;
+            }
+            if (client.rawTools.has("read_workspace_changes")) {
+              const output = await client.callTool("read_workspace_changes", {});
+              const parsed = parseReadWorkspaceChangesRecord(output);
+              return {
+                refName: parsed.nonGitProject ? null : parsed.branch,
+                isRepo: !parsed.nonGitProject,
+              } satisfies VcsBranchStatus;
+            }
+            const output = await client.callTool("review_changes", {
+              scope: { kind: "workspace" },
+              paths: [STAT_SENTINEL_PATH],
+            });
+            const parsed = parseReviewChangesRecord(output);
+            return {
+              refName: parsed.nonGitProject ? null : sanitizeRemoteBranch(parsed.branch),
+              isRepo: !parsed.nonGitProject,
+            } satisfies VcsBranchStatus;
+          },
+        }),
+      catch: (cause) =>
+        makeGitCommandError(
+          "RemoteGitAdapter.readBranchStatus",
+          "remote get_git_status",
+          cwd,
+          resolveGitErrorDetail(cause, "Failed to read remote workspace Git branch status."),
+          cause,
+        ),
+    });
+  },
+);
+
 export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLocalStatus")(
   function* (
     cwd: string,
@@ -2204,10 +2470,12 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
       "read_local_status",
       options?.capturedServices,
       options?.diag,
+      { allowSubRepo: true },
     );
     if (!ctx) return null;
 
-    const cacheKey = makeLocalStatusCacheKey(ctx.binding, ctx.token);
+    const subRepoRootPath = ctx.subRepo !== undefined ? `${ctx.cwd}/${ctx.subRepo}` : undefined;
+    const cacheKey = makeLocalStatusCacheKey(ctx.binding, ctx.token, ctx.subRepo);
     return yield* Effect.tryPromise({
       try: (signal) =>
         runWithOptionalRemoteReadCache({
@@ -2225,6 +2493,12 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   refName: null,
                   hasWorkingTreeChanges: false,
                   workingTree: { files: [], insertions: 0, deletions: 0 },
+                  ...(ctx.subRepo === undefined && parsed.subRepos.length > 0
+                    ? { subRepos: [...parsed.subRepos] }
+                    : {}),
+                  ...(ctx.subRepo === undefined && parsed.subReposTruncated
+                    ? { subReposTruncated: true }
+                    : {}),
                 } satisfies VcsStatusLocalResult;
               }
               return {
@@ -2234,12 +2508,33 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                 refName: parsed.branch,
                 hasWorkingTreeChanges: parsed.files.length > 0,
                 workingTree: {
-                  files: parsed.files,
+                  ...(subRepoRootPath !== undefined ? { rootPath: subRepoRootPath } : {}),
+                  files: parsed.files.map((file) => ({
+                    path: file.path,
+                    insertions: file.insertions,
+                    deletions: file.deletions,
+                  })),
                   insertions: parsed.insertions,
                   deletions: parsed.deletions,
                 },
               } satisfies VcsStatusLocalResult;
             };
+
+            if (ctx.subRepo !== undefined) {
+              if (
+                !client.capabilities.gitSnapshot ||
+                !client.capabilities.multiRepo ||
+                !client.rawTools.has("read_workspace_changes")
+              ) {
+                throw makeUserGitError(
+                  "Remote runner does not support multi-repository sub_repo targeting.",
+                );
+              }
+              const wcOutput = await client.callTool("read_workspace_changes", {
+                sub_repo: ctx.subRepo,
+              });
+              return toStatusResult(parseReadWorkspaceChangesRecord(wcOutput));
+            }
 
             let fastParsed: ReturnType<typeof parseReadWorkspaceChangesRecord> | undefined;
             if (client.rawTools.has("read_workspace_changes")) {
@@ -2292,7 +2587,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                 isRepo: true,
                 hasPrimaryRemote: false,
                 isDefaultRef: parsed.branch === "main" || parsed.branch === "master",
-                refName: parsed.branch,
+                refName: sanitizeRemoteBranch(parsed.branch),
                 hasWorkingTreeChanges: files.length > 0,
                 workingTree: {
                   files,
@@ -2500,10 +2795,19 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
       "read_branch_commits",
       options?.capturedServices,
       options?.diag,
+      { allowSubRepo: true },
     );
     if (!ctx) return null;
+    if (ctx.subRepo !== undefined) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.getBranchCommits",
+        "remote read_git_log",
+        input.cwd,
+        "Branch commit history is not supported for remote sub-repositories.",
+      );
+    }
 
-    const cacheKey = makeBranchCommitsCacheKey(ctx.binding, ctx.token, input);
+    const cacheKey = makeBranchCommitsCacheKey(ctx.binding, ctx.token, ctx.subRepo, input);
     return yield* Effect.tryPromise({
       try: (signal) =>
         runWithOptionalRemoteReadCache<ReviewBranchCommitsResult>({
@@ -2660,6 +2964,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       "read_diff_preview",
       options?.capturedServices,
       options?.diag,
+      { allowSubRepo: true },
     );
     if (!ctx) return null;
 
@@ -2699,6 +3004,125 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       : undefined;
     const deferPatches = input.metadataOnly === true && input.file === undefined;
     const ignoreWhitespace = input.ignoreWhitespace === true;
+
+    if (ctx.subRepo !== undefined) {
+      const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
+      if (
+        input.commitSha !== undefined ||
+        requestedSourceKind === "branch-range" ||
+        requestedSourceKind === "commit" ||
+        (requestedSourceKind === undefined &&
+          (input.baseRef !== undefined || input.mergeBase !== undefined))
+      ) {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffPreview",
+          "remote read_workspace_changes",
+          input.cwd,
+          "Only working-tree diffs are supported for remote sub-repositories.",
+        );
+      }
+      const subRepo = ctx.subRepo;
+      const subRepoCacheKey = makeDiffPreviewCacheKey(
+        ctx.binding,
+        ctx.token,
+        subRepo,
+        input,
+        options?.commitParentPolicy,
+      );
+      const subRepoResult = yield* Effect.tryPromise({
+        try: (signal) =>
+          runWithOptionalRemoteReadCache<{ readonly sources: ReviewDiffPreviewSource[] }>({
+            ctx,
+            options,
+            signal,
+            cacheKey: subRepoCacheKey,
+            fn: async (client) => {
+              if (
+                !client.capabilities.gitSnapshot ||
+                !client.capabilities.multiRepo ||
+                !client.rawTools.has("read_workspace_changes")
+              ) {
+                throw makeUserGitError(
+                  "Remote runner does not support multi-repository sub_repo targeting.",
+                );
+              }
+              const wcOutput = await client.callTool("read_workspace_changes", {
+                sub_repo: subRepo,
+                include_diff: !deferPatches,
+                max_hunks: 100,
+                max_hunk_lines: 240,
+              });
+              const parsed = parseReadWorkspaceChangesRecord(wcOutput);
+              if (parsed.nonGitProject) {
+                return { sources: [] };
+              }
+              const allowedPaths = pathsFilter ? new Set(pathsFilter) : undefined;
+              const matchesPaths = (path: string, oldPath: string | null) =>
+                allowedPaths === undefined ||
+                allowedPaths.has(path) ||
+                (oldPath !== null && allowedPaths.has(oldPath));
+              const rawStats: ReviewDiffFileStat[] = parsed.fileStats
+                .filter(
+                  (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
+                )
+                .map((file) => ({
+                  path: file.path,
+                  previousPath:
+                    file.oldPath && file.oldPath !== file.path && isSafeRelativePath(file.oldPath)
+                      ? file.oldPath
+                      : null,
+                  changeType: mapReviewChangeType(file),
+                  additions: file.additions,
+                  deletions: file.deletions,
+                }));
+              const rawDiffFiles = parsed.diffFiles.filter(
+                (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
+              );
+              const anyTruncated = parsed.filesTruncated || (!deferPatches && parsed.diffTruncated);
+              const wsAdjusted =
+                ignoreWhitespace && !deferPatches
+                  ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
+                  : { fileStats: rawStats, diffFiles: rawDiffFiles };
+              const redactedDiffFiles = deferPatches
+                ? []
+                : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text));
+              const synth = deferPatches
+                ? { diff: "", truncated: false }
+                : synthesizeUnifiedDiff(redactedDiffFiles);
+              const diffHash = hashReviewSource(synth.diff, wsAdjusted.fileStats);
+              return {
+                sources: [
+                  {
+                    id: "working-tree",
+                    kind: "working-tree" as const,
+                    title: "Working Tree",
+                    baseRef: "HEAD",
+                    headRef: null,
+                    diff: synth.diff,
+                    files: wsAdjusted.fileStats,
+                    diffHash,
+                    truncated: anyTruncated || (!deferPatches && synth.truncated),
+                    ...(deferPatches ? { patchesDeferred: true } : {}),
+                  } satisfies ReviewDiffPreviewSource,
+                ],
+              };
+            },
+          }),
+        catch: (cause) =>
+          makeGitCommandError(
+            "RemoteGitAdapter.getDiffPreview",
+            "remote read_workspace_changes",
+            input.cwd,
+            resolveGitErrorDetail(cause, "Failed to read remote sub-repository diff preview."),
+            cause,
+          ),
+      });
+      return {
+        cwd: input.cwd,
+        generatedAt: yield* DateTime.now,
+        sources: subRepoResult.sources,
+      };
+    }
 
     const readScopeWithPagination = async (
       client: ReadOnlyRemoteGitClient,
@@ -2878,7 +3302,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           ? { parent_commit: policy.parentCommit.toLowerCase() }
           : {}),
       };
-      const cacheKey = makeDiffPreviewCacheKey(ctx.binding, ctx.token, input, policy);
+      const cacheKey = makeDiffPreviewCacheKey(ctx.binding, ctx.token, ctx.subRepo, input, policy);
       const rawCommitResult = yield* Effect.tryPromise({
         try: (signal) =>
           runWithOptionalRemoteReadCache({
@@ -2965,6 +3389,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     const diffCacheKey = makeDiffPreviewCacheKey(
       ctx.binding,
       ctx.token,
+      ctx.subRepo,
       input,
       options?.commitParentPolicy,
     );
@@ -3594,6 +4019,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
       "read_file_contents",
       options?.capturedServices,
       options?.diag,
+      { allowSubRepo: true },
     );
     if (!ctx) return null;
 
@@ -3604,6 +4030,70 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
         input.cwd,
         "Diff file paths must be workspace-relative.",
       );
+    }
+
+    if (ctx.subRepo !== undefined) {
+      if (input.sourceKind !== "working-tree" || input.changeType !== "new") {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffFileContents",
+          "remote read_files",
+          input.cwd,
+          "Full-file context expansion is not supported for modified or historical files in remote sub-repositories.",
+        );
+      }
+      const targetPath = `${ctx.subRepo}/${input.newPath}`;
+      if (!isSafeRelativePath(targetPath)) {
+        return yield* makeGitCommandError(
+          "RemoteGitAdapter.getDiffFileContents",
+          "remote read_files",
+          input.cwd,
+          "Diff file paths must be workspace-relative.",
+        );
+      }
+      return yield* Effect.tryPromise({
+        try: (signal) =>
+          withReadOnlyMcpClient(
+            ctx,
+            options?.transport,
+            signal,
+            async (client) => {
+              if (!client.capabilities.gitSnapshot || !client.capabilities.multiRepo) {
+                throw makeUserGitError(
+                  "Remote runner does not support multi-repository sub_repo targeting.",
+                );
+              }
+              const filesOutput = await client.readFiles({
+                items: [{ path: targetPath }],
+                with_line_numbers: false,
+              });
+              const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
+              const first = items ? asJsonRecord(items[0]) : undefined;
+              const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
+              if (!itemOut || typeof itemOut.text !== "string") {
+                throw new Error("Remote file response missing text.");
+              }
+              if (
+                itemOut.has_more === true ||
+                Buffer.byteLength(itemOut.text, "utf8") > MAX_EXPAND_FILE_BYTES
+              ) {
+                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+              }
+              return {
+                oldContents: "",
+                newContents: client.redactDisplayText(itemOut.text),
+              } satisfies ReviewDiffFileContentsResult;
+            },
+            options?.enableSessionPool,
+          ),
+        catch: (cause) =>
+          makeGitCommandError(
+            "RemoteGitAdapter.getDiffFileContents",
+            "remote read_files",
+            input.cwd,
+            resolveGitErrorDetail(cause, "Failed to read remote sub-repository file contents."),
+            cause,
+          ),
+      });
     }
 
     return yield* Effect.tryPromise({
