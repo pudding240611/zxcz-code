@@ -27,6 +27,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     private(set) var subRepos: [VcsSubRepoSummary] = []
     private(set) var subReposTruncated: Bool = false
     private(set) var selectedSubRepoPath: String?
+    private(set) var isRefreshingSubRepos: Bool = false
     var liveDiff: DiffValue?
     var isLoadingLive: Bool = false
     var liveError: String?
@@ -36,6 +37,15 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     var isViewingSubRepo: Bool {
         !isRootRepo && selectedSubRepoPath != nil
+    }
+
+    var selectedSubRepoSummary: VcsSubRepoSummary? {
+        guard !isRootRepo, let selectedSubRepoPath else { return nil }
+        return subRepos.first(where: { $0.path == selectedSubRepoPath })
+    }
+
+    var selectedSubRepoBranch: String? {
+        selectedSubRepoSummary?.branch
     }
 
     private var rootGeneration: UInt64 = 0
@@ -72,6 +82,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         subRepos = []
         subReposTruncated = false
         selectedSubRepoPath = nil
+        isRefreshingSubRepos = false
         setWorkspaceRoot(nextRoot)
     }
 
@@ -90,28 +101,33 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     @discardableResult
     func refreshSubRepos(
         fetch: @escaping @MainActor (String) async -> VcsSubRepoDiscovery?,
-        onEffectiveRootChanged: (@MainActor () -> Void)? = nil
+        onEffectiveRootChanged: (@MainActor () -> Void)? = nil,
+        onSubRepoSummaryChanged: (@MainActor () -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard let root = rootWorkspacePath else {
             subReposTask?.cancel()
             subReposTask = nil
+            isRefreshingSubRepos = false
             return nil
         }
         subReposTask?.cancel()
         let expectedRootGen = rootGeneration
         subReposGeneration &+= 1
         let expectedSubGen = subReposGeneration
+        isRefreshingSubRepos = true
 
         let task = Task { [weak self] in
             let discovery = await fetch(root)
             guard let self,
                   self.rootGeneration == expectedRootGen,
                   self.subReposGeneration == expectedSubGen,
-                  self.rootWorkspacePath == root,
-                  let discovery else { return }
+                  self.rootWorkspacePath == root else { return }
+            self.isRefreshingSubRepos = false
+            guard let discovery else { return }
 
             let previousEffective = self.workspaceRoot
             let previousSubRepo = self.selectedSubRepoPath
+            let previousSummary = self.selectedSubRepoSummary
             self.isRootRepo = discovery.isRootRepo
             self.subRepos = discovery.isRootRepo ? [] : discovery.subRepos
             self.subReposTruncated = discovery.isRootRepo ? false : discovery.truncated
@@ -133,6 +149,8 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
             if self.workspaceRoot != previousEffective {
                 onEffectiveRootChanged?()
+            } else if !self.isRootRepo, self.selectedSubRepoSummary != previousSummary {
+                onSubRepoSummaryChanged?()
             }
         }
         subReposTask = task
@@ -168,6 +186,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         subReposGeneration &+= 1
         subReposTask?.cancel()
         subReposTask = nil
+        isRefreshingSubRepos = false
         invalidate()
     }
 

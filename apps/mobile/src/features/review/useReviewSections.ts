@@ -13,9 +13,12 @@ import { useEnvironmentPresentation } from "../../state/presentation";
 import { lastReviewGitSectionsAtom, reviewEnvironment } from "../../state/review";
 import { lastReviewTurnDiffsAtom, reviewTurnDiffText } from "../../state/reviewTurnDiffs";
 import { environmentSession } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useSelectedThreadProjection } from "../../state/use-thread-detail";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useThreadSelection } from "../../state/use-thread-selection";
+import { vcsEnvironment } from "../../state/vcs";
+import { resolveMobileRemoteSubRepos } from "./remoteSubRepos";
 import {
   buildReviewSectionItems,
   getReadyReviewCheckpoints,
@@ -25,7 +28,11 @@ import {
   type ReviewGitSectionKind,
   type ReviewSectionItem,
 } from "./reviewModel";
-import { setReviewSelectedSectionId, type ReviewCacheForThread } from "./reviewState";
+import {
+  setReviewSelectedSectionId,
+  setReviewSelectedSubRepoPath,
+  type ReviewCacheForThread,
+} from "./reviewState";
 
 const NO_GIT_SECTIONS_ATOM = Atom.make<ReadonlyArray<ReviewDiffPreviewSource>>([]).pipe(
   Atom.keepAlive,
@@ -62,18 +69,39 @@ export function useReviewSections(input: {
   const selectedThread = useSelectedThreadProjection();
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   const { selectedThreadProject } = useThreadSelection();
+  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshLocalStatusForPicker, {
+    reportFailure: false,
+  });
+  const rootVcsStatusQuery = useEnvironmentQuery(
+    enabled && environmentId !== undefined && selectedThreadCwd !== null
+      ? vcsEnvironment.status({
+          environmentId,
+          input: { cwd: selectedThreadCwd },
+        })
+      : null,
+  );
+  const remoteSubRepoState = resolveMobileRemoteSubRepos({
+    threadCwd: selectedThreadCwd,
+    vcsStatus: rootVcsStatusQuery.data,
+    selectedSubRepoPath: reviewCache.selectedSubRepoPath,
+  });
+  const activeDiffCwd = remoteSubRepoState.activeDiffCwd;
   const diffPreviewQuery = (sourceKind: ReviewGitSectionKind) =>
-    canReadFiles && enabled && environmentId !== undefined && selectedThreadCwd !== null
+    canReadFiles &&
+    enabled &&
+    environmentId !== undefined &&
+    activeDiffCwd !== null &&
+    !(remoteSubRepoState.isMultiRepo && sourceKind === "branch-range")
       ? reviewEnvironment.diffPreview({
           environmentId,
-          input: { cwd: selectedThreadCwd, sourceKind },
+          input: { cwd: activeDiffCwd, sourceKind },
         })
       : null;
   const workingTreePreview = useEnvironmentQuery(diffPreviewQuery("working-tree"));
   const branchPreview = useEnvironmentQuery(diffPreviewQuery("branch-range"));
   const lastGitSections = useAtomValue(
-    environmentId !== undefined && selectedThreadCwd !== null
-      ? lastReviewGitSectionsAtom(environmentId, selectedThreadCwd)
+    environmentId !== undefined && activeDiffCwd !== null
+      ? lastReviewGitSectionsAtom(environmentId, activeDiffCwd)
       : NO_GIT_SECTIONS_ATOM,
   );
 
@@ -162,6 +190,21 @@ export function useReviewSections(input: {
         ? branchPreview
         : null;
 
+  const refreshRemoteSubRepos = async () => {
+    if (!enabled || environmentId === undefined || selectedThreadCwd === null) {
+      return;
+    }
+    await refreshVcsStatus({ environmentId, input: { cwd: selectedThreadCwd } });
+    if (rootVcsStatusQuery.error !== null) {
+      rootVcsStatusQuery.refresh();
+    }
+    if (selectedGitPreview) {
+      selectedGitPreview.refresh();
+    } else if (selectedSection?.kind !== "turn") {
+      workingTreePreview.refresh();
+    }
+  };
+
   const refreshSelectedSection = async () => {
     if (!enabled) {
       return;
@@ -169,6 +212,16 @@ export function useReviewSections(input: {
     if (selectedSection?.kind === "turn") {
       activeTurnDiff.refresh();
       return;
+    }
+    if (
+      environmentId !== undefined &&
+      selectedThreadCwd !== null &&
+      remoteSubRepoState.isMultiRepo
+    ) {
+      void refreshVcsStatus({ environmentId, input: { cwd: selectedThreadCwd } });
+      if (rootVcsStatusQuery.error !== null) {
+        rootVcsStatusQuery.refresh();
+      }
     }
     if (selectedGitPreview) {
       selectedGitPreview.refresh();
@@ -184,6 +237,14 @@ export function useReviewSections(input: {
     }
   };
 
+  const selectRemoteSubRepo = (subRepoPath: string) => {
+    if (!reviewCache.threadKey) return;
+    setReviewSelectedSubRepoPath(reviewCache.threadKey, subRepoPath);
+    if (canReadFiles && selectedSection?.kind !== "working-tree") {
+      setReviewSelectedSectionId(reviewCache.threadKey, "working-tree");
+    }
+  };
+
   return {
     error:
       (selectedSection?.kind === "turn"
@@ -196,6 +257,12 @@ export function useReviewSections(input: {
       selectedSection?.kind === "turn"
         ? activeTurnDiff.isPending
         : (selectedGitPreview?.isPending ?? false),
+    activeDiffCwd,
+    remoteSubRepos: remoteSubRepoState.subRepos,
+    selectedRemoteSubRepo: remoteSubRepoState.selectedSubRepo,
+    remoteSubReposTruncated: remoteSubRepoState.truncated,
+    selectRemoteSubRepo,
+    refreshRemoteSubRepos,
     reviewSections,
     selectedSection,
     refreshSelectedSection,

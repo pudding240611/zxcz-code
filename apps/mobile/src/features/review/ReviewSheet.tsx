@@ -62,6 +62,7 @@ import { useAppearanceCodeSurface } from "../settings/appearance/useAppearanceCo
 import { useReviewDiffData } from "./useReviewDiffData";
 import { useReviewDiffPrewarming } from "./useReviewDiffPrewarming";
 import { useReviewFileVisibility } from "./reviewFileVisibility";
+import { formatRemoteSubRepoLabel, type MobileRemoteSubRepo } from "./remoteSubRepos";
 import { useReviewSections } from "./useReviewSections";
 import { useNativeReviewDiffBridge } from "./useNativeReviewDiffBridge";
 import { useReviewCommentSelectionController } from "./useReviewCommentSelectionController";
@@ -78,6 +79,11 @@ function ReviewHeader(
     readonly showSectionToolbar: boolean;
     readonly showChangedFilesToggle: boolean;
     readonly selectedRepositoryKey: string | null;
+    readonly remoteSubRepos: ReadonlyArray<MobileRemoteSubRepo>;
+    readonly selectedRemoteSubRepo: MobileRemoteSubRepo | null;
+    readonly remoteSubReposTruncated: boolean;
+    readonly onSelectRemoteSubRepo: (subRepoPath: string) => void;
+    readonly onRefreshRemoteSubRepos: () => Promise<void>;
     readonly displayedFilePaths: ReadonlyArray<string>;
     readonly onSelectRepository: (key: string | null) => void;
     readonly fileFilter: ReturnType<typeof usePullRequestFileFilter>;
@@ -100,6 +106,48 @@ function ReviewHeader(
       if (section) props.onSelectSection(section.id);
     },
   });
+  const remoteSubRepoMenu =
+    props.remoteSubRepos.length > 0
+      ? {
+          title: gt("Repository"),
+          icon: "folder" as const,
+          items: [
+            ...props.remoteSubRepos.map((repo) => {
+              const dirtyLabel =
+                !repo.clean && repo.dirtyCount > 0
+                  ? gt("{count, plural, one {{count} modified} other {{count} modified}}", {
+                      count: repo.dirtyCount,
+                    })
+                  : null;
+              const subtitle = [repo.branch, dirtyLabel].filter(Boolean).join(" · ") || undefined;
+              return {
+                id: `remote-sub-repo:${repo.path}`,
+                title: repo.path,
+                subtitle,
+                selected: repo.path === props.selectedRemoteSubRepo?.path,
+                onPress: () => props.onSelectRemoteSubRepo(repo.path),
+              };
+            }),
+            ...(props.remoteSubReposTruncated
+              ? [
+                  {
+                    id: "remote-sub-repo:truncated",
+                    title: gt("Additional repositories were omitted."),
+                    disabled: true,
+                    onPress: () => {},
+                  },
+                ]
+              : []),
+            {
+              id: "remote-sub-repo:refresh",
+              title: gt("Refresh repositories"),
+              onPress: () => {
+                void props.onRefreshRemoteSubRepos();
+              },
+            },
+          ],
+        }
+      : null;
   return (
     <AppBar
       title={presentation.title}
@@ -123,6 +171,7 @@ function ReviewHeader(
       }
       menus={[
         ...(presentation.gitMenu ? [presentation.gitMenu] : []),
+        ...(remoteSubRepoMenu ? [remoteSubRepoMenu] : []),
         ...(props.showSectionToolbar
           ? [
               {
@@ -499,6 +548,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
 
   const {
     error,
+    activeDiffCwd,
+    remoteSubRepos,
+    selectedRemoteSubRepo,
+    remoteSubReposTruncated,
+    selectRemoteSubRepo,
+    refreshRemoteSubRepos,
     reviewSections,
     selectedSection,
     refreshSelectedSection,
@@ -537,7 +592,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
   } = useReviewDiffData({
     threadKey: reviewCache.threadKey,
     environmentId,
-    cwd: selectedThreadCwd,
+    cwd: activeDiffCwd,
     selectedSection,
     draftMessage,
     draftContext,
@@ -592,7 +647,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     nativeReviewDiffData,
   });
   const reviewContentKey = selectedSection
-    ? `${selectedSection.id}:${selectedRepository?.key ?? ""}`
+    ? `${selectedSection.id}:${selectedRemoteSubRepo?.path ?? ""}:${selectedRepository?.key ?? ""}`
     : null;
   const nativeBridge = useNativeReviewDiffBridge({
     threadKey: reviewCache.threadKey,
@@ -700,8 +755,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
       params: { environmentId: String(environmentId), threadId: String(threadId) },
     });
   };
+  const selectedRemoteSubRepoLabel = selectedRemoteSubRepo
+    ? formatRemoteSubRepoLabel(selectedRemoteSubRepo)
+    : null;
   const androidHeaderSubtitle = [
     selectedSection?.title,
+    selectedRemoteSubRepoLabel,
     selectedRepository?.name,
     headerDiffSummary.additions,
     headerDiffSummary.deletions,
@@ -769,6 +828,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     return <>{children}</>;
   })();
   const headerSubtitle = [
+    selectedRemoteSubRepoLabel,
     selectedRepository?.name,
     headerDiffSummary.additions,
     headerDiffSummary.deletions,
@@ -802,6 +862,11 @@ export function ReviewSheet(props: ReviewSheetProps) {
         showSectionToolbar={showSectionToolbar}
         showChangedFilesToggle={showChangedFilesToggle}
         selectedRepositoryKey={selectedRepository?.key ?? null}
+        remoteSubRepos={remoteSubRepos}
+        selectedRemoteSubRepo={selectedRemoteSubRepo}
+        remoteSubReposTruncated={remoteSubReposTruncated}
+        onSelectRemoteSubRepo={selectRemoteSubRepo}
+        onRefreshRemoteSubRepos={refreshRemoteSubRepos}
         displayedFilePaths={nativeReviewDiffData.files.map((file) => file.path)}
         onSelectRepository={handleSelectRepository}
         fileFilter={fileFilter}

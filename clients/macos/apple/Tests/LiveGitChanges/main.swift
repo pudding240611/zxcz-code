@@ -234,6 +234,51 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(changedCount == 2)
 
     // Root becomes a repo -> resets back to root workspace cleanly.
+    var summaryChangedCount = 0
+    // Same selected sub-repo changes branch or dirty count -> fires onSubRepoSummaryChanged.
+    let tBranch = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "feat/sync", clean: false, dirtyCount: 3),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 },
+        onSubRepoSummaryChanged: { summaryChangedCount += 1 }
+    )!
+    await tBranch.value
+    precondition(controller.selectedSubRepoBranch == "feat/sync")
+    precondition(controller.selectedSubRepoSummary?.dirtyCount == 3)
+    precondition(!controller.isRefreshingSubRepos)
+    precondition(changedCount == 2)
+    precondition(summaryChangedCount == 1)
+
+    // Unchanged sub-repo summary does not re-fire onSubRepoSummaryChanged.
+    let tSame = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "feat/sync", clean: false, dirtyCount: 3),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 },
+        onSubRepoSummaryChanged: { summaryChangedCount += 1 }
+    )!
+    await tSame.value
+    precondition(summaryChangedCount == 1)
+
+    // Transient nil fetch clears isRefreshingSubRepos while preserving existing sub-repo state.
+    let tNil = controller.refreshSubRepos(fetch: { _ in nil })!
+    await tNil.value
+    precondition(!controller.isRefreshingSubRepos)
+    precondition(controller.selectedSubRepoBranch == "feat/sync")
+
     let t3 = controller.refreshSubRepos(
         fetch: { _ in
             VcsSubRepoDiscovery(isRootRepo: true, subRepos: [], truncated: false)
