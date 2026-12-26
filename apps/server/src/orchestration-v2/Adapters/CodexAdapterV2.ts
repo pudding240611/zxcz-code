@@ -1815,6 +1815,13 @@ export const CODEX_THREAD_CONFIG = {
   "features.concurrent_reasoning_summaries": true,
 } as const;
 
+// Without this feature Codex ignores tools/list_changed, so a thread keeps the MCP tools it started
+// with. It is under development, so Codex would warn about it on every thread.
+const CODEX_MCP_TOOL_REFRESH_CONFIG = {
+  "features.mcp_tool_list_changed": true,
+  suppress_unstable_features_warning: true,
+} as const;
+
 // request_secret can wait an hour; keep Codex's MCP timeout above that.
 const CODEX_T3_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
 const CODEX_T3_MCP_SERVER = "workspace";
@@ -1885,6 +1892,7 @@ export function codexThreadRuntimeParams(input: {
   readonly previouslyInjectedProfileMcpSlugs?: ReadonlySet<string> | undefined;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly mcpToolRefresh?: boolean;
 }): {
   readonly cwd?: string;
   readonly model?: string;
@@ -1947,6 +1955,7 @@ export function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.mcpToolRefresh ? CODEX_MCP_TOOL_REFRESH_CONFIG : {}),
       ...disabledPreviousProfileMcpEntries,
       ...profileMcpEntries,
       ...(remoteWorkspace
@@ -2569,6 +2578,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Codex 0.171 began keeping additionalContext in the compacted history.
         let compactionKeepsAdditionalContext = false;
         let supportsRestartSteerReceipts = false;
+        let supportsMcpToolRefresh = false;
         // Older Codex drops client developer messages during compaction but only resends additionalContext
         // when it changes. Restore after turn/completed: items injected mid-turn make the turn sample again.
         const restoreAdditionalContext = Effect.fn("CodexAdapterV2.restoreAdditionalContext")(
@@ -2708,6 +2718,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               compactionKeepsAdditionalContext =
                 parsedVersion.major > 0 || parsedVersion.minor >= 171;
               supportsRestartSteerReceipts = parsedVersion.major > 0 || parsedVersion.minor >= 166;
+              // Older Codex warns about the unknown feature, or fails the thread under --strict-config.
+              supportsMcpToolRefresh =
+                parsedVersion.major > 0 ||
+                parsedVersion.minor > 164 ||
+                (parsedVersion.minor === 164 && parsedVersion.prerelease.length === 0);
             }
             const advisory =
               version && adapterOptions.compatibility
@@ -9333,6 +9348,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       mcpSession,
                       stdioMcpServers: mcpConfig.stdioMcpServers,
                       configuredMcpServers: mcpConfig.configuredMcpServers,
+                      mcpToolRefresh: supportsMcpToolRefresh,
                     }),
                   }),
                 ),
@@ -9536,6 +9552,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     configuredMcpServers: mcpConfig.configuredMcpServers,
                     modelSelection: threadInput.modelSelection,
                     runtimePolicy: threadInput.runtimePolicy,
+                    mcpToolRefresh: supportsMcpToolRefresh,
                   }),
                 catch: (cause) =>
                   toProtocolError("Failed to prepare Codex thread runtime parameters.", cause),
@@ -9617,6 +9634,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     configuredMcpServers: resumeMcpConfig.configuredMcpServers,
                     previouslyInjectedProfileMcpSlugs:
                       injectedProfileMcpSlugsByNativeThread.get(nativeThreadId),
+                    mcpToolRefresh: supportsMcpToolRefresh,
                     ...(threadInput.modelSelection === undefined
                       ? {}
                       : { modelSelection: threadInput.modelSelection }),
@@ -10934,6 +10952,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     stdioMcpServers: rollbackMcpConfig.stdioMcpServers,
                     configuredMcpServers: rollbackMcpConfig.configuredMcpServers,
+                    mcpToolRefresh: supportsMcpToolRefresh,
                   }),
                 });
               }
@@ -11006,6 +11025,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     mcpSession: forkMcpSession,
                     stdioMcpServers: forkMcpConfig.stdioMcpServers,
                     configuredMcpServers: forkMcpConfig.configuredMcpServers,
+                    mcpToolRefresh: supportsMcpToolRefresh,
                     ...(threadInput.modelSelection === undefined
                       ? {}
                       : { modelSelection: threadInput.modelSelection }),

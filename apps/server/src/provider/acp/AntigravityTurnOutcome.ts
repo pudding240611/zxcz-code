@@ -11,14 +11,19 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_STATUS_DONE.
+const DONE_STEP_STATUS = 3;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
+// Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
+const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 // Status is a gRPC code, or an HTTP status line such as "502 Bad Gateway". A message
 // stops at the next error, so each start scans its own span and the match stays linear.
@@ -144,6 +149,7 @@ interface LastStep {
   readonly type: number;
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
+  readonly blankReply: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -183,13 +189,41 @@ const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
 const lastStepAfter =
   (index: number) =>
   (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
+    const columns = new Set(
+      database
+        .prepare("SELECT name FROM pragma_table_info('steps')")
+        .all()
+        .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+    );
+    const hasStatus = columns.has("status");
+    const hasFormat = columns.has("step_format");
     const row = database
       .prepare(
-        `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
+        `SELECT idx, step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
+           ${hasFormat ? "step_format" : "NULL"} AS format,
+           substr(step_payload, 1, ?) AS payload
          FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
       )
       .get(MAX_ERROR_PAYLOAD_BYTES, index);
     if (typeof row?.type !== "number") return undefined;
+    const status = typeof row.status === "number" ? row.status : null;
+    let blankReply = false;
+    if (
+      row.type === PLANNER_RESPONSE_STEP_TYPE &&
+      status === DONE_STEP_STATUS &&
+      hasFormat &&
+      row.format === 0 &&
+      typeof row.idx === "number"
+    ) {
+      const full = database
+        .prepare(
+          "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+        )
+        .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+      const reply =
+        full?.payload instanceof Uint8Array ? antigravityPlannerStepReply(full.payload) : undefined;
+      blankReply = reply?.hasToolCalls === false && reply.blank === true;
+    }
     const reachedModel =
       database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
@@ -198,6 +232,7 @@ const lastStepAfter =
       type: row.type,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
+      blankReply,
     };
   };
 
@@ -357,19 +392,20 @@ interface AntigravityOutcomeOptions {
   readonly retired?: boolean;
 }
 
+interface AntigravityPromptOutcomeFailure {
+  readonly failure: OrchestrationV2ProviderFailure;
+  readonly blankReply?: true;
+  readonly threadDisposition: "reusable" | "broken";
+  readonly resumeWith?: string;
+  readonly quotaEvidence?: ReturnType<typeof quotaEvidence>;
+}
+
 function turnFailure(
   result: EffectAcpSchema.PromptResponse,
   step: LastStep | undefined,
   now: DateTime.Utc | undefined,
   observeQuota: boolean,
-):
-  | {
-      readonly failure: OrchestrationV2ProviderFailure;
-      readonly threadDisposition: "reusable" | "broken";
-      readonly resumeWith?: string;
-      readonly quotaEvidence?: ReturnType<typeof quotaEvidence>;
-    }
-  | undefined {
+): AntigravityPromptOutcomeFailure | undefined {
   const errorText =
     step?.type === ERROR_STEP_TYPE
       ? new TextDecoder().decode(step.payload ?? new Uint8Array())
@@ -486,6 +522,21 @@ function turnFailure(
     : reusable(failure);
 }
 
+// agy retries an empty answer itself, but takes one of only whitespace as final.
+const BLANK_REPLY: AntigravityPromptOutcomeFailure = {
+  failure: makeProviderFailure({
+    class: "provider_error",
+    message: "Antigravity ended this turn without an answer. Retry this turn.",
+    code: "EMPTY_RESPONSE",
+    retryable: true,
+  }),
+  threadDisposition: "reusable",
+  blankReply: true,
+  // A bare "continue" can start new work instead of giving the missing answer.
+  resumeWith:
+    "Your last reply was blank. Reply with your answer now, or carry on if the work is not finished.",
+};
+
 const conversationSegments = ["antigravity-acp", "conversations"];
 
 /**
@@ -563,7 +614,11 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
         )
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
-    const now = options?.retired === true ? undefined : yield* DateTime.now;
-    return turnFailure(result, step, now, observeQuota);
+    const retired = options?.retired === true;
+    const now = retired ? undefined : yield* DateTime.now;
+    const failure = turnFailure(result, step, now, observeQuota);
+    if (failure !== undefined) return failure;
+    if (retired) return undefined;
+    return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
 });

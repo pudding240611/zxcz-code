@@ -1844,6 +1844,155 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live(
+    "keeps runtime alive on blank reply and allows blank reply after completed workspace tool",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-blank-reply");
+        const threadId = ThreadId.make("thread-acp-blank-reply");
+        const blankFailure = {
+          class: "provider_error",
+          message: "Antigravity ended this turn without an answer. Retry this turn.",
+          code: "EMPTY_RESPONSE",
+          retryable: true,
+        } as const;
+        const promptTexts: Array<string> = [];
+        let spawns = 0;
+        let emitToolStatus: "completed" | "failed" | null = null;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            steersWithPrompt: () => true,
+            watchPromptOutcome: () =>
+              Effect.succeed(() =>
+                Effect.succeed({
+                  blankReply: true as const,
+                  failure: blankFailure,
+                  threadDisposition: "reusable" as const,
+                  resumeWith: "continue",
+                }),
+              ),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => {
+                spawns += 1;
+                let sessionUpdateHandler:
+                  | Parameters<typeof runtime.handleSessionUpdate>[0]
+                  | undefined;
+                return {
+                  ...runtime,
+                  handleSessionUpdate: (handler) =>
+                    Effect.sync(() => {
+                      sessionUpdateHandler = handler;
+                    }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                  prompt: (payload) =>
+                    Effect.gen(function* () {
+                      const text = payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n");
+                      promptTexts.push(text);
+                      if (text !== "continue" && emitToolStatus !== null && sessionUpdateHandler) {
+                        const sessionId = "mock-session-1";
+                        yield* sessionUpdateHandler({
+                          sessionId,
+                          update: {
+                            sessionUpdate: "tool_call",
+                            toolCallId: `t3-${emitToolStatus}`,
+                            title: "Run mcp_t3-code_watch_pull_request",
+                            status: "in_progress",
+                            rawInput: { ServerName: "t3-code", ToolName: "watch_pull_request" },
+                          },
+                        });
+                        yield* sessionUpdateHandler({
+                          sessionId,
+                          update: {
+                            sessionUpdate: "tool_call_update",
+                            toolCallId: `t3-${emitToolStatus}`,
+                            title: "Run mcp_t3-code_watch_pull_request",
+                            status: emitToolStatus,
+                            rawInput: { ServerName: "t3-code", ToolName: "watch_pull_request" },
+                          },
+                        });
+                      }
+                      return { stopReason: "end_turn" as const };
+                    }),
+                };
+              },
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-blank-reply"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const runTurn = (ordinal: number, text: string) =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal,
+                messageText: text,
+              }),
+            );
+            const events = Array.from(
+              yield* runtime.events.pipe(
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
+                Stream.runCollect,
+              ),
+            );
+            return events;
+          });
+
+        const failedBlank = (yield* runTurn(1, "plain blank")).at(-1);
+        assert.equal(failedBlank?.type === "turn.terminal" ? failedBlank.status : null, "failed");
+        const spawnedAfterBlank = spawns;
+
+        emitToolStatus = "completed";
+        const sentBeforeCompleted = promptTexts.length;
+        const completedAfterTool = (yield* runTurn(2, "completed tool")).at(-1);
+        assert.equal(
+          completedAfterTool?.type === "turn.terminal" ? completedAfterTool.status : null,
+          "completed",
+        );
+        assert.equal(promptTexts.length - sentBeforeCompleted - 1, 0);
+
+        emitToolStatus = "failed";
+        const sentBeforeFailed = promptTexts.length;
+        const failedAfterTool = (yield* runTurn(3, "failed tool")).at(-1);
+        assert.equal(
+          failedAfterTool?.type === "turn.terminal" ? failedAfterTool.status : null,
+          "failed",
+        );
+        assert.equal(promptTexts.length - sentBeforeFailed - 1, 1);
+
+        // A restart would only appear when starting the next turn.
+        emitToolStatus = null;
+        yield* runTurn(4, "last turn");
+        assert.equal(spawns, spawnedAfterBlank);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("pairs responses to concurrent same-method requests in request order", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -6360,6 +6509,47 @@ describe("AcpAdapterV2", () => {
       );
       const methods = yield* pollProtocolMethods(protocolEvents);
       assert.equal(methods.filter((method) => method === "session/new").length, 2);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("opening a required session fails instead of starting a fresh ACP session", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const instanceId = ProviderInstanceId.make("acp-test-require-existing-session");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            protocolEvents,
+            environment: () => ({ T3_ACP_FAIL_LOAD_SESSION: "1" }),
+          }),
+        },
+        selfInvocation,
+      });
+      const opened = yield* adapter
+        .openSession({
+          threadId: ThreadId.make("thread-acp-require-existing-session"),
+          providerSessionId: ProviderSessionId.make("provider-session-acp-require-existing"),
+          modelSelection: { instanceId, model: "default" },
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          }),
+          initialNativeThreadId: "missing-session",
+          requireExistingSession: true,
+        })
+        .pipe(Effect.result);
+      assert.equal(opened._tag, "Failure");
+      const methods = yield* pollProtocolMethods(protocolEvents);
+      assert.equal(methods.filter((method) => method === "session/new").length, 0);
     }).pipe(Effect.provide(layerTest)),
   );
 

@@ -682,4 +682,73 @@ describe("watchAntigravityPromptOutcome", () => {
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "flags a whitespace-only DONE planner response without tool calls as a blank reply",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const sessionId = "blank-reply-session";
+        const dbPath = path.join(conversations, `${sessionId}.db`);
+
+        const varint = (value: number): Buffer => {
+          const bytes: Array<number> = [];
+          let remaining = value;
+          while (remaining >= 0x80) {
+            bytes.push((remaining & 0x7f) | 0x80);
+            remaining >>>= 7;
+          }
+          bytes.push(remaining);
+          return Buffer.from(bytes);
+        };
+        const protoField = (field: number, value: Uint8Array): Buffer =>
+          Buffer.concat([varint((field << 3) | 2), varint(value.length), value]);
+
+        const checkPlanner = (payload: Uint8Array, options?: { readonly retired?: boolean }) =>
+          Effect.gen(function* () {
+            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            const database = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              database.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+              );
+              const insert = database.prepare(
+                "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, ?, ?)",
+              );
+              insert.run(USER_INPUT, 3, 0, Buffer.from("Continue"));
+              insert.run(PLANNER_RESPONSE, 3, 0, payload);
+            } finally {
+              database.close();
+            }
+            return yield* check({ stopReason: "end_turn" }, options);
+          });
+
+        const blank = protoField(1, Buffer.from("\n  \t"));
+        const thought = protoField(3, Buffer.from("Let me think."));
+        const outcome = yield* checkPlanner(protoField(20, Buffer.concat([blank, thought])));
+        assert.equal(outcome?.failure.code, "EMPTY_RESPONSE");
+        assert.equal(outcome?.failure.retryable, true);
+        assert.equal(outcome?.threadDisposition, "reusable");
+        assert.equal(outcome?.blankReply, true);
+        assert.isDefined(outcome?.resumeWith);
+
+        // Retired checks do not emit BLANK_REPLY.
+        assert.isUndefined(
+          yield* checkPlanner(protoField(20, Buffer.concat([blank, thought])), { retired: true }),
+        );
+
+        // Non-blank reply, planner with tool calls, or missing reply field 1 are not blank replies.
+        for (const payload of [
+          protoField(20, protoField(1, Buffer.from("Done."))),
+          protoField(20, Buffer.concat([blank, protoField(7, protoField(1, Buffer.from("call")))])),
+          protoField(20, thought),
+        ]) {
+          assert.isUndefined(yield* checkPlanner(payload));
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
