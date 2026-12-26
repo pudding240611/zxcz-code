@@ -1039,8 +1039,9 @@ export default function DiffPanel({
   };
 
   // Two pickers leave no room for these in a phone-width panel, where a split view cannot fit anyway.
-  const narrowHeaderHidden =
-    repositorySections.length > 0 ? "@max-[30rem]/diff-header:hidden" : undefined;
+  const hasSecondaryPicker =
+    repositorySections.length > 0 || (isGitSelection && gitRepositories.length > 0);
+  const narrowHeaderHidden = hasSecondaryPicker ? "@max-[30rem]/diff-header:hidden" : undefined;
   const headerRow = (
     <>
       <div className="@container/diff-refs flex min-w-0 flex-1 items-center gap-3 [-webkit-app-region:no-drag]">
@@ -1050,7 +1051,7 @@ export default function DiffPanel({
             className={cn(
               "max-w-full",
               headerCommitSha !== null && "min-w-0 shrink",
-              repositorySections.length > 0 && "min-w-14 shrink",
+              hasSecondaryPicker && "min-w-14 shrink",
             )}
             aria-label={gt("Diff scope: {scope}", { scope: selectedScopeLabel })}
             data-workspace-focus-default
@@ -1255,12 +1256,17 @@ export default function DiffPanel({
           <DropdownMenu>
             <DropdownMenuTrigger
               render={<Button size="xs" variant="ghost-muted" />}
-              className="min-w-14 max-w-48 shrink"
+              className="min-w-14 max-w-56 shrink"
               aria-label={gt("Repository: {name}", {
                 name: gitRepository?.name ?? threadFolderName,
               })}
             >
-              <span className="truncate">{gitRepository?.name ?? threadFolderName}</span>
+              <span className="min-w-0 truncate">{gitRepository?.name ?? threadFolderName}</span>
+              {isRemoteSubRepo && selectedRemoteSubRepoSummary?.branch ? (
+                <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">
+                  {selectedRemoteSubRepoSummary.branch}
+                </span>
+              ) : null}
               <ChevronDownIcon className="size-3.5 shrink-0 opacity-70" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="max-h-80 max-w-72">
@@ -1303,11 +1309,6 @@ export default function DiffPanel({
             </DropdownMenuContent>
           </DropdownMenu>
         )}
-        {isGitSelection && isRemoteSubRepo && selectedRemoteSubRepoSummary?.branch ? (
-          <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
-            {selectedRemoteSubRepoSummary.branch}
-          </span>
-        ) : null}
         {repositorySections.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger
