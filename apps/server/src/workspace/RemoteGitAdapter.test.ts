@@ -3521,6 +3521,25 @@ effectIt.effect(
         });
         expect(recovered?.refName).toBe("main");
         expect(toolCalls).toBe(callsAfterFirstFailure + 1);
+
+        // A transient 503 on a heavy sub-repo diff preview must NOT arm backoff on root local status.
+        invalidateRemoteGitCacheForProject(transport, binding.mcpEndpoint, binding.remoteProject);
+        shouldFail503 = true;
+        const diffErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: `${fixture.placeholder}/frontend`, sourceKind: "working-tree" },
+            { transport, enableSessionPool: true, enableReadCache: true },
+          ),
+        );
+        expect(diffErr._tag).toBe("GitCommandError");
+        const callsAfterDiff503 = toolCalls;
+        shouldFail503 = false;
+        const rootStatusDuringDiffBackoff = yield* readRemoteLocalStatusIfRemote(
+          fixture.placeholder,
+          { transport, enableSessionPool: true, enableReadCache: true },
+        );
+        expect(rootStatusDuringDiffBackoff?.refName).toBe("main");
+        expect(toolCalls).toBe(callsAfterDiff503 + 1);
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

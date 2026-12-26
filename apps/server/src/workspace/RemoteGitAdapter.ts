@@ -2306,12 +2306,17 @@ function runWithOptionalRemoteReadCache<A>(input: {
       input.opDiag,
     );
   }
+  const backoffCategory =
+    input.opDiag?.phase === "read_diff_preview" || input.opDiag?.phase === "read_branch_commits"
+      ? "heavy_read"
+      : "status";
   return runCachedRemoteGitRead({
     transport: input.options?.transport,
     mcpEndpoint: input.ctx.binding.mcpEndpoint,
     remoteProject: input.ctx.binding.remoteProject,
     cacheKey: input.cacheKey,
     credentialKey: hashRemoteToken(input.ctx.token),
+    backoffCategory,
     ttlMs: input.options?.readCacheTtlMs,
     callerSignal: input.signal,
     isCacheable: input.isCacheable,

@@ -388,4 +388,332 @@ describe("RemoteGitCache transient error backoff", () => {
     await expect(inFlightC).resolves.toEqual({ repo: "C" });
     await expect(joinedC).resolves.toEqual({ repo: "C" });
   });
+
+  it("isolates transient backoff by backoffCategory while invalidation clears all categories", async () => {
+    const transport = makeTransportTag();
+    const mcpEndpoint = "https://runner.example.test/mcp";
+    const remoteProject = "umbrella-project";
+    const nowMs = 10_000;
+    const now = () => nowMs;
+    let heavyCalls = 0;
+    let statusCalls = 0;
+
+    // 1. Heavy diff read fails with 503 -> arms backoff for "heavy_read" only.
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "diff:frontend",
+        credentialKey: "tok-1",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        now,
+        run: async () => {
+          heavyCalls += 1;
+          throw makeTransientError("503 diff unavailable");
+        },
+      }),
+    ).rejects.toThrow("503 diff unavailable");
+    expect(heavyCalls).toBe(1);
+
+    // 2. Sibling heavy diff read is backed off without calling run().
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "diff:backend",
+        credentialKey: "tok-1",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        now,
+        run: async () => {
+          heavyCalls += 1;
+          return "should-not-run";
+        },
+      }),
+    ).rejects.toThrow("503 diff unavailable");
+    expect(heavyCalls).toBe(1);
+
+    // 3. Lightweight "status" read on the same project and token is NOT blocked.
+    const status = await runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "status:root",
+      credentialKey: "tok-1",
+      backoffCategory: "status",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      now,
+      run: async () => {
+        statusCalls += 1;
+        return { isRepo: false, subRepos: ["frontend", "backend"] };
+      },
+    });
+    expect(status).toEqual({ isRepo: false, subRepos: ["frontend", "backend"] });
+    expect(statusCalls).toBe(1);
+
+    // 4. Project invalidation clears heavy_read backoff immediately.
+    invalidateRemoteGitCacheForProject(transport, mcpEndpoint, remoteProject);
+    const recovered = await runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "diff:backend",
+      credentialKey: "tok-1",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      now,
+      run: async () => {
+        heavyCalls += 1;
+        return "diff-ok";
+      },
+    });
+    expect(recovered).toBe("diff-ok");
+    expect(heavyCalls).toBe(2);
+  });
+
+  it("does not let an older in-flight success clear a newer transient backoff, and caps per-scope backoff entries", async () => {
+    const transport = makeTransportTag();
+    const mcpEndpoint = "https://runner.example.test/mcp";
+    const remoteProject = "race-and-cap-project";
+    let nowMs = 20_000;
+    const now = () => nowMs;
+
+    // 1. Start older request A before newer request B fails transiently.
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((resolve) => {
+      releaseOld = resolve;
+    });
+    const oldRead = runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "old-read",
+      credentialKey: "tok-race",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 2_000,
+      now,
+      run: async () => {
+        await oldGate;
+        return "old-ok";
+      },
+    });
+
+    // 2. Newer request B fails transiently -> arms backoff with higher monotonic requestSeq.
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "new-fail",
+        credentialKey: "tok-race",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        errorBackoffBaseMs: 2_000,
+        now,
+        run: async () => {
+          throw makeTransientError("503 newer failure");
+        },
+      }),
+    ).rejects.toThrow("503 newer failure");
+
+    // 3. Older request A finishes successfully AFTER B failed -> must NOT clear B's newer backoff.
+    releaseOld();
+    await expect(oldRead).resolves.toBe("old-ok");
+
+    let blockedCalls = 0;
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "probe-during-backoff",
+        credentialKey: "tok-race",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        errorBackoffBaseMs: 2_000,
+        now,
+        run: async () => {
+          blockedCalls += 1;
+          return "should-stay-backed-off";
+        },
+      }),
+    ).rejects.toThrow("503 newer failure");
+    expect(blockedCalls).toBe(0);
+
+    // 4. After backoff expires, a newer successful read DOES clear the backoff streak.
+    nowMs += 2_001;
+    const recovered = await runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "probe-after-expiry",
+      credentialKey: "tok-race",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 2_000,
+      now,
+      run: async () => "fresh-ok",
+    });
+    expect(recovered).toBe("fresh-ok");
+
+    // 4b. 3-request interleaving: req1 fails -> req3 fails inside active window -> req2 succeeds -> backoff MUST remain active.
+    let releaseReq2!: () => void;
+    let releaseReq3!: () => void;
+    const gate2 = new Promise<void>((resolve) => {
+      releaseReq2 = resolve;
+    });
+    const gate3 = new Promise<void>((resolve) => {
+      releaseReq3 = resolve;
+    });
+    const req1 = runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "interleave-1",
+      credentialKey: "tok-interleave",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 2_000,
+      now,
+      run: async () => {
+        throw makeTransientError("503 req1");
+      },
+    });
+    const req2 = runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "interleave-2",
+      credentialKey: "tok-interleave",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 2_000,
+      now,
+      run: async () => {
+        await gate2;
+        return "req2-ok";
+      },
+    });
+    const req3 = runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "interleave-3",
+      credentialKey: "tok-interleave",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 2_000,
+      now,
+      run: async () => {
+        await gate3;
+        throw makeTransientError("503 req3");
+      },
+    });
+
+    await expect(req1).rejects.toThrow("503 req1");
+    releaseReq3();
+    await expect(req3).rejects.toThrow("503 req3");
+    releaseReq2();
+    await expect(req2).resolves.toBe("req2-ok");
+
+    let req4Calls = 0;
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "interleave-4",
+        credentialKey: "tok-interleave",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        errorBackoffBaseMs: 2_000,
+        now,
+        run: async () => {
+          req4Calls += 1;
+          return "should-stay-backed-off";
+        },
+      }),
+    ).rejects.toThrow("503 req1");
+    expect(req4Calls).toBe(0);
+
+    // 5. Rotating >16 credentials evicts oldest entries so backoff map stays bounded per scope.
+    for (let i = 0; i < 20; i += 1) {
+      await expect(
+        runCachedRemoteGitRead({
+          transport,
+          mcpEndpoint,
+          remoteProject,
+          cacheKey: `cap-key-${i}`,
+          credentialKey: `rotated-tok-${i}`,
+          backoffCategory: "heavy_read",
+          callerSignal: new AbortController().signal,
+          isTransientError: isTransient,
+          errorBackoffBaseMs: 5_000,
+          now,
+          run: async () => {
+            throw makeTransientError(`503 rotated-${i}`);
+          },
+        }),
+      ).rejects.toThrow(`503 rotated-${i}`);
+    }
+
+    // Oldest rotated credential (0) was evicted under the 16-entry cap and can execute live.
+    let oldestCalls = 0;
+    const oldestLive = await runCachedRemoteGitRead({
+      transport,
+      mcpEndpoint,
+      remoteProject,
+      cacheKey: "cap-key-0-retry",
+      credentialKey: "rotated-tok-0",
+      backoffCategory: "heavy_read",
+      callerSignal: new AbortController().signal,
+      isTransientError: isTransient,
+      errorBackoffBaseMs: 5_000,
+      now,
+      run: async () => {
+        oldestCalls += 1;
+        return "evicted-can-retry";
+      },
+    });
+    expect(oldestLive).toBe("evicted-can-retry");
+    expect(oldestCalls).toBe(1);
+
+    // Most recent rotated credential (19) remains backed off.
+    let newestCalls = 0;
+    await expect(
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint,
+        remoteProject,
+        cacheKey: "cap-key-19-retry",
+        credentialKey: "rotated-tok-19",
+        backoffCategory: "heavy_read",
+        callerSignal: new AbortController().signal,
+        isTransientError: isTransient,
+        errorBackoffBaseMs: 5_000,
+        now,
+        run: async () => {
+          newestCalls += 1;
+          return "should-stay-backed-off";
+        },
+      }),
+    ).rejects.toThrow("503 rotated-19");
+    expect(newestCalls).toBe(0);
+  });
 });

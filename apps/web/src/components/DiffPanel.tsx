@@ -236,6 +236,84 @@ interface DiffPanelProps {
   onStartCrossModelAudit?: (scopeDescription: string) => void;
 }
 
+const MAX_REVIEW_SECTION_ID_LENGTH = 255;
+const MAX_REVIEW_SECTION_TITLE_LENGTH = 2_048;
+
+function hashDiffRepositoryScope(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let index = 0; index < value.length; index += 1) {
+    h1 = Math.imul(h1 ^ value.charCodeAt(index), 0x01000193);
+    h2 = Math.imul(h2 ^ value.charCodeAt(value.length - 1 - index), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function resolveDiffReviewSectionId(input: {
+  readonly baseSectionId: string;
+  readonly isGitSelection: boolean;
+  readonly repository: {
+    readonly repositoryPath: string;
+    readonly name: string;
+    readonly remoteSubRepo?: boolean | undefined;
+  } | null;
+}): string {
+  if (!input.isGitSelection || input.repository === null) {
+    return input.baseSectionId;
+  }
+  const rawRepoPath = input.repository.repositoryPath;
+  if (rawRepoPath.length === 0) {
+    return input.baseSectionId;
+  }
+  // Preserve exact repositoryPath characters (including trailing spaces) so distinct checkouts never collide.
+  const repoScope = input.repository.remoteSubRepo
+    ? input.repository.name.trim().replace(/^\/+|\/+$/g, "") || rawRepoPath
+    : rawRepoPath;
+  const scoped = `${input.baseSectionId}:repo:${repoScope}`;
+  if (scoped.length <= MAX_REVIEW_SECTION_ID_LENGTH) {
+    return scoped;
+  }
+  const digest = hashDiffRepositoryScope(repoScope);
+  const hashSuffix = `:repo:${digest}:`;
+  const maxBaseLength = Math.max(1, MAX_REVIEW_SECTION_ID_LENGTH - hashSuffix.length);
+  const trimmedBase =
+    input.baseSectionId.length > maxBaseLength
+      ? input.baseSectionId.slice(0, maxBaseLength)
+      : input.baseSectionId;
+  const prefix = `${trimmedBase}${hashSuffix}`;
+  const remaining = Math.max(0, MAX_REVIEW_SECTION_ID_LENGTH - prefix.length);
+  return `${prefix}${repoScope.slice(0, remaining)}`;
+}
+
+export function resolveDiffReviewSectionTitle(input: {
+  readonly baseTitle: string;
+  readonly isGitSelection: boolean;
+  readonly repository: {
+    readonly repositoryPath: string;
+    readonly name: string;
+    readonly remoteSubRepo?: boolean | undefined;
+  } | null;
+}): string {
+  if (!input.isGitSelection || input.repository === null) {
+    return input.baseTitle;
+  }
+  const rawRepoPath = input.repository.repositoryPath.trim();
+  if (rawRepoPath.length === 0) {
+    return input.baseTitle;
+  }
+  const label = (input.repository.name.trim().replace(/^\/+|\/+$/g, "") || rawRepoPath).replace(
+    /\/+$/g,
+    "",
+  );
+  if (label.length === 0) {
+    return input.baseTitle;
+  }
+  const combined = `${input.baseTitle} · ${label}`;
+  return combined.length <= MAX_REVIEW_SECTION_TITLE_LENGTH
+    ? combined
+    : combined.slice(0, MAX_REVIEW_SECTION_TITLE_LENGTH);
+}
+
 export default function DiffPanel({
   mode = "inline",
   composerDraftTarget,
@@ -437,17 +515,22 @@ export default function DiffPanel({
       : (orderedTurnDiffSummaries.find((summary) => summary.runId === selectedRunId) ??
         orderedTurnDiffSummaries[0]);
   const selectedCheckpointTurnCount = selectedTurn?.checkpointTurnCount;
-  const reviewSectionId = toolCallSelection
+  const baseReviewSectionId = toolCallSelection
     ? `tool-call:${toolCallSelection.threadId}:${toolCallSelection.itemId}`
     : selectedTurn
       ? `turn:${selectedTurn.runId}`
       : selectedCommitSha !== null
         ? `commit:${selectedCommitSha}`
         : selectedGitScope;
+  const reviewSectionId = resolveDiffReviewSectionId({
+    baseSectionId: baseReviewSectionId,
+    isGitSelection,
+    repository: gitRepository,
+  });
   const gitRepositoryScopeSegment =
     isGitSelection && gitRepository !== null ? `:${gitRepository.repositoryPath}` : "";
   const collapseScopeKey = panelThreadRef
-    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}${gitRepositoryScopeSegment}`
+    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${baseReviewSectionId}${gitRepositoryScopeSegment}`
     : null;
   const codeViewMountKey = collapseScopeKey ?? reviewSectionId;
   const selectedCheckpointRange =
@@ -565,11 +648,16 @@ export default function DiffPanel({
       : selectedTurn?.runId === latestTurn?.runId
         ? gt("Latest turn")
         : selectedTurnLabel;
-  const reviewSectionTitle = toolCallSelection
+  const baseReviewSectionTitle = toolCallSelection
     ? gt("Tool call")
     : selectedTurn
       ? selectedTurnLabel
       : selectedGitScopeLabel;
+  const reviewSectionTitle = resolveDiffReviewSectionTitle({
+    baseTitle: baseReviewSectionTitle,
+    isGitSelection,
+    repository: gitRepository,
+  });
   const headerCommitSha = selectedRunId === null ? selectedCommitSha : null;
   // The project's remote is the thread folder's; another repository's commits are not on it.
   const commitLinkIdentity = gitRepository === null ? activeProject?.repositoryIdentity : null;
@@ -584,17 +672,36 @@ export default function DiffPanel({
     event.preventDefault();
     void openLink(url, { event });
   };
-  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus);
+  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
+  const refreshStatusQuery = gitStatusQuery.refresh;
   const refreshPreviewQuery = branchDiffPreview.refresh;
   const refreshDiffFromUserAction = () => {
+    const shouldRefreshStatusQuery = gitStatusQuery.error !== null || isRemoteSubRepo;
     if (isGitSelection && activeThread && gitCwd) {
-      void refreshVcsStatus({
-        environmentId: activeThread.environmentId,
-        input: { cwd: gitCwd, localOnly: true },
-      }).finally(() => {
+      const refreshes = [
+        refreshVcsStatus({
+          environmentId: activeThread.environmentId,
+          input: { cwd: gitCwd, localOnly: true },
+        }),
+        ...(activeCwd !== undefined && activeCwd !== gitCwd && shouldRefreshStatusQuery
+          ? [
+              refreshVcsStatus({
+                environmentId: activeThread.environmentId,
+                input: { cwd: activeCwd, localOnly: true },
+              }),
+            ]
+          : []),
+      ];
+      void Promise.allSettled(refreshes).finally(() => {
+        if (shouldRefreshStatusQuery) {
+          refreshStatusQuery();
+        }
         refreshPreviewQuery();
       });
       return;
+    }
+    if (shouldRefreshStatusQuery) {
+      refreshStatusQuery();
     }
     refreshPreviewQuery();
   };

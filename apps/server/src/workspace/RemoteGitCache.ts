@@ -4,12 +4,14 @@ const DEFAULT_ERROR_BACKOFF_MAX_MS = 15_000;
 const DEFAULT_ERROR_BACKOFF_RESET_MS = 60_000;
 const MAX_CACHE_ENTRIES = 64;
 const MAX_SCOPE_ENTRIES = 256;
+const MAX_BACKOFF_ENTRIES_PER_SCOPE = 16;
 const MAX_STALE_READ_RETRIES = 4;
 
 interface CredentialBackoffState {
   consecutiveTransientErrors: number;
   errorBackoffUntil: number;
   lastTransientErrorAt: number;
+  lastErrorRequestSeq: number;
   lastTransientError: unknown;
 }
 
@@ -27,6 +29,7 @@ interface CacheEntry {
 
 interface RemoteGitCacheBucket {
   nextGeneration: number;
+  nextRequestSeq: number;
   evictedGenerationFloor: number;
   readonly scopes: Map<string, ScopeState>;
   readonly entries: Map<string, CacheEntry>;
@@ -36,6 +39,7 @@ interface RemoteGitCacheBucket {
 function createBucket(): RemoteGitCacheBucket {
   return {
     nextGeneration: 0,
+    nextRequestSeq: 0,
     evictedGenerationFloor: 0,
     scopes: new Map(),
     entries: new Map(),
@@ -242,12 +246,35 @@ function storeCacheEntry<A>(
   return frozen;
 }
 
+function storeBackoffEntry(
+  state: ScopeState,
+  backoffKey: string,
+  entry: CredentialBackoffState,
+  now: number,
+): void {
+  state.backoffByCredential.delete(backoffKey);
+  if (state.backoffByCredential.size >= MAX_BACKOFF_ENTRIES_PER_SCOPE) {
+    for (const [existingKey, existing] of state.backoffByCredential) {
+      if (existing.errorBackoffUntil <= now) {
+        state.backoffByCredential.delete(existingKey);
+      }
+    }
+  }
+  while (state.backoffByCredential.size >= MAX_BACKOFF_ENTRIES_PER_SCOPE) {
+    const oldestKey = state.backoffByCredential.keys().next().value;
+    if (oldestKey === undefined) break;
+    state.backoffByCredential.delete(oldestKey);
+  }
+  state.backoffByCredential.set(backoffKey, entry);
+}
+
 export async function runCachedRemoteGitRead<A>(input: {
   readonly transport: typeof fetch | undefined;
   readonly mcpEndpoint: string;
   readonly remoteProject: string;
   readonly cacheKey: string;
   readonly credentialKey?: string | undefined;
+  readonly backoffCategory?: string | undefined;
   readonly ttlMs?: number | undefined;
   readonly callerSignal: AbortSignal;
   readonly isCacheable?: ((value: NoInfer<A>) => boolean) | undefined;
@@ -260,6 +287,8 @@ export async function runCachedRemoteGitRead<A>(input: {
   const bucket = getCacheBucket(input.transport);
   const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
   const credentialKey = input.credentialKey ?? "";
+  const backoffCategory = input.backoffCategory ?? "default";
+  const backoffKey = `${credentialKey}\0${backoffCategory}`;
   const ttlMs = Math.max(1, Math.floor(input.ttlMs ?? DEFAULT_CACHE_TTL_MS));
   const readNow = input.now ?? (() => performance.now());
 
@@ -286,7 +315,7 @@ export async function runCachedRemoteGitRead<A>(input: {
     let shared = bucket.inFlight.get(inFlightKey) as Promise<A> | undefined;
     if (!shared) {
       if (!writeActive) {
-        const backoff = bucket.scopes.get(scopeKey)?.backoffByCredential.get(credentialKey);
+        const backoff = bucket.scopes.get(scopeKey)?.backoffByCredential.get(backoffKey);
         if (
           backoff &&
           backoff.errorBackoffUntil > now &&
@@ -295,13 +324,19 @@ export async function runCachedRemoteGitRead<A>(input: {
           throw backoff.lastTransientError;
         }
       }
+      bucket.nextRequestSeq += 1;
+      const requestSeq = bucket.nextRequestSeq;
       shared = input
         .run()
         .then(
           (value) => {
             const latestState = bucket.scopes.get(scopeKey);
             if (latestState && latestState.generation === startGen) {
-              latestState.backoffByCredential.delete(credentialKey);
+              const existingBackoff = latestState.backoffByCredential.get(backoffKey);
+              // Only a request started at or after the failure that armed backoff may clear it.
+              if (existingBackoff && requestSeq >= existingBackoff.lastErrorRequestSeq) {
+                latestState.backoffByCredential.delete(backoffKey);
+              }
             }
             if (
               getScopeGeneration(bucket, scopeKey) === startGen &&
@@ -320,7 +355,7 @@ export async function runCachedRemoteGitRead<A>(input: {
             ) {
               const state = getOrCreateScopeState(bucket, scopeKey);
               const errNow = readNow();
-              const prev = state.backoffByCredential.get(credentialKey);
+              const prev = state.backoffByCredential.get(backoffKey);
               if (!prev || errNow >= prev.errorBackoffUntil) {
                 const resetStreak =
                   prev !== undefined &&
@@ -338,12 +373,29 @@ export async function runCachedRemoteGitRead<A>(input: {
                 );
                 const exponent = Math.min(consecutiveTransientErrors - 1, 10);
                 const delayMs = Math.min(maxMs, baseMs * 2 ** exponent);
-                state.backoffByCredential.set(credentialKey, {
-                  consecutiveTransientErrors,
-                  errorBackoffUntil: errNow + delayMs,
-                  lastTransientErrorAt: errNow,
-                  lastTransientError: err,
-                });
+                storeBackoffEntry(
+                  state,
+                  backoffKey,
+                  {
+                    consecutiveTransientErrors,
+                    errorBackoffUntil: errNow + delayMs,
+                    lastTransientErrorAt: errNow,
+                    lastErrorRequestSeq: Math.max(prev?.lastErrorRequestSeq ?? 0, requestSeq),
+                    lastTransientError: err,
+                  },
+                  errNow,
+                );
+              } else if (requestSeq > prev.lastErrorRequestSeq) {
+                // Keep the active window intact while recording the newer failing sequence so earlier in-flight successes cannot clear it.
+                storeBackoffEntry(
+                  state,
+                  backoffKey,
+                  {
+                    ...prev,
+                    lastErrorRequestSeq: requestSeq,
+                  },
+                  errNow,
+                );
               }
             }
             throw err;
