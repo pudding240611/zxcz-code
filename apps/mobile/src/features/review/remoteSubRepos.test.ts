@@ -69,7 +69,6 @@ describe("resolveMobileRemoteSubRepos", () => {
     expect(explicit.activeDiffCwd).toBe("/home/dev/.zxcz-remote/proj-1/services/api");
     expect(formatRemoteSubRepoLabel(explicit.selectedSubRepo!)).toBe("services/api (feat/sync)");
 
-    // Disappeared selection falls back to first remaining sub-repo.
     const fallback = resolveMobileRemoteSubRepos({
       threadCwd: "/home/dev/.zxcz-remote/proj-1",
       vcsStatus: status,
@@ -119,12 +118,7 @@ describe("resolveMobileRemoteSubRepos", () => {
           { path: "/abs", branch: "main", clean: true, dirtyCount: 0 },
           { path: "sub\\win", branch: "main", clean: true, dirtyCount: 0 },
           { path: "sub\0evil", branch: "main", clean: true, dirtyCount: 0 },
-          {
-            path: "apps/mobile",
-            branch: null,
-            clean: false,
-            dirtyCount: 1,
-          },
+          { path: "apps/mobile", branch: null, clean: false, dirtyCount: 1 },
         ],
       }),
       selectedSubRepoPath: "../escape",

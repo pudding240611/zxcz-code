@@ -317,12 +317,17 @@ private final class UncancellableGate: @unchecked Sendable {
         "", "   ", ".", "..", "../escape", "a/../b", "./sub", "a/./b", "/abs", "/services/api",
         "C:foo", "C:/abs", "foo:bar", "sub\\win", "sub\u{0000}evil", "sub\u{001F}evil",
         "sub\u{007F}evil", "sub\nevil", "sub\tevil", "a//b", ".git", ".GIT", "apps/.git", ".git/hooks",
+        "a/b/c/d/e/f/g/h/i", String(repeating: "a", count: 257), String(repeating: "\u{4E2D}", count: 86),
+        "../\u{0301}escape", "/\u{0301}abs",
     ]
     for path in rejected {
         precondition(Controller.normalizeSafeSubRepoPath(path) == nil, "expected rejection for \(path)")
         precondition(Controller.joinSubRepoPath(root: "/remote/workspace", subRepo: path) == nil)
     }
     precondition(Controller.normalizeSafeSubRepoPath("%2e%2e") == "%2e%2e")
+    precondition(Controller.normalizeSafeSubRepoPath("a/b/c/d/e/f/g/h") == "a/b/c/d/e/f/g/h")
+    precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "a", count: 256)) != nil)
+    precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "\u{4E2D}", count: 85) + "a") != nil)
     precondition(Controller.normalizeSafeSubRepoPath("services/api/") == "services/api")
     precondition(Controller.normalizeSafeSubRepoPath("  packages/web/app/  ") == "packages/web/app")
     precondition(Controller.normalizeSafeSubRepoPath("..api") == "..api")

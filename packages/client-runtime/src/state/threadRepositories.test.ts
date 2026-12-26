@@ -690,6 +690,12 @@ describe("normalizeSafeRemoteSubRepoPath and threadGitRepositories", () => {
     ["  packages/shared/ui/  ", "packages/shared/ui"],
     ["..api", "..api"],
     ["apps/.hidden", "apps/.hidden"],
+    ["a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g/h"],
+    ["a/b/c/d/e/f/g/h/i", null],
+    ["a".repeat(256), "a".repeat(256)],
+    ["a".repeat(257), null],
+    ["\u4e2d".repeat(85) + "a", "\u4e2d".repeat(85) + "a"],
+    ["\u4e2d".repeat(86), null],
   ])("normalizes %j to %j", (rawPath, expected) => {
     expect(normalizeSafeRemoteSubRepoPath(rawPath)).toBe(expected);
   });

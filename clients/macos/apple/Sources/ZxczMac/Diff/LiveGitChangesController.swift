@@ -65,16 +65,25 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         self.workspaceRoot = workspaceRoot
     }
 
+    private static let maxSubRepoPathBytes = 256
+    private static let maxSubRepoDepth = 8
+
     static func normalizeSafeSubRepoPath(_ rawPath: String) -> String? {
+        let slash: Unicode.Scalar = "/"
         var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") { trimmed.removeLast() }
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"),
-              !trimmed.contains("\\"), !trimmed.contains(":") else { return nil }
-        if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) { return nil }
-        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        guard !segments.isEmpty,
-              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git" })
-        else { return nil }
+        while trimmed.unicodeScalars.last == slash { trimmed.unicodeScalars.removeLast() }
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= maxSubRepoPathBytes,
+              trimmed.unicodeScalars.first != slash else { return nil }
+        if trimmed.unicodeScalars.contains(where: {
+            $0.value <= 0x1F || $0.value == 0x7F || $0.value == 0x5C || $0.value == 0x3A
+        }) { return nil }
+        let segments = trimmed.unicodeScalars.split(separator: slash, omittingEmptySubsequences: false)
+        guard !segments.isEmpty, segments.count <= maxSubRepoDepth,
+              segments.allSatisfy({ seg in
+                  let s = String(seg)
+                  return !s.isEmpty && s != "." && s != ".." && s.lowercased() != ".git"
+              }) else { return nil }
         return trimmed
     }
 
@@ -90,8 +99,9 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     static func joinSubRepoPath(root: String, subRepo: String) -> String? {
         guard let normalizedSub = normalizeSafeSubRepoPath(subRepo) else { return nil }
+        let slash: Unicode.Scalar = "/"
         var trimmedRoot = root
-        while trimmedRoot.hasSuffix("/") { trimmedRoot.removeLast() }
+        while trimmedRoot.unicodeScalars.last == slash { trimmedRoot.unicodeScalars.removeLast() }
         return "\(trimmedRoot)/\(normalizedSub)"
     }
 

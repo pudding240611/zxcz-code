@@ -106,10 +106,12 @@ export function useReviewSections(input: {
   );
 
   const gitSections = (
-    [
-      ["working-tree", workingTreePreview],
-      ["branch-range", branchPreview],
-    ] as const
+    remoteSubRepoState.isMultiRepo
+      ? ([["working-tree", workingTreePreview]] as const)
+      : ([
+          ["working-tree", workingTreePreview],
+          ["branch-range", branchPreview],
+        ] as const)
   ).flatMap(([kind, preview]) =>
     (preview.data?.incomplete
       ? lastGitSections
@@ -137,7 +139,9 @@ export function useReviewSections(input: {
     turnDiffById: reviewTurnDiffsBySectionId(readyCheckpoints, lastTurnDiffs),
     gitSectionStates: {
       "working-tree": gitSectionState(fileAccess.isPending, workingTreePreview),
-      "branch-range": gitSectionState(fileAccess.isPending, branchPreview),
+      "branch-range": remoteSubRepoState.isMultiRepo
+        ? null
+        : gitSectionState(fileAccess.isPending, branchPreview),
     },
     ...(selectedThreadProject ? { rootName: selectedThreadProject.title } : {}),
     resolve: messages,
@@ -241,7 +245,7 @@ export function useReviewSections(input: {
     if (!reviewCache.threadKey) return;
     setReviewSelectedSubRepoPath(reviewCache.threadKey, subRepoPath);
     if (canReadFiles && selectedSection?.kind !== "working-tree") {
-      setReviewSelectedSectionId(reviewCache.threadKey, "working-tree");
+      setReviewSelectedSectionId(reviewCache.threadKey, "git:working-tree");
     }
   };
 

@@ -121,7 +121,7 @@ function ReviewHeader(
                   : null;
               const subtitle = [repo.branch, dirtyLabel].filter(Boolean).join(" · ") || undefined;
               return {
-                id: `remote-sub-repo:${repo.path}`,
+                id: `remote-sub-repo-item:${repo.path}`,
                 title: repo.path,
                 subtitle,
                 selected: repo.path === props.selectedRemoteSubRepo?.path,
@@ -131,7 +131,7 @@ function ReviewHeader(
             ...(props.remoteSubReposTruncated
               ? [
                   {
-                    id: "remote-sub-repo:truncated",
+                    id: "remote-sub-repo-action:truncated",
                     title: gt("Additional repositories were omitted."),
                     disabled: true,
                     onPress: () => {},
@@ -139,7 +139,7 @@ function ReviewHeader(
                 ]
               : []),
             {
-              id: "remote-sub-repo:refresh",
+              id: "remote-sub-repo-action:refresh",
               title: gt("Refresh repositories"),
               onPress: () => {
                 void props.onRefreshRemoteSubRepos();
