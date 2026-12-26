@@ -12,6 +12,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -1868,6 +1869,210 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           );
           const relayStatus = yield* router.getCooldownStatus(relayId, NOW + 4 * 60_000);
           assert.isNotNull(relayStatus.coolingDownUntil);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "exposes zero-PII routing observability snapshot and enforces multi-window recovery and 429 same-model backoff boundaries",
+    () =>
+      Effect.gen(function* () {
+        const codexModel = {
+          slug: "gpt-6.2-sol",
+          name: "Sol",
+          isCustom: false,
+          capabilities: null,
+        };
+        const makeCodex = (
+          id: string,
+          email: string,
+          used5h: number,
+          used7d: number,
+          offsetHours: number,
+        ) =>
+          makeProvider({
+            id,
+            driver: codexDriver,
+            models: [codexModel],
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "5h",
+                usedPercent: used5h,
+                resetsAt: iso(5),
+              },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "7d",
+                usedPercent: used7d,
+                resetsAt: iso(48),
+              },
+            ],
+            checkedAtOffsetHours: offsetHours,
+            email,
+          });
+
+        const baseC1 = makeCodex(
+          "codex_jane_secret",
+          "alice@private-corp.internal",
+          20,
+          100,
+          -0.05,
+        );
+        const c1Pii: ServerProvider = {
+          ...baseC1,
+          displayName: "Jane Doe devbox-internal 2001:db8::dead:beef sk-secret-1234567890abcdef",
+          auth: { ...baseC1.auth, endpoint: "https://10.8.0.4:8443/v1" },
+        };
+        const c2 = makeCodex("codex_obs_2", "bob@private-corp.internal", 15, 25, 0.05);
+        const c3 = makeCodex("codex_obs_3", "carol@private-corp.internal", 15, 25, 0.05);
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([c1Pii, c2, c3]);
+
+        // Equal priority on c2 and c3 so load balancing spreads across both healthy same-model accounts.
+        const settings = {
+          providerInstances: {
+            [c1Pii.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 1 as const },
+            [c2.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 2 as const },
+            [c3.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 2 as const },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([c1Pii.instanceId, c2.instanceId, c3.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+
+          // 1. 429 on c1 (5m backoff) spreads 4 same-model selections evenly across c2 & c3.
+          yield* router.recordFailure({
+            instanceId: c1Pii.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          const picks: Array<ProviderInstanceId> = [];
+          for (let i = 0; i < 4; i += 1) {
+            const pick = yield* router.selectForModel({
+              model: "gpt-6.2-sol",
+              projectId,
+              balanceAccounts: true,
+              balanceScopeKey: "secret-user-thread-scope@corp",
+              nowMs: NOW + 1_000 + i * 1_000,
+            });
+            assert.isTrue(Option.isSome(pick));
+            if (Option.isSome(pick)) picks.push(pick.value.modelSelection.instanceId);
+          }
+          assert.isFalse(picks.includes(c1Pii.instanceId));
+          assert.equal(picks.filter((id) => id === c2.instanceId).length, 2);
+          assert.equal(picks.filter((id) => id === c3.instanceId).length, 2);
+
+          // 2. Observability snapshot emits server-generated opaque labels, closed-enum scope, and zero PII.
+          const snap = yield* router.getObservabilitySnapshot(NOW + 10_000);
+          assert.equal(snap.totalRecentAssignments, 4);
+          const serialized = JSON.stringify(snap);
+          for (const pii of [
+            "alice@private-corp.internal",
+            "Jane Doe",
+            "devbox-internal",
+            "2001:db8::dead:beef",
+            "sk-secret-1234567890abcdef",
+            "10.8.0.4",
+            "codex_jane_secret",
+            "secret-user-thread-scope",
+            "account:",
+          ]) {
+            assert.isFalse(serialized.includes(pii), `Unexpected PII leaked: ${pii}`);
+          }
+          const [obs1, obs2, obs3] = snap.accounts;
+          assert.equal(obs1!.accountLabel, "Codex #1");
+          assert.equal(obs1!.state, "cooling_down");
+          assert.equal(obs1!.cooldownRemainingMs, 5 * 60_000 - 10_000);
+          assert.equal(obs1!.activeCooldowns[0]?.scope, "default");
+          assert.equal(obs2!.state, "ready");
+          assert.equal(obs2!.recentAssignments, 2);
+          assert.equal(obs2!.recentAssignmentSharePct, 50);
+          assert.equal(obs3!.recentAssignments, 2);
+
+          // 3. Stale probe (checkedAt < failedAtMs) and partial multi-window recovery (5h=10%, 7d=100%) both hold cooldown.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_jane_secret", "alice@private-corp.internal", 0, 0, -0.02),
+            c2,
+            c3,
+          ]);
+          assert.equal(
+            (yield* router.getObservabilitySnapshot(NOW + 20_000)).accounts[0]?.state,
+            "cooling_down",
+          );
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_jane_secret", "alice@private-corp.internal", 10, 100, 0.02),
+            c2,
+            c3,
+          ]);
+          assert.equal(
+            (yield* router.getObservabilitySnapshot(NOW + 25_000)).accounts[0]?.state,
+            "cooling_down",
+          );
+
+          // 4. Repeated 429 escalates to 15m; fresh probe with all windows <100% displays ready without mutating Ref;
+          //    after recovery, a subsequent 429 resets escalation back to 5m with exact deadline.
+          yield* router.recordFailure({
+            instanceId: c1Pii.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW + 30_000,
+          });
+          assert.equal(
+            (yield* router.getObservabilitySnapshot(NOW + 31_000)).accounts[0]?.activeCooldowns[0]
+              ?.consecutiveFailures,
+            2,
+          );
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_jane_secret", "alice@private-corp.internal", 10, 40, 0.03),
+            c2,
+            c3,
+          ]);
+          assert.equal(
+            (yield* router.getObservabilitySnapshot(NOW + 2 * 60_000)).accounts[0]?.state,
+            "ready",
+          );
+          // Read-only snapshot did not mutate cooldownsRef: reverting probe still reflects the unpruned cooldown until getCooldownStatus/recordFailure handles recovery.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_jane_secret", "alice@private-corp.internal", 10, 100, 0.02),
+            c2,
+            c3,
+          ]);
+          assert.equal(
+            (yield* router.getObservabilitySnapshot(NOW + 2 * 60_000 + 1_000)).accounts[0]?.state,
+            "cooling_down",
+          );
+          // Now restore fresh healthy probe and record a new failure: backoff resets to 5m (not 60m).
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_jane_secret", "alice@private-corp.internal", 10, 40, 0.04),
+            c2,
+            c3,
+          ]);
+          const resetFailAt = NOW + 3 * 60_000;
+          yield* router.recordFailure({
+            instanceId: c1Pii.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: resetFailAt,
+          });
+          const resetEntry = (yield* router.getObservabilitySnapshot(resetFailAt + 1_000))
+            .accounts[0]?.activeCooldowns[0];
+          assert.equal(resetEntry?.consecutiveFailures, 1);
+          assert.equal(Date.parse(resetEntry!.until), resetFailAt + 5 * 60_000);
         }).pipe(Effect.provide(layer));
       }),
   );
