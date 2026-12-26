@@ -266,6 +266,8 @@ const VcsStatusLocalShape = {
   // Immediate child Git repositories discovered when the workspace root is a non-Git parent folder.
   subRepos: Schema.optional(Schema.Array(VcsSubRepositorySummary)),
   subReposTruncated: Schema.optional(Schema.Boolean),
+  // True when the remote runner advertises sub_repo support for review_changes and read_git_log.
+  subRepoHistorySupported: Schema.optional(Schema.Boolean),
 };
 
 const VcsStatusRemoteShape = {

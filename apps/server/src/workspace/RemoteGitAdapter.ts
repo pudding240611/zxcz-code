@@ -1568,8 +1568,51 @@ interface ReadOnlyRemoteGitClient {
     readonly commit: string;
     readonly path: string;
     readonly maxResultBytes: number;
+    readonly subRepo?: string | undefined;
   }) => Promise<Record<string, unknown>>;
   readonly redactDisplayText: (text: string) => string;
+}
+
+const LEGACY_SUB_REPO_GIT_TOOLS = new Set(["get_git_status", "read_workspace_changes"]);
+
+function supportsSubRepoGitTool(
+  capabilities: ZxczV1InitCapabilities,
+  rawTools: ReadonlySet<string>,
+  toolName: string,
+): boolean {
+  if (!rawTools.has(toolName)) return false;
+  if (capabilities.subRepoGitTools !== undefined) {
+    return capabilities.subRepoGitTools.has(toolName);
+  }
+  return (
+    capabilities.gitSnapshot && capabilities.multiRepo && LEGACY_SUB_REPO_GIT_TOOLS.has(toolName)
+  );
+}
+
+function assertSubRepoGitToolSupported(
+  capabilities: ZxczV1InitCapabilities,
+  rawTools: ReadonlySet<string>,
+  toolName: string,
+): void {
+  if (supportsSubRepoGitTool(capabilities, rawTools, toolName)) return;
+  if (toolName === "review_changes") {
+    throw makeUserGitError(
+      "Only working-tree diffs are supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'review_changes').",
+    );
+  }
+  if (toolName === "read_git_log") {
+    throw makeUserGitError(
+      "Branch commit history is not supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_log').",
+    );
+  }
+  if (toolName === "read_git_blob") {
+    throw makeUserGitError(
+      "Full-file context expansion is not supported for modified or historical files in remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_blob').",
+    );
+  }
+  throw makeUserGitError(
+    `Remote runner does not support multi-repository sub_repo targeting for '${toolName}'.`,
+  );
 }
 
 const READONLY_SESSION_POOL_MAX = 16;
@@ -1969,11 +2012,13 @@ function makeReadOnlyGitClient(
     readonly commit: string;
     readonly path: string;
     readonly maxResultBytes: number;
+    readonly subRepo?: string | undefined;
   }) => {
     return callTool("read_git_blob", {
       commit: args.commit,
       path: args.path,
       max_result_bytes: args.maxResultBytes,
+      ...(args.subRepo !== undefined ? { sub_repo: args.subRepo } : {}),
     });
   };
 
@@ -2409,15 +2454,7 @@ export const readRemoteBranchStatusIfRemote = Effect.fn("RemoteGitAdapter.readBr
           cacheKey,
           fn: async (client) => {
             if (ctx.subRepo !== undefined) {
-              if (
-                !client.capabilities.gitSnapshot ||
-                !client.capabilities.multiRepo ||
-                !client.rawTools.has("get_git_status")
-              ) {
-                throw makeUserGitError(
-                  "Remote runner does not support multi-repository sub_repo targeting.",
-                );
-              }
+              assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "get_git_status");
               const output = await client.callTool("get_git_status", { sub_repo: ctx.subRepo });
               const parsed = parseGitSnapshotRecord(output);
               return { refName: parsed.refName, isRepo: parsed.isRepo } satisfies VcsBranchStatus;
@@ -2486,6 +2523,11 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
           fn: async (client) => {
             const toStatusResult = (parsed: ReturnType<typeof parseReadWorkspaceChangesRecord>) => {
               if (parsed.nonGitProject) {
+                const subRepoHistorySupported =
+                  ctx.subRepo === undefined &&
+                  parsed.subRepos.length > 0 &&
+                  supportsSubRepoGitTool(client.capabilities, client.rawTools, "review_changes") &&
+                  supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_log");
                 return {
                   isRepo: false,
                   hasPrimaryRemote: false,
@@ -2499,6 +2541,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   ...(ctx.subRepo === undefined && parsed.subReposTruncated
                     ? { subReposTruncated: true }
                     : {}),
+                  ...(subRepoHistorySupported ? { subRepoHistorySupported: true } : {}),
                 } satisfies VcsStatusLocalResult;
               }
               return {
@@ -2521,15 +2564,11 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
             };
 
             if (ctx.subRepo !== undefined) {
-              if (
-                !client.capabilities.gitSnapshot ||
-                !client.capabilities.multiRepo ||
-                !client.rawTools.has("read_workspace_changes")
-              ) {
-                throw makeUserGitError(
-                  "Remote runner does not support multi-repository sub_repo targeting.",
-                );
-              }
+              assertSubRepoGitToolSupported(
+                client.capabilities,
+                client.rawTools,
+                "read_workspace_changes",
+              );
               const wcOutput = await client.callTool("read_workspace_changes", {
                 sub_repo: ctx.subRepo,
               });
@@ -2623,7 +2662,8 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
 const MAX_BRANCH_LOG_COMMITS = 100;
 
 async function scanRemoteGitLogForBase(input: {
-  readonly client: Pick<ReadOnlyRemoteGitClient, "callTool">;
+  readonly client: Pick<ReadOnlyRemoteGitClient, "callTool" | "capabilities" | "rawTools">;
+  readonly subRepo?: string | undefined;
   readonly explicitBaseRef?: string | undefined;
   readonly initialBaseCommit?: string | null | undefined;
   readonly initialHeadCommit?: string | null | undefined;
@@ -2662,10 +2702,18 @@ async function scanRemoteGitLogForBase(input: {
     if (page === 0 && input.preloadedFirstPage !== undefined) {
       log = input.preloadedFirstPage;
     } else {
+      if (input.subRepo !== undefined) {
+        assertSubRepoGitToolSupported(
+          input.client.capabilities,
+          input.client.rawTools,
+          "read_git_log",
+        );
+      }
       let logOutput: Record<string, unknown>;
       try {
         logOutput = await input.client.callTool("read_git_log", {
           limit: MAX_BRANCH_LOG_COMMITS,
+          ...(input.subRepo !== undefined ? { sub_repo: input.subRepo } : {}),
           ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
           ...(headCommit ? { head_commit: headCommit } : {}),
           ...(input.firstParent ? { first_parent: true } : {}),
@@ -2798,14 +2846,6 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
       { allowSubRepo: true },
     );
     if (!ctx) return null;
-    if (ctx.subRepo !== undefined) {
-      return yield* makeGitCommandError(
-        "RemoteGitAdapter.getBranchCommits",
-        "remote read_git_log",
-        input.cwd,
-        "Branch commit history is not supported for remote sub-repositories.",
-      );
-    }
 
     const cacheKey = makeBranchCommitsCacheKey(ctx.binding, ctx.token, ctx.subRepo, input);
     return yield* Effect.tryPromise({
@@ -2817,15 +2857,33 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
           cacheKey,
           isCacheable: (result) => !result.truncated,
           fn: async (client) => {
+            const subRepo = ctx.subRepo;
+            if (subRepo !== undefined) {
+              assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_git_log");
+            }
+            const subRepoArg = subRepo !== undefined ? { sub_repo: subRepo } : {};
+            const canUseWorkspaceChanges =
+              subRepo === undefined
+                ? client.rawTools.has("read_workspace_changes")
+                : supportsSubRepoGitTool(
+                    client.capabilities,
+                    client.rawTools,
+                    "read_workspace_changes",
+                  );
+            const canUseReviewChanges =
+              subRepo === undefined
+                ? client.rawTools.has("review_changes")
+                : supportsSubRepoGitTool(client.capabilities, client.rawTools, "review_changes");
             let initialBranchLabel: string | null = null;
             let initialHeadCommit: string | null = null;
             let preloadedFirstPage: ParsedLogOutput | undefined;
             if (input.baseRef === undefined) {
-              if (client.rawTools.has("read_workspace_changes")) {
+              if (canUseWorkspaceChanges) {
                 let logEvictableErr: unknown;
                 let logOtherErr: unknown;
                 const logPromise = client
                   .callTool("read_git_log", {
+                    ...subRepoArg,
                     limit: MAX_BRANCH_LOG_COMMITS,
                     first_parent: true,
                   })
@@ -2840,7 +2898,7 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                   });
                 let wcTransportErr: unknown;
                 const wcPromise = client
-                  .callTool("read_workspace_changes", {})
+                  .callTool("read_workspace_changes", { ...subRepoArg })
                   .then((out) => parseReadWorkspaceChangesRecord(out))
                   .catch((err: unknown) => {
                     if (!(err instanceof Error && userDetailByError.has(err))) {
@@ -2865,9 +2923,10 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                   ) {
                     preloadedFirstPage = page0;
                   }
-                } else if (client.rawTools.has("review_changes")) {
+                } else if (canUseReviewChanges) {
                   try {
                     const wsOutput = await client.callTool("review_changes", {
+                      ...subRepoArg,
                       scope: { kind: "workspace" },
                       paths: [STAT_SENTINEL_PATH],
                     });
@@ -2882,9 +2941,10 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
                     // Fall back to read_git_log ref inspection when workspace status tools return a tool error.
                   }
                 }
-              } else if (client.rawTools.has("review_changes")) {
+              } else if (canUseReviewChanges) {
                 try {
                   const wsOutput = await client.callTool("review_changes", {
+                    ...subRepoArg,
                     scope: { kind: "workspace" },
                     paths: [STAT_SENTINEL_PATH],
                   });
@@ -2902,6 +2962,7 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
             }
             const scan = await scanRemoteGitLogForBase({
               client,
+              ...(subRepo !== undefined ? { subRepo } : {}),
               ...(input.baseRef !== undefined ? { explicitBaseRef: input.baseRef } : {}),
               initialBranchLabel,
               initialHeadCommit,
@@ -3005,124 +3066,71 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     const deferPatches = input.metadataOnly === true && input.file === undefined;
     const ignoreWhitespace = input.ignoreWhitespace === true;
 
-    if (ctx.subRepo !== undefined) {
-      const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
-      if (
-        input.commitSha !== undefined ||
-        requestedSourceKind === "branch-range" ||
-        requestedSourceKind === "commit" ||
-        (requestedSourceKind === undefined &&
-          (input.baseRef !== undefined || input.mergeBase !== undefined))
-      ) {
-        return yield* makeGitCommandError(
-          "RemoteGitAdapter.getDiffPreview",
-          "remote read_workspace_changes",
-          input.cwd,
-          "Only working-tree diffs are supported for remote sub-repositories.",
-        );
-      }
-      const subRepo = ctx.subRepo;
-      const subRepoCacheKey = makeDiffPreviewCacheKey(
-        ctx.binding,
-        ctx.token,
-        subRepo,
-        input,
-        options?.commitParentPolicy,
-      );
-      const subRepoResult = yield* Effect.tryPromise({
-        try: (signal) =>
-          runWithOptionalRemoteReadCache<{ readonly sources: ReviewDiffPreviewSource[] }>({
-            ctx,
-            options,
-            signal,
-            cacheKey: subRepoCacheKey,
-            fn: async (client) => {
-              if (
-                !client.capabilities.gitSnapshot ||
-                !client.capabilities.multiRepo ||
-                !client.rawTools.has("read_workspace_changes")
-              ) {
-                throw makeUserGitError(
-                  "Remote runner does not support multi-repository sub_repo targeting.",
-                );
-              }
-              const wcOutput = await client.callTool("read_workspace_changes", {
-                sub_repo: subRepo,
-                include_diff: !deferPatches,
-                max_hunks: 100,
-                max_hunk_lines: 240,
-              });
-              const parsed = parseReadWorkspaceChangesRecord(wcOutput);
-              if (parsed.nonGitProject) {
-                return { sources: [] };
-              }
-              const allowedPaths = pathsFilter ? new Set(pathsFilter) : undefined;
-              const matchesPaths = (path: string, oldPath: string | null) =>
-                allowedPaths === undefined ||
-                allowedPaths.has(path) ||
-                (oldPath !== null && allowedPaths.has(oldPath));
-              const rawStats: ReviewDiffFileStat[] = parsed.fileStats
-                .filter(
-                  (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
-                )
-                .map((file) => ({
-                  path: file.path,
-                  previousPath:
-                    file.oldPath && file.oldPath !== file.path && isSafeRelativePath(file.oldPath)
-                      ? file.oldPath
-                      : null,
-                  changeType: mapReviewChangeType(file),
-                  additions: file.additions,
-                  deletions: file.deletions,
-                }));
-              const rawDiffFiles = parsed.diffFiles.filter(
-                (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
-              );
-              const anyTruncated = parsed.filesTruncated || (!deferPatches && parsed.diffTruncated);
-              const wsAdjusted =
-                ignoreWhitespace && !deferPatches
-                  ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
-                  : { fileStats: rawStats, diffFiles: rawDiffFiles };
-              const redactedDiffFiles = deferPatches
-                ? []
-                : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text));
-              const synth = deferPatches
-                ? { diff: "", truncated: false }
-                : synthesizeUnifiedDiff(redactedDiffFiles);
-              const diffHash = hashReviewSource(synth.diff, wsAdjusted.fileStats);
-              return {
-                sources: [
-                  {
-                    id: "working-tree",
-                    kind: "working-tree" as const,
-                    title: "Working Tree",
-                    baseRef: "HEAD",
-                    headRef: null,
-                    diff: synth.diff,
-                    files: wsAdjusted.fileStats,
-                    diffHash,
-                    truncated: anyTruncated || (!deferPatches && synth.truncated),
-                    ...(deferPatches ? { patchesDeferred: true } : {}),
-                  } satisfies ReviewDiffPreviewSource,
-                ],
-              };
-            },
-          }),
-        catch: (cause) =>
-          makeGitCommandError(
-            "RemoteGitAdapter.getDiffPreview",
-            "remote read_workspace_changes",
-            input.cwd,
-            resolveGitErrorDetail(cause, "Failed to read remote sub-repository diff preview."),
-            cause,
-          ),
+    const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
+    const readSubRepoWorkingTreeSnapshot = async (
+      client: ReadOnlyRemoteGitClient,
+      subRepo: string,
+    ): Promise<{ readonly sources: ReviewDiffPreviewSource[] }> => {
+      assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_workspace_changes");
+      const wcOutput = await client.callTool("read_workspace_changes", {
+        sub_repo: subRepo,
+        include_diff: !deferPatches,
+        max_hunks: 100,
+        max_hunk_lines: 240,
       });
+      const parsed = parseReadWorkspaceChangesRecord(wcOutput);
+      if (parsed.nonGitProject) {
+        return { sources: [] };
+      }
+      const allowedPaths = pathsFilter ? new Set(pathsFilter) : undefined;
+      const matchesPaths = (path: string, oldPath: string | null) =>
+        allowedPaths === undefined ||
+        allowedPaths.has(path) ||
+        (oldPath !== null && allowedPaths.has(oldPath));
+      const rawStats: ReviewDiffFileStat[] = parsed.fileStats
+        .filter((file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath))
+        .map((file) => ({
+          path: file.path,
+          previousPath:
+            file.oldPath && file.oldPath !== file.path && isSafeRelativePath(file.oldPath)
+              ? file.oldPath
+              : null,
+          changeType: mapReviewChangeType(file),
+          additions: file.additions,
+          deletions: file.deletions,
+        }));
+      const rawDiffFiles = parsed.diffFiles.filter(
+        (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
+      );
+      const anyTruncated = parsed.filesTruncated || (!deferPatches && parsed.diffTruncated);
+      const wsAdjusted =
+        ignoreWhitespace && !deferPatches
+          ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
+          : { fileStats: rawStats, diffFiles: rawDiffFiles };
+      const redactedDiffFiles = deferPatches
+        ? []
+        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text));
+      const synth = deferPatches
+        ? { diff: "", truncated: false }
+        : synthesizeUnifiedDiff(redactedDiffFiles);
+      const diffHash = hashReviewSource(synth.diff, wsAdjusted.fileStats);
       return {
-        cwd: input.cwd,
-        generatedAt: yield* DateTime.now,
-        sources: subRepoResult.sources,
+        sources: [
+          {
+            id: "working-tree",
+            kind: "working-tree" as const,
+            title: "Working Tree",
+            baseRef: "HEAD",
+            headRef: null,
+            diff: synth.diff,
+            files: wsAdjusted.fileStats,
+            diffHash,
+            truncated: anyTruncated || (!deferPatches && synth.truncated),
+            ...(deferPatches ? { patchesDeferred: true } : {}),
+          } satisfies ReviewDiffPreviewSource,
+        ],
       };
-    }
+    };
 
     const readScopeWithPagination = async (
       client: ReadOnlyRemoteGitClient,
@@ -3130,6 +3138,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       overridePathsFilter?: ReadonlyArray<string>,
       forcePatches = false,
     ) => {
+      if (ctx.subRepo !== undefined) {
+        assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "review_changes");
+      }
       const effectiveFilter = overridePathsFilter ?? pathsFilter;
       const effectiveDeferPatches = forcePatches || ignoreWhitespace ? false : deferPatches;
       const allDiffFiles = new Map<
@@ -3151,6 +3162,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               : undefined;
         const output = await client.callTool("review_changes", {
           scope,
+          ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
           ...(pagePaths !== undefined ? { paths: pagePaths } : {}),
           ...(continuation !== null ? { continuation } : {}),
         });
@@ -3311,11 +3323,23 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             signal,
             cacheKey,
             fn: async (client) => {
+              if (ctx.subRepo !== undefined) {
+                assertSubRepoGitToolSupported(
+                  client.capabilities,
+                  client.rawTools,
+                  "review_changes",
+                );
+              }
+              const canReadCommitLog =
+                ctx.subRepo === undefined
+                  ? client.rawTools.has("read_git_log")
+                  : supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_log");
               let logTransportErr: unknown;
-              const logPromise = client.rawTools.has("read_git_log")
+              const logPromise = canReadCommitLog
                 ? client
                     .callTool("read_git_log", {
                       limit: 1,
+                      ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
                       ...(normalizedCommit === "HEAD" ? {} : { head_commit: normalizedCommit }),
                     })
                     .then((out) => parseReadGitLogRecord(out))
@@ -3405,14 +3429,56 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           cacheKey: diffCacheKey,
           isCacheable: (result) => !result.incomplete,
           fn: async (client) => {
-            const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
+            if (ctx.subRepo !== undefined) {
+              const subRepo = ctx.subRepo;
+              const canReviewSubRepo = supportsSubRepoGitTool(
+                client.capabilities,
+                client.rawTools,
+                "review_changes",
+              );
+              if (requestedSourceKind === "working-tree") {
+                if (
+                  supportsSubRepoGitTool(
+                    client.capabilities,
+                    client.rawTools,
+                    "read_workspace_changes",
+                  )
+                ) {
+                  const snapshot = await readSubRepoWorkingTreeSnapshot(client, subRepo);
+                  return { sources: snapshot.sources, incomplete: false };
+                }
+                if (!canReviewSubRepo) {
+                  assertSubRepoGitToolSupported(
+                    client.capabilities,
+                    client.rawTools,
+                    "read_workspace_changes",
+                  );
+                }
+              } else if (!canReviewSubRepo) {
+                if (
+                  requestedSourceKind === "branch-range" ||
+                  input.baseRef !== undefined ||
+                  input.mergeBase !== undefined
+                ) {
+                  assertSubRepoGitToolSupported(
+                    client.capabilities,
+                    client.rawTools,
+                    "review_changes",
+                  );
+                }
+                const snapshot = await readSubRepoWorkingTreeSnapshot(client, subRepo);
+                return { sources: snapshot.sources, incomplete: false };
+              }
+            }
             const explicitBaseIsHex =
               (input.mergeBase !== undefined && HEX_COMMIT_PATTERN.test(input.mergeBase)) ||
               (input.baseRef !== undefined && HEX_COMMIT_PATTERN.test(input.baseRef));
+            const canUseGitLog =
+              ctx.subRepo === undefined
+                ? client.rawTools.has("read_git_log")
+                : supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_log");
             const shouldPrefetchGitLog =
-              requestedSourceKind !== "working-tree" &&
-              !explicitBaseIsHex &&
-              client.rawTools.has("read_git_log");
+              requestedSourceKind !== "working-tree" && !explicitBaseIsHex && canUseGitLog;
 
             let workspaceResult: Awaited<ReturnType<typeof readScopeWithPagination>>;
             let prefetchedLogPage: ParsedLogOutput | undefined;
@@ -3423,6 +3489,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 .callTool("read_git_log", {
                   limit: MAX_BRANCH_LOG_COMMITS,
                   first_parent: true,
+                  ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
                 })
                 .then((out) => ({
                   value: parseReadGitLogRecord(out) as ParsedLogOutput | undefined,
@@ -3505,6 +3572,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     : undefined;
                 const scan = await scanRemoteGitLogForBase({
                   client,
+                  ...(ctx.subRepo !== undefined ? { subRepo: ctx.subRepo } : {}),
                   ...(explicitBaseRef !== undefined ? { explicitBaseRef } : {}),
                   initialBaseCommit: baseCommit,
                   initialHeadCommit: headCommit,
@@ -4032,70 +4100,6 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
       );
     }
 
-    if (ctx.subRepo !== undefined) {
-      if (input.sourceKind !== "working-tree" || input.changeType !== "new") {
-        return yield* makeGitCommandError(
-          "RemoteGitAdapter.getDiffFileContents",
-          "remote read_files",
-          input.cwd,
-          "Full-file context expansion is not supported for modified or historical files in remote sub-repositories.",
-        );
-      }
-      const targetPath = `${ctx.subRepo}/${input.newPath}`;
-      if (!isSafeRelativePath(targetPath)) {
-        return yield* makeGitCommandError(
-          "RemoteGitAdapter.getDiffFileContents",
-          "remote read_files",
-          input.cwd,
-          "Diff file paths must be workspace-relative.",
-        );
-      }
-      return yield* Effect.tryPromise({
-        try: (signal) =>
-          withReadOnlyMcpClient(
-            ctx,
-            options?.transport,
-            signal,
-            async (client) => {
-              if (!client.capabilities.gitSnapshot || !client.capabilities.multiRepo) {
-                throw makeUserGitError(
-                  "Remote runner does not support multi-repository sub_repo targeting.",
-                );
-              }
-              const filesOutput = await client.readFiles({
-                items: [{ path: targetPath }],
-                with_line_numbers: false,
-              });
-              const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
-              const first = items ? asJsonRecord(items[0]) : undefined;
-              const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
-              if (!itemOut || typeof itemOut.text !== "string") {
-                throw new Error("Remote file response missing text.");
-              }
-              if (
-                itemOut.has_more === true ||
-                Buffer.byteLength(itemOut.text, "utf8") > MAX_EXPAND_FILE_BYTES
-              ) {
-                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
-              }
-              return {
-                oldContents: "",
-                newContents: client.redactDisplayText(itemOut.text),
-              } satisfies ReviewDiffFileContentsResult;
-            },
-            options?.enableSessionPool,
-          ),
-        catch: (cause) =>
-          makeGitCommandError(
-            "RemoteGitAdapter.getDiffFileContents",
-            "remote read_files",
-            input.cwd,
-            resolveGitErrorDetail(cause, "Failed to read remote sub-repository file contents."),
-            cause,
-          ),
-      });
-    }
-
     return yield* Effect.tryPromise({
       try: (signal) =>
         withReadOnlyMcpClient(
@@ -4103,11 +4107,26 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
           options?.transport,
           signal,
           async (client) => {
+            const subRepo = ctx.subRepo;
+            if (
+              subRepo !== undefined &&
+              (input.sourceKind === "commit" || input.changeType !== "new")
+            ) {
+              assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_git_blob");
+            }
             const readBlobChecked = async (commit: string, filePath: string): Promise<string> => {
+              if (subRepo !== undefined) {
+                assertSubRepoGitToolSupported(
+                  client.capabilities,
+                  client.rawTools,
+                  "read_git_blob",
+                );
+              }
               const blobOutput = await client.readGitBlob({
                 commit,
                 path: filePath,
                 maxResultBytes: MAX_EXPAND_FILE_BYTES,
+                ...(subRepo !== undefined ? { subRepo } : {}),
               });
               if (blobOutput.truncated === true) {
                 throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
@@ -4119,8 +4138,29 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
             };
 
             const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
+              const targetPath = subRepo !== undefined ? `${subRepo}/${filePath}` : filePath;
+              if (subRepo !== undefined) {
+                if (!isSafeRelativePath(targetPath)) {
+                  throw makeUserGitError("Diff file paths must be workspace-relative.");
+                }
+                if (
+                  !supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_blob") &&
+                  !supportsSubRepoGitTool(
+                    client.capabilities,
+                    client.rawTools,
+                    "read_workspace_changes",
+                  ) &&
+                  !supportsSubRepoGitTool(client.capabilities, client.rawTools, "review_changes")
+                ) {
+                  assertSubRepoGitToolSupported(
+                    client.capabilities,
+                    client.rawTools,
+                    "read_git_blob",
+                  );
+                }
+              }
               const filesOutput = await client.readFiles({
-                items: [{ path: filePath }],
+                items: [{ path: targetPath }],
                 with_line_numbers: false,
               });
               const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
@@ -4182,6 +4222,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                 if (!oldRevision) {
                   const scan = await scanRemoteGitLogForBase({
                     client,
+                    ...(subRepo !== undefined ? { subRepo } : {}),
                     ...(input.baseRef ? { explicitBaseRef: input.baseRef } : {}),
                     firstParent: true,
                   });
