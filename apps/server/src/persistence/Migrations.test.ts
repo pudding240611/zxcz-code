@@ -221,6 +221,7 @@ describe("runMigrations", () => {
         [131, "EnvironmentProfileMemoryScope"],
         [132, "EffectOutboxLeaseExpiryIndex"],
         [133, "DeletedThreadIndex"],
+        [134, "ProjectionBackgroundQueryIndexes"],
       ]);
       const outboxIndexes = yield* sql<{ readonly name: string }>`
         SELECT name FROM sqlite_master
@@ -253,7 +254,26 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [133, "DeletedThreadIndex"]);
+      assert.deepEqual((yield* history).at(-1), [134, "ProjectionBackgroundQueryIndexes"]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("adds background query indexes with malformed thread payloads already stored", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 133 });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          created_at, updated_at, payload_json
+        ) VALUES ('thread-malformed', 'project-fixture', 'Malformed payload', 'codex',
+          'full-access', 'default', '2026-10-05T12:00:00.000Z', '2026-10-05T12:00:00.000Z',
+          '{broken')
+      `;
+      assert.deepEqual(yield* runMigrations(), [[134, "ProjectionBackgroundQueryIndexes"]]);
+      assert.deepEqual(yield* sql`SELECT payload_json FROM orchestration_v2_projection_threads`, [
+        { payload_json: "{broken" },
+      ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
