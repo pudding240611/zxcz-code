@@ -557,6 +557,38 @@ function killClaudeDescendant(row: ClaudeProcessRow) {
   } catch {}
 }
 
+// Rootless containers share helpers (conmon, pasta, aardvark-dns) that outlive the command that
+// started them. Each leads its own group in a user namespace mapping subordinate ids. A job left
+// in a shell's group fails this, as does a sandbox, which maps one id. RootlessKit's variable
+// marks what serves a daemon (dockerd) this CLI started, which is stopped with it.
+export function killClaudeDescendantsUnlessContainerHelper(input: {
+  readonly rows: ReadonlyArray<ClaudeProcessRow>;
+  readonly platform: NodeJS.Platform;
+  readonly readProc: (file: string) => Effect.Effect<string>;
+  readonly kill: (row: ClaudeProcessRow) => void;
+}) {
+  const readProc = (file: string) =>
+    input.platform === "linux" && input.rows.length > 0 ? input.readProc(file) : Effect.succeed("");
+  return Effect.flatMap(readProc("self/uid_map"), (own) =>
+    Effect.forEach(
+      input.rows,
+      (row) =>
+        Effect.map(
+          Effect.all([readProc(`${row.pgid}/uid_map`), readProc(`${row.pid}/environ`)]),
+          ([map, environ]) => {
+            if (
+              map === own ||
+              map.trim().split("\n").length < 2 ||
+              environ.split("\0").some((entry) => entry.startsWith("ROOTLESSKIT_STATE_DIR="))
+            )
+              input.kill(row);
+          },
+        ),
+      { concurrency: 16, discard: true },
+    ),
+  );
+}
+
 function indexClaudeProcessTable(rows: ReadonlyArray<ClaudeProcessRow>) {
   return {
     byPid: new Map(rows.map((row) => [row.pid, row] as const)),
@@ -1868,34 +1900,14 @@ export const layerQueryRunner: Layer.Layer<
           Effect.orElseSucceed(() => []),
         );
     };
-    // Rootless containers share helpers (conmon, pasta, aardvark-dns) that outlive the command that
-    // started them. Each leads its own group in a user namespace mapping subordinate ids. A job left
-    // in a shell's group fails this, as does a sandbox, which maps one id. RootlessKit's variable
-    // marks what serves a daemon (dockerd) this CLI started, which is stopped with it.
-    const killUnlessContainerHelper = (rows: ReadonlyArray<ClaudeProcessRow>) => {
-      const readProc = (file: string) =>
-        platform === "linux" && rows.length > 0
-          ? fileSystem.readFileString(`/proc/${file}`).pipe(Effect.orElseSucceed(() => ""))
-          : Effect.succeed("");
-      return Effect.flatMap(readProc("self/uid_map"), (own) =>
-        Effect.forEach(
-          rows,
-          (row) =>
-            Effect.map(
-              Effect.all([readProc(`${row.pgid}/uid_map`), readProc(`${row.pid}/environ`)]),
-              ([map, environ]) => {
-                if (
-                  map === own ||
-                  map.trim().split("\n").length < 2 ||
-                  environ.split("\0").some((entry) => entry.startsWith("ROOTLESSKIT_STATE_DIR="))
-                )
-                  killClaudeDescendant(row);
-              },
-            ),
-          { concurrency: 16, discard: true },
-        ),
-      );
-    };
+    const killUnlessContainerHelper = (rows: ReadonlyArray<ClaudeProcessRow>) =>
+      killClaudeDescendantsUnlessContainerHelper({
+        rows,
+        platform,
+        readProc: (file) =>
+          fileSystem.readFileString(`/proc/${file}`).pipe(Effect.orElseSucceed(() => "")),
+        kill: killClaudeDescendant,
+      });
     const trackDescendants = (cliPid: number, marker: string) => {
       const tracker = descendantPoll.track(cliPid);
       const work = () => {
@@ -5911,6 +5923,7 @@ function providerFailureFromResult(
   receivedAt: DateTime.Utc,
   failureHint?: string,
   usageLimited = false,
+  creditsRequiredOverride = false,
 ): OrchestrationV2ProviderFailure | null {
   const gatewayResetAt =
     failureHint === undefined &&
@@ -5934,7 +5947,7 @@ function providerFailureFromResult(
       resetAt: gatewayResetAt,
     });
   }
-  const creditsRequired = isClaudeCreditsRequiredResult(message);
+  const creditsRequired = creditsRequiredOverride || isClaudeCreditsRequiredResult(message);
   const failureClass =
     !creditsRequired &&
     ((message.subtype === "success" && message.api_error_status === 429) || usageLimited)
@@ -6261,6 +6274,7 @@ interface ActiveClaudeTurnContext {
     readonly type: string | null;
     readonly resetAt: string | null;
   } | null;
+  nonResettingRateLimitSeen: boolean;
   // Set while this turn's latest compaction status reports a failure, with
   // Claude's error text when it sent one.
   compactionFailure: { readonly message: string | undefined } | null;
@@ -12544,10 +12558,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               rateLimitInfo.overageStatus === "allowed_warning" ||
               rateLimitInfo.isUsingOverage === true ||
               rateLimitInfo.overageInUse === true;
-            const blocked =
+            const nonResetting =
               rateLimitInfo.status === "rejected" &&
               !overageAllowed &&
-              !isClaudeNonResettingRateLimit(rateLimitInfo);
+              isClaudeNonResettingRateLimit(rateLimitInfo);
+            if (nonResetting) {
+              context.nonResettingRateLimitSeen = true;
+            }
+            const blocked = rateLimitInfo.status === "rejected" && !overageAllowed && !nonResetting;
             const limitType = rateLimitInfo.rateLimitType ?? "unknown";
             if (blocked) {
               context.rejectedRateLimitTypes.add(limitType);
@@ -13048,8 +13066,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   info.overageStatus === "allowed_warning" ||
                   info.isUsingOverage === true ||
                   info.overageInUse === true;
-                if (isClaudeNonResettingRateLimit(info)) context.latestAssistantRateLimit = null;
-                else if (!overageAllowed) {
+                if (isClaudeNonResettingRateLimit(info)) {
+                  context.nonResettingRateLimitSeen = true;
+                  context.latestAssistantRateLimit = null;
+                } else if (!overageAllowed) {
                   context.latestAssistantRateLimit = {
                     type: typeof info.rateLimitType === "string" ? info.rateLimitType : "unknown",
                     resetAt: claudeUsageLimitResetAt(info.resetsAt),
@@ -14140,12 +14160,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (!isClaudeProviderContinuationTurn(context.input)) {
               yield* markAbsorbedWake(liveQuery.nativeThreadId);
             }
-            const creditsRequired = isClaudeCreditsRequiredResult(message);
+            const hasRealRateLimit =
+              context.rejectedRateLimitTypes.size > 0 || context.latestAssistantRateLimit !== null;
+            const creditsRequired =
+              isClaudeCreditsRequiredResult(message) ||
+              (context.nonResettingRateLimitSeen && !hasRealRateLimit);
             const usageLimited =
               !creditsRequired &&
               context.authenticationFailureMessage === undefined &&
-              (context.rejectedRateLimitTypes.size > 0 ||
-                context.latestAssistantRateLimit !== null) &&
+              hasRealRateLimit &&
               (message.subtype !== "success" ||
                 message.api_error_status == null ||
                 message.api_error_status === 429) &&
@@ -14198,6 +14221,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     bufferedResultArrivals.get(message) ?? completedAt,
                     failureHint,
                     usageLimited,
+                    creditsRequired,
                   );
             const resultResetAt =
               resultFailure?.class === "usage_limit" ? resultFailure.resetAt : null;
@@ -16165,6 +16189,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               rejectedRateLimitTypes: new Set(),
               rateLimitResetTimes: new Map(),
               latestAssistantRateLimit: null,
+              nonResettingRateLimitSeen: false,
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],

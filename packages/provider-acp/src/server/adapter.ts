@@ -2916,26 +2916,42 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         } | null>(null);
         const activeSessionSetup =
           yield* Ref.make<AcpSessionRuntime.AcpSessionRuntimeStartResult | null>(null);
-        const recordSessionModel = (model: string) =>
-          Ref.update(activeSessionSetup, (setup) => {
-            const models = setup?.sessionSetupResult.models;
-            if (setup === null || models == null || models.currentModelId === model) {
-              return setup;
+        const lastKnownSessionModel = yield* Ref.make<{
+          readonly sessionId: string;
+          readonly model: string;
+        } | null>(null);
+        const recordSessionModel = Effect.fn("AcpAdapterV2.recordSessionModel")(function* (
+          model: string,
+          sessionId?: string,
+        ) {
+          const setup = yield* Ref.get(activeSessionSetup);
+          const effectiveSessionId = sessionId ?? setup?.sessionId;
+          if (effectiveSessionId !== undefined) {
+            yield* Ref.set(lastKnownSessionModel, { sessionId: effectiveSessionId, model });
+          }
+          yield* Ref.update(activeSessionSetup, (current) => {
+            const models = current?.sessionSetupResult.models;
+            if (current === null || models == null || models.currentModelId === model) {
+              return current;
             }
             return {
-              ...setup,
+              ...current,
               sessionSetupResult: {
-                ...setup.sessionSetupResult,
+                ...current.sessionSetupResult,
                 models: { ...models, currentModelId: model },
               },
             };
           });
+        });
         // An agent can withdraw its model picker; the session model must outlive it.
         const recordPickerModel = (
           configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+          sessionId?: string,
         ) => {
           const picker = findModelConfigOption(configOptions);
-          return picker?.type === "select" ? recordSessionModel(picker.currentValue) : Effect.void;
+          return picker?.type === "select"
+            ? recordSessionModel(picker.currentValue, sessionId)
+            : Effect.void;
         };
         const lastPublishedCatalogKey = yield* Ref.make<{
           readonly epoch: number;
@@ -7518,6 +7534,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             return;
           }
+          if (
+            context !== null &&
+            update.sessionUpdate === "tool_call" &&
+            !acpPostSettleContinuationOfferEvidence(notification, flavor)
+          ) {
+            const tracked = yield* Ref.get(interruptedToolCallIds);
+            if (
+              tracked !== null &&
+              tracked.sessionId === notification.sessionId &&
+              tracked.ids.has(update.toolCallId)
+            ) {
+              const ids = new Set(tracked.ids);
+              ids.delete(update.toolCallId);
+              yield* Ref.set(interruptedToolCallIds, { ...tracked, ids });
+            }
+          }
           if (context === null) {
             if (yield* Ref.get(stoppedRunQuarantine)) {
               return;
@@ -8739,7 +8771,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 notification.update.sessionUpdate === "config_option_update" &&
                 notification.sessionId === (yield* Ref.get(activeSessionSetup))?.sessionId
               ) {
-                yield* recordPickerModel(notification.update.configOptions);
+                yield* recordPickerModel(notification.update.configOptions, notification.sessionId);
               }
               if (
                 notification.update.sessionUpdate === "config_option_update" ||
@@ -9808,14 +9840,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             const option = findModelConfigOption(yield* targetRuntime.getConfigOptions);
             const models = sessionSetup?.sessionSetupResult.models;
+            const remembered = yield* Ref.get(lastKnownSessionModel);
+            const rememberedModel =
+              sessionSetup !== null && remembered?.sessionId === sessionSetup.sessionId
+                ? remembered.model
+                : undefined;
             // A picker can omit the model the session is already running.
             const current =
-              option?.type === "select" ? option.currentValue : models?.currentModelId;
+              option?.type === "select"
+                ? option.currentValue
+                : (models?.currentModelId ?? rememberedModel);
             if (current === model) return;
             const available =
               option?.type === "select"
                 ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
-                : models?.availableModels.some((choice) => choice.modelId === model);
+                : models != null
+                  ? models.availableModels.some((choice) => choice.modelId === model)
+                  : rememberedModel !== undefined
+                    ? false
+                    : undefined;
             if (available === false) {
               return yield* new AcpModelSelectionError({
                 model: modelSelection.model,
@@ -9924,9 +9967,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
             configuredSetup = applyModelToSetup(startResult);
             if (commitLiveState) {
-              yield* Ref.update(activeSessionSetup, (setup) =>
-                setup === null ? setup : applyModelToSetup(setup),
-              );
+              yield* recordSessionModel(applied, startResult.sessionId);
             }
           }
           const configOptions = yield* targetRuntime.getConfigOptions;
@@ -10472,7 +10513,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               !followsAgentWorkState
             ) {
               // Ended tools count too: an agent can report the same end before and after the prompt returns.
-              const ids = new Set<string>();
+              const prior = yield* Ref.get(interruptedToolCallIds);
+              const ids = new Set<string>(
+                prior?.sessionId === context.nativeThreadId ? prior.ids : [],
+              );
               for (const tool of context.tools.values()) {
                 if (extractSubagentUpdate(tool) === undefined) ids.add(tool.toolCallId);
               }
@@ -11546,6 +11590,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(runtimeRestartRequired, false);
           yield* Ref.set(activeSessionId, null);
           yield* Ref.set(activeSessionSetup, null);
+          yield* Ref.set(lastKnownSessionModel, null);
           yield* resetPublishedCatalogKey;
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
@@ -12267,7 +12312,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(stoppedRunQuarantine, false);
-            yield* Ref.set(interruptedToolCallIds, null);
+            yield* Ref.update(interruptedToolCallIds, (tracked) =>
+              tracked?.sessionId === requestedSessionId ? tracked : null,
+            );
             const runningTurn = providerTurnPayload(context, "running", null);
             yield* emitProviderEvent({
               type: "provider_turn.updated",

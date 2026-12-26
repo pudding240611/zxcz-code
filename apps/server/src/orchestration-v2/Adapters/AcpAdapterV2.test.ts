@@ -15915,6 +15915,8 @@ describe("AcpAdapterV2", () => {
         const ended = yield* s.nextTerminal().pipe(Effect.forkScoped);
         yield* TestClock.adjust("1 hour");
         assert.equal(Option.getOrThrow(yield* Fiber.join(ended)).status, "failed");
+        // 1 initial turn + 1 initial prompt + 900 quiet retries + 1 final rejected attempt.
+        assert.equal(promptCalls, 902);
       }).pipe(Effect.provide(layerTest)),
     );
 
@@ -15991,7 +15993,7 @@ describe("AcpAdapterV2", () => {
                     ...result,
                     sessionSetupResult: {
                       ...result.sessionSetupResult,
-                      models: { currentModelId: "current", availableModels: [] },
+                      models: null,
                     },
                   })),
                 ),
@@ -16033,6 +16035,7 @@ describe("AcpAdapterV2", () => {
         Effect.gen(function* () {
           const promptCancelled = yield* Deferred.make<void>();
           const toolsStarted = yield* Deferred.make<void>();
+          let promptCount = 0;
           const offers: Array<unknown> = [];
           const s = yield* openTestSession({
             suffix: "cancelled-tool-wake",
@@ -16050,6 +16053,9 @@ describe("AcpAdapterV2", () => {
                 Effect.gen(function* () {
                   if (promptOptions?.dispatched) {
                     yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  if (++promptCount > 1) {
+                    return { stopReason: "end_turn" as const };
                   }
                   const sid = getSessionId();
                   const emit = getHandler()!;
@@ -16101,7 +16107,11 @@ describe("AcpAdapterV2", () => {
           });
           assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "interrupted");
 
-          // Late completion/failure updates for cancelled tools must not trigger a wake offer.
+          // Start and complete a subsequent turn on the same session before late updates arrive.
+          yield* s.start(2, "steered follow-up");
+          assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+
+          // Late completion/failure updates for turn 1's cancelled tools must still not wake.
           yield* s.emitUpdate({
             sessionUpdate: "tool_call_update",
             toolCallId: "sched-1",

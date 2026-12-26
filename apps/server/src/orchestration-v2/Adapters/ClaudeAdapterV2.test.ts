@@ -12441,6 +12441,22 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       result:
         "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later.",
     },
+    {
+      status: 429,
+      cooldown: "generic 429 after credits_required rate_limit_event is not a limit",
+      seconds: 0,
+      proxy: false,
+      creditsFrame: true,
+      result: "API Error: 429 generic credits rejection",
+    },
+    {
+      status: 429,
+      cooldown: "generic 429 after credits_required assistant frame is not a limit",
+      seconds: 0,
+      proxy: false,
+      assistantCreditsFrame: true,
+      result: "API Error: 429 generic assistant credits rejection",
+    },
   ])("recovers wrapped gateway limits with status $status and cooldown $cooldown", (input) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -12490,10 +12506,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
             ]
           : []),
-        makeAssistantErrorFrame({
-          uuid: "00000000-0000-4000-8000-000000000652",
-          error: input.proxy ? "rate_limit" : "server_error",
-        }),
+        ...("assistantCreditsFrame" in input && input.assistantCreditsFrame
+          ? [
+              claudeSdkFrame({
+                ...makeAssistantErrorFrame({
+                  uuid: "00000000-0000-4000-8000-000000000652",
+                  error: "rate_limit",
+                }),
+                api_error_params: {
+                  rate_limit_info: {
+                    status: "rejected",
+                    rateLimitType: "five_hour",
+                    errorCode: "credits_required",
+                  },
+                },
+              }),
+            ]
+          : [
+              makeAssistantErrorFrame({
+                uuid: "00000000-0000-4000-8000-000000000652",
+                error: input.proxy ? "rate_limit" : "server_error",
+              }),
+            ]),
         {
           ...makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000653",
@@ -30605,6 +30639,49 @@ describe("ClaudeAdapterV2 query message stream", () => {
       // The raw async generator's return() queues behind its pending read and deadlocks scope close.
       yield* Scope.close(scope, Exit.void);
       assert.isTrue(closed);
+    }),
+  );
+
+  it.effect("preserves shared rootless container helpers while killing CLI-owned descendants", () =>
+    Effect.gen(function* () {
+      const ownMap = "         0          0 4294967295\n";
+      const subUidMap = "         0       1000          1\n         1     100000      65536\n";
+      const sandboxMap = "         0       1000          1\n";
+      const rows = [
+        { pid: 101, ppid: 1, pgid: 101, startTimeSeconds: 1 },
+        { pid: 102, ppid: 1, pgid: 102, startTimeSeconds: 1 },
+        { pid: 103, ppid: 1, pgid: 103, startTimeSeconds: 1 },
+        { pid: 104, ppid: 1, pgid: 104, startTimeSeconds: 1 },
+        { pid: 105, ppid: 1, pgid: 105, startTimeSeconds: 1 },
+      ];
+      const proc: Record<string, string> = {
+        "self/uid_map": ownMap,
+        "101/uid_map": subUidMap,
+        "101/environ": "PATH=/usr/bin\0HOME=/home/dev\0",
+        "102/uid_map": subUidMap,
+        "102/environ": "ROOTLESSKIT_STATE_DIR=/run/user/1000/rootlesskit\0",
+        "103/uid_map": sandboxMap,
+        "103/environ": "",
+        "104/uid_map": ownMap,
+        "104/environ": "",
+      };
+      const killedLinux: Array<number> = [];
+      yield* ClaudeAdapterV2.killClaudeDescendantsUnlessContainerHelper({
+        rows,
+        platform: "linux",
+        readProc: (file) => Effect.succeed(proc[file] ?? ""),
+        kill: (row) => killedLinux.push(row.pid),
+      });
+      assert.deepEqual(killedLinux, [102, 103, 104, 105]);
+
+      const killedDarwin: Array<number> = [];
+      yield* ClaudeAdapterV2.killClaudeDescendantsUnlessContainerHelper({
+        rows: [rows[0]!],
+        platform: "darwin",
+        readProc: () => Effect.die("must not read /proc on darwin"),
+        kill: (row) => killedDarwin.push(row.pid),
+      });
+      assert.deepEqual(killedDarwin, [101]);
     }),
   );
 });
