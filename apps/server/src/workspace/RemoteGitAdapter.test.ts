@@ -27,7 +27,9 @@ import {
   readRemoteCapabilitiesIfRemote,
   readRemoteDiffFileContentsIfRemote,
   readRemoteDiffPreviewIfRemote,
+  readRemoteFilePreviewIfRemote,
   readRemoteLocalStatusIfRemote,
+  MAX_REMOTE_FILE_PREVIEW_BYTES,
 } from "./RemoteGitAdapter.ts";
 import { invalidateRemoteGitCacheForProject } from "./RemoteGitCache.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
@@ -132,6 +134,7 @@ type MockToolOutcome = {
 function makeMcpFetch(
   handler: (tool: string, args: Record<string, unknown>) => MockToolOutcome,
   rawTools: ReadonlyArray<string> = DEFAULT_RAW_TOOLS,
+  zxczCapabilities?: Record<string, unknown>,
 ): typeof fetch {
   return async (_url, init) => {
     const req = JSON.parse(String(init?.body ?? "{}")) as {
@@ -152,7 +155,9 @@ function makeMcpFetch(
             protocolVersion: "2025-03-26",
             capabilities: {
               tools: {},
-              experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+              experimental: {
+                zxcz: { surface: "zxcz-v1", current_admission_seq: 1, ...zxczCapabilities },
+              },
             },
           },
         },
@@ -3409,3 +3414,190 @@ it("sanitizeRemoteBranch preserves Unicode whitespace consistent with GitRefName
   );
   expect(asciiSpaceBranch.branch).toBeNull();
 });
+
+effectIt.effect(
+  "proxies remote read-only file previews via read_files with redaction, byte caps, binary/path guards, and sub_repo targeting",
+  () =>
+    Effect.gen(function* () {
+      const okFile = (path: string, text: string, extra?: Record<string, unknown>) => ({
+        output: { items: [{ path, success: true, output: { text, has_more: false, ...extra } }] },
+      });
+      const errFile = (path: string, reason_code: string) => ({
+        output: {
+          items: [
+            {
+              path,
+              success: false,
+              output: { error_kind: "read_file_failed", reason_code, path, state_changed: false },
+            },
+          ],
+        },
+      });
+      const responses: Record<string, MockToolOutcome> = {
+        "missing.json": errFile("missing.json", "not_found"),
+        "dir-path": errFile("dir-path", "not_file"),
+        "escape.txt": errFile("escape.txt", "outside_project"),
+        "nul-blob.txt": okFile("nul-blob.txt", "abc\u0000def"),
+        "base64-blob.txt": {
+          output: {
+            items: [{ path: "base64-blob.txt", success: true, output: { is_binary: true } }],
+          },
+        },
+        "credentials.json": okFile(
+          "credentials.json",
+          '{"password":"plain-secret","nested":{"client_secret":"nested-secret"},"empty":""}',
+        ),
+        "src/app.ts": okFile(
+          "src/app.ts",
+          [
+            "const host = '/Users/alice/dev/repo';",
+            "const auth = 'Bearer supersecrettoken1234567890';",
+            "const gh = 'ghp_1234567890abcdefghij1234567890';",
+            "const ip = '10.42.0.9';",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBALeakedKeyMaterial\n-----END RSA PRIVATE KEY-----",
+          ].join("\n"),
+        ),
+        ".env.local": okFile(
+          ".env.local",
+          '# db\nDATABASE_PASSWORD=super-secret-pass\nFALLBACK_SECRET=${DB_PASS:-inline-secret}\nEMPTY=""\nPLACEHOLDER=${DB_PASS}\n',
+        ),
+        ".netrc": okFile(
+          ".netrc",
+          'machine api.example.com login alice password "my secret pass" account acct-secret\n',
+        ),
+        ".npmrc": okFile(
+          ".npmrc",
+          "//registry.npmjs.org/:_authToken=npm_topsecret999\nregistry=https://registry.npmjs.org/\n",
+        ),
+        ".env.example": okFile(".env.example", "PORT=3000\nPUBLIC_MODE=demo\n"),
+        "certs/private.key": okFile("certs/private.key", "# key\nraw-key-material-line\n"),
+        "utf8-big.txt": okFile(
+          "utf8-big.txt",
+          `${"汉".repeat(18)} Bearer supersecrettoken1234567890 tail`,
+          { total_bytes: 512 },
+        ),
+      };
+      const seenPaths: string[] = [];
+      const transport = makeMcpFetch(
+        (tool, args) => {
+          if (tool !== "read_files") return { output: {} };
+          const reqPath = ((args.items as Array<{ path: string }>)[0] ?? { path: "" }).path;
+          seenPaths.push(reqPath);
+          return responses[reqPath] ?? okFile(reqPath, "ok");
+        },
+        DEFAULT_RAW_TOOLS,
+        { multi_repo: true },
+      );
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const readOk = (
+          relativePath: string,
+          opts?: { cwd?: string; allowMissing?: boolean; maxBytes?: number },
+        ) =>
+          readRemoteFilePreviewIfRemote(
+            {
+              cwd: opts?.cwd ?? fixture.placeholder,
+              relativePath,
+              ...(opts?.allowMissing ? { allowMissing: true } : {}),
+            },
+            { transport, ...(opts?.maxBytes ? { maxBytes: opts.maxBytes } : {}) },
+          );
+        const readFail = (relativePath: string, cwd = fixture.placeholder, custom = transport) =>
+          readRemoteFilePreviewIfRemote({ cwd, relativePath }, { transport: custom }).pipe(
+            Effect.flip,
+          );
+
+        // 1. Native returns null; retired fails closed without falling through.
+        const nativeDir = yield* FileSystem.FileSystem.pipe(
+          Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "zxcz-native-preview-" })),
+        );
+        expect(yield* readOk("README.md", { cwd: nativeDir })).toBeNull();
+        const retiredPlaceholder = `${fixture.placeholder.slice(0, fixture.placeholder.lastIndexOf("/"))}/retired-id`;
+        expect((yield* readFail("README.md", retiredPlaceholder)).failure).toBe("operation_failed");
+
+        // 2. Source file happy path: readOnly=true, host paths/IPs/tokens/PEM keys redacted.
+        const appRes = yield* readOk("./src/app.ts");
+        expect(appRes).toMatchObject({
+          relativePath: "src/app.ts",
+          readOnly: true,
+          exists: true,
+          truncated: false,
+        });
+        for (const leaked of [
+          "/Users/alice",
+          "10.42.0.9",
+          "supersecrettoken",
+          "ghp_1234",
+          "MIIBOg",
+        ]) {
+          expect(appRes!.contents).not.toContain(leaked);
+        }
+        expect(appRes!.contents).toContain("[redacted-secret]");
+
+        // 3. Sensitive config/key files mask values while .env.example remains readable.
+        const envRes = yield* readOk(".env.local");
+        expect(envRes!.contents).toContain("DATABASE_PASSWORD=[redacted-secret]");
+        expect(envRes!.contents).toContain("FALLBACK_SECRET=[redacted-secret]");
+        expect(envRes!.contents).toContain('EMPTY=""');
+        expect(envRes!.contents).toContain("PLACEHOLDER=${DB_PASS}");
+        expect(envRes!.contents).not.toContain("super-secret-pass");
+        expect(envRes!.contents).not.toContain("inline-secret");
+        expect((yield* readOk(".netrc"))!.contents).toBe("[redacted-secret]\n");
+        const npmrcRes = yield* readOk(".npmrc");
+        expect(npmrcRes!.contents).toContain("//registry.npmjs.org/:_authToken=[redacted-secret]");
+        expect(npmrcRes!.contents).not.toContain("npm_topsecret999");
+        const credsRes = yield* readOk("credentials.json");
+        expect(credsRes!.contents).not.toContain("plain-secret");
+        expect(credsRes!.contents).not.toContain("nested-secret");
+        expect(credsRes!.contents).toContain('"[redacted-secret]"');
+        expect((yield* readOk(".env.example"))!.contents).toBe("PORT=3000\nPUBLIC_MODE=demo\n");
+        expect((yield* readOk("certs/private.key"))!.contents).toBe("# key\n[redacted-secret]\n");
+
+        // 4. Strict byte ceiling with valid UTF-8 boundary and boundary-straddling secret scrub.
+        const bigRes = yield* readOk("utf8-big.txt", { maxBytes: 64 });
+        expect(bigRes).toMatchObject({ truncated: true, byteLength: 512, readOnly: true });
+        expect(Buffer.byteLength(bigRes!.contents, "utf8")).toBeLessThanOrEqual(64);
+        expect(bigRes!.contents).not.toContain("\uFFFD");
+        expect(bigRes!.contents).not.toContain("supersecrettoken");
+
+        // 5. Binary extensions rejected before any RPC; NUL & base64 content rejected as binary_file.
+        const rpcCountBeforeBin = seenPaths.length;
+        expect((yield* readFail("assets/logo.png")).failure).toBe("binary_file");
+        expect(seenPaths.length).toBe(rpcCountBeforeBin);
+        for (const binPath of ["nul-blob.txt", "base64-blob.txt"]) {
+          expect((yield* readFail(binPath)).failure).toBe("binary_file");
+        }
+
+        // 6. Traversal, absolute, .git, directory, symlink escape, and allowMissing handling.
+        for (const badPath of [
+          "../etc/passwd",
+          "/etc/passwd",
+          "~/.ssh/id_rsa",
+          ".git/config",
+          "sub/.git/HEAD",
+        ]) {
+          expect((yield* readFail(badPath)).failure).toBe("workspace_path_outside_root");
+        }
+        for (const dirPath of ["src/", "dir-path"]) {
+          expect((yield* readFail(dirPath)).failure).toBe("path_not_file");
+        }
+        expect((yield* readFail("escape.txt")).failure).toBe("resolved_path_outside_root");
+        expect(yield* readOk("missing.json", { allowMissing: true })).toEqual({
+          relativePath: "missing.json",
+          contents: "",
+          byteLength: 0,
+          truncated: false,
+          exists: false,
+          readOnly: true,
+        });
+        expect((yield* readFail("missing.json")).failure).toBe("operation_failed");
+
+        // 7. Sub-repo cwd fails closed until runner read_files enforces sub_repo confinement.
+        expect((yield* readFail("README.md", `${fixture.placeholder}/sub-a`)).failure).toBe(
+          "operation_failed",
+        );
+        expect(MAX_REMOTE_FILE_PREVIEW_BYTES).toBe(256 * 1024);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

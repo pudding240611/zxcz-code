@@ -46,8 +46,9 @@ describe("project RPC errors", () => {
           contents: "",
           byteLength: 0,
           truncated: false,
-        }).relativePath,
-      ).toBe(relativePath);
+          readOnly: true,
+        }),
+      ).toMatchObject({ relativePath, readOnly: true });
       expect(roundTrip(ProjectWriteFileResult, { relativePath }).relativePath).toBe(relativePath);
       for (const FileError of [ProjectReadFileError, ProjectWriteFileError]) {
         const error = new FileError({

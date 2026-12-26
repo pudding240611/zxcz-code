@@ -40,6 +40,7 @@ export type RemoteDiagPhase =
   | "read_branch_commits"
   | "read_diff_preview"
   | "read_file_contents"
+  | "read_file_preview"
   | "stop_job"
   | "observe_jobs"
   | "fence_execution_requests"
@@ -224,6 +225,7 @@ const ALLOWED_PHASES = new Set<RemoteDiagPhase>([
   "read_branch_commits",
   "read_diff_preview",
   "read_file_contents",
+  "read_file_preview",
   "stop_job",
   "observe_jobs",
   "fence_execution_requests",

@@ -89,6 +89,7 @@ import {
   type ProjectMutation,
   ProjectListEntriesError,
   ProjectReadFileError,
+  type ProjectReadFileResult,
   ProjectSearchContentsError,
   ProjectSearchEntriesError,
   ProjectWriteFileError,
@@ -239,6 +240,7 @@ import { expandSymlinkHops, withWorktreeRemoveReservation } from "./workspace/wo
 import { findNearestLocalGitMetadata } from "./vcs/worktreeRemoval.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as RemoteBinding from "./workspace/RemoteBinding.ts";
+import { readRemoteFilePreviewIfRemote } from "./workspace/RemoteGitAdapter.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
@@ -3387,14 +3389,22 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsReadFile]: (input) =>
-          workspaceFileSystem.readFile(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectReadFileError({
-                  ...input,
-                  ...projectFileFailureContext(cause),
-                  cause,
-                }),
+          readRemoteFilePreviewIfRemote(input, {
+            capturedServices: capturedRemoteServicesForGuards,
+          }).pipe(
+            Effect.filterOrElse(
+              (remoteFile): remoteFile is ProjectReadFileResult => remoteFile !== null,
+              () =>
+                workspaceFileSystem.readFile(input).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProjectReadFileError({
+                        ...input,
+                        ...projectFileFailureContext(cause),
+                        cause,
+                      }),
+                  ),
+                ),
             ),
           ),
         [WS_METHODS.projectsWriteFile]: (input) =>
