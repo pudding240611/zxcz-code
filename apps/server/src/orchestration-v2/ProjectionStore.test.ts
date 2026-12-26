@@ -4008,6 +4008,143 @@ it.effect("lists every thread in the shell snapshot past SQLite's bound variable
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("uses sparse indexes for background thread queries", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = DateTime.makeUnsafe("2026-10-05T12:00:00.000Z");
+    const later = DateTime.add(now, { minutes: 1 });
+    const archivedReset = DateTime.add(now, { minutes: 5 });
+    const projectId = ProjectId.make("project:background-query-indexes");
+    const targetThreadId = ThreadId.make("thread:watch-target");
+    const otherTargetThreadId = ThreadId.make("thread:other-watch-target");
+    const thread = (name: string) => ThreadId.make(`thread:background-query-indexes:${name}`);
+    const activeA = thread("active-a");
+    const activeB = thread("active-b");
+    const activeLater = thread("0-active-later");
+    const archived = thread("archived");
+    const deleted = thread("deleted");
+    const empty = thread("empty");
+    const pullRequest = {
+      host: "github.com",
+      repository: "example/repo",
+      number: 7,
+      url: "https://github.com/example/repo/pull/7",
+      source: "agent",
+      linkedAt: DateTime.formatIso(now),
+      snapshot: null,
+      stack: null,
+    } satisfies ThreadPullRequestLink;
+    for (const threadId of [activeLater, activeB, activeA, archived, deleted, empty]) {
+      const resetAt =
+        threadId === archived
+          ? archivedReset
+          : threadId === deleted || threadId === empty
+            ? later
+            : DateTime.add(now, { minutes: 10 });
+      yield* store.apply({
+        id: EventId.make(`event:${threadId}`),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: threadId,
+          projectId,
+          title: threadId,
+          createdBy: "user",
+          creationSource: "web",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: threadId === activeLater ? later : now,
+          archivedAt: threadId === archived ? now : null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: threadId === deleted ? now : null,
+          threadWatches:
+            threadId === empty
+              ? []
+              : [
+                  {
+                    targetThreadId: threadId === activeB ? otherTargetThreadId : targetThreadId,
+                    mode: "once",
+                    createdAt: DateTime.formatIso(now),
+                  },
+                ],
+          pullRequests: threadId === empty ? [] : [pullRequest],
+          limitRecovery: {
+            runId: RunId.make(`run:${threadId}`),
+            requestId: CommandId.make(`recovery:${threadId}`),
+            resetAt: DateTime.formatIso(resetAt),
+            autoResume: threadId !== empty,
+          },
+        },
+      });
+    }
+
+    const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+    const { watches, pullRequests, wakeAt } = yield* Effect.gen(function* () {
+      const watches = yield* store.getThreadsWithThreadWatches();
+      const pullRequests = yield* store.getThreadsWithPullRequests();
+      const wakeAt = yield* store.getLimitRecoveryWakeAt(now);
+      return { watches, pullRequests, wakeAt };
+    }).pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        statements.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
+    const indexes = ["thread_watches", "pull_requests", "limit_recovery_wake"];
+    assert.lengthOf(statements, indexes.length);
+    for (const [position, [query, params]] of statements.entries()) {
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      ))
+        .map((row) => row.detail)
+        .join("\n");
+      assert.include(plan, `orchestration_v2_projection_threads_${indexes[position]}_idx`);
+      assert.notMatch(plan, /^SCAN (?:orchestration_v2_projection_threads|t)$/m);
+      assert.notInclude(plan, "USE TEMP B-TREE FOR ORDER BY");
+    }
+
+    assert.deepEqual(
+      watches.map(({ id }) => id),
+      [activeA, activeB, activeLater],
+    );
+    assert.deepEqual(
+      pullRequests.map(({ id }) => id),
+      [activeA, activeB, activeLater],
+    );
+    assert.equal(wakeAt, DateTime.toEpochMillis(archivedReset));
+    assert.deepEqual(
+      (yield* store.getThreadsWithThreadWatches(targetThreadId)).map(({ id }) => id),
+      [activeA, activeLater],
+    );
+    assert.deepEqual(
+      (yield* store.getThreadsWithPullRequests(undefined, { includeArchived: true })).map(
+        ({ id }) => id,
+      ),
+      [activeA, activeB, archived, activeLater],
+    );
+    assert.deepEqual(yield* store.getThreadsWithPullRequests(archived), []);
+    assert.deepEqual(
+      (yield* store.getThreadsWithPullRequests(archived, { includeArchived: true })).map(
+        ({ id }) => id,
+      ),
+      [archived],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.layer(layerTest)("ProjectionStoreV2", (it) => {
   // regression: #21969 keep corrupt plan JSON in the typed read error
   it.effect("returns a typed read error for malformed stored plan JSON", () =>
