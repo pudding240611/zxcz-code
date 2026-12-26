@@ -20,6 +20,7 @@ struct ProviderAuthSheet: View {
     @State private var isBusy = false
     @State private var actionError: String?
     @State private var confirmLogout = false
+    @State private var confirmCodexReconnect = false
     @State private var confirmUninstall = false
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
@@ -98,6 +99,14 @@ struct ProviderAuthSheet: View {
             Button("Sign Out", role: .destructive) { performLogout() }
         } message: {
             Text("Stored provider credentials for \(liveProvider.instanceId) will be cleared on the server.")
+        }
+        .alert("Start a new Codex sign-in?", isPresented: $confirmCodexReconnect) {
+            Button("Cancel", role: .cancel) {}
+            Button("Continue", role: .destructive) {
+                startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
+            }
+        } message: {
+            Text("Starting Codex CLI sign-in clears the current login for \(liveProvider.instanceId) even if you cancel.")
         }
         .alert("Uninstall \(liveProvider.displayName) CLI?", isPresented: $confirmUninstall) {
             Button("Cancel", role: .cancel) {}
@@ -257,7 +266,11 @@ struct ProviderAuthSheet: View {
                     }
                     if liveProvider.canAuthenticate {
                         Button(isSignedIn ? "Reconnect" : "Sign In") {
-                            startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
+                            if isSignedIn && liveProvider.driver == "codex" {
+                                confirmCodexReconnect = true
+                            } else {
+                                startAuth(methodId: selectedMethodId.isEmpty ? nil : selectedMethodId)
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -416,12 +429,22 @@ struct ProviderAuthSheet: View {
                     }
                 }
                 if acceptsCallback {
+                    let callbackPort = codexCallbackPort(from: urlStr)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("If your browser redirects to a localhost callback URL, paste it here:")
+                        Text(
+                            liveProvider.driver == "codex"
+                                ? "If you are remote and the browser stops on localhost:\(callbackPort)/auth/callback, paste that full redirect URL (including query parameters) here:"
+                                : "If your browser redirects to a localhost callback URL, paste it here:"
+                        )
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
-                            TextField("http://localhost:.../callback?code=...", text: $callbackUrlInput)
+                            TextField(
+                                liveProvider.driver == "codex"
+                                    ? "http://localhost:\(callbackPort)/auth/callback?code=...&state=..."
+                                    : "http://localhost:.../callback?code=...",
+                                text: $callbackUrlInput
+                            )
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
                             Button("Complete") {
@@ -437,6 +460,24 @@ struct ProviderAuthSheet: View {
 
         case .credentials(let interactionId, let fields):
             VStack(alignment: .leading, spacing: 8) {
+                if let urlStr = authState?.authorizationUrl,
+                   let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr) {
+                    HStack(spacing: 8) {
+                        Button {
+                            NSWorkspace.shared.open(validUrl)
+                        } label: {
+                            Label("Open Sign-In URL", systemImage: "safari")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Copy URL") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(validUrl.absoluteString, forType: .string)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
                 ForEach(fields) { field in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(field.label)
@@ -458,7 +499,7 @@ struct ProviderAuthSheet: View {
                 }
                 HStack {
                     Spacer()
-                    Button("Submit Credentials") {
+                    Button(authState?.authorizationUrl != nil ? "Submit Code" : "Submit Credentials") {
                         var values: [String: String] = [:]
                         for f in fields { values[f.name] = credentialValues[f.name] ?? "" }
                         respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "credentials", "values": values])
@@ -497,6 +538,16 @@ struct ProviderAuthSheet: View {
     }
 
     // MARK: - Helpers & RPC Actions
+
+    private func codexCallbackPort(from authorizationUrl: String) -> String {
+        guard let components = URLComponents(string: authorizationUrl),
+              let redirect = components.queryItems?.first(where: { $0.name == "redirect_uri" })?.value,
+              let redirectUrl = URL(string: redirect),
+              let port = redirectUrl.port else {
+            return "1455"
+        }
+        return String(port)
+    }
 
     private func startStreams() {
         let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)

@@ -18,6 +18,7 @@ import {
   ServerSettingsError,
   type ServerSettingsPatch,
   type ManagedPolicySummary,
+  isManagedSettingPath,
   globalIdleCompaction,
   isSecretReference,
   type SecretReference,
@@ -30,6 +31,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -982,10 +984,21 @@ function foldLegacyProjectSettings(
   };
 }
 
+// Deterministic 64-bit FNV-1a suffix keeps case-only instance IDs distinct on case-insensitive volumes.
+function caseSafeInstanceDirectory(instanceId: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < instanceId.length; i++) {
+    hash ^= BigInt(instanceId.charCodeAt(i));
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return `${instanceId.toLowerCase()}-${hash.toString(16).padStart(16, "0").slice(0, 8)}`;
+}
+
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { settingsPath, stateDir } = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const sql = yield* SqlClient.SqlClient;
   const {
@@ -993,6 +1006,94 @@ const make = Effect.gen(function* () {
     providers: managedProviders,
     summary: managedPolicy,
   } = yield* ManagedPolicy.ManagedPolicy;
+
+  const withDefaultIsolatedProviderHome = (
+    mutation: ProviderInstanceMutation,
+  ): ProviderInstanceMutation => {
+    if (mutation.operation !== "create") return mutation;
+    const { instanceId, instance } = mutation;
+    if (
+      pathService.basename(instanceId) !== instanceId ||
+      instanceId === "." ||
+      instanceId === ".."
+    ) {
+      return mutation;
+    }
+    const rawConfig =
+      instance.config !== null && typeof instance.config === "object"
+        ? (instance.config as Record<string, unknown>)
+        : {};
+    const hasEnvVar = (name: string) =>
+      instance.environment?.some(
+        (entry) =>
+          (platform === "win32" ? entry.name.toUpperCase() === name : entry.name === name) &&
+          (typeof entry.value !== "string" || entry.value.trim().length > 0),
+      ) === true;
+    const hasNonEmptyString = (key: string) =>
+      typeof rawConfig[key] === "string" && rawConfig[key].trim().length > 0;
+    const isLocked = (key: string) =>
+      managedPolicy !== undefined &&
+      (isManagedSettingPath(managedPolicy, `providerInstances.${instanceId}.config.${key}`) ||
+        isManagedSettingPath(managedPolicy, `providerInstances.${instance.driver}.config.${key}`));
+    const dirName = caseSafeInstanceDirectory(instanceId);
+
+    if (
+      instance.driver === "codex" &&
+      instanceId !== "codex" &&
+      rawConfig.setupMode !== "managed" &&
+      !hasNonEmptyString("homePath") &&
+      !hasNonEmptyString("shadowHomePath") &&
+      !hasEnvVar("CODEX_HOME")
+    ) {
+      // Windows symlink creation requires elevation/Developer Mode; use a direct isolated home there.
+      if (platform === "win32") {
+        if (!isLocked("homePath")) {
+          return {
+            ...mutation,
+            instance: {
+              ...instance,
+              config: {
+                ...rawConfig,
+                homePath: pathService.join(stateDir, "providers", "codex", dirName),
+              },
+            },
+          };
+        }
+      } else if (!isLocked("shadowHomePath")) {
+        return {
+          ...mutation,
+          instance: {
+            ...instance,
+            config: {
+              ...rawConfig,
+              shadowHomePath: pathService.join(stateDir, "providers", "codex", dirName, "shadow"),
+            },
+          },
+        };
+      }
+    }
+
+    if (
+      instance.driver === "claudeAgent" &&
+      instanceId !== "claudeAgent" &&
+      !hasNonEmptyString("homePath") &&
+      !hasEnvVar("CLAUDE_CONFIG_DIR") &&
+      !isLocked("homePath")
+    ) {
+      return {
+        ...mutation,
+        instance: {
+          ...instance,
+          config: {
+            ...rawConfig,
+            homePath: pathService.join(stateDir, "providers", "claude", dirName),
+          },
+        },
+      };
+    }
+
+    return mutation;
+  };
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
@@ -1804,9 +1905,10 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+          const effectiveMutation = withDefaultIsolatedProviderHome(mutation);
+          yield* ensureProviderInstanceMutationAllowed(current, effectiveMutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation, route);
+          return applyProviderInstanceMutation(patched, effectiveMutation, route);
         }),
       ),
     withSettingsSnapshot,

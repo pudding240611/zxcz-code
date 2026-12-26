@@ -181,6 +181,7 @@ jobs:
             "$s/App/WorkbenchSession.swift" \
             "$s/Archive/ThreadArchiveBrowser.swift" "$s/Composer/ComposerDraftState.swift" \
             "$s/Composer/PendingImageAttachment.swift" "$s/Composer/ThreadComposerSelection.swift" \
+            "$s/Diff/LiveGitChangesController.swift" \
             "$s/Diff/ThreadCheckoutResolver.swift" \
             "$s/Diff/ThreadDiffState.swift" "$s/Panels/ServerSettingsSnapshot.swift" \
             "$s/Platform/LoginKeychainStore.swift" \

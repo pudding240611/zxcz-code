@@ -20,6 +20,7 @@ import {
   type SettingsSecretValue,
   type SimlockDeviceHostConfig,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -568,6 +569,136 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.isTrue(Object.hasOwn(created.providerInstances, prototypeNamedId));
       }
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "assigns isolated default home directories when creating non-default Codex and Claude instances",
+    () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const codexWorkId = ProviderInstanceId.make("codex_work");
+        const codexWorkUpperId = ProviderInstanceId.make("codex_Work");
+        const codexExplicitId = ProviderInstanceId.make("codex_explicit");
+        const claudeWorkId = ProviderInstanceId.make("claudeAgent_work");
+        const claudeWorkUpperId = ProviderInstanceId.make("claudeAgent_Work");
+        const claudeExplicitId = ProviderInstanceId.make("claudeAgent_explicit");
+
+        const afterCodex = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: codexWorkId,
+          instance: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            config: { setupMode: "existing" },
+            // Lowercase codex_home is ignored on POSIX and must not skip default isolation.
+            environment: [{ name: "codex_home", value: "/tmp/ignored", sensitive: false }],
+          },
+        });
+        const afterCodexUpper = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: codexWorkUpperId,
+          instance: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            config: { setupMode: "existing" },
+          },
+        });
+        const codexConfig = afterCodex.providerInstances[codexWorkId]?.config as
+          | Record<string, unknown>
+          | undefined;
+        const codexUpperConfig = afterCodexUpper.providerInstances[codexWorkUpperId]?.config as
+          | Record<string, unknown>
+          | undefined;
+        assert.isString(codexConfig?.shadowHomePath);
+        assert.isString(codexUpperConfig?.shadowHomePath);
+        assert.notStrictEqual(
+          String(codexConfig?.shadowHomePath).toLowerCase(),
+          String(codexUpperConfig?.shadowHomePath).toLowerCase(),
+        );
+
+        const afterExplicitCodex = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: codexExplicitId,
+          instance: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            config: { setupMode: "existing", homePath: "~/.codex-custom" },
+          },
+        });
+        const explicitCodexConfig = afterExplicitCodex.providerInstances[codexExplicitId]
+          ?.config as Record<string, unknown> | undefined;
+        assert.strictEqual(explicitCodexConfig?.homePath, "~/.codex-custom");
+        assert.isUndefined(explicitCodexConfig?.shadowHomePath);
+
+        const afterClaude = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: claudeWorkId,
+          instance: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+          },
+        });
+        const afterClaudeUpper = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: claudeWorkUpperId,
+          instance: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+          },
+        });
+        const claudeConfig = afterClaude.providerInstances[claudeWorkId]?.config as
+          | Record<string, unknown>
+          | undefined;
+        const claudeUpperConfig = afterClaudeUpper.providerInstances[claudeWorkUpperId]?.config as
+          | Record<string, unknown>
+          | undefined;
+        assert.isString(claudeConfig?.homePath);
+        assert.isString(claudeUpperConfig?.homePath);
+        assert.notStrictEqual(
+          String(claudeConfig?.homePath).toLowerCase(),
+          String(claudeUpperConfig?.homePath).toLowerCase(),
+        );
+
+        const afterExplicitClaude = yield* serverSettings.updateProviderInstance({
+          operation: "create",
+          instanceId: claudeExplicitId,
+          instance: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: { homePath: "~/.claude-custom" },
+          },
+        });
+        const explicitClaudeConfig = afterExplicitClaude.providerInstances[claudeExplicitId]
+          ?.config as Record<string, unknown> | undefined;
+        assert.strictEqual(explicitClaudeConfig?.homePath, "~/.claude-custom");
+      }).pipe(
+        Effect.provide(layerServerSettings()),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      ),
+  );
+
+  it.effect("uses a direct isolated CODEX_HOME instead of a symlink shadow home on Windows", () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const codexWinId = ProviderInstanceId.make("codex_win");
+      const created = yield* serverSettings.updateProviderInstance({
+        operation: "create",
+        instanceId: codexWinId,
+        instance: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          config: { setupMode: "existing" },
+        },
+      });
+      const config = created.providerInstances[codexWinId]?.config as
+        | Record<string, unknown>
+        | undefined;
+      assert.isString(config?.homePath);
+      assert.isUndefined(config?.shadowHomePath);
+    }).pipe(
+      Effect.provide(layerServerSettings()),
+      Effect.provideService(HostProcess.Platform, "win32"),
+    ),
   );
 
   it.effect("pauses provider-instance mutations while a settings snapshot is in use", () =>

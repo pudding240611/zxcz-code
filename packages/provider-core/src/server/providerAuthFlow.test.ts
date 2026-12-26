@@ -16,6 +16,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderAuthFlow from "./providerAuthFlow.ts";
 
@@ -530,5 +531,142 @@ it.effect("profile import stops owned sessions and gates access until credential
       yield* controller.withAccess!(Effect.succeed("new credential process")),
       "new credential process",
     );
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "publishes authorizationUrl on credentials interaction and interrupts pending complete on cancel",
+  () =>
+    Effect.gen(function* () {
+      const waiting = yield* Deferred.make<void>();
+      const completeStarted = yield* Deferred.make<void>();
+      const completeInterrupted = yield* Deferred.make<void>();
+      let invalidated = 0;
+
+      const controller = yield* ProviderAuthFlow.make({
+        instanceId,
+        credentialBinding: { owner: "provider", key: "cli-binding" },
+        methods: Effect.succeed([method]),
+        onInvalidated: Effect.sync(() => {
+          invalidated++;
+        }),
+        authenticate: (_methodId, context) =>
+          Effect.gen(function* () {
+            yield* context.setInteraction(
+              {
+                type: "credentials",
+                id: context.flowId,
+                fields: [{ name: "code", label: "Code", secret: false }],
+              },
+              () => Effect.void,
+              undefined,
+              {
+                authorizationUrl: "https://claude.ai/oauth/authorize?token=abc",
+                message: "Open browser and paste code.",
+              },
+            );
+            yield* Deferred.succeed(waiting, undefined);
+            return yield* Effect.never;
+          }),
+        logout: Effect.void,
+      });
+
+      const started = yield* controller.start("owner");
+      yield* Deferred.await(waiting);
+      const state = yield* controller.subscribe("owner").pipe(
+        Stream.filter((s) => s.phase === "waiting"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      assert.strictEqual(state.authorizationUrl, "https://claude.ai/oauth/authorize?token=abc");
+      assert.strictEqual(state.interaction?.type, "credentials");
+      assert.strictEqual(state.message, "Open browser and paste code.");
+      yield* controller.cancel("owner", started.flowId!);
+      yield* controller.invalidate!;
+      assert.strictEqual(invalidated, 1);
+
+      // Verify complete runs outside lock and is interrupted by cancel.
+      const browserWaiting = yield* Deferred.make<void>();
+      const browserController = yield* ProviderAuthFlow.make({
+        instanceId,
+        credentialBinding: { owner: "provider", key: "browser-binding" },
+        methods: Effect.succeed([method]),
+        authenticate: (_methodId, context) =>
+          Effect.gen(function* () {
+            yield* context.setInteraction(
+              {
+                type: "browser",
+                id: context.flowId,
+                url: "https://auth.openai.com/oauth/authorize?state=abc",
+                requiresConsent: false,
+                acceptsCallback: true,
+              },
+              undefined,
+              () =>
+                Deferred.succeed(completeStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(completeInterrupted, undefined)),
+                ),
+            );
+            yield* Deferred.succeed(browserWaiting, undefined);
+            return yield* Effect.never;
+          }),
+        logout: Effect.void,
+      });
+
+      const browserStarted = yield* browserController.start("owner");
+      yield* Deferred.await(browserWaiting);
+      const completeFiber = yield* browserController
+        .complete("owner", {
+          flowId: browserStarted.flowId!,
+          callbackUrl: "http://localhost:1455/auth/callback?code=1&state=abc",
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(completeStarted);
+      yield* browserController.cancel("owner", browserStarted.flowId!);
+      yield* Deferred.await(completeInterrupted);
+      const completeExit = yield* Fiber.await(completeFiber);
+      assert.isTrue(Exit.isFailure(completeExit));
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("acquireAttempt gates before stopSessions and logout times out cleanly", () =>
+  Effect.gen(function* () {
+    let sessionsStopped = 0;
+    const gated = yield* ProviderAuthFlow.make({
+      instanceId,
+      credentialBinding: { owner: "provider", key: "gated" },
+      methods: Effect.succeed([method]),
+      acquireAttempt: () =>
+        Effect.fail(
+          new ProviderSetupError({
+            instanceId,
+            operation: "start",
+            detail: "Port 1455 busy",
+          }),
+        ),
+      authenticate: () => Effect.void,
+      logout: Effect.never,
+      logoutTimeoutMs: 50,
+    });
+
+    yield* gated.start(
+      "owner",
+      Effect.sync(() => {
+        sessionsStopped++;
+      }),
+    );
+    const failed = yield* gated.subscribe("owner").pipe(
+      Stream.filter((s) => s.phase === "failed"),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    );
+    assert.strictEqual(failed.message, "Port 1455 busy");
+    assert.strictEqual(sessionsStopped, 0);
+
+    const logoutFiber = yield* gated.logout(Effect.void).pipe(Effect.result, Effect.forkChild);
+    yield* TestClock.adjust("50 millis");
+    const logoutResult = yield* Fiber.join(logoutFiber);
+    assert.strictEqual(logoutResult._tag, "Failure");
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

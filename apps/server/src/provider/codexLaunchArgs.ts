@@ -81,6 +81,12 @@ interface LaunchArgFilter {
 const SHARED_VALUE_FLAGS = ["--config", "-c", "--enable", "--disable"];
 const SHARED_INLINE_PREFIXES = ["--config=", "-c=", "--enable=", "--disable="];
 
+const AUTH_FILTER: LaunchArgFilter = {
+  switches: new Set(),
+  valueFlags: new Set(SHARED_VALUE_FLAGS),
+  inlinePrefixes: [...SHARED_INLINE_PREFIXES],
+};
+
 const MCP_LIST_FILTER: LaunchArgFilter = {
   switches: new Set(),
   valueFlags: new Set([...SHARED_VALUE_FLAGS, "--profile", "-p"]),
@@ -134,3 +140,7 @@ export const codexExecLaunchArgs = (launchArgs?: string) =>
 
 export const codexMcpListLaunchArgs = (launchArgs?: string) =>
   omitFeatureEnables(filterLaunchArgs(launchArgs, MCP_LIST_FILTER), MCP_LIST_DISABLED_FEATURES);
+
+/** Shared config flags accepted by `codex login` and `codex logout` (e.g. credential store overrides). */
+export const codexAuthLaunchArgs = (launchArgs?: string) =>
+  filterLaunchArgs(launchArgs, AUTH_FILTER);

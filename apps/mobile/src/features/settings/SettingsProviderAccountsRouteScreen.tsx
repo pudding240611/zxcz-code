@@ -626,6 +626,13 @@ function ProviderAccount({
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
       : state?.authorizationUrl;
+  const callbackPort = (() => {
+    if (!url || provider.driver !== "codex") return "1455";
+    const parsed = URL.parse(url);
+    const redirectUri = parsed?.searchParams.get("redirect_uri");
+    const redirect = redirectUri ? URL.parse(redirectUri) : null;
+    return redirect?.port || "1455";
+  })();
   const disabled = pending || auth.error !== null || isDiscovering;
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
@@ -727,7 +734,23 @@ function ProviderAccount({
       ]
     : [];
   function startSignIn(methodId?: string) {
-    void run(() => start(methodId ? { environmentId, input: { instanceId, methodId } } : target));
+    const begin = () =>
+      void run(() => start(methodId ? { environmentId, input: { instanceId, methodId } } : target));
+    if (signedIn && provider.driver === "codex") {
+      Dialog.alert(
+        gt("Change Codex account?"),
+        gt(
+          "Starting Codex CLI sign-in on {environment} clears the current login even if you cancel.",
+          { environment: environment.label },
+        ),
+        [
+          { text: gt("Cancel"), style: "cancel" },
+          { text: gt("Continue"), onPress: begin },
+        ],
+      );
+      return;
+    }
+    begin();
   }
   function signOut() {
     Dialog.alert(
@@ -869,6 +892,25 @@ function ProviderAccount({
         <ProviderAccountSummary key={email} name={name} status={status} email={email} />
         {trailing}
       </View>
+      {url ? (
+        <SettingsActionRow
+          icon="globe"
+          label={gt("Open sign-in page")}
+          disabled={disabled}
+          onPress={() => {
+            void (async () => {
+              if (
+                interaction?.type === "browser" &&
+                interaction.requiresConsent &&
+                !(await send({ type: "browser", action: "accept" }))
+              )
+                return;
+              if (!(await tryOpenExternalUrl(url, "provider-auth")))
+                setError(gt("Could not open the sign-in page."));
+            })().catch(() => setError(gt("Could not open the sign-in page.")));
+          }}
+        />
+      ) : null}
       {interaction?.type === "deviceCode" ||
       interaction?.type === "terminal" ||
       interaction?.type === "credentials" ||
@@ -922,7 +964,15 @@ function ProviderAccount({
           ) : null}
           {showCallback ? (
             <>
-              {field("callback", gt("Final localhost URL"), false)}
+              {field(
+                "callback",
+                provider.driver === "codex"
+                  ? gt("Paste http://localhost:{port}/auth/callback?... URL", {
+                      port: callbackPort,
+                    })
+                  : gt("Final localhost URL"),
+                false,
+              )}
               <SettingsActionRow
                 icon="arrow.right"
                 label={gt("Continue")}
@@ -947,25 +997,6 @@ function ProviderAccount({
             </Text>
           ) : null}
         </View>
-      ) : null}
-      {url ? (
-        <SettingsActionRow
-          icon="globe"
-          label={gt("Open sign-in page")}
-          disabled={disabled}
-          onPress={() => {
-            void (async () => {
-              if (
-                interaction?.type === "browser" &&
-                interaction.requiresConsent &&
-                !(await send({ type: "browser", action: "accept" }))
-              )
-                return;
-              if (!(await tryOpenExternalUrl(url, "provider-auth")))
-                setError(gt("Could not open the sign-in page."));
-            })().catch(() => setError(gt("Could not open the sign-in page.")));
-          }}
-        />
       ) : null}
     </View>
   );

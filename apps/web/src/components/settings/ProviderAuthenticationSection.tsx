@@ -81,6 +81,17 @@ export function ProviderAuthenticationSection({
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  const url =
+    interaction?.type === "browser" || interaction?.type === "deviceCode"
+      ? interaction.url
+      : auth?.authorizationUrl;
+  const callbackPort = (() => {
+    if (!url || provider.driver !== "codex") return "1455";
+    const parsed = URL.parse(url);
+    const redirectUri = parsed?.searchParams.get("redirect_uri");
+    const redirect = redirectUri ? URL.parse(redirectUri) : null;
+    return redirect?.port || "1455";
+  })();
   const accountDescription = active
     ? auth?.phase === "starting"
       ? (auth.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
@@ -91,7 +102,9 @@ export function ProviderAuthenticationSection({
         : interaction?.type === "terminal"
           ? gt("Complete sign-in in the terminal below.")
           : interaction?.type === "credentials"
-            ? gt("Enter your credentials below.")
+            ? url
+              ? gt("Open your browser to sign in, then paste the code below.")
+              : gt("Enter your credentials below.")
             : gt("Finish signing in in your browser.")
     : signedIn
       ? gt("Signed in.")
@@ -106,10 +119,6 @@ export function ProviderAuthenticationSection({
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
-  const url =
-    interaction?.type === "browser" || interaction?.type === "deviceCode"
-      ? interaction.url
-      : auth?.authorizationUrl;
 
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
@@ -306,19 +315,34 @@ export function ProviderAuthenticationSection({
                 size="sm"
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
-                onClick={() =>
-                  void run(() =>
-                    start({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-                          ? { methodId }
-                          : {}),
-                      },
-                    }),
-                  )
-                }
+                onClick={() => {
+                  const beginSignIn = () =>
+                    void run(() =>
+                      start({
+                        environmentId,
+                        input: {
+                          instanceId,
+                          ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+                            ? { methodId }
+                            : {}),
+                        },
+                      }),
+                    );
+                  if (signedIn && provider.driver === "codex") {
+                    void ensureLocalApi()
+                      .dialogs.confirm(
+                        gt(
+                          "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
+                          { environment: environmentLabel },
+                        ),
+                      )
+                      .then((confirmed) => {
+                        if (confirmed) beginSignIn();
+                      });
+                    return;
+                  }
+                  beginSignIn();
+                }}
               >
                 {signedIn
                   ? gt("Change account")
@@ -450,6 +474,11 @@ export function ProviderAuthenticationSection({
                     size="sm"
                     type={field.secret ? "password" : "text"}
                     autoComplete="off"
+                    placeholder={
+                      provider.driver === "claudeAgent" && field.name === "code"
+                        ? "code#state"
+                        : undefined
+                    }
                     value={values[field.name] ?? ""}
                     disabled={disabled}
                     maxLength={16_384}
@@ -485,12 +514,28 @@ export function ProviderAuthenticationSection({
               }}
             >
               <label className="grid gap-1">
-                <T>If the final localhost page does not load, paste its full URL here.</T>
+                {provider.driver === "codex" ? (
+                  <T>
+                    If you are remote and the browser stops on{" "}
+                    <code>
+                      localhost:<Var>{callbackPort}</Var>/auth/callback
+                    </code>
+                    , paste that full redirect URL (including query parameters) here.
+                  </T>
+                ) : (
+                  <T>If the final localhost page does not load, paste its full URL here.</T>
+                )}
                 <Input
                   size="sm"
                   id={`provider-callback-${instanceId}`}
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   autoComplete="off"
+                  placeholder={
+                    provider.driver === "codex"
+                      ? `http://localhost:${callbackPort}/auth/callback?code=...&state=...`
+                      : undefined
+                  }
                   value={values.callback ?? ""}
                   disabled={disabled}
                   maxLength={16_384}
