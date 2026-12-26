@@ -227,6 +227,7 @@ interface ParsedLogOutput {
   readonly headCommit?: string | null;
   readonly commits: ReadonlyArray<ParsedLogCommit>;
   readonly truncated: boolean;
+  readonly continuation?: string | undefined;
 }
 
 interface ParsedReviewHunk {
@@ -404,10 +405,20 @@ function parseReadGitLogRecord(record: Readonly<Record<string, unknown>>): Parse
       refs,
     });
   }
+  const suggestedCall = asJsonRecord(record.suggested_call);
+  const suggestedArgs =
+    suggestedCall?.tool === undefined || suggestedCall.tool === "read_git_log"
+      ? asJsonRecord(suggestedCall?.arguments)
+      : undefined;
+  const continuation =
+    typeof suggestedArgs?.continuation === "string"
+      ? stripOptionalNull(suggestedArgs.continuation)
+      : null;
   const head = record.head_commit;
   return {
     commits,
     truncated: record.truncated === true,
+    ...(continuation !== null ? { continuation } : {}),
     ...("head_commit" in record
       ? {
           headCommit:
@@ -2696,6 +2707,7 @@ async function scanRemoteGitLogForBase(input: {
 
   const seenPageFirstShas = new Set<string>();
   const defaultCandidates = ["main", "master", "origin/main", "origin/master"];
+  let continuation: string | undefined;
 
   for (let page = 0; page < 10; page += 1) {
     let log: ParsedLogOutput;
@@ -2715,6 +2727,7 @@ async function scanRemoteGitLogForBase(input: {
           limit: MAX_BRANCH_LOG_COMMITS,
           ...(input.subRepo !== undefined ? { sub_repo: input.subRepo } : {}),
           ...(page > 0 ? { skip: page * MAX_BRANCH_LOG_COMMITS } : {}),
+          ...(page > 0 && continuation !== undefined ? { continuation } : {}),
           ...(headCommit ? { head_commit: headCommit } : {}),
           ...(input.firstParent ? { first_parent: true } : {}),
         });
@@ -2725,6 +2738,7 @@ async function scanRemoteGitLogForBase(input: {
       }
       log = parseReadGitLogRecord(logOutput);
     }
+    continuation = log.continuation;
     const firstSha = log.commits[0]?.sha;
     const pageHead = headCommit ?? log.headCommit;
     if (

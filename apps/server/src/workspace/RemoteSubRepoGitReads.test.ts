@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import {
+  parseReadGitLogOutput,
   readRemoteBranchCommitsIfRemote,
   readRemoteBranchStatusIfRemote,
   readRemoteDiffFileContentsIfRemote,
@@ -765,6 +766,421 @@ describe("zxcz-v1 sub_repo_git_tools capability parsing and RemoteGitAdapter con
           expect(localErr.detail).toContain("read_workspace_changes");
           expect(emptyCalls).toEqual([]);
         }).pipe(Effect.provide(emptyFixture.layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it("parses optional read_git_log suggested_call.arguments.continuation safely", () => {
+    const token = "wclg1.0123456789abcdef0123456789abcdef";
+    const withSuggestedCall = parseReadGitLogOutput(
+      JSON.stringify({
+        head_commit: COMMIT_HEAD_FE,
+        commits: [
+          {
+            hash: COMMIT_HEAD_FE,
+            subject: "feat(fe): page 0",
+            author_date: "2026-12-26T00:00:00Z",
+            refs: ["HEAD -> feat/fe"],
+            parents: [COMMIT_BASE],
+          },
+        ],
+        truncated: true,
+        next_skip: 100,
+        suggested_call: {
+          tool: "read_git_log",
+          followability: "mechanically_followable",
+          arguments: {
+            project: BINDING.remoteProject,
+            sub_repo: "frontend",
+            continuation: ` ${token} `,
+            head_commit: COMMIT_HEAD_FE,
+            limit: 100,
+            skip: 100,
+            first_parent: true,
+          },
+        },
+      }),
+    );
+    expect(withSuggestedCall.continuation).toBe(token);
+
+    const legacyWithoutSuggested = parseReadGitLogOutput(
+      JSON.stringify({
+        head_commit: COMMIT_HEAD_FE,
+        commits: [],
+        truncated: true,
+      }),
+    );
+    expect(legacyWithoutSuggested.continuation).toBeUndefined();
+
+    const wrongToolOrBlank = parseReadGitLogOutput(
+      JSON.stringify({
+        head_commit: COMMIT_HEAD_FE,
+        commits: [],
+        truncated: true,
+        suggested_call: {
+          tool: "review_changes",
+          arguments: { continuation: token },
+        },
+      }),
+    );
+    expect(wrongToolOrBlank.continuation).toBeUndefined();
+
+    const blankContinuation = parseReadGitLogOutput(
+      JSON.stringify({
+        head_commit: COMMIT_HEAD_FE,
+        commits: [],
+        truncated: true,
+        suggested_call: {
+          tool: "read_git_log",
+          arguments: { continuation: "   " },
+        },
+      }),
+    );
+    expect(blankContinuation.continuation).toBeUndefined();
+  });
+
+  effectIt.effect(
+    "forwards read_git_log continuation across >100-commit sub_repo pages for both preloadedFirstPage and direct pagination, and stays compatible with legacy runners",
+    () =>
+      Effect.gen(function* () {
+        const makeSha = (index: number) => index.toString(16).padStart(40, "0");
+        const totalCommits = 215;
+        // Index 0 is HEAD (most recent), index 214 is base (`main`).
+        const allCommits = Array.from({ length: totalCommits }, (_, idx) => {
+          const sha = makeSha(totalCommits - idx);
+          const parentSha = idx + 1 < totalCommits ? makeSha(totalCommits - idx - 1) : undefined;
+          return {
+            hash: sha,
+            subject: idx === totalCommits - 1 ? "chore: main base" : `feat(fe): commit #${idx}`,
+            author_date: "2026-12-26T00:00:00Z",
+            refs: idx === 0 ? ["HEAD -> feat/fe"] : idx === totalCommits - 1 ? ["main"] : [],
+            parents: parentSha ? [parentSha] : [],
+          };
+        });
+        const headSha = allCommits[0]!.hash;
+        const baseSha = allCommits[totalCommits - 1]!.hash;
+        const makeBoundLogToken = (
+          subRepo: unknown,
+          head: unknown,
+          firstParent: boolean,
+          step: number,
+        ) => {
+          const seed = `${BINDING.remoteProject}\0${String(subRepo ?? "")}\0${String(head ?? "")}\0${firstParent ? "1" : "0"}\0${step}`;
+          let h1 = 0x811c9dc5;
+          let h2 = 0x9e3779b9;
+          let h3 = 0x85ebca6b;
+          let h4 = 0xc2b2ae35;
+          for (let i = 0; i < seed.length; i += 1) {
+            const ch = seed.charCodeAt(i);
+            h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+            h3 = Math.imul(h3 ^ (ch * 31), 0xc2b2ae35) >>> 0;
+            h4 = Math.imul(h4 ^ (ch ^ (i << 3)), 0x27d4eb2f) >>> 0;
+          }
+          return `wclg1.${[h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, "0")).join("")}`;
+        };
+        const tokenPage1 = makeBoundLogToken("frontend", headSha, true, 1);
+        const tokenPage2 = makeBoundLogToken("frontend", headSha, true, 2);
+
+        const makePaginatedLogTransport = (options: {
+          readonly emitContinuation: boolean;
+          readonly requireContinuation: boolean;
+          readonly calls: Array<RecordedToolCall>;
+        }): typeof fetch => {
+          return (async (_url: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as {
+              id?: number;
+              method: string;
+              params?: { name?: string; arguments?: Record<string, unknown> };
+            };
+            if (body.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      tools: {},
+                      experimental: {
+                        zxcz: {
+                          surface: "zxcz-v1",
+                          current_admission_seq: 1,
+                          git_snapshot: true,
+                          multi_repo: true,
+                          supported_tools: FULL_SUPPORTED_TOOLS,
+                          sub_repo_git_tools: ALL_SUB_REPO_TOOLS,
+                        },
+                      },
+                    },
+                  },
+                },
+                { headers: { "mcp-session-id": "sess-subrepo-log-cont" } },
+              );
+            }
+            if (body.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (body.method === "tools/call") {
+              const name = body.params?.name ?? "";
+              const args = body.params?.arguments ?? {};
+              options.calls.push({ name, args });
+
+              if (name === "read_workspace_changes") {
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    structuredContent: {
+                      success: true,
+                      output: {
+                        non_git_project: false,
+                        clean: true,
+                        branch: "feat/fe",
+                        head: { commit: headSha },
+                        files: [],
+                        diff: { files: [], truncated: false },
+                      },
+                    },
+                  },
+                });
+              }
+
+              if (name === "review_changes") {
+                const scope = (args.scope ?? {}) as Record<string, unknown>;
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    structuredContent: {
+                      success: true,
+                      output: {
+                        summary: {
+                          non_git_project: false,
+                          branch: "feat/fe",
+                          head: { commit: headSha },
+                        },
+                        snapshot: {
+                          source: {
+                            kind: String(scope.kind ?? "workspace"),
+                            requested_base: scope.kind === "committed" ? baseSha : null,
+                            requested_head: headSha,
+                            merge_base: scope.kind === "committed" ? baseSha : null,
+                            head_commit: headSha,
+                          },
+                        },
+                        files:
+                          scope.kind === "committed"
+                            ? [
+                                {
+                                  path: "src/App.tsx",
+                                  status: "modified",
+                                  kind: "tracked",
+                                  additions: 1,
+                                  deletions: 0,
+                                },
+                              ]
+                            : [],
+                        diff: {
+                          files:
+                            scope.kind === "committed"
+                              ? [
+                                  {
+                                    path: "src/App.tsx",
+                                    status: "modified",
+                                    hunks: [
+                                      {
+                                        header: "@@ -1,1 +1,2 @@",
+                                        diff: "@@ -1,1 +1,2 @@\n const a = 1;\n+const b = 2;",
+                                        truncated: false,
+                                      },
+                                    ],
+                                  },
+                                ]
+                              : [],
+                          has_more: false,
+                          truncated: false,
+                        },
+                      },
+                    },
+                  },
+                });
+              }
+
+              if (name === "read_git_log") {
+                const skip = typeof args.skip === "number" ? args.skip : 0;
+                const limit = typeof args.limit === "number" ? args.limit : 100;
+                const firstParent = args.first_parent === true;
+                if (options.requireContinuation && skip > 0) {
+                  const expectedStep = skip === 100 ? 1 : 2;
+                  const expectedToken = makeBoundLogToken(
+                    args.sub_repo,
+                    args.head_commit,
+                    firstParent,
+                    expectedStep,
+                  );
+                  const valid =
+                    typeof args.sub_repo === "string" &&
+                    args.sub_repo.length > 0 &&
+                    args.head_commit === headSha &&
+                    args.continuation === expectedToken;
+                  if (!valid) {
+                    return Response.json({
+                      jsonrpc: "2.0",
+                      id: body.id,
+                      result: {
+                        isError: true,
+                        structuredContent: {
+                          success: false,
+                          error_kind: "continuation_mismatch",
+                          error: "continuation_mismatch",
+                        },
+                      },
+                    });
+                  }
+                }
+                const slice = allCommits.slice(skip, skip + limit);
+                const truncated = skip + slice.length < allCommits.length;
+                const nextStep = skip === 0 ? 1 : 2;
+                const nextToken = makeBoundLogToken(args.sub_repo, headSha, firstParent, nextStep);
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    structuredContent: {
+                      success: true,
+                      output: {
+                        head_commit: headSha,
+                        commits: slice,
+                        truncated,
+                        ...(truncated ? { next_skip: skip + slice.length } : {}),
+                        ...(truncated && options.emitContinuation
+                          ? {
+                              suggested_call: {
+                                tool: "read_git_log",
+                                followability: "mechanically_followable",
+                                arguments: {
+                                  project: BINDING.remoteProject,
+                                  sub_repo: args.sub_repo,
+                                  continuation: nextToken,
+                                  head_commit: headSha,
+                                  limit,
+                                  skip: skip + slice.length,
+                                  ...(args.first_parent === true ? { first_parent: true } : {}),
+                                },
+                              },
+                            }
+                          : {}),
+                      },
+                    },
+                  },
+                });
+              }
+
+              throw new Error(`Unexpected tool call: ${name}`);
+            }
+            throw new Error(`Unexpected MCP method: ${body.method}`);
+          }) as typeof fetch;
+        };
+
+        // 1. Strict zxcz-runner PR #22 enforcement: preloadedFirstPage (branch commits + branch-range preview)
+        //    and direct pagination (explicit baseRef: "main").
+        const strictFixture = yield* makeFixture("subrepo-log-cont-strict");
+        const strictCalls: Array<RecordedToolCall> = [];
+        const strictTransport = makePaginatedLogTransport({
+          emitContinuation: true,
+          requireContinuation: true,
+          calls: strictCalls,
+        });
+
+        yield* Effect.gen(function* () {
+          yield* strictFixture.init;
+
+          // Path A1: preloadedFirstPage via readRemoteBranchCommitsIfRemote (baseRef omitted).
+          const preloadedCommits = yield* readRemoteBranchCommitsIfRemote(
+            { cwd: `${strictFixture.placeholder}/frontend` },
+            { transport: strictTransport, enableSessionPool: true },
+          );
+          expect(preloadedCommits?.commits.length).toBe(100);
+          expect(preloadedCommits?.commits[0]?.sha).toBe(headSha);
+          expect(preloadedCommits?.truncated).toBe(true);
+
+          const preloadedLogCalls = strictCalls.filter((c) => c.name === "read_git_log");
+          expect(preloadedLogCalls.map((c) => c.args.skip ?? 0)).toEqual([0, 100, 200]);
+          expect(preloadedLogCalls.map((c) => c.args.continuation)).toEqual([
+            undefined,
+            tokenPage1,
+            tokenPage2,
+          ]);
+          expect(preloadedLogCalls.every((c) => c.args.first_parent === true)).toBe(true);
+          expect(preloadedLogCalls.every((c) => c.args.sub_repo === "frontend")).toBe(true);
+
+          // Path A2: preloadedFirstPage via readRemoteDiffPreviewIfRemote (branch-range).
+          const beforePreviewIdx = strictCalls.length;
+          const preview = yield* readRemoteDiffPreviewIfRemote(
+            { cwd: `${strictFixture.placeholder}/frontend`, sourceKind: "branch-range" },
+            { transport: strictTransport, enableSessionPool: true },
+          );
+          expect(preview?.incomplete).toBeUndefined();
+          expect(preview?.sources[0]?.kind).toBe("branch-range");
+          expect(preview?.sources[0]?.baseRef).toBe("main");
+          expect(preview?.sources[0]?.truncated).toBe(false);
+          expect(preview?.sources[0]?.diff).toContain("+const b = 2;");
+          const previewLogCalls = strictCalls
+            .slice(beforePreviewIdx)
+            .filter((c) => c.name === "read_git_log");
+          expect(previewLogCalls.map((c) => c.args.skip ?? 0)).toEqual([0, 100, 200]);
+          expect(previewLogCalls.map((c) => c.args.continuation)).toEqual([
+            undefined,
+            tokenPage1,
+            tokenPage2,
+          ]);
+          expect(previewLogCalls.every((c) => c.args.first_parent === true)).toBe(true);
+          expect(previewLogCalls.every((c) => c.args.sub_repo === "frontend")).toBe(true);
+
+          // Path B: direct pagination via explicit baseRef (no preloadedFirstPage).
+          const beforeDirectIdx = strictCalls.length;
+          const directCommits = yield* readRemoteBranchCommitsIfRemote(
+            { cwd: `${strictFixture.placeholder}/frontend`, baseRef: "main" },
+            { transport: strictTransport, enableSessionPool: true },
+          );
+          expect(directCommits?.commits.length).toBe(100);
+          expect(directCommits?.commits[0]?.sha).toBe(headSha);
+          const directLogCalls = strictCalls
+            .slice(beforeDirectIdx)
+            .filter((c) => c.name === "read_git_log");
+          expect(directLogCalls.map((c) => c.args.skip ?? 0)).toEqual([0, 100, 200]);
+          expect(directLogCalls.map((c) => c.args.continuation)).toEqual([
+            undefined,
+            tokenPage1,
+            tokenPage2,
+          ]);
+          expect(directLogCalls.every((c) => c.args.first_parent === true)).toBe(true);
+          expect(directLogCalls.every((c) => c.args.sub_repo === "frontend")).toBe(true);
+        }).pipe(Effect.provide(strictFixture.layer));
+
+        // 2. Legacy runner compatibility: omits suggested_call/continuation -> client omits continuation on page > 0.
+        const legacyFixture = yield* makeFixture("subrepo-log-cont-legacy");
+        const legacyCalls: Array<RecordedToolCall> = [];
+        const legacyTransport = makePaginatedLogTransport({
+          emitContinuation: false,
+          requireContinuation: false,
+          calls: legacyCalls,
+        });
+
+        yield* Effect.gen(function* () {
+          yield* legacyFixture.init;
+          const legacyPreview = yield* readRemoteDiffPreviewIfRemote(
+            { cwd: `${legacyFixture.placeholder}/frontend`, sourceKind: "branch-range" },
+            { transport: legacyTransport, enableSessionPool: true },
+          );
+          expect(legacyPreview?.incomplete).toBeUndefined();
+          expect(legacyPreview?.sources[0]?.baseRef).toBe("main");
+          expect(legacyPreview?.sources[0]?.truncated).toBe(false);
+
+          const legacyLogCalls = legacyCalls.filter((c) => c.name === "read_git_log");
+          expect(legacyLogCalls.map((c) => c.args.skip ?? 0)).toEqual([0, 100, 200]);
+          expect(legacyLogCalls.every((c) => !("continuation" in c.args))).toBe(true);
+        }).pipe(Effect.provide(legacyFixture.layer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
