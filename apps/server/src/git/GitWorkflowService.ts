@@ -43,7 +43,10 @@ import {
   isRemotePlaceholderPath,
   isWindowsNetworkPath,
 } from "../workspace/RemoteBinding.ts";
-import { readRemoteLocalStatusIfRemote } from "../workspace/RemoteGitAdapter.ts";
+import {
+  invalidateRemoteGitCacheForCwd,
+  readRemoteLocalStatusIfRemote,
+} from "../workspace/RemoteGitAdapter.ts";
 
 export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
@@ -514,7 +517,10 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    invalidateLocalStatus: gitManager.invalidateLocalStatus,
+    invalidateLocalStatus: Effect.fn("GitWorkflowService.invalidateLocalStatus")(function* (cwd) {
+      yield* gitManager.invalidateLocalStatus(cwd);
+      yield* invalidateRemoteGitCacheForCwd(cwd, capturedRemoteServices);
+    }),
     invalidateRemoteStatus: gitManager.invalidateRemoteStatus,
     readStatusRefreshRefs: Effect.fn("GitWorkflowService.readStatusRefreshRefs")(function* (cwd) {
       const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
@@ -533,7 +539,10 @@ export const make = Effect.gen(function* () {
       if (inspected.kind !== "native") return null;
       return yield* git.readRefSnapshot(cwd, refs);
     }),
-    invalidateStatus: gitManager.invalidateStatus,
+    invalidateStatus: Effect.fn("GitWorkflowService.invalidateStatus")(function* (cwd) {
+      yield* gitManager.invalidateStatus(cwd);
+      yield* invalidateRemoteGitCacheForCwd(cwd, capturedRemoteServices);
+    }),
     headPath: Effect.fn("GitWorkflowService.headPath")(function* (cwd) {
       const inspected = yield* inspectRemoteWorkspaceCwd(cwd, capturedRemoteServices);
       if (inspected.kind !== "native") return null;

@@ -38,6 +38,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { captureOptionalRemoteServices } from "../workspace/RemoteBinding.ts";
+import { invalidateRemoteGitCacheForCwd } from "../workspace/RemoteGitAdapter.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
@@ -341,6 +343,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const capturedRemoteServices = yield* captureOptionalRemoteServices();
   // A shell merge or close sends no event, and the branch lookup caches an open pull request for
   // a minute, so these threads' next lookup reads the host fresh.
   const shellClosedThreads = new Set<ThreadId>();
@@ -507,10 +510,18 @@ export const make = Effect.gen(function* () {
     if (mergedPullRequest !== null) {
       // Invalidate checkout caches on merge; cached open branches would delay settlement beyond this sweep.
       const cwds = [...new Set(lookupCwdByThreadId.values())];
-      yield* Effect.forEach(cwds, (cwd) => git.invalidateStatus(cwd), {
-        concurrency: 8,
-        discard: true,
-      });
+      yield* Effect.forEach(
+        cwds,
+        (cwd) =>
+          Effect.all([
+            git.invalidateStatus(cwd),
+            invalidateRemoteGitCacheForCwd(cwd, capturedRemoteServices),
+          ]),
+        {
+          concurrency: 8,
+          discard: true,
+        },
+      );
     }
     const lookupKey = (thread: (typeof lookupCandidates)[number]) => {
       const reference = thread.linkedPullRequest ?? thread.branchPullRequest;

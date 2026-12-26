@@ -10,7 +10,8 @@ import {
   RemoteRoutes,
   type RemoteBinding,
 } from "./RemoteBinding.ts";
-import { connectWorkspace, workspacePolicy } from "./RemotePolicy.ts";
+import { connectWorkspace, parseZxczV1InitCapabilities, workspacePolicy } from "./RemotePolicy.ts";
+import { runCachedRemoteGitRead } from "./RemoteGitCache.ts";
 import { parseWorkspaceJson } from "./RemoteRevision.ts";
 
 const binding: RemoteBinding = {
@@ -2123,4 +2124,320 @@ it("does not redact relative workspace paths containing /root, /home/, or /Users
 
   const preserved = "https://example.com/Users/guide packages/home/index.ts";
   expect(policy.redactMetadata(preserved)).toBe(preserved);
+});
+
+it("parses bounded zxcz-v1.1 capabilities, ignores invalid optional fields, and does not leak activeWrites on rejected writes", async () => {
+  const valid = parseZxczV1InitCapabilities({
+    capabilities: {
+      experimental: {
+        zxcz: {
+          surface: "zxcz-v1",
+          protocol_version: "1.1",
+          current_admission_seq: 7,
+          metadata_source: "runner",
+          os: "darwin",
+          arch: "arm64",
+          max_output_bytes: 262144,
+          supported_tools: ["read_files", "run_shell"],
+          git_snapshot: true,
+          multi_repo: true,
+        },
+      },
+    },
+  });
+  expect(valid).toEqual({
+    surface: "zxcz-v1",
+    protocolVersion: "1.1",
+    currentAdmissionSeq: 7,
+    metadataSource: "runner",
+    os: "darwin",
+    arch: "arm64",
+    maxOutputBytes: 262144,
+    supportedTools: new Set(["read_files", "run_shell"]),
+    gitSnapshot: true,
+    multiRepo: true,
+  });
+
+  // Invalid optional fields are safely dropped without breaking v0.6.0 compatibility.
+  const degraded = parseZxczV1InitCapabilities({
+    capabilities: {
+      experimental: {
+        zxcz: {
+          surface: "zxcz-v1",
+          current_admission_seq: 2,
+          protocol_version: "bad protocol with spaces",
+          metadata_source: "unknown",
+          os: "x".repeat(128),
+          max_output_bytes: -1,
+          supported_tools: ["INVALID-NAME"],
+          git_snapshot: "yes",
+        },
+      },
+    },
+  });
+  expect(degraded).toEqual({
+    surface: "zxcz-v1",
+    currentAdmissionSeq: 2,
+    gitSnapshot: false,
+    multiRepo: false,
+  });
+
+  // Rejected/timed-out writes must not leak activeWrites and leave read caching permanently disabled.
+  const initHeaders: Array<string | null> = [];
+  const transport: typeof fetch = async (_url, init) => {
+    const req = JSON.parse(String(init?.body)) as {
+      readonly id?: number;
+      readonly method: string;
+      readonly params?: { readonly name?: string };
+    };
+    const headers = new Headers(init?.headers);
+    if (req.method === "initialize") {
+      initHeaders.push(headers.get("x-webcodex-mcp-project"));
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: {
+              zxcz: {
+                surface: "zxcz-v1",
+                protocol_version: "1.1",
+                current_admission_seq: 1,
+                metadata_source: "runner",
+                git_snapshot: false,
+                multi_repo: false,
+              },
+            },
+          },
+        },
+      });
+    }
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            "list_project_files",
+            "edit_project_files",
+            "list_jobs",
+            "fence_execution_requests",
+          ].map((name) => ({
+            name,
+            inputSchema: { type: "object", properties: { project: { type: "string" } } },
+          })),
+        },
+      });
+    }
+    if (req.params?.name === "edit_project_files") {
+      return new Response("bad request", { status: 400 });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        structuredContent: { success: true, output: { entries: [] } },
+        content: [{ type: "text", text: "ok" }],
+      },
+    });
+  };
+
+  const proxy = await connectWorkspace(binding, "test", transport, { toolTimeoutMs: 5_000 });
+  try {
+    expect(initHeaders).toEqual([binding.remoteProject]);
+    expect(proxy.getCapabilities?.()).toMatchObject({
+      surface: "zxcz-v1",
+      protocolVersion: "1.1",
+      metadataSource: "runner",
+    });
+    await expect(
+      proxy.handle({
+        method: "tools/call",
+        params: {
+          name: "edit_project_files",
+          arguments: { changes: [{ path: "a.ts", edits: [{ old_text: "a", new_text: "b" }] }] },
+        },
+      }),
+    ).rejects.toThrow();
+
+    // After failed write settles, activeWrites must be back to 0 so subsequent reads cache normally.
+    let runs = 0;
+    const readOnce = () =>
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint: binding.mcpEndpoint,
+        remoteProject: binding.remoteProject,
+        cacheKey: '["localStatus","probe"]',
+        callerSignal: new AbortController().signal,
+        run: async () => ({ count: ++runs }),
+      });
+    expect(await readOnce()).toEqual({ count: 1 });
+    expect(await readOnce()).toEqual({ count: 1 });
+  } finally {
+    proxy.close();
+  }
+});
+
+it("suppresses read caching while an async remote job remains active, restores caching when terminal, and retries past multiple overlapping writes", async () => {
+  let jobDone = false;
+  const transport: typeof fetch = async (_url, init) => {
+    const req = JSON.parse(String(init?.body)) as {
+      readonly id?: number;
+      readonly method: string;
+      readonly params?: { readonly name?: string };
+    };
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
+      });
+    }
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            "list_project_files",
+            "run_shell",
+            "observe_jobs",
+            "stop_job",
+            "list_jobs",
+            "fence_execution_requests",
+          ].map((name) => ({
+            name,
+            inputSchema: { type: "object", properties: { project: { type: "string" } } },
+          })),
+        },
+      });
+    }
+    if (req.params?.name === "run_shell") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: {
+              promoted_to_job: true,
+              job_id: "wc_job_async_1",
+              execution_state: "running",
+              lifecycle: "running",
+              terminal: false,
+              server_recovery_state: "none",
+              current_admission_seq: 2,
+            },
+            error: null,
+          },
+          content: [{ type: "text", text: "running" }],
+          isError: false,
+        },
+      });
+    }
+    if (req.params?.name === "observe_jobs") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: {
+              items: [
+                {
+                  index: 0,
+                  job_id: "wc_job_async_1",
+                  success: true,
+                  output: {
+                    job_id: "wc_job_async_1",
+                    lifecycle: jobDone ? "completed" : "running",
+                    terminal: jobDone,
+                    server_recovery_state: "none",
+                  },
+                },
+              ],
+            },
+            error: null,
+          },
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+      });
+    }
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        structuredContent: { success: true, output: { entries: [] } },
+        content: [{ type: "text", text: "ok" }],
+      },
+    });
+  };
+
+  const proxy = await connectWorkspace(binding, "test", transport);
+  try {
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "run_shell", arguments: { command: "sleep 1" } },
+    });
+    expect(proxy.hasPendingStopWork?.()).toBe(true);
+
+    // While async job is running, reads must bypass cache and never store intermediate snapshots.
+    let reads = 0;
+    const readProbe = () =>
+      runCachedRemoteGitRead({
+        transport,
+        mcpEndpoint: binding.mcpEndpoint,
+        remoteProject: binding.remoteProject,
+        cacheKey: '["localStatus","async-job"]',
+        callerSignal: new AbortController().signal,
+        run: async () => ({ count: ++reads }),
+      });
+    expect(await readProbe()).toEqual({ count: 1 });
+    expect(await readProbe()).toEqual({ count: 2 });
+
+    // Once job completes via observe_jobs, caching resumes cleanly.
+    jobDone = true;
+    await proxy.handle({
+      method: "tools/call",
+      params: { name: "observe_jobs", arguments: { items: [{ job_id: "wc_job_async_1" }] } },
+    });
+    expect(proxy.hasPendingStopWork?.()).toBe(false);
+    expect(await readProbe()).toEqual({ count: 3 });
+    expect(await readProbe()).toEqual({ count: 3 });
+  } finally {
+    proxy.close();
+  }
+
+  // Retries past two back-to-back overlapping writes and returns post-second-write data.
+  let attempt = 0;
+  const fresh = await runCachedRemoteGitRead({
+    transport,
+    mcpEndpoint: binding.mcpEndpoint,
+    remoteProject: binding.remoteProject,
+    cacheKey: '["localStatus","double-overlap"]',
+    callerSignal: new AbortController().signal,
+    run: async () => {
+      attempt += 1;
+      if (attempt <= 2) {
+        // Simulate a write completing while attempts 1 and 2 are in-flight.
+        const { invalidateRemoteGitCacheForProject } = await import("./RemoteGitCache.ts");
+        invalidateRemoteGitCacheForProject(transport, binding.mcpEndpoint, binding.remoteProject);
+      }
+      return { version: attempt };
+    },
+  });
+  expect(fresh).toEqual({ version: 3 });
 });

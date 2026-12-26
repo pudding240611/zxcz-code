@@ -1,0 +1,309 @@
+const DEFAULT_CACHE_TTL_MS = 5_000;
+const MAX_CACHE_ENTRIES = 64;
+const MAX_SCOPE_ENTRIES = 256;
+const MAX_STALE_READ_RETRIES = 4;
+
+interface ScopeState {
+  generation: number;
+  activeWrites: number;
+}
+
+interface CacheEntry {
+  readonly scopeKey: string;
+  readonly value: unknown;
+  readonly expiresAt: number;
+}
+
+interface RemoteGitCacheBucket {
+  nextGeneration: number;
+  evictedGenerationFloor: number;
+  readonly scopes: Map<string, ScopeState>;
+  readonly entries: Map<string, CacheEntry>;
+  readonly inFlight: Map<string, Promise<unknown>>;
+}
+
+function createBucket(): RemoteGitCacheBucket {
+  return {
+    nextGeneration: 0,
+    evictedGenerationFloor: 0,
+    scopes: new Map(),
+    entries: new Map(),
+    inFlight: new Map(),
+  };
+}
+
+const defaultRemoteGitCacheBucket = createBucket();
+const cacheBucketsByTransport = new WeakMap<typeof fetch, RemoteGitCacheBucket>();
+
+export function isDefaultRemoteTransport(transport: typeof fetch | undefined): boolean {
+  return transport === undefined || transport === globalThis.fetch;
+}
+
+function getCacheBucket(transport: typeof fetch | undefined): RemoteGitCacheBucket {
+  if (isDefaultRemoteTransport(transport)) {
+    return defaultRemoteGitCacheBucket;
+  }
+  const custom = transport!;
+  let bucket = cacheBucketsByTransport.get(custom);
+  if (!bucket) {
+    bucket = createBucket();
+    cacheBucketsByTransport.set(custom, bucket);
+  }
+  return bucket;
+}
+
+function makeScopeKey(mcpEndpoint: string, remoteProject: string): string {
+  return `${mcpEndpoint}\0${remoteProject}`;
+}
+
+function evictIdleScopesIfNeeded(bucket: RemoteGitCacheBucket): void {
+  if (bucket.scopes.size < MAX_SCOPE_ENTRIES) return;
+  for (const [key, state] of bucket.scopes) {
+    if (bucket.scopes.size < MAX_SCOPE_ENTRIES) break;
+    if (state.activeWrites > 0) continue;
+    bucket.evictedGenerationFloor = Math.max(bucket.evictedGenerationFloor, state.generation);
+    bucket.scopes.delete(key);
+  }
+}
+
+function getScopeState(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState | undefined {
+  const existing = bucket.scopes.get(scopeKey);
+  if (!existing) return undefined;
+  bucket.scopes.delete(scopeKey);
+  bucket.scopes.set(scopeKey, existing);
+  return existing;
+}
+
+function getOrCreateScopeState(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState {
+  const existing = getScopeState(bucket, scopeKey);
+  if (existing) return existing;
+  evictIdleScopesIfNeeded(bucket);
+  const created: ScopeState = {
+    generation: bucket.evictedGenerationFloor,
+    activeWrites: 0,
+  };
+  bucket.scopes.set(scopeKey, created);
+  return created;
+}
+
+function getScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): number {
+  return bucket.scopes.get(scopeKey)?.generation ?? bucket.evictedGenerationFloor;
+}
+
+function isScopeWriteActive(bucket: RemoteGitCacheBucket, scopeKey: string): boolean {
+  return (bucket.scopes.get(scopeKey)?.activeWrites ?? 0) > 0;
+}
+
+function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void {
+  for (const [key, entry] of bucket.entries) {
+    if (entry.scopeKey === scopeKey) {
+      bucket.entries.delete(key);
+    }
+  }
+}
+
+function bumpScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState {
+  const state = getOrCreateScopeState(bucket, scopeKey);
+  bucket.nextGeneration += 1;
+  state.generation = bucket.nextGeneration;
+  purgeScopeEntries(bucket, scopeKey);
+  return state;
+}
+
+export function beginRemoteWrite(
+  transport: typeof fetch | undefined,
+  mcpEndpoint: string,
+  remoteProject: string,
+): void {
+  const bucket = getCacheBucket(transport);
+  const scopeKey = makeScopeKey(mcpEndpoint, remoteProject);
+  const state = bumpScopeGeneration(bucket, scopeKey);
+  state.activeWrites += 1;
+}
+
+export function endRemoteWrite(
+  transport: typeof fetch | undefined,
+  mcpEndpoint: string,
+  remoteProject: string,
+): void {
+  const bucket = getCacheBucket(transport);
+  const scopeKey = makeScopeKey(mcpEndpoint, remoteProject);
+  const state = bumpScopeGeneration(bucket, scopeKey);
+  state.activeWrites = Math.max(0, state.activeWrites - 1);
+}
+
+export function invalidateRemoteGitCacheForProject(
+  transport: typeof fetch | undefined,
+  mcpEndpoint: string,
+  remoteProject: string,
+): void {
+  const bucket = getCacheBucket(transport);
+  const scopeKey = makeScopeKey(mcpEndpoint, remoteProject);
+  bumpScopeGeneration(bucket, scopeKey);
+}
+
+function deepFreezeCacheValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreezeCacheValue(item);
+    }
+    return Object.freeze(value);
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  for (const prop of Object.values(value as Record<string, unknown>)) {
+    deepFreezeCacheValue(prop);
+  }
+  return Object.freeze(value);
+}
+
+function raceWithCallerAbort<A>(promise: Promise<A>, signal: AbortSignal): Promise<A> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Aborted"));
+  }
+  return new Promise<A>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function encodeCacheOptionalString(
+  value: string | undefined,
+): readonly ["u"] | readonly ["s", string] {
+  return value === undefined ? ["u"] : ["s", value];
+}
+
+export function encodeCacheNullableString(
+  value: string | null | undefined,
+): readonly ["u"] | readonly ["n"] | readonly ["s", string] {
+  if (value === undefined) return ["u"];
+  if (value === null) return ["n"];
+  return ["s", value];
+}
+
+export function encodeCacheOptionalBoolean(
+  value: boolean | undefined,
+): readonly ["u"] | readonly ["b", boolean] {
+  return value === undefined ? ["u"] : ["b", value];
+}
+
+function storeCacheEntry<A>(
+  bucket: RemoteGitCacheBucket,
+  scopeKey: string,
+  cacheKey: string,
+  value: A,
+  ttlMs: number,
+): A {
+  const frozen = deepFreezeCacheValue(value);
+  const storeNow = performance.now();
+  for (const [entryKey, entry] of bucket.entries) {
+    if (entry.expiresAt <= storeNow) {
+      bucket.entries.delete(entryKey);
+    }
+  }
+  bucket.entries.delete(cacheKey);
+  while (bucket.entries.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = bucket.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    bucket.entries.delete(oldestKey);
+  }
+  bucket.entries.set(cacheKey, {
+    scopeKey,
+    value: frozen,
+    expiresAt: storeNow + ttlMs,
+  });
+  return frozen;
+}
+
+export async function runCachedRemoteGitRead<A>(input: {
+  readonly transport: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly cacheKey: string;
+  readonly ttlMs?: number | undefined;
+  readonly callerSignal: AbortSignal;
+  readonly isCacheable?: ((value: NoInfer<A>) => boolean) | undefined;
+  readonly run: () => Promise<A>;
+}): Promise<A> {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const ttlMs = Math.max(1, Math.floor(input.ttlMs ?? DEFAULT_CACHE_TTL_MS));
+
+  const executeAttempt = async (attempt: number): Promise<A> => {
+    if (input.callerSignal.aborted) {
+      throw input.callerSignal.reason ?? new Error("Aborted");
+    }
+    const now = performance.now();
+    const startGen = getScopeGeneration(bucket, scopeKey);
+    if (!isScopeWriteActive(bucket, scopeKey)) {
+      const cached = bucket.entries.get(input.cacheKey);
+      if (cached) {
+        if (cached.expiresAt > now) {
+          bucket.entries.delete(input.cacheKey);
+          bucket.entries.set(input.cacheKey, cached);
+          return cached.value as A;
+        }
+        bucket.entries.delete(input.cacheKey);
+      }
+    }
+
+    const inFlightKey = `${input.cacheKey}\0${startGen}`;
+    let shared = bucket.inFlight.get(inFlightKey) as Promise<A> | undefined;
+    if (!shared) {
+      shared = input
+        .run()
+        .then((value) => {
+          if (
+            getScopeGeneration(bucket, scopeKey) === startGen &&
+            !isScopeWriteActive(bucket, scopeKey) &&
+            (input.isCacheable?.(value) ?? true)
+          ) {
+            return storeCacheEntry(bucket, scopeKey, input.cacheKey, value, ttlMs);
+          }
+          return value;
+        })
+        .finally(() => {
+          if (bucket.inFlight.get(inFlightKey) === shared) {
+            bucket.inFlight.delete(inFlightKey);
+          }
+        });
+      // Prevent unhandled rejections if all callers abort before the shared read settles.
+      shared.catch(() => undefined);
+      bucket.inFlight.set(inFlightKey, shared);
+    }
+
+    const result = await raceWithCallerAbort(shared, input.callerSignal);
+    const currentGen = getScopeGeneration(bucket, scopeKey);
+    if (currentGen !== startGen) {
+      if (input.callerSignal.aborted) {
+        throw input.callerSignal.reason ?? new Error("Aborted");
+      }
+      // If a remote write/job is still active, return the live uncached snapshot without spinning.
+      if (isScopeWriteActive(bucket, scopeKey)) {
+        return result;
+      }
+      if (attempt < MAX_STALE_READ_RETRIES) {
+        return executeAttempt(attempt + 1);
+      }
+      throw new Error("Remote workspace changed concurrently during read.");
+    }
+
+    return result;
+  };
+
+  return executeAttempt(0);
+}
