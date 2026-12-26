@@ -113,12 +113,12 @@ describe("resolveMobileRemoteSubRepos", () => {
       vcsStatus: makeStatus({
         isRepo: false,
         subRepos: [
-          {
-            path: "../escape",
-            branch: "main",
-            clean: true,
-            dirtyCount: 0,
-          },
+          { path: "../escape", branch: "main", clean: true, dirtyCount: 0 },
+          { path: "a/../b", branch: "main", clean: true, dirtyCount: 0 },
+          { path: "./sub", branch: "main", clean: true, dirtyCount: 0 },
+          { path: "/abs", branch: "main", clean: true, dirtyCount: 0 },
+          { path: "sub\\win", branch: "main", clean: true, dirtyCount: 0 },
+          { path: "sub\0evil", branch: "main", clean: true, dirtyCount: 0 },
           {
             path: "apps/mobile",
             branch: null,

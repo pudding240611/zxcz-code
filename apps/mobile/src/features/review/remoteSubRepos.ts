@@ -1,4 +1,7 @@
-import { threadGitRepositories } from "@t3tools/client-runtime/state/thread-repositories";
+import {
+  normalizeSafeRemoteSubRepoPath,
+  threadGitRepositories,
+} from "@t3tools/client-runtime/state/thread-repositories";
 import type { VcsStatusResult } from "@t3tools/contracts";
 
 export interface MobileRemoteSubRepo {
@@ -17,23 +20,6 @@ export interface MobileRemoteSubRepoState {
   readonly truncated: boolean;
 }
 
-function isSafeSubRepoRelativePath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed.startsWith("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("\0")
-  ) {
-    return false;
-  }
-  const normalized = trimmed.replace(/\/+$/g, "");
-  if (normalized.length === 0) return false;
-  return normalized
-    .split("/")
-    .every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
-}
-
 export function resolveMobileRemoteSubRepos(input: {
   readonly threadCwd: string | null;
   readonly vcsStatus: VcsStatusResult | null | undefined;
@@ -50,25 +36,18 @@ export function resolveMobileRemoteSubRepos(input: {
     };
   }
 
-  const safeSubRepos = vcsStatus.subRepos.filter((repo) => isSafeSubRepoRelativePath(repo.path));
-  if (safeSubRepos.length === 0) {
-    return {
-      isMultiRepo: false,
-      subRepos: [],
-      selectedSubRepo: null,
-      activeDiffCwd: threadCwd,
-      truncated: false,
-    };
+  const metaByPath = new Map<string, (typeof vcsStatus.subRepos)[number]>();
+  for (const repo of vcsStatus.subRepos) {
+    const normalized = normalizeSafeRemoteSubRepoPath(repo.path);
+    if (normalized !== null && !metaByPath.has(normalized)) {
+      metaByPath.set(normalized, repo);
+    }
   }
-
-  const metaByPath = new Map(
-    safeSubRepos.map((repo) => [repo.path.trim().replace(/^\/+|\/+$/g, ""), repo]),
-  );
   const resolved = threadGitRepositories({
     changed: [],
     taskFolder: null,
     folders: null,
-    remoteSubRepos: safeSubRepos,
+    remoteSubRepos: vcsStatus.subRepos,
     threadCwd,
   });
 

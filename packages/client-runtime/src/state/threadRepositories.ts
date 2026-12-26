@@ -443,6 +443,26 @@ export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" |
   readonly remoteSubRepo?: boolean | undefined;
 };
 
+export function normalizeSafeRemoteSubRepoPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    isAbsolutePath(trimmed)
+  ) {
+    return null;
+  }
+  const normalized = trimmed.replace(/\/+$/g, "");
+  if (normalized.length === 0) return null;
+  return normalized
+    .split("/")
+    .every((segment) => segment.length > 0 && segment !== "." && segment !== "..")
+    ? normalized
+    : null;
+}
+
 function joinRemoteSubRepoPath(root: string, subPath: string): string {
   const cleanRoot = root.replace(/\/+$/, "");
   const cleanSub = subPath.replace(/^\/+/, "");
@@ -477,8 +497,8 @@ export function threadGitRepositories(input: {
   const remoteReached: ReadonlyArray<ThreadGitRepository> =
     input.threadCwd && input.remoteSubRepos && input.remoteSubRepos.length > 0
       ? input.remoteSubRepos.flatMap((sub) => {
-          const cleanSub = sub.path.trim().replace(/^\/+|\/+$/g, "");
-          if (cleanSub.length === 0) return [];
+          const cleanSub = normalizeSafeRemoteSubRepoPath(sub.path);
+          if (cleanSub === null) return [];
           const fullPath = joinRemoteSubRepoPath(input.threadCwd!, cleanSub);
           return [
             {

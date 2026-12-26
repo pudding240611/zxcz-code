@@ -15,6 +15,7 @@ import { deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
 import {
   addableTaskFolderRepositories,
   deriveTurnRepositoryChanges,
+  normalizeSafeRemoteSubRepoPath,
   pinnableThreadRepositories,
   pinThreadRepository,
   repositoryCheckpointScopeIds,
@@ -653,5 +654,66 @@ describe("turnDiffSections", () => {
     expect(repositorySectionForPath(sections, "../shared/x.ts")?.path).toBe("x.ts");
     expect(repositorySectionForPath(sections, "README.md")).toBeNull();
     expect(repositorySectionForPath(sections, "apiary/x.ts")).toBeNull();
+  });
+});
+
+describe("normalizeSafeRemoteSubRepoPath and threadGitRepositories", () => {
+  it.each([
+    ["", null],
+    ["   ", null],
+    [".", null],
+    ["..", null],
+    ["../escape", null],
+    ["a/../b", null],
+    ["./sub", null],
+    ["a/./b", null],
+    ["/abs", null],
+    ["/services/api", null],
+    ["C:/abs", null],
+    ["sub\\win", null],
+    ["sub\0evil", null],
+    ["a//b", null],
+    ["frontend", "frontend"],
+    ["services/api", "services/api"],
+    ["services/api/", "services/api"],
+    ["  packages/shared/ui/  ", "packages/shared/ui"],
+    ["..api", "..api"],
+    ["apps/.hidden", "apps/.hidden"],
+  ])("normalizes %j to %j", (rawPath, expected) => {
+    expect(normalizeSafeRemoteSubRepoPath(rawPath)).toBe(expected);
+  });
+
+  it("rejects unsafe remoteSubRepos paths centrally and joins valid nested sub-repos", () => {
+    const repositories = threadGitRepositories({
+      changed: [],
+      taskFolder: null,
+      folders: null,
+      threadCwd: "/home/dev/.zxcz-remote/proj-1/",
+      remoteSubRepos: [
+        { path: "" },
+        { path: "../escape" },
+        { path: "a/../b" },
+        { path: "./sub" },
+        { path: "/abs" },
+        { path: "sub\\win" },
+        { path: "sub\0evil" },
+        { path: "services/api" },
+        { path: "packages/web/app/" },
+      ],
+    });
+    expect(repositories).toEqual([
+      {
+        repositoryPath: "/home/dev/.zxcz-remote/proj-1/services/api",
+        name: "services/api",
+        cwd: "/home/dev/.zxcz-remote/proj-1/services/api",
+        remoteSubRepo: true,
+      },
+      {
+        repositoryPath: "/home/dev/.zxcz-remote/proj-1/packages/web/app",
+        name: "packages/web/app",
+        cwd: "/home/dev/.zxcz-remote/proj-1/packages/web/app",
+        remoteSubRepo: true,
+      },
+    ]);
   });
 });
