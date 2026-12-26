@@ -51,6 +51,10 @@ const FAST_RESET_TIER2_MS = 24 * HOUR_MS;
 const SESSION_NEAR_LIMIT_PERCENT = 90;
 const LONG_WINDOW_AHEAD_MARGIN_PERCENT = 15;
 const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
+const RECENT_ASSIGNMENT_WINDOW_MS = 5 * MINUTE_MS;
+const RECENT_ASSIGNMENT_SCORE_PENALTY = 12;
+const SOFT_AVOID_SCORE_PENALTY = 8;
+const MAX_SCOPE_ASSIGNMENT_KEYS = 1024;
 const COOLDOWN_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS] as const;
 const REMOTE_SUPPORTED_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort", "thought_level"] as const;
@@ -125,6 +129,9 @@ interface SelectForModelInput {
   readonly sourceOptions?: ReadonlyArray<ProviderOptionSelection> | undefined;
   readonly driverKind?: ProviderDriverKind | undefined;
   readonly preferredInstanceId?: ProviderInstanceId | undefined;
+  readonly balanceAccounts?: boolean | undefined;
+  readonly balanceScopeKey?: string | undefined;
+  readonly softAvoidInstanceId?: ProviderInstanceId | undefined;
   readonly projectId: ProjectId | null;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
@@ -141,6 +148,9 @@ interface SelectForModelInput {
 
 interface SelectForChainInput {
   readonly chain: ReadonlyArray<ModelSelection>;
+  readonly balanceAccounts?: boolean | undefined;
+  readonly balanceScopeKey?: string | undefined;
+  readonly softAvoidInstanceId?: ProviderInstanceId | undefined;
   readonly projectId: ProjectId | null;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
@@ -958,6 +968,12 @@ export function rankQuotaCandidates(input: {
   readonly sourceDriver?: ProviderDriverKind | undefined;
   readonly driverKind?: ProviderDriverKind | undefined;
   readonly preferredInstanceId?: ProviderInstanceId | undefined;
+  readonly balanceAccounts?: boolean | undefined;
+  readonly balanceScopeKey?: string | undefined;
+  readonly softAvoidInstanceId?: ProviderInstanceId | undefined;
+  readonly recentAssignmentCounts?: ReadonlyMap<ProviderInstanceId, number> | undefined;
+  readonly lastAssignedSeqByInstance?: ReadonlyMap<ProviderInstanceId, number> | undefined;
+  readonly lastAssignedSeqByScopeInstance?: ReadonlyMap<string, number> | undefined;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
   readonly allowBalanceRelay?: boolean | undefined;
@@ -967,12 +983,16 @@ export function rankQuotaCandidates(input: {
 }): ReadonlyArray<RankedQuotaCandidate> {
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const allowBalanceRelay = input.allowBalanceRelay ?? true;
+  const balanceAccounts = input.balanceAccounts ?? true;
   const pressureOrder = { available: 0, unknown: 1, ahead: 2, "near-limit": 3 } as const;
   const ranked: Array<
     RankedQuotaCandidate & {
       readonly configIndex: number;
       readonly sameDriver: boolean;
       readonly isPreferred: boolean;
+      readonly effectiveScore: number;
+      readonly scopeLastSeq: number;
+      readonly globalLastSeq: number;
     }
   > = [];
 
@@ -1050,6 +1070,26 @@ export function rankQuotaCandidates(input: {
             : 3;
     const pressure = pressureOrder[assessment.status];
     const routingPriority = instanceConfig?.routingPriority ?? 0;
+    const recentCount = balanceAccounts
+      ? (input.recentAssignmentCounts?.get(provider.instanceId) ?? 0)
+      : 0;
+    const softAvoidPenalty =
+      balanceAccounts &&
+      input.softAvoidInstanceId !== undefined &&
+      provider.instanceId === input.softAvoidInstanceId
+        ? SOFT_AVOID_SCORE_PENALTY
+        : 0;
+    const effectiveScore =
+      assessment.score - recentCount * RECENT_ASSIGNMENT_SCORE_PENALTY - softAvoidPenalty;
+    const scopeLastSeq =
+      balanceAccounts && input.balanceScopeKey !== undefined
+        ? (input.lastAssignedSeqByScopeInstance?.get(
+            `${input.balanceScopeKey}\0${provider.instanceId}`,
+          ) ?? 0)
+        : 0;
+    const globalLastSeq = balanceAccounts
+      ? (input.lastAssignedSeqByInstance?.get(provider.instanceId) ?? 0)
+      : 0;
     ranked.push({
       provider,
       modelSlug: resolvedModel.slug,
@@ -1073,6 +1113,9 @@ export function rankQuotaCandidates(input: {
       isPreferred:
         input.preferredInstanceId !== undefined &&
         provider.instanceId === input.preferredInstanceId,
+      effectiveScore,
+      scopeLastSeq,
+      globalLastSeq,
     });
   }
 
@@ -1080,13 +1123,19 @@ export function rankQuotaCandidates(input: {
     .toSorted((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.routingPriority !== b.routingPriority) return b.routingPriority - a.routingPriority;
-      if (a.isPreferred !== b.isPreferred) return Number(b.isPreferred) - Number(a.isPreferred);
+      if (!balanceAccounts && a.isPreferred !== b.isPreferred) {
+        return Number(b.isPreferred) - Number(a.isPreferred);
+      }
       if (a.tier === 1) {
         return (
           a.creditExpiresAtMs - b.creditExpiresAtMs ||
           a.pressure - b.pressure ||
           b.urgency - a.urgency ||
+          b.effectiveScore - a.effectiveScore ||
+          a.scopeLastSeq - b.scopeLastSeq ||
+          a.globalLastSeq - b.globalLastSeq ||
           Number(b.sameDriver) - Number(a.sameDriver) ||
+          Number(b.isPreferred) - Number(a.isPreferred) ||
           a.configIndex - b.configIndex
         );
       }
@@ -1094,19 +1143,36 @@ export function rankQuotaCandidates(input: {
         return (
           b.urgency - a.urgency ||
           a.earliestResetsAtMs - b.earliestResetsAtMs ||
+          b.effectiveScore - a.effectiveScore ||
           b.headroomPct - a.headroomPct ||
+          a.scopeLastSeq - b.scopeLastSeq ||
+          a.globalLastSeq - b.globalLastSeq ||
           Number(b.sameDriver) - Number(a.sameDriver) ||
+          Number(b.isPreferred) - Number(a.isPreferred) ||
           a.configIndex - b.configIndex
         );
       }
       return (
         a.pressure - b.pressure ||
-        b.score - a.score ||
+        b.effectiveScore - a.effectiveScore ||
+        a.scopeLastSeq - b.scopeLastSeq ||
+        a.globalLastSeq - b.globalLastSeq ||
         Number(b.sameDriver) - Number(a.sameDriver) ||
+        Number(b.isPreferred) - Number(a.isPreferred) ||
         a.configIndex - b.configIndex
       );
     })
-    .map(({ configIndex: _i, sameDriver: _s, isPreferred: _p, ...candidate }) => candidate);
+    .map(
+      ({
+        configIndex: _i,
+        sameDriver: _s,
+        isPreferred: _p,
+        effectiveScore: _e,
+        scopeLastSeq: _sl,
+        globalLastSeq: _gl,
+        ...candidate
+      }) => candidate,
+    );
 }
 
 export class QuotaRoutingService extends Context.Service<
@@ -1134,6 +1200,70 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettingsService.ServerSettingsService;
   const adapterRegistry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(new Map());
+  interface AssignmentLedger {
+    readonly seq: number;
+    readonly recentByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<number>>;
+    readonly lastSeqByInstance: ReadonlyMap<ProviderInstanceId, number>;
+    readonly lastSeqByScopeInstance: ReadonlyMap<string, number>;
+  }
+  const assignmentLedgerRef = yield* Ref.make<AssignmentLedger>({
+    seq: 0,
+    recentByInstance: new Map(),
+    lastSeqByInstance: new Map(),
+    lastSeqByScopeInstance: new Map(),
+  });
+
+  const snapshotBalancingState = (ledger: AssignmentLedger, nowMs: number) => {
+    const cutoff = nowMs - RECENT_ASSIGNMENT_WINDOW_MS;
+    const recentAssignmentCounts = new Map<ProviderInstanceId, number>();
+    for (const [instanceId, timestamps] of ledger.recentByInstance) {
+      let active = 0;
+      for (const ts of timestamps) {
+        if (ts >= cutoff) active += 1;
+      }
+      if (active > 0) recentAssignmentCounts.set(instanceId, active);
+    }
+    return {
+      recentAssignmentCounts,
+      lastAssignedSeqByInstance: ledger.lastSeqByInstance,
+      lastAssignedSeqByScopeInstance: ledger.lastSeqByScopeInstance,
+    };
+  };
+
+  const recordAssignment = (
+    instanceId: ProviderInstanceId,
+    balanceScopeKey: string | undefined,
+    nowMs: number,
+  ) =>
+    Ref.update(assignmentLedgerRef, (ledger) => {
+      const seq = ledger.seq + 1;
+      const cutoff = nowMs - RECENT_ASSIGNMENT_WINDOW_MS;
+      const nextRecent = new Map(ledger.recentByInstance);
+      const prevTimestamps = nextRecent.get(instanceId) ?? [];
+      const pruned = prevTimestamps.filter((ts) => ts >= cutoff);
+      pruned.push(nowMs);
+      nextRecent.set(instanceId, pruned);
+
+      const nextLastSeq = new Map(ledger.lastSeqByInstance);
+      nextLastSeq.set(instanceId, seq);
+
+      const nextScopeSeq = new Map(ledger.lastSeqByScopeInstance);
+      if (balanceScopeKey !== undefined) {
+        const key = `${balanceScopeKey}\0${instanceId}`;
+        nextScopeSeq.delete(key);
+        nextScopeSeq.set(key, seq);
+        if (nextScopeSeq.size > MAX_SCOPE_ASSIGNMENT_KEYS) {
+          const oldest = nextScopeSeq.keys().next().value;
+          if (oldest !== undefined) nextScopeSeq.delete(oldest);
+        }
+      }
+      return {
+        seq,
+        recentByInstance: nextRecent,
+        lastSeqByInstance: nextLastSeq,
+        lastSeqByScopeInstance: nextScopeSeq,
+      };
+    });
 
   const loadContext = Effect.fnUntraced(function* (input: {
     readonly providers?: ReadonlyArray<ServerProvider> | undefined;
@@ -1156,12 +1286,18 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const ctx = yield* loadContext(input);
     const cooldowns = yield* Ref.get(cooldownsRef);
+    const ledger = yield* Ref.get(assignmentLedgerRef);
+    const balancing = snapshotBalancingState(ledger, ctx.nowMs);
     const winner = rankQuotaCandidates({
       ...input,
       ...ctx,
+      ...balancing,
       cooldowns,
     })[0];
     if (!winner) return Option.none();
+    if (input.balanceAccounts !== false) {
+      yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, ctx.nowMs);
+    }
     const translatedOptions = translateModelOptionsForTarget({
       sourceOptions: input.sourceOptions,
       targetDescriptors: winner.descriptors,
@@ -1185,6 +1321,8 @@ const make = Effect.gen(function* () {
     if (input.chain.length === 0) return Option.none();
     const ctx = yield* loadContext(input);
     const cooldowns = yield* Ref.get(cooldownsRef);
+    const ledger = yield* Ref.get(assignmentLedgerRef);
+    const balancing = snapshotBalancingState(ledger, ctx.nowMs);
     const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     const allowBalanceRelay = input.allowBalanceRelay ?? true;
     const validate = input.validateCandidate;
@@ -1197,12 +1335,18 @@ const make = Effect.gen(function* () {
         model: entry.model,
         ...(entryProvider === undefined ? {} : { sourceDriver: entryProvider.driver }),
         preferredInstanceId: entry.instanceId,
+        ...(input.balanceAccounts === undefined ? {} : { balanceAccounts: input.balanceAccounts }),
+        ...(input.balanceScopeKey === undefined ? {} : { balanceScopeKey: input.balanceScopeKey }),
+        ...(input.softAvoidInstanceId === undefined
+          ? {}
+          : { softAvoidInstanceId: input.softAvoidInstanceId }),
         projectId: input.projectId,
         ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
         ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
         allowBalanceRelay,
         maxAgeMs,
         ...ctx,
+        ...balancing,
         cooldowns,
       });
 
@@ -1326,15 +1470,47 @@ const make = Effect.gen(function* () {
       });
 
       const subPick = yield* tryCandidates(subRanked);
-      if (Option.isSome(subPick)) return subPick;
+      if (Option.isSome(subPick)) {
+        if (input.balanceAccounts !== false) {
+          yield* recordAssignment(subPick.value.provider.instanceId, input.balanceScopeKey, ctx.nowMs);
+        }
+        return subPick;
+      }
 
       // Keep unprobed direct subscription ahead of Tier 4 balance relays.
       const directPick = yield* tryDirectEmptyCatalog();
-      if (Option.isSome(directPick) && directPick.value.tier < 4) return directPick;
+      if (Option.isSome(directPick) && directPick.value.tier < 4) {
+        if (input.balanceAccounts !== false) {
+          yield* recordAssignment(
+            directPick.value.provider.instanceId,
+            input.balanceScopeKey,
+            ctx.nowMs,
+          );
+        }
+        return directPick;
+      }
 
       const relayPick = yield* tryCandidates(relayRanked);
-      if (Option.isSome(relayPick)) return relayPick;
-      if (Option.isSome(directPick)) return directPick;
+      if (Option.isSome(relayPick)) {
+        if (input.balanceAccounts !== false) {
+          yield* recordAssignment(
+            relayPick.value.provider.instanceId,
+            input.balanceScopeKey,
+            ctx.nowMs,
+          );
+        }
+        return relayPick;
+      }
+      if (Option.isSome(directPick)) {
+        if (input.balanceAccounts !== false) {
+          yield* recordAssignment(
+            directPick.value.provider.instanceId,
+            input.balanceScopeKey,
+            ctx.nowMs,
+          );
+        }
+        return directPick;
+      }
     }
     return Option.none();
   });

@@ -1614,7 +1614,7 @@ const make = Effect.gen(function* () {
             remoteWorkspace,
             settings,
           });
-          if (!healthy || (isDefaultSelection && settings.modelOrchestration.enabled)) {
+          if (!healthy || isDefaultSelection) {
             const providers = yield* providerRegistry.getProviders;
             if (isDefaultSelection && settings.modelOrchestration.enabled) {
               const { chain, exhaustedFallbackSelection } =
