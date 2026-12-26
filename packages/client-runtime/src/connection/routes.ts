@@ -291,7 +291,9 @@ export function mergeLearnedRoutes(input: {
     // A loopback address names whichever device opens it, never the server.
     if (isLocalLoopbackHost(url.hostname)) continue;
     reported.set(url.origin, url);
-    if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
+    if (endpoint.kind === "tailnet" && isTailnetHostname(url.hostname)) {
+      tailscaleOrigins.add(url.origin);
+    }
   }
   const normalized = (url: string) => url.replace(/\/+$/, "");
   const known = new Set(
@@ -377,6 +379,29 @@ function tokenAllowsPlainHttp(
   );
 }
 
+function isTailnetHostname(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (host.endsWith(".ts.net")) return true;
+  if (host.startsWith("fd7a:115c:a1e0:")) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    const d = Number(ipv4[4]);
+    return a === 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255;
+  }
+  return false;
+}
+
+function isTailnetUrl(httpBaseUrl: string): boolean {
+  try {
+    return isTailnetHostname(new URL(httpBaseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether connecting over `route` would send a paired token over plain HTTP
  * that it wasn't paired over. Checked against the token the route borrows,
@@ -391,7 +416,9 @@ export function sendsTokenInClear(
   if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
     return false;
   }
-  if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
+  const verifiedTailnet =
+    (tailscale ?? profile.network === "tailscale") && isTailnetUrl(profile.httpBaseUrl);
+  if (verifiedTailnet || !profile.httpBaseUrl.startsWith("http:")) {
     return false;
   }
   const credentialId = credentialConnectionId(connectionRouteId(route.target));

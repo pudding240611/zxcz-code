@@ -782,12 +782,59 @@ function remoteHomeDir(
 
 function copyRegularFileIfExists(src: string, dst: string, mode = 0o600): void {
   try {
-    const stat = NodeFS.lstatSync(src);
+    // Follow managed shadow-home symlinks only when they resolve to a regular file.
+    const stat = NodeFS.statSync(src);
     if (!stat.isFile()) return;
     NodeFS.copyFileSync(src, dst);
     NodeFS.chmodSync(dst, mode);
   } catch {
     // Missing or unreadable optional auth/config file.
+  }
+}
+
+const CODEX_DISALLOWED_TOP_LEVEL_KEYS = new Set([
+  "developer_instructions",
+  "notify",
+  "sqlite_home",
+  "instructions",
+  "mcp_servers",
+  "projects",
+]);
+
+function sanitizeRemoteCodexConfigToml(raw: string): string {
+  const keptLines: Array<string> = [];
+  let skipSection = false;
+  for (const line of raw.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/u.exec(trimmed);
+    if (headerMatch) {
+      const section = headerMatch[1]!.trim();
+      const rootSection = section.split(".")[0]?.replace(/^["']|["']$/gu, "") ?? "";
+      skipSection = rootSection === "projects" || rootSection === "mcp_servers";
+      if (!skipSection) {
+        keptLines.push(line);
+      }
+      continue;
+    }
+    if (skipSection) continue;
+    const keyMatch = /^([A-Za-z0-9_-]+)\s*=/u.exec(trimmed);
+    if (keyMatch && CODEX_DISALLOWED_TOP_LEVEL_KEYS.has(keyMatch[1]!)) {
+      continue;
+    }
+    keptLines.push(line);
+  }
+  return keptLines.join("\n");
+}
+
+function writeSanitizedRemoteCodexConfig(src: string, dst: string): void {
+  try {
+    const stat = NodeFS.statSync(src);
+    if (!stat.isFile()) return;
+    const sanitized = sanitizeRemoteCodexConfigToml(NodeFS.readFileSync(src, "utf8"));
+    NodeFS.writeFileSync(dst, sanitized, { mode: 0o600 });
+    NodeFS.chmodSync(dst, 0o600);
+  } catch {
+    // Missing or unreadable optional config.toml.
   }
 }
 
@@ -804,12 +851,12 @@ export const prepareRemoteCodexHome = Effect.fn("RemoteProcessSandbox.prepareRem
       NodeFS.chmodSync(targetDir, 0o700);
       const sourceDir = input.sourceCodexHome?.trim();
       if (sourceDir) {
-        // Copy only auth and provider config; leave host skills, memories, and local session DBs out.
+        // Copy only auth and sanitized provider config; keep host projects, MCP servers, skills, and DBs out.
         copyRegularFileIfExists(
           NodePath.join(sourceDir, "auth.json"),
           NodePath.join(targetDir, "auth.json"),
         );
-        copyRegularFileIfExists(
+        writeSanitizedRemoteCodexConfig(
           NodePath.join(sourceDir, "config.toml"),
           NodePath.join(targetDir, "config.toml"),
         );

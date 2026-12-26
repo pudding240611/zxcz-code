@@ -427,7 +427,8 @@ export const AntigravityDriver: ProviderDriver<
         cwd,
         env: effectiveEnv,
         writablePaths: [runtimeTempDirectory],
-        sandboxTempParent: runtimeTempDirectory,
+        // Keep bwrap's synthetic /etc/* host backing files outside writablePaths.
+        sandboxTempParent: path.join(host.paths.stateDir, "antigravity-sandbox-tmp"),
         stateDir: host.paths.stateDir,
         preserveLoopbackSshConnection: true,
       }).pipe(

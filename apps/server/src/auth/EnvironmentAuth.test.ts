@@ -1125,11 +1125,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const mediaOnRpc = yield* Effect.flip(upgrade(Redacted.value(media.ticket), "rpc"));
         expect(mediaOnRpc._tag).toBe("ServerAuthInvalidCredentialError");
 
-        // Clients that predate ticket binding still connect with the unbound ticket they mint.
+        // A DPoP-bound session must still require a DPoP proof even for tickets minted on the bare route.
         const legacy = yield* serverAuth.issueWebSocketTicket(session);
-        expect((yield* upgrade(Redacted.value(legacy.ticket), "rpc")).sessionId).toBe(
-          session.sessionId,
-        );
+        const legacyWithoutProof = yield* Effect.flip(upgrade(Redacted.value(legacy.ticket), "rpc"));
+        expect(legacyWithoutProof._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(
+          (
+            yield* upgrade(
+              Redacted.value(legacy.ticket),
+              "rpc",
+              key.sign({
+                method: "GET",
+                url: socketUrl,
+                token: Redacted.value(legacy.ticket),
+                iat,
+              }),
+            )
+          ).sessionId,
+        ).toBe(session.sessionId);
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),

@@ -463,3 +463,68 @@ effectIt.effect(
       }
     }),
 );
+
+effectIt.effect(
+  "prepareRemoteCodexHome strips host projects/MCP config and follows managed shadow-home symlinks",
+  () =>
+    Effect.gen(function* () {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "zxcz-codex-home-"));
+      try {
+        const stateDir = NodePath.join(root, "state");
+        const realHome = NodePath.join(root, "real-codex");
+        const shadowHome = NodePath.join(root, "shadow-codex");
+        NodeFS.mkdirSync(realHome, { recursive: true });
+        NodeFS.mkdirSync(shadowHome, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(realHome, "auth.json"), '{"auth_mode":"chatgpt"}');
+        NodeFS.writeFileSync(
+          NodePath.join(realHome, "config.toml"),
+          [
+            'model = "gpt-6.2-sol"',
+            'developer_instructions = "secret host note"',
+            'notify = ["echo", "host"]',
+            'sqlite_home = "/home/dev/.codex/db"',
+            "",
+            "[model_providers.gateway]",
+            'name = "Gateway"',
+            "",
+            '[projects."/home/dev/secret-repo"]',
+            'trust_level = "trusted"',
+            "",
+            "[mcp_servers.private_host_mcp]",
+            'command = "/usr/local/bin/secret-mcp"',
+            'env = { API_KEY = "sk-host-secret" }',
+          ].join("\n"),
+        );
+        NodeFS.symlinkSync(
+          NodePath.join(realHome, "auth.json"),
+          NodePath.join(shadowHome, "auth.json"),
+        );
+        NodeFS.symlinkSync(
+          NodePath.join(realHome, "config.toml"),
+          NodePath.join(shadowHome, "config.toml"),
+        );
+
+        const targetDir = yield* prepareRemoteCodexHome({
+          stateDir,
+          instanceId: "codex-1",
+          projectId: "proj-1",
+          sourceCodexHome: shadowHome,
+        });
+
+        expect(NodeFS.readFileSync(NodePath.join(targetDir, "auth.json"), "utf8")).toContain(
+          "chatgpt",
+        );
+        const sanitized = NodeFS.readFileSync(NodePath.join(targetDir, "config.toml"), "utf8");
+        expect(sanitized).toContain('model = "gpt-6.2-sol"');
+        expect(sanitized).toContain("[model_providers.gateway]");
+        expect(sanitized).not.toContain("secret-repo");
+        expect(sanitized).not.toContain("private_host_mcp");
+        expect(sanitized).not.toContain("sk-host-secret");
+        expect(sanitized).not.toContain("developer_instructions");
+        expect(sanitized).not.toContain("sqlite_home");
+        expect(sanitized).not.toContain("notify");
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);

@@ -1871,3 +1871,61 @@ effectIt.effect(
       }
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "preserves borrowedFromParent handoff when a child re-binds over priorPending (#420)",
+  () =>
+    Effect.sync(() => {
+      const routes = new RemoteRoutes();
+      const parentThread = ThreadId.make("parent-handoff-420");
+      const childThread = ThreadId.make("child-handoff-420");
+      const unrelatedThread = ThreadId.make("unrelated-handoff-420");
+
+      const releaseParent = routes.bind(parentThread, REMOTE_BINDING, {
+        handle: async () => ({}),
+        close: () => {},
+      });
+
+      let hasPending = true;
+      const releaseChild1 = routes.bind(
+        childThread,
+        REMOTE_BINDING,
+        {
+          handle: async () => ({}),
+          close: () => {},
+          hasPendingStopWork: () => hasPending,
+          exportPendingState: () => ({ trackedJobIds: ["job-1"] }),
+        },
+        { parentThreadId: parentThread },
+      );
+      expect(routes.isWriteHandedOff(parentThread)).toBe(true);
+      releaseChild1();
+      // Child moved to pendingStopEntries while holding writer lease.
+      expect(routes.isWriteHandedOff(parentThread)).toBe(true);
+
+      // Child re-binds over priorPending, then finishes cleanly.
+      hasPending = false;
+      const releaseChild2 = routes.bind(
+        childThread,
+        REMOTE_BINDING,
+        {
+          handle: async () => ({}),
+          close: () => {},
+          hasPendingStopWork: () => false,
+        },
+        { parentThreadId: parentThread },
+      );
+      releaseChild2();
+
+      // Write lease must return to parentThread, clearing handedOffTo and blocking unrelated writers.
+      expect(routes.isWriteHandedOff(parentThread)).toBe(false);
+      expect(() =>
+        routes.bind(unrelatedThread, REMOTE_BINDING, {
+          handle: async () => ({}),
+          close: () => {},
+        }),
+      ).toThrow(/Remote workspace busy/);
+
+      releaseParent();
+    }),
+);
