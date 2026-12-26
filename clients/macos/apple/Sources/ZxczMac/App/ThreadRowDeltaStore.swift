@@ -8,6 +8,24 @@ struct ExactItemID: Hashable, Sendable {
     init(_ string: String) { self.utf8 = Array(string.utf8) }
 }
 
+private enum EphemeralContentHashCounter {
+    private static let lock = NSLock()
+    private static var counter: UInt64 = 1
+
+    static func next() -> UInt64 {
+        lock.lock()
+        let seq = counter
+        counter &+= 1
+        if counter == 0 { counter = 1 }
+        lock.unlock()
+        var z = seq &+ 0x9e37_79b9_7f4a_7c15
+        z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+        z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+        z ^= z >> 31
+        return z == 0 ? 1 : z
+    }
+}
+
 protocol TranscriptRowPatchable {
     var position: UInt64 { get set }
     var itemId: String { get }
@@ -41,6 +59,9 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
     let itemId: String
     var row: Row
     @ObservationIgnored private(set) var contentVersion: UInt64 = 0
+    /// O(1) non-zero synthetic digest assigned on in-place streaming appends so callers do not
+    /// re-hash the full accumulated text on every token; cleared when replaced by a full upsert.
+    @ObservationIgnored private(set) var ephemeralContentHash: UInt64 = 0
     var id: ExactItemID { exactId }
 
     init(_ row: Row) {
@@ -51,6 +72,7 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 
     func replace(with next: Row) {
         row = next
+        ephemeralContentHash = 0
         contentVersion &+= 1
     }
 
@@ -71,6 +93,7 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
         row.streaming = append.streaming
         row.updatedAt = append.updatedAt
         row.didApplyTextAppend()
+        ephemeralContentHash = EphemeralContentHashCounter.next()
         contentVersion &+= 1
     }
 }
@@ -80,14 +103,54 @@ final class ObservableTranscriptRow<Row: TranscriptRowPatchable>: Identifiable {
 /// O(1) on streaming ticks even while views retain displayed row references.
 @Observable
 final class ThreadRowStore<Row: TranscriptRowPatchable> {
+    private static var maxTrackedInPlaceMutations: Int { 64 }
     private(set) var rows: [ObservableTranscriptRow<Row>] = []
     private(set) var mutationRevision: UInt64 = 0
     @ObservationIgnored private var indexByItemId: [ExactItemID: Int] = [:]
     /// Monotonically incremented only when `rows` membership or ordering changes (not on in-place streaming appends).
     @ObservationIgnored private(set) var structureVersion: UInt64 = 0
+    @ObservationIgnored private var inPlaceMutations: [(revision: UInt64, index: Int)] = []
+    @ObservationIgnored private var inPlaceTrackingFloorRevision: UInt64 = 0
 
     var count: Int { rows.count }
     var indexCount: Int { indexByItemId.count }
+
+    /// Returns raw row indices mutated in place since `sinceRevision` when `structureVersion` has
+    /// not changed and tracking has not fallen behind `sinceRevision`; otherwise returns `nil`.
+    func inPlaceMutatedIndices(sinceRevision: UInt64, expectedStructureVersion: UInt64) -> IndexSet? {
+        guard structureVersion == expectedStructureVersion else { return nil }
+        if sinceRevision == mutationRevision { return IndexSet() }
+        guard sinceRevision < mutationRevision, sinceRevision >= inPlaceTrackingFloorRevision else { return nil }
+        var indices = IndexSet()
+        for entry in inPlaceMutations where entry.revision > sinceRevision {
+            indices.insert(entry.index)
+        }
+        return indices
+    }
+
+    private func resetInPlaceTracking(atRevision revision: UInt64) {
+        inPlaceMutations.removeAll(keepingCapacity: true)
+        inPlaceTrackingFloorRevision = revision
+    }
+
+    private func recordInPlaceMutations(_ indices: [Int], atRevision revision: UInt64) {
+        guard !indices.isEmpty else { return }
+        if indices.count > Self.maxTrackedInPlaceMutations {
+            resetInPlaceTracking(atRevision: revision)
+            return
+        }
+        for idx in indices {
+            inPlaceMutations.append((revision: revision, index: idx))
+        }
+        while inPlaceMutations.count > Self.maxTrackedInPlaceMutations, let oldestRevision = inPlaceMutations.first?.revision {
+            var dropCount = 0
+            while dropCount < inPlaceMutations.count && inPlaceMutations[dropCount].revision == oldestRevision {
+                dropCount += 1
+            }
+            inPlaceMutations.removeFirst(dropCount)
+            inPlaceTrackingFloorRevision = oldestRevision
+        }
+    }
 
     func index(for itemId: String) -> Int? { indexByItemId[ExactItemID(itemId)] }
 
@@ -103,6 +166,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
             rows = []
             mutationRevision &+= 1
             structureVersion &+= 1
+            resetInPlaceTracking(atRevision: mutationRevision)
         }
     }
 
@@ -119,6 +183,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         rows = next
         mutationRevision &+= 1
         structureVersion &+= 1
+        resetInPlaceTracking(atRevision: mutationRevision)
     }
 
     func apply<Append: TranscriptRowTextAppendable>(
@@ -126,11 +191,18 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         upserts: [Row],
         textAppends: [Append]
     ) {
+        let structureBefore = structureVersion
+        var inPlaceIndices: [Int] = []
         if !removedItemIds.isEmpty { applyRemovals(removedItemIds) }
-        if !upserts.isEmpty { applyUpserts(upserts) }
-        if !textAppends.isEmpty { applyTextAppends(textAppends) }
+        if !upserts.isEmpty { applyUpserts(upserts, inPlaceIndices: &inPlaceIndices) }
+        if !textAppends.isEmpty { applyTextAppends(textAppends, inPlaceIndices: &inPlaceIndices) }
         if !removedItemIds.isEmpty || !upserts.isEmpty || !textAppends.isEmpty {
             mutationRevision &+= 1
+            if structureVersion != structureBefore {
+                resetInPlaceTracking(atRevision: mutationRevision)
+            } else {
+                recordInPlaceMutations(inPlaceIndices, atRevision: mutationRevision)
+            }
         }
     }
 
@@ -189,7 +261,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         structureVersion &+= 1
     }
 
-    private func applyUpserts(_ upserts: [Row]) {
+    private func applyUpserts(_ upserts: [Row], inPlaceIndices: inout [Int]) {
         if upserts.count == 1 {
             let row = upserts[0]
             let key = ExactItemID(row.itemId)
@@ -198,6 +270,7 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
                 if existing == pos {
                     // Mutate the existing row box without touching `rows` (zero array CoW).
                     rows[pos].replace(with: row)
+                    inPlaceIndices.append(pos)
                     return
                 }
             } else if pos == rows.count {
@@ -236,6 +309,9 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
                 let pos = Int(clamping: row.position)
                 if pos < initialCount {
                     rows[pos].replace(with: row)
+                    if simulatedCount == initialCount {
+                        inPlaceIndices.append(pos)
+                    }
                 } else {
                     let appendedIndex = rows.count
                     let model = ObservableTranscriptRow(row)
@@ -275,19 +351,25 @@ final class ThreadRowStore<Row: TranscriptRowPatchable> {
         structureVersion &+= 1
     }
 
-    private func applyTextAppends<Append: TranscriptRowTextAppendable>(_ textAppends: [Append]) {
+    private func applyTextAppends<Append: TranscriptRowTextAppendable>(
+        _ textAppends: [Append],
+        inPlaceIndices: inout [Int]
+    ) {
         for append in textAppends {
             let key = ExactItemID(append.itemId)
             let hint = Int(clamping: append.position)
-            let model: ObservableTranscriptRow<Row>?
+            let resolvedIndex: Int?
             if hint < rows.count && rows[hint].exactId == key {
-                model = rows[hint]
+                resolvedIndex = hint
             } else if let mapped = indexByItemId[key], mapped < rows.count, rows[mapped].exactId == key {
-                model = rows[mapped]
+                resolvedIndex = mapped
             } else {
-                model = nil
+                resolvedIndex = nil
             }
-            model?.applyTextAppend(append)
+            if let resolvedIndex {
+                rows[resolvedIndex].applyTextAppend(append)
+                inPlaceIndices.append(resolvedIndex)
+            }
         }
     }
 

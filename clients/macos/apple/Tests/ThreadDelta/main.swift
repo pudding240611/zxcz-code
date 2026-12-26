@@ -226,7 +226,63 @@ private func check2000RowTickBudget() {
     precondition(avgMs < 2.0 && p95Ms < 2.0, "Tick exceeded 2.0 ms budget: avg=\(avgMs) p95=\(p95Ms)")
 }
 
+func checkInPlaceTrackingAndEphemeralHash() {
+    let store = ThreadRowStore<FixtureRow>()
+    store.replaceAll(with: [
+        makeRow(0, "a", text: "zero"),
+        makeRow(1, "b", text: "one"),
+        makeRow(2, "c", text: "two", status: "streaming", streaming: true),
+    ])
+    let baseStructure = store.structureVersion
+    var lastRev = store.mutationRevision
+    precondition(store.rows[2].ephemeralContentHash == 0, "Initial row must not have ephemeralContentHash")
+
+    var seenHashes = Set<UInt64>()
+    for tick in 1...80 {
+        let appends: [FixtureTextAppend] = [
+            FixtureTextAppend(position: 2, itemId: "c", textAppend: " t\(tick)", detailAppend: nil, status: "streaming", streaming: true, updatedAt: "u-\(tick)")
+        ]
+        store.apply(
+            removedItemIds: [],
+            upserts: [],
+            textAppends: appends
+        )
+        let hash = store.rows[2].ephemeralContentHash
+        precondition(hash != 0 && seenHashes.insert(hash).inserted,
+                     "Each textAppend must assign a fresh non-zero ephemeralContentHash")
+        let dirty = store.inPlaceMutatedIndices(sinceRevision: lastRev, expectedStructureVersion: baseStructure)
+        precondition(dirty == IndexSet(integer: 2),
+                     "Active consumer must stay on in-place fast path across >64 ticks (tick \(tick), got \(String(describing: dirty)))")
+        lastRev = store.mutationRevision
+    }
+
+    // Stale consumer behind the 64-entry ring buffer must fall back (nil).
+    precondition(store.inPlaceMutatedIndices(sinceRevision: 1, expectedStructureVersion: baseStructure) == nil,
+                 "Consumer behind evicted ring-buffer floor must receive nil fallback")
+
+    // Full upsert replaces the row and clears ephemeralContentHash while staying tracked in-place.
+    let noAppends: [FixtureTextAppend] = []
+    store.apply(
+        removedItemIds: [],
+        upserts: [makeRow(2, "c", text: "final", status: "completed", streaming: false)],
+        textAppends: noAppends
+    )
+    precondition(store.rows[2].ephemeralContentHash == 0, "replace(with:) must clear ephemeralContentHash")
+    precondition(store.inPlaceMutatedIndices(sinceRevision: lastRev, expectedStructureVersion: baseStructure) == IndexSet(integer: 2),
+                 "In-place upsert must report mutated index")
+
+    // Structural append bumps structureVersion and forces fallback for stale structureVersion.
+    store.apply(
+        removedItemIds: [],
+        upserts: [makeRow(3, "d", text: "new")],
+        textAppends: noAppends
+    )
+    precondition(store.inPlaceMutatedIndices(sinceRevision: lastRev, expectedStructureVersion: baseStructure) == nil,
+                 "Structural change must invalidate fast-path query")
+}
+
 checkParityAndEdgeCases()
 checkCanonicallyEquivalentItemIds()
 check2000RowTickBudget()
+checkInPlaceTrackingAndEphemeralHash()
 print("ThreadDelta parity, byte-exact Unicode ID, observation isolation, and 2,000-row performance tests passed.")
