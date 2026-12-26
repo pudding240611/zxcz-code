@@ -14,6 +14,7 @@ pub mod rpc_methods {
     pub const VCS_LIST_REFS: &str = "vcs.listRefs";
     pub const VCS_SWITCH_REF: &str = "vcs.switchRef";
     pub const VCS_PULL: &str = "vcs.pull";
+    pub const VCS_REFRESH_STATUS: &str = "vcs.refreshStatus";
 }
 
 // MARK: - Projects & Filesystem
@@ -247,6 +248,40 @@ pub struct VcsSwitchRefInput {
 #[serde(rename_all = "camelCase")]
 pub struct VcsPullInput {
     pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsRefreshStatusInput {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsSubRepositorySummaryWire {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub clean: bool,
+    #[serde(default)]
+    pub dirty_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsStatusLocalWireResult {
+    #[serde(default)]
+    pub is_repo: bool,
+    #[serde(default)]
+    pub ref_name: Option<String>,
+    #[serde(default)]
+    pub sub_repos: Vec<VcsSubRepositorySummaryWire>,
+    #[serde(default)]
+    pub sub_repos_truncated: bool,
 }
 
 // MARK: - Orchestration (search, family, launch with workspace strategy, fork, custom dispatch)
@@ -587,5 +622,44 @@ mod tests {
             res.repository.as_ref().map(|r| r.name_with_owner.as_str()),
             Some("pudding240611/zxcz-code")
         );
+    }
+
+    #[test]
+    fn vcs_refresh_status_decodes_legacy_and_multirepo_payloads() {
+        let input = VcsRefreshStatusInput {
+            cwd: "/remote/workspace".into(),
+            local_only: Some(true),
+        };
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(encoded["cwd"], "/remote/workspace");
+        assert_eq!(encoded["localOnly"], true);
+
+        let legacy: VcsStatusLocalWireResult = serde_json::from_value(serde_json::json!({
+            "isRepo": true,
+            "refName": "main"
+        }))
+        .unwrap();
+        assert!(legacy.is_repo);
+        assert_eq!(legacy.ref_name.as_deref(), Some("main"));
+        assert!(legacy.sub_repos.is_empty());
+        assert!(!legacy.sub_repos_truncated);
+
+        let multi: VcsStatusLocalWireResult = serde_json::from_value(serde_json::json!({
+            "isRepo": false,
+            "refName": null,
+            "subRepos": [
+                { "path": "frontend", "branch": "main", "clean": false, "dirtyCount": 2 },
+                { "path": "services/api", "branch": null, "clean": true, "dirtyCount": 0 }
+            ],
+            "subReposTruncated": true
+        }))
+        .unwrap();
+        assert!(!multi.is_repo);
+        assert_eq!(multi.sub_repos.len(), 2);
+        assert_eq!(multi.sub_repos[0].path, "frontend");
+        assert_eq!(multi.sub_repos[0].branch.as_deref(), Some("main"));
+        assert_eq!(multi.sub_repos[0].dirty_count, 2);
+        assert_eq!(multi.sub_repos[1].branch, None);
+        assert!(multi.sub_repos_truncated);
     }
 }

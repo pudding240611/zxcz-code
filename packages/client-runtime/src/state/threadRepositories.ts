@@ -439,7 +439,15 @@ export function threadChangedRepositories(
 }
 
 /** A repository whose uncommitted and branch changes a thread can show. */
-export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" | "name" | "cwd">;
+export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" | "name" | "cwd"> & {
+  readonly remoteSubRepo?: boolean | undefined;
+};
+
+function joinRemoteSubRepoPath(root: string, subPath: string): string {
+  const cleanRoot = root.replace(/\/+$/, "");
+  const cleanSub = subPath.replace(/^\/+/, "");
+  return `${cleanRoot}/${cleanSub}`;
+}
 
 /**
  * Every repository a thread can read Git changes of: the ones it changed first, then the rest of
@@ -450,9 +458,11 @@ export function threadGitRepositories(input: {
   readonly taskFolder: Pick<TaskFolder, "repositories"> | null;
   /** The project's folders, for a thread in the project folder itself; null otherwise. */
   readonly folders: ReadonlyArray<Pick<WorkspaceFolder, "path" | "name" | "state">> | null;
+  /** Discovered remote sub-repositories inside a non-Git remote workspace root. */
+  readonly remoteSubRepos?: ReadonlyArray<{ readonly path: string }> | null | undefined;
   readonly threadCwd: string | null;
 }): ReadonlyArray<ThreadGitRepository> {
-  const reached: ReadonlyArray<ThreadGitRepository> =
+  const baseReached: ReadonlyArray<ThreadGitRepository> =
     input.taskFolder !== null
       ? input.taskFolder.repositories.map((repository) => ({
           repositoryPath: repository.repositoryPath,
@@ -464,11 +474,34 @@ export function threadGitRepositories(input: {
             ? [{ repositoryPath: folder.path, name: folder.name, cwd: folder.path }]
             : [],
         );
+  const remoteReached: ReadonlyArray<ThreadGitRepository> =
+    input.threadCwd && input.remoteSubRepos && input.remoteSubRepos.length > 0
+      ? input.remoteSubRepos.flatMap((sub) => {
+          const cleanSub = sub.path.trim().replace(/^\/+|\/+$/g, "");
+          if (cleanSub.length === 0) return [];
+          const fullPath = joinRemoteSubRepoPath(input.threadCwd!, cleanSub);
+          return [
+            {
+              repositoryPath: fullPath,
+              name: cleanSub,
+              cwd: fullPath,
+              remoteSubRepo: true,
+            },
+          ];
+        })
+      : [];
+  const reachedByPath = new Map<string, ThreadGitRepository>();
+  for (const repository of baseReached) {
+    reachedByPath.set(repository.repositoryPath, repository);
+  }
+  for (const repository of remoteReached) {
+    if (!reachedByPath.has(repository.repositoryPath)) {
+      reachedByPath.set(repository.repositoryPath, repository);
+    }
+  }
+  const reached = [...reachedByPath.values()];
   if (reached.length === 0) return input.changed;
   // A checkpoint scope keeps the folder it was captured in, which a moved thread has left.
-  const reachedByPath = new Map(
-    reached.map((repository) => [repository.repositoryPath, repository]),
-  );
   const listed = new Set(input.changed.map((repository) => repository.repositoryPath));
   return [
     ...input.changed.map(

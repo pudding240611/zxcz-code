@@ -2384,8 +2384,10 @@
     }
   ],
   "cb6401c0e520f909": "コミット",
+  "e9cfa4fb5acce159": "Only uncommitted changes are supported for remote sub-repositories.",
   "edde0b7e8a04b15b": "コミットを読み込んでいます...",
   "847e680908469878": "このブランチにはコミットがありません。",
+  "97ab538a658303f4": "Additional repositories were omitted.",
   "fb8a1e48976d91c6": "すべてのリポジトリ",
   "b05ec52a0eda3bc3": "vs",
   "9c21691ac8882b97": "ブランチ",
