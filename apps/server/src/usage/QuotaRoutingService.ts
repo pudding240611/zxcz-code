@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
@@ -58,6 +59,7 @@ const RECENT_ASSIGNMENT_URGENCY_PENALTY = 0.25;
 const SOFT_AVOID_URGENCY_PENALTY = 0.1;
 const MAX_SCOPE_ASSIGNMENT_KEYS = 1024;
 const COOLDOWN_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS] as const;
+const COOLDOWN_ESCALATION_RESET_MS = 30 * MINUTE_MS;
 const REMOTE_SUPPORTED_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort", "thought_level"] as const;
 const MAX_ORCHESTRATION_FALLBACKS = 3;
@@ -82,6 +84,7 @@ interface CooldownEntry {
   readonly instanceId: ProviderInstanceId;
   readonly accountIdentity: ProviderAccountIdentity;
   readonly scope: string;
+  readonly failedModels?: ReadonlyArray<string> | undefined;
   readonly sourceId?: UsageLimitSourceId | undefined;
   readonly sourceEndpoint?: string | undefined;
   readonly failedAtMs: number;
@@ -718,10 +721,10 @@ function assessHttpRelayQuota(
   settings: RoutingSettings,
   nowMs: number,
   maxAgeMs: number,
+  maxCheckedAtMs = nowMs + MINUTE_MS,
 ): {
   readonly assessment: ReadingAssessment;
-  readonly latestCheckedAtMs: number | null;
-  readonly hasFreshNonExhausted: boolean;
+  readonly latestFreshNonExhaustedCheckedAtMs: number | null;
 } | null {
   const matched: Array<{
     readonly source: UsageLimitSourceSnapshot;
@@ -751,8 +754,7 @@ function assessHttpRelayQuota(
   let bestAvailable: ReadingAssessment | null = null;
   let sawUnknown = false;
   let exhaustedAssessment: ReadingAssessment | null = null;
-  let latestCheckedAtMs: number | null = null;
-  let hasFreshNonExhausted = false;
+  let latestFreshNonExhaustedCheckedAtMs: number | null = null;
 
   for (const { source, account } of matched) {
     if (source.error !== undefined || source.paused === true || source.pending === true) {
@@ -763,14 +765,13 @@ function assessHttpRelayQuota(
     if (
       !Number.isFinite(checkedAtMs) ||
       checkedAtMs < nowMs - maxAgeMs ||
-      checkedAtMs > nowMs + MINUTE_MS
+      checkedAtMs > maxCheckedAtMs
     ) {
       sawUnknown = true;
       continue;
     }
-    latestCheckedAtMs =
-      latestCheckedAtMs === null ? checkedAtMs : Math.max(latestCheckedAtMs, checkedAtMs);
     const threshold = settings.usageLimitSources?.[source.id]?.lowBalanceThresholdUsd;
+    const hasEvidence = account.remainingBalanceUsd !== undefined || account.windows.length > 0;
     const balanceExhausted =
       account.remainingBalanceUsd !== undefined &&
       (account.remainingBalanceUsd <= 0 ||
@@ -803,7 +804,12 @@ function assessHttpRelayQuota(
       };
       continue;
     }
-    hasFreshNonExhausted = true;
+    if (hasEvidence) {
+      latestFreshNonExhaustedCheckedAtMs =
+        latestFreshNonExhaustedCheckedAtMs === null
+          ? checkedAtMs
+          : Math.max(latestFreshNonExhaustedCheckedAtMs, checkedAtMs);
+    }
     const candidate: ReadingAssessment = {
       status: "available",
       tier1CreditExpiresAtMs: null,
@@ -821,8 +827,7 @@ function assessHttpRelayQuota(
 
   return {
     assessment: bestAvailable ?? (sawUnknown ? unknown : (exhaustedAssessment ?? unknown)),
-    latestCheckedAtMs,
-    hasFreshNonExhausted,
+    latestFreshNonExhaustedCheckedAtMs,
   };
 }
 
@@ -896,6 +901,89 @@ function cooldownKey(entityKey: string, scope: string): string {
   return `${entityKey}\0${scope}`;
 }
 
+function applicableWindowsForScope(
+  limits: ServerProviderUsageLimits,
+  driver: ProviderDriverKind,
+  scope: string,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  if (driver === "antigravity") {
+    if (scope === "gemini") return applicableWindows(limits, driver, "gemini-4-neon");
+    if (scope === "3p") return applicableWindows(limits, driver, "claude-opus-5-5");
+    return limits.windows;
+  }
+  if (driver === "claudeAgent") {
+    if (scope === "fable") return applicableWindows(limits, driver, "claude-fable");
+    if (scope === "default") return applicableWindows(limits, driver, "claude-sonnet");
+    const hasClaudePlan = limits.windows.some(({ id }) => id === "five_hour" || id === "seven_day");
+    return limits.windows.filter((window) => !hasClaudePlan || window.id !== "monthly_spend");
+  }
+  if (driver === "codex") {
+    const hasCodexPlan = limits.windows.some(({ id }) => id === "primary" || id === "secondary");
+    return limits.windows.filter((window) => !hasCodexPlan || window.id !== "individual");
+  }
+  return limits.windows;
+}
+
+function applicableWindowsForCooldownEntry(
+  limits: ServerProviderUsageLimits,
+  driver: ProviderDriverKind,
+  entry: Pick<CooldownEntry, "scope" | "failedModels">,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  if (entry.failedModels !== undefined && entry.failedModels.length > 0) {
+    const byId = new Map<string, ServerProviderUsageWindow>();
+    for (const failedModel of entry.failedModels) {
+      for (const window of applicableWindows(limits, driver, failedModel)) {
+        byId.set(window.id, window);
+      }
+    }
+    return [...byId.values()];
+  }
+  return applicableWindowsForScope(limits, driver, entry.scope);
+}
+
+function cooldownClearedByFreshProbeForScope(
+  entry: CooldownEntry,
+  provider: ServerProvider,
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  settings: RoutingSettings,
+  nowMs: number,
+  maxAgeMs: number,
+  maxCheckedAtMs = nowMs + MINUTE_MS,
+): boolean {
+  const httpQuota = assessHttpRelayQuota(
+    provider,
+    sources,
+    settings,
+    nowMs,
+    maxAgeMs,
+    maxCheckedAtMs,
+  );
+  if (httpQuota !== null) {
+    return (
+      httpQuota.latestFreshNonExhaustedCheckedAtMs !== null &&
+      httpQuota.latestFreshNonExhaustedCheckedAtMs > entry.failedAtMs
+    );
+  }
+  if (provider.quotaMode === "linked_source" || provider.quotaMode === "off") return false;
+  const limits = provider.usageLimits;
+  if (!limits || limits.unavailable !== undefined) return false;
+  const checkedAtMs = Date.parse(limits.checkedAt);
+  if (
+    !Number.isFinite(checkedAtMs) ||
+    checkedAtMs <= entry.failedAtMs ||
+    checkedAtMs < nowMs - maxAgeMs ||
+    checkedAtMs > maxCheckedAtMs
+  ) {
+    return false;
+  }
+  const windows = applicableWindowsForCooldownEntry(limits, provider.driver, entry);
+  if (windows.length === 0) return false;
+  return windows.every((window) => {
+    const resetMs = Date.parse(window.resetsAt ?? "");
+    return (Number.isFinite(resetMs) && resetMs <= nowMs) || window.usedPercent < 100;
+  });
+}
+
 function cooldownClearedByFreshProbe(
   entry: CooldownEntry,
   provider: ServerProvider,
@@ -908,17 +996,22 @@ function cooldownClearedByFreshProbe(
   const httpQuota = assessHttpRelayQuota(provider, sources, settings, nowMs, maxAgeMs);
   if (httpQuota !== null) {
     return (
-      httpQuota.latestCheckedAtMs !== null &&
-      httpQuota.latestCheckedAtMs > entry.failedAtMs &&
-      httpQuota.hasFreshNonExhausted
+      httpQuota.latestFreshNonExhaustedCheckedAtMs !== null &&
+      httpQuota.latestFreshNonExhaustedCheckedAtMs > entry.failedAtMs
     );
   }
   if (provider.quotaMode === "linked_source" || provider.quotaMode === "off") return false;
   const limits = provider.usageLimits;
   if (!limits || limits.unavailable !== undefined) return false;
   const checkedAtMs = Date.parse(limits.checkedAt);
-  if (!Number.isFinite(checkedAtMs) || checkedAtMs <= entry.failedAtMs) return false;
-  if (checkedAtMs < nowMs - maxAgeMs) return false;
+  if (
+    !Number.isFinite(checkedAtMs) ||
+    checkedAtMs <= entry.failedAtMs ||
+    checkedAtMs < nowMs - maxAgeMs ||
+    checkedAtMs > nowMs + MINUTE_MS
+  ) {
+    return false;
+  }
   const windows = applicableWindows(limits, provider.driver, model);
   if (windows.length === 0) return false;
   return windows.every((window) => {
@@ -1209,6 +1302,8 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettingsService.ServerSettingsService;
   const adapterRegistry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(new Map());
+  // Serialize ledger reads and assignment recording so parallel subagent fan-out spreads across accounts.
+  const selectionLock = yield* Semaphore.make(1);
   interface AssignmentLedger {
     readonly seq: number;
     readonly recentByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<number>>;
@@ -1294,34 +1389,65 @@ const make = Effect.gen(function* () {
     "QuotaRoutingService.selectForModel",
   )(function* (input) {
     const ctx = yield* loadContext(input);
-    const cooldowns = yield* Ref.get(cooldownsRef);
-    const ledger = yield* Ref.get(assignmentLedgerRef);
-    const balancing = snapshotBalancingState(ledger, ctx.nowMs);
-    const winner = rankQuotaCandidates({
-      ...input,
-      ...ctx,
-      ...balancing,
-      cooldowns,
-    })[0];
-    if (!winner) return Option.none();
-    if (input.balanceAccounts !== false) {
-      yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, ctx.nowMs);
+    const result = yield* selectionLock.withPermits(1)(
+      Effect.gen(function* () {
+        const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+        const cooldowns = yield* Ref.get(cooldownsRef);
+        const ledger = yield* Ref.get(assignmentLedgerRef);
+        const balancing = snapshotBalancingState(ledger, nowMs);
+        const ranked = rankQuotaCandidates({
+          ...input,
+          ...ctx,
+          nowMs,
+          ...balancing,
+          cooldowns,
+        });
+        const winner = ranked[0];
+        if (!winner) {
+          return { pick: Option.none<QuotaRouteSelection>(), candidateCount: 0 };
+        }
+        if (input.balanceAccounts !== false) {
+          yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, nowMs);
+        }
+        const translatedOptions = translateModelOptionsForTarget({
+          sourceOptions: input.sourceOptions,
+          targetDescriptors: winner.descriptors,
+        });
+        return {
+          pick: Option.some<QuotaRouteSelection>({
+            modelSelection: {
+              instanceId: winner.provider.instanceId,
+              model: winner.modelSlug,
+              ...(translatedOptions === undefined ? {} : { options: translatedOptions }),
+            },
+            provider: winner.provider,
+            tier: winner.tier,
+            accountIdentity: winner.accountIdentity,
+            reason: winner.reason,
+          }),
+          candidateCount: ranked.length,
+        };
+      }),
+    );
+    if (Option.isNone(result.pick)) {
+      yield* Effect.logDebug("Quota route unavailable").pipe(
+        Effect.annotateLogs({
+          operation: "selectForModel",
+          candidateCount: 0,
+        }),
+      );
+      return Option.none();
     }
-    const translatedOptions = translateModelOptionsForTarget({
-      sourceOptions: input.sourceOptions,
-      targetDescriptors: winner.descriptors,
-    });
-    return Option.some({
-      modelSelection: {
-        instanceId: winner.provider.instanceId,
-        model: winner.modelSlug,
-        ...(translatedOptions === undefined ? {} : { options: translatedOptions }),
-      },
-      provider: winner.provider,
-      tier: winner.tier,
-      accountIdentity: winner.accountIdentity,
-      reason: winner.reason,
-    });
+    yield* Effect.logDebug("Quota route selected").pipe(
+      Effect.annotateLogs({
+        operation: "selectForModel",
+        selectedInstanceId: result.pick.value.provider.instanceId,
+        tier: result.pick.value.tier,
+        candidateCount: result.candidateCount,
+        balanced: input.balanceAccounts !== false,
+      }),
+    );
+    return result.pick;
   });
 
   const selectForChain: QuotaRoutingService["Service"]["selectForChain"] = Effect.fn(
@@ -1329,128 +1455,144 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     if (input.chain.length === 0) return Option.none();
     const ctx = yield* loadContext(input);
-    const cooldowns = yield* Ref.get(cooldownsRef);
-    const ledger = yield* Ref.get(assignmentLedgerRef);
-    const balancing = snapshotBalancingState(ledger, ctx.nowMs);
     const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     const allowBalanceRelay = input.allowBalanceRelay ?? true;
     const validate = input.validateCandidate;
 
-    for (const entry of input.chain) {
-      const entryProvider = ctx.providers.find(
-        (candidate) => candidate.instanceId === entry.instanceId,
-      );
-      const ranked = rankQuotaCandidates({
-        model: entry.model,
-        ...(entryProvider === undefined ? {} : { sourceDriver: entryProvider.driver }),
-        preferredInstanceId: entry.instanceId,
-        ...(input.balanceAccounts === undefined ? {} : { balanceAccounts: input.balanceAccounts }),
-        ...(input.balanceScopeKey === undefined ? {} : { balanceScopeKey: input.balanceScopeKey }),
-        ...(input.softAvoidInstanceId === undefined
-          ? {}
-          : { softAvoidInstanceId: input.softAvoidInstanceId }),
-        projectId: input.projectId,
-        ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
-        ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
-        allowBalanceRelay,
-        maxAgeMs,
-        ...ctx,
-        ...balancing,
-        cooldowns,
-      });
+    // Memoize candidate validation outside selectionLock so async validators cannot deadlock or hold the lock.
+    const validationCache = new Map<string, boolean>();
+    const candidateValidationKey = (selection: ModelSelection) =>
+      `${selection.instanceId}\0${selection.model}\0${JSON.stringify(selection.options ?? [])}`;
 
-      const tryDirectEmptyCatalog = Effect.fnUntraced(function* () {
-        if (entryProvider === undefined || entryProvider.models.length > 0) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        if (input.remoteWorkspace === true && !REMOTE_SUPPORTED_DRIVERS.has(entryProvider.driver)) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        if (
-          !entryProvider.enabled ||
-          !entryProvider.installed ||
-          !isProviderAvailable(entryProvider) ||
-          entryProvider.status === "error" ||
-          entryProvider.status === "disabled" ||
-          entryProvider.auth.status === "unauthenticated" ||
-          !ctx.orchestrationCapableInstanceIds.has(entryProvider.instanceId) ||
-          !resolveProjectProviderInstanceEnabled(
-            ctx.settings,
-            input.projectId,
+    const resolveChainCandidates = (
+      cooldowns: ReadonlyMap<string, CooldownEntry>,
+      ledger: AssignmentLedger,
+      nowMs: number,
+    ): ReadonlyArray<{
+      readonly chainIndex: number;
+      readonly candidateCount: number;
+      readonly selection: QuotaRouteSelection;
+      readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+    }> => {
+      const balancing = snapshotBalancingState(ledger, nowMs);
+      const ordered: Array<{
+        readonly chainIndex: number;
+        readonly candidateCount: number;
+        readonly selection: QuotaRouteSelection;
+        readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+      }> = [];
+
+      for (const [chainIndex, entry] of input.chain.entries()) {
+        const entryProvider = ctx.providers.find(
+          (candidate) => candidate.instanceId === entry.instanceId,
+        );
+        const ranked = rankQuotaCandidates({
+          model: entry.model,
+          ...(entryProvider === undefined ? {} : { sourceDriver: entryProvider.driver }),
+          preferredInstanceId: entry.instanceId,
+          ...(input.balanceAccounts === undefined
+            ? {}
+            : { balanceAccounts: input.balanceAccounts }),
+          ...(input.balanceScopeKey === undefined
+            ? {}
+            : { balanceScopeKey: input.balanceScopeKey }),
+          ...(input.softAvoidInstanceId === undefined
+            ? {}
+            : { softAvoidInstanceId: input.softAvoidInstanceId }),
+          projectId: input.projectId,
+          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+          ...(input.remoteWorkspace === undefined
+            ? {}
+            : { remoteWorkspace: input.remoteWorkspace }),
+          allowBalanceRelay,
+          maxAgeMs,
+          ...ctx,
+          nowMs,
+          ...balancing,
+          cooldowns,
+        });
+
+        const buildDirectEmptyCatalog = (): QuotaRouteSelection | null => {
+          if (entryProvider === undefined || entryProvider.models.length > 0) return null;
+          if (
+            input.remoteWorkspace === true &&
+            !REMOTE_SUPPORTED_DRIVERS.has(entryProvider.driver)
+          ) {
+            return null;
+          }
+          if (
+            !entryProvider.enabled ||
+            !entryProvider.installed ||
+            !isProviderAvailable(entryProvider) ||
+            entryProvider.status === "error" ||
+            entryProvider.status === "disabled" ||
+            entryProvider.auth.status === "unauthenticated" ||
+            !ctx.orchestrationCapableInstanceIds.has(entryProvider.instanceId) ||
+            !resolveProjectProviderInstanceEnabled(
+              ctx.settings,
+              input.projectId,
+              entryProvider.instanceId,
+            )
+          ) {
+            return null;
+          }
+          if (
+            input.runtimeMode !== undefined &&
+            entryProvider.supportedRuntimeModes !== undefined &&
+            entryProvider.supportedRuntimeModes.length > 0 &&
+            !entryProvider.supportedRuntimeModes.includes(input.runtimeMode)
+          ) {
+            return null;
+          }
+          const instanceConfig = Object.hasOwn(
+            ctx.settings.providerInstances,
             entryProvider.instanceId,
           )
-        ) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        if (
-          input.runtimeMode !== undefined &&
-          entryProvider.supportedRuntimeModes !== undefined &&
-          entryProvider.supportedRuntimeModes.length > 0 &&
-          !entryProvider.supportedRuntimeModes.includes(input.runtimeMode)
-        ) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        const instanceConfig = Object.hasOwn(
-          ctx.settings.providerInstances,
-          entryProvider.instanceId,
-        )
-          ? ctx.settings.providerInstances[entryProvider.instanceId]
-          : undefined;
-        const billingKind = resolveProviderBillingKind(instanceConfig, entryProvider.driver);
-        if (billingKind === "balance_relay" && !allowBalanceRelay) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        const identity = resolveProviderAccountIdentity(entryProvider, ctx.sources);
-        if (
-          activeCooldownFor(
-            cooldowns,
+            ? ctx.settings.providerInstances[entryProvider.instanceId]
+            : undefined;
+          const billingKind = resolveProviderBillingKind(instanceConfig, entryProvider.driver);
+          if (billingKind === "balance_relay" && !allowBalanceRelay) return null;
+          const identity = resolveProviderAccountIdentity(entryProvider, ctx.sources);
+          if (
+            activeCooldownFor(
+              cooldowns,
+              entryProvider,
+              identity,
+              ctx.sources,
+              ctx.settings,
+              entry.model,
+              nowMs,
+              maxAgeMs,
+            ) !== undefined
+          ) {
+            return null;
+          }
+          const assessment = assessProviderQuota(
             entryProvider,
-            identity,
             ctx.sources,
             ctx.settings,
             entry.model,
-            ctx.nowMs,
+            nowMs,
             maxAgeMs,
-          ) !== undefined
-        ) {
-          return Option.none<QuotaRouteSelection>();
-        }
-        const assessment = assessProviderQuota(
-          entryProvider,
-          ctx.sources,
-          ctx.settings,
-          entry.model,
-          ctx.nowMs,
-          maxAgeMs,
-        );
-        if (assessment === "empty_pool" || assessment.status === "exhausted") {
-          return Option.none<QuotaRouteSelection>();
-        }
-        const valid = validate ? yield* validate(entry, entryProvider, []) : true;
-        if (!valid) return Option.none<QuotaRouteSelection>();
-        return Option.some<QuotaRouteSelection>({
-          modelSelection: entry,
-          provider: entryProvider,
-          tier:
-            billingKind === "balance_relay"
-              ? 4
-              : assessment.tier1CreditExpiresAtMs !== null
-                ? 1
-                : assessment.tier2Eligible
-                  ? 2
-                  : 3,
-          accountIdentity: identity,
-          reason: "Configured instance has no advertised catalog yet.",
-        });
-      });
+          );
+          if (assessment === "empty_pool" || assessment.status === "exhausted") return null;
+          return {
+            modelSelection: entry,
+            provider: entryProvider,
+            tier:
+              billingKind === "balance_relay"
+                ? 4
+                : assessment.tier1CreditExpiresAtMs !== null
+                  ? 1
+                  : assessment.tier2Eligible
+                    ? 2
+                    : 3,
+            accountIdentity: identity,
+            reason: "Configured instance has no advertised catalog yet.",
+          };
+        };
 
-      const subRanked = ranked.filter((candidate) => candidate.tier < 4);
-      const relayRanked = ranked.filter((candidate) => candidate.tier === 4);
-
-      const tryCandidates = Effect.fnUntraced(function* (
-        list: ReadonlyArray<RankedQuotaCandidate>,
-      ) {
-        for (const candidate of list) {
+        const toSelection = (candidate: RankedQuotaCandidate) => {
           const isSameInstance = candidate.provider.instanceId === entry.instanceId;
           const options = isSameInstance
             ? entry.options
@@ -1458,73 +1600,114 @@ const make = Effect.gen(function* () {
                 sourceOptions: entry.options,
                 targetDescriptors: candidate.descriptors,
               });
-          const modelSelection: ModelSelection = {
-            instanceId: candidate.provider.instanceId,
-            model: candidate.modelSlug,
-            ...(options === undefined ? {} : { options }),
+          return {
+            chainIndex,
+            candidateCount: ranked.length,
+            descriptors: candidate.descriptors,
+            selection: {
+              modelSelection: {
+                instanceId: candidate.provider.instanceId,
+                model: candidate.modelSlug,
+                ...(options === undefined ? {} : { options }),
+              },
+              provider: candidate.provider,
+              tier: candidate.tier,
+              accountIdentity: candidate.accountIdentity,
+              reason: candidate.reason,
+            } satisfies QuotaRouteSelection,
           };
-          const valid = validate
-            ? yield* validate(modelSelection, candidate.provider, candidate.descriptors)
-            : true;
-          if (!valid) continue;
-          return Option.some<QuotaRouteSelection>({
-            modelSelection,
-            provider: candidate.provider,
-            tier: candidate.tier,
-            accountIdentity: candidate.accountIdentity,
-            reason: candidate.reason,
+        };
+
+        const subRanked = ranked.filter((candidate) => candidate.tier < 4);
+        const relayRanked = ranked.filter((candidate) => candidate.tier === 4);
+        const directPick = buildDirectEmptyCatalog();
+
+        for (const candidate of subRanked) {
+          ordered.push(toSelection(candidate));
+        }
+        // Keep unprobed direct subscription ahead of Tier 4 balance relays.
+        if (directPick !== null && directPick.tier < 4) {
+          ordered.push({
+            chainIndex,
+            candidateCount: ranked.length,
+            descriptors: [],
+            selection: directPick,
           });
         }
-        return Option.none<QuotaRouteSelection>();
-      });
+        for (const candidate of relayRanked) {
+          ordered.push(toSelection(candidate));
+        }
+        if (directPick !== null && directPick.tier === 4) {
+          ordered.push({
+            chainIndex,
+            candidateCount: ranked.length,
+            descriptors: [],
+            selection: directPick,
+          });
+        }
+      }
+      return ordered;
+    };
 
-      const subPick = yield* tryCandidates(subRanked);
-      if (Option.isSome(subPick)) {
-        if (input.balanceAccounts !== false) {
-          yield* recordAssignment(
-            subPick.value.provider.instanceId,
-            input.balanceScopeKey,
-            ctx.nowMs,
-          );
-        }
-        return subPick;
-      }
+    const MAX_COMMIT_ATTEMPTS = 8;
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
+      const outcome = yield* selectionLock.withPermits(1)(
+        Effect.gen(function* () {
+          const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+          const cooldowns = yield* Ref.get(cooldownsRef);
+          const ledger = yield* Ref.get(assignmentLedgerRef);
+          const candidates = resolveChainCandidates(cooldowns, ledger, nowMs);
+          for (const candidate of candidates) {
+            const key = candidateValidationKey(candidate.selection.modelSelection);
+            const cachedValid = validate ? validationCache.get(key) : true;
+            if (cachedValid === false) continue;
+            if (cachedValid === true) {
+              if (input.balanceAccounts !== false) {
+                yield* recordAssignment(
+                  candidate.selection.provider.instanceId,
+                  input.balanceScopeKey,
+                  nowMs,
+                );
+              }
+              return { _tag: "committed" as const, candidate };
+            }
+            return { _tag: "needs_validation" as const, candidate, key };
+          }
+          return { _tag: "exhausted" as const };
+        }),
+      );
 
-      // Keep unprobed direct subscription ahead of Tier 4 balance relays.
-      const directPick = yield* tryDirectEmptyCatalog();
-      if (Option.isSome(directPick) && directPick.value.tier < 4) {
-        if (input.balanceAccounts !== false) {
-          yield* recordAssignment(
-            directPick.value.provider.instanceId,
-            input.balanceScopeKey,
-            ctx.nowMs,
-          );
-        }
-        return directPick;
+      if (outcome._tag === "committed") {
+        yield* Effect.logDebug("Quota route selected").pipe(
+          Effect.annotateLogs({
+            operation: "selectForChain",
+            chainIndex: outcome.candidate.chainIndex,
+            chainLength: input.chain.length,
+            selectedInstanceId: outcome.candidate.selection.provider.instanceId,
+            tier: outcome.candidate.selection.tier,
+            candidateCount: outcome.candidate.candidateCount,
+            balanced: input.balanceAccounts !== false,
+          }),
+        );
+        return Option.some(outcome.candidate.selection);
       }
-
-      const relayPick = yield* tryCandidates(relayRanked);
-      if (Option.isSome(relayPick)) {
-        if (input.balanceAccounts !== false) {
-          yield* recordAssignment(
-            relayPick.value.provider.instanceId,
-            input.balanceScopeKey,
-            ctx.nowMs,
-          );
-        }
-        return relayPick;
+      if (outcome._tag === "exhausted") {
+        break;
       }
-      if (Option.isSome(directPick)) {
-        if (input.balanceAccounts !== false) {
-          yield* recordAssignment(
-            directPick.value.provider.instanceId,
-            input.balanceScopeKey,
-            ctx.nowMs,
-          );
-        }
-        return directPick;
-      }
+      const valid = yield* validate!(
+        outcome.candidate.selection.modelSelection,
+        outcome.candidate.selection.provider,
+        outcome.candidate.descriptors,
+      );
+      validationCache.set(outcome.key, valid);
     }
+
+    yield* Effect.logDebug("Quota chain exhausted").pipe(
+      Effect.annotateLogs({
+        operation: "selectForChain",
+        chainLength: input.chain.length,
+      }),
+    );
     return Option.none();
   });
 
@@ -1554,17 +1737,24 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     const providers = yield* providerRegistry.getProviders;
     const sources = yield* usageLimitSources.current;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
     const identity = provider
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${input.instanceId}`, kind: "single" as const };
     const failedAtMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const canonicalFailedModel =
+      input.model !== undefined
+        ? provider
+          ? canonicalModelId(provider.driver, input.model)
+          : input.model.trim()
+        : undefined;
     const scope =
       input.accountWide === true || input.model === undefined
         ? "*"
         : (input.scope ??
-          (provider
-            ? modelCooldownScope(provider.driver, canonicalModelId(provider.driver, input.model))
+          (provider && canonicalFailedModel !== undefined
+            ? modelCooldownScope(provider.driver, canonicalFailedModel)
             : "default"));
     const parsedResetMs = input.resetAt ? Date.parse(input.resetAt) : Number.NaN;
     const hasFutureReset = Number.isFinite(parsedResetMs) && parsedResetMs > failedAtMs;
@@ -1573,31 +1763,89 @@ const make = Effect.gen(function* () {
       ? canonicalQuotaEndpoint(provider.auth.endpoint)
       : undefined;
 
+    let loggedConsecutiveFailures = 1;
+    let loggedCooldownMs = 0;
+    let loggedResetFromRecovery = false;
+
     yield* Ref.update(cooldownsRef, (current) => {
       const next = new Map(current);
+      for (const [existingKey, existing] of next) {
+        if (failedAtMs >= existing.cooldownUntilMs + COOLDOWN_ESCALATION_RESET_MS) {
+          next.delete(existingKey);
+        }
+      }
+      // Deduplicate when identity falls back to `instance:<id>` so a single 429 never increments twice.
       const keys = [
-        cooldownKey(`instance:${input.instanceId}`, scope),
-        cooldownKey(identity.key, scope),
+        ...new Set([
+          cooldownKey(`instance:${input.instanceId}`, scope),
+          cooldownKey(identity.key, scope),
+        ]),
       ];
       for (const key of keys) {
         const previous = next.get(key);
-        const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
+        const recoveredBeforeFailure =
+          previous !== undefined &&
+          failedAtMs > previous.failedAtMs &&
+          (failedAtMs >= previous.cooldownUntilMs + COOLDOWN_ESCALATION_RESET_MS ||
+            (provider !== undefined &&
+              cooldownClearedByFreshProbeForScope(
+                previous,
+                provider,
+                sources,
+                settings,
+                failedAtMs,
+                DEFAULT_MAX_AGE_MS,
+                failedAtMs,
+              )));
+        const consecutiveFailures =
+          previous === undefined || recoveredBeforeFailure ? 1 : previous.consecutiveFailures + 1;
         const backoffMs =
           COOLDOWN_BACKOFF_MS[Math.min(consecutiveFailures - 1, COOLDOWN_BACKOFF_MS.length - 1)]!;
         const cooldownUntilMs = hasFutureReset ? parsedResetMs : failedAtMs + backoffMs;
+        const effectiveCooldownUntilMs =
+          previous !== undefined && !recoveredBeforeFailure
+            ? Math.max(previous.cooldownUntilMs, cooldownUntilMs)
+            : cooldownUntilMs;
+        const effectiveFailedAtMs =
+          previous !== undefined && !recoveredBeforeFailure
+            ? Math.max(previous.failedAtMs, failedAtMs)
+            : failedAtMs;
+        const prevModels =
+          previous !== undefined && !recoveredBeforeFailure ? (previous.failedModels ?? []) : [];
+        const mergedFailedModels =
+          canonicalFailedModel !== undefined
+            ? [...new Set([...prevModels, canonicalFailedModel])]
+            : prevModels;
+        loggedConsecutiveFailures = Math.max(loggedConsecutiveFailures, consecutiveFailures);
+        loggedCooldownMs = Math.max(
+          loggedCooldownMs,
+          Math.max(0, effectiveCooldownUntilMs - effectiveFailedAtMs),
+        );
+        if (recoveredBeforeFailure) loggedResetFromRecovery = true;
         next.set(key, {
           instanceId: input.instanceId,
           accountIdentity: identity,
           scope,
+          ...(mergedFailedModels.length > 0 ? { failedModels: mergedFailedModels } : {}),
           ...(sourceId === undefined ? {} : { sourceId }),
           ...(sourceEndpoint === undefined ? {} : { sourceEndpoint }),
-          failedAtMs,
-          cooldownUntilMs: Math.max(previous?.cooldownUntilMs ?? 0, cooldownUntilMs),
+          failedAtMs: effectiveFailedAtMs,
+          cooldownUntilMs: effectiveCooldownUntilMs,
           consecutiveFailures,
         });
       }
       return next;
     });
+
+    yield* Effect.logInfo("Quota cooldown recorded").pipe(
+      Effect.annotateLogs({
+        instanceId: input.instanceId,
+        scopeKind: scope === "*" ? "account_wide" : "scoped",
+        consecutiveFailures: loggedConsecutiveFailures,
+        cooldownMs: loggedCooldownMs,
+        resetFromRecovery: loggedResetFromRecovery,
+      }),
+    );
   });
 
   const clearCooldown: QuotaRoutingService["Service"]["clearCooldown"] = Effect.fn(
@@ -1608,9 +1856,10 @@ const make = Effect.gen(function* () {
       input.sourceId !== undefined
         ? sources.find((source) => source.id === input.sourceId)?.endpoint
         : undefined;
-    yield* Ref.update(cooldownsRef, (current) => {
-      if (current.size === 0) return current;
+    const removedCount = yield* Ref.modify(cooldownsRef, (current) => {
+      if (current.size === 0) return [0, current] as const;
       const next = new Map(current);
+      let removed = 0;
       for (const [key, entry] of next) {
         const matchesInstance =
           input.instanceId !== undefined && entry.instanceId === input.instanceId;
@@ -1625,10 +1874,21 @@ const make = Effect.gen(function* () {
           input.accountKey !== undefined && entry.accountIdentity.key === input.accountKey;
         if (matchesInstance || matchesSource || matchesAccount) {
           next.delete(key);
+          removed += 1;
         }
       }
-      return next;
+      return [removed, removed > 0 ? next : current] as const;
     });
+    if (removedCount > 0) {
+      yield* Effect.logInfo("Quota cooldown cleared").pipe(
+        Effect.annotateLogs({
+          clearedCount: removedCount,
+          ...(input.instanceId === undefined ? {} : { instanceId: input.instanceId }),
+          hasSourceFilter: input.sourceId !== undefined,
+          hasAccountFilter: input.accountKey !== undefined,
+        }),
+      );
+    }
   });
 
   const getCooldownStatus: QuotaRoutingService["Service"]["getCooldownStatus"] = Effect.fn(
@@ -1637,17 +1897,44 @@ const make = Effect.gen(function* () {
     const nowMs = explicitNowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
     const providers = yield* providerRegistry.getProviders;
     const sources = yield* usageLimitSources.current;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const provider = providers.find((candidate) => candidate.instanceId === instanceId);
     const identity = provider
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${instanceId}`, kind: "single" as const };
-    const cooldowns = yield* Ref.get(cooldownsRef);
-    const active = new Map<string, number>();
-    for (const entry of cooldowns.values()) {
-      if (entry.cooldownUntilMs <= nowMs) continue;
-      if (entry.instanceId !== instanceId && entry.accountIdentity.key !== identity.key) continue;
-      active.set(entry.scope, Math.max(active.get(entry.scope) ?? 0, entry.cooldownUntilMs));
-    }
+    const instancePrefix = `instance:${instanceId}\0`;
+    const identityPrefix = `${identity.key}\0`;
+
+    // Match the exact key prefixes activeCooldownFor consults, and prune probe-confirmed recoveries.
+    const active = yield* Ref.modify(cooldownsRef, (current) => {
+      const activeMap = new Map<string, number>();
+      let next: Map<string, CooldownEntry> | null = null;
+      for (const [key, entry] of current) {
+        if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
+        if (entry.cooldownUntilMs <= nowMs) continue;
+        if (
+          provider !== undefined &&
+          cooldownClearedByFreshProbeForScope(
+            entry,
+            provider,
+            sources,
+            settings,
+            nowMs,
+            DEFAULT_MAX_AGE_MS,
+          )
+        ) {
+          next ??= new Map(current);
+          next.delete(key);
+          continue;
+        }
+        activeMap.set(
+          entry.scope,
+          Math.max(activeMap.get(entry.scope) ?? 0, entry.cooldownUntilMs),
+        );
+      }
+      return [activeMap, next ?? current] as const;
+    });
+
     const wildcardUntil = active.get("*");
     return {
       coolingDownUntil:

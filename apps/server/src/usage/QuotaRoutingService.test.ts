@@ -1416,4 +1416,459 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "serializes concurrent parallel selectForModel and selectForChain bursts across same-model accounts",
+    () =>
+      Effect.gen(function* () {
+        const makeCodex = (id: string) =>
+          makeProvider({
+            id,
+            driver: codexDriver,
+            models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+            windows: [
+              {
+                id: "primary",
+                kind: "session",
+                label: "5h",
+                usedPercent: 10,
+                resetsAt: iso(5),
+                windowDurationMins: 300,
+              },
+            ],
+          });
+
+        const c1 = makeCodex("codex");
+        const c2 = makeCodex("codex-2");
+        const c3 = makeCodex("codex-3");
+        const providers = [c1, c2, c3];
+        const settings = {
+          providerInstances: {
+            [c1.instanceId]: { driver: codexDriver, enabled: true },
+            [c2.instanceId]: { driver: codexDriver, enabled: true },
+            [c3.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.yieldNow.pipe(Effect.as(providers)),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([c1.instanceId, c2.instanceId, c3.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const modelPicks = yield* Effect.forEach(
+            [0, 1, 2],
+            () =>
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                sourceDriver: codexDriver,
+                preferredInstanceId: c1.instanceId,
+                balanceScopeKey: "parallel-model-scope",
+                projectId,
+                nowMs: NOW,
+              }),
+            { concurrency: "unbounded" },
+          );
+          const modelIds = modelPicks.flatMap((opt) =>
+            Option.isSome(opt) ? [opt.value.modelSelection.instanceId] : [],
+          );
+          assert.equal(new Set(modelIds).size, 3);
+
+          const chainPicks = yield* Effect.forEach(
+            [0, 1, 2],
+            () =>
+              router.selectForChain({
+                chain: [{ instanceId: c1.instanceId, model: "gpt-6.2-sol" }],
+                balanceScopeKey: "parallel-chain-scope",
+                projectId,
+                nowMs: NOW + 1_000,
+                validateCandidate: () => Effect.yieldNow.pipe(Effect.as(true)),
+              }),
+            { concurrency: "unbounded" },
+          );
+          const chainIds = chainPicks.flatMap((opt) =>
+            Option.isSome(opt) ? [opt.value.modelSelection.instanceId] : [],
+          );
+          assert.equal(new Set(chainIds).size, 3);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "escalates consecutive 429 cooldowns, resets after recovery or fresh probe, and keeps antigravity gemini/3p status isolated",
+    () =>
+      Effect.gen(function* () {
+        const agyId = ProviderInstanceId.make("a_pro");
+        const agyOpusModel = {
+          slug: "claude-opus-5-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: null,
+        };
+        let providers: ReadonlyArray<ServerProvider> = [
+          makeProvider({
+            id: "a_pro",
+            driver: agyDriver,
+            models: [agyOpusModel, geminiModel],
+            email: "dev@example.com",
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent: 100, resetsAt: iso(5) },
+              {
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini",
+                usedPercent: 100,
+                resetsAt: iso(5),
+              },
+            ],
+            checkedAtOffsetHours: -0.1,
+          }),
+        ];
+        const settings = {
+          providerInstances: {
+            [agyId]: { driver: agyDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.sync(() => providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([agyId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+
+          // 1st failure on 3p -> 5m cooldown; 2nd rapid failure -> 15m; 3rd -> 60m.
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW,
+          });
+          const status1 = yield* router.getCooldownStatus(agyId, NOW + 1_000);
+          assert.equal(status1.scopedCooldowns.length, 1);
+          assert.equal(status1.scopedCooldowns[0]!.scope, "3p");
+          assert.equal(Date.parse(status1.scopedCooldowns[0]!.until), NOW + 5 * 60_000);
+
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW + 5 * 60_000 + 1_000,
+          });
+          const status2 = yield* router.getCooldownStatus(agyId, NOW + 5 * 60_000 + 2_000);
+          assert.equal(
+            Date.parse(status2.scopedCooldowns[0]!.until),
+            NOW + 5 * 60_000 + 1_000 + 15 * 60_000,
+          );
+
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW + 21 * 60_000,
+          });
+          const status3 = yield* router.getCooldownStatus(agyId, NOW + 21 * 60_000 + 1_000);
+          assert.equal(
+            Date.parse(status3.scopedCooldowns[0]!.until),
+            NOW + 21 * 60_000 + 60 * 60_000,
+          );
+
+          // Record a separate Gemini failure as well.
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "gemini-4-neon",
+            failedAtMs: NOW + 22 * 60_000,
+          });
+          const bothCooling = yield* router.getCooldownStatus(agyId, NOW + 22 * 60_000 + 1_000);
+          assert.deepEqual(
+            bothCooling.scopedCooldowns.map((entry) => entry.scope),
+            ["3p", "gemini"],
+          );
+
+          // Fresh probe shows Gemini recovered (15% used) while 3p is still 100% exhausted.
+          providers = [
+            makeProvider({
+              id: "a_pro",
+              driver: agyDriver,
+              models: [agyOpusModel, geminiModel],
+              email: "dev@example.com",
+              windows: [
+                { id: "3p-5h", kind: "session", label: "3P", usedPercent: 100, resetsAt: iso(5) },
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini",
+                  usedPercent: 15,
+                  resetsAt: iso(5),
+                },
+              ],
+              checkedAtOffsetHours: 23 / 60,
+            }),
+          ];
+          const partialRecovered = yield* router.getCooldownStatus(agyId, NOW + 24 * 60_000);
+          assert.deepEqual(
+            partialRecovered.scopedCooldowns.map((entry) => entry.scope),
+            ["3p"],
+          );
+
+          // Fresh probe now shows 3p also recovered -> getCooldownStatus clears 3p and a later failure resets back to 5m (not 60m).
+          providers = [
+            makeProvider({
+              id: "a_pro",
+              driver: agyDriver,
+              models: [agyOpusModel, geminiModel],
+              email: "dev@example.com",
+              windows: [
+                { id: "3p-5h", kind: "session", label: "3P", usedPercent: 20, resetsAt: iso(5) },
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini",
+                  usedPercent: 15,
+                  resetsAt: iso(5),
+                },
+              ],
+              checkedAtOffsetHours: 25 / 60,
+            }),
+          ];
+          const fullyRecovered = yield* router.getCooldownStatus(agyId, NOW + 26 * 60_000);
+          assert.deepEqual(fullyRecovered.scopedCooldowns, []);
+
+          // Failure after probe-confirmed recovery restarts at 5m backoff instead of keeping the stale 60m deadline.
+          const afterRecoveryFailMs = NOW + 27 * 60_000;
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "claude-opus-5-5",
+            failedAtMs: afterRecoveryFailMs,
+          });
+          const resetBackoffStatus = yield* router.getCooldownStatus(
+            agyId,
+            afterRecoveryFailMs + 1_000,
+          );
+          assert.equal(resetBackoffStatus.scopedCooldowns.length, 1);
+          assert.equal(
+            Date.parse(resetBackoffStatus.scopedCooldowns[0]!.until),
+            afterRecoveryFailMs + 5 * 60_000,
+          );
+
+          // Failure after >30m quiet period post-cooldown expiry also resets backoff back to 5m.
+          const muchLaterMs = afterRecoveryFailMs + 5 * 60_000 + 31 * 60_000;
+          yield* router.recordFailure({
+            instanceId: agyId,
+            model: "claude-opus-5-5",
+            failedAtMs: muchLaterMs,
+          });
+          const quietResetStatus = yield* router.getCooldownStatus(agyId, muchLaterMs + 1_000);
+          assert.equal(
+            Date.parse(quietResetStatus.scopedCooldowns[0]!.until),
+            muchLaterMs + 5 * 60_000,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "deduplicates fallback instance identity cooldowns, re-checks cooldowns after async validation, and enforces model-specific and single-source relay recovery",
+    () =>
+      Effect.gen(function* () {
+        const c1 = makeProvider({
+          id: "codex_bare",
+          driver: codexDriver,
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+        });
+        const c2 = makeProvider({
+          id: "codex_backup",
+          driver: codexDriver,
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+        });
+        const claudeId = ProviderInstanceId.make("claude_sub");
+        const relayId = ProviderInstanceId.make("relay_dual");
+        const relaySourceOld = UsageLimitSourceId.make("relay-old");
+        const relaySourceNew = UsageLimitSourceId.make("relay-new");
+
+        const providers: ReadonlyArray<ServerProvider> = [
+          c1,
+          c2,
+          makeProvider({
+            id: "claude_sub",
+            driver: claudeDriver,
+            models: [opusModel],
+            windows: [
+              { id: "five_hour", kind: "session", label: "5h", usedPercent: 20, resetsAt: iso(5) },
+              {
+                id: "seven_day_opus",
+                kind: "weekly",
+                label: "Opus 7d",
+                usedPercent: 100,
+                resetsAt: iso(24),
+                modelIds: ["claude-opus-5-5"],
+              },
+            ],
+            checkedAtOffsetHours: 0.05,
+          }),
+          makeProvider({
+            id: "relay_dual",
+            driver: codexDriver,
+            models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          }),
+        ];
+
+        const sources: ReadonlyArray<UsageLimitSourceSnapshot> = [
+          {
+            id: relaySourceOld,
+            kind: "http",
+            label: "Old Healthy",
+            checkedAt: iso(-0.05),
+            accounts: [],
+            quotaAccounts: [
+              {
+                id: relaySourceOld,
+                label: "Old Healthy",
+                providerInstanceId: relayId,
+                remainingBalanceUsd: 50,
+                totalBalanceUsd: 100,
+                windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 50 }],
+              },
+            ],
+          },
+          {
+            id: relaySourceNew,
+            kind: "http",
+            label: "New Exhausted",
+            checkedAt: iso(0.05),
+            accounts: [],
+            quotaAccounts: [
+              {
+                id: relaySourceNew,
+                label: "New Exhausted",
+                providerInstanceId: relayId,
+                remainingBalanceUsd: 0,
+                totalBalanceUsd: 100,
+                windows: [{ id: "balance", kind: "other", label: "Balance", usedPercent: 100 }],
+              },
+            ],
+          },
+        ];
+
+        const settings = {
+          providerInstances: {
+            [c1.instanceId]: { driver: codexDriver, enabled: true },
+            [c2.instanceId]: { driver: codexDriver, enabled: true },
+            [claudeId]: { driver: claudeDriver, enabled: true },
+            [relayId]: {
+              driver: codexDriver,
+              enabled: true,
+              billingKind: "balance_relay" as const,
+            },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed(sources),
+              }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([c1.instanceId, c2.instanceId, claudeId, relayId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+
+          // 1. Single 429 on bare instance:<id> identity stays at 5m (not double-incremented to 15m).
+          yield* router.recordFailure({
+            instanceId: c2.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          const bareStatus = yield* router.getCooldownStatus(c2.instanceId, NOW + 1_000);
+          assert.equal(bareStatus.scopedCooldowns.length, 1);
+          assert.equal(Date.parse(bareStatus.scopedCooldowns[0]!.until), NOW + 5 * 60_000);
+          yield* router.clearCooldown({ instanceId: c2.instanceId });
+
+          // 2. If recordFailure hits while validateCandidate is suspended, selectForChain re-checks and picks c2 instead of c1.
+          let injectedFailure = false;
+          const chainPick = yield* router.selectForChain({
+            chain: [{ instanceId: c1.instanceId, model: "gpt-6.2-sol" }],
+            projectId,
+            nowMs: NOW + 1_000,
+            validateCandidate: (candidate) =>
+              Effect.gen(function* () {
+                if (!injectedFailure && candidate.instanceId === c1.instanceId) {
+                  injectedFailure = true;
+                  yield* router.recordFailure({
+                    instanceId: c1.instanceId,
+                    model: "gpt-6.2-sol",
+                    failedAtMs: NOW + 1_000,
+                  });
+                }
+                return true;
+              }),
+          });
+          assert.isTrue(Option.isSome(chainPick));
+          if (Option.isSome(chainPick)) {
+            assert.equal(chainPick.value.modelSelection.instanceId, c2.instanceId);
+          }
+
+          // 3. Opus 429 stays in cooldown when five_hour is healthy (20%) but seven_day_opus is still 100%.
+          yield* router.recordFailure({
+            instanceId: claudeId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW,
+          });
+          const opusCooldown = yield* router.getCooldownStatus(claudeId, NOW + 4 * 60_000);
+          assert.equal(opusCooldown.scopedCooldowns.length, 1);
+
+          // 4. Two-source HTTP relay cannot stitch an older healthy source with a newer exhausted source to clear cooldown.
+          yield* router.recordFailure({
+            instanceId: relayId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+            accountWide: true,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: relayId,
+              model: "gpt-6.2-sol",
+              projectId,
+              settings,
+              nowMs: NOW + 4 * 60_000,
+            }),
+          );
+          const relayStatus = yield* router.getCooldownStatus(relayId, NOW + 4 * 60_000);
+          assert.isNotNull(relayStatus.coolingDownUntil);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
