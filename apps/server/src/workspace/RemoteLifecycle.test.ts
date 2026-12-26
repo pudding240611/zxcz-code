@@ -1894,8 +1894,13 @@ effectIt.effect(
           handle: async () => ({}),
           close: () => {},
           hasPendingStopWork: () => hasPending,
-          exportPendingState: () => ({ trackedJobIds: ["job-1"] }),
+          exportPendingState: () => ({
+            trackedJobIds: ["job-1"],
+            activeJobIds: ["job-1"],
+            uncertainExecute: false,
+          }),
         },
+        undefined,
         { parentThreadId: parentThread },
       );
       expect(routes.isWriteHandedOff(parentThread)).toBe(true);
@@ -1913,6 +1918,7 @@ effectIt.effect(
           close: () => {},
           hasPendingStopWork: () => false,
         },
+        undefined,
         { parentThreadId: parentThread },
       );
       releaseChild2();

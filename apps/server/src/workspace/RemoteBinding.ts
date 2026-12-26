@@ -1304,8 +1304,9 @@ export class RemoteRoutes {
       );
       throw new Error(needsReconcile ? UNSETTLED_LOCK_ERROR : "Remote workspace busy");
     }
-    const inheritedBorrowedFromParent =
-      writerOwnedByPriorSameThread ? priorPending?.borrowedFromParent : undefined;
+    const inheritedBorrowedFromParent = writerOwnedByPriorSameThread
+      ? priorPending?.borrowedFromParent
+      : undefined;
     const inheritedParentEntry =
       inheritedBorrowedFromParent !== undefined
         ? this.routes.get(inheritedBorrowedFromParent.parentThreadId)

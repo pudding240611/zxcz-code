@@ -380,7 +380,10 @@ function tokenAllowsPlainHttp(
 }
 
 function isTailnetHostname(rawHostname: string): boolean {
-  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
   if (host.endsWith(".ts.net")) return true;
   if (host.startsWith("fd7a:115c:a1e0:")) return true;
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
