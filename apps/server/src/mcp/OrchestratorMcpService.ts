@@ -101,6 +101,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -1423,6 +1424,9 @@ const make = Effect.gen(function* () {
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const pathService = yield* Effect.serviceOption(Path.Path);
+  const providerSessions = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
+  );
   const effortLearner = Option.getOrUndefined(
     yield* Effect.serviceOption(QuotaEffortLearner.QuotaEffortLearner),
   );
@@ -3420,11 +3424,16 @@ const make = Effect.gen(function* () {
             `Project ${requestedProjectId} is not listed in allowedDelegateProjects for remote project ${parent.thread.projectId}.`,
           );
         }
+        const activeParentBinding =
+          providerSessions?.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+            ? providerSessions.remoteRoutes.activeBinding(parent.thread.id)
+            : undefined;
         if (
           !RemoteBinding.isAllowedDelegateProject(
             bindings,
             parent.thread.projectId,
             requestedProjectId,
+            activeParentBinding,
           )
         ) {
           return yield* failure(
@@ -3541,7 +3550,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              ...(targetProjectId === parent.thread.projectId ? {} : { targetProjectId }),
+              ...(requestedProjectId !== undefined ? { targetProjectId } : {}),
               task: taskPrompt(input),
               ...(input.role === undefined ? {} : { taskRole: input.role }),
               ...(input.title === undefined ? {} : { title: input.title }),

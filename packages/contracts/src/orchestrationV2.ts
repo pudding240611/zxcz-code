@@ -610,6 +610,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   remoteStopStatus: Schema.optional(Schema.NullOr(OrchestrationV2RemoteStopStatus)),
   /** Permanently marks threads created for a remote A+ workspace so they never fall back to native. */
   remoteWorkspaceBound: Schema.optional(Schema.Literal(true)),
+  /** Marks a thread created by an explicit cross-project remote delegation (not inherited by same-project children). */
+  crossProjectDelegated: Schema.optional(Schema.Literal(true)),
+  /** Durable SHA-256 digest of the target remote binding authorized when a cross-project delegate was created (inherited by same-project descendants). */
+  remoteDelegateTargetDigest: Schema.optional(TrimmedNonEmptyString),
   guestShare: Schema.optional(Schema.NullOr(ThreadGuestShare)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),

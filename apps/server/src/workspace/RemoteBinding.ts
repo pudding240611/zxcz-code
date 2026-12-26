@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 for durable cross-project delegate target digest.
+import * as NodeCrypto from "node:crypto";
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -191,10 +193,19 @@ export function normalizedBinding(value: unknown): RemoteBinding | undefined {
   return value;
 }
 
+export function delegateTargetDigest(
+  binding: Pick<RemoteBinding, "runnerId" | "mcpEndpoint" | "remoteProject">,
+): string {
+  return NodeCrypto.createHash("sha256")
+    .update(`${binding.runnerId}\0${binding.mcpEndpoint}\0${binding.remoteProject}`)
+    .digest("hex");
+}
+
 export function isAllowedDelegateProject(
   projects: Readonly<Record<string, unknown>>,
   parentProjectId: ProjectId,
   targetProjectId: ProjectId,
+  activeParentBinding?: RemoteBinding | undefined,
 ): boolean {
   if (parentProjectId === targetProjectId) return false;
   const parentBinding = normalizedBinding(projects[parentProjectId]);
@@ -204,12 +215,21 @@ export function isAllowedDelegateProject(
   ) {
     return false;
   }
+  if (
+    activeParentBinding !== undefined &&
+    (activeParentBinding.runnerId !== parentBinding.runnerId ||
+      activeParentBinding.mcpEndpoint !== parentBinding.mcpEndpoint ||
+      activeParentBinding.remoteProject !== parentBinding.remoteProject)
+  ) {
+    return false;
+  }
   const targetBinding = normalizedBinding(projects[targetProjectId]);
   if (!targetBinding) return false;
+  const effectiveParent = activeParentBinding ?? parentBinding;
   return (
-    targetBinding.runnerId === parentBinding.runnerId &&
-    targetBinding.mcpEndpoint === parentBinding.mcpEndpoint &&
-    targetBinding.remoteProject !== parentBinding.remoteProject
+    targetBinding.runnerId === effectiveParent.runnerId &&
+    targetBinding.mcpEndpoint === effectiveParent.mcpEndpoint &&
+    targetBinding.remoteProject !== effectiveParent.remoteProject
   );
 }
 
@@ -235,6 +255,8 @@ export interface SelectBindingOptions {
   readonly parentMissing?: boolean | undefined;
   readonly allowChildWriteHandoff?: boolean | undefined;
   readonly allowCrossProjectDelegate?: boolean | undefined;
+  readonly activeParentBinding?: RemoteBinding | undefined;
+  readonly expectedDelegateTargetDigest?: string | undefined;
   readonly requireRemote?: boolean | undefined;
 }
 
@@ -262,7 +284,8 @@ export function selectBinding(
     parentId !== projectId &&
     !isCrossHubDelegated &&
     options?.allowCrossProjectDelegate === true &&
-    isAllowedDelegateProject(projects, parentId, projectId);
+    options?.expectedDelegateTargetDigest !== undefined &&
+    isAllowedDelegateProject(projects, parentId, projectId, options?.activeParentBinding);
   if (
     parentId !== null &&
     parentId !== projectId &&
@@ -274,6 +297,12 @@ export function selectBinding(
   if (!binding) {
     if (projectRemote) throw new Error("Missing remote binding");
     return undefined;
+  }
+  if (
+    options?.expectedDelegateTargetDigest !== undefined &&
+    delegateTargetDigest(binding) !== options.expectedDelegateTargetDigest
+  ) {
+    throw new Error("Remote target binding changed since delegation");
   }
   if (worktree || !isValidPlaceholderPath(cwd, projectId)) throw new Error("Invalid placeholder");
   const isChild = parentId !== null || isCrossHubDelegated;
@@ -794,6 +823,11 @@ export class RemoteRoutes {
   }
   hasActiveRoute(thread: ThreadId): boolean {
     return this.routes.has(thread);
+  }
+  activeBinding(thread: ThreadId): RemoteBinding | undefined {
+    const entry = this.routes.get(thread);
+    if (entry === undefined || entry.released) return undefined;
+    return entry.binding;
   }
   isKnownRemote(thread: ThreadId): boolean {
     return (

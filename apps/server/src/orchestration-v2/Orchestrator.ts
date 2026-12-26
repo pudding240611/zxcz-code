@@ -11204,6 +11204,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       const childProjectId = command.targetProjectId ?? parentProjection.thread.projectId;
       const isCrossProject = childProjectId !== parentProjection.thread.projectId;
+      let authorizedDelegateTargetDigest: string | undefined;
       if (isCrossProject) {
         if (command.createdBy !== "agent" || command.creationSource !== "mcp") {
           return yield* new OrchestratorDispatchError({
@@ -11249,12 +11250,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.option,
             )
           : Option.none<Readonly<Record<string, unknown>>>();
+        const remoteRoutes =
+          providerSessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+            ? providerSessions.remoteRoutes
+            : undefined;
+        const activeParentBinding = remoteRoutes?.activeBinding(command.parentThreadId);
         if (
           Option.isNone(bindings) ||
           !RemoteBinding.isAllowedDelegateProject(
             bindings.value,
             parentProjection.thread.projectId,
             childProjectId,
+            activeParentBinding,
           )
         ) {
           return yield* new OrchestratorDispatchError({
@@ -11263,6 +11270,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Target project ${childProjectId} is not an allowlisted remote delegation target for ${parentProjection.thread.projectId}.`,
           });
         }
+        const authorizedTargetBinding = RemoteBinding.normalizedBinding(
+          bindings.value[childProjectId],
+        );
+        if (authorizedTargetBinding === undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Target project ${childProjectId} does not have a valid remote workspace binding.`,
+          });
+        }
+        authorizedDelegateTargetDigest =
+          RemoteBinding.delegateTargetDigest(authorizedTargetBinding);
         const targetProject = Option.getOrUndefined(
           yield* projects.get(childProjectId).pipe(Effect.orElseSucceed(() => Option.none())),
         );
@@ -11346,8 +11365,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               limitRecovery: undefined,
               remoteStopStatus: undefined,
               remoteWorkspaceBound: true as const,
+              crossProjectDelegated: true as const,
+              ...(authorizedDelegateTargetDigest !== undefined
+                ? { remoteDelegateTargetDigest: authorizedDelegateTargetDigest }
+                : {}),
             }
-          : {}),
+          : {
+              // Keep remoteDelegateTargetDigest inherited from parent so same-project descendants
+              // remain pinned to the originally authorized remote binding across rebinds/restarts.
+              crossProjectDelegated: undefined,
+            }),
       };
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
@@ -18855,24 +18882,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (stored) => stored.event.type === "thread.created",
       )?.event;
       if (createdThreadEvent?.type === "thread.created") {
-        const parentThread =
-          command.targetProjectId === undefined
-            ? yield* projectionStore.findThread(command.parentThreadId).pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestratorDispatchError({
-                      commandId: command.commandId,
-                      commandType: command.type,
-                      cause,
-                    }),
-                ),
-              )
-            : null;
-        const requestedProjectId = command.targetProjectId ?? parentThread?.projectId;
-        if (
-          requestedProjectId === undefined ||
-          createdThreadEvent.payload.projectId !== requestedProjectId
-        ) {
+        if (command.targetProjectId !== undefined) {
+          if (createdThreadEvent.payload.projectId !== command.targetProjectId) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Conflicting command receipt already exists.",
+            });
+          }
+        } else if (createdThreadEvent.payload.crossProjectDelegated === true) {
+          // Cross-project remote receipts must never replay without their explicit targetProjectId.
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,

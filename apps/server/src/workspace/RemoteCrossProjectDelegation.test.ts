@@ -41,6 +41,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -53,6 +54,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
+  delegateTargetDigest,
   isAllowedDelegateProject,
   normalizedBinding,
   prepareRemote,
@@ -194,13 +196,22 @@ describe("RemoteBinding allowlisted cross-project delegation", () => {
     const subACwd = `/srv/.zxcz-remote/${SUB_A_ID}`;
     const unlistedCwd = `/srv/.zxcz-remote/${UNLISTED_ID}`;
 
-    // Allowed when explicitly flagged as cross-project delegate from allowlisted parent.
+    // Allowed when explicitly flagged as cross-project delegate from allowlisted parent with durable digest.
     expect(
+      selectBinding(projects, SUB_A_ID, UMBRELLA_ID, subACwd, false, {
+        allowCrossProjectDelegate: true,
+        expectedDelegateTargetDigest: delegateTargetDigest(SUB_A_BINDING),
+        requireRemote: true,
+      }),
+    ).toEqual(SUB_A_BINDING);
+
+    // Rejected fail-closed when cross-project delegate lacks a persisted target digest.
+    expect(() =>
       selectBinding(projects, SUB_A_ID, UMBRELLA_ID, subACwd, false, {
         allowCrossProjectDelegate: true,
         requireRemote: true,
       }),
-    ).toEqual(SUB_A_BINDING);
+    ).toThrow("Remote target mismatch");
 
     // Rejected without allowCrossProjectDelegate (e.g., non-top-level or peer parent).
     expect(() => selectBinding(projects, SUB_A_ID, UMBRELLA_ID, subACwd, false)).toThrow(
@@ -750,6 +761,9 @@ describe("MCP & Orchestrator allowlisted cross-project delegation", () => {
 
           yield* Effect.gen(function* () {
             const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const liveRoutes = new RemoteRoutes();
+            (providerSessions as { remoteRoutes?: RemoteRoutes }).remoteRoutes = liveRoutes;
             const projectStore = yield* ProjectStore.ProjectStoreV2;
             const sink = yield* EventSink.EventSinkV2;
             const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -1135,6 +1149,362 @@ describe("MCP & Orchestrator allowlisted cross-project delegation", () => {
               .pipe(Effect.flip);
             expect(conflictingDeleted.code).toBe("orchestration_error");
             expect(conflictingDeleted.message).toMatch(/conflicting command receipt/i);
+
+            // Cross-project receipt replayed without targetProjectId is still rejected as conflicting.
+            const omitTargetOnCrossProject = yield* orchestrator
+              .dispatch({
+                type: "delegated_task.request",
+                commandId: CommandId.make("command:mcp:mcp:delegate-task:req-sub-a-1"),
+                parentThreadId: umbrella.threadId,
+                parentRunId: umbrella.runId,
+                parentNodeId: umbrella.rootNodeId,
+                task: "Implement feature in sub-a",
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                createdBy: "agent",
+                creationSource: "mcp",
+              })
+              .pipe(Effect.flip);
+            expect(String(omitTargetOnCrossProject.cause)).toMatch(/conflicting command receipt/i);
+
+            // 9. Authorized target binding digest is durably persisted on the child thread projection
+            // (surviving restarts without exposing mcpEndpoint), and rebinding remoteProject on the
+            // same runner/endpoint or rebinding umbrella+target while parent is live is rejected.
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const childAThread = yield* projectionStore.findThread(taskA.childThreadId!);
+            expect(childAThread?.crossProjectDelegated).toBe(true);
+            expect(childAThread?.remoteDelegateTargetDigest).toBe(
+              delegateTargetDigest(SUB_A_BINDING),
+            );
+            // A same-project grandchild of cross-project childB inherits remoteDelegateTargetDigest
+            // (so rebinding sub-b rejects starting the grandchild too) while clearing crossProjectDelegated.
+            const childBRunId = RunId.make("run:child-b:active");
+            const childBRootNodeId = NodeId.make("node:child-b:root");
+            yield* sink.write({
+              commandId: CommandId.make("cmd:activate-child-b"),
+              events: [
+                {
+                  id: EventId.make("ev:node:child-b"),
+                  type: "node.updated",
+                  threadId: taskB.childThreadId!,
+                  runId: childBRunId,
+                  nodeId: childBRootNodeId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: childBRootNodeId,
+                    threadId: taskB.childThreadId!,
+                    runId: childBRunId,
+                    parentNodeId: null,
+                    rootNodeId: childBRootNodeId,
+                    kind: "root_turn",
+                    status: "running",
+                    countsForRun: true,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    runtimeRequestId: null,
+                    checkpointScopeId: null,
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("ev:run:child-b"),
+                  type: "run.updated",
+                  threadId: taskB.childThreadId!,
+                  runId: childBRunId,
+                  nodeId: childBRootNodeId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: childBRunId,
+                    threadId: taskB.childThreadId!,
+                    ordinal: 2,
+                    providerInstanceId: instanceId,
+                    modelSelection,
+                    providerThreadId: null,
+                    userMessageId: MessageId.make("msg:child-b:2"),
+                    rootNodeId: childBRootNodeId,
+                    activeAttemptId: null,
+                    status: "running",
+                    requestedAt: now,
+                    startedAt: now,
+                    completedAt: null,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                },
+              ],
+            });
+            const grandchildRes = yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("cmd:sub-b-same-project-grandchild"),
+              parentThreadId: taskB.childThreadId!,
+              parentRunId: childBRunId,
+              parentNodeId: childBRootNodeId,
+              task: "Same-project sub-task inside sub-b",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            const grandchildCreated = grandchildRes.storedEvents.find(
+              (stored) => stored.event.type === "thread.created",
+            )?.event;
+            expect(
+              grandchildCreated?.type === "thread.created"
+                ? grandchildCreated.payload.remoteDelegateTargetDigest
+                : undefined,
+            ).toBe(delegateTargetDigest(SUB_B_BINDING));
+            expect(
+              grandchildCreated?.type === "thread.created"
+                ? grandchildCreated.payload.crossProjectDelegated
+                : undefined,
+            ).toBeUndefined();
+            // Same-project grandchild carries remoteDelegateTargetDigest (inherited) without
+            // crossProjectDelegated, so omitted-targetProjectId receipt replay still succeeds.
+            const grandchildReplay = yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("cmd:sub-b-same-project-grandchild"),
+              parentThreadId: taskB.childThreadId!,
+              parentRunId: childBRunId,
+              parentNodeId: childBRootNodeId,
+              task: "Same-project sub-task inside sub-b",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            expect(grandchildReplay.replayed).toBe(true);
+            const sameRunnerReboundSubB: RemoteBinding = {
+              ...SUB_B_BINDING,
+              remoteProject: "agent:seattle:sub-b-other-checkout",
+            };
+            expect(() =>
+              selectBinding(
+                { [UMBRELLA_ID]: UMBRELLA_BINDING, [SUB_B_ID]: sameRunnerReboundSubB },
+                SUB_B_ID,
+                SUB_B_ID,
+                subBCwd,
+                false,
+                {
+                  allowChildWriteHandoff: true,
+                  requireRemote: true,
+                  expectedDelegateTargetDigest:
+                    grandchildCreated?.type === "thread.created"
+                      ? grandchildCreated.payload.remoteDelegateTargetDigest
+                      : undefined,
+                },
+              ),
+            ).toThrow(/changed since delegation/i);
+            const sameRunnerReboundSubA: RemoteBinding = {
+              ...SUB_A_BINDING,
+              remoteProject: "agent:seattle:sub-a-other-checkout",
+            };
+            expect(() =>
+              selectBinding(
+                { [UMBRELLA_ID]: UMBRELLA_BINDING, [SUB_A_ID]: sameRunnerReboundSubA },
+                SUB_A_ID,
+                UMBRELLA_ID,
+                subACwd,
+                false,
+                {
+                  allowCrossProjectDelegate: true,
+                  requireRemote: true,
+                  expectedDelegateTargetDigest: childAThread?.remoteDelegateTargetDigest,
+                },
+              ),
+            ).toThrow(/changed since delegation/i);
+
+            const reboundUmbrella: RemoteBinding = {
+              ...UMBRELLA_BINDING,
+              runnerId: "runner-b",
+              mcpEndpoint: "http://127.0.0.1:19480/mcp",
+              remoteProject: "agent:runner-b:umbrella",
+            };
+            const reboundSubA: RemoteBinding = {
+              ...SUB_A_BINDING,
+              runnerId: "runner-b",
+              mcpEndpoint: "http://127.0.0.1:19480/mcp",
+              remoteProject: "agent:runner-b:sub-a",
+            };
+            expect(() =>
+              selectBinding(
+                { [UMBRELLA_ID]: reboundUmbrella, [SUB_A_ID]: reboundSubA },
+                SUB_A_ID,
+                UMBRELLA_ID,
+                subACwd,
+                false,
+                {
+                  allowCrossProjectDelegate: true,
+                  requireRemote: true,
+                  expectedDelegateTargetDigest: childAThread?.remoteDelegateTargetDigest,
+                },
+              ),
+            ).toThrow(/changed since delegation/i);
+
+            const releaseLiveParent =
+              providerSessions.remoteRoutes instanceof RemoteRoutes
+                ? providerSessions.remoteRoutes.bind(
+                    umbrella.threadId,
+                    UMBRELLA_BINDING,
+                    {
+                      callTool: async () => ({}),
+                      close: async () => {},
+                    } as never,
+                    umbrella.runId,
+                    { projectId: UMBRELLA_ID, cwd: umbrellaCwd },
+                  )
+                : () => {};
+            try {
+              yield* writeBindings({
+                [UMBRELLA_ID]: reboundUmbrella,
+                [SUB_A_ID]: reboundSubA,
+              });
+              const liveRebindMcpErr = yield* mcp
+                .delegateTask(umbrellaScope, {
+                  task: "Should fail because parent is live on seattle, not runner-b",
+                  target: { projectId: SUB_A_ID },
+                  clientRequestId: "req-rebound-runner-1",
+                })
+                .pipe(Effect.flip);
+              expect(liveRebindMcpErr.code).toBe("capability_denied");
+
+              const liveRebindOrchErr = yield* orchestrator
+                .dispatch({
+                  type: "delegated_task.request",
+                  commandId: CommandId.make("cmd:live-rebind-blocked"),
+                  parentThreadId: umbrella.threadId,
+                  parentRunId: umbrella.runId,
+                  parentNodeId: umbrella.rootNodeId,
+                  targetProjectId: SUB_A_ID,
+                  task: "Should fail inside Orchestrator when parent is live on seattle",
+                  modelSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                })
+                .pipe(Effect.flip);
+              expect(String(liveRebindOrchErr.cause)).toMatch(/allowlisted remote delegation/i);
+            } finally {
+              releaseLiveParent();
+            }
+
+            // 10. Same-project delegated task receipt replays cleanly via MCP even when the parent
+            // thread carries remoteWorkspaceBound: true (inherited by the same-project child) and
+            // later changes projectId via thread.project.adopt-folder — while an explicit retry
+            // naming the parent's new adopted projectId is rejected as conflicting!
+            const adoptedProjectId = ProjectId.make("umbrella-adopted");
+            projectRows.set(adoptedProjectId, {
+              id: adoptedProjectId,
+              projectId: adoptedProjectId,
+              title: "Adopted Umbrella",
+              workspaceRoot: umbrellaCwd,
+              deletedAt: null,
+            });
+            yield* projectStore.apply({
+              type: "project.created",
+              payload: {
+                projectId: adoptedProjectId,
+                title: "Adopted Umbrella",
+                workspaceRoot: umbrellaCwd,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+            } as never);
+            const adoptParent = yield* seedLiveThread("thread:adopt-parent", UMBRELLA_ID);
+            const adoptParentThread = yield* projectionStore.findThread(adoptParent.threadId);
+            yield* sink.write({
+              commandId: CommandId.make("cmd:mark-adopt-parent-remote-bound"),
+              events: [
+                {
+                  id: EventId.make("ev:adopt-parent:remote-bound"),
+                  type: "thread.metadata-updated",
+                  threadId: adoptParent.threadId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    ...adoptParentThread!,
+                    remoteWorkspaceBound: true as const,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            });
+            const adoptScope = makeRemoteScope(adoptParent.threadId);
+            const sameProjMcpFirst = yield* mcp.delegateTask(adoptScope, {
+              task: "Same-project helper task",
+              clientRequestId: "req-same-proj-adopt-1",
+            });
+            const sameProjChildThread = yield* projectionStore.findThread(
+              sameProjMcpFirst.childThreadId!,
+            );
+            expect(sameProjChildThread?.remoteWorkspaceBound).toBe(true);
+            expect(sameProjChildThread?.crossProjectDelegated).toBeUndefined();
+            yield* sink.write({
+              commandId: CommandId.make("cmd:complete-adopt-parent"),
+              events: [
+                {
+                  id: EventId.make("ev:run:adopt-parent:done"),
+                  type: "run.updated",
+                  threadId: adoptParent.threadId,
+                  runId: adoptParent.runId,
+                  nodeId: adoptParent.rootNodeId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: adoptParent.runId,
+                    threadId: adoptParent.threadId,
+                    ordinal: 1,
+                    providerInstanceId: instanceId,
+                    modelSelection,
+                    providerThreadId: ProviderThreadId.make("pt:thread:adopt-parent"),
+                    userMessageId: MessageId.make("msg:thread:adopt-parent"),
+                    rootNodeId: adoptParent.rootNodeId,
+                    activeAttemptId: null,
+                    status: "completed",
+                    requestedAt: now,
+                    startedAt: now,
+                    completedAt: now,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  },
+                },
+              ],
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.project.adopt-folder",
+              commandId: CommandId.make("cmd:adopt-folder-parent"),
+              threadId: adoptParent.threadId,
+              projectId: adoptedProjectId,
+            });
+            // Omitting target.projectId replays the original same-project task cleanly after adopt-folder.
+            const sameProjMcpReplay = yield* mcp.delegateTask(adoptScope, {
+              task: "Same-project helper task",
+              clientRequestId: "req-same-proj-adopt-1",
+            });
+            expect(sameProjMcpReplay.taskId).toBe(sameProjMcpFirst.taskId);
+            expect(sameProjMcpReplay.childThreadId).toBe(sameProjMcpFirst.childThreadId);
+            // Explicitly specifying the parent's new adopted projectId on the old receipt is rejected!
+            const explicitAdoptedConflict = yield* mcp
+              .delegateTask(adoptScope, {
+                task: "Same-project helper task",
+                target: { projectId: adoptedProjectId },
+                clientRequestId: "req-same-proj-adopt-1",
+              })
+              .pipe(Effect.flip);
+            expect(explicitAdoptedConflict.code).toBe("orchestration_error");
+            expect(explicitAdoptedConflict.message).toMatch(/conflicting command receipt/i);
           }).pipe(Effect.provide(testLayer));
         }).pipe(
           Effect.ensuring(

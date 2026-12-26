@@ -1182,6 +1182,8 @@ export const layer: Layer.Layer<
                 projection.thread.delegatedFrom == null,
               allowCrossProjectDelegate:
                 isRemoteBound &&
+                projection.thread.crossProjectDelegated === true &&
+                projection.thread.remoteDelegateTargetDigest !== undefined &&
                 hasParent &&
                 parentThread !== null &&
                 parentThread.projectId !== projectId &&
@@ -1190,6 +1192,10 @@ export const layer: Layer.Layer<
                 parentThread.linkOrigin == null &&
                 projection.thread.delegatedFrom == null &&
                 projection.thread.linkOrigin == null,
+              activeParentBinding: hasParent
+                ? routes?.activeBinding(lineage.parentThreadId!)
+                : undefined,
+              expectedDelegateTargetDigest: projection.thread.remoteDelegateTargetDigest,
               requireRemote: isRemoteBound,
             },
           ),
