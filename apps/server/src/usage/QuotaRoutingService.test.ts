@@ -1322,27 +1322,24 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             id,
             driver: codexDriver,
             models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
-            usageLimits: {
-              checkedAt: iso(0),
-              windows: [
-                {
-                  id: "primary",
-                  kind: "session",
-                  label: "5h",
-                  usedPercent: used5h,
-                  resetsAt: iso(4 * 3_600_000),
-                  windowSeconds: 5 * 3600,
-                },
-                {
-                  id: "weekly",
-                  kind: "weekly",
-                  label: "7d",
-                  usedPercent: used7d,
-                  resetsAt: iso(5 * 24 * 3_600_000),
-                  windowSeconds: 7 * 24 * 3600,
-                },
-              ],
-            },
+            windows: [
+              {
+                id: "primary",
+                kind: "session",
+                label: "5h",
+                usedPercent: used5h,
+                resetsAt: iso(5),
+                windowDurationMins: 300,
+              },
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "7d",
+                usedPercent: used7d,
+                resetsAt: iso(168),
+                windowDurationMins: 10_080,
+              },
+            ],
           });
 
         const c1 = makeCodex("codex", 0, 0);
@@ -1370,7 +1367,8 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
               }),
               ServerSettings.layerTest(settings),
               Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-                list: () => Effect.succeed([c1.instanceId, c2.instanceId, c3.instanceId, c4.instanceId]),
+                list: () =>
+                  Effect.succeed([c1.instanceId, c2.instanceId, c3.instanceId, c4.instanceId]),
               }),
             ),
           ),

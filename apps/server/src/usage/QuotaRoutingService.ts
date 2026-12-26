@@ -52,8 +52,10 @@ const SESSION_NEAR_LIMIT_PERCENT = 90;
 const LONG_WINDOW_AHEAD_MARGIN_PERCENT = 15;
 const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
 const RECENT_ASSIGNMENT_WINDOW_MS = 5 * MINUTE_MS;
-const RECENT_ASSIGNMENT_SCORE_PENALTY = 12;
-const SOFT_AVOID_SCORE_PENALTY = 8;
+const RECENT_ASSIGNMENT_SCORE_PENALTY = 0.08;
+const SOFT_AVOID_SCORE_PENALTY = 0.04;
+const RECENT_ASSIGNMENT_URGENCY_PENALTY = 0.25;
+const SOFT_AVOID_URGENCY_PENALTY = 0.1;
 const MAX_SCOPE_ASSIGNMENT_KEYS = 1024;
 const COOLDOWN_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 60 * MINUTE_MS] as const;
 const REMOTE_SUPPORTED_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
@@ -991,6 +993,7 @@ export function rankQuotaCandidates(input: {
       readonly sameDriver: boolean;
       readonly isPreferred: boolean;
       readonly effectiveScore: number;
+      readonly effectiveUrgency: number;
       readonly scopeLastSeq: number;
       readonly globalLastSeq: number;
     }
@@ -1081,6 +1084,10 @@ export function rankQuotaCandidates(input: {
         : 0;
     const effectiveScore =
       assessment.score - recentCount * RECENT_ASSIGNMENT_SCORE_PENALTY - softAvoidPenalty;
+    const effectiveUrgency =
+      assessment.urgency -
+      recentCount * RECENT_ASSIGNMENT_URGENCY_PENALTY -
+      (softAvoidPenalty > 0 ? SOFT_AVOID_URGENCY_PENALTY : 0);
     const scopeLastSeq =
       balanceAccounts && input.balanceScopeKey !== undefined
         ? (input.lastAssignedSeqByScopeInstance?.get(
@@ -1114,6 +1121,7 @@ export function rankQuotaCandidates(input: {
         input.preferredInstanceId !== undefined &&
         provider.instanceId === input.preferredInstanceId,
       effectiveScore,
+      effectiveUrgency,
       scopeLastSeq,
       globalLastSeq,
     });
@@ -1141,7 +1149,7 @@ export function rankQuotaCandidates(input: {
       }
       if (a.tier === 2) {
         return (
-          b.urgency - a.urgency ||
+          b.effectiveUrgency - a.effectiveUrgency ||
           a.earliestResetsAtMs - b.earliestResetsAtMs ||
           b.effectiveScore - a.effectiveScore ||
           b.headroomPct - a.headroomPct ||
@@ -1168,6 +1176,7 @@ export function rankQuotaCandidates(input: {
         sameDriver: _s,
         isPreferred: _p,
         effectiveScore: _e,
+        effectiveUrgency: _eu,
         scopeLastSeq: _sl,
         globalLastSeq: _gl,
         ...candidate
@@ -1472,7 +1481,11 @@ const make = Effect.gen(function* () {
       const subPick = yield* tryCandidates(subRanked);
       if (Option.isSome(subPick)) {
         if (input.balanceAccounts !== false) {
-          yield* recordAssignment(subPick.value.provider.instanceId, input.balanceScopeKey, ctx.nowMs);
+          yield* recordAssignment(
+            subPick.value.provider.instanceId,
+            input.balanceScopeKey,
+            ctx.nowMs,
+          );
         }
         return subPick;
       }
