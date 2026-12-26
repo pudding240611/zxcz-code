@@ -65,10 +65,34 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         self.workspaceRoot = workspaceRoot
     }
 
-    static func joinSubRepoPath(root: String, subRepo: String) -> String {
-        let trimmedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
-        let trimmedSub = subRepo.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return "\(trimmedRoot)/\(trimmedSub)"
+    static func normalizeSafeSubRepoPath(_ rawPath: String) -> String? {
+        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"),
+              !trimmed.contains("\\"), !trimmed.contains(":") else { return nil }
+        if trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) { return nil }
+        let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.isEmpty,
+              segments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git" })
+        else { return nil }
+        return trimmed
+    }
+
+    static func sanitizeSubRepos(_ rawSubRepos: [VcsSubRepoSummary]) -> [VcsSubRepoSummary] {
+        var seen = Set<String>()
+        return rawSubRepos.compactMap { repo in
+            guard let path = normalizeSafeSubRepoPath(repo.path), seen.insert(path).inserted else {
+                return nil
+            }
+            return VcsSubRepoSummary(path: path, branch: repo.branch, clean: repo.clean, dirtyCount: repo.dirtyCount)
+        }
+    }
+
+    static func joinSubRepoPath(root: String, subRepo: String) -> String? {
+        guard let normalizedSub = normalizeSafeSubRepoPath(subRepo) else { return nil }
+        var trimmedRoot = root
+        while trimmedRoot.hasSuffix("/") { trimmedRoot.removeLast() }
+        return "\(trimmedRoot)/\(normalizedSub)"
     }
 
     func setRootWorkspace(_ nextRoot: String?) {
@@ -89,12 +113,15 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     @discardableResult
     func selectSubRepo(_ path: String?) -> Bool {
         guard !isRootRepo, let root = rootWorkspacePath else { return false }
-        guard let path, subRepos.contains(where: { $0.path == path }) else {
+        guard let rawPath = path,
+              let normalizedPath = Self.normalizeSafeSubRepoPath(rawPath),
+              subRepos.contains(where: { $0.path == normalizedPath }),
+              let joinedRoot = Self.joinSubRepoPath(root: root, subRepo: normalizedPath) else {
             return false
         }
-        guard selectedSubRepoPath != path else { return false }
-        selectedSubRepoPath = path
-        setWorkspaceRoot(Self.joinSubRepoPath(root: root, subRepo: path))
+        guard selectedSubRepoPath != normalizedPath else { return false }
+        selectedSubRepoPath = normalizedPath
+        setWorkspaceRoot(joinedRoot)
         return true
     }
 
@@ -128,23 +155,29 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             let previousEffective = self.workspaceRoot
             let previousSubRepo = self.selectedSubRepoPath
             let previousSummary = self.selectedSubRepoSummary
+            let sanitizedSubRepos = discovery.isRootRepo ? [] : Self.sanitizeSubRepos(discovery.subRepos)
             self.isRootRepo = discovery.isRootRepo
-            self.subRepos = discovery.isRootRepo ? [] : discovery.subRepos
+            self.subRepos = sanitizedSubRepos
             self.subReposTruncated = discovery.isRootRepo ? false : discovery.truncated
 
-            if discovery.isRootRepo || discovery.subRepos.isEmpty {
+            if discovery.isRootRepo || sanitizedSubRepos.isEmpty {
                 self.selectedSubRepoPath = nil
                 self.setWorkspaceRoot(root)
             } else {
                 let nextSelected: String
                 if let current = previousSubRepo,
-                   discovery.subRepos.contains(where: { $0.path == current }) {
+                   sanitizedSubRepos.contains(where: { $0.path == current }) {
                     nextSelected = current
                 } else {
-                    nextSelected = discovery.subRepos[0].path
+                    nextSelected = sanitizedSubRepos[0].path
                 }
-                self.selectedSubRepoPath = nextSelected
-                self.setWorkspaceRoot(Self.joinSubRepoPath(root: root, subRepo: nextSelected))
+                if let joinedRoot = Self.joinSubRepoPath(root: root, subRepo: nextSelected) {
+                    self.selectedSubRepoPath = nextSelected
+                    self.setWorkspaceRoot(joinedRoot)
+                } else {
+                    self.selectedSubRepoPath = nil
+                    self.setWorkspaceRoot(root)
+                }
             }
 
             if self.workspaceRoot != previousEffective {

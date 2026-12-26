@@ -443,23 +443,36 @@ export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" |
   readonly remoteSubRepo?: boolean | undefined;
 };
 
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function normalizeSafeRemoteSubRepoPath(rawPath: string): string | null {
-  const trimmed = rawPath.trim();
+  const trimmed = rawPath.trim().replace(/\/+$/g, "");
   if (
     trimmed.length === 0 ||
     trimmed.startsWith("/") ||
     trimmed.includes("\\") ||
-    trimmed.includes("\0") ||
+    trimmed.includes(":") ||
+    hasControlChar(trimmed) ||
     isAbsolutePath(trimmed)
   ) {
     return null;
   }
-  const normalized = trimmed.replace(/\/+$/g, "");
-  if (normalized.length === 0) return null;
-  return normalized
+  return trimmed
     .split("/")
-    .every((segment) => segment.length > 0 && segment !== "." && segment !== "..")
-    ? normalized
+    .every(
+      (segment) =>
+        segment.length > 0 &&
+        segment !== "." &&
+        segment !== ".." &&
+        segment.toLowerCase() !== ".git",
+    )
+    ? trimmed
     : null;
 }
 

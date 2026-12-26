@@ -311,8 +311,72 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(controller.selectedSubRepoPath == nil)
 }
 
+@MainActor private func checkSubRepoPathSanitizationAndDeduplication() async {
+    typealias Controller = LiveGitChangesController<String, String>
+    let rejected = [
+        "", "   ", ".", "..", "../escape", "a/../b", "./sub", "a/./b", "/abs", "/services/api",
+        "C:foo", "C:/abs", "foo:bar", "sub\\win", "sub\u{0000}evil", "sub\u{001F}evil",
+        "sub\u{007F}evil", "sub\nevil", "sub\tevil", "a//b", ".git", ".GIT", "apps/.git", ".git/hooks",
+    ]
+    for path in rejected {
+        precondition(Controller.normalizeSafeSubRepoPath(path) == nil, "expected rejection for \(path)")
+        precondition(Controller.joinSubRepoPath(root: "/remote/workspace", subRepo: path) == nil)
+    }
+    precondition(Controller.normalizeSafeSubRepoPath("%2e%2e") == "%2e%2e")
+    precondition(Controller.normalizeSafeSubRepoPath("services/api/") == "services/api")
+    precondition(Controller.normalizeSafeSubRepoPath("  packages/web/app/  ") == "packages/web/app")
+    precondition(Controller.normalizeSafeSubRepoPath("..api") == "..api")
+    precondition(
+        Controller.joinSubRepoPath(root: "/remote/workspace/", subRepo: "services/api/")
+            == "/remote/workspace/services/api"
+    )
+
+    let controller = Controller(workspaceRoot: "/remote/workspace/")
+    let tSanitize = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "../escape", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "C:foo", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "apps/.git", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "services/api/", branch: "main", clean: false, dirtyCount: 2),
+                VcsSubRepoSummary(path: "services/api", branch: "dup", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "frontend", branch: "dev", clean: true, dirtyCount: 0),
+            ],
+            truncated: false
+        )
+    }!
+    await tSanitize.value
+    precondition(controller.subRepos.map(\.path) == ["services/api", "frontend"])
+    precondition(controller.selectedSubRepoPath == "services/api")
+    precondition(controller.selectedSubRepoBranch == "main")
+    precondition(controller.selectedSubRepoSummary?.dirtyCount == 2)
+    precondition(controller.workspaceRoot == "/remote/workspace/services/api")
+    precondition(!controller.selectSubRepo("../escape"))
+    precondition(!controller.selectSubRepo("services/api/"))
+    precondition(controller.selectSubRepo("frontend/"))
+    precondition(controller.selectedSubRepoPath == "frontend")
+    precondition(controller.workspaceRoot == "/remote/workspace/frontend")
+
+    let tAllInvalid = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "../escape", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: ".git", branch: "evil", clean: true, dirtyCount: 0),
+            ],
+            truncated: false
+        )
+    }!
+    await tAllInvalid.value
+    precondition(controller.subRepos.isEmpty)
+    precondition(controller.selectedSubRepoPath == nil)
+    precondition(controller.workspaceRoot == "/remote/workspace/")
+}
+
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()
 await checkStaleSwitchBranchRefsCannotOverwriteNewCheckout()
 await checkStaleErrorAndModeSwitchDoNotOverwriteNewerResult()
 await checkSubRepoDiscoverySelectionAndFallback()
+await checkSubRepoPathSanitizationAndDeduplication()
 print("Live Git changes generation isolation tests passed.")
