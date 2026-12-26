@@ -318,10 +318,10 @@ struct InlineThreadChanges: View {
                 triggerRefresh()
             }
         }
-        .onChange(of: workspaceRoot) { _, updatedRoot in
-            controller.setRootWorkspace(updatedRoot)
+        .onChange(of: workspaceRoot.map { Array($0.utf8) }) { _, _ in
+            controller.setRootWorkspace(workspaceRoot)
             selectedFileID = nil
-            if updatedRoot == nil, scope.isLiveGit {
+            if workspaceRoot == nil, scope.isLiveGit {
                 scope = .allTurns
             }
             refreshSubRepos(refreshDiffOnSummaryChange: false)

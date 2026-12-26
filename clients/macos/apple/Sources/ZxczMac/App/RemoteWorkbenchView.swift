@@ -882,7 +882,7 @@ private struct WorkspaceSessionPane: View {
                         surface = .conversation
                     }
                 )
-                .id("\(visit.id.uuidString):\(resolvedWorkspaceRoot ?? "")")
+                .id(Array("\(visit.id.uuidString):\(resolvedWorkspaceRoot.map { "1:\($0)" } ?? "0")".utf8))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .files:
                 if let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId) {
