@@ -52,6 +52,10 @@ describe("splitMarkdownBlocks", () => {
     "intro\n\n★ Insight ─────\nfirst\n\n```\n─────\n```\n\n- point\n─────\n\nafter\n\n`★ Insight ─────`\nsecond\n`─────`\n\nend",
     "intro\n\n```tsx\n<div>hello</div>\n[^a]\n$$\n:::\n[ref]: /x\n```\n\nafter",
     "## `ChatMarkdown.tsx`\n\n## foo_bar\n\n### apps/web/src/App.tsx:42",
+    "## (_foo_)\n\n## foo",
+    "## a  b\n\n## a b",
+    "## a `  x  ` b\n\n## a x b",
+    "`code `` ```[^a] ```",
   ])("renders each block as the whole text renders it, at every streamed prefix: %j", (text) => {
     for (let end = 0; end <= text.length; end++) {
       const source = text.slice(0, end);
@@ -73,11 +77,25 @@ describe("splitMarkdownBlocks", () => {
 
   it("keeps simple heading slugs split while preserving duplicate-slug fallback", () => {
     expect(splitMarkdownBlocks("## `Setup`\n\n## Setup")).toBeNull();
+    expect(splitMarkdownBlocks("## (_foo_)\n\n## foo")).toBeNull();
+    expect(splitMarkdownBlocks("## a  b\n\n## a b")).not.toBeNull();
+    expect(splitMarkdownBlocks("## a `  x  ` b\n\n## a x b")).not.toBeNull();
     expect(splitMarkdownBlocks("## `ChatMarkdown.tsx`\n\nnext")).toEqual([
       "## `ChatMarkdown.tsx`\n\n",
       "next",
     ]);
   });
+
+  it.each(["## :note", "## :smile:"])("keeps directive-like heading text whole: %s", (text) => {
+    expect(splitMarkdownBlocks(`${text}\n\nnext`)).toBeNull();
+  });
+
+  it.each(["## apps/web/src/App.tsx:42", "## Step 1: Install", "## Done:", "## https://x.com/a"])(
+    "splits headings with unambiguous colons: %s",
+    (text) => {
+      expect(splitMarkdownBlocks(`${text}\n\nnext`)).not.toBeNull();
+    },
+  );
 
   it("splits only between closed blocks", () => {
     expect(splitMarkdownBlocks("a\n\n```\nb\n\nc\n```\n\n- d\n\n- e\n\nf")).toEqual([

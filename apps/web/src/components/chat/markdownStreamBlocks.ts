@@ -26,7 +26,10 @@ function hasDocumentWideSyntax(line: string): boolean {
     if (nextBacktick === -1) return false;
     index = nextBacktick;
     const backticks = line.slice(index).match(/^`+/)?.[0] ?? "`";
-    const close = line.indexOf(backticks, index + backticks.length);
+    let close = line.indexOf(backticks, index + backticks.length);
+    while (close !== -1 && (line[close - 1] === "`" || line[close + backticks.length] === "`")) {
+      close = line.indexOf(backticks, close + 1);
+    }
     if (close === -1) {
       index += backticks.length;
       continue;
@@ -54,17 +57,23 @@ export function splitMarkdownBlocks(text: string): string[] | null {
   const headingKeys = new Set<string>();
   const needsWholeHeading = (headingText: string | undefined) => {
     if (headingText === undefined) return false;
-    let slugText = headingText;
-    let inlineCode: RegExpExecArray | null;
-    while ((inlineCode = /`([^`]*)`/.exec(slugText)) !== null) {
-      slugText = `${slugText.slice(0, inlineCode.index)}${inlineCode[1]}${slugText.slice(
-        inlineCode.index + inlineCode[0].length,
-      )}`;
-    }
+    if (headingText.includes("``")) return true;
+    const slugText = headingText.replace(/`([^`]*)`/g, (_, content: string) => {
+      if (content.startsWith(" ") && content.endsWith(" ") && /\S/.test(content)) {
+        return content.slice(1, -1);
+      }
+      return content;
+    });
+    const markdownText = headingText.replace(/`([^`]*)`/g, "");
     // These forms can change the heading's plain text or are ambiguous while it streams.
-    if (/[~[\]<&\\!$*]/.test(slugText) || /(^|\s)_|_(?=\s|$)/.test(slugText)) return true;
+    if (
+      /[~[\]<&\\!$*]/.test(slugText) ||
+      /(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/.test(markdownText) ||
+      /:(?=[A-Za-z])/.test(markdownText)
+    )
+      return true;
     if (slugText.includes("`")) return true;
-    const key = githubHeadingSlug(slugText.replace(/\s+/g, " "));
+    const key = githubHeadingSlug(slugText);
     if (!key) return false;
     if (headingKeys.has(key)) return true;
     headingKeys.add(key);
