@@ -12,6 +12,11 @@ import {
   type ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
+  type QuotaRoutingAccountSnapshot,
+  type QuotaRoutingAccountState,
+  type QuotaRoutingCooldownEntry,
+  type QuotaRoutingCooldownScope,
+  type QuotaRoutingObservabilitySnapshot,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderResetCreditOption,
@@ -1293,6 +1298,9 @@ export class QuotaRoutingService extends Context.Service<
       instanceId: ProviderInstanceId,
       nowMs?: number,
     ) => Effect.Effect<QuotaCooldownStatus>;
+    readonly getObservabilitySnapshot: (
+      nowMs?: number,
+    ) => Effect.Effect<QuotaRoutingObservabilitySnapshot>;
   }
 >()("t3/usage/QuotaRoutingService") {}
 
@@ -1948,6 +1956,179 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const DRIVER_DISPLAY_PREFIX: Readonly<Record<string, string>> = {
+    codex: "Codex",
+    claudeAgent: "Claude",
+    antigravity: "Antigravity",
+  };
+
+  const mapCooldownScope = (
+    scope: string,
+  ): {
+    readonly scopeKind: "account_wide" | "model_scoped";
+    readonly scope: QuotaRoutingCooldownScope;
+  } => {
+    if (scope === "*") return { scopeKind: "account_wide", scope: "account" };
+    if (scope === "default") return { scopeKind: "model_scoped", scope: "default" };
+    if (scope === "gemini") return { scopeKind: "model_scoped", scope: "gemini" };
+    if (scope === "3p") return { scopeKind: "model_scoped", scope: "third_party" };
+    return { scopeKind: "model_scoped", scope: "model_scoped" };
+  };
+
+  const getObservabilitySnapshot: QuotaRoutingService["Service"]["getObservabilitySnapshot"] =
+    Effect.fn("QuotaRoutingService.getObservabilitySnapshot")(function* (explicitNowMs) {
+      const nowMs = explicitNowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+      const providers = yield* providerRegistry.getProviders;
+      const sources = yield* usageLimitSources.current;
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const cooldowns = yield* Ref.get(cooldownsRef);
+      const ledger = yield* Ref.get(assignmentLedgerRef);
+      const cutoff = nowMs - RECENT_ASSIGNMENT_WINDOW_MS;
+
+      const routableProviders = providers
+        .filter((provider) => REMOTE_SUPPORTED_DRIVERS.has(provider.driver) || provider.enabled)
+        .toSorted((a, b) => {
+          const prioA = settings.providerInstances[a.instanceId]?.routingPriority ?? 99;
+          const prioB = settings.providerInstances[b.instanceId]?.routingPriority ?? 99;
+          return (
+            a.driver.localeCompare(b.driver) ||
+            prioA - prioB ||
+            a.instanceId.localeCompare(b.instanceId)
+          );
+        });
+
+      const recentStats = new Map<
+        ProviderInstanceId,
+        { readonly count: number; readonly lastAssignedMs: number | null }
+      >();
+      let totalRecentAssignments = 0;
+      for (const provider of routableProviders) {
+        const timestamps = ledger.recentByInstance.get(provider.instanceId) ?? [];
+        let count = 0;
+        let lastAssignedMs: number | null = null;
+        for (const ts of timestamps) {
+          if (ts >= cutoff) {
+            count += 1;
+            if (lastAssignedMs === null || ts > lastAssignedMs) lastAssignedMs = ts;
+          }
+        }
+        totalRecentAssignments += count;
+        recentStats.set(provider.instanceId, { count, lastAssignedMs });
+      }
+
+      // Diagnostic reads stay strictly read-only so observing status never mutates shared cooldown state.
+      const driverOrdinals = new Map<string, number>();
+      const accounts: Array<QuotaRoutingAccountSnapshot> = routableProviders.map((provider) => {
+        const ordinal = (driverOrdinals.get(provider.driver) ?? 0) + 1;
+        driverOrdinals.set(provider.driver, ordinal);
+        const prefix = DRIVER_DISPLAY_PREFIX[provider.driver] ?? "Provider";
+        const slotId = `${provider.driver}#${ordinal}`;
+        const accountLabel = `${prefix} #${ordinal}`;
+
+        const instanceConfig = settings.providerInstances[provider.instanceId];
+        const billingKind = resolveProviderBillingKind(instanceConfig, provider.driver);
+        const routingPriority = instanceConfig?.routingPriority ?? null;
+        const identity = resolveProviderAccountIdentity(provider, sources);
+        const instancePrefix = `instance:${provider.instanceId}\0`;
+        const identityPrefix = `${identity.key}\0`;
+
+        const scopeMap = new Map<
+          QuotaRoutingCooldownScope,
+          {
+            scopeKind: "account_wide" | "model_scoped";
+            untilMs: number;
+            consecutiveFailures: number;
+          }
+        >();
+        for (const [key, entry] of cooldowns) {
+          if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
+          if (entry.cooldownUntilMs <= nowMs) continue;
+          if (
+            provider.enabled &&
+            cooldownClearedByFreshProbeForScope(
+              entry,
+              provider,
+              sources,
+              settings,
+              nowMs,
+              DEFAULT_MAX_AGE_MS,
+            )
+          ) {
+            continue;
+          }
+          const mapped = mapCooldownScope(entry.scope);
+          const prev = scopeMap.get(mapped.scope);
+          scopeMap.set(mapped.scope, {
+            scopeKind: mapped.scopeKind,
+            untilMs: Math.max(prev?.untilMs ?? 0, entry.cooldownUntilMs),
+            consecutiveFailures: Math.max(
+              prev?.consecutiveFailures ?? 0,
+              entry.consecutiveFailures,
+            ),
+          });
+        }
+
+        const activeCooldowns: Array<QuotaRoutingCooldownEntry> = [...scopeMap.entries()]
+          .toSorted(([a], [b]) => (a === "account" ? -1 : b === "account" ? 1 : a.localeCompare(b)))
+          .map(([scope, info]) => ({
+            scopeKind: info.scopeKind,
+            scope,
+            remainingMs: Math.max(0, Math.round(info.untilMs - nowMs)),
+            until: DateTime.formatIso(DateTime.makeUnsafe(info.untilMs)),
+            consecutiveFailures: Math.max(1, info.consecutiveFailures),
+          }));
+        const maxUntilMs = [...scopeMap.values()].reduce(
+          (max, info) => Math.max(max, info.untilMs),
+          0,
+        );
+        const coolingDownUntil =
+          maxUntilMs > nowMs ? DateTime.formatIso(DateTime.makeUnsafe(maxUntilMs)) : null;
+        const cooldownRemainingMs =
+          maxUntilMs > nowMs ? Math.max(0, Math.round(maxUntilMs - nowMs)) : 0;
+        const ready =
+          provider.enabled &&
+          provider.installed &&
+          isProviderAvailable(provider) &&
+          provider.status === "ready";
+        const state: QuotaRoutingAccountState = !provider.enabled
+          ? "disabled"
+          : activeCooldowns.length > 0
+            ? "cooling_down"
+            : !ready
+              ? "unavailable"
+              : "ready";
+        const recent = recentStats.get(provider.instanceId) ?? { count: 0, lastAssignedMs: null };
+        const recentAssignmentSharePct =
+          totalRecentAssignments > 0
+            ? Math.round((recent.count * 100) / totalRecentAssignments)
+            : 0;
+        return {
+          slotId,
+          accountLabel,
+          driverKind: provider.driver,
+          billingKind,
+          routingPriority,
+          state,
+          coolingDownUntil,
+          cooldownRemainingMs,
+          activeCooldowns,
+          recentAssignments: recent.count,
+          recentAssignmentSharePct,
+          lastRecentAssignmentAt:
+            recent.lastAssignedMs !== null
+              ? DateTime.formatIso(DateTime.makeUnsafe(recent.lastAssignedMs))
+              : null,
+        };
+      });
+
+      return {
+        capturedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+        recentWindowMs: RECENT_ASSIGNMENT_WINDOW_MS,
+        totalRecentAssignments,
+        accounts,
+      };
+    });
+
   return QuotaRoutingService.of({
     selectForModel,
     selectForChain,
@@ -1955,6 +2136,7 @@ const make = Effect.gen(function* () {
     recordFailure,
     clearCooldown,
     getCooldownStatus,
+    getObservabilitySnapshot,
   });
 });
 
