@@ -444,8 +444,10 @@ export default function DiffPanel({
       : selectedCommitSha !== null
         ? `commit:${selectedCommitSha}`
         : selectedGitScope;
+  const gitRepositoryScopeSegment =
+    isGitSelection && gitRepository !== null ? `:${gitRepository.repositoryPath}` : "";
   const collapseScopeKey = panelThreadRef
-    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}`
+    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}${gitRepositoryScopeSegment}`
     : null;
   const codeViewMountKey = collapseScopeKey ?? reviewSectionId;
   const selectedCheckpointRange =
@@ -525,6 +527,16 @@ export default function DiffPanel({
           ? "commit"
           : "branch-range"),
   );
+  const remoteSubRepoByName = new Map(
+    !threadFolderIsRepo
+      ? (gitStatusQuery.data?.subRepos ?? []).map((sub) => [
+          sub.path.trim().replace(/^\/+|\/+$/g, ""),
+          sub,
+        ])
+      : [],
+  );
+  const selectedRemoteSubRepoSummary =
+    isRemoteSubRepo && gitRepository ? remoteSubRepoByName.get(gitRepository.name) : undefined;
   const comparisonHeadRef =
     selectedGitSource?.headRef ??
     (gitRepository === null ? gitStatusQuery.data?.refName : null) ??
@@ -572,8 +584,20 @@ export default function DiffPanel({
     event.preventDefault();
     void openLink(url, { event });
   };
+  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus);
   const refreshPreviewQuery = branchDiffPreview.refresh;
-  const refreshDiffFromUserAction = refreshPreviewQuery;
+  const refreshDiffFromUserAction = () => {
+    if (isGitSelection && activeThread && gitCwd) {
+      void refreshVcsStatus({
+        environmentId: activeThread.environmentId,
+        input: { cwd: gitCwd, localOnly: true },
+      }).finally(() => {
+        refreshPreviewQuery();
+      });
+      return;
+    }
+    refreshPreviewQuery();
+  };
 
   const threadFolderName = activeProject?.title ?? gt("Project folder");
   const preview = branchDiffPreview.data;
@@ -749,14 +773,15 @@ export default function DiffPanel({
     preview: renderablePatch,
   });
   const refreshBranchDiffPreview = refreshPreviewQuery;
-  const diffRefreshKey = `diff:${activeThreadRefreshKey ?? ""}`;
+  const diffRefreshKey = `diff:${activeThreadRefreshKey ?? ""}:${gitCwd ?? ""}`;
 
   // The panel stays mounted while hidden, and edits made outside zxcz Code bump no mutation id, so
   // showing it revalidates the diff; that also stands in for focus events missed while hidden.
   // A git diff is too costly to repeat on a timer nobody asked for. A diff read within the floor,
   // such as a mutation's refetch while hidden, already counts as that revalidation.
   useLiveRefresh(
-    branchDiffPreview.data !== null && !branchDiffPreview.isPending
+    (branchDiffPreview.data !== null || branchDiffPreview.error !== null) &&
+      !branchDiffPreview.isPending
       ? () => {
           // A read that began after this render, as a thread switch's, is that revalidation.
           if (branchDiffPreviewIsPending()) return;
@@ -893,6 +918,8 @@ export default function DiffPanel({
     };
   };
   const openDiffFile = (filePath: string) => {
+    // Remote sub-repository paths live on the remote runner; never launch a local editor on the placeholder dir.
+    if (isGitSelection && isRemoteSubRepo) return;
     const repositoryFile = repositoryFileTarget(filePath);
     openDiffFilePrimaryAction({
       // The file viewer reads below the thread's folder; a repository outside it opens in the editor.
@@ -1246,15 +1273,27 @@ export default function DiffPanel({
                     <span className="min-w-0 truncate">{threadFolderName}</span>
                   </DropdownMenuRadioItem>
                 ) : null}
-                {gitRepositories.map((repository) => (
-                  <DropdownMenuRadioItem
-                    key={repository.repositoryPath}
-                    value={repository.repositoryPath}
-                    closeOnClick
-                  >
-                    <span className="min-w-0 truncate">{repository.name}</span>
-                  </DropdownMenuRadioItem>
-                ))}
+                {gitRepositories.map((repository) => {
+                  const subRepoBranch = repository.remoteSubRepo
+                    ? remoteSubRepoByName.get(repository.name)?.branch
+                    : null;
+                  return (
+                    <DropdownMenuRadioItem
+                      key={repository.repositoryPath}
+                      value={repository.repositoryPath}
+                      closeOnClick
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="min-w-0 truncate">{repository.name}</span>
+                        {subRepoBranch ? (
+                          <span className="ml-auto shrink-0 font-mono text-2xs text-muted-foreground">
+                            {subRepoBranch}
+                          </span>
+                        ) : null}
+                      </span>
+                    </DropdownMenuRadioItem>
+                  );
+                })}
               </DropdownMenuRadioGroup>
               {remoteSubReposTruncated ? (
                 <DropdownMenuItem disabled>
@@ -1264,6 +1303,11 @@ export default function DiffPanel({
             </DropdownMenuContent>
           </DropdownMenu>
         )}
+        {isGitSelection && isRemoteSubRepo && selectedRemoteSubRepoSummary?.branch ? (
+          <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+            {selectedRemoteSubRepoSummary.branch}
+          </span>
+        ) : null}
         {repositorySections.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger
@@ -1749,6 +1793,7 @@ export default function DiffPanel({
                     else if (action?.type === "toggle") toggleDiffFileCollapsed(action.fileKey);
                   }}
                   onContextMenuCapture={(event) => {
+                    if (isGitSelection && isRemoteSubRepo) return;
                     const composedPath = event.nativeEvent.composedPath?.() ?? [];
                     const title = composedPath.find(
                       (node): node is HTMLElement =>

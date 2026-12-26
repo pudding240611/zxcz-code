@@ -2311,9 +2311,11 @@ function runWithOptionalRemoteReadCache<A>(input: {
     mcpEndpoint: input.ctx.binding.mcpEndpoint,
     remoteProject: input.ctx.binding.remoteProject,
     cacheKey: input.cacheKey,
+    credentialKey: hashRemoteToken(input.ctx.token),
     ttlMs: input.options?.readCacheTtlMs,
     callerSignal: input.signal,
     isCacheable: input.isCacheable,
+    isTransientError: isTransientControlTransportError,
     // Keep shared single-flight I/O independent of the first caller's abort signal.
     run: () =>
       withReadOnlyMcpClient(
@@ -3095,7 +3097,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   {
                     id: "working-tree",
                     kind: "working-tree" as const,
-                    title: "Working Tree",
+                    title: "Uncommitted",
                     baseRef: "HEAD",
                     headRef: null,
                     diff: synth.diff,
@@ -3106,6 +3108,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   } satisfies ReviewDiffPreviewSource,
                 ],
               };
+            },
+            opDiag: {
+              phase: "read_diff_preview",
+              fileCount: (res) =>
+                res.sources.reduce((sum, src) => sum + (src.files?.length ?? 0), 0),
             },
           }),
         catch: (cause) =>

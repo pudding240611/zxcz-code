@@ -54,7 +54,8 @@ vi.mock("~/state/server", () => ({
 }));
 vi.mock("~/state/review", () => ({
   reviewEnvironment: {
-    diffPreview: ({ input }: { input: { baseRef?: string } }) =>
+    diffPreview: ({ input }: { input: { cwd?: string; baseRef?: string } }) =>
+      (input.cwd ? state.previews.get(input.cwd) : undefined) ??
       state.previews.get(input.baseRef ?? null)!,
     branchCommits: () => state.commits,
     diffFilePatch: () => state.patch,
@@ -64,6 +65,7 @@ vi.mock("~/state/review", () => ({
 vi.mock("~/state/vcs", () => ({
   vcsEnvironment: {
     status: () => state.status,
+    refreshStatus: {},
     listRefs: ({ input }: { input: { refKind: "local" | "remote" } }) =>
       input.refKind === "local" ? state.localRefs : state.remoteRefs,
   },
@@ -554,4 +556,121 @@ it("opens a file from a tool call's diff by the path its agent recorded", async 
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef),
     ).toMatchObject({ activeSurfaceId: "file:src/a.ts" }),
   );
+});
+
+it("isolates collapse state, shows sub-repo branch, skips local editor open, and surfaces errors across remote sub-repositories", async () => {
+  using context = setup("origin/orphan");
+  const frontendCwd = `${cwd}/frontend`;
+  const backendCwd = `${cwd}/backend`;
+  const brokenCwd = `${cwd}/broken`;
+  const baseStatus = AsyncResult.getOrThrow(context.registry.get(state.status));
+  state.status = Atom.make(
+    AsyncResult.success({
+      ...baseStatus,
+      isRepo: false,
+      refName: null,
+      subRepos: [
+        {
+          path: "frontend",
+          branch: "feat/web",
+          aheadCount: 0,
+          behindCount: 0,
+          clean: false,
+          dirtyCount: 1,
+        },
+        {
+          path: "backend",
+          branch: "main",
+          aheadCount: 0,
+          behindCount: 0,
+          clean: false,
+          dirtyCount: 1,
+        },
+        {
+          path: "broken",
+          branch: "main",
+          aheadCount: 0,
+          behindCount: 0,
+          clean: false,
+          dirtyCount: 1,
+        },
+      ],
+    }),
+  );
+
+  const subRepoPreview = (repoCwd: string, line: string): ReviewDiffPreviewResult => ({
+    cwd: repoCwd,
+    generatedAt: DateTime.makeUnsafe("2026-10-30T00:00:00Z"),
+    sources: [
+      {
+        id: "working-tree",
+        kind: "working-tree",
+        title: "Uncommitted",
+        baseRef: "HEAD",
+        headRef: null,
+        diff: `diff --git a/src/App.tsx b/src/App.tsx\n--- a/src/App.tsx\n+++ b/src/App.tsx\n@@ -1 +1 @@\n-old\n+${line}\n`,
+        files: [
+          {
+            path: "src/App.tsx",
+            previousPath: null,
+            changeType: "change",
+            additions: 1,
+            deletions: 1,
+          },
+        ],
+        diffHash: `${repoCwd}-hash`,
+        truncated: false,
+      },
+    ],
+  });
+
+  state.previews.set(
+    frontendCwd,
+    Atom.make(AsyncResult.success(subRepoPreview(frontendCwd, "web"))),
+  );
+  state.previews.set(backendCwd, Atom.make(AsyncResult.success(subRepoPreview(backendCwd, "api"))));
+  state.previews.set(
+    brokenCwd,
+    Atom.make(AsyncResult.fail(new Error("Remote sub-repository read failed."))),
+  );
+
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <div className="flex h-[600px] flex-col">
+        <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId={null} visible />
+      </div>
+    </RegistryContext.Provider>,
+  );
+
+  // Starts on first remote sub-repo ("frontend"), displays its branch, and collapses src/App.tsx.
+  await expect.element(screen.getByText("feat/web", { exact: true })).toBeVisible();
+  const collapseBtn = screen.getByRole("button", { name: "Collapse src/App.tsx", exact: true });
+  await expect.element(collapseBtn).toHaveAttribute("aria-expanded", "true");
+  await userEvent.click(collapseBtn);
+  await expect
+    .element(screen.getByRole("button", { name: "Expand src/App.tsx", exact: true }))
+    .toHaveAttribute("aria-expanded", "false");
+
+  // Clicking a remote sub-repo file does not open a broken local preview tab for the placeholder path.
+  await userEvent.click(screen.getByText("src/App.tsx", { exact: true }));
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef)
+      .activeSurfaceId,
+  ).not.toBe("file:frontend/src/App.tsx");
+
+  // Switching to "backend" isolates collapse state (src/App.tsx starts expanded, not collapsed).
+  const repoPicker = screen.getByRole("button", { name: "Repository: frontend" });
+  await userEvent.click(repoPicker);
+  await userEvent.click(page.getByRole("menuitemradio", { name: /backend/ }));
+  await expect
+    .element(screen.getByRole("button", { name: "Collapse src/App.tsx", exact: true }))
+    .toHaveAttribute("aria-expanded", "true");
+
+  // Switching to "broken" surfaces the error visibly instead of showing stale diff from backend.
+  const backendPicker = screen.getByRole("button", { name: "Repository: backend" });
+  await userEvent.click(backendPicker);
+  await userEvent.click(page.getByRole("menuitemradio", { name: /broken/ }));
+  await expect
+    .element(screen.getByText("Remote sub-repository read failed.", { exact: true }))
+    .toBeVisible();
 });
