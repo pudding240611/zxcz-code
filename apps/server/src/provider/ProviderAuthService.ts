@@ -228,6 +228,26 @@ export const makeProviderAuthService = Effect.gen(function* () {
     }
   });
 
+  const invalidateSharedSiblings = Effect.fn("ProviderAuthService.invalidateSharedSiblings")(
+    function* (
+      instanceId: ProviderInstanceId,
+      binding: ProviderAuthController["credentialBinding"],
+    ) {
+      if (!binding) return;
+      const instances = yield* registry.listInstances;
+      yield* Effect.forEach(
+        instances.filter(
+          (instance) =>
+            instance.instanceId !== instanceId &&
+            instance.auth?.credentialBinding?.key === binding.key &&
+            instance.auth.credentialBinding.owner === binding.owner,
+        ),
+        (instance) => (instance.auth?.invalidate ?? Effect.void).pipe(Effect.ignoreCause),
+        { discard: true },
+      );
+    },
+  );
+
   const checkSharedBinding = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     operation: "start" | "logout" | "removeMethod",
@@ -298,12 +318,30 @@ export const makeProviderAuthService = Effect.gen(function* () {
             input.callbackMode,
           );
           // Starting again while a sign-in runs rejoins the same flow.
-          if (lastAttempts.get(input.instanceId)?.flowId !== state.flowId)
+          if (lastAttempts.get(input.instanceId)?.flowId !== state.flowId) {
             lastAttempts.set(input.instanceId, {
               flowId: state.flowId,
               // Unknown is no proof: until the first check, the account may well be signed in.
               signedOutBefore: before.auth.status === "unauthenticated",
             });
+            if (auth.credentialBinding && state.flowId !== null) {
+              const watchedFlowId = state.flowId;
+              const binding = auth.credentialBinding;
+              yield* auth.subscribe(ownerSessionId).pipe(
+                Stream.filter(
+                  (next) =>
+                    next.flowId !== watchedFlowId ||
+                    next.phase === "succeeded" ||
+                    next.phase === "failed" ||
+                    next.phase === "cancelled",
+                ),
+                Stream.runHead,
+                Effect.andThen(invalidateSharedSiblings(input.instanceId, binding)),
+                Effect.ignoreCause,
+                Effect.forkDetach,
+              );
+            }
+          }
           return state;
         }),
       );
@@ -325,7 +363,9 @@ export const makeProviderAuthService = Effect.gen(function* () {
     }),
     cancel: Effect.fn("ProviderAuthService.cancel")(function* (input, ownerSessionId) {
       const auth = yield* getController(input.instanceId, "cancel");
-      return yield* auth.cancel(ownerSessionId, input.flowId);
+      return yield* auth
+        .cancel(ownerSessionId, input.flowId)
+        .pipe(Effect.ensuring(invalidateSharedSiblings(input.instanceId, auth.credentialBinding)));
     }),
     removeMethod: Effect.fn("ProviderAuthService.removeMethod")(function (input) {
       return credentialChanges.withPermit(
@@ -348,7 +388,11 @@ export const makeProviderAuthService = Effect.gen(function* () {
           const auth = yield* getController(input.instanceId, "logout");
           yield* checkSharedBinding(input.instanceId, "logout", auth);
           lastAttempts.delete(input.instanceId);
-          return yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+          return yield* auth
+            .logout(stopSessions(input.instanceId, auth.credentialBinding))
+            .pipe(
+              Effect.ensuring(invalidateSharedSiblings(input.instanceId, auth.credentialBinding)),
+            );
         }),
       );
     }),
@@ -391,7 +435,11 @@ export const makeProviderAuthService = Effect.gen(function* () {
             if (!auth.isLogoutPrompt?.(input.text, input.hasAttachments)) return false;
             yield* checkSharedBinding(input.instanceId, "logout", auth);
             lastAttempts.delete(input.instanceId);
-            yield* auth.logout(stopSessions(input.instanceId, auth.credentialBinding));
+            yield* auth
+              .logout(stopSessions(input.instanceId, auth.credentialBinding))
+              .pipe(
+                Effect.ensuring(invalidateSharedSiblings(input.instanceId, auth.credentialBinding)),
+              );
             return true;
           }),
         );

@@ -64,9 +64,12 @@ import {
 import {
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
+  makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
+import { customClaudeApiEndpointHost } from "./ClaudeSkills.ts";
+import { makeClaudeCliAuth } from "../ClaudeCliAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
@@ -161,6 +164,31 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       continuationGroupKey,
     });
+    const envDisabledAuthReason = processEnv.ANTHROPIC_API_KEY?.trim()
+      ? "Using ANTHROPIC_API_KEY in this instance's environment. Remove it to use Claude CLI sign-in."
+      : processEnv.ANTHROPIC_AUTH_TOKEN?.trim()
+        ? "Using ANTHROPIC_AUTH_TOKEN in this instance's environment. Remove it to use Claude CLI sign-in."
+        : processEnv.CLAUDE_CODE_OAUTH_TOKEN?.trim()
+          ? "Using CLAUDE_CODE_OAUTH_TOKEN in this instance's environment. Remove it to use Claude CLI sign-in."
+          : customClaudeApiEndpointHost(processEnv.ANTHROPIC_BASE_URL) !== undefined
+            ? "Using a custom ANTHROPIC_BASE_URL in this instance's environment. Remove it to use Claude CLI sign-in."
+            : undefined;
+    const isExternalCloudAuth = (type: string | undefined) =>
+      type === "bedrock" || type === "vertex" || type === "foundry";
+    const stampSnapshot = (draft: Parameters<typeof stampIdentity>[0]): ServerProvider => {
+      const stamped = stampIdentity(draft);
+      const canAuthenticate =
+        envDisabledAuthReason === undefined &&
+        stamped.auth.endpoint === undefined &&
+        !isExternalCloudAuth(stamped.auth.type);
+      return {
+        ...stamped,
+        setup: { canAuthenticate, canInstall: false },
+        ...(stamped.auth.status === "authenticated" && canAuthenticate
+          ? { auth: { ...stamped.auth, canLogout: true } }
+          : {}),
+      };
+    };
 
     const scopedLimitNames = yield* makeClaudeScopedLimitNames;
     // The SDK's user source is the host's home, not a custom one; same rule as the adapter.
@@ -311,7 +339,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               ? Cache.invalidateAll(capabilitiesProbeCache)
               : Effect.void,
           ),
-          Effect.map(stampIdentity),
+          Effect.map(stampSnapshot),
         ),
       ),
       // Disabled checks never reach the probe; failed version checks and interruption stop it early.
@@ -396,7 +424,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       initialSnapshot: (settings) =>
         modelCatalog.pipe(
           Effect.flatMap((catalog) => makePendingClaudeProvider(settings.provider, catalog)),
-          Effect.map(stampIdentity),
+          Effect.map(stampSnapshot),
         ),
       checkProvider,
       checkUsageLimits,
@@ -503,6 +531,32 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ),
     );
 
+    const cliAuthEnv = yield* makeClaudeEnvironment(effectiveConfig, processEnv);
+    const refreshAfterAuthChange = Ref.set(lastGoodCapabilities, undefined).pipe(
+      Effect.andThen(Cache.invalidateAll(capabilitiesProbeCache)),
+      Effect.andThen(snapshot.refresh),
+      Effect.ignoreCause({ log: true }),
+    );
+    const cliAuth = yield* makeClaudeCliAuth({
+      instanceId,
+      binaryPath: effectiveConfig.binaryPath,
+      configDir,
+      processEnv: cliAuthEnv,
+      cwd: stateDir,
+      getDisabledReason: envDisabledAuthReason
+        ? Effect.succeed(envDisabledAuthReason)
+        : snapshot.getSnapshot.pipe(
+            Effect.map((current) =>
+              current.auth.endpoint !== undefined
+                ? "This Claude instance uses a custom API endpoint. Remove the custom endpoint to use Claude CLI sign-in."
+                : isExternalCloudAuth(current.auth.type)
+                  ? "This Claude instance uses an external cloud provider. Use its environment configuration instead of Claude CLI sign-in."
+                  : undefined,
+            ),
+          ),
+      onAuthChanged: refreshAfterAuthChange,
+    });
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -514,6 +568,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       enabled,
       snapshot,
+      auth: cliAuth.controller,
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.

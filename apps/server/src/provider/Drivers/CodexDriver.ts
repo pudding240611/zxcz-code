@@ -1,5 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
@@ -62,6 +62,7 @@ import {
   withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
+import { makeCodexCliAuth } from "../CodexCliAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
@@ -227,6 +228,23 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const envDisabledAuthReason = processEnv.OPENAI_API_KEY?.trim()
+      ? "Using OPENAI_API_KEY in this instance's environment. Remove it to use Codex CLI sign-in."
+      : processEnv.OPENAI_BASE_URL?.trim()
+        ? "Using OPENAI_BASE_URL in this instance's environment. Remove it to use Codex CLI sign-in."
+        : undefined;
+    const stampSnapshot = (draft: Parameters<typeof stampIdentity>[0]): ServerProvider => {
+      const stamped = stampIdentity(draft);
+      const canAuthenticate =
+        envDisabledAuthReason === undefined && stamped.auth.endpoint === undefined;
+      return {
+        ...stamped,
+        setup: { canAuthenticate, canInstall: false },
+        ...(stamped.auth.status === "authenticated" && canAuthenticate
+          ? { auth: { ...stamped.auth, canLogout: true } }
+          : {}),
+      };
+    };
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>
@@ -313,7 +331,7 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           checkCodexProviderStatus(effectiveConfig, undefined, processEnv, undefined, quotaAllowed),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          (draft, catalog) => stampSnapshot(applyCodexModelCatalog(draft, catalog)),
           { concurrent: true },
         ),
       ),
@@ -341,7 +359,7 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           makePendingCodexProvider(settings.provider),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          (draft, catalog) => stampSnapshot(applyCodexModelCatalog(draft, catalog)),
         ),
       checkProvider,
       checkUsageLimits,
@@ -455,17 +473,34 @@ export const CodexDriver: ProviderDriver<
           ),
         );
 
+    const refreshAfterAuthChange = codexHelper.invalidateAll.pipe(
+      Effect.andThen(snapshot.refresh),
+      Effect.ignoreCause({ log: true }),
+    );
+    const cliAuth = yield* makeCodexCliAuth({
+      instanceId,
+      binaryPath: effectiveConfig.binaryPath,
+      homeLayout,
+      processEnv,
+      launchArgs: effectiveConfig.launchArgs,
+      getDisabledReason: envDisabledAuthReason
+        ? Effect.succeed(envDisabledAuthReason)
+        : snapshot.getSnapshot.pipe(
+            Effect.map((current) =>
+              current.auth.endpoint !== undefined
+                ? "This Codex instance uses a custom API endpoint. Remove the custom endpoint to use Codex CLI sign-in."
+                : undefined,
+            ),
+          ),
+      onAuthChanged: refreshAfterAuthChange,
+    });
+
     // `codex login` and `codex logout` rewrite auth.json outside T3.
     if (effectiveConfig.enabled) {
       yield* fileSystem.watch(accountKey).pipe(
         Stream.filter((event) => pathService.basename(event.path) === "auth.json"),
         Stream.debounce(Duration.millis(250)),
-        Stream.runForEach(() =>
-          codexHelper.invalidateAll.pipe(
-            Effect.andThen(snapshot.refresh),
-            Effect.ignoreCause({ log: true }),
-          ),
-        ),
+        Stream.runForEach(() => refreshAfterAuthChange),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.void),
         Effect.ignoreCause({ log: true }),
         Effect.forkScoped,
@@ -480,6 +515,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd,
+      auth: cliAuth.controller,
       consumeResetCredit,
       invalidateCaches: codexHelper.invalidateAll,
       orchestrationAdapter,

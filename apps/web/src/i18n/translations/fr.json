@@ -7881,7 +7881,7 @@
   "e628a0c1626b11b1": "ID d’instance",
   "dc87902396b8ade4": "Lettres, chiffres, '-' ou '_'.",
   "251dfec07b7c3612": "Ce driver n’a aucune configuration requise. Vous pouvez ajouter l’instance maintenant.",
-  "08fe32f007e788f1": "Configurer manuellement",
+  "0789fb7145fe8ecb": "ChatGPT OAuth hérité",
   "30d9bec004874425": "Saisissez une URL http(s) valide sans identifiants intégrés.",
   "de06af8d31a18e09": "Les fragments d’URL (#...) ne sont pas autorisés.",
   "c3d089f2b8f647b4": "Les paramètres de requête (?...) ne sont pas autorisés pour la facturation compatible OpenAI.",
@@ -9854,6 +9854,7 @@
   "70af55b7b6df0426": "Vérification des identifiants et chargement des modèles…",
   "eebfcafcfc6907c7": "Vérification de votre compte…",
   "4b49b8d743979dd1": "Terminez la connexion dans le terminal ci-dessous.",
+  "11397d63b896f93a": "Ouvrez le lien dans votre navigateur pour vous connecter, puis collez le code ci-dessous.",
   "857854730cc338c2": "Saisissez vos identifiants ci-dessous.",
   "72e721333daf10c0": "Connecté.",
   "2e5faa8c1b194a16": "Recherche des méthodes de connexion…",
@@ -9869,6 +9870,7 @@
   "1dea42922c13841d": "Copier le lien de connexion",
   "5bee53e8f73ed9c6": "Impossible de copier le lien de connexion.",
   "31ec0bc3424717ae": "Annuler la connexion",
+  "0af35846388d7fdf": "Démarrer une nouvelle connexion Codex sur {environment} ? Lancer la connexion Codex CLI efface la session actuelle même si vous annulez.",
   "99bb27b91bab1824": "Changer de compte",
   "bab85ed5989ef4df": "Réessayer la connexion",
   "8c4f4ec4de08ed72": "Se connecter",
@@ -9904,6 +9906,24 @@
     "dans votre navigateur."
   ],
   "a11d2816a2b3106c": "Chargement du terminal de connexion…",
+  "8caa3dc2359b28a2": [
+    "Si vous êtes à distance et que le navigateur s’arrête sur",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": [
+        "localhost:",
+        {
+          "i": 2,
+          "k": "_gt_value_2",
+          "v": "v"
+        },
+        "/auth/callback"
+      ]
+    },
+    ", collez ici l’URL de redirection complète (avec les paramètres de requête)."
+  ],
   "b2f7638eb3def111": "Si la dernière page localhost ne se charge pas, collez son URL complète ici.",
   "c749e91a6fec5cf9": "Effacer {field}",
   "95e568730bdde867": "Variables",

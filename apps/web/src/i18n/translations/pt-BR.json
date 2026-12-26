@@ -7880,7 +7880,7 @@
   "e628a0c1626b11b1": "ID da instância",
   "dc87902396b8ade4": "Letras, dígitos, '-' ou '_'.",
   "251dfec07b7c3612": "Este driver não exige configuração. Você pode adicionar a instância agora.",
-  "08fe32f007e788f1": "Configurar manualmente",
+  "0789fb7145fe8ecb": "ChatGPT OAuth legado",
   "30d9bec004874425": "Insira uma URL http(s) válida sem credenciais incorporadas.",
   "de06af8d31a18e09": "Fragmentos de URL (#...) não são permitidos.",
   "c3d089f2b8f647b4": "Strings de consulta (?...) não são permitidas para cobrança compatível com OpenAI.",
@@ -9854,6 +9854,7 @@
   "70af55b7b6df0426": "Verificando credenciais e carregando modelos…",
   "eebfcafcfc6907c7": "Verificando sua conta…",
   "4b49b8d743979dd1": "Conclua o login no terminal abaixo.",
+  "11397d63b896f93a": "Abra o navegador para entrar e depois cole o código abaixo.",
   "857854730cc338c2": "Informe suas credenciais abaixo.",
   "72e721333daf10c0": "Conectado.",
   "2e5faa8c1b194a16": "Descobrindo métodos de login…",
@@ -9869,6 +9870,7 @@
   "1dea42922c13841d": "Copiar link de login",
   "5bee53e8f73ed9c6": "Não foi possível copiar o link de login.",
   "31ec0bc3424717ae": "Cancelar login",
+  "0af35846388d7fdf": "Iniciar um novo login do Codex em {environment}? Iniciar o login pelo Codex CLI limpa o login atual mesmo se você cancelar.",
   "99bb27b91bab1824": "Trocar de conta",
   "bab85ed5989ef4df": "Tentar entrar novamente",
   "8c4f4ec4de08ed72": "Conectar",
@@ -9904,6 +9906,24 @@
     "no seu navegador."
   ],
   "a11d2816a2b3106c": "Carregando terminal de login…",
+  "8caa3dc2359b28a2": [
+    "Se você estiver remoto e o navegador parar em",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": [
+        "localhost:",
+        {
+          "i": 2,
+          "k": "_gt_value_2",
+          "v": "v"
+        },
+        "/auth/callback"
+      ]
+    },
+    ", cole aqui a URL completa de redirecionamento (incluindo os parâmetros de consulta)."
+  ],
   "b2f7638eb3def111": "Se a página final em localhost não carregar, cole a URL completa dela aqui.",
   "c749e91a6fec5cf9": "Limpar {field}",
   "95e568730bdde867": "Variáveis",

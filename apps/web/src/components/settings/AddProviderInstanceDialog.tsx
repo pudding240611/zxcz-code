@@ -34,7 +34,6 @@ import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { Button } from "../ui/button";
-import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { Dialog } from "../ui/dialog";
 import { Badge } from "../ui/badge";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -382,6 +381,9 @@ export function AddProviderInstanceDialog({
   // A policy that owns this driver's launch settings also rules out ChatGPT's own runtime.
   const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
 
+  const supportsWizardSignIn =
+    (isAcpRegistry && !isLocalAcp) || driver === "codex" || driver === "claudeAgent";
+
   const handleSave = async () => {
     if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
     if (isSaving || createdInstanceId) return;
@@ -424,7 +426,7 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (isAcpRegistry && !isLocalAcp) {
+    if (supportsWizardSignIn) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -773,15 +775,18 @@ export function AddProviderInstanceDialog({
               </Button>
               {wizardStep === 0 && driver === "codex" ? (
                 <>
-                  <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
-                    <T>Configure manually</T>
-                  </Button>
                   {driverLocks?.configKeys.has("setupMode") ? null : (
-                    <ChatGptConnectionButton
+                    <Button
+                      variant="outline"
                       size="sm"
                       onClick={() => setAddingChatGptAccount(true)}
-                    />
+                    >
+                      <T>Legacy ChatGPT OAuth</T>
+                    </Button>
                   )}
+                  <Button size="sm" onClick={() => navigateToStep(1)}>
+                    <T>Next</T>
+                  </Button>
                 </>
               ) : wizardStep < (isAcpRegistry ? 1 : 2) ? (
                 <Button
@@ -799,7 +804,7 @@ export function AddProviderInstanceDialog({
                 >
                   {isSaving
                     ? gt("Adding...")
-                    : isAcpRegistry && !isLocalAcp
+                    : supportsWizardSignIn
                       ? gt("Continue to sign-in")
                       : gt("Add instance")}
                 </Button>

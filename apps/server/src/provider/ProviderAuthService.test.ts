@@ -974,3 +974,30 @@ it.effect.each(["selection", "drain"] as const)(
       assert.include(harness.actions, "native-logout");
     }),
 );
+
+it.effect("invalidates shared-binding siblings after logout settles", () =>
+  Effect.gen(function* () {
+    const harness = yield* makeHarness({
+      sharedCredentials: true,
+    });
+    harness.replaceInstance(
+      makeInstance({
+        instanceId: otherInstanceId,
+        enabled: true,
+        auth: {
+          ...harness.auth,
+          invalidate: Effect.sync(() => {
+            harness.actions.push("sibling-invalidated");
+          }),
+        },
+      }),
+    );
+    yield* harness.service.logout({ instanceId });
+    assert.deepStrictEqual(
+      harness.actions.filter(
+        (action) => action === "sibling-invalidated" || action === "native-logout",
+      ),
+      ["sibling-invalidated", "native-logout", "sibling-invalidated"],
+    );
+  }),
+);

@@ -32,6 +32,10 @@ export interface ProviderAuthFlowContext {
     interaction: ProviderAuthInteraction,
     respond?: (response: ProviderAuthResponse) => Effect.Effect<void, ProviderSetupError>,
     complete?: (callbackUrl: string) => Effect.Effect<void, ProviderSetupError>,
+    options?: {
+      readonly authorizationUrl?: string | null;
+      readonly message?: string;
+    },
   ) => Effect.Effect<void>;
   readonly verifying: Effect.Effect<void>;
 }
@@ -49,6 +53,7 @@ interface Flow {
   readonly id: string;
   readonly owner: string;
   readonly expiresAt: number;
+  succeeded?: boolean;
   complete?: ((callbackUrl: string) => Effect.Effect<void, ProviderSetupError>) | undefined;
   fiber?: Fiber.Fiber<void>;
   responseFiber?: Fiber.Fiber<void, ProviderSetupError>;
@@ -63,12 +68,18 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   readonly methods: Effect.Effect<ReadonlyArray<ProviderAuthMethod>, ProviderSetupError>;
   readonly defaultMethodId?: string;
   readonly refreshMethodsAfterAuth?: boolean;
+  /** Optional scoped gate acquired before stopping live sessions and released after cleanup. */
+  readonly acquireAttempt?: (
+    methodId: string,
+  ) => Effect.Effect<void, ProviderSetupError, Scope.Scope>;
   /** Fail with ProviderSetupError containing safe text for the user, never native token data. */
   readonly authenticate: (
     methodId: string,
     context: ProviderAuthFlowContext,
   ) => Effect.Effect<void, ProviderSetupError, Scope.Scope>;
   readonly logout: Effect.Effect<void | string, ProviderSetupError>;
+  readonly logoutTimeoutMs?: number;
+  readonly onInvalidated?: Effect.Effect<void>;
   readonly removeMethod?: (methodId: string) => Effect.Effect<void, ProviderSetupError>;
   readonly timeoutMs?: number;
 }) {
@@ -76,6 +87,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   const random = yield* SecureRandom.SecureRandom;
   const lock = yield* Semaphore.make(1);
   const timeoutMs = options.timeoutMs ?? 300_000;
+  const logoutTimeoutMs = options.logoutTimeoutMs ?? 30_000;
   const empty: ProviderAuthState = {
     instanceId: options.instanceId,
     phase: "idle",
@@ -211,6 +223,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
             message: "This provider's shared sign-in changed.",
           },
         });
+        if (options.onInvalidated) {
+          yield* options.onInvalidated.pipe(Effect.ignoreCause({ log: true }));
+        }
       }),
     ),
     isChangingCredentials: Effect.sync(() => operation !== "idle"),
@@ -297,6 +312,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                 operation: "start",
                 detail: "The provider did not advertise this sign-in method.",
               });
+            if (options.acquireAttempt) {
+              yield* options.acquireAttempt(methodId);
+            }
             yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
             yield* options.authenticate(methodId, {
               flowId: id,
@@ -304,20 +322,25 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
               ...(returnUrl ? { returnUrl } : {}),
               ...(callbackMode ? { callbackMode } : {}),
               // Terminal sign-in updates this for every output chunk within the auth operation.
-              setInteraction: Effect.fnUntraced(function* (interaction, respond, complete) {
-                if (active !== flow) return;
-                flow.respond = respond;
-                flow.complete = complete;
-                yield* publish(flow, {
-                  phase: "waiting",
-                  interaction,
-                  authorizationUrl:
-                    interaction.type === "browser" || interaction.type === "deviceCode"
-                      ? interaction.url
-                      : null,
-                  message: "Complete sign-in to continue.",
-                });
-              }),
+              setInteraction: Effect.fnUntraced(
+                function* (interaction, respond, complete, interactionOptions) {
+                  if (active !== flow) return;
+                  flow.respond = respond;
+                  flow.complete = complete;
+                  const authorizationUrl =
+                    interactionOptions?.authorizationUrl !== undefined
+                      ? interactionOptions.authorizationUrl
+                      : interaction.type === "browser" || interaction.type === "deviceCode"
+                        ? interaction.url
+                        : null;
+                  yield* publish(flow, {
+                    phase: "waiting",
+                    interaction,
+                    authorizationUrl,
+                    message: interactionOptions?.message ?? "Complete sign-in to continue.",
+                  });
+                },
+              ),
               verifying: Effect.gen(function* () {
                 flow.respond = undefined;
                 flow.complete = undefined;
@@ -349,6 +372,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                   Effect.sync(() => {
                     if (active !== flow) return false;
                     operation = "stopping";
+                    if (Exit.isSuccess(result)) flow.succeeded = true;
                     return true;
                   }),
                 );
@@ -429,22 +453,65 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
         }),
       ),
     complete: (owner, input) =>
-      lock.withPermit(
+      Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const flow = yield* requireFlow(owner, input.flowId);
-          const interaction = snapshot.value.state.interaction;
-          if (
-            snapshot.value.state.phase !== "waiting" ||
-            interaction?.type !== "browser" ||
-            !interaction.acceptsCallback ||
-            !flow.complete
-          )
-            return yield* new ProviderSetupError({
-              instanceId: options.instanceId,
-              operation: "complete",
-              detail: "This sign-in does not accept a redirect URL.",
-            });
-          yield* flow.complete(input.callbackUrl);
+          const outcome = yield* lock.withPermit(
+            Effect.gen(function* () {
+              const current = snapshot.value;
+              if (
+                current.owner === owner &&
+                current.state.flowId === input.flowId &&
+                current.state.phase === "succeeded"
+              ) {
+                return { _tag: "alreadySucceeded" as const, state: current.state };
+              }
+              const flow = yield* requireFlow(owner, input.flowId);
+              const interaction = current.state.interaction;
+              if (
+                current.state.phase !== "waiting" ||
+                interaction?.type !== "browser" ||
+                !interaction.acceptsCallback ||
+                !flow.complete
+              )
+                return yield* new ProviderSetupError({
+                  instanceId: options.instanceId,
+                  operation: "complete",
+                  detail: "This sign-in does not accept a redirect URL.",
+                });
+              if (flow.responseFiber)
+                return yield* new ProviderSetupError({
+                  instanceId: options.instanceId,
+                  operation: "complete",
+                  detail: "A sign-in response is already in progress.",
+                });
+              const ready = yield* Deferred.make<void>();
+              const callback = flow.complete;
+              let fiber!: Fiber.Fiber<void, ProviderSetupError>;
+              fiber = yield* Deferred.await(ready).pipe(
+                Effect.andThen(Effect.suspend(() => callback(input.callbackUrl))),
+                Effect.ensuring(
+                  lock.withPermit(
+                    Effect.sync(() => {
+                      if (flow.responseFiber === fiber) delete flow.responseFiber;
+                    }),
+                  ),
+                ),
+                Effect.interruptible,
+                Effect.forkIn(scope),
+              );
+              flow.responseFiber = fiber;
+              return { _tag: "running" as const, flow, fiber, ready };
+            }),
+          );
+          if (outcome._tag === "alreadySucceeded") return outcome.state;
+          const { flow, fiber, ready } = outcome;
+          yield* Deferred.succeed(ready, undefined);
+          // An RPC disconnect must not abort an accepted loopback forward mid-handshake;
+          // explicit cancel, logout, timeout, and teardown still interrupt flow.responseFiber.
+          const exit = yield* restore(Fiber.await(fiber));
+          if (Exit.isFailure(exit) && !(flow.succeeded && Cause.hasInterruptsOnly(exit.cause))) {
+            return yield* Effect.failCause(exit.cause);
+          }
           return snapshot.value.state;
         }),
       ),
@@ -488,7 +555,20 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
         if (flow?.responseFiber) yield* Fiber.interrupt(flow.responseFiber);
         if (flow?.fiber) yield* Fiber.interrupt(flow.fiber);
         yield* stopSessions.pipe(Effect.ensuring(stopOwnedSessions));
-        const message = yield* options.logout;
+        const message = yield* options.logout.pipe(
+          Effect.interruptible,
+          Effect.timeoutOrElse({
+            duration: logoutTimeoutMs,
+            orElse: () =>
+              Effect.fail(
+                new ProviderSetupError({
+                  instanceId: options.instanceId,
+                  operation: "logout",
+                  detail: "Sign-out timed out. Try again.",
+                }),
+              ),
+          }),
+        );
         if (options.refreshMethodsAfterAuth) yield* refreshMethods;
         return message;
       }).pipe(Effect.exit);
