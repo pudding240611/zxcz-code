@@ -1063,7 +1063,9 @@ function useChatMarkdownState(
         }
         onOpenInPanel={(path) => openFileInPanel(fileLinkMeta, path)}
         onOpenMedia={
-          threadRef && canPreviewMedia
+          threadRef &&
+          canPreviewMedia &&
+          !(cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote"))
             ? () => openMarkdownMedia(mediaPath, fileLinkMeta.filePath)
             : undefined
         }
@@ -1077,6 +1079,7 @@ function useChatMarkdownState(
         onOpenInBrowser={
           threadRef &&
           canOperatePreview &&
+          !(cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote")) &&
           isPreviewAvailableFor(threadRef.environmentId) &&
           isBrowserPreviewFile(fileLinkMeta.filePath)
             ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
@@ -1683,11 +1686,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const mediaKind = mediaKindFromPath(classifiedSrc);
     if (mediaKind === "audio") {
       const filePath = imageSource._tag === "WorkspaceFile" ? imageSource.path : null;
+      const isRemoteAudio =
+        (cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote")) ||
+        (filePath !== null && filePath.split(/[\\/]/).includes(".zxcz-remote"));
       const name =
         (filePath ?? classifiedSrc.split(/[?#]/, 1)[0] ?? "").split(/[\\/]/).at(-1) ||
         altText ||
         "Audio";
-      if (imageSource._tag !== "Direct" && !(filePath && threadRef)) {
+      if (imageSource._tag !== "Direct" && (isRemoteAudio || !(filePath && threadRef))) {
         return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} kind="audio" />;
       }
       return (
@@ -1810,7 +1816,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       );
     }
-    if (imageSource._tag === "WorkspaceFile" && threadRef) {
+    if (
+      imageSource._tag === "WorkspaceFile" &&
+      threadRef &&
+      !(cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote")) &&
+      !imageSource.path.split(/[\\/]/).includes(".zxcz-remote")
+    ) {
       return (
         <ChatMarkdownAssetImage
           environmentId={threadRef.environmentId}

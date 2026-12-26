@@ -4,6 +4,11 @@ import * as NodeCrypto from "node:crypto";
 import {
   GitCommandError,
   GitRefName,
+  ProjectReadFileError,
+  type ProjectFileFailure,
+  type ProjectFileOperation,
+  type ProjectReadFileInput,
+  type ProjectReadFileResult,
   type ReviewBranchCommitsInput,
   type ReviewBranchCommitsResult,
   type ReviewDiffChangeType,
@@ -19,6 +24,7 @@ import {
   VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { REDACTED_SECRET, scrubSecrets } from "@t3tools/shared/secretScrubber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -74,6 +80,7 @@ const MAX_REVIEW_PAGES = 4;
 const MAX_REVIEW_PATCH_BYTES = 512 * 1024;
 const READONLY_TIMEOUT_MS = 20_000;
 const MAX_EXPAND_FILE_BYTES = 180 * 1024;
+export const MAX_REMOTE_FILE_PREVIEW_BYTES = 256 * 1024;
 const MAX_REMOTE_SUB_REPOS = 32;
 const isGitRefName = Schema.is(GitRefName);
 
@@ -2052,7 +2059,8 @@ type RemoteGitOperationPhase =
   | "read_local_status"
   | "read_branch_commits"
   | "read_diff_preview"
-  | "read_file_contents";
+  | "read_file_contents"
+  | "read_file_preview";
 
 async function withReadOnlyMcpClient<A>(
   {
@@ -4218,6 +4226,492 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
           resolveGitErrorDetail(cause, "Failed to read remote file contents."),
           cause,
         ),
+    });
+  },
+);
+
+const BINARY_PREVIEW_EXTENSIONS = new Set(
+  ".png .jpg .jpeg .gif .webp .avif .ico .bmp .tif .tiff .heic .heif .pdf .zip .tar .gz .tgz .bz2 .xz .7z .rar .wasm .exe .dll .so .dylib .bin .o .a .class .jar .pyc .pyo .mp3 .wav .flac .ogg .m4a .mp4 .mov .webm .mkv .avi .ttf .otf .woff .woff2 .eot .sqlite .sqlite3 .db .docx .xlsx .pptx .odt .ods .odp .epub .p12 .pfx .der .jks .keystore".split(
+    " ",
+  ),
+);
+const SENSITIVE_KEY_FILE_EXTENSIONS = new Set(".pem .key .p8 .jwk .secret .secrets".split(" "));
+const SENSITIVE_KEY_FILE_NAMES = new Set(
+  "id_rsa id_ed25519 id_ecdsa id_dsa .netrc .pgpass .htpasswd".split(" "),
+);
+const SAFE_DOTENV_TEMPLATE_SUFFIXES = new Set("example sample template dist schema".split(" "));
+const SENSITIVE_CONFIG_FILE_NAMES = new Set(
+  ".npmrc .yarnrc .yarnrc.yml .pypirc .dockercfg secrets.json secrets.yml secrets.yaml credentials.json".split(
+    " ",
+  ),
+);
+const SENSITIVE_CONFIG_PLACEHOLDER_VALUE =
+  /^(?:""|''|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|true|false|null|none|changeme|example|placeholder|your[_-][a-z0-9_-]*|\[redacted-secret\]|⟦redacted⟧)$/i;
+const ENV_ASSIGNMENT_LINE_RE = /^(\s*(?:export\s+)?[A-Za-z0-9_./:@-]+\s*=\s*)(.+?)(\s*)$/;
+const YAML_OR_JSON_SECRET_VALUE_RE = /^(\s*"?[A-Za-z_][A-Za-z0-9_.-]*"?\s*:\s*)(.+?)(\s*,?\s*)$/;
+const INI_SECTION_HEADER_RE = /^\[[^\]\r\n]+\]$/;
+
+const previewFailureByError = new WeakMap<
+  Error,
+  {
+    readonly failure: ProjectFileFailure;
+    readonly message: string;
+    readonly operation?: ProjectFileOperation | undefined;
+  }
+>();
+
+function makePreviewFailure(
+  failure: ProjectFileFailure,
+  message: string,
+  operation?: ProjectFileOperation,
+): Error {
+  const err = new Error(message);
+  previewFailureByError.set(err, { failure, message, operation });
+  return err;
+}
+
+const isGitMetadataSegment = (segment: string) => {
+  const name = (segment.split(":")[0] ?? "").replace(/[. ]+$/, "").toUpperCase();
+  return name === ".GIT" || name === "GIT~1";
+};
+
+function normalizeRemotePreviewRelativePath(
+  rawPath: string,
+):
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly failure: ProjectFileFailure; readonly message: string } {
+  const fail = (failure: ProjectFileFailure, message: string) =>
+    ({ ok: false, failure, message }) as const;
+  if (rawPath === "." || rawPath === "./" || rawPath.endsWith("/")) {
+    return fail("path_not_file", "Remote path is a directory or not a regular file.");
+  }
+  if (!isSafeRelativePath(rawPath)) {
+    return fail(
+      "workspace_path_outside_root",
+      "Remote file preview requires a safe workspace-relative path.",
+    );
+  }
+  let normalized = rawPath;
+  while (normalized.startsWith("./")) normalized = normalized.slice(2);
+  if (normalized.length === 0 || normalized === ".") {
+    return fail("path_not_file", "Remote path is a directory or not a regular file.");
+  }
+  for (const segment of normalized.split("/")) {
+    if (segment.length === 0 || segment === "." || segment === "..") {
+      return fail(
+        "workspace_path_outside_root",
+        "Remote file preview requires a safe workspace-relative path.",
+      );
+    }
+    if (isGitMetadataSegment(segment)) {
+      return fail(
+        "workspace_path_outside_root",
+        "Git metadata files cannot be previewed in remote workspaces.",
+      );
+    }
+  }
+  return isSafeRelativePath(normalized)
+    ? { ok: true, path: normalized }
+    : fail(
+        "workspace_path_outside_root",
+        "Remote file preview requires a safe workspace-relative path.",
+      );
+}
+
+const pathBasenameLower = (p: string) => p.slice(p.lastIndexOf("/") + 1).toLowerCase();
+const pathExtensionLower = (p: string) => {
+  const base = pathBasenameLower(p);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot) : "";
+};
+const isBinaryItemFlag = (itemOut: Readonly<Record<string, unknown>>) =>
+  itemOut.is_binary === true ||
+  itemOut.binary === true ||
+  (typeof itemOut.encoding === "string" && itemOut.encoding.toLowerCase() === "base64");
+
+function isBinaryPreviewContent(text: string): boolean {
+  if (text.includes("\u0000")) return true;
+  const sampleLen = Math.min(text.length, 8192);
+  let controlCount = 0;
+  let replacementCount = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0xfffd) replacementCount += 1;
+    else if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      controlCount += 1;
+    }
+  }
+  return (
+    (controlCount >= 4 && controlCount / sampleLen > 0.02) ||
+    (replacementCount >= 8 && replacementCount / sampleLen > 0.1)
+  );
+}
+
+function truncateUtf8ToMaxBytes(
+  text: string,
+  maxBytes: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const encoded = Buffer.from(text, "utf8");
+  if (encoded.byteLength <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  // Back off any trailing incomplete multi-byte UTF-8 sequence so decoding never emits U+FFFD.
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end -= 1;
+  if (end > 0) {
+    const lead = encoded[end - 1]!;
+    const expectedLen =
+      (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xe0) === 0xc0 ? 2 : 1;
+    if (end - 1 + expectedLen > maxBytes) end -= 1;
+  }
+  return { text: encoded.subarray(0, Math.max(0, end)).toString("utf8"), truncated: true };
+}
+
+function isSensitiveConfigFile(relativePath: string): boolean {
+  const lowerPath = relativePath.toLowerCase();
+  const base = pathBasenameLower(relativePath);
+  if (lowerPath === ".aws/credentials" || lowerPath.endsWith("/.aws/credentials")) return true;
+  if (SENSITIVE_CONFIG_FILE_NAMES.has(base) || base === ".env") return true;
+  if (base.startsWith(".env.")) {
+    const lastPart = base.slice(".env.".length).split(".").at(-1) ?? "";
+    return !SAFE_DOTENV_TEMPLATE_SUFFIXES.has(lastPart);
+  }
+  return false;
+}
+
+function isRedactionPlaceholderValue(rawValue: string): boolean {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0 || SENSITIVE_CONFIG_PLACEHOLDER_VALUE.test(trimmed)) return true;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner.length === 0 || SENSITIVE_CONFIG_PLACEHOLDER_VALUE.test(inner);
+  }
+  return false;
+}
+
+function redactJsonSecretTree(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactJsonSecretTree);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        k,
+        redactJsonSecretTree(v),
+      ]),
+    );
+  }
+  if (typeof value === "string")
+    return isRedactionPlaceholderValue(value) ? value : REDACTED_SECRET;
+  if (typeof value === "number") return REDACTED_SECRET;
+  return value;
+}
+
+const maskAllNonCommentLines = (text: string) =>
+  text
+    .split("\n")
+    .map((line) =>
+      line.trim().length === 0 || line.trim().startsWith("#") ? line : REDACTED_SECRET,
+    )
+    .join("\n");
+
+function redactSensitiveConfigLines(text: string, relativePath: string): string {
+  const base = pathBasenameLower(relativePath);
+  const trimmedAll = text.trim();
+  if (base.endsWith(".json") || base === ".dockercfg" || /^[{[]/.test(trimmedAll)) {
+    try {
+      return JSON.stringify(redactJsonSecretTree(JSON.parse(text)), null, 2);
+    } catch {
+      return maskAllNonCommentLines(text);
+    }
+  }
+  return text
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || /^[#;]/.test(trimmed) || INI_SECTION_HEADER_RE.test(trimmed)) return line;
+      const envMatch = ENV_ASSIGNMENT_LINE_RE.exec(line);
+      if (envMatch) {
+        const [, prefix, value, suffix] = envMatch;
+        return value === undefined || isRedactionPlaceholderValue(value)
+          ? line
+          : `${prefix}${REDACTED_SECRET}${suffix ?? ""}`;
+      }
+      const kvMatch = YAML_OR_JSON_SECRET_VALUE_RE.exec(line);
+      if (kvMatch) {
+        const [, prefix, value, suffix] = kvMatch;
+        const tv = value?.trim() ?? "";
+        if (!tv || tv.endsWith("{") || tv.endsWith("[") || isRedactionPlaceholderValue(tv)) {
+          return line;
+        }
+        const masked =
+          tv.startsWith('"') && tv.endsWith('"') ? `"${REDACTED_SECRET}"` : REDACTED_SECRET;
+        return `${prefix}${masked}${suffix ?? ""}`;
+      }
+      return REDACTED_SECRET;
+    })
+    .join("\n");
+}
+
+function redactSensitiveRemotePreviewContent(
+  text: string,
+  relativePath: string,
+  redactDisplayText: (value: string) => string,
+): string {
+  const sanitized = scrubSecrets(redactDisplayText(text));
+  const base = pathBasenameLower(relativePath);
+  if (
+    SENSITIVE_KEY_FILE_NAMES.has(base) ||
+    SENSITIVE_KEY_FILE_EXTENSIONS.has(pathExtensionLower(relativePath))
+  ) {
+    return maskAllNonCommentLines(sanitized);
+  }
+  return isSensitiveConfigFile(relativePath)
+    ? redactSensitiveConfigLines(sanitized, relativePath)
+    : sanitized;
+}
+
+const REMOTE_READ_FAILURE_RULES: ReadonlyArray<
+  readonly [
+    "not_found" | "path_not_file" | "binary_file" | "resolved_path_outside_root",
+    ReadonlySet<string>,
+    RegExp,
+  ]
+> = [
+  [
+    "not_found",
+    new Set(["not_found", "enoent", "file_not_found"]),
+    /\b(?:not_found|enoent|file_not_found|no such file|does not exist|missing)\b/,
+  ],
+  [
+    "path_not_file",
+    new Set(["not_file", "is_dir", "is_directory", "eisdir", "not_regular_file"]),
+    /\b(?:not_file|is_dir|is_directory|eisdir|not_a_file|not_regular_file|directory)\b/,
+  ],
+  [
+    "binary_file",
+    new Set(["binary", "binary_file", "non_utf8", "invalid_utf8"]),
+    /\b(?:binary|binary_file|non_utf8|invalid_utf8|not_utf8|not_text)\b/,
+  ],
+  [
+    "resolved_path_outside_root",
+    new Set(["outside_project", "outside_root", "path_escape", "symlink_escape"]),
+    /\b(?:outside_project|outside_root|path_escape|symlink_escape|traversal|escapes? (?:workspace|project))\b/,
+  ],
+];
+
+function classifyRemoteReadFileFailure(
+  item: Readonly<Record<string, unknown>> | undefined,
+):
+  | "not_found"
+  | "path_not_file"
+  | "binary_file"
+  | "resolved_path_outside_root"
+  | "operation_failed" {
+  const itemOut = asJsonRecord(item?.output);
+  const errObj = asJsonRecord(item?.error);
+  const reasonCode = [itemOut?.reason_code, item?.reason_code, item?.error_kind, errObj?.code]
+    .find((value): value is string => typeof value === "string" && value.trim().length > 0)
+    ?.toLowerCase();
+  if (reasonCode !== undefined) {
+    for (const [kind, codes] of REMOTE_READ_FAILURE_RULES) {
+      if (codes.has(reasonCode)) return kind;
+    }
+  }
+  const hints = [
+    itemOut?.error_kind,
+    item?.code,
+    typeof item?.error === "string" ? item.error : undefined,
+    errObj?.error_kind,
+    errObj?.message,
+  ]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .join(" ")
+    .toLowerCase();
+  for (const [kind, , pattern] of REMOTE_READ_FAILURE_RULES) {
+    if (pattern.test(hints)) return kind;
+  }
+  return "operation_failed";
+}
+
+function extractReportedFileBytes(itemOut: Readonly<Record<string, unknown>>): number {
+  for (const key of ["total_bytes", "byte_length", "size_bytes", "file_size"] as const) {
+    const value = itemOut[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+  }
+  return 0;
+}
+
+export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFilePreview")(
+  function* (
+    input: ProjectReadFileInput,
+    options?: {
+      readonly transport?: typeof fetch | undefined;
+      readonly capturedServices?: CapturedRemoteServices | undefined;
+      readonly enableSessionPool?: boolean | undefined;
+      readonly maxBytes?: number | undefined;
+    },
+  ): Effect.fn.Return<ProjectReadFileResult | null, ProjectReadFileError> {
+    const previewError = (
+      failure: ProjectFileFailure,
+      message: string,
+      operation?: ProjectFileOperation,
+      cause?: unknown,
+    ) =>
+      new ProjectReadFileError({
+        cwd: input.cwd,
+        relativePath: input.relativePath,
+        failure,
+        ...(operation ? { operation } : {}),
+        message,
+        ...(cause !== undefined ? { cause } : {}),
+      });
+
+    // Keep allowSubRepo disabled so sub-repo paths fail closed until runner read_files enforces sub_repo confinement.
+    const ctx = yield* resolveRemoteContext(
+      "RemoteGitAdapter.readFilePreview",
+      "remote read_files",
+      input.cwd,
+      "read_file_preview",
+      options?.capturedServices,
+    ).pipe(
+      Effect.mapError((cause) => previewError("operation_failed", cause.detail, "open", cause)),
+    );
+    if (!ctx) return null;
+
+    const normalized = normalizeRemotePreviewRelativePath(input.relativePath);
+    if (!normalized.ok) return yield* previewError(normalized.failure, normalized.message);
+    const relativePath = normalized.path;
+    if (BINARY_PREVIEW_EXTENSIONS.has(pathExtensionLower(relativePath))) {
+      return yield* previewError(
+        "binary_file",
+        "Remote file is binary and cannot be previewed as text.",
+      );
+    }
+
+    const requestedMaxBytes =
+      typeof options?.maxBytes === "number" &&
+      Number.isSafeInteger(options.maxBytes) &&
+      options.maxBytes > 0
+        ? Math.min(options.maxBytes, MAX_REMOTE_FILE_PREVIEW_BYTES)
+        : MAX_REMOTE_FILE_PREVIEW_BYTES;
+
+    return yield* Effect.tryPromise({
+      try: (signal) =>
+        withReadOnlyMcpClient(
+          ctx,
+          options?.transport,
+          signal,
+          async (client) => {
+            const filesOutput = await client.readFiles({
+              items: [{ path: relativePath }],
+              with_line_numbers: false,
+            });
+            const first = Array.isArray(filesOutput.items)
+              ? asJsonRecord(filesOutput.items[0])
+              : undefined;
+            if (!first || first.success !== true) {
+              const kind = classifyRemoteReadFileFailure(first);
+              if (kind === "not_found" && input.allowMissing === true) {
+                return {
+                  relativePath,
+                  contents: "",
+                  byteLength: 0,
+                  truncated: false,
+                  exists: false,
+                  readOnly: true,
+                } satisfies ProjectReadFileResult;
+              }
+              const failureMap = {
+                not_found: ["operation_failed", "Remote file was not found.", "open"],
+                path_not_file: [
+                  "path_not_file",
+                  "Remote path is a directory or not a regular file.",
+                ],
+                binary_file: [
+                  "binary_file",
+                  "Remote file is binary and cannot be previewed as text.",
+                ],
+                resolved_path_outside_root: [
+                  "resolved_path_outside_root",
+                  "Remote path resolves outside the workspace.",
+                ],
+                operation_failed: [
+                  "operation_failed",
+                  "Failed to read remote workspace file.",
+                  "read",
+                ],
+              } as const;
+              const [failure, message, operation] = failureMap[kind];
+              throw makePreviewFailure(failure, message, operation);
+            }
+
+            const itemOut = asJsonRecord(first.output);
+            if (!itemOut) {
+              throw makePreviewFailure(
+                "operation_failed",
+                "Remote file response missing output.",
+                "read",
+              );
+            }
+            if (isBinaryItemFlag(itemOut)) {
+              throw makePreviewFailure(
+                "binary_file",
+                "Remote file is binary and cannot be previewed as text.",
+              );
+            }
+            if (typeof itemOut.text !== "string") {
+              throw makePreviewFailure(
+                "operation_failed",
+                "Remote file response missing text.",
+                "read",
+              );
+            }
+            if (isBinaryPreviewContent(itemOut.text)) {
+              throw makePreviewFailure(
+                "binary_file",
+                "Remote file is binary and cannot be previewed as text.",
+              );
+            }
+
+            const rawBytes = Buffer.byteLength(itemOut.text, "utf8");
+            const reportedBytes = extractReportedFileBytes(itemOut);
+            // Redact the full received bounded response before truncating so multi-line PEM blocks
+            // or long tokens straddling the preview byte cap cannot leak a prefix.
+            const redacted = redactSensitiveRemotePreviewContent(
+              itemOut.text,
+              relativePath,
+              client.redactDisplayText,
+            );
+            const final = truncateUtf8ToMaxBytes(redacted, requestedMaxBytes);
+            const finalBytes = Buffer.byteLength(final.text, "utf8");
+
+            return {
+              relativePath,
+              contents: final.text,
+              byteLength: Math.max(reportedBytes, rawBytes, finalBytes),
+              truncated:
+                itemOut.has_more === true ||
+                itemOut.truncated === true ||
+                rawBytes > requestedMaxBytes ||
+                final.truncated,
+              exists: true,
+              readOnly: true,
+            } satisfies ProjectReadFileResult;
+          },
+          options?.enableSessionPool,
+          { phase: "read_file_preview", fileCount: () => 1 },
+        ),
+      catch: (cause) => {
+        const mapped = cause instanceof Error ? previewFailureByError.get(cause) : undefined;
+        return mapped
+          ? previewError(mapped.failure, mapped.message, mapped.operation, cause)
+          : previewError(
+              "operation_failed",
+              resolveGitErrorDetail(cause, "Failed to read remote workspace file."),
+              "read",
+              cause,
+            );
+      },
     });
   },
 );
