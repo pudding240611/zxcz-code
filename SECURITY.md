@@ -81,7 +81,8 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
   more pairing links and sessions. They appear in Sharing & access, and "revoke
   all others" removes them.
 - `filesystem:read` reads anything the server's OS user can read, including
-  paths outside projects.
+  paths outside projects. An explicit remote text preview under the same scope
+  reads through the project's bound runner and returns bounded, redacted text.
 - Plain HTTP on a LAN or tailnet is the user's choice. `t3 serve` warns when
   advertising a non-loopback HTTP address. The iOS app allows arbitrary loads so
   it can reach these addresses.

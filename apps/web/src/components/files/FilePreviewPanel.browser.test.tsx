@@ -222,11 +222,12 @@ function filePreview(
   relativePath: string,
   workspaceMutationId: string | null = null,
   reveal: { line: number; requestId: number } | null = null,
+  cwd = "/workspace",
 ) {
   return (
     <FilePreviewPanel
       environmentId={environmentId}
-      cwd="/workspace"
+      cwd={cwd}
       projectName="Project"
       relativePath={relativePath}
       threadRef={threadRef}
@@ -745,6 +746,39 @@ describe("workspace document previews", () => {
 });
 
 describe("open file in preview browser", () => {
+  it("displays remote HTML as read-only source without minting an asset or indexing the workspace", async () => {
+    using _settings = setup();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    localStorage.setItem("zxcz:file-explorer-open", "true");
+    const contents = "<h1>Remote source</h1>\n";
+    state.file = {
+      relativePath: "page.html",
+      contents,
+      byteLength: contents.length,
+      truncated: false,
+      remotePreview: true,
+    };
+    await using screen = await render(
+      <div style={{ height: 400, display: "flex", flexDirection: "column" }}>
+        {filePreview("page.html", null, null, "/work/.zxcz-remote/project")}
+      </div>,
+    );
+
+    await expect
+      .element(screen.getByText("Read-only preview with sensitive content redacted."))
+      .toBeVisible();
+    await vi.waitFor(() => {
+      const code = screen.container.querySelector("diffs-container")?.shadowRoot;
+      expect(code?.querySelector("[data-content]")?.textContent).toContain(contents.trim());
+      expect(code?.querySelector('[contenteditable="true"]')).toBeNull();
+    });
+    expect(screen.container.querySelector('[role="tree"], iframe')).toBeNull();
+    expect(state.assetResources).toEqual([]);
+  });
+
   it("mints a fresh asset URL on every click so the browser cannot reuse cached bytes", async () => {
     using _settings = setup();
     state.file = {

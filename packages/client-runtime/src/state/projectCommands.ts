@@ -118,7 +118,7 @@ export function createProjectEnvironmentAtoms<R, E>(
       }),
     execute: (input) =>
       fileMetadata.seedAfterRead(request(WS_METHODS.projectsReadFile, input), (result, isCurrent) =>
-        result.exists === false
+        result.exists === false || result.remotePreview === true
           ? Effect.void
           : fileMetadata.rememberFile(input.cwd, result, isCurrent),
       ),

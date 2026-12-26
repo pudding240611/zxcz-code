@@ -223,6 +223,32 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
   });
 
   describe("readFile", () => {
+    it.effect("keeps the local reader closed even when a placeholder contains a file", () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const cwd = path.join(yield* makeTempDir, ".zxcz-remote", "fixture");
+        const input = { cwd, relativePath: "t3.json" };
+        yield* writeTextFile(cwd, input.relativePath, "local placeholder content");
+
+        expect(
+          yield* Effect.flip(service.readFile({ ...input, remotePreview: true })),
+        ).toMatchObject({
+          _tag: "WorkspaceFileSystemOperationError",
+        });
+        expect(
+          yield* Effect.flip(service.previewFile({ ...input, allowMissing: true })),
+        ).toMatchObject({
+          _tag: "WorkspaceFileSystemOperationError",
+        });
+        expect(
+          yield* Effect.flip(service.previewFile({ ...input, remotePreview: true })),
+        ).toMatchObject({
+          _tag: "RemoteFilePreviewError",
+        });
+      }),
+    );
+
     it.effect("reads UTF-8 files relative to the workspace root", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;

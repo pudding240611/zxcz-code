@@ -3387,13 +3387,14 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsReadFile]: (input) =>
-          workspaceFileSystem.readFile(input).pipe(
+          workspaceFileSystem.previewFile(input).pipe(
             Effect.mapError(
               (cause) =>
                 new ProjectReadFileError({
                   ...input,
-                  ...projectFileFailureContext(cause),
-                  cause,
+                  ...(cause._tag === "RemoteFilePreviewError"
+                    ? { failure: cause.failure }
+                    : { ...projectFileFailureContext(cause), cause }),
                 }),
             ),
           ),
