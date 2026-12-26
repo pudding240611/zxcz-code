@@ -91,14 +91,17 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -131,7 +134,9 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as QuotaEffortLearner from "../usage/QuotaEffortLearner.ts";
 import {
   clientModeCeiling,
@@ -1416,6 +1421,12 @@ const make = Effect.gen(function* () {
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathService = yield* Effect.serviceOption(Path.Path);
+  const providerSessions = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
+  );
   const effortLearner = Option.getOrUndefined(
     yield* Effect.serviceOption(QuotaEffortLearner.QuotaEffortLearner),
   );
@@ -1843,6 +1854,7 @@ const make = Effect.gen(function* () {
 
   const resolveTarget = Effect.fn("OrchestratorMcpService.resolveTarget")(function* (input: {
     readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly targetProjectId?: ProjectId | undefined;
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly role?: OrchestratorMcpTaskRole | undefined;
@@ -1853,6 +1865,7 @@ const make = Effect.gen(function* () {
     /** A retry replays its accepted command; refusing it here would lose that replay. */
     readonly skipAgentModeRefusal?: boolean;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
+    const effectiveProjectId = input.targetProjectId ?? input.parent.thread.projectId;
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
     const role = input.role ?? "general";
@@ -1908,7 +1921,7 @@ const make = Effect.gen(function* () {
           chain: roleChain,
           balanceScopeKey: input.parent.thread.id,
           softAvoidInstanceId: input.parent.thread.modelSelection.instanceId,
-          projectId: input.parent.thread.projectId,
+          projectId: effectiveProjectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
           allowBalanceRelay: routing.enabled,
@@ -1936,7 +1949,7 @@ const make = Effect.gen(function* () {
               .length === 0 &&
             resolveProjectProviderInstanceEnabled(
               input.settings,
-              input.parent.thread.projectId,
+              effectiveProjectId,
               selection.instanceId,
             ) &&
             (provider.models.length === 0 || advertised !== undefined) &&
@@ -1970,7 +1983,7 @@ const make = Effect.gen(function* () {
           preferredInstanceId: inherited.instanceId,
           balanceScopeKey: input.parent.thread.id,
           softAvoidInstanceId: inherited.instanceId,
-          projectId: input.parent.thread.projectId,
+          projectId: effectiveProjectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
           allowBalanceRelay: routing.enabled,
@@ -1994,7 +2007,7 @@ const make = Effect.gen(function* () {
           preferredInstanceId: inherited.instanceId,
           balanceScopeKey: input.parent.thread.id,
           softAvoidInstanceId: inherited.instanceId,
-          projectId: input.parent.thread.projectId,
+          projectId: effectiveProjectId,
           runtimeMode: input.parent.thread.runtimeMode,
           remoteWorkspace,
           allowBalanceRelay: routing.enabled,
@@ -2039,7 +2052,7 @@ const make = Effect.gen(function* () {
         const enabledForProject =
           input.skipProjectEnablementFilter === true ||
           (yield* threadManagement.isProviderInstanceEnabledForProject({
-            projectId: input.parent.thread.projectId,
+            projectId: effectiveProjectId,
             instanceId: candidate.instanceId,
           }));
         if (enabledForProject) {
@@ -3321,9 +3334,11 @@ const make = Effect.gen(function* () {
           'Remote workspace threads do not support git worktree isolation. Omit isolation or use "shared".',
         );
       }
+      const requestedProjectId = input.target?.projectId;
       if (
-        input.target?.projectId !== undefined &&
-        input.target.projectId !== parent.thread.projectId
+        !isRemoteWorkspace &&
+        requestedProjectId !== undefined &&
+        requestedProjectId !== parent.thread.projectId
       ) {
         return yield* failure(
           "invalid_request",
@@ -3355,10 +3370,99 @@ const make = Effect.gen(function* () {
         ? (yield* loadTasks(parent.thread.id, [derive.delegatedTaskNode({ commandId })]))[0]
             ?.modelSelection
         : undefined;
+      const expectedProjectId = requestedProjectId ?? parent.thread.projectId;
+      let targetProjectId = parent.thread.projectId;
+      if (isRetryOfAcceptedDelegation) {
+        // Orchestrator.replayCommandReceipt verifies target project consistency against the immutable thread.created event.
+        targetProjectId = expectedProjectId;
+      } else if (
+        isRemoteWorkspace &&
+        requestedProjectId !== undefined &&
+        requestedProjectId !== parent.thread.projectId
+      ) {
+        if (
+          parent.thread.lineage.parentThreadId !== null ||
+          parent.thread.delegatedFrom != null ||
+          parent.thread.linkOrigin != null ||
+          scope.thread.subagent === true
+        ) {
+          return yield* failure(
+            "capability_denied",
+            "Only top-level non-peer remote workspace threads can delegate tasks into allowlisted target projects.",
+          );
+        }
+        if (
+          Option.isNone(serverConfig) ||
+          Option.isNone(fileSystem) ||
+          Option.isNone(pathService)
+        ) {
+          return yield* failure(
+            "capability_denied",
+            "Remote workspace configuration is unavailable for cross-project delegation.",
+          );
+        }
+        const bindingsResult = yield* RemoteBinding.loadBindings().pipe(
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+          Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+          Effect.provideService(Path.Path, pathService.value),
+          Effect.result,
+        );
+        if (bindingsResult._tag === "Failure") {
+          return yield* failure(
+            "capability_denied",
+            "Remote workspace configuration is unreadable; cross-project delegation is denied.",
+          );
+        }
+        const bindings = bindingsResult.success;
+        const parentBinding = RemoteBinding.normalizedBinding(bindings[parent.thread.projectId]);
+        if (
+          !parentBinding?.allowedDelegateProjects ||
+          !parentBinding.allowedDelegateProjects.includes(requestedProjectId)
+        ) {
+          return yield* failure(
+            "capability_denied",
+            `Project ${requestedProjectId} is not listed in allowedDelegateProjects for remote project ${parent.thread.projectId}.`,
+          );
+        }
+        const activeParentBinding =
+          providerSessions?.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+            ? providerSessions.remoteRoutes.activeBinding(parent.thread.id)
+            : undefined;
+        if (
+          !RemoteBinding.isAllowedDelegateProject(
+            bindings,
+            parent.thread.projectId,
+            requestedProjectId,
+            activeParentBinding,
+          )
+        ) {
+          return yield* failure(
+            "capability_denied",
+            `Target project ${requestedProjectId} is not a valid remote workspace binding on the same runner and endpoint with an independent remoteProject.`,
+          );
+        }
+        const targetProject = yield* requireProject(requestedProjectId);
+        const validPlaceholder = yield* RemoteBinding.validateRemotePlaceholderDirectory(
+          targetProject.workspaceRoot,
+          requestedProjectId,
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+          Effect.provideService(Path.Path, pathService.value),
+          Effect.option,
+        );
+        if (Option.isNone(validPlaceholder)) {
+          return yield* failure(
+            "capability_denied",
+            `Target project ${requestedProjectId} does not have a valid read-only remote placeholder directory.`,
+          );
+        }
+        targetProjectId = requestedProjectId;
+      }
       const target = committedSelection
         ? { modelSelection: committedSelection, supportedRuntimeModes: undefined }
         : yield* resolveTargetRechecking({
             parent,
+            targetProjectId,
             target: input.target,
             role: input.role ?? "general",
             settings: yield* readSettings,
@@ -3446,6 +3550,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
+              ...(requestedProjectId !== undefined ? { targetProjectId } : {}),
               task: taskPrompt(input),
               ...(input.role === undefined ? {} : { taskRole: input.role }),
               ...(input.title === undefined ? {} : { title: input.title }),
