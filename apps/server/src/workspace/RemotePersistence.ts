@@ -6,6 +6,7 @@ import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { remoteWorkspaceStateFile } from "../auth/serverInternalPaths.ts";
+import type { RemoteDiagSink } from "./RemoteDiagnostics.ts";
 import {
   connectWorkspace,
   type ConnectWorkspaceOptions,
@@ -100,6 +101,7 @@ export interface RemoteRoutesOptions {
   readonly connectPersisted?: PersistedRemoteWorkspaceConnector | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
   readonly maxConfirmedStops?: number | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
 }
 
 export interface RemoteRoutesPersistenceWriter {
@@ -388,6 +390,7 @@ export function makeFileBackedRemoteRoutesOptions(input: {
   readonly transport?: typeof fetch | undefined;
   readonly connectOptions?: ConnectWorkspaceOptions | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
 }): RemoteRoutesOptions {
   return {
     persistence: makeFileBackedRemoteRoutesPersistence({ stateDir: input.stateDir }),
@@ -401,8 +404,11 @@ export function makeFileBackedRemoteRoutesOptions(input: {
       return connectWorkspace(entry.binding, token, input.transport, {
         requestTimeoutMs: DEFAULT_PERSISTED_CONNECT_TIMEOUT_MS,
         ...input.connectOptions,
+        ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
+        ...(input.diag !== undefined ? { diag: input.diag } : {}),
       });
     },
     ...(input.onPersistenceError ? { onPersistenceError: input.onPersistenceError } : {}),
+    ...(input.diag ? { diag: input.diag } : {}),
   };
 }

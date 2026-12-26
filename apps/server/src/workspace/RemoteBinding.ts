@@ -9,6 +9,13 @@ import { isNetworkPath, isUncPath } from "@t3tools/shared/path";
 import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import { ServerConfig } from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import {
+  DISABLED_REMOTE_DIAG_SINK,
+  RemoteDiagnostics,
+  type RemoteDiagErrorKind,
+  type RemoteDiagLeaseHolderKind,
+  type RemoteDiagSink,
+} from "./RemoteDiagnostics.ts";
 import { type RemotePendingWorkState, type RemoteStopResult } from "./RemoteJobBridge.ts";
 import {
   createRemoteRoutesPersistenceWriter,
@@ -179,7 +186,11 @@ interface RouteEntry {
   unsubscribeStateChange: (() => void) | undefined;
   handedOffTo: { readonly childThreadId: ThreadId; readonly childLease: symbol } | undefined;
   readonly borrowedFromParent:
-    | { readonly parentThreadId: ThreadId; readonly parentLease: symbol }
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly parentLease: symbol;
+        handedOffAtMs: number;
+      }
     | undefined;
 }
 
@@ -331,6 +342,7 @@ export class RemoteRoutes {
     { readonly lease: symbol; readonly threadId: ThreadId }
   >();
   private readonly maxConfirmedStops: number;
+  private readonly diag: RemoteDiagSink;
   private readonly persistenceWriter: RemoteRoutesPersistenceWriter | undefined;
   private readonly connectPersisted: PersistedRemoteWorkspaceConnector | undefined;
   private readonly onPersistenceError:
@@ -344,6 +356,7 @@ export class RemoteRoutes {
       1,
       Math.floor(options?.maxConfirmedStops ?? DEFAULT_MAX_CONFIRMED_STOPS),
     );
+    this.diag = options?.diag ?? DISABLED_REMOTE_DIAG_SINK;
     this.connectPersisted = options?.connectPersisted;
     this.onPersistenceError = options?.onPersistenceError;
     if (options?.persistence) {
@@ -576,6 +589,7 @@ export class RemoteRoutes {
     const borrowed = entry.borrowedFromParent;
     if (borrowed !== undefined) {
       const parentEntry = this.routes.get(borrowed.parentThreadId);
+      const handoffDurationMs = Math.max(0, performance.now() - borrowed.handedOffAtMs);
       if (
         parentEntry !== undefined &&
         !parentEntry.released &&
@@ -584,10 +598,48 @@ export class RemoteRoutes {
       ) {
         parentEntry.handedOffTo = undefined;
         this.writers.set(target, { lease: parentEntry.lease, threadId: borrowed.parentThreadId });
+        if (this.diag.enabled) {
+          this.diag.emit({
+            event: "remote.write_lease",
+            phase: "route_lock_handoff_return",
+            runnerId: entry.binding.runnerId,
+            projectId: entry.projectId,
+            durationMs: handoffDurationMs,
+            outcome: "ok",
+            leaseKind: "route_lock",
+            leaseHolderKind: "delegated_child",
+          });
+        }
         return;
       }
+      this.writers.delete(target);
+      if (this.diag.enabled) {
+        this.diag.emit({
+          event: "remote.write_lease",
+          phase: "route_lock_release",
+          runnerId: entry.binding.runnerId,
+          projectId: entry.projectId,
+          durationMs: handoffDurationMs,
+          outcome: "ok",
+          leaseKind: "route_lock",
+          leaseHolderKind: "delegated_child",
+        });
+      }
+      return;
     }
     this.writers.delete(target);
+    if (this.diag.enabled) {
+      this.diag.emit({
+        event: "remote.write_lease",
+        phase: "route_lock_release",
+        runnerId: entry.binding.runnerId,
+        projectId: entry.projectId,
+        durationMs: 0,
+        outcome: "ok",
+        leaseKind: "route_lock",
+        leaseHolderKind: "top_level",
+      });
+    }
   }
   isWriteHandedOff(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
@@ -1040,6 +1092,45 @@ export class RemoteRoutes {
     const pending = this.pendingStopEntries.get(thread);
     return pending ? this.stopRouteEntry(thread, pending) : undefined;
   }
+  private describeHolderKind(target: string): RemoteDiagLeaseHolderKind {
+    const writer = this.writers.get(target);
+    if (!writer) return "none";
+    const active = this.routes.get(writer.threadId);
+    if (active && active.lease === writer.lease) {
+      return active.borrowedFromParent !== undefined ? "delegated_child" : "top_level";
+    }
+    const pending = this.pendingStopEntries.get(writer.threadId);
+    if (pending && pending.lease === writer.lease) {
+      return pending.needsReconcile || pending.proxy === undefined
+        ? "pending_reconcile"
+        : pending.borrowedFromParent !== undefined
+          ? "delegated_child"
+          : "top_level";
+    }
+    return "top_level";
+  }
+
+  private emitRouteLockReject(
+    binding: RemoteBinding,
+    projectId: ProjectId | undefined,
+    errorKind: RemoteDiagErrorKind,
+    leaseHolderKind: RemoteDiagLeaseHolderKind,
+    durationMs: number,
+  ): void {
+    if (!this.diag.enabled) return;
+    this.diag.emit({
+      event: "remote.write_lease",
+      phase: "route_lock_reject",
+      runnerId: binding.runnerId,
+      projectId,
+      durationMs,
+      outcome: errorKind === "workspace_busy" ? "busy" : "denied",
+      errorKind,
+      leaseKind: "route_lock",
+      leaseHolderKind,
+    });
+  }
+
   bind(
     thread: ThreadId,
     binding: RemoteBinding,
@@ -1047,8 +1138,18 @@ export class RemoteRoutes {
     ownerRunId?: RunId,
     metadata?: RemoteBindMetadata,
   ) {
+    const bindStartedAt = this.diag.enabled ? performance.now() : 0;
     this.pruneSettledPendingEntries();
     if (binding.access === "write" && this.loadState !== "loaded") {
+      const errorKind: RemoteDiagErrorKind =
+        this.loadState === "corrupt" ? "state_corrupt" : "state_loading";
+      this.emitRouteLockReject(
+        binding,
+        metadata?.projectId,
+        errorKind,
+        "none",
+        this.diag.enabled ? performance.now() - bindStartedAt : 0,
+      );
       throw new Error(
         this.loadState === "corrupt" ? CORRUPTED_STATE_LOCK_ERROR : LOADING_STATE_LOCK_ERROR,
       );
@@ -1057,6 +1158,13 @@ export class RemoteRoutes {
     const current = this.routes.get(thread);
     const priorPending = this.pendingStopEntries.get(thread);
     if (current !== undefined) {
+      this.emitRouteLockReject(
+        binding,
+        metadata?.projectId,
+        "workspace_busy",
+        current.borrowedFromParent !== undefined ? "delegated_child" : "self",
+        this.diag.enabled ? performance.now() - bindStartedAt : 0,
+      );
       throw new Error("Remote workspace busy");
     }
     if (
@@ -1069,11 +1177,15 @@ export class RemoteRoutes {
         priorPending.proxy === undefined ||
         binding.access !== "write")
     ) {
-      throw new Error(
-        priorPending.needsReconcile || priorPending.proxy === undefined
-          ? UNSETTLED_LOCK_ERROR
-          : "Remote workspace busy",
+      const needsReconcile = priorPending.needsReconcile || priorPending.proxy === undefined;
+      this.emitRouteLockReject(
+        binding,
+        metadata?.projectId,
+        needsReconcile ? "unsettled_reconcile" : "workspace_busy",
+        needsReconcile ? "pending_reconcile" : "same_thread_pending",
+        this.diag.enabled ? performance.now() - bindStartedAt : 0,
       );
+      throw new Error(needsReconcile ? UNSETTLED_LOCK_ERROR : "Remote workspace busy");
     }
     const writer = this.writers.get(target);
     const writerLease = writer?.lease;
@@ -1111,11 +1223,17 @@ export class RemoteRoutes {
       !canHandoffFromParent
     ) {
       const holder = this.findPendingWriterEntry(target)?.[1];
-      throw new Error(
-        holder && (holder.needsReconcile || holder.proxy === undefined)
-          ? UNSETTLED_LOCK_ERROR
-          : "Remote workspace busy",
+      const needsReconcile = Boolean(
+        holder && (holder.needsReconcile || holder.proxy === undefined),
       );
+      this.emitRouteLockReject(
+        binding,
+        metadata?.projectId,
+        needsReconcile ? "unsettled_reconcile" : "workspace_busy",
+        this.describeHolderKind(target),
+        this.diag.enabled ? performance.now() - bindStartedAt : 0,
+      );
+      throw new Error(needsReconcile ? UNSETTLED_LOCK_ERROR : "Remote workspace busy");
     }
     if (priorPending !== undefined) {
       this.detachStateListener(priorPending);
@@ -1128,13 +1246,26 @@ export class RemoteRoutes {
     const lease = Symbol("remote-route-lease");
     const borrowedFromParent =
       canHandoffFromParent && handoffParent !== undefined && parentThreadId !== undefined
-        ? { parentThreadId, parentLease: handoffParent.lease }
+        ? { parentThreadId, parentLease: handoffParent.lease, handedOffAtMs: performance.now() }
         : undefined;
     if (binding.access === "write") {
       if (handoffParent !== undefined && borrowedFromParent !== undefined) {
         handoffParent.handedOffTo = { childThreadId: thread, childLease: lease };
       }
       this.writers.set(target, { lease, threadId: thread });
+      if (this.diag.enabled) {
+        this.diag.emit({
+          event: "remote.write_lease",
+          phase:
+            borrowedFromParent !== undefined ? "route_lock_handoff_acquire" : "route_lock_acquire",
+          runnerId: binding.runnerId,
+          projectId: metadata?.projectId,
+          durationMs: Math.max(0, performance.now() - bindStartedAt),
+          outcome: "ok",
+          leaseKind: "route_lock",
+          leaseHolderKind: borrowedFromParent !== undefined ? "delegated_child" : "top_level",
+        });
+      }
     }
     const entry: RouteEntry = {
       binding,
@@ -1247,8 +1378,13 @@ export const prepareRemote = Effect.fn("RemoteBinding.prepare")(function* (
   projectId?: ProjectId,
 ) {
   const token = yield* readValidatedRemoteToken(cwd, projectId);
+  const diag = Option.getOrUndefined(yield* Effect.serviceOption(RemoteDiagnostics));
   return yield* Effect.tryPromise({
-    try: () => connectWorkspace(binding, token),
+    try: () =>
+      connectWorkspace(binding, token, undefined, {
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(diag !== undefined ? { diag } : {}),
+      }),
     catch: unavailable,
   });
 });
@@ -1451,6 +1587,7 @@ export interface CapturedRemoteServices {
   readonly path: Option.Option<Path.Path>;
   readonly serverConfig: Option.Option<ServerConfig["Service"]>;
   readonly projectStore: Option.Option<ProjectStore.ProjectStoreV2["Service"]>;
+  readonly remoteDiag?: Option.Option<RemoteDiagSink> | undefined;
   readonly homeDirectory?: string | undefined;
 }
 
@@ -1460,6 +1597,7 @@ export const captureOptionalRemoteServices = (): Effect.Effect<CapturedRemoteSer
     path: Effect.serviceOption(Path.Path),
     serverConfig: Effect.serviceOption(ServerConfig),
     projectStore: Effect.serviceOption(ProjectStore.ProjectStoreV2),
+    remoteDiag: Effect.serviceOption(RemoteDiagnostics),
     homeDirectory: HostProcess.HomeDirectory,
   });
 
