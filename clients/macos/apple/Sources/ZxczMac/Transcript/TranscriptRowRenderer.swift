@@ -889,6 +889,13 @@ struct TranscriptSubagentMeta: Equatable {
 }
 
 struct TranscriptWorkGroupInfo {
+    struct MemberRef {
+        weak var model: ObservableTranscriptRow<FfiTranscriptRow>?
+        let version: UInt64
+    }
+
+    static var makeCallCount = 0
+
     let groupId: String
     let rows: [FfiTranscriptRow]
     let rowExactIds: Set<ExactItemID>
@@ -899,6 +906,26 @@ struct TranscriptWorkGroupInfo {
     let latestPreview: String?
     let isReasoningOnly: Bool
     let contentHash: UInt64
+    let memberRefs: [MemberRef]?
+
+    func matches(
+        models: [ObservableTranscriptRow<FfiTranscriptRow>],
+        isTrailingLiveRun: Bool
+    ) -> Bool {
+        guard self.isTrailingLiveRun == isTrailingLiveRun,
+              let memberRefs,
+              memberRefs.count == models.count else {
+            return false
+        }
+        for i in 0..<models.count {
+            let ref = memberRefs[i]
+            let model = models[i]
+            guard let existing = ref.model, existing === model, ref.version == model.contentVersion else {
+                return false
+            }
+        }
+        return true
+    }
 
     /// Internal timeline items that Web skips in `deriveTimelineEntriesFromVisibleTurnItems`
     /// (`apps/web/src/session-logic.ts`), such as git checkpoints captured after a completed turn.
@@ -926,6 +953,63 @@ struct TranscriptWorkGroupInfo {
     }
 
     static func make(rows: [FfiTranscriptRow], isTrailingLiveRun: Bool) -> TranscriptWorkGroupInfo {
+        let hashes = rows.map { TranscriptRowDiff.contentHash(for: $0) }
+        return makeInternal(rows: rows, rowHashes: hashes, memberRefs: nil, isTrailingLiveRun: isTrailingLiveRun)
+    }
+
+    static func make(
+        models: [ObservableTranscriptRow<FfiTranscriptRow>],
+        isTrailingLiveRun: Bool
+    ) -> TranscriptWorkGroupInfo {
+        var rows: [FfiTranscriptRow] = []
+        var hashes: [UInt64] = []
+        var refs: [MemberRef] = []
+        rows.reserveCapacity(models.count)
+        hashes.reserveCapacity(models.count)
+        refs.reserveCapacity(models.count)
+        for model in models {
+            rows.append(model.row)
+            hashes.append(TranscriptRowDiff.fastContentHash(for: model))
+            refs.append(MemberRef(model: model, version: model.contentVersion))
+        }
+        return makeInternal(rows: rows, rowHashes: hashes, memberRefs: refs, isTrailingLiveRun: isTrailingLiveRun)
+    }
+
+    static func makeEntry(
+        models: [ObservableTranscriptRow<FfiTranscriptRow>],
+        isTrailingLiveRun: Bool
+    ) -> TranscriptRowEntry {
+        let info = TranscriptWorkGroupInfo.make(models: models, isTrailingLiveRun: isTrailingLiveRun)
+        return makeSyntheticEntry(from: info)
+    }
+
+    private static func makeSyntheticEntry(from info: TranscriptWorkGroupInfo) -> TranscriptRowEntry {
+        let first = info.rows[0]
+        let synthetic = FfiTranscriptRow(
+            position: first.position,
+            itemId: info.groupId,
+            itemType: "__work_group__",
+            ordinal: first.ordinal,
+            runId: first.runId,
+            status: info.isWorking ? "running" : "completed",
+            streaming: info.isWorking,
+            title: info.summaryText,
+            text: info.latestPreview,
+            detail: info.durationLabel,
+            createdAt: first.createdAt,
+            updatedAt: info.rows.last?.updatedAt ?? first.updatedAt,
+            contentDigest: info.contentHash
+        )
+        return TranscriptRowEntry(row: synthetic, contentHash: info.contentHash, workGroup: info)
+    }
+
+    private static func makeInternal(
+        rows: [FfiTranscriptRow],
+        rowHashes: [UInt64],
+        memberRefs: [MemberRef]?,
+        isTrailingLiveRun: Bool
+    ) -> TranscriptWorkGroupInfo {
+        makeCallCount += 1
         let first = rows[0]
         let groupId = "__wg__:\(first.itemId)"
         var exactIds = Set<ExactItemID>(minimumCapacity: rows.count)
@@ -941,9 +1025,9 @@ struct TranscriptWorkGroupInfo {
         let prime: UInt64 = 0x0000_0100_0000_01b3
         h ^= isTrailingLiveRun ? 0x33 : 0x66; h &*= prime
 
-        for r in rows {
+        for (index, r) in rows.enumerated() {
             exactIds.insert(ExactItemID(r.itemId))
-            let rowHash = TranscriptRowDiff.contentHash(for: r)
+            let rowHash = rowHashes[index]
             var v = rowHash.littleEndian
             withUnsafeBytes(of: &v) { raw in for b in raw { h ^= UInt64(b); h &*= prime } }
             for b in r.itemId.utf8 { h ^= UInt64(b); h &*= prime }
@@ -1046,7 +1130,8 @@ struct TranscriptWorkGroupInfo {
             durationLabel: durationLabel,
             latestPreview: latestPreview,
             isReasoningOnly: toolCount == 0,
-            contentHash: digest
+            contentHash: digest,
+            memberRefs: memberRefs
         )
     }
 
@@ -1058,23 +1143,7 @@ struct TranscriptWorkGroupInfo {
         func flushPending(isTrailing: Bool) {
             guard !pending.isEmpty else { return }
             let info = TranscriptWorkGroupInfo.make(rows: pending, isTrailingLiveRun: isTrailing && isThreadRunLive)
-            let first = pending[0]
-            let synthetic = FfiTranscriptRow(
-                position: first.position,
-                itemId: info.groupId,
-                itemType: "__work_group__",
-                ordinal: first.ordinal,
-                runId: first.runId,
-                status: info.isWorking ? "running" : "completed",
-                streaming: info.isWorking,
-                title: info.summaryText,
-                text: info.latestPreview,
-                detail: info.durationLabel,
-                createdAt: first.createdAt,
-                updatedAt: pending.last?.updatedAt ?? first.updatedAt,
-                contentDigest: info.contentHash
-            )
-            result.append(TranscriptRowEntry(row: synthetic, contentHash: info.contentHash, workGroup: info))
+            result.append(makeSyntheticEntry(from: info))
             pending.removeAll(keepingCapacity: true)
         }
 
@@ -1093,48 +1162,117 @@ struct TranscriptWorkGroupInfo {
         return result
     }
 
-    static func buildEntries(from models: [ObservableTranscriptRow<FfiTranscriptRow>], isThreadRunLive: Bool) -> [TranscriptRowEntry] {
+    static func buildEntries(
+        from models: [ObservableTranscriptRow<FfiTranscriptRow>],
+        reusing previousEntries: [TranscriptRowEntry] = [],
+        isThreadRunLive: Bool
+    ) -> [TranscriptRowEntry] {
+        buildEntriesWithMapping(
+            from: models,
+            reusing: previousEntries,
+            groupWorkItems: true,
+            isThreadRunLive: isThreadRunLive
+        ).entries
+    }
+
+    static func buildEntriesWithMapping(
+        from models: [ObservableTranscriptRow<FfiTranscriptRow>],
+        reusing previousEntries: [TranscriptRowEntry],
+        groupWorkItems: Bool,
+        isThreadRunLive: Bool
+    ) -> (entries: [TranscriptRowEntry], entryIndexByRawIndex: [Int], rawRangeByEntryIndex: [Range<Int>]) {
         var result: [TranscriptRowEntry] = []
         result.reserveCapacity(models.count)
-        var pending: [FfiTranscriptRow] = []
+        var entryIndexByRawIndex = [Int](repeating: -1, count: models.count)
+        var rawRangeByEntryIndex: [Range<Int>] = []
+        rawRangeByEntryIndex.reserveCapacity(models.count)
 
-        func flushPending(isTrailing: Bool) {
-            guard !pending.isEmpty else { return }
-            let info = TranscriptWorkGroupInfo.make(rows: pending, isTrailingLiveRun: isTrailing && isThreadRunLive)
-            let first = pending[0]
-            let synthetic = FfiTranscriptRow(
-                position: first.position,
-                itemId: info.groupId,
-                itemType: "__work_group__",
-                ordinal: first.ordinal,
-                runId: first.runId,
-                status: info.isWorking ? "running" : "completed",
-                streaming: info.isWorking,
-                title: info.summaryText,
-                text: info.latestPreview,
-                detail: info.durationLabel,
-                createdAt: first.createdAt,
-                updatedAt: pending.last?.updatedAt ?? first.updatedAt,
-                contentDigest: info.contentHash
-            )
-            result.append(TranscriptRowEntry(row: synthetic, contentHash: info.contentHash, workGroup: info))
-            pending.removeAll(keepingCapacity: true)
+        var prevCursor = 0
+        var prevById: [String: TranscriptRowEntry]?
+
+        func lookupPrevious(itemId: String) -> TranscriptRowEntry? {
+            if prevCursor < previousEntries.count, previousEntries[prevCursor].itemId == itemId {
+                let entry = previousEntries[prevCursor]
+                prevCursor += 1
+                return entry
+            }
+            if previousEntries.isEmpty { return nil }
+            if prevById == nil {
+                var map: [String: TranscriptRowEntry] = [:]
+                map.reserveCapacity(previousEntries.count)
+                for entry in previousEntries {
+                    map[entry.itemId] = entry
+                }
+                prevById = map
+            }
+            return prevById?[itemId]
         }
 
-        for model in models {
-            let row = model.row
-            if isHiddenTimelineItemType(row.itemType) {
+        if !groupWorkItems {
+            for (rawIdx, model) in models.enumerated() {
+                let entryIdx = result.count
+                if let prev = lookupPrevious(itemId: model.itemId),
+                   prev.workGroup == nil,
+                   TranscriptRowDiff.isUnchanged(prev, model) {
+                    result.append(prev)
+                } else {
+                    result.append(TranscriptRowEntry(model: model))
+                }
+                entryIndexByRawIndex[rawIdx] = entryIdx
+                rawRangeByEntryIndex.append(rawIdx..<(rawIdx + 1))
+            }
+            return (result, entryIndexByRawIndex, rawRangeByEntryIndex)
+        }
+
+        var pendingModels: [ObservableTranscriptRow<FfiTranscriptRow>] = []
+        var pendingRawIndices: [Int] = []
+
+        func flushPending(isTrailing: Bool) {
+            guard !pendingModels.isEmpty else { return }
+            let entryIdx = result.count
+            let groupId = "__wg__:\(pendingModels[0].itemId)"
+            let trailingLive = isTrailing && isThreadRunLive
+            if let prev = lookupPrevious(itemId: groupId),
+               let wg = prev.workGroup,
+               wg.matches(models: pendingModels, isTrailingLiveRun: trailingLive) {
+                result.append(prev)
+            } else {
+                result.append(makeEntry(models: pendingModels, isTrailingLiveRun: trailingLive))
+            }
+            let startRaw = pendingRawIndices[0]
+            let endRaw = pendingRawIndices[pendingRawIndices.count - 1] + 1
+            for rawIdx in pendingRawIndices {
+                entryIndexByRawIndex[rawIdx] = entryIdx
+            }
+            rawRangeByEntryIndex.append(startRaw..<endRaw)
+            pendingModels.removeAll(keepingCapacity: true)
+            pendingRawIndices.removeAll(keepingCapacity: true)
+        }
+
+        for (rawIdx, model) in models.enumerated() {
+            let itemType = model.row.itemType
+            if isHiddenTimelineItemType(itemType) {
                 continue
             }
-            if isWorkItemType(row.itemType) {
-                pending.append(row)
+            if isWorkItemType(itemType) {
+                pendingModels.append(model)
+                pendingRawIndices.append(rawIdx)
             } else {
                 flushPending(isTrailing: false)
-                result.append(TranscriptRowEntry(model: model))
+                let entryIdx = result.count
+                if let prev = lookupPrevious(itemId: model.itemId),
+                   prev.workGroup == nil,
+                   TranscriptRowDiff.isUnchanged(prev, model) {
+                    result.append(prev)
+                } else {
+                    result.append(TranscriptRowEntry(model: model))
+                }
+                entryIndexByRawIndex[rawIdx] = entryIdx
+                rawRangeByEntryIndex.append(rawIdx..<(rawIdx + 1))
             }
         }
         flushPending(isTrailing: true)
-        return result
+        return (result, entryIndexByRawIndex, rawRangeByEntryIndex)
     }
 }
 
@@ -1179,7 +1317,16 @@ final class TranscriptRowEntry {
     }
 
     convenience init(model: ObservableTranscriptRow<FfiTranscriptRow>) {
-        self.init(row: model.row, observableRow: model, observableVersion: model.contentVersion)
+        let fastHash: UInt64? =
+            model.row.contentDigest != 0
+            ? model.row.contentDigest
+            : (model.ephemeralContentHash != 0 ? model.ephemeralContentHash : nil)
+        self.init(
+            row: model.row,
+            contentHash: fastHash,
+            observableRow: model,
+            observableVersion: model.contentVersion
+        )
     }
 
     func contains(exactId: ExactItemID) -> Bool {
@@ -1213,6 +1360,14 @@ enum TranscriptRowDiff {
         )
     }
 
+    static func fastContentHash(for model: ObservableTranscriptRow<FfiTranscriptRow>) -> UInt64 {
+        if model.row.contentDigest != 0 { return model.row.contentDigest }
+        if model.ephemeralContentHash != 0 { return model.ephemeralContentHash }
+        return contentHash(for: model.row)
+    }
+
+    static var computeContentDigestCallCount = 0
+
     static func computeContentDigest(
         itemType: String,
         status: String?,
@@ -1221,6 +1376,7 @@ enum TranscriptRowDiff {
         text: String?,
         detail: String?
     ) -> UInt64 {
+        computeContentDigestCallCount += 1
         var h: UInt64 = 0xcbf2_9ce4_8422_2325
         let prime: UInt64 = 0x0000_0100_0000_01b3
         func mix(_ bytes: String.UTF8View) {
@@ -1268,8 +1424,13 @@ enum TranscriptRowDiff {
     }
 
     static func isUnchanged(_ old: TranscriptRowEntry, _ model: ObservableTranscriptRow<FfiTranscriptRow>) -> Bool {
-        if let oldModel = old.observableRow, oldModel === model, old.observableVersion == model.contentVersion {
-            return true
+        if let oldModel = old.observableRow, oldModel === model {
+            if old.observableVersion == model.contentVersion {
+                return true
+            }
+            if model.row.contentDigest == 0 && model.ephemeralContentHash != 0 {
+                return old.contentHash == model.ephemeralContentHash
+            }
         }
         return isUnchanged(old, model.row)
     }

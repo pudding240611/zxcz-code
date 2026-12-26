@@ -404,7 +404,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 
     private func applyCurrentSource(to coordinator: TranscriptTableCoordinator) {
         if let rowStore {
-            coordinator.apply(models: rowStore.rows, style: style)
+            coordinator.apply(rowStore: rowStore, style: style)
         } else {
             coordinator.apply(rows: staticRows ?? [], style: style)
         }
@@ -721,7 +721,16 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
     private enum PendingApplySource {
         case rows([FfiTranscriptRow])
         case models([ObservableTranscriptRow<FfiTranscriptRow>])
+        case store(ThreadRowStore<FfiTranscriptRow>)
     }
+
+    private weak var lastAppliedStore: ThreadRowStore<FfiTranscriptRow>?
+    private var lastAppliedStoreStructureVersion: UInt64 = 0
+    private var lastAppliedStoreRevision: UInt64 = 0
+    private var lastAppliedGroupWorkItems: Bool = false
+    private var lastAppliedIsThreadRunLive: Bool = false
+    private var entryIndexByRawIndex: [Int] = []
+    private var rawRangeByEntryIndex: [Range<Int>] = []
 
     private var sessionGeneration: UInt64 = 1
     private var sessionFallbackSegments: [String: (style: TranscriptRenderStyle, segments: [TranscriptAssistantSegment])] = [:]
@@ -838,6 +847,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             switch pending.source {
             case .rows(let rows): apply(rows: rows, style: pending.style)
             case .models(let models): apply(models: models, style: pending.style)
+            case .store(let store): apply(rowStore: store, style: pending.style)
             }
         }
     }
@@ -938,6 +948,118 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         return TranscriptLayoutMetrics.contentWidth(forTableWidth: sw > 1 ? sw : tw)
     }
 
+    private func resetStoreFastPathTracking() {
+        lastAppliedStore = nil
+        entryIndexByRawIndex.removeAll(keepingCapacity: true)
+        rawRangeByEntryIndex.removeAll(keepingCapacity: true)
+    }
+
+    func apply(rowStore: ThreadRowStore<FfiTranscriptRow>, style nextStyle: TranscriptRenderStyle) {
+        if tableView != nil && !hasResolvedWidth {
+            let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
+            if lookChanged { scrollView?.appearance = NSAppearance(named: nextStyle.isDark ? .darkAqua : .aqua) }
+            pendingInitialApply = (source: .store(rowStore), style: nextStyle)
+            return
+        }
+        pendingInitialApply = nil
+
+        if lastAppliedStore === rowStore,
+           lastAppliedGroupWorkItems == groupWorkItems,
+           lastAppliedIsThreadRunLive == isThreadRunLive,
+           entryIndexByRawIndex.count == rowStore.rows.count,
+           rawRangeByEntryIndex.count == entries.count,
+           let dirtyRawIndices = rowStore.inPlaceMutatedIndices(
+               sinceRevision: lastAppliedStoreRevision,
+               expectedStructureVersion: lastAppliedStoreStructureVersion
+           ) {
+            if dirtyRawIndices.isEmpty {
+                applyDiff(nextEntries: entries, changes: .noChange, style: nextStyle)
+                return
+            }
+
+            var classificationStable = true
+            var dirtyEntryIndices = IndexSet()
+            for rawIdx in dirtyRawIndices {
+                guard rawIdx < rowStore.rows.count else { classificationStable = false; break }
+                let itemType = rowStore.rows[rawIdx].row.itemType
+                let mappedEntryIdx = entryIndexByRawIndex[rawIdx]
+                if groupWorkItems {
+                    let isHidden = TranscriptWorkGroupInfo.isHiddenTimelineItemType(itemType)
+                    if mappedEntryIdx < 0 {
+                        if !isHidden { classificationStable = false; break }
+                        continue
+                    }
+                    if isHidden { classificationStable = false; break }
+                    let isWork = TranscriptWorkGroupInfo.isWorkItemType(itemType)
+                    let wasWork = entries[mappedEntryIdx].workGroup != nil
+                    if isWork != wasWork { classificationStable = false; break }
+                }
+                if mappedEntryIdx >= 0 {
+                    dirtyEntryIndices.insert(mappedEntryIdx)
+                }
+            }
+
+            if classificationStable {
+                var nextEntries = entries
+                var updated = IndexSet()
+                for entryIdx in dirtyEntryIndices {
+                    let prev = entries[entryIdx]
+                    let rawRange = rawRangeByEntryIndex[entryIdx]
+                    if prev.workGroup != nil {
+                        var groupModels: [ObservableTranscriptRow<FfiTranscriptRow>] = []
+                        groupModels.reserveCapacity(rawRange.count)
+                        for rawIdx in rawRange {
+                            let model = rowStore.rows[rawIdx]
+                            if !TranscriptWorkGroupInfo.isHiddenTimelineItemType(model.row.itemType) {
+                                groupModels.append(model)
+                            }
+                        }
+                        guard !groupModels.isEmpty else { classificationStable = false; break }
+                        let trailingLive = (entryIdx == entries.count - 1) && isThreadRunLive
+                        if let wg = prev.workGroup, wg.matches(models: groupModels, isTrailingLiveRun: trailingLive) {
+                            continue
+                        }
+                        let rebuilt = TranscriptWorkGroupInfo.makeEntry(models: groupModels, isTrailingLiveRun: trailingLive)
+                        if rebuilt.contentHash != prev.contentHash {
+                            nextEntries[entryIdx] = rebuilt
+                            updated.insert(entryIdx)
+                        }
+                    } else {
+                        let model = rowStore.rows[rawRange.lowerBound]
+                        if !TranscriptRowDiff.isUnchanged(prev, model) {
+                            nextEntries[entryIdx] = TranscriptRowEntry(model: model)
+                            updated.insert(entryIdx)
+                        }
+                    }
+                }
+                if classificationStable {
+                    lastAppliedStoreRevision = rowStore.mutationRevision
+                    let changes: TranscriptRowChangeSet = updated.isEmpty
+                        ? .noChange
+                        : .incremental(removed: IndexSet(), inserted: IndexSet(), updated: updated)
+                    applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
+                    return
+                }
+            }
+        }
+
+        let built = TranscriptWorkGroupInfo.buildEntriesWithMapping(
+            from: rowStore.rows,
+            reusing: entries,
+            groupWorkItems: groupWorkItems,
+            isThreadRunLive: isThreadRunLive
+        )
+        let (nextEntries, changes) = TranscriptRowDiff.diffEntries(from: entries, to: built.entries)
+        lastAppliedStore = rowStore
+        lastAppliedStoreStructureVersion = rowStore.structureVersion
+        lastAppliedStoreRevision = rowStore.mutationRevision
+        lastAppliedGroupWorkItems = groupWorkItems
+        lastAppliedIsThreadRunLive = isThreadRunLive
+        entryIndexByRawIndex = built.entryIndexByRawIndex
+        rawRangeByEntryIndex = built.rawRangeByEntryIndex
+        applyDiff(nextEntries: nextEntries, changes: changes, style: nextStyle)
+    }
+
     func apply(models next: [ObservableTranscriptRow<FfiTranscriptRow>], style nextStyle: TranscriptRenderStyle) {
         if tableView != nil && !hasResolvedWidth {
             let lookChanged = style.isDark != nextStyle.isDark || style.accentPreset != nextStyle.accentPreset
@@ -946,10 +1068,11 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return
         }
         pendingInitialApply = nil
+        resetStoreFastPathTracking()
         let nextEntries: [TranscriptRowEntry]
         let changes: TranscriptRowChangeSet
         if groupWorkItems {
-            let grouped = TranscriptWorkGroupInfo.buildEntries(from: next, isThreadRunLive: isThreadRunLive)
+            let grouped = TranscriptWorkGroupInfo.buildEntries(from: next, reusing: entries, isThreadRunLive: isThreadRunLive)
             (nextEntries, changes) = TranscriptRowDiff.diffEntries(from: entries, to: grouped)
         } else {
             (nextEntries, changes) = TranscriptRowDiff.diff(from: entries, to: next)
@@ -965,6 +1088,7 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
             return
         }
         pendingInitialApply = nil
+        resetStoreFastPathTracking()
         let nextEntries: [TranscriptRowEntry]
         let changes: TranscriptRowChangeSet
         if groupWorkItems {
@@ -994,8 +1118,26 @@ final class TranscriptTableCoordinator: NSObject, NSTableViewDataSource, NSTable
         changes: TranscriptRowChangeSet,
         style nextStyle: TranscriptRenderStyle
     ) {
-        for entry in nextEntries where entry.row.itemType == "reasoning" && entry.row.streaming {
-            stickyExpandedThinkingIds.insert(entry.itemId)
+        switch changes {
+        case .incremental(_, let inserted, let updated):
+            for i in inserted where i < nextEntries.count {
+                let entry = nextEntries[i]
+                if entry.row.itemType == "reasoning" && entry.row.streaming {
+                    stickyExpandedThinkingIds.insert(entry.itemId)
+                }
+            }
+            for i in updated where i < nextEntries.count {
+                let entry = nextEntries[i]
+                if entry.row.itemType == "reasoning" && entry.row.streaming {
+                    stickyExpandedThinkingIds.insert(entry.itemId)
+                }
+            }
+        case .reloadAll:
+            for entry in nextEntries where entry.row.itemType == "reasoning" && entry.row.streaming {
+                stickyExpandedThinkingIds.insert(entry.itemId)
+            }
+        case .noChange:
+            break
         }
 
         let prevStyle = style

@@ -1748,6 +1748,183 @@ private func runWorkGroupSubagentAndHighlightCheck(
     _ = (openedChildId, forkedText, reusedText)
 }
 
+// 27. Grouped streaming fast path: O(1) in-place streaming updates without rebuilding historical work groups or re-hashing full text.
+@MainActor
+private func runGroupedStreamingFastPathCheck(
+    baseStyle: TranscriptRenderStyle,
+    renderMd: @escaping @Sendable (String, String) -> [FfiRenderedBlock]
+) {
+    var seedRows: [FfiTranscriptRow] = []
+    var pos: UInt64 = 0
+    for turn in 0..<10 {
+        seedRows.append(makeRow(position: pos, id: "perf-u-\(turn)", type: "user_message", text: "Prompt \(turn)"))
+        pos += 1
+        for step in 0..<5 {
+            let type = step % 2 == 0 ? "reasoning" : "command_execution"
+            seedRows.append(
+                makeRow(
+                    position: pos,
+                    id: "perf-w-\(turn)-\(step)",
+                    type: type,
+                    title: type == "command_execution" ? "cmd \(turn)-\(step)" : nil,
+                    text: "Work output \(turn)-\(step)"
+                )
+            )
+            pos += 1
+        }
+        seedRows.append(makeRow(position: pos, id: "perf-a-\(turn)", type: "assistant_message", text: "Answer \(turn)"))
+        pos += 1
+    }
+    let assistantStreamPos = pos
+    let assistantStreamId = "perf-a-stream"
+    seedRows.append(
+        makeRow(
+            position: assistantStreamPos,
+            id: assistantStreamId,
+            type: "assistant_message",
+            streaming: true,
+            status: "streaming",
+            text: String(repeating: "Initial large streaming payload ", count: 256)
+        )
+    )
+
+    let store = ThreadRowStore<FfiTranscriptRow>()
+    store.replaceAll(with: seedRows)
+
+    let scroll = TranscriptScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
+    scroll.hasVerticalScroller = true; scroll.automaticallyAdjustsContentInsets = false
+    let table = TranscriptContentTableView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
+    table.headerView = nil; table.usesAutomaticRowHeights = false; table.rowSizeStyle = .custom
+    table.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
+    let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("TranscriptColumn")); col.width = 760
+    table.addTableColumn(col)
+    scroll.documentView = table
+
+    let coord = TranscriptTableCoordinator(
+        style: baseStyle,
+        renderMarkdown: renderMd,
+        heightCache: TranscriptHeightCache(),
+        renderCache: TranscriptRenderCache()
+    )
+    coord.groupWorkItems = true
+    coord.isThreadRunLive = true
+    coord.attach(tableView: table, scrollView: scroll)
+    coord.apply(rowStore: store, style: baseStyle)
+    coord.drainPreparations()
+
+    // 10 turns * (user + workGroup + assistant) + 1 streaming assistant = 31 grouped entries.
+    check(coord.entries.count == 31, "Expected 31 grouped entries, got \(coord.entries.count)")
+
+    // Stream 80 tokens (>64 ring buffer size) into the trailing assistant message.
+    let makesBeforeAssistantStream = TranscriptWorkGroupInfo.makeCallCount
+    let digestsBeforeAssistantStream = TranscriptRowDiff.computeContentDigestCallCount
+    let comparesBeforeAssistantStream = TranscriptRowDiff.visualFallbackCompareCount
+    let reloadsBeforeAssistantStream = coord.fullReloadCount
+    for tick in 1...80 {
+        store.apply(
+            removedItemIds: [],
+            upserts: [],
+            textAppends: [
+                FfiTranscriptRowTextAppend(
+                    position: assistantStreamPos,
+                    itemId: assistantStreamId,
+                    textAppend: " chunk-\(tick)",
+                    detailAppend: nil,
+                    status: "streaming",
+                    streaming: true,
+                    updatedAt: "2026-12-26T00:00:\(String(format: "%02d", tick % 60))Z"
+                )
+            ]
+        )
+        coord.apply(rowStore: store, style: baseStyle)
+    }
+    check(TranscriptWorkGroupInfo.makeCallCount == makesBeforeAssistantStream,
+          "Streaming assistant tokens must trigger 0 work-group rebuilds, got \(TranscriptWorkGroupInfo.makeCallCount - makesBeforeAssistantStream)")
+    check(TranscriptRowDiff.computeContentDigestCallCount == digestsBeforeAssistantStream,
+          "Streaming assistant tokens must trigger 0 O(L) computeContentDigest calls, got \(TranscriptRowDiff.computeContentDigestCallCount - digestsBeforeAssistantStream)")
+    check(TranscriptRowDiff.visualFallbackCompareCount == comparesBeforeAssistantStream,
+          "Streaming assistant tokens must trigger 0 full-string fallback comparisons, got \(TranscriptRowDiff.visualFallbackCompareCount - comparesBeforeAssistantStream)")
+    check(coord.fullReloadCount == reloadsBeforeAssistantStream && coord.lastReloadedIndexes == IndexSet(integer: 30),
+          "Streaming assistant tokens must only incrementally update row 30")
+
+    // Append a trailing streaming work step (structural change): all 10 historical work groups must be reused.
+    let makesBeforeNewWorkGroup = TranscriptWorkGroupInfo.makeCallCount
+    let trailingWorkPos = UInt64(store.count)
+    let trailingWorkId = "perf-w-trailing-0"
+    let noAppends: [FfiTranscriptRowTextAppend] = []
+    store.apply(
+        removedItemIds: [],
+        upserts: [
+            makeRow(
+                position: trailingWorkPos,
+                id: trailingWorkId,
+                type: "reasoning",
+                streaming: true,
+                status: "streaming",
+                text: "Thinking step"
+            )
+        ],
+        textAppends: noAppends
+    )
+    coord.apply(rowStore: store, style: baseStyle)
+    check(TranscriptWorkGroupInfo.makeCallCount - makesBeforeNewWorkGroup == 1,
+          "Appending a new trailing work group must reuse all 10 historical work groups (expected 1 make call, got \(TranscriptWorkGroupInfo.makeCallCount - makesBeforeNewWorkGroup))")
+    check(coord.entries.count == 32, "Expected 32 entries after appending trailing work group, got \(coord.entries.count)")
+
+    // Stream 20 tokens into the trailing work step: only the trailing work group rebuilds (1 per tick), 0 full-text re-hashes.
+    let makesBeforeWorkStream = TranscriptWorkGroupInfo.makeCallCount
+    let digestsBeforeWorkStream = TranscriptRowDiff.computeContentDigestCallCount
+    for tick in 1...20 {
+        store.apply(
+            removedItemIds: [],
+            upserts: [],
+            textAppends: [
+                FfiTranscriptRowTextAppend(
+                    position: trailingWorkPos,
+                    itemId: trailingWorkId,
+                    textAppend: " thought-\(tick)",
+                    detailAppend: nil,
+                    status: "streaming",
+                    streaming: true,
+                    updatedAt: "2026-12-26T00:01:\(String(format: "%02d", tick % 60))Z"
+                )
+            ]
+        )
+        coord.apply(rowStore: store, style: baseStyle)
+    }
+    check(TranscriptWorkGroupInfo.makeCallCount - makesBeforeWorkStream == 20,
+          "Streaming 20 tokens inside trailing work group must rebuild only that group once per tick (expected 20, got \(TranscriptWorkGroupInfo.makeCallCount - makesBeforeWorkStream))")
+    check(TranscriptRowDiff.computeContentDigestCallCount == digestsBeforeWorkStream,
+          "Streaming tokens inside trailing work group must trigger 0 computeContentDigest calls, got \(TranscriptRowDiff.computeContentDigestCallCount - digestsBeforeWorkStream)")
+    check(coord.lastReloadedIndexes == IndexSet(integer: 31),
+          "Streaming inside trailing work group must only update displayed entry 31")
+
+    // Direct apply(models:) with groupWorkItems=true must also reuse all 10 historical work groups and avoid re-hashing.
+    let makesBeforeDirectModels = TranscriptWorkGroupInfo.makeCallCount
+    let digestsBeforeDirectModels = TranscriptRowDiff.computeContentDigestCallCount
+    store.apply(
+        removedItemIds: [],
+        upserts: [],
+        textAppends: [
+            FfiTranscriptRowTextAppend(
+                position: assistantStreamPos,
+                itemId: assistantStreamId,
+                textAppend: " direct-model-tick",
+                detailAppend: nil,
+                status: "streaming",
+                streaming: true,
+                updatedAt: "2026-12-26T00:02:00Z"
+            )
+        ]
+    )
+    coord.apply(models: store.rows, style: baseStyle)
+    check(TranscriptWorkGroupInfo.makeCallCount == makesBeforeDirectModels,
+          "Direct apply(models:) with groupWorkItems=true must reuse all 11 unchanged work groups, got \(TranscriptWorkGroupInfo.makeCallCount - makesBeforeDirectModels)")
+    check(TranscriptRowDiff.computeContentDigestCallCount == digestsBeforeDirectModels,
+          "Direct apply(models:) after textAppend must trigger 0 computeContentDigest calls, got \(TranscriptRowDiff.computeContentDigestCallCount - digestsBeforeDirectModels)")
+    coord.drainPreparations()
+}
+
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -1785,6 +1962,7 @@ MainActor.assumeIsolated {
     runNonQuadraticStreamingCheck(baseStyle: baseStyle, renderMd: renderMd)
     runThreadRowStoreDeltaCheck(baseStyle: baseStyle, renderMd: renderMd)
     runWorkGroupSubagentAndHighlightCheck(baseStyle: baseStyle, renderMd: renderMd)
+    runGroupedStreamingFastPathCheck(baseStyle: baseStyle, renderMd: renderMd)
 
     log("TranscriptTable checks passed")
 }
