@@ -32,6 +32,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as QuotaRoutingService from "./QuotaRoutingService.ts";
+import { resolveLinkedQuotaSourceId } from "./quotaPolicy.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -740,6 +741,10 @@ const make = Effect.gen(function* () {
       const result = yield* redeemCandidate(candidate, match, nowMs);
       if (result.redeemed) redeemedCount += 1;
     }
+    yield* Effect.annotateCurrentSpan({
+      candidateCount: candidates.length,
+      redeemedCount,
+    });
     return redeemedCount;
   });
 
@@ -750,7 +755,17 @@ const make = Effect.gen(function* () {
     const beforeProviders = yield* providerRegistry.getProviders;
     const failedProvider = beforeProviders.find((p) => p.instanceId === input.instanceId);
     if (!failedProvider) return { redeemed: false, quotaCleared: false };
-    const linkedSourceId = failedProvider.linkedUsageSourceId;
+    const linkedSourceId =
+      failedProvider.linkedUsageSourceId ??
+      (failedProvider.auth.endpoint !== undefined
+        ? resolveLinkedQuotaSourceId(
+            settings,
+            failedProvider.driver,
+            failedProvider.auth.endpoint,
+            input.instanceId,
+            failedProvider.auth,
+          )
+        : undefined);
     const instanceConfig = Object.hasOwn(settings.providerInstances, input.instanceId)
       ? settings.providerInstances[input.instanceId]
       : undefined;

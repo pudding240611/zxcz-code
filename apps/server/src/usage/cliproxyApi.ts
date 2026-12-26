@@ -523,7 +523,7 @@ const CODEX_HUB: HubProvider = {
           Effect.zip(Clock.currentTimeMillis),
         ),
         credits(call).pipe(
-          Effect.timeoutOption("2 seconds"),
+          Effect.timeoutOption("8 seconds"),
           Effect.map(Option.getOrUndefined),
           Effect.orElseSucceed(() => undefined),
         ),

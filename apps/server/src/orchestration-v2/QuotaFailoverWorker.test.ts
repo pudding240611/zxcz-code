@@ -774,4 +774,70 @@ describe("QuotaFailoverWorker reactive flow", () => {
       }).pipe(Effect.provide(layer));
     }),
   );
+
+  it.effect(
+    "still attempts opted-in reset-credit redemption on usage_limit when auto-failover is disabled without dispatching a resume turn",
+    () =>
+      Effect.gen(function* () {
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched = yield* Ref.make(0);
+        const redeemedCalled = yield* Deferred.make<ProviderInstanceId>();
+        const failedRun = makeRun({ id: rootRunId, providerInstanceId: aPro, ordinal: 1 });
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: () => Ref.update(dispatched, (n) => n + 1).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread(),
+                    runs: [failedRun],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: rootRunId,
+                        nodeId: failedRun.rootNodeId,
+                        ordinal: 1,
+                        updatedAt: now,
+                        id: "item:err-auto-off",
+                        failure: usageLimitFailure,
+                      },
+                    ],
+                  } as never),
+              }),
+              ServerSettings.layerTest({
+                modelOrchestration: {
+                  enabled: false,
+                  autoAdaptEffort: false,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+              }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                recordFailure: () => Effect.void,
+              }),
+              Layer.mock(AutoResetCreditService.AutoResetCreditService)({
+                tryRedeemForFailure: (input) =>
+                  Deferred.succeed(redeemedCalled, input.instanceId).pipe(
+                    Effect.as({ redeemed: true, outcome: "reset" as const, quotaCleared: true }),
+                  ),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+          const calledInstance = yield* Deferred.await(redeemedCalled);
+          assert.equal(calledInstance, aPro);
+          yield* Effect.yieldNow;
+          assert.equal(yield* Ref.get(dispatched), 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
