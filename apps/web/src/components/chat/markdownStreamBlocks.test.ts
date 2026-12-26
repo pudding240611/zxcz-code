@@ -56,6 +56,9 @@ describe("splitMarkdownBlocks", () => {
     "## a  b\n\n## a b",
     "## a `  x  ` b\n\n## a x b",
     "`code `` ```[^a] ```",
+    "## ``a ` b``\n\nnext",
+    "## :note\n\nnext",
+    "## apps/web/src/App.tsx:42\n\nnext",
   ])("renders each block as the whole text renders it, at every streamed prefix: %j", (text) => {
     for (let end = 0; end <= text.length; end++) {
       const source = text.slice(0, end);
@@ -80,6 +83,7 @@ describe("splitMarkdownBlocks", () => {
     expect(splitMarkdownBlocks("## (_foo_)\n\n## foo")).toBeNull();
     expect(splitMarkdownBlocks("## a  b\n\n## a b")).not.toBeNull();
     expect(splitMarkdownBlocks("## a `  x  ` b\n\n## a x b")).not.toBeNull();
+    expect(splitMarkdownBlocks("## ``a ` b``\n\nnext")).toBeNull();
     expect(splitMarkdownBlocks("## `ChatMarkdown.tsx`\n\nnext")).toEqual([
       "## `ChatMarkdown.tsx`\n\n",
       "next",
@@ -121,5 +125,6 @@ describe("splitMarkdownBlocks", () => {
     expect(splitMarkdownBlocks("`[^a]`\n\ntext")).not.toBeNull();
     expect(splitMarkdownBlocks("`[^a\n\ntext")).toBeNull();
     expect(splitMarkdownBlocks("`code`[^a]")).toBeNull();
+    expect(splitMarkdownBlocks("`a```[^x]")).toBeNull();
   });
 });
