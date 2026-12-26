@@ -433,6 +433,7 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
     const shell = yield* projections.value.getThreadShell(threadId).pipe(Effect.option);
     if (Option.isNone(shell)) return true;
     if (shell.value === null) return false;
+    if (shell.value.remoteWorkspaceBound === true) return true;
     if (isRemotePlaceholderPath(shell.value.worktreePath)) return true;
     const cwd = Option.isSome(projects)
       ? yield* projects.value.getById(shell.value.projectId, { includeDeleted: true }).pipe(

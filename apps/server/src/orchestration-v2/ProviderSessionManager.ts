@@ -541,6 +541,7 @@ export const layerWithOptions = (
         const thread = yield* projectionStore.findThread(threadId).pipe(Effect.option);
         if (Option.isNone(thread)) return true;
         if (thread.value === null) return false;
+        if (thread.value.remoteWorkspaceBound === true) return true;
         if (RemoteBinding.isRemotePlaceholderPath(thread.value.worktreePath)) return true;
         const projectCwd = Option.isSome(projectService)
           ? yield* projectService.value

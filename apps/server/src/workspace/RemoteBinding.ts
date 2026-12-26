@@ -35,6 +35,7 @@ const SAFE_PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_TOKEN = /^[\x21-\x7e]{1,2048}$/;
 const MAX_TOKEN_FILE_BYTES = 4096;
+const MAX_ALLOWED_DELEGATE_PROJECTS = 64;
 
 const LOOPBACK_MCP_ENDPOINT_PATTERN =
   /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{0,3}|[1-5]\d{4}|6(?:[0-4]\d{3}|5(?:[0-4]\d{2}|5(?:[0-2]\d|3[0-5]))))\/mcp$/;
@@ -46,6 +47,7 @@ const bindingSchema = Schema.Struct({
   remoteProject: Schema.String,
   runnerId: Schema.String,
   access: Schema.Literals(["write", "read-only"]),
+  allowedDelegateProjects: Schema.optional(Schema.Array(Schema.String)),
 });
 export type RemoteBinding = typeof bindingSchema.Type;
 
@@ -169,13 +171,46 @@ export function isRemoteProjectOrPlaceholder(
 export function normalizedBinding(value: unknown): RemoteBinding | undefined {
   if (!Schema.is(bindingSchema)(value) || !isSafeSegment(value.runnerId)) return undefined;
   const [kind, runner, project, ...rest] = value.remoteProject.split(":");
-  return kind === "agent" &&
-    runner === value.runnerId &&
-    project !== undefined &&
-    isSafeSegment(project) &&
-    rest.length === 0
-    ? value
-    : undefined;
+  if (
+    kind !== "agent" ||
+    runner !== value.runnerId ||
+    project === undefined ||
+    !isSafeSegment(project) ||
+    rest.length !== 0
+  ) {
+    return undefined;
+  }
+  if (value.allowedDelegateProjects !== undefined) {
+    if (
+      value.allowedDelegateProjects.length > MAX_ALLOWED_DELEGATE_PROJECTS ||
+      !value.allowedDelegateProjects.every((id) => SAFE_PROJECT_ID.test(id))
+    ) {
+      return undefined;
+    }
+  }
+  return value;
+}
+
+export function isAllowedDelegateProject(
+  projects: Readonly<Record<string, unknown>>,
+  parentProjectId: ProjectId,
+  targetProjectId: ProjectId,
+): boolean {
+  if (parentProjectId === targetProjectId) return false;
+  const parentBinding = normalizedBinding(projects[parentProjectId]);
+  if (
+    !parentBinding?.allowedDelegateProjects ||
+    !parentBinding.allowedDelegateProjects.includes(targetProjectId)
+  ) {
+    return false;
+  }
+  const targetBinding = normalizedBinding(projects[targetProjectId]);
+  if (!targetBinding) return false;
+  return (
+    targetBinding.runnerId === parentBinding.runnerId &&
+    targetBinding.mcpEndpoint === parentBinding.mcpEndpoint &&
+    targetBinding.remoteProject !== parentBinding.remoteProject
+  );
 }
 
 export const loadBindings = Effect.fn("RemoteBinding.load")(function* () {
@@ -199,6 +234,8 @@ export interface SelectBindingOptions {
   readonly delegated?: boolean | undefined;
   readonly parentMissing?: boolean | undefined;
   readonly allowChildWriteHandoff?: boolean | undefined;
+  readonly allowCrossProjectDelegate?: boolean | undefined;
+  readonly requireRemote?: boolean | undefined;
 }
 
 export function selectBinding(
@@ -210,28 +247,41 @@ export function selectBinding(
   options?: SelectBindingOptions,
 ) {
   const binding = normalizedBinding(projects[projectId]);
+  const requireRemote = options?.requireRemote === true;
   const projectRemote =
-    binding !== undefined || Object.hasOwn(projects, projectId) || isRemotePlaceholderPath(cwd);
+    requireRemote ||
+    binding !== undefined ||
+    Object.hasOwn(projects, projectId) ||
+    isRemotePlaceholderPath(cwd);
   if (options?.parentMissing && projectRemote) {
     throw new Error("Missing remote parent");
   }
+  const isCrossHubDelegated = options?.delegated === true;
+  const isAllowedCrossProject =
+    parentId !== null &&
+    parentId !== projectId &&
+    !isCrossHubDelegated &&
+    options?.allowCrossProjectDelegate === true &&
+    isAllowedDelegateProject(projects, parentId, projectId);
   if (
     parentId !== null &&
     parentId !== projectId &&
-    (projectRemote || Object.hasOwn(projects, parentId))
-  )
+    (projectRemote || Object.hasOwn(projects, parentId)) &&
+    !isAllowedCrossProject
+  ) {
     throw new Error("Remote target mismatch");
+  }
   if (!binding) {
-    if (Object.hasOwn(projects, projectId) || isRemotePlaceholderPath(cwd))
-      throw new Error("Missing remote binding");
+    if (projectRemote) throw new Error("Missing remote binding");
     return undefined;
   }
   if (worktree || !isValidPlaceholderPath(cwd, projectId)) throw new Error("Invalid placeholder");
-  const isCrossHubDelegated = options?.delegated === true;
   const isChild = parentId !== null || isCrossHubDelegated;
   const canKeepWrite =
     !isCrossHubDelegated &&
-    (!isChild || (options?.allowChildWriteHandoff === true && parentId === projectId));
+    (!isChild ||
+      (options?.allowChildWriteHandoff === true && parentId === projectId) ||
+      isAllowedCrossProject);
   return canKeepWrite ? binding : { ...binding, access: "read-only" as const };
 }
 
@@ -601,7 +651,14 @@ export class RemoteRoutes {
       : undefined;
     return {
       threadId,
-      binding: entry.binding,
+      binding: {
+        workspaceKind: entry.binding.workspaceKind,
+        backend: entry.binding.backend,
+        mcpEndpoint: entry.binding.mcpEndpoint,
+        remoteProject: entry.binding.remoteProject,
+        runnerId: entry.binding.runnerId,
+        access: entry.binding.access,
+      },
       ...(entry.projectId !== undefined ? { projectId: entry.projectId } : {}),
       ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
       ...(entry.ownerRunId !== undefined ? { ownerRunId: entry.ownerRunId } : {}),
@@ -1406,6 +1463,29 @@ export class RemoteRoutes {
   }
 }
 
+export const validateRemotePlaceholderDirectory = Effect.fn("RemoteBinding.validatePlaceholderDir")(
+  function* (cwd: string, projectId?: ProjectId) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const resolvedProjectId = projectId ?? path.basename(cwd);
+    if (!isValidPlaceholderPath(cwd, resolvedProjectId)) {
+      return yield* Effect.fail(unavailable());
+    }
+    const dirStat = yield* fs.lstat(cwd).pipe(Effect.mapError(unavailable));
+    const parentStat = yield* fs.lstat(path.dirname(cwd)).pipe(Effect.mapError(unavailable));
+    if (
+      dirStat.type !== "Directory" ||
+      parentStat.type !== "Directory" ||
+      (dirStat.mode & 0o222) !== 0 ||
+      (yield* fs.realPath(cwd).pipe(Effect.mapError(unavailable))) !== cwd ||
+      (yield* fs.readDirectory(cwd).pipe(Effect.mapError(unavailable))).length > 0
+    ) {
+      return yield* Effect.fail(unavailable());
+    }
+    return resolvedProjectId;
+  },
+);
+
 export const readValidatedRemoteToken = Effect.fn("RemoteBinding.validateTarget")(function* (
   cwd: string,
   projectId?: ProjectId,
@@ -1413,21 +1493,7 @@ export const readValidatedRemoteToken = Effect.fn("RemoteBinding.validateTarget"
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const { secretsDir } = yield* ServerConfig;
-  const resolvedProjectId = projectId ?? path.basename(cwd);
-  if (!isValidPlaceholderPath(cwd, resolvedProjectId)) {
-    return yield* Effect.fail(unavailable());
-  }
-  const dirStat = yield* fs.lstat(cwd).pipe(Effect.mapError(unavailable));
-  const parentStat = yield* fs.lstat(path.dirname(cwd)).pipe(Effect.mapError(unavailable));
-  if (
-    dirStat.type !== "Directory" ||
-    parentStat.type !== "Directory" ||
-    (dirStat.mode & 0o222) !== 0 ||
-    (yield* fs.realPath(cwd).pipe(Effect.mapError(unavailable))) !== cwd ||
-    (yield* fs.readDirectory(cwd).pipe(Effect.mapError(unavailable))).length > 0
-  ) {
-    return yield* Effect.fail(unavailable());
-  }
+  const resolvedProjectId = yield* validateRemotePlaceholderDirectory(cwd, projectId);
   const tokenFileName = `workspace-${resolvedProjectId}.token`;
   const file = path.join(secretsDir, tokenFileName);
   const tokenStat = yield* fs.lstat(file).pipe(Effect.mapError(unavailable));
