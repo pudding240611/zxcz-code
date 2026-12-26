@@ -1,11 +1,24 @@
 const DEFAULT_CACHE_TTL_MS = 5_000;
+const DEFAULT_ERROR_BACKOFF_BASE_MS = 2_000;
+const DEFAULT_ERROR_BACKOFF_MAX_MS = 15_000;
+const DEFAULT_ERROR_BACKOFF_RESET_MS = 60_000;
 const MAX_CACHE_ENTRIES = 64;
 const MAX_SCOPE_ENTRIES = 256;
+const MAX_BACKOFF_ENTRIES_PER_SCOPE = 16;
 const MAX_STALE_READ_RETRIES = 4;
+
+interface CredentialBackoffState {
+  consecutiveTransientErrors: number;
+  errorBackoffUntil: number;
+  lastTransientErrorAt: number;
+  lastErrorRequestSeq: number;
+  lastTransientError: unknown;
+}
 
 interface ScopeState {
   generation: number;
   activeWrites: number;
+  readonly backoffByCredential: Map<string, CredentialBackoffState>;
 }
 
 interface CacheEntry {
@@ -16,6 +29,7 @@ interface CacheEntry {
 
 interface RemoteGitCacheBucket {
   nextGeneration: number;
+  nextRequestSeq: number;
   evictedGenerationFloor: number;
   readonly scopes: Map<string, ScopeState>;
   readonly entries: Map<string, CacheEntry>;
@@ -25,6 +39,7 @@ interface RemoteGitCacheBucket {
 function createBucket(): RemoteGitCacheBucket {
   return {
     nextGeneration: 0,
+    nextRequestSeq: 0,
     evictedGenerationFloor: 0,
     scopes: new Map(),
     entries: new Map(),
@@ -81,6 +96,7 @@ function getOrCreateScopeState(bucket: RemoteGitCacheBucket, scopeKey: string): 
   const created: ScopeState = {
     generation: bucket.evictedGenerationFloor,
     activeWrites: 0,
+    backoffByCredential: new Map(),
   };
   bucket.scopes.set(scopeKey, created);
   return created;
@@ -106,6 +122,7 @@ function bumpScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): Sc
   const state = getOrCreateScopeState(bucket, scopeKey);
   bucket.nextGeneration += 1;
   state.generation = bucket.nextGeneration;
+  state.backoffByCredential.clear();
   purgeScopeEntries(bucket, scopeKey);
   return state;
 }
@@ -207,9 +224,9 @@ function storeCacheEntry<A>(
   cacheKey: string,
   value: A,
   ttlMs: number,
+  storeNow: number,
 ): A {
   const frozen = deepFreezeCacheValue(value);
-  const storeNow = performance.now();
   for (const [entryKey, entry] of bucket.entries) {
     if (entry.expiresAt <= storeNow) {
       bucket.entries.delete(entryKey);
@@ -229,27 +246,60 @@ function storeCacheEntry<A>(
   return frozen;
 }
 
+function storeBackoffEntry(
+  state: ScopeState,
+  backoffKey: string,
+  entry: CredentialBackoffState,
+  now: number,
+): void {
+  state.backoffByCredential.delete(backoffKey);
+  if (state.backoffByCredential.size >= MAX_BACKOFF_ENTRIES_PER_SCOPE) {
+    for (const [existingKey, existing] of state.backoffByCredential) {
+      if (existing.errorBackoffUntil <= now) {
+        state.backoffByCredential.delete(existingKey);
+      }
+    }
+  }
+  while (state.backoffByCredential.size >= MAX_BACKOFF_ENTRIES_PER_SCOPE) {
+    const oldestKey = state.backoffByCredential.keys().next().value;
+    if (oldestKey === undefined) break;
+    state.backoffByCredential.delete(oldestKey);
+  }
+  state.backoffByCredential.set(backoffKey, entry);
+}
+
 export async function runCachedRemoteGitRead<A>(input: {
   readonly transport: typeof fetch | undefined;
   readonly mcpEndpoint: string;
   readonly remoteProject: string;
   readonly cacheKey: string;
+  readonly credentialKey?: string | undefined;
+  readonly backoffCategory?: string | undefined;
   readonly ttlMs?: number | undefined;
   readonly callerSignal: AbortSignal;
   readonly isCacheable?: ((value: NoInfer<A>) => boolean) | undefined;
+  readonly isTransientError?: ((error: unknown) => boolean) | undefined;
+  readonly errorBackoffBaseMs?: number | undefined;
+  readonly errorBackoffMaxMs?: number | undefined;
+  readonly now?: (() => number) | undefined;
   readonly run: () => Promise<A>;
 }): Promise<A> {
   const bucket = getCacheBucket(input.transport);
   const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const credentialKey = input.credentialKey ?? "";
+  const backoffCategory = input.backoffCategory ?? "default";
+  const backoffKey = `${credentialKey}\0${backoffCategory}`;
   const ttlMs = Math.max(1, Math.floor(input.ttlMs ?? DEFAULT_CACHE_TTL_MS));
+  const readNow = input.now ?? (() => performance.now());
 
   const executeAttempt = async (attempt: number): Promise<A> => {
     if (input.callerSignal.aborted) {
       throw input.callerSignal.reason ?? new Error("Aborted");
     }
-    const now = performance.now();
+    const now = readNow();
     const startGen = getScopeGeneration(bucket, scopeKey);
-    if (!isScopeWriteActive(bucket, scopeKey)) {
+    const writeActive = isScopeWriteActive(bucket, scopeKey);
+    if (!writeActive) {
       const cached = bucket.entries.get(input.cacheKey);
       if (cached) {
         if (cached.expiresAt > now) {
@@ -264,18 +314,93 @@ export async function runCachedRemoteGitRead<A>(input: {
     const inFlightKey = `${input.cacheKey}\0${startGen}`;
     let shared = bucket.inFlight.get(inFlightKey) as Promise<A> | undefined;
     if (!shared) {
+      if (!writeActive) {
+        const backoff = bucket.scopes.get(scopeKey)?.backoffByCredential.get(backoffKey);
+        if (
+          backoff &&
+          backoff.errorBackoffUntil > now &&
+          backoff.lastTransientError !== undefined
+        ) {
+          throw backoff.lastTransientError;
+        }
+      }
+      bucket.nextRequestSeq += 1;
+      const requestSeq = bucket.nextRequestSeq;
       shared = input
         .run()
-        .then((value) => {
-          if (
-            getScopeGeneration(bucket, scopeKey) === startGen &&
-            !isScopeWriteActive(bucket, scopeKey) &&
-            (input.isCacheable?.(value) ?? true)
-          ) {
-            return storeCacheEntry(bucket, scopeKey, input.cacheKey, value, ttlMs);
-          }
-          return value;
-        })
+        .then(
+          (value) => {
+            const latestState = bucket.scopes.get(scopeKey);
+            if (latestState && latestState.generation === startGen) {
+              const existingBackoff = latestState.backoffByCredential.get(backoffKey);
+              // Only a request started at or after the failure that armed backoff may clear it.
+              if (existingBackoff && requestSeq >= existingBackoff.lastErrorRequestSeq) {
+                latestState.backoffByCredential.delete(backoffKey);
+              }
+            }
+            if (
+              getScopeGeneration(bucket, scopeKey) === startGen &&
+              !isScopeWriteActive(bucket, scopeKey) &&
+              (input.isCacheable?.(value) ?? true)
+            ) {
+              return storeCacheEntry(bucket, scopeKey, input.cacheKey, value, ttlMs, readNow());
+            }
+            return value;
+          },
+          (err: unknown) => {
+            if (
+              input.isTransientError?.(err) === true &&
+              getScopeGeneration(bucket, scopeKey) === startGen &&
+              !isScopeWriteActive(bucket, scopeKey)
+            ) {
+              const state = getOrCreateScopeState(bucket, scopeKey);
+              const errNow = readNow();
+              const prev = state.backoffByCredential.get(backoffKey);
+              if (!prev || errNow >= prev.errorBackoffUntil) {
+                const resetStreak =
+                  prev !== undefined &&
+                  prev.lastTransientErrorAt > 0 &&
+                  errNow - prev.lastTransientErrorAt > DEFAULT_ERROR_BACKOFF_RESET_MS;
+                const consecutiveTransientErrors =
+                  prev === undefined || resetStreak ? 1 : prev.consecutiveTransientErrors + 1;
+                const baseMs = Math.max(
+                  1,
+                  Math.floor(input.errorBackoffBaseMs ?? DEFAULT_ERROR_BACKOFF_BASE_MS),
+                );
+                const maxMs = Math.max(
+                  baseMs,
+                  Math.floor(input.errorBackoffMaxMs ?? DEFAULT_ERROR_BACKOFF_MAX_MS),
+                );
+                const exponent = Math.min(consecutiveTransientErrors - 1, 10);
+                const delayMs = Math.min(maxMs, baseMs * 2 ** exponent);
+                storeBackoffEntry(
+                  state,
+                  backoffKey,
+                  {
+                    consecutiveTransientErrors,
+                    errorBackoffUntil: errNow + delayMs,
+                    lastTransientErrorAt: errNow,
+                    lastErrorRequestSeq: Math.max(prev?.lastErrorRequestSeq ?? 0, requestSeq),
+                    lastTransientError: err,
+                  },
+                  errNow,
+                );
+              } else if (requestSeq > prev.lastErrorRequestSeq) {
+                // Keep the active window intact while recording the newer failing sequence so earlier in-flight successes cannot clear it.
+                storeBackoffEntry(
+                  state,
+                  backoffKey,
+                  {
+                    ...prev,
+                    lastErrorRequestSeq: requestSeq,
+                  },
+                  errNow,
+                );
+              }
+            }
+            throw err;
+          },
+        )
         .finally(() => {
           if (bucket.inFlight.get(inFlightKey) === shared) {
             bucket.inFlight.delete(inFlightKey);

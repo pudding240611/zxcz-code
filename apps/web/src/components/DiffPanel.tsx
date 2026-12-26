@@ -236,6 +236,84 @@ interface DiffPanelProps {
   onStartCrossModelAudit?: (scopeDescription: string) => void;
 }
 
+const MAX_REVIEW_SECTION_ID_LENGTH = 255;
+const MAX_REVIEW_SECTION_TITLE_LENGTH = 2_048;
+
+function hashDiffRepositoryScope(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let index = 0; index < value.length; index += 1) {
+    h1 = Math.imul(h1 ^ value.charCodeAt(index), 0x01000193);
+    h2 = Math.imul(h2 ^ value.charCodeAt(value.length - 1 - index), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function resolveDiffReviewSectionId(input: {
+  readonly baseSectionId: string;
+  readonly isGitSelection: boolean;
+  readonly repository: {
+    readonly repositoryPath: string;
+    readonly name: string;
+    readonly remoteSubRepo?: boolean | undefined;
+  } | null;
+}): string {
+  if (!input.isGitSelection || input.repository === null) {
+    return input.baseSectionId;
+  }
+  const rawRepoPath = input.repository.repositoryPath;
+  if (rawRepoPath.length === 0) {
+    return input.baseSectionId;
+  }
+  // Preserve exact repositoryPath characters (including trailing spaces) so distinct checkouts never collide.
+  const repoScope = input.repository.remoteSubRepo
+    ? input.repository.name.trim().replace(/^\/+|\/+$/g, "") || rawRepoPath
+    : rawRepoPath;
+  const scoped = `${input.baseSectionId}:repo:${repoScope}`;
+  if (scoped.length <= MAX_REVIEW_SECTION_ID_LENGTH) {
+    return scoped;
+  }
+  const digest = hashDiffRepositoryScope(repoScope);
+  const hashSuffix = `:repo:${digest}:`;
+  const maxBaseLength = Math.max(1, MAX_REVIEW_SECTION_ID_LENGTH - hashSuffix.length);
+  const trimmedBase =
+    input.baseSectionId.length > maxBaseLength
+      ? input.baseSectionId.slice(0, maxBaseLength)
+      : input.baseSectionId;
+  const prefix = `${trimmedBase}${hashSuffix}`;
+  const remaining = Math.max(0, MAX_REVIEW_SECTION_ID_LENGTH - prefix.length);
+  return `${prefix}${repoScope.slice(0, remaining)}`;
+}
+
+export function resolveDiffReviewSectionTitle(input: {
+  readonly baseTitle: string;
+  readonly isGitSelection: boolean;
+  readonly repository: {
+    readonly repositoryPath: string;
+    readonly name: string;
+    readonly remoteSubRepo?: boolean | undefined;
+  } | null;
+}): string {
+  if (!input.isGitSelection || input.repository === null) {
+    return input.baseTitle;
+  }
+  const rawRepoPath = input.repository.repositoryPath.trim();
+  if (rawRepoPath.length === 0) {
+    return input.baseTitle;
+  }
+  const label = (input.repository.name.trim().replace(/^\/+|\/+$/g, "") || rawRepoPath).replace(
+    /\/+$/g,
+    "",
+  );
+  if (label.length === 0) {
+    return input.baseTitle;
+  }
+  const combined = `${input.baseTitle} · ${label}`;
+  return combined.length <= MAX_REVIEW_SECTION_TITLE_LENGTH
+    ? combined
+    : combined.slice(0, MAX_REVIEW_SECTION_TITLE_LENGTH);
+}
+
 export default function DiffPanel({
   mode = "inline",
   composerDraftTarget,
@@ -437,15 +515,22 @@ export default function DiffPanel({
       : (orderedTurnDiffSummaries.find((summary) => summary.runId === selectedRunId) ??
         orderedTurnDiffSummaries[0]);
   const selectedCheckpointTurnCount = selectedTurn?.checkpointTurnCount;
-  const reviewSectionId = toolCallSelection
+  const baseReviewSectionId = toolCallSelection
     ? `tool-call:${toolCallSelection.threadId}:${toolCallSelection.itemId}`
     : selectedTurn
       ? `turn:${selectedTurn.runId}`
       : selectedCommitSha !== null
         ? `commit:${selectedCommitSha}`
         : selectedGitScope;
+  const reviewSectionId = resolveDiffReviewSectionId({
+    baseSectionId: baseReviewSectionId,
+    isGitSelection,
+    repository: gitRepository,
+  });
+  const gitRepositoryScopeSegment =
+    isGitSelection && gitRepository !== null ? `:${gitRepository.repositoryPath}` : "";
   const collapseScopeKey = panelThreadRef
-    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${reviewSectionId}`
+    ? `${panelThreadRef.environmentId}:${panelThreadRef.threadId}:${baseReviewSectionId}${gitRepositoryScopeSegment}`
     : null;
   const codeViewMountKey = collapseScopeKey ?? reviewSectionId;
   const selectedCheckpointRange =
@@ -525,6 +610,16 @@ export default function DiffPanel({
           ? "commit"
           : "branch-range"),
   );
+  const remoteSubRepoByName = new Map(
+    !threadFolderIsRepo
+      ? (gitStatusQuery.data?.subRepos ?? []).map((sub) => [
+          sub.path.trim().replace(/^\/+|\/+$/g, ""),
+          sub,
+        ])
+      : [],
+  );
+  const selectedRemoteSubRepoSummary =
+    isRemoteSubRepo && gitRepository ? remoteSubRepoByName.get(gitRepository.name) : undefined;
   const comparisonHeadRef =
     selectedGitSource?.headRef ??
     (gitRepository === null ? gitStatusQuery.data?.refName : null) ??
@@ -553,11 +648,16 @@ export default function DiffPanel({
       : selectedTurn?.runId === latestTurn?.runId
         ? gt("Latest turn")
         : selectedTurnLabel;
-  const reviewSectionTitle = toolCallSelection
+  const baseReviewSectionTitle = toolCallSelection
     ? gt("Tool call")
     : selectedTurn
       ? selectedTurnLabel
       : selectedGitScopeLabel;
+  const reviewSectionTitle = resolveDiffReviewSectionTitle({
+    baseTitle: baseReviewSectionTitle,
+    isGitSelection,
+    repository: gitRepository,
+  });
   const headerCommitSha = selectedRunId === null ? selectedCommitSha : null;
   // The project's remote is the thread folder's; another repository's commits are not on it.
   const commitLinkIdentity = gitRepository === null ? activeProject?.repositoryIdentity : null;
@@ -572,8 +672,39 @@ export default function DiffPanel({
     event.preventDefault();
     void openLink(url, { event });
   };
+  const refreshVcsStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
+  const refreshStatusQuery = gitStatusQuery.refresh;
   const refreshPreviewQuery = branchDiffPreview.refresh;
-  const refreshDiffFromUserAction = refreshPreviewQuery;
+  const refreshDiffFromUserAction = () => {
+    const shouldRefreshStatusQuery = gitStatusQuery.error !== null || isRemoteSubRepo;
+    if (isGitSelection && activeThread && gitCwd) {
+      const refreshes = [
+        refreshVcsStatus({
+          environmentId: activeThread.environmentId,
+          input: { cwd: gitCwd, localOnly: true },
+        }),
+        ...(activeCwd !== undefined && activeCwd !== gitCwd && shouldRefreshStatusQuery
+          ? [
+              refreshVcsStatus({
+                environmentId: activeThread.environmentId,
+                input: { cwd: activeCwd, localOnly: true },
+              }),
+            ]
+          : []),
+      ];
+      void Promise.allSettled(refreshes).finally(() => {
+        if (shouldRefreshStatusQuery) {
+          refreshStatusQuery();
+        }
+        refreshPreviewQuery();
+      });
+      return;
+    }
+    if (shouldRefreshStatusQuery) {
+      refreshStatusQuery();
+    }
+    refreshPreviewQuery();
+  };
 
   const threadFolderName = activeProject?.title ?? gt("Project folder");
   const preview = branchDiffPreview.data;
@@ -749,14 +880,15 @@ export default function DiffPanel({
     preview: renderablePatch,
   });
   const refreshBranchDiffPreview = refreshPreviewQuery;
-  const diffRefreshKey = `diff:${activeThreadRefreshKey ?? ""}`;
+  const diffRefreshKey = `diff:${activeThreadRefreshKey ?? ""}:${gitCwd ?? ""}`;
 
   // The panel stays mounted while hidden, and edits made outside zxcz Code bump no mutation id, so
   // showing it revalidates the diff; that also stands in for focus events missed while hidden.
   // A git diff is too costly to repeat on a timer nobody asked for. A diff read within the floor,
   // such as a mutation's refetch while hidden, already counts as that revalidation.
   useLiveRefresh(
-    branchDiffPreview.data !== null && !branchDiffPreview.isPending
+    (branchDiffPreview.data !== null || branchDiffPreview.error !== null) &&
+      !branchDiffPreview.isPending
       ? () => {
           // A read that began after this render, as a thread switch's, is that revalidation.
           if (branchDiffPreviewIsPending()) return;
@@ -893,6 +1025,8 @@ export default function DiffPanel({
     };
   };
   const openDiffFile = (filePath: string) => {
+    // Remote sub-repository paths live on the remote runner; never launch a local editor on the placeholder dir.
+    if (isGitSelection && isRemoteSubRepo) return;
     const repositoryFile = repositoryFileTarget(filePath);
     openDiffFilePrimaryAction({
       // The file viewer reads below the thread's folder; a repository outside it opens in the editor.
@@ -1012,8 +1146,9 @@ export default function DiffPanel({
   };
 
   // Two pickers leave no room for these in a phone-width panel, where a split view cannot fit anyway.
-  const narrowHeaderHidden =
-    repositorySections.length > 0 ? "@max-[30rem]/diff-header:hidden" : undefined;
+  const hasSecondaryPicker =
+    repositorySections.length > 0 || (isGitSelection && gitRepositories.length > 0);
+  const narrowHeaderHidden = hasSecondaryPicker ? "@max-[30rem]/diff-header:hidden" : undefined;
   const headerRow = (
     <>
       <div className="@container/diff-refs flex min-w-0 flex-1 items-center gap-3 [-webkit-app-region:no-drag]">
@@ -1023,7 +1158,7 @@ export default function DiffPanel({
             className={cn(
               "max-w-full",
               headerCommitSha !== null && "min-w-0 shrink",
-              repositorySections.length > 0 && "min-w-14 shrink",
+              hasSecondaryPicker && "min-w-14 shrink",
             )}
             aria-label={gt("Diff scope: {scope}", { scope: selectedScopeLabel })}
             data-workspace-focus-default
@@ -1228,12 +1363,17 @@ export default function DiffPanel({
           <DropdownMenu>
             <DropdownMenuTrigger
               render={<Button size="xs" variant="ghost-muted" />}
-              className="min-w-14 max-w-48 shrink"
+              className="min-w-14 max-w-56 shrink"
               aria-label={gt("Repository: {name}", {
                 name: gitRepository?.name ?? threadFolderName,
               })}
             >
-              <span className="truncate">{gitRepository?.name ?? threadFolderName}</span>
+              <span className="min-w-0 truncate">{gitRepository?.name ?? threadFolderName}</span>
+              {isRemoteSubRepo && selectedRemoteSubRepoSummary?.branch ? (
+                <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground">
+                  {selectedRemoteSubRepoSummary.branch}
+                </span>
+              ) : null}
               <ChevronDownIcon className="size-3.5 shrink-0 opacity-70" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="max-h-80 max-w-72">
@@ -1246,15 +1386,27 @@ export default function DiffPanel({
                     <span className="min-w-0 truncate">{threadFolderName}</span>
                   </DropdownMenuRadioItem>
                 ) : null}
-                {gitRepositories.map((repository) => (
-                  <DropdownMenuRadioItem
-                    key={repository.repositoryPath}
-                    value={repository.repositoryPath}
-                    closeOnClick
-                  >
-                    <span className="min-w-0 truncate">{repository.name}</span>
-                  </DropdownMenuRadioItem>
-                ))}
+                {gitRepositories.map((repository) => {
+                  const subRepoBranch = repository.remoteSubRepo
+                    ? remoteSubRepoByName.get(repository.name)?.branch
+                    : null;
+                  return (
+                    <DropdownMenuRadioItem
+                      key={repository.repositoryPath}
+                      value={repository.repositoryPath}
+                      closeOnClick
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="min-w-0 truncate">{repository.name}</span>
+                        {subRepoBranch ? (
+                          <span className="ml-auto shrink-0 font-mono text-2xs text-muted-foreground">
+                            {subRepoBranch}
+                          </span>
+                        ) : null}
+                      </span>
+                    </DropdownMenuRadioItem>
+                  );
+                })}
               </DropdownMenuRadioGroup>
               {remoteSubReposTruncated ? (
                 <DropdownMenuItem disabled>
@@ -1749,6 +1901,7 @@ export default function DiffPanel({
                     else if (action?.type === "toggle") toggleDiffFileCollapsed(action.fileKey);
                   }}
                   onContextMenuCapture={(event) => {
+                    if (isGitSelection && isRemoteSubRepo) return;
                     const composedPath = event.nativeEvent.composedPath?.() ?? [];
                     const title = composedPath.find(
                       (node): node is HTMLElement =>
