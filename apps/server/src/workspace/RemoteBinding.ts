@@ -1304,6 +1304,13 @@ export class RemoteRoutes {
       );
       throw new Error(needsReconcile ? UNSETTLED_LOCK_ERROR : "Remote workspace busy");
     }
+    const inheritedBorrowedFromParent = writerOwnedByPriorSameThread
+      ? priorPending?.borrowedFromParent
+      : undefined;
+    const inheritedParentEntry =
+      inheritedBorrowedFromParent !== undefined
+        ? this.routes.get(inheritedBorrowedFromParent.parentThreadId)
+        : undefined;
     if (priorPending !== undefined) {
       this.detachStateListener(priorPending);
       const pendingState = priorPending.proxy?.exportPendingState?.();
@@ -1316,10 +1323,19 @@ export class RemoteRoutes {
     const borrowedFromParent =
       canHandoffFromParent && handoffParent !== undefined && parentThreadId !== undefined
         ? { parentThreadId, parentLease: handoffParent.lease, handedOffAtMs: performance.now() }
-        : undefined;
+        : inheritedBorrowedFromParent;
     if (binding.access === "write") {
       if (handoffParent !== undefined && borrowedFromParent !== undefined) {
         handoffParent.handedOffTo = { childThreadId: thread, childLease: lease };
+      } else if (
+        priorPending !== undefined &&
+        inheritedBorrowedFromParent !== undefined &&
+        inheritedParentEntry !== undefined &&
+        !inheritedParentEntry.released &&
+        inheritedParentEntry.lease === inheritedBorrowedFromParent.parentLease &&
+        inheritedParentEntry.handedOffTo?.childLease === priorPending.lease
+      ) {
+        inheritedParentEntry.handedOffTo = { childThreadId: thread, childLease: lease };
       }
       this.writers.set(target, { lease, threadId: thread });
       if (this.diag.enabled) {

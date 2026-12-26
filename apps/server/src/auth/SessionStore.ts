@@ -1234,6 +1234,20 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const proofKeyThumbprint =
+      claims.jkt ??
+      (claims.aud !== "media"
+        ? Option.getOrUndefined(
+            yield* authSessions
+              .getProofKeyThumbprint({ sessionId: claims.sid })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new WebSocketTokenVerificationError({ sessionId: claims.sid, cause }),
+                ),
+              ),
+          )
+        : undefined);
+
     return {
       sessionId: row.value.sessionId,
       token,
@@ -1243,7 +1257,7 @@ const make = Effect.gen(function* () {
       subject: row.value.subject,
       scopes: row.value.scopes,
       ...(claims.aud ? { audience: claims.aud } : {}),
-      ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+      ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
     } satisfies VerifiedWebSocketTicket;
   });
 

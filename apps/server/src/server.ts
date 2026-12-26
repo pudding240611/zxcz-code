@@ -1023,21 +1023,20 @@ const layerCommandReadiness = HttpRouter.middleware(
           { headers: { "Cache-Control": "no-store" } },
         );
       }
-      if (
-        probation !== undefined &&
-        (request.method === "GET" ||
-          request.method === "HEAD" ||
-          route === "/api/auth/session" ||
-          route === "/api/auth/browser-session" ||
-          route === "/api/auth/websocket-ticket")
-      ) {
+      const isMutatingWebhookRoute =
+        route === "/api/hooks" || route?.startsWith("/api/hooks/") === true;
+      const isReadOnlyMethod =
+        (request.method === "GET" || request.method === "HEAD") && !isMutatingWebhookRoute;
+      const isProbationAuthRoute =
+        route === "/api/auth/session" ||
+        route === "/api/auth/browser-session" ||
+        route === "/api/auth/websocket-ticket" ||
+        route?.startsWith("/api/auth/websocket-ticket/") === true;
+      if (probation !== undefined && (isReadOnlyMethod || isProbationAuthRoute)) {
         return yield* httpEffect;
       }
       const handle =
-        request.method === "GET" ||
-        request.method === "HEAD" ||
-        route === "/mcp" ||
-        route?.startsWith("/mcp/")
+        isReadOnlyMethod || route === "/mcp" || route?.startsWith("/mcp/")
           ? httpEffect
           : withUpdateAdmission(httpEffect);
       return yield* startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(handle));

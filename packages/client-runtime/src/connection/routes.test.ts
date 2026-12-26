@@ -472,4 +472,23 @@ describe("learned routes", () => {
     expect(moved).not.toBeNull();
     expect(profileOf(moved![0]!)).toMatchObject({ httpBaseUrl: "https://desk.local:3773/" });
   });
+
+  it("does not trust server-claimed tailnet kind on non-tailnet hosts for plain HTTP downgrade", () => {
+    const entry = entryWithRoutes(relayOnly, [PUBLIC, RELAY]);
+    const routes = mergeLearnedRoutes({
+      entry,
+      activeRoute: PUBLIC,
+      reported: [
+        { kind: "tailnet", httpBaseUrl: "http://192.168.1.99:3773/" },
+        { kind: "tailnet", httpBaseUrl: "http://evil.example.com:3773/" },
+        { kind: "tailnet", httpBaseUrl: "http://100.73.34.20:3773/" },
+      ],
+      allowInsecure: true,
+    });
+    expect(ids(routes)).toEqual([
+      `learned:${ENVIRONMENT_ID}:http://100.73.34.20:3773@public`,
+      "public",
+      "relay",
+    ]);
+  });
 });
