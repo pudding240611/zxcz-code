@@ -25,6 +25,7 @@ import ReanimatedSwipeable, {
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
@@ -44,6 +45,9 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { beginQueuedRunEdit, useQueuedRunEdit } from "../../state/queued-run-edit";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { connectionTone } from "../connection/connectionTone";
+import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import {
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
@@ -137,6 +141,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
+  const environmentRuntime = useRemoteEnvironmentRuntime(target.environmentId);
+  const connectionState = environmentRuntime?.connectionState ?? "connected";
+  const disconnected = connectionState !== "connected";
+  const retryEnvironment = useRetryEnvironment();
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -147,7 +155,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     m,
   );
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, "promote queued message");
-  const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, "remove queued message");
+  const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, {
+    label: "remove queued message",
+    reportFailure: false,
+  });
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue, "resume queue");
   const resumeHeldQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
@@ -224,10 +235,12 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             : null;
     busyRef.current = false;
     setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       Dialog.alert(
-        m(msg("Could not send queued message")),
+        action === "remove"
+          ? m(msg("Could not remove queued message"))
+          : m(msg("Could not send queued message")),
         errorDisplayMessage(error, m) ?? m(msg("Try again.")),
       );
     }
@@ -242,6 +255,37 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
+      {disconnected && queuedRuns.length > 0 ? (
+        <View className="mt-3 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-subtle px-3.5 py-2.5">
+          <View className="min-w-0 flex-1 flex-row items-center gap-2.5">
+            {connectionState === "connecting" || connectionState === "reconnecting" ? (
+              <AppActivityIndicator size="small" colorClassName="accent-icon-muted" />
+            ) : (
+              <SymbolView
+                name={connectionState === "offline" ? "wifi.slash" : "bolt.horizontal.circle"}
+                size={16}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            )}
+            <Text className="min-w-0 flex-1 text-sm text-foreground-muted" numberOfLines={2}>
+              {connectionTone(
+                connectionState,
+                environmentRuntime?.connectionAwaitingApproval === true,
+                m,
+              )?.label ?? gt("Reconnecting…")}
+            </Text>
+          </View>
+          {connectionState !== "offline" && connectionState !== "unsupported" ? (
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Retry now")}
+              onPress={() => void retryEnvironment(target.environmentId)}
+            />
+          ) : null}
+        </View>
+      ) : null}
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
           <Text className="text-sm text-foreground-muted">
@@ -249,7 +293,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           </Text>
           <Button
             label={gt("Resume queue")}
-            disabled={resuming || busyRunId !== null}
+            disabled={disconnected || resuming || busyRunId !== null}
             onPress={async () => {
               if (busyRef.current) return;
               busyRef.current = true;
@@ -283,6 +327,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
+          disconnected,
           // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
           canPromoteToSteer:
             (workflow?.canPromoteToSteer ?? false) &&
@@ -395,11 +440,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"
                   >
                     <View className="min-h-9 flex-row items-center gap-1.5 rounded-full bg-primary px-4">
-                      <SymbolView
-                        name="arrow.up"
-                        size={13}
-                        tintColorClassName="accent-primary-foreground"
-                      />
+                      {busyRunId === run.id ? (
+                        <AppActivityIndicator
+                          size="small"
+                          colorClassName="accent-primary-foreground"
+                        />
+                      ) : (
+                        <SymbolView
+                          name="arrow.up"
+                          size={13}
+                          tintColorClassName="accent-primary-foreground"
+                        />
+                      )}
                       <Text className="font-t3-medium text-sm text-primary-foreground">
                         <T>Send now</T>
                       </Text>

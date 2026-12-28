@@ -22,6 +22,8 @@ export function resolveThreadQueueRowControls(input: {
   readonly busy: boolean;
   readonly canPromoteToSteer: boolean;
   readonly canSendNow: boolean;
+  /** Server mutations cannot run while the owning environment is disconnected. */
+  readonly disconnected?: boolean;
   /** Something else holds the composer, such as an open question. */
   readonly editBlocked?: boolean;
   readonly isEditing?: boolean;
@@ -29,15 +31,15 @@ export function resolveThreadQueueRowControls(input: {
   readonly isGuestMessage?: boolean;
   readonly text: string;
 }): ThreadQueueRowControls {
-  const mutationEnabled = !input.busy;
+  const mutationEnabled = !input.busy && input.disconnected !== true;
   const isEditing = input.isEditing === true;
 
   return {
-    canDismiss: !input.busy,
+    canDismiss: mutationEnabled,
     // Re-opening the row already in the composer would reload it and throw
     // away whatever has been typed since.
     canEdit:
-      mutationEnabled && !isEditing && input.isGuestMessage !== true && input.editBlocked !== true,
+      !input.busy && !isEditing && input.isGuestMessage !== true && input.editBlocked !== true,
     canSend: mutationEnabled && (input.canPromoteToSteer || input.canSendNow) && !isEditing,
     dismissAccessibilityLabel: REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
     // Editing and sending keep the original text so quoted citations stay linked.

@@ -34,6 +34,8 @@ export type FloatingWorkingStatus =
   | {
       readonly kind: "connection";
       readonly label: string;
+      readonly reconnecting?: boolean;
+      readonly action?: FloatingStatusAction | null;
       readonly onPress: () => void;
     };
 
@@ -91,8 +93,22 @@ export function connectionFloatingStatus(
       );
     case "available":
       return unavailable(resolve(msg("{environmentLabel} is not connected", { environmentLabel })));
-    case "connecting":
     case "reconnecting":
+      return input.connectionError === null
+        ? null
+        : {
+            kind: "connection",
+            reconnecting: true,
+            label: resolve(msg("Reconnecting…")),
+            action: {
+              label: resolve(msg("Retry now")),
+              accessibilityLabel: resolve(msg("Reconnect environment")),
+              disabled: false,
+              onPress: input.onReconnect,
+            },
+            onPress: input.onReconnect,
+          };
+    case "connecting":
     case "connected":
       return null;
   }

@@ -1076,7 +1076,7 @@ function ThreadRouteContent(
           routeEnvironmentRuntime?.connectionAwaitingApproval === true,
           m,
         )}
-        connectionError={routeConnectionError}
+        connectionError={connectionRetrying ? retryConnectionError : routeConnectionError}
         environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
         feedbackSubmissions={composer.feedbackSubmissions}
         onDismissFeedback={composer.dismissFeedback}

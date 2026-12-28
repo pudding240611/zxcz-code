@@ -103,4 +103,18 @@ describe("threadQueueControlPresentation", () => {
     expect(guest.canEdit).toBe(false);
     expect(guest.canDismiss).toBe(true);
   });
+
+  it("disables server mutations while disconnected but still allows local editing", () => {
+    const controls = resolveThreadQueueRowControls({
+      busy: false,
+      disconnected: true,
+      canPromoteToSteer: true,
+      canSendNow: true,
+      text: "Queued while offline",
+    });
+
+    expect(controls.canSend).toBe(false);
+    expect(controls.canDismiss).toBe(false);
+    expect(controls.canEdit).toBe(true);
+  });
 });
