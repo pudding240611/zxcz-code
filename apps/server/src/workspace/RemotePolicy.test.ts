@@ -3164,6 +3164,45 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   const utcRunnerPolicy = workspacePolicy({ ...binding, runnerId: "UTC" });
   expect(utcRunnerPolicy.redactMetadata('{"runner": "UTC"}')).toBe('{"runner": "⟦redacted⟧"}');
 
+  // 500 distinct synthetic usernames across 500 fields redact in O(N) time via single-pass token lookup.
+  const manyUsersObj: Record<string, string> = {};
+  for (let idx = 1; idx <= 500; idx += 1) {
+    const uname = `synth-user-${String(idx).padStart(4, "0")}`;
+    manyUsersObj[`p${idx}`] = `/Users/${uname}/a`;
+    manyUsersObj[`u${idx}`] = uname;
+  }
+  const manyUsersJson = JSON.stringify(manyUsersObj);
+  const redactedManyUsers = numericRunnerPolicy.redactMetadata(manyUsersJson) as string;
+  expect(redactedManyUsers).not.toContain("synth-user-0001");
+  expect(redactedManyUsers).not.toContain("synth-user-0250");
+  expect(redactedManyUsers).not.toContain("synth-user-0500");
+
+  // Reversible read_files JSON containing "token" or "env" keys stays 100% byte-reversible.
+  const revCredSourceJson = '{"token":"fixture","env":"TZ=:/etc/localtime"}';
+  const maskedRevCredJson = numericRunnerPolicy.redact(revCredSourceJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedRevCredJson).toContain('"token":"fixture"');
+  expect(maskedRevCredJson).not.toContain("/etc/localtime");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "revcred.json",
+          edits: [{ old_text: maskedRevCredJson, new_text: maskedRevCredJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "revcred.json",
+        edits: [{ old_text: revCredSourceJson, new_text: revCredSourceJson }],
+      },
+    ],
+  });
+
   const codeSnippet = [
     'const listen = "127.0.0.1:5173";',
     'const bindAll = "0.0.0.0";',
@@ -3269,7 +3308,8 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
         result: { content: [{ type: "text", text: "ok" }] },
       });
     }
-    // Structured failure with object error and no top-level isError must still upgrade to strict redaction.
+    // Structured failure with object error and no top-level isError must still upgrade to strict redaction,
+    // scrubbing serialized JSON credentials and inline Cookie headers in content[].text.
     return Response.json({
       jsonrpc: "2.0",
       id: req.id,
@@ -3284,6 +3324,14 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
             type: "text",
             text: "Static hostname: fixture-box\nMachine ID: 4c6e3b1f2a904f7da81c923e01f2b3c4",
           },
+          {
+            type: "text",
+            text: '{"error":"failed","authorization":"Bearer strict_auth_sec1","cookie":"sid=strict_cookie_sec2","set-cookie":["sc1=sec3",null,"sc2=sec4"],"nested":{"password":"pw_sec5","token":"tok_sec6"},"env":{"CUSTOM_KEY":"env_sec7","NODE_ENV":"production"}}',
+          },
+          {
+            type: "text",
+            text: 'Failed payload: {"authorization":"Bearer pre_sec8","cookie":["c_sec9",null,"c_sec10"]}\nCookie: k="line_sec11"',
+          },
         ],
       },
     });
@@ -3296,6 +3344,20 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     })) as { content: Array<{ text: string }> };
     expect(res.content[0]!.text).not.toContain("fixture-box");
     expect(res.content[0]!.text).not.toContain("4c6e3b1f2a904f7da81c923e01f2b3c4");
+    const jsonErrText = res.content[1]!.text;
+    expect(jsonErrText).not.toContain("strict_auth_sec1");
+    expect(jsonErrText).not.toContain("strict_cookie_sec2");
+    expect(jsonErrText).not.toContain("sc1=sec3");
+    expect(jsonErrText).not.toContain("sc2=sec4");
+    expect(jsonErrText).not.toContain("pw_sec5");
+    expect(jsonErrText).not.toContain("tok_sec6");
+    expect(jsonErrText).not.toContain("env_sec7");
+    expect(jsonErrText).toContain('"NODE_ENV":"production"');
+    const mixedErrText = res.content[2]!.text;
+    expect(mixedErrText).not.toContain("pre_sec8");
+    expect(mixedErrText).not.toContain("c_sec9");
+    expect(mixedErrText).not.toContain("c_sec10");
+    expect(mixedErrText).not.toContain("line_sec11");
   } finally {
     proxy.close();
   }

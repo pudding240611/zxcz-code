@@ -4244,6 +4244,56 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(adversarialNestedErr.detail).not.toContain("deepsecret=[abc]");
 
+        // Arrays with null/number/boolean/nested objects, quoted Cookie/Set-Cookie lines,
+        // and inputs with zero `]` characters must scrub completely in O(N) time.
+        const nullAndCookieTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      '{"cookie":["nullpre=sec1", null, 0, true, {}, {"v":"objsec2"}, "nullpost=sec3"]}\n' +
+                      '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
+                      'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
+                      'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
+                      'fatal: Cookie: a="secA"; b="secB" rejected',
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const nullAndCookieErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: nullAndCookieTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(nullAndCookieErr.detail).not.toContain("nullpre=sec1");
+        expect(nullAndCookieErr.detail).not.toContain("objsec2");
+        expect(nullAndCookieErr.detail).not.toContain("nullpost=sec3");
+        expect(nullAndCookieErr.detail).toContain("null");
+        expect(nullAndCookieErr.detail).not.toContain("escnullpre=sec4");
+        expect(nullAndCookieErr.detail).not.toContain("escnullpost=sec5");
+        expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("secA");
+        expect(nullAndCookieErr.detail).not.toContain("secB");
+        expect(nullAndCookieErr.detail).toContain("rejected");
+
+        const zeroClosingBracketPayload = '{"cookie":['.repeat(4_000);
+        const zeroBracketTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${zeroClosingBracketPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const zeroBracketErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: zeroBracketTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(zeroBracketErr.detail).toContain("fatal:");
+
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
             id?: number;
