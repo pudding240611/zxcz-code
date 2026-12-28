@@ -187,7 +187,7 @@ export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProo
       });
       yield* Effect.tryPromise({
         try: () => SecureStore.deleteItemAsync(LEGACY_DPOP_PROOF_KEY_STORAGE_KEY),
-        catch: cloudDpopError(m(msg("Could not remove the legacy DPoP proof key."))),
+        catch: cloudDpopError("Could not remove the legacy DPoP proof key."),
       }).pipe(Effect.ignore);
       return verified;
     }

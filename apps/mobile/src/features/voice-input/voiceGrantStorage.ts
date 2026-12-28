@@ -16,6 +16,14 @@ const Grant = Schema.Struct({
 export type VoiceGrant = typeof Grant.Type;
 const decodeGrant = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.NullOr(Grant)));
 
+async function deleteLegacyVoiceGrant() {
+  try {
+    await SecureStore.deleteItemAsync(legacyKey, deviceOnly);
+  } catch {
+    // Best-effort cleanup after writing or clearing the current key.
+  }
+}
+
 export async function readVoiceGrant() {
   await whenProtectedDataAvailable();
   try {
@@ -29,7 +37,7 @@ export async function readVoiceGrant() {
     const legacyGrant = decodeGrant(legacyRaw);
     if (!legacyGrant || markerFile().textSync() !== legacyGrant.id) return null;
     await SecureStore.setItemAsync(key, legacyRaw, deviceOnly);
-    await SecureStore.deleteItemAsync(legacyKey, deviceOnly).catch(() => {});
+    await deleteLegacyVoiceGrant();
     return legacyGrant;
   } catch {
     return null;
@@ -41,13 +49,13 @@ export function writeVoiceGrant(grant: VoiceGrant | null) {
     markerFile().writeSync(grant?.id ?? "");
   } catch (cause) {
     SecureStore.setItem(key, "null", deviceOnly);
-    void SecureStore.deleteItemAsync(legacyKey, deviceOnly).catch(() => {});
+    void deleteLegacyVoiceGrant();
     if (grant) throw cause;
     return;
   }
   try {
     SecureStore.setItem(key, JSON.stringify(grant), deviceOnly);
-    void SecureStore.deleteItemAsync(legacyKey, deviceOnly).catch(() => {});
+    void deleteLegacyVoiceGrant();
   } catch (cause) {
     if (grant) throw cause;
   }
