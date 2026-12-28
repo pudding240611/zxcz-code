@@ -411,9 +411,9 @@ struct GitActionsMenu: View {
 }
 
 private final class VcsCoreStreamTransport: ManagedStreamTransport, @unchecked Sendable {
-    private let core: T3ClientCore
+    private let core: ZxczClientCore
 
-    init(core: T3ClientCore) { self.core = core }
+    init(core: ZxczClientCore) { self.core = core }
 
     func reserveStreamId() throws -> UInt64 { try core.reserveStreamId() }
 

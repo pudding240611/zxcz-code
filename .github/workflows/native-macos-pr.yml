@@ -140,7 +140,7 @@ jobs:
           test -x "$binary"
           lipo "$binary" -verify_arch arm64
           libraries=$(otool -L "$binary")
-          if grep -Fq libt3_client_core <<< "$libraries"; then
+          if grep -Fq libzxcz_client_core <<< "$libraries"; then
             echo 'Expected the Rust core to be linked statically.' >&2
             exit 1
           fi
@@ -149,10 +149,10 @@ jobs:
         working-directory: clients/macos/apple
         run: |
           s=Sources/ZxczMac
-          swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+          swiftc -swift-version 5 -I Generated/FFI -L Generated/Lib -lzxcz_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -liconv -lz \
-            "$s/Generated/t3_client_core.swift" "$s/App/ClientStore.swift" \
+            "$s/Generated/zxcz_client_core.swift" "$s/App/ClientStore.swift" \
             "$s/App/ClientStore+WorkbenchActions.swift" "$s/App/MenuNavigationState.swift" \
             "$s/App/RemoteStopPresentation.swift" \
             "$s/App/RpcErrorFormatter.swift" "$s/App/SidebarGrouping.swift" \
@@ -173,10 +173,10 @@ jobs:
         working-directory: clients/macos/apple
         run: |
           s=Sources/ZxczMac
-          swiftc -O -g -swift-version 5 -I Generated/FFI -L Generated/Lib -lt3_client_core \
+          swiftc -O -g -swift-version 5 -I Generated/FFI -L Generated/Lib -lzxcz_client_core \
             -framework Security -framework SystemConfiguration -framework CoreFoundation \
             -framework AppKit -framework QuartzCore -framework SwiftUI -liconv -lz \
-            "$s/Generated/t3_client_core.swift" \
+            "$s/Generated/zxcz_client_core.swift" \
             "$s/App/ThreadRowDeltaStore.swift" \
             "$s/App/ThreadRowDeltaStore+FFI.swift" \
             "$s/Theme/AppTheme.swift" \

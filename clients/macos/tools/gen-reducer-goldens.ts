@@ -23,7 +23,7 @@ const { restoreSnapshotBodies } = await import(
 
 const OUT_PATH = NodePath.resolve(
   import.meta.dirname,
-  "../crates/t3-sync/tests/fixtures/reducer-goldens.json",
+  "../crates/zxcz-sync/tests/fixtures/reducer-goldens.json",
 );
 
 const dt = (iso: string) => DateTime.makeUnsafe(iso);

@@ -25,4 +25,4 @@ cargo test --workspace --locked
 (cd ../../packages/client-runtime && node ../../clients/macos/tools/gen-reducer-goldens.ts --check)
 ```
 
-The opt-in live test pairs a client, reads a seeded transcript and provider catalog, and reconnects from its cache; it does not send a message. Use a disposable server with a project, a nonempty transcript, and a one-time pairing token. Set `T3_LIVE_TEST_URL` and `T3_LIVE_PAIRING_TOKEN`, then run `cargo test --locked -p t3-client-core --test live_e2e -- --ignored`. The test creates its own temporary cache.
+The opt-in live test pairs a client, reads a seeded transcript and provider catalog, and reconnects from its cache; it does not send a message. Use a disposable server with a project, a nonempty transcript, and a one-time pairing token. Set `T3_LIVE_TEST_URL` and `T3_LIVE_PAIRING_TOKEN`, then run `cargo test --locked -p zxcz-client-core --test live_e2e -- --ignored`. The test creates its own temporary cache.

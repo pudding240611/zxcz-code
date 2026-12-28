@@ -95,7 +95,7 @@ private func makeRow(
 }
 
 private enum FixtureMarkdown {
-    nonisolated static func render(core: T3ClientCore, itemId: String, text: String) -> [FfiRenderedBlock] {
+    nonisolated static func render(core: ZxczClientCore, itemId: String, text: String) -> [FfiRenderedBlock] {
         if text.hasPrefix("```stream:") {
             return [.codeBlock(language: "swift", code: String(text.dropFirst(10)))]
         }
@@ -109,7 +109,7 @@ private enum FixtureMarkdown {
         return core.renderMarkdown(itemId: itemId, markdown: text)
     }
 
-    nonisolated static func makeRenderer(core: T3ClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
+    nonisolated static func makeRenderer(core: ZxczClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
         { [core] id, text in render(core: core, itemId: id, text: text) }
     }
 
@@ -1938,7 +1938,7 @@ MainActor.assumeIsolated {
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("transcript-table-check-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
-    let core = try! T3ClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
+    let core = try! ZxczClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
 
     let strictBenchmark = ProcessInfo.processInfo.environment["STRICT_BENCHMARK"] == "1"
     let baseStyle = TranscriptRenderStyle(

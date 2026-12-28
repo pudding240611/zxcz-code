@@ -114,7 +114,7 @@ jobs:
           test -x "$binary"
           lipo "$binary" -verify_arch arm64
           libraries=$(otool -L "$binary")
-          if grep -Fq libt3_client_core <<< "$libraries"; then
+          if grep -Fq libzxcz_client_core <<< "$libraries"; then
             echo 'Expected the Rust core to be linked statically.' >&2
             exit 1
           fi

@@ -12,7 +12,7 @@ private struct TranscriptMarkdownRendererBox: Sendable {
 
 private enum TranscriptCoreMarkdownBridge {
     nonisolated static func make(
-        core: T3ClientCore?,
+        core: ZxczClientCore?,
         custom: TranscriptMarkdownRendererBox?
     ) -> TranscriptMarkdownRendererBox {
         if let custom { return custom }
@@ -31,7 +31,7 @@ private enum TranscriptCoreMarkdownBridge {
 struct TranscriptTableView: View, Equatable {
     private let rowStore: ThreadRowStore<FfiTranscriptRow>?
     private let staticRows: [FfiTranscriptRow]?
-    private let core: T3ClientCore?
+    private let core: ZxczClientCore?
     private let customRenderMarkdown: TranscriptMarkdownRendererBox?
     private let highlightedRowId: ExactItemID?
     private let isSecondary: Bool
@@ -58,7 +58,7 @@ struct TranscriptTableView: View, Equatable {
 
     init(
         rowStore: ThreadRowStore<FfiTranscriptRow>,
-        core: T3ClientCore,
+        core: ZxczClientCore,
         highlightedRowId: ExactItemID? = nil,
         isSecondary: Bool = false,
         isThreadRunLive: Bool = false,

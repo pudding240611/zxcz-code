@@ -4,7 +4,7 @@ const { decide, readWorkspace } = require("./ci-changes.cjs");
 const packages = readWorkspace();
 for (const path of [
   "clients/macos/apple/Sources/ZxczMac/App.swift",
-  "clients/macos/crates/t3-wire/src/lib.rs",
+  "clients/macos/crates/zxcz-wire/src/lib.rs",
   "clients/macos/Cargo.lock",
   ".github/workflows/native-macos-pr.yml",
 ]) {

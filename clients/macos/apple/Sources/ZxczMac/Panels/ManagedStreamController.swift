@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Abstraction over `T3ClientCore`'s synchronous stream reservation + async open/close lifecycle.
+/// Abstraction over `ZxczClientCore`'s synchronous stream reservation + async open/close lifecycle.
 protocol ManagedStreamTransport: Sendable {
     func reserveStreamId() throws -> UInt64
     func openStreamWithId(

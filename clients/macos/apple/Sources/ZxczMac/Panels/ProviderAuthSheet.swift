@@ -705,7 +705,7 @@ struct ProviderAuthSheet: View {
     }
 
     private func runTypedProviderAction(
-        _ work: @escaping @Sendable (T3ClientCore, String) throws -> String,
+        _ work: @escaping @Sendable (ZxczClientCore, String) throws -> String,
         onSuccess: @escaping ([String: Any]) -> Void
     ) {
         let targetEnv = store.activeProfile?.environmentId
