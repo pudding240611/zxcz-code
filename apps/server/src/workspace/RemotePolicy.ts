@@ -2077,12 +2077,12 @@ const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const RESTRICTED_ASI_KEYWORDS = new Set(["return", "throw", "break", "continue", "yield"]);
 const BINARY_CONTINUATION_KEYWORDS = new Set(["in", "instanceof", "as", "satisfies"]);
 const UNIFIED_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: |$)/;
-const GIT_DIFF_AB_HEADER_RE =
-  /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+) (?:"b\/(?:[^"\\]|\\.)+"|b\/.+)$/;
 const GIT_DIFF_NEXT_HEADER_RE =
   /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |Binary files |GIT binary patch|@@ -\d)/;
 const GIT_DIFF_PREAMBLE_LINE_RE =
   /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |\+\+\+ |Binary files |GIT binary patch)/;
+const JS_STMT_DECL_PREFIX_RE =
+  /^(?:const|let|var|function|async|class|export|import|if|for|while|switch|return|throw|try|type|interface|enum)\b/;
 const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
 const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
@@ -2181,6 +2181,46 @@ function readLineRange(
   return { end, nextStart };
 }
 
+function scanCQuotedPathEnd(line: string, openQuoteIdx: number): number {
+  let i = openQuoteIdx + 1;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= line.length) return -1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i;
+    i += 1;
+  }
+  return -1;
+}
+
+function matchGitDiffAbHeader(line: string): boolean {
+  if (!line.startsWith("diff --git ")) return false;
+  const p = 11;
+  const n = line.length;
+  if (line.startsWith('"a/', p)) {
+    const closeA = scanCQuotedPathEnd(line, p);
+    if (closeA <= p + 3 || closeA + 2 >= n || line[closeA + 1] !== " ") return false;
+    const rhs = closeA + 2;
+    if (line.startsWith('"b/', rhs)) {
+      return scanCQuotedPathEnd(line, rhs) === n - 1 && n - 1 > rhs + 3;
+    }
+    return line.startsWith("b/", rhs) && n > rhs + 2;
+  }
+  if (line.startsWith("a/", p)) {
+    const unq = line.indexOf(" b/", p + 3);
+    if (unq !== -1 && unq + 3 < n) return true;
+    const q = line.indexOf(' "b/', p + 3);
+    if (q !== -1) {
+      const closeB = scanCQuotedPathEnd(line, q + 1);
+      return closeB === n - 1 && closeB > q + 4;
+    }
+  }
+  return false;
+}
+
 function isGitDiffHeaderLine(
   text: string,
   pos: number,
@@ -2188,7 +2228,7 @@ function isGitDiffHeaderLine(
   nextLineStart: number,
 ): boolean {
   if (!text.startsWith("diff --git ", pos)) return false;
-  if (GIT_DIFF_AB_HEADER_RE.test(text.slice(pos, lineEnd))) return true;
+  if (matchGitDiffAbHeader(text.slice(pos, lineEnd))) return true;
   if (nextLineStart < text.length) {
     const nextLine = readLineRange(text, nextLineStart);
     return GIT_DIFF_NEXT_HEADER_RE.test(text.slice(nextLineStart, nextLine.end));
@@ -2199,7 +2239,7 @@ function isGitDiffHeaderLine(
 function startsAsUnifiedDiff(text: string): boolean {
   if (text.length === 0) return false;
   let pos = 0;
-  for (let lineNum = 0; lineNum < 16 && pos < text.length; lineNum += 1) {
+  while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
     const line = text.slice(pos, lineEnd);
     if (
@@ -2539,6 +2579,9 @@ function scanLexLineSegment(
         noRegexRetryUntil = Math.max(noRegexRetryUntil, f);
       } else {
         noRegexRetryUntil = Math.max(noRegexRetryUntil, k);
+      }
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
       }
       clearPendingNonTsBrace();
       state.fnHeaderState = "none";
@@ -2896,20 +2939,6 @@ function scanLexLineSegment(
       i += 2;
       continue;
     }
-    if (ch === "*" && i + 1 < lineEnd && text[i + 1] === "/") {
-      state.sawStrayBlockCommentClose = true;
-      clearPendingNonTsBrace();
-      state.fnHeaderState = "none";
-      state.pendingAsyncStmtStart = false;
-      state.pendingExportDefault = false;
-      state.regexAllowed = true;
-      state.stmtStart = false;
-      state.prevPrevWord = "";
-      state.prevWord = "";
-      state.prevSigChar = "/";
-      i += 2;
-      continue;
-    }
     if (
       ch === "*" &&
       (state.fnHeaderState === "decl_wait_name" ||
@@ -2962,6 +2991,9 @@ function scanLexLineSegment(
       continue;
     }
     if (ch === "/" || REGEX_OPERATOR_CHARS.includes(ch)) {
+      if (ch === "/" && i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
       clearPendingNonTsBrace();
       if (state.fnHeaderState === "arrow") {
         state.fnHeaderState = "none";
@@ -3016,6 +3048,7 @@ function collectQuotedStringSpansLinear(text: string): {
   const plusState = createLexStreamState();
   const minusState = createLexStreamState();
   let pos = 0;
+  let sawIndentedContextLine = false;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
     if (startedAsUnifiedDiff && isUnifiedDiffHeaderLine(text, pos, lineEnd, nextLineStart)) {
@@ -3023,6 +3056,18 @@ function collectQuotedStringSpansLinear(text: string): {
       resetLexStreamState(minusState);
       pos = nextLineStart;
       continue;
+    }
+    if (!startedAsUnifiedDiff && pos < lineEnd) {
+      if (text[pos] === " ") {
+        sawIndentedContextLine = true;
+      } else if (plusState.inBlockComment && !minusState.inBlockComment && text[pos] === "-") {
+        return scanPlainSourceSpans(text);
+      } else if (minusState.inBlockComment && !plusState.inBlockComment && text[pos] === "+") {
+        const plusBody = text.slice(pos + 1, lineEnd).trimStart();
+        if (sawIndentedContextLine || !JS_STMT_DECL_PREFIX_RE.test(plusBody)) {
+          return scanPlainSourceSpans(text);
+        }
+      }
     }
     const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
     plusState.sawStrayBlockCommentClose = false;

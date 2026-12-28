@@ -3695,11 +3695,21 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `const gf = function <T>() {} / [1, ${numericId}][0] / 2`,
     `diff --git a/dir with space/f.ts b/dir with space/f.ts\n@@ -1,2 +1,2 @@\n   /*\n-  old\n+  new\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
     `diff --git "a/dir with \\"quote\\"/f.ts" "b/dir with \\"quote\\"/f.ts"\nindex 1234567..89abcde 100644\n--- "a/dir with \\"quote\\"/f.ts"\n+++ "b/dir with \\"quote\\"/f.ts"\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `${Array.from({ length: 18 }, (_, idx) => `old mode 100644${idx > 0 ? "" : ""}`).join("\n")}\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `diff --git a/x${" b/".repeat(20_000)}\u2028\n@@ -1,1 +1,1 @@\n+  const ids = [1, ${numericId}];`,
+    `x*/'/.test(s); const ids = [1, ${numericId}];`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
     }
+  }
+  const mulRegexPayload = `const r = 2*/${numericId}/; const ids = [1, ${numericId}];`;
+  const mulRegexExpected = `const r = 2*/⟦redacted⟧/; const ids = [1, ${numericId}];`;
+  for (const mode of ["source", "search"] as const) {
+    expect(numericPolicy.redact(mulRegexPayload, { reversible: false, mode })).toBe(
+      mulRegexExpected,
+    );
   }
   const blockCommentRedactionCases: Array<readonly [string, string]> = [
     [
@@ -3738,12 +3748,40 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
       `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ${numericId}]\n  */ b;\n  const ids = [1, ${numericId}];`,
       `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ⟦redacted⟧]\n  */ b;\n  const ids = [1, ${numericId}];`,
     ],
+    [
+      `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n- [1, ⟦redacted⟧]\n+*/ b;\n  const ids = [1, ${numericId}];`,
+    ],
   ];
   for (const [sample, expected] of blockCommentRedactionCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
     }
   }
+  const revIndentedPlusCloseComment = `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`;
+  const revIndentedMasked = numericPolicy.redact(revIndentedPlusCloseComment, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(revIndentedMasked).toMatch(/- \[1, __WS_[0-9a-f]{36}__\]/);
+  expect(revIndentedMasked).toContain(`  const ids = [1, ${numericId}];`);
+  expect(
+    numericPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "indented.ts",
+          edits: [{ old_text: revIndentedMasked, new_text: revIndentedMasked }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "indented.ts",
+        edits: [{ old_text: revIndentedPlusCloseComment, new_text: revIndentedPlusCloseComment }],
+      },
+    ],
+  });
   const revPlainExprComment = `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/ b;\nconst ids = [1, ${numericId}];`;
   const revPlainMasked = numericPolicy.redact(revPlainExprComment, {
     reversible: true,
