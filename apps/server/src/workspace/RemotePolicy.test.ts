@@ -3258,11 +3258,14 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
   });
 
   let gitStatusCalls = 0;
+  let capturedEditArgs: Record<string, unknown> | undefined;
+  const businessJsonFixture =
+    '{"success":false,"token":"keep_business_token","path":"/Users/fixture-user/src/a.ts"}';
   const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
     const req = JSON.parse(String(init?.body ?? "{}")) as {
       id?: number;
       method: string;
-      params?: { name?: string };
+      params?: { name?: string; arguments?: Record<string, unknown> };
     };
     if (req.method === "initialize") {
       return Response.json({
@@ -3289,6 +3292,14 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               inputSchema: { type: "object", properties: { project: { type: "string" } } },
             },
             {
+              name: "read_files",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "edit_project_files",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
               name: "list_jobs",
               inputSchema: { type: "object", properties: { project: { type: "string" } } },
             },
@@ -3298,6 +3309,23 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
             },
           ],
         },
+      });
+    }
+    if (req.params?.name === "read_files") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [{ type: "text", text: businessJsonFixture }],
+        },
+      });
+    }
+    if (req.params?.name === "edit_project_files") {
+      capturedEditArgs = req.params.arguments;
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "edited" }] },
       });
     }
     gitStatusCalls += 1;
@@ -3391,6 +3419,11 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               'secret="${DB_PASS:-"nested_dq_fallback_sec1"}" secret="${DB_PASS:-\'nested_sq_space_sec2\'}" ' +
               "password=barepre'mid space sec3'baresuf password=O'Reilly_bare_ap_sec4 " +
               'password="$VAR"concat_suffix_sec3 token=${API_TOKEN}concat_tok_sec4\n' +
+              'Failed: {"log":"secret=\\"${DB_PASS:-\\"brace}inside_sec1\\"}_tail_sec2\\""} ' +
+              '{"log2":"secret=\\"${DB_PASS:-\\\\\\"brace}esc3_sec1\\\\\\"}_tail3_sec2\\""}\n' +
+              "password=O'Reilly_ap_sec3 note='keep_diag_note' msg=couldn't\n" +
+              "password=O'Reilly_ap_sec4 'keep_trailing_quoted'\n" +
+              "password=O'Reilly_ap_sec5 couldn't connect\n" +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
               "token='$API_TOKEN!",
@@ -3460,6 +3493,16 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("O'Reilly_bare_ap_sec4");
     expect(prefixedMixedText).not.toContain("concat_suffix_sec3");
     expect(prefixedMixedText).not.toContain("concat_tok_sec4");
+    expect(prefixedMixedText).not.toContain("brace}inside_sec1");
+    expect(prefixedMixedText).not.toContain("_tail_sec2");
+    expect(prefixedMixedText).not.toContain("brace}esc3_sec1");
+    expect(prefixedMixedText).not.toContain("_tail3_sec2");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec3");
+    expect(prefixedMixedText).toContain("note='keep_diag_note' msg=couldn't");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec4");
+    expect(prefixedMixedText).toContain("'keep_trailing_quoted'");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec5");
+    expect(prefixedMixedText).toContain("couldn't connect");
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
     expect(prefixedMixedText).not.toContain('"$VAR!');
     expect(prefixedMixedText).not.toContain('"$VAR\\"');
@@ -3482,7 +3525,72 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
       params: { name: "get_git_status", arguments: {} },
     })) as { content: Array<{ text: string }> };
     expect(jsonStringOutErrRes.content[0]!.text).not.toContain("json_str_out_sec6");
+
+    // read_files returning a normal business JSON file with "success": false must stay reversible source mode.
+    const readRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "read_files", arguments: { paths: ["fixture.json"] } },
+    })) as { content: Array<{ text: string }> };
+    const maskedBizJson = readRes.content[0]!.text;
+    expect(maskedBizJson).toContain('"token":"keep_business_token"');
+    expect(maskedBizJson).not.toContain("/Users/fixture-user");
+    expect(maskedBizJson).toMatch(/__WS_[0-9a-f]{36}__/);
+    await proxy.handle({
+      method: "tools/call",
+      params: {
+        name: "edit_project_files",
+        arguments: {
+          changes: [
+            {
+              path: "fixture.json",
+              edits: [{ old_text: maskedBizJson, new_text: maskedBizJson }],
+            },
+          ],
+        },
+      },
+    });
+    expect(capturedEditArgs).toMatchObject({
+      changes: [
+        {
+          path: "fixture.json",
+          edits: [{ old_text: businessJsonFixture, new_text: businessJsonFixture }],
+        },
+      ],
+    });
   } finally {
     proxy.close();
   }
+});
+
+it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array non-JSON payloads", () => {
+  const numericId = "9007199254740993";
+  const numericPolicy = workspacePolicy({ ...binding, runnerId: numericId });
+
+  // 5,000 quoted spans + 5,000 numeric IDs across diff/text lines.
+  const lines: string[] = ["diff --git a/data.json b/data.json", "@@ -1,2 +1,2 @@"];
+  for (let i = 0; i < 5_000; i += 1) {
+    lines.push(`+"q${i}": "${numericId}", "n${i}": ${numericId},`);
+  }
+  const mixedDiffPayload = lines.join("\n");
+  const sourceOut = numericPolicy.redact(mixedDiffPayload, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  const searchOut = numericPolicy.redact(mixedDiffPayload, {
+    reversible: false,
+    mode: "search",
+  }) as string;
+  for (const out of [sourceOut, searchOut]) {
+    expect(out).toContain(`+"q0": "⟦redacted⟧", "n0": ${numericId},`);
+    expect(out).toContain(`+"q4999": "⟦redacted⟧", "n4999": ${numericId},`);
+    expect(out).not.toContain(`"${numericId}"`);
+  }
+
+  // Single-line 5,000-element array mixed with non-JSON prefix so replaceRunnerId runs on non-JSON text.
+  const singleLineArray = `prefix\n[${Array.from({ length: 5_000 }, () => numericId).join(", ")}]`;
+  const arrayOut = numericPolicy.redact(singleLineArray, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(arrayOut).toBe(singleLineArray);
 });

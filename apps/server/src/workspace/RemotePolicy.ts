@@ -902,6 +902,7 @@ function scanShellDoubleQuotedSpan(
   if (start + 1 < end && text[start] === "\\" && text[start + 1] === '"') {
     let i = start + 2;
     let innerBraceDepth = 0;
+    const quoteStack: Array<{ savedBraceDepth: number; closeMod: number }> = [];
     while (i < end) {
       const ch = text[i]!;
       if (ch === "$" && i + 1 < end && text[i + 1] === "{") {
@@ -922,8 +923,24 @@ function scanShellDoubleQuotedSpan(
         if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote && backslashes % 2 === 0) {
           return i;
         }
-        if (ch === '"' && innerBraceDepth === 0 && backslashes % 4 === 1) {
-          return i + 1;
+        if (ch === '"') {
+          const mod = backslashes % 4;
+          if (mod === 1 || mod === 3) {
+            if (innerBraceDepth > 0) {
+              quoteStack.push({ savedBraceDepth: innerBraceDepth, closeMod: mod });
+              innerBraceDepth = 0;
+              i += 1;
+              continue;
+            }
+            if (quoteStack.length > 0 && quoteStack.at(-1)!.closeMod === mod) {
+              innerBraceDepth = quoteStack.pop()!.savedBraceDepth;
+              i += 1;
+              continue;
+            }
+            if (quoteStack.length === 0 && innerBraceDepth === 0 && mod === 1) {
+              return i + 1;
+            }
+          }
         }
       }
       i += 1;
@@ -938,19 +955,47 @@ function findClosingShellSingleQuote(
   start: number,
   end: number,
   stopAtUnescapedQuote: '"' | "'" | null,
-): number {
+  isMidWordAtTopLevel: boolean,
+): { readonly closeIdx: number; readonly reachedLineEndWithoutQuote: boolean } {
   let i = start + 1;
+  let crossedWhitespace = false;
   while (i < end) {
     const ch = text[i]!;
     if (stopAtUnescapedQuote !== null && ch === "\\") {
       i += 2;
       continue;
     }
-    if (ch === "'") return i + 1;
-    if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote) return -1;
+    if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote) {
+      return { closeIdx: -1, reachedLineEndWithoutQuote: false };
+    }
+    if (ch === "'") {
+      if (isMidWordAtTopLevel && crossedWhitespace) {
+        const prev = text[i - 1]!;
+        if (/\s/.test(prev)) {
+          return { closeIdx: -1, reachedLineEndWithoutQuote: false };
+        }
+        if (
+          /[A-Za-z]/.test(prev) &&
+          /^(?:t|s|d|ll|re|ve|m)(?=$|[\s,.;:!?)\]}])/i.test(text.slice(i + 1, i + 4))
+        ) {
+          return { closeIdx: -1, reachedLineEndWithoutQuote: false };
+        }
+      }
+      return { closeIdx: i + 1, reachedLineEndWithoutQuote: false };
+    }
+    if (isMidWordAtTopLevel) {
+      if (/\s/.test(ch)) {
+        crossedWhitespace = true;
+      } else if (
+        (!crossedWhitespace && /[,;&)}\]]/.test(ch)) ||
+        (crossedWhitespace && (ch === "=" || ch === ":" || /[,;&)}\]]/.test(ch)))
+      ) {
+        return { closeIdx: -1, reachedLineEndWithoutQuote: false };
+      }
+    }
     i += 1;
   }
-  return -1;
+  return { closeIdx: -1, reachedLineEndWithoutQuote: true };
 }
 
 function scrubInlineCredentialAssignments(text: string): string {
@@ -1045,16 +1090,18 @@ function scrubInlineCredentialAssignments(text: string): string {
         }
       }
       if (ch === "'") {
-        const sqClose =
+        const isMidWordAtTopLevel =
+          p > valueStart && braceDepth === 0 && /[A-Za-z0-9]/.test(text[p - 1]!);
+        const sqScan =
           enclosingQuote !== null || noClosingSingleQuoteLineEnd !== lineEnd
-            ? findClosingShellSingleQuote(text, p, lineEnd, enclosingQuote)
-            : -1;
-        if (sqClose > p) {
-          if (p === valueStart) firstQEnd = sqClose;
-          p = sqClose;
+            ? findClosingShellSingleQuote(text, p, lineEnd, enclosingQuote, isMidWordAtTopLevel)
+            : { closeIdx: -1, reachedLineEndWithoutQuote: false };
+        if (sqScan.closeIdx > p) {
+          if (p === valueStart) firstQEnd = sqScan.closeIdx;
+          p = sqScan.closeIdx;
           continue;
         }
-        if (enclosingQuote === null) {
+        if (enclosingQuote === null && sqScan.reachedLineEndWithoutQuote) {
           noClosingSingleQuoteLineEnd = lineEnd;
         }
         p += 1;
@@ -1792,7 +1839,7 @@ const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
 const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
+const JSON_NUMERIC_LINE_SUFFIX_STICKY = /[^\S\n]*(?:[,}\]\n]|$)/y;
 const QUOTED_STRING_SPAN = /"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'/g;
 
 interface DecodedJsonStringWithOffsets {
@@ -1950,37 +1997,58 @@ function redactPlainTextReversibly(
   });
 }
 
-function previousNonWhitespaceCharSkippingDiffMarkers(
-  source: string,
-  offset: number,
-): string | null {
-  const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
-  const targetPrefix =
-    source[lineStart] === "+" || source[lineStart] === "-" ? source[lineStart] : null;
-  const sameLinePrefix = source.slice(lineStart, offset).replace(/^[+-]/, "").trimEnd();
-  if (sameLinePrefix.length > 0) {
-    return sameLinePrefix[sameLinePrefix.length - 1]!;
-  }
-  let cursor = lineStart - 1;
-  while (cursor >= 0) {
-    const prevStart = cursor === 0 ? 0 : source.lastIndexOf("\n", cursor - 1) + 1;
-    const rawLine = source.slice(prevStart, cursor).replace(/\r$/, "");
-    cursor = prevStart - 1;
-    if (rawLine.startsWith("@@ ")) {
-      return null;
+function createMonotonicPrevNonWsTracker(source: string) {
+  let scanIdx = 0;
+  let curLineStart = 0;
+  let curLinePrefix: "+" | "-" | null =
+    source.length > 0 && (source[0] === "+" || source[0] === "-") ? source[0] : null;
+  let curLineLastNonWs: string | null = null;
+  let lastAnyNonWs: string | null = null;
+  let lastPlusNonWs: string | null = null;
+  let lastMinusNonWs: string | null = null;
+
+  return (targetOffset: number): string | null => {
+    while (scanIdx < targetOffset) {
+      const ch = source[scanIdx]!;
+      if (ch === "\n") {
+        if (source.startsWith("@@ ", curLineStart)) {
+          lastAnyNonWs = null;
+          lastPlusNonWs = null;
+          lastMinusNonWs = null;
+        } else if (curLineLastNonWs !== null) {
+          lastAnyNonWs = curLineLastNonWs;
+          if (curLinePrefix === "+") {
+            lastPlusNonWs = curLineLastNonWs;
+          } else if (curLinePrefix === "-") {
+            lastMinusNonWs = curLineLastNonWs;
+          } else {
+            lastPlusNonWs = curLineLastNonWs;
+            lastMinusNonWs = curLineLastNonWs;
+          }
+        }
+        curLineStart = scanIdx + 1;
+        curLinePrefix =
+          curLineStart < source.length &&
+          (source[curLineStart] === "+" || source[curLineStart] === "-")
+            ? (source[curLineStart] as "+" | "-")
+            : null;
+        curLineLastNonWs = null;
+      } else if (!(scanIdx === curLineStart && (ch === "+" || ch === "-")) && !/\s/.test(ch)) {
+        curLineLastNonWs = ch;
+      }
+      scanIdx += 1;
     }
-    if (targetPrefix === "+" && rawLine.startsWith("-")) {
-      continue;
+    if (curLineLastNonWs !== null) {
+      return curLineLastNonWs;
     }
-    if (targetPrefix === "-" && rawLine.startsWith("+")) {
-      continue;
+    if (curLinePrefix === "+") {
+      return lastPlusNonWs;
     }
-    const stripped = rawLine.replace(/^[+-]/, "").trimEnd();
-    if (stripped.length > 0) {
-      return stripped[stripped.length - 1]!;
+    if (curLinePrefix === "-") {
+      return lastMinusNonWs;
     }
-  }
-  return null;
+    return lastAnyNonWs;
+  };
 }
 
 function isFollowedByColon(source: string, startIndex: number): boolean {
@@ -2329,9 +2397,18 @@ export function workspacePolicy(binding: RemoteBinding) {
     for (const m of text.matchAll(QUOTED_STRING_SPAN)) {
       quotedSpans.push([m.index, m.index + m[0].length]);
     }
+    let spanIdx = 0;
+    const prevNonWsAt = createMonotonicPrevNonWsTracker(text);
     return text.replace(runnerRegex, (match, offset: number, source: string) => {
       const endOffset = offset + match.length;
-      if (quotedSpans.some(([start, end]) => offset >= start && endOffset <= end)) {
+      while (spanIdx < quotedSpans.length && quotedSpans[spanIdx]![1] <= offset) {
+        spanIdx += 1;
+      }
+      if (
+        spanIdx < quotedSpans.length &&
+        offset >= quotedSpans[spanIdx]![0] &&
+        endOffset <= quotedSpans[spanIdx]![1]
+      ) {
         return replacer(match);
       }
       const beforeChar = offset > 0 ? source[offset - 1] : "";
@@ -2339,13 +2416,11 @@ export function workspacePolicy(binding: RemoteBinding) {
       if (beforeChar === '"' || beforeChar === "'" || afterChar === '"' || afterChar === "'") {
         return replacer(match);
       }
-      const lineEndIdx = source.indexOf("\n", endOffset);
-      const lineEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
-      const lineSuffix = source.slice(endOffset, lineEnd);
-      if (!JSON_NUMERIC_SUFFIX.test(lineSuffix)) {
+      JSON_NUMERIC_LINE_SUFFIX_STICKY.lastIndex = endOffset;
+      if (!JSON_NUMERIC_LINE_SUFFIX_STICKY.test(source)) {
         return replacer(match);
       }
-      const prevChar = previousNonWhitespaceCharSkippingDiffMarkers(source, offset);
+      const prevChar = prevNonWsAt(offset);
       if (prevChar === null || prevChar === ":" || prevChar === "[" || prevChar === ",") {
         return match;
       }
@@ -3154,7 +3229,10 @@ function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown
   );
 }
 
-function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): boolean {
+function isMcpResultErrorEnvelope(
+  result: Readonly<Record<string, unknown>>,
+  toolName?: string,
+): boolean {
   const rawSc = asOptionalRecord(result.structuredContent);
   if (
     hasEnvelopeErrorRecord(result) ||
@@ -3165,7 +3243,7 @@ function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): bo
   ) {
     return true;
   }
-  if (Array.isArray(result.content)) {
+  if ((toolName === undefined || !sourceRead.has(toolName)) && Array.isArray(result.content)) {
     for (const rawItem of result.content) {
       const item = asOptionalRecord(rawItem);
       if (!item || typeof item.text !== "string") continue;
@@ -3555,7 +3633,7 @@ export async function connectWorkspace(
       false,
       stepSignal(toolTimeoutMs),
     );
-    if (isMcpResultErrorEnvelope(probeRes)) return deny();
+    if (isMcpResultErrorEnvelope(probeRes, probe.name)) return deny();
     policy.redact(stripStructuredContentForModel(probeRes), { reversible: false });
 
     controlClient = candidate;
@@ -3992,7 +4070,7 @@ export async function connectWorkspace(
       syncPendingWorkWrite(tracker.hasPendingStopWork());
     }
     const modelResult = stripStructuredContentForModel(result);
-    if (isMcpResultErrorEnvelope(result)) {
+    if (isMcpResultErrorEnvelope(result, name)) {
       if (failOnToolError) {
         emitToolDiag("error", "tool_error");
         return deny();
