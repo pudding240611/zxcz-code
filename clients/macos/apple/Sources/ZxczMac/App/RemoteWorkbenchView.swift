@@ -798,18 +798,19 @@ private struct WorkspaceSessionPane: View {
                 HStack(spacing: 5) {
                     Image(systemName: "cpu")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                     Text(verbatim: pillTitle)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(AppTypography.captionMedium)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(theme.textTertiary)
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                .frame(height: 24)
+                .background(theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .disabled(!canAct)
@@ -874,13 +875,13 @@ private struct WorkspaceSessionPane: View {
                     Image(systemName: isPlan ? "map" : "bolt.fill")
                         .font(.system(size: 10))
                     Text(isPlan ? "Plan" : "Build")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(AppTypography.captionMedium)
                 }
-                .foregroundStyle(isPlan ? theme.accent : Color.secondary)
+                .foregroundStyle(isPlan ? theme.accentText : theme.textSecondary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(isPlan ? theme.accent.opacity(0.14) : theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(isPlan ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
+                .frame(height: 24)
+                .background(isPlan ? theme.accentSoft : theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(isPlan ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .disabled(!canAct)
@@ -912,18 +913,18 @@ private struct WorkspaceSessionPane: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 3.5) {
                     Image(systemName: "brain")
                         .font(.system(size: 10))
-                        .foregroundStyle(currentEffort.isExplicit ? theme.accent : Color.secondary)
+                        .foregroundStyle(currentEffort.isExplicit ? theme.accentText : theme.textSecondary)
                     Text(verbatim: currentEffort.label)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(currentEffort.isExplicit ? theme.accent : Color.secondary)
+                        .font(AppTypography.captionMedium)
+                        .foregroundStyle(currentEffort.isExplicit ? theme.accentText : theme.textSecondary)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                .padding(.horizontal, 7.5)
+                .frame(height: 24)
+                .background(currentEffort.isExplicit ? theme.accentSoft : theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(currentEffort.isExplicit ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -945,18 +946,18 @@ private struct WorkspaceSessionPane: View {
                     }
                 }
             } label: {
-                HStack(spacing: 3) {
+                HStack(spacing: 3.5) {
                     Image(systemName: rMode.symbolName)
                         .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                     Text(rMode.pillLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(AppTypography.captionMedium)
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                .padding(.horizontal, 7.5)
+                .frame(height: 24)
+                .background(theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -1364,8 +1365,9 @@ private struct WorkspaceSessionPane: View {
                     }
                 }
                 .padding(6)
-                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderDefault, lineWidth: 0.7))
+                .background(theme.elevated, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous).strokeBorder(theme.strongBorder, lineWidth: 0.75))
+                .shadow(color: theme.cardShadow, radius: 10, y: 4)
             } else if !activeMentionResults.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(activeMentionResults.prefix(6).enumerated()), id: \.element) { idx, path in
@@ -1379,56 +1381,62 @@ private struct WorkspaceSessionPane: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(fStyle.color)
                                 Text(path)
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(AppTypography.monoCaption)
                                     .lineLimit(1)
                                     .truncationMode(.head)
                                 Spacer()
                             }
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(selected ? theme.accent.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .padding(.vertical, 4.5)
+                            .background(selected ? theme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(6)
-                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderDefault, lineWidth: 0.7))
+                .background(theme.elevated, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous).strokeBorder(theme.strongBorder, lineWidth: 0.75))
+                .shadow(color: theme.cardShadow, radius: 10, y: 4)
             }
 
             if !pendingImages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: AppSpacing.sm) {
                         ForEach(pendingImages) { img in
                             let fileStyle = FileTypeStyle.forPath(img.name)
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Button {
                                     QuickLookPreviewController.shared.previewAttachment(img)
                                 } label: {
-                                    HStack(spacing: 6) {
+                                    HStack(spacing: 7) {
                                         if img.isImage, let nsImg = NSImage(data: img.data) {
                                             Image(nsImage: nsImg)
                                                 .resizable()
                                                 .scaledToFill()
-                                                .frame(width: 28, height: 28)
-                                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                .frame(width: 32, height: 32)
+                                                .clipShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                                        .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                                                )
                                         } else {
                                             Image(systemName: fileStyle.symbol)
                                                 .font(.system(size: 14, weight: .medium))
                                                 .foregroundStyle(fileStyle.color)
-                                                .frame(width: 28, height: 28)
-                                                .background(fileStyle.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                .frame(width: 32, height: 32)
+                                                .background(fileStyle.color.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
                                         }
-                                        VStack(alignment: .leading, spacing: 1) {
+                                        VStack(alignment: .leading, spacing: 1.5) {
                                             Text(img.name)
-                                                .font(.system(size: 11, weight: .medium))
+                                                .font(AppTypography.captionMedium)
+                                                .foregroundStyle(theme.textPrimary)
                                                 .lineLimit(1)
                                             Text(img.formattedSize)
-                                                .font(.system(size: 9.5))
-                                                .foregroundStyle(.tertiary)
+                                                .font(AppTypography.micro)
+                                                .foregroundStyle(theme.textSecondary)
                                         }
-                                        .frame(maxWidth: 130, alignment: .leading)
+                                        .frame(maxWidth: 132, alignment: .leading)
                                     }
                                     .contentShape(Rectangle())
                                 }
@@ -1438,17 +1446,17 @@ private struct WorkspaceSessionPane: View {
                                 Button {
                                     store.removeAttachment(id: img.id, on: visit, secondary: !isPrimary)
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(theme.textSecondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(QuietIconButtonStyle(size: 32, cornerRadius: AppRadius.sm))
                                 .help("Remove attachment")
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 5)
-                            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                            .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous).strokeBorder(theme.subtleBorder, lineWidth: 0.75))
                         }
                     }
                 }
@@ -1538,12 +1546,10 @@ private struct WorkspaceSessionPane: View {
                     pickImages(for: visit)
                 } label: {
                     Image(systemName: "paperclip")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(theme.bgSubtle, in: Circle())
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
                 .disabled(!canAct || sending)
                 .help("Attach files or images (or drag & drop any file)")
 
@@ -1558,13 +1564,14 @@ private struct WorkspaceSessionPane: View {
                         else { store.interruptSecondaryRun(on: visit, runId: runId) }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "stop.fill").font(.system(size: 9.5))
-                            Text("Stop").font(.system(size: 11.5, weight: .semibold))
+                            Image(systemName: "stop.fill").font(.system(size: 9))
+                            Text("Stop").font(AppTypography.captionMedium)
                         }
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.red.opacity(0.16), in: Capsule())
-                        .foregroundStyle(.red)
+                        .frame(height: 24)
+                        .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.statusDanger.opacity(0.28), lineWidth: 0.75))
+                        .foregroundStyle(theme.statusDangerText)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canAct)
@@ -1575,13 +1582,13 @@ private struct WorkspaceSessionPane: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "text.append").font(.system(size: 10))
-                                Text("Queue").font(.system(size: 11.5, weight: .medium))
+                                Text("Queue").font(AppTypography.captionMedium)
                             }
-                            .foregroundStyle(canSend ? Color.primary : Color.secondary)
+                            .foregroundStyle(canSend ? theme.textPrimary : theme.textTertiary)
                             .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(theme.bgSubtle, in: Capsule())
-                            .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                            .frame(height: 24)
+                            .background(theme.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.subtleBorder, lineWidth: 0.75))
                         }
                         .buttonStyle(.plain)
                         .disabled(!canSend)
@@ -1594,13 +1601,13 @@ private struct WorkspaceSessionPane: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
                         if steerableRunId != nil {
-                            Text("Steer").font(.system(size: 11.5, weight: .semibold))
+                            Text("Steer").font(AppTypography.captionMedium)
                         }
                     }
-                    .foregroundStyle(canSend ? Color.white : Color.secondary)
+                    .foregroundStyle(canSend ? theme.accentOnSolid : theme.textTertiary)
                     .frame(minWidth: 26, minHeight: 26)
                     .padding(.horizontal, steerableRunId != nil ? 9 : 0)
-                    .background(canSend ? theme.accent : theme.bgSubtle, in: Capsule())
+                    .background(canSend ? theme.accentSolidFill : theme.bgSubtle, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -1609,43 +1616,20 @@ private struct WorkspaceSessionPane: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 11)
-        .padding(.bottom, 10)
+        .padding(.bottom, 9)
         .background(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(colorScheme == .dark ? Color(hex: 0x1D1E24) : theme.bgSurface)
+            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
+                .fill(colorScheme == .dark ? theme.elevated : theme.canvas)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
                 .strokeBorder(
                     isDropTargeted
-                        ? AnyShapeStyle(theme.accent)
-                        : composerFocused
-                            ? AnyShapeStyle(
-                                LinearGradient(
-                                    colors: [
-                                        theme.accent.opacity(0.62),
-                                        theme.accent.opacity(0.28),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            : AnyShapeStyle(
-                                LinearGradient(
-                                    colors: colorScheme == .dark
-                                        ? [
-                                            Color.white.opacity(composerHovered ? 0.20 : 0.14),
-                                            Color.white.opacity(composerHovered ? 0.10 : 0.065),
-                                        ]
-                                        : [
-                                            Color.black.opacity(composerHovered ? 0.16 : 0.11),
-                                            Color.black.opacity(composerHovered ? 0.11 : 0.08),
-                                        ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            ),
-                    lineWidth: isDropTargeted ? 1.5 : (composerFocused ? 1.15 : 1.0)
+                        ? theme.accent
+                        : (composerFocused
+                            ? theme.accent.opacity(colorScheme == .dark ? 0.78 : 0.72)
+                            : (composerHovered ? theme.strongBorder : theme.subtleBorder)),
+                    lineWidth: isDropTargeted ? 1.5 : (composerFocused ? 1.35 : 0.9)
                 )
         )
         .onHover { hovering in
@@ -1687,15 +1671,10 @@ private struct WorkspaceSessionPane: View {
         }
         .shadow(
             color: composerFocused
-                ? theme.accent.opacity(colorScheme == .dark ? 0.14 : 0.10)
-                : Color.black.opacity(colorScheme == .dark ? 0.48 : 0.10),
-            radius: composerFocused ? 18 : 22,
-            y: composerFocused ? 6 : 10
-        )
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06),
-            radius: 5,
-            y: 2
+                ? theme.accent.opacity(colorScheme == .dark ? 0.12 : 0.08)
+                : theme.cardShadow,
+            radius: composerFocused ? 14 : 16,
+            y: composerFocused ? 5 : 7
         )
         .overlay(alignment: .bottom) {
             let row = threadId.flatMap { store.threadsById[$0] }

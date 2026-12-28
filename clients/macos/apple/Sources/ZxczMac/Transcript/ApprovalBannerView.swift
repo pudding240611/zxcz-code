@@ -97,14 +97,14 @@ struct ApprovalBannerView: View {
     }
 
     private var cardBackground: Color {
-        colorScheme == .dark ? Color(hex: 0x1D1E24) : theme.bgSurface
+        theme.elevated
     }
 
     private var cardBorderColor: Color {
         if isApproval {
-            return Color.orange.opacity(colorScheme == .dark ? 0.36 : 0.42)
+            return theme.statusWarning.opacity(colorScheme == .dark ? 0.34 : 0.38)
         }
-        return colorScheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.11)
+        return theme.strongBorder
     }
 
     var body: some View {
@@ -117,29 +117,30 @@ struct ApprovalBannerView: View {
                     InlineApprovalDiffPreview(text: prompt)
                 } else {
                     Text(prompt)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(AppTypography.monoBody)
+                        .foregroundStyle(theme.textPrimary)
                         .textSelection(.enabled)
                         .lineLimit(8)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(theme.bgCodeBlock, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+                            RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
                         )
                 }
             }
 
             if let reason = request.reason, !reason.isEmpty {
                 Text(reason)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .font(AppTypography.callout)
+                    .foregroundStyle(theme.textSecondary)
             }
 
             if !canRespond {
                 Text("This request is no longer live. Check the conversation before retrying.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(AppTypography.caption)
+                    .foregroundStyle(theme.textSecondary)
             } else if !isApproval {
                 userInputForm
             } else {
@@ -149,17 +150,17 @@ struct ApprovalBannerView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
                 .fill(cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
                 .strokeBorder(cardBorderColor, lineWidth: 0.9)
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.08),
-            radius: 16,
-            y: 6
+            color: theme.cardShadow,
+            radius: 14,
+            y: 5
         )
         .onAppear {
             if !isApproval && canRespond {
@@ -190,10 +191,10 @@ struct ApprovalBannerView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.raised.fill")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.statusWarning)
                     Text("Approval Required")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(AppTypography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
                 }
             } else {
                 let activeHeader = form.activeQuestion?.header.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -202,8 +203,8 @@ struct ApprovalBannerView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(theme.accent)
                     Text(activeHeader.isEmpty ? "Question" : activeHeader)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(AppTypography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                 }
 
@@ -265,12 +266,10 @@ struct ApprovalBannerView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(theme.bgSubtle, in: Circle())
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.sm))
                 .disabled(!controlsEnabled)
                 .help("Dismiss question without answering")
             }
@@ -373,10 +372,10 @@ struct ApprovalBannerView: View {
                             HStack(alignment: .center, spacing: 10) {
                                 Text("\(idx + 1)")
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(selected ? Color.white : Color.secondary)
+                                    .foregroundStyle(selected ? theme.accentOnSolid : theme.textSecondary)
                                     .frame(width: 20, height: 20)
                                     .background(
-                                        selected ? theme.accent : theme.bgSubtle,
+                                        selected ? theme.accentSolidFill : theme.bgSubtle,
                                         in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     )
                                     .overlay(
@@ -549,10 +548,10 @@ struct ApprovalBannerView: View {
                         .opacity(0.85)
                 }
             }
-            .foregroundStyle(ready ? Color.white : Color.secondary)
+            .foregroundStyle(ready ? theme.accentOnSolid : theme.textSecondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5.5)
-            .background(ready ? theme.accent : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(ready ? theme.accentSolidFill : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
     }

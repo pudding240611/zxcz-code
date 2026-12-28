@@ -21,43 +21,88 @@ final class TranscriptPassthroughScrollView: NSScrollView {
 
 final class TranscriptCopyButton: NSButton {
     private var textToCopy = "", copied = false
+    private var showLabel = false
+    private var isDarkTheme = true
     private var resetWorkItem: DispatchWorkItem?
     var onCopiedStateChange: ((Bool) -> Void)?
     var isShowingCopied: Bool { copied }
 
-    override init(frame frameRect: NSRect) {
+    init(frame frameRect: NSRect, showLabel: Bool = false) {
+        self.showLabel = showLabel
         super.init(frame: frameRect)
-        wantsLayer = true; isBordered = false; setButtonType(.momentaryChange); imagePosition = .imageOnly
-        layer?.cornerRadius = 5; target = self; action = #selector(handleCopy)
+        wantsLayer = true; isBordered = false; setButtonType(.momentaryChange)
+        imagePosition = showLabel ? .imageLeading : .imageOnly
+        font = .systemFont(ofSize: 10.5, weight: .medium)
+        layer?.cornerRadius = showLabel ? 5.5 : 5
+        target = self; action = #selector(handleCopy)
         configure(text: "", isDark: true)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
     func configure(text: String, isDark: Bool) {
+        if text != textToCopy && copied {
+            resetWorkItem?.cancel()
+            resetWorkItem = nil
+            copied = false
+        }
         textToCopy = text
-        layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.85 : 0.92), isDark: isDark)
-        updateIcon()
+        isDarkTheme = isDark
+        updateAppearance()
     }
 
-    func reset() { resetWorkItem?.cancel(); resetWorkItem = nil; copied = false; updateIcon() }
+    func reset() { resetWorkItem?.cancel(); resetWorkItem = nil; copied = false; updateAppearance() }
 
-    private func updateIcon() {
+    private func updateAppearance() {
         let sym = copied ? "checkmark" : "doc.on.doc"
         image = NSImage(systemSymbolName: sym, accessibilityDescription: copied ? "Copied" : "Copy")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium))
-        contentTintColor = copied ? .systemGreen : .secondaryLabelColor
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .medium))
+        let copiedTint: NSColor = isDarkTheme
+            ? NSColor(srgbRed: 0.431, green: 0.906, blue: 0.718, alpha: 1.0)
+            : NSColor(srgbRed: 0.086, green: 0.396, blue: 0.204, alpha: 1.0)
+        let tint: NSColor = copied ? copiedTint : .secondaryLabelColor
+        contentTintColor = tint
+        if showLabel {
+            let label = copied ? "Copied" : "Copy"
+            attributedTitle = NSAttributedString(
+                string: " \(label)",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                    .foregroundColor: tint,
+                ]
+            )
+            let bg = copied
+                ? NSColor.systemGreen.withAlphaComponent(isDarkTheme ? 0.14 : 0.10)
+                : NSColor.labelColor.withAlphaComponent(isDarkTheme ? 0.06 : 0.045)
+            let border = copied
+                ? NSColor.systemGreen.withAlphaComponent(0.32)
+                : NSColor.labelColor.withAlphaComponent(isDarkTheme ? 0.10 : 0.08)
+            layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(bg, isDark: isDarkTheme)
+            layer?.borderColor = TranscriptRowRenderer.resolvedCGColor(border, isDark: isDarkTheme)
+            layer?.borderWidth = 0.7
+        } else {
+            title = ""
+            layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(
+                NSColor.controlBackgroundColor.withAlphaComponent(isDarkTheme ? 0.85 : 0.92),
+                isDark: isDarkTheme
+            )
+            layer?.borderColor = TranscriptRowRenderer.resolvedCGColor(
+                NSColor.labelColor.withAlphaComponent(isDarkTheme ? 0.10 : 0.08),
+                isDark: isDarkTheme
+            )
+            layer?.borderWidth = 0.6
+        }
         toolTip = copied ? "Copied" : "Copy"
     }
 
     @objc private func handleCopy() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(textToCopy, forType: .string)
-        copied = true; updateIcon(); onCopiedStateChange?(true)
+        copied = true; updateAppearance(); onCopiedStateChange?(true)
         resetWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.copied = false; self.updateIcon(); self.onCopiedStateChange?(false)
+            self.copied = false; self.updateAppearance(); self.onCopiedStateChange?(false)
         }
         resetWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: item)
@@ -258,8 +303,8 @@ final class TranscriptUserCellView: TranscriptHoverCopyCellView {
         copyableText = content
         attributed = TranscriptRowRenderer.styledText(content.isEmpty ? " " : content, font: .systemFont(ofSize: CGFloat(style.proseFontSize)), color: .labelColor, lineSpacing: 3.5)
         textView.textStorage?.setAttributedString(attributed)
-        Self.styleLayer(bubbleView, bg: NSColor(style.theme.userBubbleBg), border: NSColor(style.theme.userBubbleBorder), borderWidth: 0.8, radius: 16, isDark: style.isDark)
-        reuseButton.layer?.backgroundColor = TranscriptRowRenderer.resolvedCGColor(NSColor.controlBackgroundColor.withAlphaComponent(style.isDark ? 0.85 : 0.92), isDark: style.isDark)
+        Self.styleLayer(bubbleView, bg: NSColor(style.theme.userBubbleBg), border: NSColor(style.theme.userBubbleBorder), borderWidth: 0.75, radius: 14, isDark: style.isDark)
+        Self.styleLayer(reuseButton, bg: NSColor.controlBackgroundColor.withAlphaComponent(style.isDark ? 0.85 : 0.92), border: NSColor(style.theme.hairlineBorder), borderWidth: 0.6, radius: 5, isDark: style.isDark)
         copyButton.configure(text: content, isDark: style.isDark)
         syncCopyVisibility(); needsLayout = true
     }
@@ -330,7 +375,7 @@ final class TranscriptCodeCardView: NSView {
     private let langIcon = TranscriptBaseCellView.makeSymbolView()
     private let langBadge = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 11, weight: .semibold), color: .secondaryLabelColor)
     private let lineCountLabel = TranscriptBaseCellView.makeLabel(font: .monospacedSystemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
-    private let copyButton = TranscriptCopyButton(frame: .zero)
+    private let copyButton = TranscriptCopyButton(frame: .zero, showLabel: true)
     private let headerDivider = NSView()
     private let scrollView = TranscriptPassthroughScrollView()
     private let docView = TranscriptFlippedView()
@@ -416,10 +461,10 @@ final class TranscriptCodeCardView: NSView {
         lineCountLabel.isHidden = self.lineCount <= 1
         copyButton.configure(text: code, isDark: style.isDark)
 
-        TranscriptBaseCellView.styleLayer(self, bg: NSColor(style.theme.bgCodeBlock), border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 9, isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(self, bg: NSColor(style.theme.bgCodeBlock), border: NSColor(style.theme.subtleBorder), borderWidth: 0.75, radius: 10, isDark: style.isDark)
         TranscriptBaseCellView.styleLayer(headerBar, bg: NSColor(style.theme.bgCodeHeader), isDark: style.isDark)
-        TranscriptBaseCellView.styleLayer(headerDivider, bg: NSColor.separatorColor.withAlphaComponent(0.45), isDark: style.isDark)
-        TranscriptBaseCellView.styleLayer(gutterDivider, bg: NSColor.separatorColor.withAlphaComponent(0.28), isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(headerDivider, bg: NSColor(style.theme.hairlineBorder), isDark: style.isDark)
+        TranscriptBaseCellView.styleLayer(gutterDivider, bg: NSColor(style.theme.hairlineBorder), isDark: style.isDark)
 
         codeView.textStorage?.setAttributedString(prepared.attributed)
         gutterView.isHidden = !showLineNumbers; gutterDivider.isHidden = !showLineNumbers
@@ -444,14 +489,23 @@ final class TranscriptCodeCardView: NSView {
         super.layout()
         let M = TranscriptLayoutMetrics.self, w = bounds.width, headerH = M.codeHeaderHeight
         headerBar.frame = NSRect(x: 0, y: 0, width: w, height: headerH)
+        let copyW: CGFloat = 62
+        copyButton.frame = NSRect(x: max(11, w - copyW - 8), y: (headerH - 20) / 2, width: copyW, height: 20)
+        let leftLimit = max(31, copyButton.frame.minX - 8)
         langIcon.frame = NSRect(x: 11, y: (headerH - 14) / 2, width: 14, height: 14)
         langBadge.sizeToFit()
-        langBadge.frame = NSRect(x: 31, y: (headerH - langBadge.frame.height) / 2, width: langBadge.frame.width, height: langBadge.frame.height)
+        let badgeW = min(langBadge.frame.width, max(0, leftLimit - 31))
+        langBadge.frame = NSRect(x: 31, y: (headerH - langBadge.frame.height) / 2, width: badgeW, height: langBadge.frame.height)
         if !lineCountLabel.isHidden {
             lineCountLabel.sizeToFit()
-            lineCountLabel.frame = NSRect(x: langBadge.frame.maxX + 6, y: (headerH - lineCountLabel.frame.height) / 2, width: lineCountLabel.frame.width, height: lineCountLabel.frame.height)
+            let countX = langBadge.frame.maxX + 6
+            let availW = leftLimit - countX
+            if availW >= 24 {
+                lineCountLabel.frame = NSRect(x: countX, y: (headerH - lineCountLabel.frame.height) / 2, width: min(lineCountLabel.frame.width, availW), height: lineCountLabel.frame.height)
+            } else {
+                lineCountLabel.frame = .zero
+            }
         }
-        copyButton.frame = NSRect(x: max(11, w - 33), y: (headerH - 22) / 2, width: 22, height: 22)
         headerDivider.frame = NSRect(x: 0, y: headerH, width: w, height: M.codeSeparatorHeight)
 
         let bodyY = headerH + M.codeSeparatorHeight, bodyH = max(20, bounds.height - bodyY)
@@ -1093,7 +1147,16 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
 
         chevronView.isHidden = !hasBody
         if hasBody { Self.setSymbol(chevronView, name: expanded ? "chevron.down" : "chevron.right", size: 9, weight: .semibold, color: .tertiaryLabelColor) }
-        Self.styleLayer(headerBg, bg: expanded ? NSColor.controlBackgroundColor.withAlphaComponent(0.45) : nil, radius: 7, isDark: style.isDark)
+        Self.styleLayer(
+            headerBg,
+            bg: expanded
+                ? NSColor(style.theme.bgSubtle)
+                : NSColor(style.theme.surface).withAlphaComponent(style.isDark ? 0.65 : 0.78),
+            border: NSColor(expanded ? style.theme.subtleBorder : style.theme.hairlineBorder),
+            borderWidth: 0.75,
+            radius: 8,
+            isDark: style.isDark
+        )
         headerButton.isEnabled = hasBody; headerButton.setAccessibilityLabel(app.label)
 
         let showDrawer = expanded && hasBody
@@ -1110,7 +1173,7 @@ final class TranscriptToolCellView: TranscriptBaseCellView {
             }
             drawerFontSize = max(CGFloat(style.codeFontSize) - 0.5, 10)
             drawerLines = TranscriptRowRenderer.lineCount(of: body)
-            Self.styleLayer(drawerBox, bg: NSColor(style.theme.bgCodeBlock), border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 8, isDark: style.isDark)
+            Self.styleLayer(drawerBox, bg: NSColor(style.theme.bgCodeBlock), border: NSColor(style.theme.subtleBorder), borderWidth: 0.75, radius: 9, isDark: style.isDark)
             drawerTextView.textContainerInset = NSSize(width: TranscriptLayoutMetrics.codePaddingH, height: TranscriptLayoutMetrics.codePaddingV)
             let prepared = renderCache.cachedOrPlaceholderCode(
                 body,
@@ -1375,7 +1438,16 @@ final class TranscriptSubagentCellView: TranscriptBaseCellView {
         Self.styleLayer(avatarCircle, bg: avatarBg, border: NSColor.separatorColor.withAlphaComponent(0.55), borderWidth: 0.7, radius: 13, isDark: style.isDark)
         Self.setSymbol(avatarIcon, name: avatarSymbol, size: 12, weight: .semibold, color: avatarFg)
         Self.styleLayer(statusDot, bg: dotColor, border: NSColor(style.theme.bgApp), borderWidth: 1.5, radius: 4, isDark: style.isDark)
-        Self.styleLayer(headerBg, bg: expanded ? NSColor.labelColor.withAlphaComponent(style.isDark ? 0.04 : 0.035) : nil, radius: 8, isDark: style.isDark)
+        Self.styleLayer(
+            headerBg,
+            bg: expanded
+                ? NSColor(style.theme.bgSubtle)
+                : NSColor(style.theme.surface).withAlphaComponent(style.isDark ? 0.55 : 0.72),
+            border: NSColor(style.theme.hairlineBorder),
+            borderWidth: 0.75,
+            radius: 10,
+            isDark: style.isDark
+        )
 
         titleLabel.stringValue = titleText
         previewLabel.stringValue = preview

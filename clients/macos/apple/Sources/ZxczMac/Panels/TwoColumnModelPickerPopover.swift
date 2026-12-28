@@ -84,16 +84,16 @@ struct TwoColumnModelPickerPopover: View {
             // Search header
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.textTertiary)
                 TextField("Search models or providers…", text: $query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(AppTypography.callout)
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(theme.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -102,18 +102,18 @@ struct TwoColumnModelPickerPopover: View {
                         onRefreshProviders()
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
                     .help("Refresh models & usage limits")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(theme.bgSidebar)
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, AppSpacing.sm)
+            .background(theme.surface)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let matches = searchMatches
@@ -136,8 +136,8 @@ struct TwoColumnModelPickerPopover: View {
                                                 .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
                                                 .foregroundStyle(locked ? .tertiary : .primary)
                                             Text(item.provider.displayName)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.tertiary)
+                                                .font(AppTypography.micro)
+                                                .foregroundStyle(theme.textSecondary)
                                         }
                                         Spacer()
                                         if locked {
@@ -152,8 +152,7 @@ struct TwoColumnModelPickerPopover: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .contentShape(Rectangle())
+                                    .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(locked)
@@ -192,13 +191,12 @@ struct TwoColumnModelPickerPopover: View {
                                             QuotaCircularRing(remainingPercent: minLeft, size: 12, lineWidth: 1.8)
                                         }
                                         Text("\(provider.models.count)")
-                                            .font(.system(size: 10).monospacedDigit())
-                                            .foregroundStyle(.tertiary)
+                                            .font(AppTypography.micro.monospacedDigit())
+                                            .foregroundStyle(theme.textSecondary)
                                     }
                                     .padding(.horizontal, 9)
-                                    .padding(.vertical, 6.5)
-                                    .background(selected ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    .contentShape(Rectangle())
+                                    .padding(.vertical, 6)
+                                    .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -246,8 +244,8 @@ struct TwoColumnModelPickerPopover: View {
                                                         .lineLimit(1)
                                                     if model.slug != model.name {
                                                         Text(model.slug)
-                                                            .font(.system(size: 10, design: .monospaced))
-                                                            .foregroundStyle(.tertiary)
+                                                            .font(AppTypography.monoCaption)
+                                                            .foregroundStyle(theme.textSecondary)
                                                             .lineLimit(1)
                                                     }
                                                 }
@@ -260,8 +258,7 @@ struct TwoColumnModelPickerPopover: View {
                                             }
                                             .padding(.horizontal, 9)
                                             .padding(.vertical, 6)
-                                            .background(isCurrent ? theme.bgSubtle : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                            .contentShape(Rectangle())
+                                            .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
                                         }
                                         .buttonStyle(.plain)
                                         .disabled(locked)
