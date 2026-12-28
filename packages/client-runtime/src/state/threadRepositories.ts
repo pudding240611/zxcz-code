@@ -443,6 +443,41 @@ export type ThreadGitRepository = Pick<ThreadRepositoryScope, "repositoryPath" |
   readonly remoteSubRepo?: boolean | undefined;
 };
 
+const MAX_REMOTE_SUB_REPO_PATH_BYTES = 256;
+const MAX_REMOTE_SUB_REPO_DEPTH = 8;
+const remoteSubRepoPathEncoder = new TextEncoder();
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function normalizeSafeRemoteSubRepoPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim().replace(/\/+$/g, "");
+  if (
+    trimmed.length === 0 ||
+    remoteSubRepoPathEncoder.encode(trimmed).byteLength > MAX_REMOTE_SUB_REPO_PATH_BYTES ||
+    trimmed.startsWith("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    hasControlChar(trimmed) ||
+    isAbsolutePath(trimmed)
+  ) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  if (segments.length === 0 || segments.length > MAX_REMOTE_SUB_REPO_DEPTH) return null;
+  return segments.every(
+    (segment) =>
+      segment.length > 0 && segment !== "." && segment !== ".." && segment.toLowerCase() !== ".git",
+  )
+    ? trimmed
+    : null;
+}
+
 function joinRemoteSubRepoPath(root: string, subPath: string): string {
   const cleanRoot = root.replace(/\/+$/, "");
   const cleanSub = subPath.replace(/^\/+/, "");
@@ -477,8 +512,8 @@ export function threadGitRepositories(input: {
   const remoteReached: ReadonlyArray<ThreadGitRepository> =
     input.threadCwd && input.remoteSubRepos && input.remoteSubRepos.length > 0
       ? input.remoteSubRepos.flatMap((sub) => {
-          const cleanSub = sub.path.trim().replace(/^\/+|\/+$/g, "");
-          if (cleanSub.length === 0) return [];
+          const cleanSub = normalizeSafeRemoteSubRepoPath(sub.path);
+          if (cleanSub === null) return [];
           const fullPath = joinRemoteSubRepoPath(input.threadCwd!, cleanSub);
           return [
             {

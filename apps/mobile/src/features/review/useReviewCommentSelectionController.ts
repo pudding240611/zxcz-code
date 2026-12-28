@@ -21,27 +21,46 @@ import {
   useReviewCommentSelection,
 } from "./reviewCommentSelection";
 import type { NativeReviewDiffData } from "./nativeReviewDiffAdapter";
+import {
+  resolveRemoteSubRepoScopedSectionId,
+  resolveRemoteSubRepoScopedSectionTitle,
+} from "./remoteSubRepos";
 import type { ReviewSectionItem } from "./reviewModel";
 
 export function useReviewCommentSelectionController(input: {
   readonly environmentId?: EnvironmentId;
   readonly threadId?: ThreadId;
   readonly selectedSection: ReviewSectionItem | null;
+  readonly remoteSubRepoPath?: string | null;
   readonly nativeReviewDiffData: NativeReviewDiffData;
 }) {
-  const { environmentId, nativeReviewDiffData, selectedSection, threadId } = input;
+  const {
+    environmentId,
+    nativeReviewDiffData,
+    remoteSubRepoPath = null,
+    selectedSection,
+    threadId,
+  } = input;
   const gt = useGT();
   const navigation = useNavigation();
   const [sheetId] = useState(nextReviewSheetId);
+  const commentSectionId = resolveRemoteSubRepoScopedSectionId({
+    section: selectedSection,
+    remoteSubRepoPath,
+  });
+  const commentSectionTitle = resolveRemoteSubRepoScopedSectionTitle({
+    section: selectedSection,
+    remoteSubRepoPath,
+  });
   // Scoping the selection to this sheet, thread, section and diff drops it when the sheet
   // reopens, either changes, or a section comes back with different lines.
   const scope = reviewCommentSelectionScope(
     sheetId,
     environmentId && threadId ? scopedThreadKey(environmentId, threadId) : null,
-    selectedSection === null
+    selectedSection === null || commentSectionId === null
       ? null
       : {
-          id: selectedSection.id,
+          id: commentSectionId,
           content: selectedSection.source?.diffHash ?? selectedSection.diff,
         },
   );
@@ -89,7 +108,7 @@ export function useReviewCommentSelectionController(input: {
       readonly gesture?: "tap" | "longPress";
     }>,
   ) => {
-    if (!selectedSection || scope === null) {
+    if (!selectedSection || !commentSectionId || !commentSectionTitle || scope === null) {
       return;
     }
 
@@ -105,8 +124,8 @@ export function useReviewCommentSelectionController(input: {
 
     if (gesture === "longPress") {
       startReviewCommentRange(scope, {
-        sectionId: selectedSection.id,
-        sectionTitle: selectedSection.title,
+        sectionId: commentSectionId,
+        sectionTitle: commentSectionTitle,
         filePath: target.filePath,
         lines: target.lines,
         lineIndex: target.lineIndex,
@@ -124,8 +143,8 @@ export function useReviewCommentSelectionController(input: {
     }
 
     setReviewCommentTarget(scope, {
-      sectionTitle: selectedSection.title,
-      sectionId: selectedSection.id,
+      sectionTitle: commentSectionTitle,
+      sectionId: commentSectionId,
       filePath: target.filePath,
       lines: target.lines,
       startIndex: target.lineIndex,

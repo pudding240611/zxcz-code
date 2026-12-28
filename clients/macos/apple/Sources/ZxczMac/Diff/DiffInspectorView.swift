@@ -291,7 +291,7 @@ struct InlineThreadChanges: View {
             }
             controller.setRootWorkspace(workspaceRoot)
             loadCheckpointTurns()
-            refreshSubRepos()
+            refreshSubRepos(refreshDiffOnSummaryChange: false)
             triggerRefresh()
             loadRefsIfNeeded()
         }
@@ -313,17 +313,18 @@ struct InlineThreadChanges: View {
             turnDiffError = nil
             checkpointTurns = []
             loadCheckpointTurns()
+            refreshSubRepos(refreshDiffOnSummaryChange: true)
             if !scope.isLiveGit {
                 triggerRefresh()
             }
         }
-        .onChange(of: workspaceRoot) { _, updatedRoot in
-            controller.setRootWorkspace(updatedRoot)
+        .onChange(of: workspaceRoot.map { Array($0.utf8) }) { _, _ in
+            controller.setRootWorkspace(workspaceRoot)
             selectedFileID = nil
-            if updatedRoot == nil, scope.isLiveGit {
+            if workspaceRoot == nil, scope.isLiveGit {
                 scope = .allTurns
             }
-            refreshSubRepos()
+            refreshSubRepos(refreshDiffOnSummaryChange: false)
             triggerRefresh()
             loadRefsIfNeeded(force: true)
         }
@@ -345,6 +346,9 @@ struct InlineThreadChanges: View {
 
             if !controller.isRootRepo && !controller.subRepos.isEmpty {
                 subRepoMenu
+                if let selectedSubRepo = controller.selectedSubRepoSummary {
+                    subRepoBranchBadge(selectedSubRepo)
+                }
             }
 
             if let cwd = controller.workspaceRoot, !controller.isViewingSubRepo {
@@ -424,13 +428,13 @@ struct InlineThreadChanges: View {
             .help(showFileTree ? "Switch to flat file list" : "Switch to hierarchical file tree")
 
             Button(action: {
-                refreshSubRepos()
+                refreshSubRepos(refreshDiffOnSummaryChange: false)
                 triggerRefresh()
             }) {
                 Label("Refresh Changes", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
             }
             .buttonStyle(.borderless)
-            .disabled(!canRefresh || activeLoading)
+            .disabled(!canRefresh || activeLoading || controller.isRefreshingSubRepos)
             .help("Refresh Changes")
         }
         .font(.caption.monospacedDigit())
@@ -525,8 +529,9 @@ struct InlineThreadChanges: View {
                         }
                     }
                 } label: {
-                    let detail = repo.branch.map { "\(repo.path) (\($0))" } ?? repo.path
-                    if controller.selectedSubRepoPath == repo.path {
+                    let base = repo.branch.map { "\(repo.path) (\($0))" } ?? repo.path
+                    let detail = (!repo.clean && repo.dirtyCount > 0) ? "\(base) · \(repo.dirtyCount)" : base
+                    if controller.isSubRepoSelected(repo.path) {
                         Label(detail, systemImage: "checkmark")
                     } else {
                         Text(verbatim: detail)
@@ -537,6 +542,14 @@ struct InlineThreadChanges: View {
                 Divider()
                 Text("Additional repositories were omitted.")
             }
+            Divider()
+            Button {
+                refreshSubRepos(refreshDiffOnSummaryChange: false)
+                triggerRefresh()
+            } label: {
+                Label("Refresh Repositories", systemImage: "arrow.clockwise")
+            }
+            .disabled(controller.isRefreshingSubRepos)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "folder.badge.gearshape")
@@ -556,6 +569,30 @@ struct InlineThreadChanges: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help("Select repository inside this multi-repository workspace")
+    }
+
+    private func subRepoBranchBadge(_ repo: VcsSubRepoSummary) -> some View {
+        let branchLabel = repo.branch ?? "detached"
+        let dirtySummary = (!repo.clean && repo.dirtyCount > 0) ? " (\(repo.dirtyCount) modified)" : ""
+        return HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(verbatim: branchLabel)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+            if !repo.clean && repo.dirtyCount > 0 {
+                Text(verbatim: "· \(repo.dirtyCount)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.orange)
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(theme.bgSubtle, in: Capsule())
+        .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+        .fixedSize()
+        .help("Current branch of \(repo.path): \(branchLabel)\(dirtySummary)")
     }
 
     private func branchMenu(cwd: String) -> some View {
@@ -841,7 +878,7 @@ struct InlineThreadChanges: View {
         }
     }
 
-    private func refreshSubRepos() {
+    private func refreshSubRepos(refreshDiffOnSummaryChange: Bool = false) {
         let envId = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         controller.refreshSubRepos(
@@ -859,6 +896,11 @@ struct InlineThreadChanges: View {
                 } else {
                     triggerRefresh()
                     loadRefsIfNeeded(force: true)
+                }
+            },
+            onSubRepoSummaryChanged: {
+                if refreshDiffOnSummaryChange && scope.isLiveGit {
+                    triggerRefresh()
                 }
             }
         )

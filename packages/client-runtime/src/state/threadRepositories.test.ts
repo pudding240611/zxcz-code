@@ -15,6 +15,7 @@ import { deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
 import {
   addableTaskFolderRepositories,
   deriveTurnRepositoryChanges,
+  normalizeSafeRemoteSubRepoPath,
   pinnableThreadRepositories,
   pinThreadRepository,
   repositoryCheckpointScopeIds,
@@ -653,5 +654,88 @@ describe("turnDiffSections", () => {
     expect(repositorySectionForPath(sections, "../shared/x.ts")?.path).toBe("x.ts");
     expect(repositorySectionForPath(sections, "README.md")).toBeNull();
     expect(repositorySectionForPath(sections, "apiary/x.ts")).toBeNull();
+  });
+});
+
+describe("normalizeSafeRemoteSubRepoPath and threadGitRepositories", () => {
+  it.each([
+    ["", null],
+    ["   ", null],
+    [".", null],
+    ["..", null],
+    ["../escape", null],
+    ["a/../b", null],
+    ["./sub", null],
+    ["a/./b", null],
+    ["/abs", null],
+    ["/services/api", null],
+    ["C:foo", null],
+    ["C:/abs", null],
+    ["foo:bar", null],
+    ["sub\\win", null],
+    ["sub\0evil", null],
+    ["sub\x1fevil", null],
+    ["sub\x7fevil", null],
+    ["sub\nevil", null],
+    ["sub\tevil", null],
+    ["a//b", null],
+    [".git", null],
+    [".GIT", null],
+    ["apps/.git", null],
+    [".git/hooks", null],
+    ["%2e%2e", "%2e%2e"],
+    ["\u0085repo", "\u0085repo"],
+    ["frontend", "frontend"],
+    ["services/api", "services/api"],
+    ["services/api/", "services/api"],
+    ["  packages/shared/ui/  ", "packages/shared/ui"],
+    ["..api", "..api"],
+    ["apps/.hidden", "apps/.hidden"],
+    ["a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g/h"],
+    ["a/b/c/d/e/f/g/h/i", null],
+    ["a".repeat(256), "a".repeat(256)],
+    ["a".repeat(257), null],
+    ["\u4e2d".repeat(85) + "a", "\u4e2d".repeat(85) + "a"],
+    ["\u4e2d".repeat(86), null],
+  ])("normalizes %j to %j", (rawPath, expected) => {
+    expect(normalizeSafeRemoteSubRepoPath(rawPath)).toBe(expected);
+  });
+
+  it("rejects unsafe remoteSubRepos paths centrally and joins valid nested sub-repos", () => {
+    const repositories = threadGitRepositories({
+      changed: [],
+      taskFolder: null,
+      folders: null,
+      threadCwd: "/home/dev/.zxcz-remote/proj-1/",
+      remoteSubRepos: [
+        { path: "" },
+        { path: "../escape" },
+        { path: "a/../b" },
+        { path: "./sub" },
+        { path: "/abs" },
+        { path: "C:foo" },
+        { path: "sub\\win" },
+        { path: "sub\0evil" },
+        { path: "sub\x1fevil" },
+        { path: "apps/.git" },
+        { path: "services/api" },
+        { path: "services/api/" },
+        { path: "packages/web/app/" },
+      ],
+    });
+    expect(repositories).toEqual([
+      {
+        repositoryPath: "/home/dev/.zxcz-remote/proj-1/services/api",
+        name: "services/api",
+        cwd: "/home/dev/.zxcz-remote/proj-1/services/api",
+        remoteSubRepo: true,
+      },
+      {
+        repositoryPath: "/home/dev/.zxcz-remote/proj-1/packages/web/app",
+        name: "packages/web/app",
+        cwd: "/home/dev/.zxcz-remote/proj-1/packages/web/app",
+        remoteSubRepo: true,
+      },
+    ]);
   });
 });

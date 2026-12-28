@@ -7,13 +7,51 @@ struct VcsSubRepoSummary: Identifiable, Hashable, Sendable {
     let clean: Bool
     let dirtyCount: Int
 
-    var id: String { path }
+    var id: [UInt8] { Array(path.utf8) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path.utf8.elementsEqual(rhs.path.utf8)
+            && lhs.branch == rhs.branch
+            && lhs.clean == rhs.clean
+            && lhs.dirtyCount == rhs.dirtyCount
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(Array(path.utf8))
+        hasher.combine(branch)
+        hasher.combine(clean)
+        hasher.combine(dirtyCount)
+    }
 }
 
 struct VcsSubRepoDiscovery: Equatable, Sendable {
     let isRootRepo: Bool
     let subRepos: [VcsSubRepoSummary]
     let truncated: Bool
+}
+
+private let maxSubRepoPathBytes = 256
+private let maxSubRepoDepth = 8
+
+private func isJsTrimWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x0009...0x000D, 0x0020, 0x00A0, 0x1680,
+         0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+        return true
+    default:
+        return false
+    }
+}
+
+private func trimJsWhitespace(_ value: String) -> String {
+    var trimmed = value
+    while let first = trimmed.unicodeScalars.first, isJsTrimWhitespace(first) {
+        trimmed.unicodeScalars.removeFirst()
+    }
+    while let last = trimmed.unicodeScalars.last, isJsTrimWhitespace(last) {
+        trimmed.unicodeScalars.removeLast()
+    }
+    return trimmed
 }
 
 /// Generation-guarded controller for live Git diff, refs, branch switching, pull, and multi-repo sub-repository discovery.
@@ -27,6 +65,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     private(set) var subRepos: [VcsSubRepoSummary] = []
     private(set) var subReposTruncated: Bool = false
     private(set) var selectedSubRepoPath: String?
+    private(set) var isRefreshingSubRepos: Bool = false
     var liveDiff: DiffValue?
     var isLoadingLive: Bool = false
     var liveError: String?
@@ -36,6 +75,19 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     var isViewingSubRepo: Bool {
         !isRootRepo && selectedSubRepoPath != nil
+    }
+
+    var selectedSubRepoSummary: VcsSubRepoSummary? {
+        guard !isRootRepo, let selectedSubRepoPath else { return nil }
+        return subRepos.first(where: { Self.pathsEqualExactUTF8($0.path, selectedSubRepoPath) })
+    }
+
+    func isSubRepoSelected(_ path: String) -> Bool {
+        Self.pathsEqualExactUTF8(selectedSubRepoPath, path)
+    }
+
+    var selectedSubRepoBranch: String? {
+        selectedSubRepoSummary?.branch
     }
 
     private var rootGeneration: UInt64 = 0
@@ -55,14 +107,57 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         self.workspaceRoot = workspaceRoot
     }
 
-    static func joinSubRepoPath(root: String, subRepo: String) -> String {
-        let trimmedRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
-        let trimmedSub = subRepo.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return "\(trimmedRoot)/\(trimmedSub)"
+    static func normalizeSafeSubRepoPath(_ rawPath: String) -> String? {
+        let slash: Unicode.Scalar = "/"
+        var trimmed = trimJsWhitespace(rawPath)
+        while trimmed.unicodeScalars.last == slash { trimmed.unicodeScalars.removeLast() }
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= maxSubRepoPathBytes,
+              trimmed.unicodeScalars.first != slash else { return nil }
+        if trimmed.unicodeScalars.contains(where: {
+            $0.value <= 0x1F || $0.value == 0x7F || $0.value == 0x5C || $0.value == 0x3A
+        }) { return nil }
+        let segments = trimmed.unicodeScalars.split(separator: slash, omittingEmptySubsequences: false)
+        guard !segments.isEmpty, segments.count <= maxSubRepoDepth,
+              segments.allSatisfy({ seg in
+                  let s = String(String.UnicodeScalarView(seg))
+                  return !s.isEmpty && s != "." && s != ".." && s.lowercased() != ".git"
+              }) else { return nil }
+        return trimmed
+    }
+
+    static func pathsEqualExactUTF8(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (a?, b?):
+            return a.utf8.elementsEqual(b.utf8)
+        default:
+            return false
+        }
+    }
+
+    static func sanitizeSubRepos(_ rawSubRepos: [VcsSubRepoSummary]) -> [VcsSubRepoSummary] {
+        var seen = Set<[UInt8]>()
+        return rawSubRepos.compactMap { repo in
+            guard let path = normalizeSafeSubRepoPath(repo.path),
+                  seen.insert(Array(path.utf8)).inserted else {
+                return nil
+            }
+            return VcsSubRepoSummary(path: path, branch: repo.branch, clean: repo.clean, dirtyCount: repo.dirtyCount)
+        }
+    }
+
+    static func joinSubRepoPath(root: String, subRepo: String) -> String? {
+        guard let normalizedSub = normalizeSafeSubRepoPath(subRepo) else { return nil }
+        let slash: Unicode.Scalar = "/"
+        var trimmedRoot = root
+        while trimmedRoot.unicodeScalars.last == slash { trimmedRoot.unicodeScalars.removeLast() }
+        return "\(trimmedRoot)/\(normalizedSub)"
     }
 
     func setRootWorkspace(_ nextRoot: String?) {
-        guard nextRoot != rootWorkspacePath else { return }
+        guard !Self.pathsEqualExactUTF8(nextRoot, rootWorkspacePath) else { return }
         rootGeneration &+= 1
         subReposGeneration &+= 1
         subReposTask?.cancel()
@@ -72,67 +167,84 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         subRepos = []
         subReposTruncated = false
         selectedSubRepoPath = nil
+        isRefreshingSubRepos = false
         setWorkspaceRoot(nextRoot)
     }
 
     @discardableResult
     func selectSubRepo(_ path: String?) -> Bool {
         guard !isRootRepo, let root = rootWorkspacePath else { return false }
-        guard let path, subRepos.contains(where: { $0.path == path }) else {
+        guard let rawPath = path,
+              let normalizedPath = Self.normalizeSafeSubRepoPath(rawPath),
+              subRepos.contains(where: { Self.pathsEqualExactUTF8($0.path, normalizedPath) }),
+              let joinedRoot = Self.joinSubRepoPath(root: root, subRepo: normalizedPath) else {
             return false
         }
-        guard selectedSubRepoPath != path else { return false }
-        selectedSubRepoPath = path
-        setWorkspaceRoot(Self.joinSubRepoPath(root: root, subRepo: path))
+        guard !Self.pathsEqualExactUTF8(selectedSubRepoPath, normalizedPath) else { return false }
+        selectedSubRepoPath = normalizedPath
+        setWorkspaceRoot(joinedRoot)
         return true
     }
 
     @discardableResult
     func refreshSubRepos(
         fetch: @escaping @MainActor (String) async -> VcsSubRepoDiscovery?,
-        onEffectiveRootChanged: (@MainActor () -> Void)? = nil
+        onEffectiveRootChanged: (@MainActor () -> Void)? = nil,
+        onSubRepoSummaryChanged: (@MainActor () -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard let root = rootWorkspacePath else {
             subReposTask?.cancel()
             subReposTask = nil
+            isRefreshingSubRepos = false
             return nil
         }
         subReposTask?.cancel()
         let expectedRootGen = rootGeneration
         subReposGeneration &+= 1
         let expectedSubGen = subReposGeneration
+        isRefreshingSubRepos = true
 
         let task = Task { [weak self] in
             let discovery = await fetch(root)
             guard let self,
                   self.rootGeneration == expectedRootGen,
                   self.subReposGeneration == expectedSubGen,
-                  self.rootWorkspacePath == root,
-                  let discovery else { return }
+                  Self.pathsEqualExactUTF8(self.rootWorkspacePath, root) else { return }
+            self.isRefreshingSubRepos = false
+            guard let discovery else { return }
 
             let previousEffective = self.workspaceRoot
             let previousSubRepo = self.selectedSubRepoPath
+            let previousSummary = self.selectedSubRepoSummary
+            let sanitizedSubRepos = discovery.isRootRepo ? [] : Self.sanitizeSubRepos(discovery.subRepos)
             self.isRootRepo = discovery.isRootRepo
-            self.subRepos = discovery.isRootRepo ? [] : discovery.subRepos
+            self.subRepos = sanitizedSubRepos
             self.subReposTruncated = discovery.isRootRepo ? false : discovery.truncated
 
-            if discovery.isRootRepo || discovery.subRepos.isEmpty {
+            if discovery.isRootRepo || sanitizedSubRepos.isEmpty {
                 self.selectedSubRepoPath = nil
                 self.setWorkspaceRoot(root)
             } else {
                 let nextSelected: String
                 if let current = previousSubRepo,
-                   discovery.subRepos.contains(where: { $0.path == current }) {
+                   sanitizedSubRepos.contains(where: { Self.pathsEqualExactUTF8($0.path, current) }) {
                     nextSelected = current
                 } else {
-                    nextSelected = discovery.subRepos[0].path
+                    nextSelected = sanitizedSubRepos[0].path
                 }
-                self.selectedSubRepoPath = nextSelected
-                self.setWorkspaceRoot(Self.joinSubRepoPath(root: root, subRepo: nextSelected))
+                if let joinedRoot = Self.joinSubRepoPath(root: root, subRepo: nextSelected) {
+                    self.selectedSubRepoPath = nextSelected
+                    self.setWorkspaceRoot(joinedRoot)
+                } else {
+                    self.selectedSubRepoPath = nil
+                    self.setWorkspaceRoot(root)
+                }
             }
 
-            if self.workspaceRoot != previousEffective {
+            if !Self.pathsEqualExactUTF8(self.workspaceRoot, previousEffective) {
                 onEffectiveRootChanged?()
+            } else if !self.isRootRepo, self.selectedSubRepoSummary != previousSummary {
+                onSubRepoSummaryChanged?()
             }
         }
         subReposTask = task
@@ -140,7 +252,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     }
 
     func setWorkspaceRoot(_ nextRoot: String?) {
-        guard nextRoot != workspaceRoot else { return }
+        guard !Self.pathsEqualExactUTF8(nextRoot, workspaceRoot) else { return }
         invalidate()
         workspaceRoot = nextRoot
     }
@@ -168,6 +280,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         subReposGeneration &+= 1
         subReposTask?.cancel()
         subReposTask = nil
+        isRefreshingSubRepos = false
         invalidate()
     }
 
@@ -200,7 +313,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.diffGeneration == expectedDiff,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.liveDiff = fetched
                 self.liveError = nil
                 self.isLoadingLive = false
@@ -208,7 +321,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.diffGeneration == expectedDiff,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.liveDiff = nil
                 self.liveError = "Live git diff unavailable: \(error.localizedDescription)"
                 self.isLoadingLive = false
@@ -234,7 +347,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             guard let self,
                   self.checkoutGeneration == expectedCheckout,
                   self.refsGeneration == expectedRefs,
-                  self.workspaceRoot == cwd else { return }
+                  Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
             self.gitRefs = fetched
         }
         refsTask = task
@@ -249,7 +362,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         fetchRefs: @escaping @MainActor (String) async -> [RefValue],
         onSwitched: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
-        guard workspaceRoot == cwd else { return nil }
+        guard Self.pathsEqualExactUTF8(workspaceRoot, cwd) else { return nil }
         actionTask?.cancel()
         let expectedCheckout = checkoutGeneration
         actionGeneration &+= 1
@@ -263,14 +376,14 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.refsGeneration &+= 1
                 let expectedRefs = self.refsGeneration
                 let fetchedRefs = await fetchRefs(cwd)
                 guard self.checkoutGeneration == expectedCheckout,
                       self.refsGeneration == expectedRefs,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitRefs = fetchedRefs
                 self.gitStatusNote = "Switched to \(refName)"
                 self.isGitBusy = false
@@ -279,7 +392,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Switch failed"
                 self.isGitBusy = false
             }
@@ -294,7 +407,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         pull: @escaping @MainActor (String) async throws -> Void,
         onPulled: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
-        guard workspaceRoot == cwd else { return nil }
+        guard Self.pathsEqualExactUTF8(workspaceRoot, cwd) else { return nil }
         actionTask?.cancel()
         let expectedCheckout = checkoutGeneration
         actionGeneration &+= 1
@@ -308,7 +421,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Pulled"
                 self.isGitBusy = false
                 onPulled()
@@ -316,7 +429,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.actionGeneration == expectedAction,
-                      self.workspaceRoot == cwd else { return }
+                      Self.pathsEqualExactUTF8(self.workspaceRoot, cwd) else { return }
                 self.gitStatusNote = "Pull failed"
                 self.isGitBusy = false
             }

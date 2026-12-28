@@ -234,6 +234,51 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(changedCount == 2)
 
     // Root becomes a repo -> resets back to root workspace cleanly.
+    var summaryChangedCount = 0
+    // Same selected sub-repo changes branch or dirty count -> fires onSubRepoSummaryChanged.
+    let tBranch = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "feat/sync", clean: false, dirtyCount: 3),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 },
+        onSubRepoSummaryChanged: { summaryChangedCount += 1 }
+    )!
+    await tBranch.value
+    precondition(controller.selectedSubRepoBranch == "feat/sync")
+    precondition(controller.selectedSubRepoSummary?.dirtyCount == 3)
+    precondition(!controller.isRefreshingSubRepos)
+    precondition(changedCount == 2)
+    precondition(summaryChangedCount == 1)
+
+    // Unchanged sub-repo summary does not re-fire onSubRepoSummaryChanged.
+    let tSame = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "feat/sync", clean: false, dirtyCount: 3),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { changedCount += 1 },
+        onSubRepoSummaryChanged: { summaryChangedCount += 1 }
+    )!
+    await tSame.value
+    precondition(summaryChangedCount == 1)
+
+    // Transient nil fetch clears isRefreshingSubRepos while preserving existing sub-repo state.
+    let tNil = controller.refreshSubRepos(fetch: { _ in nil })!
+    await tNil.value
+    precondition(!controller.isRefreshingSubRepos)
+    precondition(controller.selectedSubRepoBranch == "feat/sync")
+
     let t3 = controller.refreshSubRepos(
         fetch: { _ in
             VcsSubRepoDiscovery(isRootRepo: true, subRepos: [], truncated: false)
@@ -266,8 +311,124 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(controller.selectedSubRepoPath == nil)
 }
 
+@MainActor private func checkSubRepoPathSanitizationAndDeduplication() async {
+    typealias Controller = LiveGitChangesController<String, String>
+    let rejected = [
+        "", "   ", ".", "..", "../escape", "a/../b", "./sub", "a/./b", "/abs", "/services/api",
+        "C:foo", "C:/abs", "foo:bar", "sub\\win", "sub\u{0000}evil", "sub\u{001F}evil",
+        "sub\u{007F}evil", "sub\nevil", "sub\tevil", "a//b", ".git", ".GIT", "apps/.git", ".git/hooks",
+        "a/b/c/d/e/f/g/h/i", String(repeating: "a", count: 257), String(repeating: "\u{4E2D}", count: 86),
+        "../\u{0301}escape", "/\u{0301}abs",
+    ]
+    for path in rejected {
+        precondition(Controller.normalizeSafeSubRepoPath(path) == nil, "expected rejection for \(path)")
+        precondition(Controller.joinSubRepoPath(root: "/remote/workspace", subRepo: path) == nil)
+    }
+    precondition(Controller.normalizeSafeSubRepoPath("%2e%2e") == "%2e%2e")
+    precondition(Controller.normalizeSafeSubRepoPath("\u{0085}repo") == "\u{0085}repo")
+    precondition(Controller.normalizeSafeSubRepoPath("\u{0009}  services/api/ \u{FEFF}") == "services/api")
+    precondition(Controller.normalizeSafeSubRepoPath("a/b/c/d/e/f/g/h") == "a/b/c/d/e/f/g/h")
+    precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "a", count: 256)) != nil)
+    precondition(Controller.normalizeSafeSubRepoPath(String(repeating: "\u{4E2D}", count: 85) + "a") != nil)
+    precondition(Controller.normalizeSafeSubRepoPath("services/api/") == "services/api")
+    precondition(Controller.normalizeSafeSubRepoPath("  packages/web/app/  ") == "packages/web/app")
+    precondition(Controller.normalizeSafeSubRepoPath("..api") == "..api")
+    precondition(
+        Controller.joinSubRepoPath(root: "/remote/workspace/", subRepo: "services/api/")
+            == "/remote/workspace/services/api"
+    )
+
+    let controller = Controller(workspaceRoot: "/remote/workspace/")
+    let tSanitize = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "../escape", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "C:foo", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "apps/.git", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "services/api/", branch: "main", clean: false, dirtyCount: 2),
+                VcsSubRepoSummary(path: "services/api", branch: "dup", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: "frontend", branch: "dev", clean: true, dirtyCount: 0),
+            ],
+            truncated: false
+        )
+    }!
+    await tSanitize.value
+    precondition(controller.subRepos.map(\.path) == ["services/api", "frontend"])
+    precondition(controller.selectedSubRepoPath == "services/api")
+    precondition(controller.selectedSubRepoBranch == "main")
+    precondition(controller.selectedSubRepoSummary?.dirtyCount == 2)
+    precondition(controller.workspaceRoot == "/remote/workspace/services/api")
+    precondition(!controller.selectSubRepo("../escape"))
+    precondition(!controller.selectSubRepo("services/api/"))
+    precondition(controller.selectSubRepo("frontend/"))
+    precondition(controller.selectedSubRepoPath == "frontend")
+    precondition(controller.workspaceRoot == "/remote/workspace/frontend")
+
+    let tAllInvalid = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "../escape", branch: "evil", clean: true, dirtyCount: 0),
+                VcsSubRepoSummary(path: ".git", branch: "evil", clean: true, dirtyCount: 0),
+            ],
+            truncated: false
+        )
+    }!
+    await tAllInvalid.value
+    precondition(controller.subRepos.isEmpty)
+    precondition(controller.selectedSubRepoPath == nil)
+    precondition(controller.workspaceRoot == "/remote/workspace/")
+
+    // Distinct UTF-8 spellings (NFC vs NFD) must not collapse under Swift canonical String equality.
+    let nfc = "caf\u{00E9}"
+    let nfd = "cafe\u{0301}"
+    var unicodeRootChanges = 0
+    let tUnicode = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: nfc, branch: "nfc", clean: true, dirtyCount: 0),
+                    VcsSubRepoSummary(path: nfd, branch: "nfd", clean: false, dirtyCount: 1),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { unicodeRootChanges += 1 }
+    )!
+    await tUnicode.value
+    precondition(controller.subRepos.count == 2)
+    precondition(controller.subRepos[0].id != controller.subRepos[1].id)
+    precondition(controller.isSubRepoSelected(nfc) && !controller.isSubRepoSelected(nfd))
+    precondition(controller.selectedSubRepoBranch == "nfc")
+    precondition(controller.selectSubRepo(nfd))
+    precondition(controller.isSubRepoSelected(nfd) && !controller.isSubRepoSelected(nfc))
+    precondition(controller.selectedSubRepoBranch == "nfd")
+    precondition(Controller.pathsEqualExactUTF8(controller.workspaceRoot, "/remote/workspace/\(nfd)"))
+    precondition(!controller.selectSubRepo(nfd))
+
+    let tUnicodeFallback = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: nfc, branch: "nfc", clean: true, dirtyCount: 0),
+                ],
+                truncated: false
+            )
+        },
+        onEffectiveRootChanged: { unicodeRootChanges += 1 }
+    )!
+    await tUnicodeFallback.value
+    precondition(controller.isSubRepoSelected(nfc))
+    precondition(Controller.pathsEqualExactUTF8(controller.workspaceRoot, "/remote/workspace/\(nfc)"))
+    precondition(unicodeRootChanges == 2)
+}
+
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()
 await checkStaleSwitchBranchRefsCannotOverwriteNewCheckout()
 await checkStaleErrorAndModeSwitchDoNotOverwriteNewerResult()
 await checkSubRepoDiscoverySelectionAndFallback()
+await checkSubRepoPathSanitizationAndDeduplication()
 print("Live Git changes generation isolation tests passed.")

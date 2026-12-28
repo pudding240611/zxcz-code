@@ -4,6 +4,10 @@ import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 
 import { parseReviewInlineComments } from "./reviewCommentSelection";
 import { getCachedNativeReviewDiffData } from "./nativeReviewDiffAdapter";
+import {
+  filterReviewInlineCommentsForSection,
+  resolveRemoteSubRepoScopedSectionId,
+} from "./remoteSubRepos";
 import { getCachedReviewParsedDiff } from "./reviewState";
 import {
   applyReviewDiffMetadata,
@@ -149,22 +153,32 @@ export function useReviewDiffData(input: {
   readonly environmentId: EnvironmentId | undefined;
   readonly cwd: string | null;
   readonly selectedSection: ReviewSectionItem | null;
+  readonly remoteSubRepoPath?: string | null;
   readonly draftMessage: string;
   readonly draftContext: OrchestrationMessageContext | undefined;
   /** Shows one folder of a turn's patch; `folders` lists every folder, NUL-separated. */
   readonly repositoryFilter: { readonly folder: string; readonly folders: string } | null;
 }) {
-  const { draftMessage, draftContext, selectedSection, threadKey } = input;
+  const {
+    draftMessage,
+    draftContext,
+    remoteSubRepoPath = null,
+    selectedSection,
+    threadKey,
+  } = input;
   const messages = useMessages();
   const locale = useLocale();
-  const selectedSectionId = selectedSection?.id ?? null;
+  const scopedSectionId = resolveRemoteSubRepoScopedSectionId({
+    section: selectedSection,
+    remoteSubRepoPath,
+  });
   const source = selectedSection?.source;
   const lazySource = source?.truncated && source.files ? source : null;
   const sectionDiff: ReviewParsedDiff = lazySource
     ? { kind: "empty" }
     : getCachedReviewParsedDiff({
         threadKey,
-        sectionId: selectedSection?.id ?? null,
+        sectionId: scopedSectionId,
         diff: selectedSection?.diff,
         resolve: messages,
         locale,
@@ -285,11 +299,13 @@ export function useReviewDiffData(input: {
   );
   const inlineReviewComments = parseReviewInlineComments(draftMessage, draftContext, messages);
   const selectedSectionInlineComments = useMemo(() => {
-    if (!selectedSectionId || inlineReviewComments.length === 0) {
-      return EMPTY_INLINE_REVIEW_COMMENTS;
-    }
-    return inlineReviewComments.filter((comment) => comment.sectionId === selectedSectionId);
-  }, [inlineReviewComments, selectedSectionId]);
+    const filtered = filterReviewInlineCommentsForSection({
+      comments: inlineReviewComments,
+      section: selectedSection,
+      remoteSubRepoPath,
+    });
+    return filtered.length === 0 ? EMPTY_INLINE_REVIEW_COMMENTS : filtered;
+  }, [inlineReviewComments, selectedSection, remoteSubRepoPath]);
   const shownDiff = useMemo(
     () => filterPullRequestTestFiles(parsedDiff, hideTestFiles),
     [parsedDiff, hideTestFiles],
