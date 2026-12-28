@@ -3308,6 +3308,20 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
         result: { content: [{ type: "text", text: "ok" }] },
       });
     }
+    if (gitStatusCalls === 3) {
+      // Outer success: true with nested output.error must still upgrade get_git_status to strict mode.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: { error: "fatal: auth failed" },
+          },
+          content: [{ type: "text", text: "fatal: password=nested_out_err_sec5" }],
+        },
+      });
+    }
     // Structured failure with object error and no top-level isError must still upgrade to strict redaction,
     // scrubbing serialized JSON credentials and inline Cookie headers in content[].text.
     return Response.json({
@@ -3342,9 +3356,11 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               'Failed: {"env":{"CUSTOM_ENV":"env_sub_sec1","PIN":4321,"NODE_ENV":"production"},"token":{"access":"obj_tok_sec2","code":8888},"num_token_err":{"secret":7777}}\n' +
               'token=plain_tok_sec3 password="plain_pw_sec4" secret=plain_sec5 after_observation_token=obs_keep_123\n' +
               'password="$VAR" token="${API_TOKEN}" secret=\'$MY_SEC\' password=$BARE_VAR token=${API_TOKEN} ' +
-              '{"note":"token=${API_TOKEN}"} ' +
+              '{"note":"token=${API_TOKEN}"} {"note":"password="} {"note":"secret=O\'Reilly_sec"} {"note":"secret=\\"unclosed_sec"} ' +
               'password="$2b$12$bcrypthashsecret123456" secret="${DB_PASS:-fallback_inline_sec}" ' +
-              "secret=${DB_PASS:-bare_fallback_sec}\n" +
+              "secret=${DB_PASS:-bare_fallback_sec} " +
+              "secret=${DB_PASS:-\"quoted_fallback_sec1\"} secret=${DB_PASS:-'sq_fallback_sec2'} " +
+              'password="$VAR"concat_suffix_sec3 token=${API_TOKEN}concat_tok_sec4\n' +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
               "token='$API_TOKEN!",
@@ -3397,13 +3413,27 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).toContain("password=$BARE_VAR");
     expect(prefixedMixedText).toContain("token=${API_TOKEN}");
     expect(prefixedMixedText).toContain('{"note":"token=${API_TOKEN}"}');
+    expect(prefixedMixedText).toContain('{"note":"password="}');
+    expect(prefixedMixedText).toContain('{"note":"secret=[redacted-secret]"}');
+    expect(prefixedMixedText).not.toContain("Reilly_sec");
+    expect(prefixedMixedText).not.toContain("unclosed_sec");
     expect(prefixedMixedText).not.toContain("bcrypthashsecret123456");
     expect(prefixedMixedText).not.toContain("fallback_inline_sec");
     expect(prefixedMixedText).not.toContain("bare_fallback_sec");
+    expect(prefixedMixedText).not.toContain("quoted_fallback_sec1");
+    expect(prefixedMixedText).not.toContain("sq_fallback_sec2");
+    expect(prefixedMixedText).not.toContain("concat_suffix_sec3");
+    expect(prefixedMixedText).not.toContain("concat_tok_sec4");
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
     expect(prefixedMixedText).not.toContain('"$VAR!');
     expect(prefixedMixedText).not.toContain('"$VAR\\"');
     expect(prefixedMixedText).not.toContain("'$API_TOKEN!");
+
+    const nestedErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(nestedErrRes.content[0]!.text).not.toContain("nested_out_err_sec5");
   } finally {
     proxy.close();
   }

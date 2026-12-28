@@ -444,19 +444,24 @@ const COOKIE_ATTR_NAME_STICKY = /[A-Za-z0-9!#$%&'*+.^_`|~/-]+/y;
 const COOKIE_SEP_STICKY = /[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*/y;
 const SET_COOKIE_SEP_STICKY =
   /(?:[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=))/y;
+const SET_COOKIE_FOLD_COMMA_STICKY =
+  /,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=)/y;
 const HTTP_EXPIRES_DATE_STICKY =
   /(?:[A-Za-z]{3,9},\s+\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})|[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?![A-Za-z0-9])/iy;
 const SHARED_JSON_HEADER_ARRAY_OPENER_RE =
   /("(?:(?:http\.(?:request|response)\.header\.)?(?:authorization|proxy-authorization|cookie|set-cookie|cf-access-client-secret|cf-access-jwt-assertion|x-api-key|x-auth-token|x-session-token|x-access-token|x-csrf-token|x-xsrf-token))"[ \t]*:[ \t]*\[)/gi;
 const JSON_NUMBER_STICKY = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const SHELL_VAR_REF_EXACT = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/;
-const BARE_SHELL_VAR_REF_STICKY =
-  /\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(?=$|[\s"'\\,;&)}\]])/y;
 const INLINE_CREDENTIAL_ASSIGNMENT_PREFIX =
-  /(?<![A-Za-z0-9_./"-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?token|private[_-]?token|csrf[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|_authToken|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|webhook[_-]?secret|signing[_-]?secret|secret|db[_-]?password|database[_-]?password|password|passwd|pwd))([^\S\r\n\u2028\u2029]*[:=](?!=)[^\S\r\n\u2028\u2029]*)/gi;
+  /(?<![A-Za-z0-9_./-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?token|private[_-]?token|csrf[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|_authToken|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|webhook[_-]?secret|signing[_-]?secret|secret|db[_-]?password|database[_-]?password|password|passwd|pwd))([^\S\r\n\u2028\u2029]*[:=](?!=)[^\S\r\n\u2028\u2029]*)/gi;
 const LINE_TERMINATOR_GLOBAL = /[\r\n\u2028\u2029]/g;
 
-function scanQuotedHeaderSpan(text: string, start: number, end: number): number {
+function scanQuotedHeaderSpan(
+  text: string,
+  start: number,
+  end: number,
+  stopAtUnescapedQuote: '"' | "'" | null = null,
+): number {
   if (start >= end) return -1;
   const first = text[start]!;
   if (first === '"' || first === "'") {
@@ -467,6 +472,7 @@ function scanQuotedHeaderSpan(text: string, start: number, end: number): number 
         continue;
       }
       if (text[i] === first) return i + 1;
+      if (stopAtUnescapedQuote !== null && text[i] === stopAtUnescapedQuote) return i;
       i += 1;
     }
     return end;
@@ -475,12 +481,16 @@ function scanQuotedHeaderSpan(text: string, start: number, end: number): number 
     const quote = text[start + 1]!;
     let i = start + 2;
     while (i < end) {
-      if (text[i] === quote) {
+      const ch = text[i]!;
+      if (ch === quote || (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote)) {
         let backslashes = 0;
         while (i - 1 - backslashes >= start + 2 && text[i - 1 - backslashes] === "\\") {
           backslashes += 1;
         }
-        if (backslashes === 1) return i + 1;
+        if (ch === quote && backslashes === 1) return i + 1;
+        if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote && backslashes % 2 === 0) {
+          return i;
+        }
       }
       i += 1;
     }
@@ -540,11 +550,19 @@ function scanBareCookieValue(
   start: number,
   lineEnd: number,
   enclosingQuote: '"' | "'" | null,
+  isSetCookie: boolean,
 ): number {
   let p = start;
   while (p < lineEnd) {
     const ch = text[p]!;
-    if (/[\s"\\,;}\]]/.test(ch)) break;
+    if (/[\s"\\;}\]]/.test(ch)) break;
+    if (isSetCookie && ch === ",") {
+      SET_COOKIE_FOLD_COMMA_STICKY.lastIndex = p;
+      const foldMatch = SET_COOKIE_FOLD_COMMA_STICKY.exec(text);
+      if (foldMatch && foldMatch.index + foldMatch[0].length <= lineEnd) {
+        break;
+      }
+    }
     if (ch === "'" && enclosingQuote === "'") {
       const isIntraWord =
         p > start &&
@@ -651,14 +669,18 @@ function scanInlineCookieValue(
     const attrName = nameMatch[0];
     if (p > valueStart && AUTH_HEADER_NAME_EXACT.test(attrName)) break;
     p = nameMatch.index + attrName.length;
-    if (p < lineEnd && text[p] === "=") {
-      p += 1;
+    let eqPos = p;
+    while (eqPos < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[eqPos]!)) eqPos += 1;
+    if (eqPos < lineEnd && text[eqPos] === "=") {
+      p = eqPos + 1;
+      while (p < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[p]!)) p += 1;
       if (p < lineEnd && text[p] === "'") {
         const sqEnd =
           enclosingQuote !== "'"
             ? findMatchingSingleQuoteBeforeCookieBoundary(text, p, lineEnd)
             : -1;
-        p = sqEnd !== -1 ? sqEnd : scanBareCookieValue(text, p, lineEnd, enclosingQuote);
+        p =
+          sqEnd !== -1 ? sqEnd : scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
       } else {
         const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
         if (qEnd !== -1) {
@@ -669,16 +691,16 @@ function scanInlineCookieValue(
           if (dateMatch && dateMatch.index + dateMatch[0].length <= lineEnd) {
             p = dateMatch.index + dateMatch[0].length;
           } else {
-            p = scanBareCookieValue(text, p, lineEnd, enclosingQuote);
+            p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
           }
         } else {
-          p = scanBareCookieValue(text, p, lineEnd, enclosingQuote);
+          p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
         }
       }
       lastEnd = p;
     } else if (p === valueStart + attrName.length) {
       // Bare single-token cookie value without `=`.
-      p = scanBareCookieValue(text, p, lineEnd, enclosingQuote);
+      p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
       lastEnd = p;
     } else {
       // Flag attribute (e.g. HttpOnly, Secure) following `;`.
@@ -825,6 +847,8 @@ function scrubInlineCredentialAssignments(text: string): string {
   let cursor = 0;
   let cachedLt = -2;
   let lineStart = 0;
+  let quoteScanPos = 0;
+  let enclosingQuote: '"' | "'" | null = null;
   const isInsideUrl = createMonotonicUrlTokenTracker(text);
   for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
     const matchStart = match.index;
@@ -843,6 +867,37 @@ function scrubInlineCredentialAssignments(text: string): string {
       cachedLt = prevLineEnd;
     }
     const lineEnd = cachedLt === -1 ? text.length : cachedLt;
+    if (quoteScanPos < lineStart) {
+      quoteScanPos = lineStart;
+      enclosingQuote = null;
+    }
+    while (quoteScanPos < matchStart) {
+      const ch = text[quoteScanPos]!;
+      if (ch === "\\" && enclosingQuote !== null) {
+        quoteScanPos += 2;
+        continue;
+      }
+      if (enclosingQuote === null && (ch === '"' || ch === "'")) {
+        if (ch === "'" && quoteScanPos > lineStart && /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!)) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = ch;
+      } else if (ch === enclosingQuote) {
+        if (
+          ch === "'" &&
+          quoteScanPos > lineStart &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!) &&
+          quoteScanPos + 1 < lineEnd &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos + 1]!)
+        ) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = null;
+      }
+      quoteScanPos += 1;
+    }
     const prevChar = matchStart > 0 ? text[matchStart - 1] : "";
     if (prevChar !== "?" && prevChar !== "&" && isInsideUrl(lineStart, matchStart)) {
       continue;
@@ -853,48 +908,65 @@ function scrubInlineCredentialAssignments(text: string): string {
     ) {
       continue;
     }
-    const qEnd = scanQuotedHeaderSpan(text, valueStart, lineEnd);
-    if (qEnd !== -1) {
-      const inner = extractClosedQuotedInner(text.slice(valueStart, qEnd));
+    let p = valueStart;
+    let braceDepth = 0;
+    let firstQEnd = -1;
+    while (p < lineEnd) {
+      const ch = text[p]!;
+      if (enclosingQuote !== null && ch === enclosingQuote) {
+        break;
+      }
       if (
-        inner !== null &&
-        (isAlreadyScrubbedJsonValue(inner) || SHELL_VAR_REF_EXACT.test(inner))
+        ch === "'" &&
+        p > valueStart &&
+        /[A-Za-z0-9]/.test(text[p - 1]!) &&
+        p + 1 < lineEnd &&
+        /[A-Za-z0-9]/.test(text[p + 1]!)
       ) {
+        p += 1;
         continue;
       }
-      out += `${text.slice(cursor, matchStart)}${key}${sep}${REDACTED_SECRET}`;
-      cursor = qEnd;
-      continue;
-    }
-    BARE_SHELL_VAR_REF_STICKY.lastIndex = valueStart;
-    const bareVarMatch = BARE_SHELL_VAR_REF_STICKY.exec(text);
-    if (bareVarMatch && bareVarMatch.index + bareVarMatch[0].length <= lineEnd) {
-      continue;
-    }
-    let valEnd = valueStart;
-    let braceDepth = 0;
-    while (valEnd < lineEnd) {
-      const ch = text[valEnd]!;
-      if (ch === "$" && valEnd + 1 < lineEnd && text[valEnd + 1] === "{") {
+      if (
+        ch === '"' ||
+        ch === "'" ||
+        (ch === "\\" && p + 1 < lineEnd && (text[p + 1] === '"' || text[p + 1] === "'"))
+      ) {
+        const qSpanEnd = scanQuotedHeaderSpan(text, p, lineEnd, enclosingQuote);
+        if (qSpanEnd > p) {
+          if (p === valueStart) firstQEnd = qSpanEnd;
+          p = qSpanEnd;
+          continue;
+        }
+      }
+      if (ch === "$" && p + 1 < lineEnd && text[p + 1] === "{") {
         braceDepth += 1;
-        valEnd += 2;
+        p += 2;
         continue;
       }
       if (ch === "}" && braceDepth > 0) {
         braceDepth -= 1;
-        valEnd += 1;
+        p += 1;
         continue;
       }
-      if (/[\s"'\\,;&)}\]]/.test(ch)) break;
-      valEnd += 1;
+      if (braceDepth === 0 && /[\s\\,;&)}\]]/.test(ch)) {
+        break;
+      }
+      p += 1;
     }
+    const valEnd = p;
     if (valEnd <= valueStart) continue;
-    const bareValue = text.slice(valueStart, valEnd);
-    if (SHELL_VAR_REF_EXACT.test(bareValue) || isAlreadyScrubbedJsonValue(bareValue)) {
+    const rawVal = text.slice(valueStart, valEnd);
+    const singleInner = firstQEnd === valEnd ? extractClosedQuotedInner(rawVal) : null;
+    if (singleInner !== null) {
+      if (isAlreadyScrubbedJsonValue(singleInner) || SHELL_VAR_REF_EXACT.test(singleInner)) {
+        continue;
+      }
+    } else if (isAlreadyScrubbedJsonValue(rawVal) || SHELL_VAR_REF_EXACT.test(rawVal)) {
       continue;
     }
     out += `${text.slice(cursor, matchStart)}${key}${sep}${REDACTED_SECRET}`;
     cursor = valEnd;
+    quoteScanPos = Math.max(quoteScanPos, valEnd);
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }
@@ -2905,29 +2977,62 @@ function extractRequestedJobControlIds(
   return ids;
 }
 
+function hasEnvelopeErrorRecord(rec: Readonly<Record<string, unknown>> | undefined): boolean {
+  if (!rec) return false;
+  if (rec.success === false || rec.ok === false || rec.isError === true || rec.is_error === true) {
+    return true;
+  }
+  for (const field of [rec.error, rec.error_kind, rec.error_code]) {
+    if (field !== undefined && field !== null && field !== false && field !== "") {
+      return true;
+    }
+  }
+  const exitCode =
+    typeof rec.exit_code === "number"
+      ? rec.exit_code
+      : typeof rec.exitCode === "number"
+        ? rec.exitCode
+        : undefined;
+  if (exitCode !== undefined && exitCode !== 0) {
+    if ((rec.non_git_project === true || rec.is_git_repo === false) && exitCode === 128) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): boolean {
   const rawSc = asOptionalRecord(result.structuredContent);
-  const structuredError =
-    rawSc !== undefined &&
-    (rawSc.success === false ||
-      rawSc.ok === false ||
-      rawSc.isError === true ||
-      rawSc.is_error === true ||
-      (rawSc.error !== undefined &&
-        rawSc.error !== null &&
-        rawSc.error !== false &&
-        rawSc.error !== ""));
-  return (
-    structuredError ||
-    result.isError === true ||
-    result.is_error === true ||
-    result.ok === false ||
-    result.success === false ||
-    (result.error !== undefined &&
-      result.error !== null &&
-      result.error !== false &&
-      result.error !== "")
-  );
+  if (
+    hasEnvelopeErrorRecord(result) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(result.output)) ||
+    hasEnvelopeErrorRecord(rawSc) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(rawSc?.output)) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(rawSc?.result))
+  ) {
+    return true;
+  }
+  if (rawSc === undefined && Array.isArray(result.content) && result.content.length > 0) {
+    const first = asOptionalRecord(result.content[0]);
+    if (first && typeof first.text === "string") {
+      const trimmed = first.text.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = asOptionalRecord(JSON.parse(trimmed));
+          if (parsed && asOptionalRecord(parsed.output) !== undefined) {
+            return (
+              hasEnvelopeErrorRecord(parsed) ||
+              hasEnvelopeErrorRecord(asOptionalRecord(parsed.output))
+            );
+          }
+        } catch {
+          // Ignore non-JSON text blocks.
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function selectBindingProbe(

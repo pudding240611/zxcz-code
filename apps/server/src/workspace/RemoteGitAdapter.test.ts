@@ -4255,6 +4255,7 @@ effectIt.effect(
                       '{"cookie":["nullpre=sec1", null, 0, true, {}, {"v":"objsec2"}, "nullpost=sec3"]}\n' +
                       '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
                       'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
+                      "Cookie: prefs=a,b_comma_sec1; sid=after_comma_sec2\n" +
                       'Cookie: expires="cookie_exp_sec1"; sid=cookie_exp_sec2\n' +
                       "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
                       "fatal: couldn't authenticate, Cookie: owner=O'Reilly_sec3; sid=apostrophe_sec4\n" +
@@ -4262,6 +4263,8 @@ effectIt.effect(
                       "fatal: 'couldn't send Cookie: owner=O'Reilly_sec7; sid=inner_ap_sec8' retry=true\n" +
                       'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
                       'Set-Cookie: first="fold_q_sec1"; Path=/, second=fold_q_sec2; HttpOnly\n' +
+                      'Set-Cookie: first="sp_eq_sec3", second =sp_eq_sec4; HttpOnly\n' +
+                      'Set-Cookie: first=sp_eq_sec5, second = "sp_eq_sec6"\n' +
                       'Set-Cookie: a=fold_exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT, expires="fold_exp_sec4"\n' +
                       "fatal: Set-Cookie: id=exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT rejected by upstream\n" +
                       "fatal: Set-Cookie: id=gmt_sec7; Expires=Wed, 21 Oct 2026 07:28:00 GMT retry=true\n" +
@@ -4287,6 +4290,8 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("escnullpre=sec4");
         expect(nullAndCookieErr.detail).not.toContain("escnullpost=sec5");
         expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("b_comma_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("after_comma_sec2");
         expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec1");
         expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec2");
         expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec1");
@@ -4304,6 +4309,10 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
         expect(nullAndCookieErr.detail).not.toContain("fold_q_sec1");
         expect(nullAndCookieErr.detail).not.toContain("fold_q_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec6");
         expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec3");
         expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec4");
         expect(nullAndCookieErr.detail).not.toContain("exp_sec3");
@@ -4339,7 +4348,7 @@ effectIt.effect(
           transport: longUrlTransport,
           enableReadCache: false,
         }).pipe(Effect.flip);
-        expect(longUrlErr.detail).toContain(longUrlQuery);
+        expect(longUrlErr.detail).toBe(`fatal: ${longUrlQuery}`);
 
         const zeroClosingBracketPayload = [
           '{"cookie":['.repeat(4_000),
