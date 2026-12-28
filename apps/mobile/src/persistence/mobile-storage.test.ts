@@ -172,4 +172,23 @@ describe("mobile device identity", () => {
         expect(yield* storage.loadAgentAwarenessRegistrationRecord).toBeNull();
       }),
   );
+
+  it.effect(
+    "returns parsed legacy recent-thread-shortcuts and keeps legacy key when writing new key fails",
+    () =>
+      Effect.gen(function* () {
+        const legacyPayload = JSON.stringify({
+          threads: [{ environmentId: "env-1", threadId: "t-1", title: "Saved Thread" }],
+        });
+        values.set("t3code.recent-thread-shortcuts", legacyPayload);
+        setItemAsync.mockRejectedValueOnce(new Error("Keychain locked"));
+        const storage = yield* makeStorage;
+
+        expect(yield* storage.loadRecentThreadShortcuts).toEqual([
+          { environmentId: "env-1", threadId: "t-1", title: "Saved Thread" },
+        ]);
+        expect(values.get("t3code.recent-thread-shortcuts")).toBe(legacyPayload);
+        expect(deleteItemAsync).not.toHaveBeenCalled();
+      }),
+  );
 });

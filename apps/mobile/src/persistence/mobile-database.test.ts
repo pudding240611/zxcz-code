@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   deleteDatabaseAsync: vi.fn(async () => {}),
   defaultDatabaseDirectory: undefined as string | undefined,
   legacyFileExists: false,
+  directoryListThrows: false,
   lastFileDirectory: undefined as string | undefined,
 }));
 
@@ -20,6 +21,17 @@ vi.mock("expo-sqlite", () => ({
 }));
 
 vi.mock("expo-file-system", () => ({
+  Directory: class MockDirectory {
+    constructor(directory: string) {
+      mocks.lastFileDirectory = directory;
+    }
+    list() {
+      if (mocks.directoryListThrows) {
+        throw new Error("EACCES: permission denied");
+      }
+      return mocks.legacyFileExists ? [{ name: "t3code-client.db" }] : [];
+    }
+  },
   File: class MockFile {
     constructor(directory: string) {
       mocks.lastFileDirectory = directory;
@@ -63,6 +75,7 @@ describe("offline pull request cache", () => {
   async function sqliteDatabase() {
     mocks.defaultDatabaseDirectory = undefined;
     mocks.legacyFileExists = false;
+    mocks.directoryListThrows = false;
     mocks.deleteDatabaseAsync.mockClear();
     const { sqlite, database } = await createSqliteWrapper();
     mocks.openDatabaseAsync.mockResolvedValueOnce(database);
@@ -207,5 +220,100 @@ describe("offline pull request cache", () => {
       expect((yield* Effect.result(database.loadPreferencesJson))._tag).toBe("Failure");
       expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
     }),
+  );
+
+  it.effect(
+    "never overwrites existing zxcz-client.db rows even when legacy rows have a higher timestamp",
+    () =>
+      Effect.gen(function* () {
+        const nextDb = yield* Effect.promise(createSqliteWrapper);
+        nextDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE client_cache (
+            environment_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cache_key TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (environment_id, kind, cache_key)
+          ) WITHOUT ROWID;
+        `);
+        nextDb.sqlite
+          .prepare(
+            "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
+          )
+          .run(JSON.stringify({ baseFontSize: 22 }), 10);
+        nextDb.sqlite
+          .prepare(
+            "INSERT INTO client_cache (environment_id, kind, cache_key, schema_version, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(environmentId, "shell", "k1", 1, '{"fresh":true}', 10);
+
+        const legacyDb = yield* Effect.promise(createSqliteWrapper);
+        legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE client_cache (
+            environment_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cache_key TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (environment_id, kind, cache_key)
+          ) WITHOUT ROWID;
+        `);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
+          )
+          .run(JSON.stringify({ baseFontSize: 14 }), 9999);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_cache (environment_id, kind, cache_key, schema_version, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(environmentId, "shell", "k1", 1, '{"stale":true}', 9999);
+
+        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.legacyFileExists = true;
+        mocks.directoryListThrows = false;
+        mocks.deleteDatabaseAsync.mockClear();
+        mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+          name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+        );
+
+        const database = yield* MobileDatabase.make;
+        expect(yield* database.loadPreferencesJson).toEqual(
+          Option.some({ payload: JSON.stringify({ baseFontSize: 22 }), updatedAt: 10 }),
+        );
+        expect(yield* database.loadCache(environmentId, "shell", "k1")).toEqual(
+          Option.some('{"fresh":true}'),
+        );
+      }),
+  );
+
+  it.effect(
+    "keeps legacy database untouched when directory probing fails with permission error",
+    () =>
+      Effect.gen(function* () {
+        const nextDb = yield* Effect.promise(createSqliteWrapper);
+        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.legacyFileExists = true;
+        mocks.directoryListThrows = true;
+        mocks.deleteDatabaseAsync.mockClear();
+        mocks.openDatabaseAsync.mockResolvedValueOnce(nextDb.database);
+
+        yield* MobileDatabase.make;
+        expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+        mocks.directoryListThrows = false;
+      }),
   );
 });

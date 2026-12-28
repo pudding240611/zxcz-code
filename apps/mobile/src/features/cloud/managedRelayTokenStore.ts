@@ -155,14 +155,9 @@ const saveManagedRelayAccessTokens = (
     ),
   );
 
-const clearManagedRelayAccessTokens = deleteRawKey(MANAGED_RELAY_TOKEN_CACHE_KEY).pipe(
-  Effect.andThen(
-    deleteRawKey(LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY).pipe(
-      Effect.tapError(logStoreFailure),
-      Effect.ignore,
-    ),
-  ),
-);
+// Write an empty cache tombstone to the current key before deleting the legacy key so a failed
+// legacy delete can never resurrect cleared tokens on the next launch.
+const clearManagedRelayAccessTokens = saveManagedRelayAccessTokens([]);
 
 export const managedRelayAccessTokenStore: ManagedRelay.ManagedRelayAccessTokenStore = {
   load: loadManagedRelayAccessTokens.pipe(

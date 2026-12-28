@@ -129,7 +129,7 @@ describe("mobile connection catalog storage", () => {
     () =>
       Effect.gen(function* () {
         const envId = EnvironmentId.make("env-legacy");
-        const connectionId = `bearer:${envId}:https://code.zxcz.de`;
+        const connectionId = `bearer:${envId}:https://vps.example.test`;
         const registration = new BearerConnectionRegistration({
           target: new BearerConnectionTarget({
             environmentId: envId,
@@ -140,8 +140,8 @@ describe("mobile connection catalog storage", () => {
             connectionId,
             environmentId: envId,
             label: "Legacy VPS",
-            httpBaseUrl: "https://code.zxcz.de/",
-            wsBaseUrl: "wss://code.zxcz.de/",
+            httpBaseUrl: "https://vps.example.test/",
+            wsBaseUrl: "wss://vps.example.test/",
           }),
           credential: new BearerConnectionCredential({ token: "legacy-token" }),
         });
@@ -169,7 +169,7 @@ describe("mobile connection catalog storage", () => {
   it.effect("keeps legacy connection catalog intact when writing the new key fails", () =>
     Effect.gen(function* () {
       const envId = EnvironmentId.make("env-legacy-fail");
-      const connectionId = `bearer:${envId}:https://code.zxcz.de`;
+      const connectionId = `bearer:${envId}:https://vps.example.test`;
       const registration = new BearerConnectionRegistration({
         target: new BearerConnectionTarget({
           environmentId: envId,
@@ -180,8 +180,8 @@ describe("mobile connection catalog storage", () => {
           connectionId,
           environmentId: envId,
           label: "Legacy VPS",
-          httpBaseUrl: "https://code.zxcz.de/",
-          wsBaseUrl: "wss://code.zxcz.de/",
+          httpBaseUrl: "https://vps.example.test/",
+          wsBaseUrl: "wss://vps.example.test/",
         }),
         credential: new BearerConnectionCredential({ token: "legacy-token" }),
       });
@@ -230,19 +230,19 @@ describe("mobile connection catalog storage", () => {
             {
               environmentId: bearerEnv,
               environmentLabel: "Direct VPS",
-              pairingUrl: "https://code.zxcz.de/",
-              displayUrl: "code.zxcz.de",
-              httpBaseUrl: "https://code.zxcz.de/",
-              wsBaseUrl: "wss://code.zxcz.de/",
+              pairingUrl: "https://vps.example.test/",
+              displayUrl: "vps.example.test",
+              httpBaseUrl: "https://vps.example.test/",
+              wsBaseUrl: "wss://vps.example.test/",
               bearerToken: "v0-secret-token",
             },
             {
               environmentId: relayEnv,
               environmentLabel: "Relay Host",
-              pairingUrl: "https://relay.example.com/",
-              displayUrl: "relay.example.com",
-              httpBaseUrl: "https://relay.example.com/",
-              wsBaseUrl: "wss://relay.example.com/",
+              pairingUrl: "https://relay.example.test/",
+              displayUrl: "relay.example.test",
+              httpBaseUrl: "https://relay.example.test/",
+              wsBaseUrl: "wss://relay.example.test/",
               bearerToken: null,
               relayManaged: true,
             },
@@ -263,6 +263,26 @@ describe("mobile connection catalog storage", () => {
         // Undecodable legacy v1 key must be preserved rather than deleted.
         expect(memory.values.get(LEGACY_CONNECTION_CATALOG_KEY)).toBe("{corrupt-v1");
         expect(memory.deleted).toEqual([LEGACY_CONNECTIONS_KEY]);
+      }),
+  );
+
+  it.effect(
+    "preserves unrecognized JSON object in t3code.connections instead of deleting it as empty",
+    () =>
+      Effect.gen(function* () {
+        const unknownPayload = JSON.stringify({ legacyFormatV0: [{ host: "hub.example.test" }] });
+        const memory = makeStorage({
+          [LEGACY_CONNECTIONS_KEY]: unknownPayload,
+        });
+        const catalog = yield* make().pipe(
+          Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+        );
+
+        const loaded = yield* catalog.read;
+        expect(loaded.targets).toEqual([]);
+        expect(memory.values.get(LEGACY_CONNECTIONS_KEY)).toBe(unknownPayload);
+        expect(memory.values.get(CONNECTION_CATALOG_KEY)).toBeUndefined();
+        expect(memory.deleted).toEqual([]);
       }),
   );
 });

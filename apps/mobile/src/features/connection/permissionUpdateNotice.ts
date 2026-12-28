@@ -36,9 +36,13 @@ async function loadDismissedEnvironmentIds(): Promise<Set<string>> {
       if (legacy !== null) {
         const parsedLegacy: unknown = JSON.parse(legacy);
         if (Array.isArray(parsedLegacy)) {
-          await SecureStore.setItemAsync(storageKey, legacy);
-          await SecureStore.deleteItemAsync(legacyStorageKey).catch(() => {});
           raw = legacy;
+          try {
+            await SecureStore.setItemAsync(storageKey, legacy);
+            await SecureStore.deleteItemAsync(legacyStorageKey).catch(() => {});
+          } catch {
+            // Keep legacy key intact if writing the new key fails, while still returning parsed IDs.
+          }
         }
       }
     }

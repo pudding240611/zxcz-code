@@ -54,3 +54,32 @@ it.effect("migrates legacy t3code.cloud.relay-access-tokens in place", () =>
     expect(secureStore.has("t3code.cloud.relay-access-tokens")).toBe(false);
   }),
 );
+
+it.effect(
+  "does not resurrect cleared relay tokens from legacy storage even if legacy deletion fails",
+  () =>
+    Effect.gen(function* () {
+      secureStore.clear();
+      const payload = JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            accountId: "acct-1",
+            clientId: "t3-mobile",
+            relayUrl: "https://relay.example.test",
+            thumbprint: "thumb-1",
+            scopes: ["environment:connect"],
+            accessToken: "tok-old",
+            expiresAtMillis: 9_999_999_999_999,
+          },
+        ],
+      });
+      secureStore.set("t3code.cloud.relay-access-tokens", payload);
+      const { deleteItemAsync } = yield* Effect.promise(() => import("expo-secure-store"));
+      vi.mocked(deleteItemAsync).mockRejectedValueOnce(new Error("delete failed"));
+
+      yield* managedRelayAccessTokenStore.clear;
+
+      expect(yield* managedRelayAccessTokenStore.load).toEqual([]);
+    }),
+);

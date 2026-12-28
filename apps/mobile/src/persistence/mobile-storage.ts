@@ -134,12 +134,23 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
   const readWithLegacyMigration = Effect.fn("MobileStorage.readWithLegacyMigration")(function* (
     key: string,
     legacyKey: string,
+    options?: { readonly returnLegacyOnWriteFailure?: boolean },
   ) {
     const existing = yield* secureStorage.getItem(key);
     if (existing !== null) return existing.trim() ? existing : null;
     const legacy = yield* secureStorage.getItem(legacyKey);
     if (!legacy?.trim()) return null;
-    yield* secureStorage.setItem(key, legacy);
+    if (options?.returnLegacyOnWriteFailure) {
+      const writeResult = yield* Effect.result(secureStorage.setItem(key, legacy));
+      if (writeResult._tag === "Failure") {
+        yield* Effect.logWarning(
+          "Could not persist migrated legacy mobile storage key; keeping legacy value.",
+        ).pipe(Effect.annotateLogs({ key, legacyKey, error: writeResult.failure }));
+        return legacy;
+      }
+    } else {
+      yield* secureStorage.setItem(key, legacy);
+    }
     yield* removeLegacyBestEffort(legacyKey);
     return legacy;
   });
@@ -147,10 +158,11 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
   const readJson = Effect.fn("MobileStorage.readJson")(function* <A>(
     key: string,
     legacyKey?: string,
+    options?: { readonly returnLegacyOnWriteFailure?: boolean },
   ) {
     const raw =
       (legacyKey
-        ? yield* readWithLegacyMigration(key, legacyKey)
+        ? yield* readWithLegacyMigration(key, legacyKey, options)
         : yield* secureStorage.getItem(key)) ?? "";
     return parseJson<A>(key, raw);
   });
@@ -218,7 +230,9 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
 
   const loadRecentThreadShortcuts = readJson<{
     readonly threads?: ReadonlyArray<RecentThreadShortcut>;
-  }>(RECENT_THREAD_SHORTCUTS_KEY, LEGACY_RECENT_THREAD_SHORTCUTS_KEY).pipe(
+  }>(RECENT_THREAD_SHORTCUTS_KEY, LEGACY_RECENT_THREAD_SHORTCUTS_KEY, {
+    returnLegacyOnWriteFailure: true,
+  }).pipe(
     Effect.map((parsed) =>
       pipe(
         parsed?.threads ?? [],

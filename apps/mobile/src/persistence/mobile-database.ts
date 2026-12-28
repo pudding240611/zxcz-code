@@ -136,8 +136,13 @@ async function probeLegacyDatabase(
   }
   if (!directory) return "missing";
   try {
-    const { File } = await import("expo-file-system");
-    return new File(normalizeDirectoryUri(directory), LEGACY_DATABASE_NAME).exists
+    const fileSystem = await import("expo-file-system");
+    const normalizedDirectory = normalizeDirectoryUri(directory);
+    if (typeof fileSystem.Directory === "function") {
+      const entries = new fileSystem.Directory(normalizedDirectory).list();
+      return entries.some((entry) => entry.name === LEGACY_DATABASE_NAME) ? "exists" : "missing";
+    }
+    return new fileSystem.File(normalizedDirectory, LEGACY_DATABASE_NAME).exists
       ? "exists"
       : "missing";
   } catch {
@@ -197,10 +202,7 @@ async function migrateLegacyDatabase(
         await transaction.runAsync(
           `INSERT INTO client_preferences (singleton, payload, updated_at)
            VALUES (1, ?, ?)
-           ON CONFLICT (singleton) DO UPDATE SET
-             payload = excluded.payload,
-             updated_at = excluded.updated_at
-           WHERE excluded.updated_at > client_preferences.updated_at`,
+           ON CONFLICT (singleton) DO NOTHING`,
           migratedPreferences.payload,
           migratedPreferences.updatedAt,
         );
@@ -210,11 +212,7 @@ async function migrateLegacyDatabase(
           `INSERT INTO client_cache
             (environment_id, kind, cache_key, schema_version, payload, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (environment_id, kind, cache_key) DO UPDATE SET
-             schema_version = excluded.schema_version,
-             payload = excluded.payload,
-             updated_at = excluded.updated_at
-           WHERE excluded.updated_at > client_cache.updated_at`,
+           ON CONFLICT (environment_id, kind, cache_key) DO NOTHING`,
           row.environment_id,
           row.kind,
           row.cache_key,

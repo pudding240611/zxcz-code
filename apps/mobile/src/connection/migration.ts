@@ -29,7 +29,7 @@ const LegacySavedRemoteConnection = Schema.Struct({
 });
 
 const LegacyConnectionDocument = Schema.Struct({
-  connections: Schema.optionalKey(Schema.Array(LegacySavedRemoteConnection)),
+  connections: Schema.Array(LegacySavedRemoteConnection),
 });
 const decodeLegacyConnectionDocument = Schema.decodeUnknownEffect(LegacyConnectionDocument);
 const decodeLegacyCatalogJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -108,5 +108,5 @@ export const migrateLegacyConnectionCatalog = Effect.fn(
     ),
   );
 
-  return (legacy.connections ?? []).reduce(migrateConnection, EMPTY_CONNECTION_CATALOG_DOCUMENT);
+  return legacy.connections.reduce(migrateConnection, EMPTY_CONNECTION_CATALOG_DOCUMENT);
 });
