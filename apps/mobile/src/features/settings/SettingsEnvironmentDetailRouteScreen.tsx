@@ -227,7 +227,8 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
             {connected && capabilities?.crossProjectMemory === true ? (
               <MemoryAccessSection environmentId={environmentId} />
             ) : null}
-            {connected && capabilities?.environmentProfile === true ? (
+            {connected &&
+            (capabilities?.environmentProfile === true || capabilities?.profileRoaming === true) ? (
               <EnvironmentProfileSection environmentId={environmentId} />
             ) : null}
             {outdated ? (

@@ -39,7 +39,7 @@ describe("upsertSideStoreSource", () => {
           "https://github.com/pudding240611/zxcz-code/releases/download/ios-v2.4.0-b1/zxcz-code-2.4.0-b1-ios-sidestore.ipa",
         size: 42_000_000,
         sha256: "abc123",
-        minOSVersion: "26.0",
+        minOSVersion: "18.0",
       },
     ]);
 

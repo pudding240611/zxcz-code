@@ -254,12 +254,18 @@ const relayUrl =
   readEnvName(repoEnv, "T3CODE_RELAY_URL", "EXPO_PUBLIC_T3CODE_RELAY_URL") ??
   null;
 
+const DEFAULT_SIDESTORE_SOURCE_URL =
+  "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json";
+const sidestoreSourceUrl = isIosPersonalTeamBuild
+  ? readEnv(repoEnv, "SIDESTORE_SOURCE_URL")?.trim() || DEFAULT_SIDESTORE_SOURCE_URL
+  : null;
+
 const config: ExpoConfig = {
   name: appDisplayName,
   slug: "zxcz-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.4.0",
+  version: readEnv(repoEnv, "MOBILE_VERSION") ?? "2.5.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -294,6 +300,8 @@ const config: ExpoConfig = {
       },
       NSLocalNetworkUsageDescription:
         "Allow zxcz Code to connect to zxcz Code servers on your local network or tailnet.",
+      NSFaceIDUsageDescription: "Allow zxcz Code to access your Face ID biometric data.",
+      ...(isIosPersonalTeamBuild ? { LSApplicationQueriesSchemes: ["sidestore"] } : {}),
       // Built with the iOS 27 SDK, only view controllers can hide or style the status bar.
       UIViewControllerBasedStatusBarAppearance: true,
       NSPhotoLibraryAddUsageDescription: "Allow zxcz Code to save images to your photo library.",
@@ -493,6 +501,9 @@ const config: ExpoConfig = {
   extra: {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
+    sidestore: {
+      sourceUrl: sidestoreSourceUrl,
+    },
     relay: {
       url: relayUrl,
     },

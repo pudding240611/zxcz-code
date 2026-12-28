@@ -12,6 +12,9 @@ import { buildReviewParsedDiff, type ReviewParsedDiff } from "./reviewModel";
 const EMPTY_REVIEW_SECTION_FILE_IDS = Object.freeze<
   Readonly<Record<string, ReadonlyArray<string> | undefined>>
 >({});
+const EMPTY_REVIEW_BASE_REFS = Object.freeze<Readonly<Record<string, string | null | undefined>>>(
+  {},
+);
 const EMPTY_REVIEW_SELECTED_SECTION_ID_ATOM = Atom.make<string | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:review:selected-section-id:null"),
@@ -19,6 +22,10 @@ const EMPTY_REVIEW_SELECTED_SECTION_ID_ATOM = Atom.make<string | null>(null).pip
 const EMPTY_REVIEW_SELECTED_SUB_REPO_PATH_ATOM = Atom.make<string | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:review:selected-sub-repo-path:null"),
+);
+const EMPTY_REVIEW_SELECTED_BASE_REF_BY_CWD_ATOM = Atom.make(EMPTY_REVIEW_BASE_REFS).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:review:selected-base-ref-by-cwd:null"),
 );
 const EMPTY_REVIEW_SECTION_FILE_IDS_ATOM = Atom.make(EMPTY_REVIEW_SECTION_FILE_IDS).pipe(
   Atom.keepAlive,
@@ -36,6 +43,13 @@ const reviewSelectedSubRepoPathByThreadKeyAtom = Atom.family((threadKey: string)
   Atom.make<string | null>(null).pipe(
     Atom.keepAlive,
     Atom.withLabel(`mobile:review:selected-sub-repo-path:${threadKey}`),
+  ),
+);
+
+const reviewSelectedBaseRefByCwdAtom = Atom.family((threadKey: string) =>
+  Atom.make(EMPTY_REVIEW_BASE_REFS).pipe(
+    Atom.keepAlive,
+    Atom.withLabel(`mobile:review:selected-base-ref-by-cwd:${threadKey}`),
   ),
 );
 
@@ -80,6 +94,7 @@ export interface ReviewCacheForThread {
   readonly threadKey: string | null;
   readonly selectedSectionId: string | null;
   readonly selectedSubRepoPath: string | null;
+  readonly selectedBaseRefByCwd: Readonly<Record<string, string | null | undefined>>;
   readonly expandedFileIdsBySection: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
   readonly revealedLargeFileIdsBySection: Readonly<
     Record<string, ReadonlyArray<string> | undefined>
@@ -115,6 +130,11 @@ export function useReviewCacheForThread(input: {
       ? reviewSelectedSubRepoPathByThreadKeyAtom(threadKey)
       : EMPTY_REVIEW_SELECTED_SUB_REPO_PATH_ATOM,
   );
+  const selectedBaseRefByCwd = useAtomValue(
+    threadKey
+      ? reviewSelectedBaseRefByCwdAtom(threadKey)
+      : EMPTY_REVIEW_SELECTED_BASE_REF_BY_CWD_ATOM,
+  );
   const expandedFileIdsBySection = useAtomValue(
     threadKey
       ? reviewExpandedFileIdsByThreadKeyAtom(threadKey)
@@ -133,6 +153,7 @@ export function useReviewCacheForThread(input: {
     threadKey,
     selectedSectionId,
     selectedSubRepoPath,
+    selectedBaseRefByCwd,
     expandedFileIdsBySection,
     revealedLargeFileIdsBySection,
     viewedFileIdsBySection,
@@ -149,6 +170,20 @@ export function setReviewSelectedSectionId(threadKey: string, sectionId: string 
 export function setReviewSelectedSubRepoPath(threadKey: string, subRepoPath: string | null): void {
   clearReviewCommentTarget();
   appAtomRegistry.set(reviewSelectedSubRepoPathByThreadKeyAtom(threadKey), subRepoPath);
+}
+
+export function setReviewSelectedBaseRef(
+  threadKey: string,
+  cwd: string,
+  baseRef: string | null,
+): void {
+  clearReviewCommentTarget();
+  const atom = reviewSelectedBaseRefByCwdAtom(threadKey);
+  const current = appAtomRegistry.get(atom);
+  appAtomRegistry.set(atom, {
+    ...current,
+    [cwd]: baseRef,
+  });
 }
 
 export function updateReviewExpandedFileIds(

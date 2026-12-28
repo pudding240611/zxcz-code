@@ -3,7 +3,8 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import * as Application from "expo-application";
 import Constants from "expo-constants";
-import { settlePromise } from "@t3tools/client-runtime/state/runtime";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -17,6 +18,12 @@ import {
   registerHiddenUpdateTap,
   runAppUpdateCheck,
 } from "../updates/app-updates";
+import {
+  checkSideStoreUpdate,
+  isSideStoreUpdateCheckAvailable,
+  openSideStoreUpdate,
+  type SideStoreUpdateCheckResult,
+} from "../updates/sidestore-updates";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -67,9 +74,82 @@ function AppSettingsSection() {
   const build = Application.nativeBuildVersion;
   const versionWithBuild = build ? `${version} (${build})` : version;
   const versionLabel = variantLabel ? `${versionWithBuild} · ${variantLabel}` : versionWithBuild;
+  const [sideStoreCheck, setSideStoreCheck] = useState<{
+    readonly status: "idle" | "checking" | "current" | "available";
+    readonly settledUntil: number | null;
+    readonly available: Extract<
+      SideStoreUpdateCheckResult,
+      { readonly status: "available" }
+    > | null;
+  }>({ status: "idle", settledUntil: null, available: null });
+  const sideStoreConfirmationExpired = useDeadlinePassed(sideStoreCheck.settledUntil);
+  const sideStoreStatus =
+    sideStoreCheck.status === "current" && sideStoreConfirmationExpired
+      ? "idle"
+      : sideStoreCheck.status;
+  const sideStoreUpdateInFlight = useRef(false);
+  const sideStoreAvailable = isSideStoreUpdateCheckAvailable();
   const updateCheckAvailable = isAppUpdateCheckAvailable();
   const busy =
     updateState === "checking" || updateState === "downloading" || updateState === "restarting";
+
+  function promptSideStoreUpdate(
+    update: Extract<SideStoreUpdateCheckResult, { readonly status: "available" }>,
+  ) {
+    const versionText = `${update.latestVersion} (${update.latestBuildVersion})`;
+    const message = update.releaseNotes
+      ? gt("zxcz Code {version} is available in SideStore.\n\n{notes}", {
+          version: versionText,
+          notes: update.releaseNotes,
+        })
+      : gt("zxcz Code {version} is available in SideStore.", {
+          version: versionText,
+        });
+    Dialog.alert(gt("Update available"), message, [
+      { text: gt("Later"), style: "cancel" },
+      {
+        text: gt("Open in SideStore"),
+        onPress: () => {
+          void openSideStoreUpdate(update);
+        },
+      },
+    ]);
+  }
+
+  async function handleSideStoreUpdateCheck() {
+    if (sideStoreUpdateInFlight.current) return;
+    sideStoreUpdateInFlight.current = true;
+    setSideStoreCheck((prev) => ({ ...prev, status: "checking", settledUntil: null }));
+    const result = await settlePromise(() => checkSideStoreUpdate());
+    sideStoreUpdateInFlight.current = false;
+    if (result._tag === "Failure") {
+      setSideStoreCheck((prev) => ({
+        ...prev,
+        status: prev.available ? "available" : "idle",
+        settledUntil: null,
+      }));
+      Dialog.alert(
+        gt("Update check failed"),
+        errorDisplayMessage(squashAtomCommandFailure(result)) ??
+          gt("Could not reach the SideStore source."),
+      );
+      return;
+    }
+    if (result.value.status === "available") {
+      setSideStoreCheck({
+        status: "available",
+        settledUntil: null,
+        available: result.value,
+      });
+      promptSideStoreUpdate(result.value);
+      return;
+    }
+    setSideStoreCheck({
+      status: "current",
+      settledUntil: Date.now() + 3000,
+      available: null,
+    });
+  }
 
   async function checkForUpdate() {
     // disabled updates next render; the ref blocks same-frame double taps.
@@ -147,6 +227,30 @@ function AppSettingsSection() {
         target="SettingsOpenSourceLicenses"
       />
       <SettingsRow icon="doc.text" label={gt("Legal")} fullScreenTarget="SettingsLegal" />
+      {sideStoreAvailable ? (
+        <SettingsRow
+          icon="arrow.down.circle"
+          label={gt("Check for SideStore updates")}
+          value={
+            sideStoreStatus === "checking"
+              ? gt("Checking…")
+              : sideStoreStatus === "current"
+                ? gt("Up to date")
+                : sideStoreStatus === "available" && sideStoreCheck.available
+                  ? `${sideStoreCheck.available.latestVersion} (${sideStoreCheck.available.latestBuildVersion})`
+                  : undefined
+          }
+          valuePosition="trailing"
+          disabled={sideStoreStatus === "checking"}
+          onPress={() => {
+            if (sideStoreStatus === "available" && sideStoreCheck.available) {
+              promptSideStoreUpdate(sideStoreCheck.available);
+              return;
+            }
+            void handleSideStoreUpdateCheck();
+          }}
+        />
+      ) : null}
       {updateCheckAvailable ? (
         <Pressable
           accessibilityLabel={gt("Version {version}", { version: versionLabel })}

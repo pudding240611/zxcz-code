@@ -4,12 +4,14 @@ on:
   push:
     branches:
       - build/ios-sidestore
+    tags:
+      - "ios-v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "iOS CFBundleShortVersionString (X.Y.Z, e.g. 2.4.0)"
+        description: "iOS CFBundleShortVersionString (X.Y.Z, e.g. 2.5.0)"
         required: true
-        default: "2.4.2"
+        default: "2.5.0"
         type: string
       build_number:
         description: "Optional numeric CFBundleVersion (defaults to GitHub run_number)"
@@ -42,16 +44,16 @@ concurrency:
 
 jobs:
   build-ios-sidestore:
-    name: iOS SideStore IPA (arm64, iOS 26+)
+    name: iOS SideStore IPA (arm64, iOS 18+)
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: ${{ inputs.runner == 'macos-26-intel' && 180 || 60 }}
     env:
       APP_VARIANT: production
-      T3CODE_IOS_PERSONAL_TEAM: "1"
-      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: de.zxcz.code
-      T3CODE_MOBILE_APP_NAME: zxcz Code
-      T3CODE_MOBILE_UPDATES_ENABLED: "0"
-      T3CODE_TELEMETRY_ENABLED: "false"
+      ZXCZ_IOS_PERSONAL_TEAM: "1"
+      ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID: de.zxcz.code
+      ZXCZ_MOBILE_APP_NAME: zxcz Code
+      ZXCZ_MOBILE_UPDATES_ENABLED: "0"
+      ZXCZ_TELEMETRY_ENABLED: "false"
       NODE_OPTIONS: --max-old-space-size=8192
 
     steps:
@@ -73,20 +75,40 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
-          version="${INPUT_VERSION:-2.4.0}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::iOS version must match X.Y.Z (for example 2.4.0)."
-            exit 1
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            raw="${GITHUB_REF_NAME#ios-v}"
+            if [[ "$raw" == "$GITHUB_REF_NAME" ]]; then
+              echo "::error::Tag must start with ios-v (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
+            if [[ "$raw" =~ ^(.+)-b([0-9]+)$ ]]; then
+              version="${BASH_REMATCH[1]}"
+              build_number="${BASH_REMATCH[2]}"
+            else
+              version="$raw"
+              build_number="$GITHUB_RUN_NUMBER"
+            fi
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag version must match X.Y.Z (got ${GITHUB_REF_NAME})."
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
+          else
+            version="${INPUT_VERSION:-2.5.0}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::iOS version must match X.Y.Z (for example 2.5.0)."
+              exit 1
+            fi
+            build_number="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
+            if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+              echo "::error::build_number must be numeric."
+              exit 1
+            fi
+            tag="ios-v${version}-b${build_number}"
           fi
-          build_number="${INPUT_BUILD_NUMBER:-$GITHUB_RUN_NUMBER}"
-          if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
-            echo "::error::build_number must be numeric."
-            exit 1
-          fi
-          tag="ios-v${version}-b${build_number}"
           ipa_name="zxcz-code-${version}-b${build_number}-ios-sidestore.ipa"
-          echo "T3CODE_MOBILE_VERSION=$version" >> "$GITHUB_ENV"
-          echo "T3CODE_MOBILE_IOS_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
+          echo "ZXCZ_MOBILE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "ZXCZ_MOBILE_IOS_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -221,7 +243,7 @@ jobs:
           IPA_SHA256: ${{ steps.package.outputs.sha256 }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          notes="${RELEASE_NOTES:-zxcz Code iOS ${VERSION} (build ${BUILD_NUMBER}) for SideStore (iOS 26+, free Apple ID compatible, 1 App ID).}"
+          notes="${RELEASE_NOTES:-zxcz Code iOS ${VERSION} (build ${BUILD_NUMBER}) for SideStore (iOS 18+, free Apple ID compatible, 1 App ID).}"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::Release tag ${TAG} already exists. Use a higher build_number instead of overwriting an existing SideStore asset."
             exit 1
@@ -262,7 +284,7 @@ jobs:
             --download-url "$download_url" \
             --size "$IPA_SIZE" \
             --sha256 "$IPA_SHA256" \
-            --min-os-version "26.0" \
+            --min-os-version "18.0" \
             --permissions-file "$RUNNER_TEMP/app-permissions.json" \
             --notes "$notes"
 
