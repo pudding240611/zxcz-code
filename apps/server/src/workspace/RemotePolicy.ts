@@ -371,17 +371,28 @@ function isAlreadyRedactedToken(value: string): boolean {
   return PLACEHOLDER_TEST.test(value) || IRREVERSIBLE_TEST.test(value);
 }
 
+const HOST_USERNAME_EXTRACT =
+  /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\{2,4}\?\\{1,4})?[A-Za-z]:\\{1,4}Users\\{1,4}|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g;
+
+function extractHostUsernames(text: string): Array<string> {
+  return Array.from(text.matchAll(HOST_USERNAME_EXTRACT), (m) => m[1]!).filter(
+    (user) =>
+      user.length >= 3 &&
+      !GENERIC_USER_WORDS.has(user.toLowerCase()) &&
+      !isAlreadyRedactedToken(user),
+  );
+}
+
 function applyPlainHostFingerprintRedaction(
   text: string,
   mode: RemoteRedactionMode,
   replacer: (raw: string) => string,
+  extraUsers?: ReadonlySet<string>,
 ): string {
-  const users = Array.from(
-    text.matchAll(
-      /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g,
-    ),
-    (m) => m[1],
-  );
+  const users = new Set<string>(extractHostUsernames(text));
+  if (extraUsers) {
+    for (const user of extraUsers) users.add(user);
+  }
   let result = text;
   if (mode === "strict") {
     // Redact URL/SCP credentials before IP/FQDN rules so `ssh://user@10.1.2.3` cannot lose its host match and leak `user@`.
@@ -456,27 +467,22 @@ function applyPlainHostFingerprintRedaction(
         ZERO_UTC_OFFSET.test(offsetValue) ? match : replacer(match),
       );
   }
-  for (const user of new Set(users))
-    if (
-      user &&
-      user.length >= 3 &&
-      !GENERIC_USER_WORDS.has(user.toLowerCase()) &&
-      !isAlreadyRedactedToken(user)
-    )
-      result = result.replace(
-        new RegExp("(?<![\\w.-])" + escapeRegExp(user) + "(?![\\w.-])", "g"),
-        replacer,
-      );
+  for (const user of users)
+    result = result.replace(
+      new RegExp("(?<![\\w.-])" + escapeRegExp(user) + "(?![\\w.-])", "g"),
+      replacer,
+    );
   return result;
 }
 
 const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
+const JSON_STRING_TOKEN = /"(?:[^"\\]|\\.)*"/g;
 const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|[{}[\],:]/g;
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-const JSON_PROP_NUMERIC_PREFIX = /"[A-Za-z0-9_.-]+"\s*:\s*$/;
+const JSON_PROP_NUMERIC_PREFIX = /"(?:[^"\\]|\\.)*"\s*:\s*$/;
+const JSON_ARRAY_NUMERIC_PREFIX = /[[,]\s*$/;
 const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
-const DIFF_STANDALONE_NUMERIC_LINE = /^[+-]?\s*-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*,?\s*$/;
 
 type JsonContainerFrame =
   | { readonly kind: "object"; key: string | null }
@@ -492,7 +498,11 @@ function redactJsonStringTokensInPlace(
   text: string,
   mode: RemoteRedactionMode,
   replacer: (raw: string) => string,
-  transformLeaf?: (decoded: string, fieldMode: RemoteRedactionMode) => string,
+  transformLeaf?: (
+    decoded: string,
+    fieldMode: RemoteRedactionMode,
+    sharedUsers: ReadonlySet<string>,
+  ) => string,
   options?: JsonTokenRedactionOptions,
 ): string | undefined {
   const trimmed = text.trim();
@@ -507,6 +517,15 @@ function redactJsonStringTokensInPlace(
     if (!parsed || typeof parsed !== "object") return undefined;
   } catch {
     return undefined;
+  }
+  const sharedUsers = new Set<string>();
+  for (const match of text.matchAll(JSON_STRING_TOKEN)) {
+    try {
+      const decoded = JSON.parse(match[0]) as string;
+      for (const user of extractHostUsernames(decoded)) sharedUsers.add(user);
+    } catch {
+      // Skip malformed tokens; the main replacement pass will also skip them.
+    }
   }
   const allowMetadataIrreversible = options?.allowMetadataIrreversible ?? true;
   const hasBindingMatch = options?.hasBindingMatch;
@@ -568,8 +587,8 @@ function redactJsonStringTokensInPlace(
     const fieldMode: RemoteRedactionMode =
       key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
     const redacted = transformLeaf
-      ? transformLeaf(decoded, fieldMode)
-      : applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer);
+      ? transformLeaf(decoded, fieldMode, sharedUsers)
+      : applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer, sharedUsers);
     return redacted === decoded ? rawToken : JSON.stringify(redacted);
   });
 }
@@ -630,21 +649,32 @@ export function workspacePolicy(binding: RemoteBinding) {
   };
   const replaceRunnerId = (
     text: string,
+    leafMode: RemoteRedactionMode,
     replacer: (raw: string) => string,
     insideJsonString: boolean,
   ) => {
-    if (!isNumericRunnerId || insideJsonString) {
+    if (!isNumericRunnerId || leafMode === "strict" || insideJsonString) {
       return text.replace(runnerRegex, replacer);
     }
     return text.replace(runnerRegex, (match, offset: number, source: string) => {
+      const beforeChar = offset > 0 ? source[offset - 1] : "";
+      const afterChar = source[offset + match.length] ?? "";
+      if (beforeChar === '"' || beforeChar === "'" || afterChar === '"' || afterChar === "'") {
+        return replacer(match);
+      }
       const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
       const lineEndIdx = source.indexOf("\n", offset + match.length);
       const lineEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
-      const line = source.slice(lineStart, lineEnd);
-      if (DIFF_STANDALONE_NUMERIC_LINE.test(line)) return match;
-      const linePrefix = source.slice(lineStart, offset);
       const lineSuffix = source.slice(offset + match.length, lineEnd);
-      if (JSON_PROP_NUMERIC_PREFIX.test(linePrefix) && JSON_NUMERIC_SUFFIX.test(lineSuffix)) {
+      if (!JSON_NUMERIC_SUFFIX.test(lineSuffix)) {
+        return replacer(match);
+      }
+      const trimmedPrefix = source.slice(lineStart, offset).replace(/^[+-]/, "").trim();
+      if (
+        trimmedPrefix === "" ||
+        JSON_PROP_NUMERIC_PREFIX.test(trimmedPrefix) ||
+        JSON_ARRAY_NUMERIC_PREFIX.test(trimmedPrefix)
+      ) {
         return match;
       }
       return replacer(match);
@@ -652,26 +682,38 @@ export function workspacePolicy(binding: RemoteBinding) {
   };
   const redactText = (text: string, reversible: boolean, mode: RemoteRedactionMode) => {
     if (PLACEHOLDER_TEST.test(text)) return deny();
-    if (isNumericRunnerId && JSON_NUMBER_LITERAL.test(text.trim())) {
+    if (isNumericRunnerId && mode !== "strict" && JSON_NUMBER_LITERAL.test(text.trim())) {
       return text;
     }
     const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
-    const redactLeaf = (leaf: string, leafMode: RemoteRedactionMode, insideJsonString: boolean) => {
+    const redactLeaf = (
+      leaf: string,
+      leafMode: RemoteRedactionMode,
+      insideJsonString: boolean,
+      extraUsers?: ReadonlySet<string>,
+    ) => {
       const bound = leaf
         .replaceAll(binding.mcpEndpoint, replacer)
         .replaceAll(binding.remoteProject, replacer);
       // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
-      const fingerprinted = applyPlainHostFingerprintRedaction(bound, leafMode, replacer);
-      return replaceRunnerId(fingerprinted, replacer, insideJsonString);
+      const fingerprinted = applyPlainHostFingerprintRedaction(
+        bound,
+        leafMode,
+        replacer,
+        extraUsers,
+      );
+      return replaceRunnerId(fingerprinted, leafMode, replacer, insideJsonString);
     };
-    const inPlaceJson = redactJsonStringTokensInPlace(
-      text,
-      mode,
-      replacer,
-      (decoded, fieldMode) => redactLeaf(decoded, fieldMode, true),
-      { allowMetadataIrreversible: !reversible, hasBindingMatch },
-    );
-    if (inPlaceJson !== undefined) return inPlaceJson;
+    if (!reversible) {
+      const inPlaceJson = redactJsonStringTokensInPlace(
+        text,
+        mode,
+        replacer,
+        (decoded, fieldMode, sharedUsers) => redactLeaf(decoded, fieldMode, true, sharedUsers),
+        { allowMetadataIrreversible: true, hasBindingMatch },
+      );
+      if (inPlaceJson !== undefined) return inPlaceJson;
+    }
     return redactLeaf(text, mode, false);
   };
   const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>

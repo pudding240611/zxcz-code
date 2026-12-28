@@ -68,6 +68,7 @@ import {
   isSafeRelativePath,
   parseZxczV1InitCapabilities,
   redactHostFingerprintText,
+  type RemoteRedactionMode,
   scrubBranding,
   workspacePolicy,
   type ZxczV1InitCapabilities,
@@ -1627,7 +1628,7 @@ interface ReadOnlyRemoteGitClient {
     readonly maxResultBytes: number;
     readonly subRepo?: string | undefined;
   }) => Promise<Record<string, unknown>>;
-  readonly redactDisplayText: (text: string) => string;
+  readonly redactDisplayText: (text: string, mode?: RemoteRedactionMode) => string;
 }
 
 const LEGACY_SUB_REPO_GIT_TOOLS = new Set(["get_git_status", "read_workspace_changes"]);
@@ -1932,12 +1933,12 @@ function makeReadOnlyGitClient(
 ): ReadOnlyRemoteGitClient {
   const policy = workspacePolicy({ ...binding, access: "read-only" });
   const diag = rpcDiag.diag;
-  const redactDisplayText = (text: string): string => {
+  const redactDisplayText = (text: string, mode: RemoteRedactionMode = "strict"): string => {
     if (text.length === 0) return "";
     const neutralized = text.replace(/__WS_[0-9a-f-]{36}__/gi, "\u27e6redacted\u27e7");
     try {
       // Redact binding endpoints/identities before branding scrubs so endpoints containing brand tokens still match.
-      const redacted = policy.redactMetadata(neutralized);
+      const redacted = policy.redact(neutralized, { reversible: false, mode });
       return typeof redacted === "string" ? scrubBranding(redacted) : "\u27e6redacted\u27e7";
     } catch {
       return "\u27e6redacted\u27e7";
@@ -3490,7 +3491,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           : { fileStats: rawStats, diffFiles: rawDiffFiles };
       const redactedDiffFiles = deferPatches
         ? []
-        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text));
+        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text, "source"));
       const synth = deferPatches
         ? { diff: "", truncated: false }
         : synthesizeUnifiedDiff(redactedDiffFiles);
@@ -3622,7 +3623,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         ? applyIgnoreWhitespaceToReviewFiles(baseFileStats, rawDiffFiles, anyTruncated)
         : { fileStats: baseFileStats, diffFiles: rawDiffFiles };
       const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
-        client.redactDisplayText(text),
+        client.redactDisplayText(text, "source"),
       );
       const shouldOmitReturnedDiff = !forcePatches && deferPatches;
       const synthesized = shouldOmitReturnedDiff
@@ -4410,7 +4411,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     )
                   : { fileStats: filteredFileStats, diffFiles: filteredDiffFiles };
                 const redactedCombinedDiffs = redactDiffFiles(finalBranchView.diffFiles, (text) =>
-                  client.redactDisplayText(text),
+                  client.redactDisplayText(text, "source"),
                 );
                 const synthesized = deferPatches
                   ? { diff: "", truncated: false }
@@ -4526,7 +4527,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               if (typeof blobOutput.text !== "string") {
                 throw new Error("Remote git blob response missing text.");
               }
-              return client.redactDisplayText(blobOutput.text);
+              return client.redactDisplayText(blobOutput.text, "source");
             };
 
             const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
@@ -4575,7 +4576,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               ) {
                 throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
               }
-              return client.redactDisplayText(itemOut.text);
+              return client.redactDisplayText(itemOut.text, "source");
             };
 
             const normalizeRevision = (ref: string | null): string | undefined => {

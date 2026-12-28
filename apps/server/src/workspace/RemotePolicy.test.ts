@@ -2630,20 +2630,36 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(parsedRedactedJson.safe_tz).toBe("UTC");
   expect(parsedRedactedJson.version).toBe("10.16.0.1");
 
-  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals,
-  // including top-level JSON numbers, diff hunk lines, and reversible read_files JSON.
+  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals
+  // in file/diff modes, while strict metadata/error redaction always redacts bare numeric runnerIds.
   const numericRunnerPolicy = workspacePolicy({ ...binding, runnerId: "9007199254740993" });
-  const numericJson = '{"id": 9007199254740993, "runner": "9007199254740993"}';
+  const numericJson =
+    '{"display id": 9007199254740993, "id": [9007199254740993], "pair": [1, 9007199254740993], "runner": "9007199254740993"}';
   const redactedNumericJson = numericRunnerPolicy.redactMetadata(numericJson) as string;
-  expect(redactedNumericJson).toContain('"id": 9007199254740993');
-  const parsedNumeric = JSON.parse(redactedNumericJson) as { id: number; runner: string };
+  expect(redactedNumericJson).toContain('"display id": 9007199254740993');
+  expect(redactedNumericJson).toContain('"id": [9007199254740993]');
+  const parsedNumeric = JSON.parse(redactedNumericJson) as { runner: string };
   expect(parsedNumeric.runner).toBe("⟦redacted⟧");
 
-  expect(numericRunnerPolicy.redactMetadata("9007199254740993")).toBe("9007199254740993");
-  const diffHunk =
-    '+  "id": 9007199254740993,\n+  "runner": "9007199254740993",\n+  9007199254740993';
-  const redactedDiffHunk = numericRunnerPolicy.redactMetadata(diffHunk) as string;
-  expect(redactedDiffHunk).toContain('+  "id": 9007199254740993,');
+  // Strict metadata/gateway error redaction must never pass through a bare numeric runnerId.
+  expect(numericRunnerPolicy.redactMetadata("9007199254740993")).toBe("⟦redacted⟧");
+  expect(
+    numericRunnerPolicy.redact("9007199254740993", { reversible: false, mode: "source" }),
+  ).toBe("9007199254740993");
+  const diffHunk = [
+    '+  "display id": 9007199254740993,',
+    '+  "id": [9007199254740993],',
+    '+  "pair": [1, 9007199254740993],',
+    '+  "runner": "9007199254740993",',
+    "+  9007199254740993",
+  ].join("\n");
+  const redactedDiffHunk = numericRunnerPolicy.redact(diffHunk, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(redactedDiffHunk).toContain('+  "display id": 9007199254740993,');
+  expect(redactedDiffHunk).toContain('+  "id": [9007199254740993],');
+  expect(redactedDiffHunk).toContain('+  "pair": [1, 9007199254740993],');
   expect(redactedDiffHunk).toContain('+  "runner": "⟦redacted⟧",');
   expect(redactedDiffHunk).toContain("+  9007199254740993");
 
@@ -2651,7 +2667,9 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     reversible: true,
     mode: "source",
   }) as string;
-  expect(reversibleNumericJson).toContain('"id": 9007199254740993');
+  expect(reversibleNumericJson).toContain('"display id": 9007199254740993');
+  expect(reversibleNumericJson).toContain('"id": [9007199254740993]');
+  expect(reversibleNumericJson).toContain('"pair": [1, 9007199254740993]');
   expect(reversibleNumericJson).toMatch(/"runner": "__WS_[0-9a-f]{36}__"/);
   expect(
     numericRunnerPolicy.args("edit_project_files", {
@@ -2664,6 +2682,65 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     }),
   ).toMatchObject({
     changes: [{ path: "data.json", edits: [{ old_text: numericJson, new_text: numericJson }] }],
+  });
+
+  // Cross-field host username correlation works for both reversible and irreversible JSON.
+  const crossFieldUserJson = '{"path": "/Users/fixture-user/app.ts", "owner": "fixture-user"}';
+  const irreversibleUserJson = numericRunnerPolicy.redactMetadata(crossFieldUserJson) as string;
+  expect(JSON.parse(irreversibleUserJson)).toEqual({
+    path: "⟦redacted⟧",
+    owner: "⟦redacted⟧",
+  });
+  const reversibleUserJson = numericRunnerPolicy.redact(crossFieldUserJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleUserJson).not.toContain("fixture-user");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "owner.json",
+          edits: [{ old_text: reversibleUserJson, new_text: reversibleUserJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "owner.json",
+        edits: [{ old_text: crossFieldUserJson, new_text: crossFieldUserJson }],
+      },
+    ],
+  });
+
+  // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)
+  // round-trips byte-for-byte through reversible read_files -> edit_project_files.
+  const winJsonSource = [
+    "{",
+    '  "win2": "C:\\\\Users\\\\fixture-user\\\\n\\\\file.txt\\nPASS",',
+    '  "win4": "C:\\\\\\\\Users\\\\\\\\fixture-user\\\\\\\\r\\\\\\\\t\\\\\\\\file.txt\\\\nPASS"',
+    "}",
+  ].join("\n");
+  const maskedWinJson = numericRunnerPolicy.redact(winJsonSource, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedWinJson).not.toContain("fixture-user");
+  expect(maskedWinJson).not.toContain("file.txt");
+  expect(maskedWinJson).toContain("\\nPASS");
+  expect(maskedWinJson).toContain("\\\\nPASS");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "win.json",
+          edits: [{ old_text: maskedWinJson, new_text: maskedWinJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "win.json", edits: [{ old_text: winJsonSource, new_text: winJsonSource }] }],
   });
 
   // Binding runnerId matching version IPv4 or UTC must never bypass redaction via field exemptions.
