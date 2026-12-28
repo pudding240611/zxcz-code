@@ -173,6 +173,8 @@ const ACP_OPEN_REPLY_QUIET_LIMIT: Duration.Input = "2 minutes";
 // An agent shutting down can answer its prompt `cancelled` just before its process exits.
 const ACP_UNREQUESTED_CANCEL_EXIT_GRACE: Duration.Input = "3 seconds";
 const ACP_BUSY_PROMPT_RETRY_INTERVAL: Duration.Input = "1 second";
+// About 15 minutes of retries. Counting them, not clock time, leaves out host sleep.
+const ACP_BUSY_PROMPT_QUIET_RETRY_LIMIT = 900;
 // Agents such as omp advertise a loaded session's commands shortly after answering session/load.
 const ACP_LOADED_COMMANDS_WAIT: Duration.Input = "2 seconds";
 const ACP_PROMPT_INACTIVITY_SLICE_MILLIS = 60_000;
@@ -215,27 +217,30 @@ function mergeAcpAppContext(
   return merged;
 }
 
-function sendPromptWhenIdle<A>(
-  turn: { readonly interrupted: boolean; readonly finalized: boolean },
+const sendPromptWhenIdle = Effect.fnUntraced(function* <A>(
+  turn: Pick<ActiveAcpTurn, "interrupted" | "finalized" | "lastProgressAt">,
   prompt: () => Effect.Effect<A, EffectAcpErrors.AcpError>,
-  superseded: () => boolean = () => false,
-): Effect.Effect<A, EffectAcpErrors.AcpError> {
+  retryLimitPaused: Effect.Effect<boolean>,
+  superseded: () => boolean,
+): Effect.fn.Return<A, EffectAcpErrors.AcpError> {
   // A Stop or a prompt-steer can land during the wait, so both are rechecked before each resend.
   const stopped = () => turn.interrupted || turn.finalized || superseded();
-  return prompt().pipe(
-    Effect.catchIf(
-      (error) => isAgentBusyPromptError(error) && !stopped(),
-      (error) =>
-        Effect.sleep(ACP_BUSY_PROMPT_RETRY_INTERVAL).pipe(
-          Effect.andThen(
-            Effect.suspend(() =>
-              stopped() ? Effect.fail(error) : sendPromptWhenIdle(turn, prompt, superseded),
-            ),
-          ),
-        ),
-    ),
-  );
-}
+  let quietRetries = 0;
+  let progressAt = turn.lastProgressAt;
+  while (true) {
+    const sent = yield* Effect.result(prompt());
+    if (Result.isSuccess(sent)) return sent.success;
+    if (!isAgentBusyPromptError(sent.failure) || stopped()) return yield* sent.failure;
+    if (turn.lastProgressAt !== progressAt || (yield* retryLimitPaused)) {
+      quietRetries = 0;
+      progressAt = turn.lastProgressAt;
+    } else if (++quietRetries > ACP_BUSY_PROMPT_QUIET_RETRY_LIMIT) {
+      return yield* sent.failure;
+    }
+    yield* Effect.sleep(ACP_BUSY_PROMPT_RETRY_INTERVAL);
+    if (stopped()) return yield* sent.failure;
+  }
+});
 
 /**
  * Emit first chunks and segment-close events immediately; coalesce later chunks into full-text snapshots.
@@ -2911,6 +2916,43 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         } | null>(null);
         const activeSessionSetup =
           yield* Ref.make<AcpSessionRuntime.AcpSessionRuntimeStartResult | null>(null);
+        const lastKnownSessionModel = yield* Ref.make<{
+          readonly sessionId: string;
+          readonly model: string;
+        } | null>(null);
+        const recordSessionModel = Effect.fn("AcpAdapterV2.recordSessionModel")(function* (
+          model: string,
+          sessionId?: string,
+        ) {
+          const setup = yield* Ref.get(activeSessionSetup);
+          const effectiveSessionId = sessionId ?? setup?.sessionId;
+          if (effectiveSessionId !== undefined) {
+            yield* Ref.set(lastKnownSessionModel, { sessionId: effectiveSessionId, model });
+          }
+          yield* Ref.update(activeSessionSetup, (current) => {
+            const models = current?.sessionSetupResult.models;
+            if (current === null || models == null || models.currentModelId === model) {
+              return current;
+            }
+            return {
+              ...current,
+              sessionSetupResult: {
+                ...current.sessionSetupResult,
+                models: { ...models, currentModelId: model },
+              },
+            };
+          });
+        });
+        // An agent can withdraw its model picker; the session model must outlive it.
+        const recordPickerModel = (
+          configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+          sessionId?: string,
+        ) => {
+          const picker = findModelConfigOption(configOptions);
+          return picker?.type === "select"
+            ? recordSessionModel(picker.currentValue, sessionId)
+            : Effect.void;
+        };
         const lastPublishedCatalogKey = yield* Ref.make<{
           readonly epoch: number;
           readonly key: string | null;
@@ -3302,6 +3344,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const continuationClosed = yield* Ref.make(false);
         // Quarantine stopped-run events so they cannot wake or attach to later runs.
         const stoppedRunQuarantine = yield* Ref.make(false);
+        // Tools of a turn a steering restart ended; their late or repeated end is not new work to wake for.
+        const interruptedToolCallIds = yield* Ref.make<{
+          readonly sessionId: string;
+          readonly ids: ReadonlySet<string>;
+        } | null>(null);
         // Native subagents can outlive interrupts; carry lineage forward to finish their original turn items.
         const carryoverSubagents = yield* Ref.make<AcpCarryoverSubagents | null>(null);
         const handledBackgroundTaskIdsInActiveTurn = yield* Ref.make<ReadonlySet<string>>(
@@ -3551,12 +3598,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (notification?: EffectAcpSchema.SessionNotification) {
             if (
-              promptInactivityTimeoutMillis === undefined &&
-              flavor.postSettleCommandHold === undefined
-            ) {
-              return;
-            }
-            if (
               notification !== undefined &&
               !ACP_PROMPT_ACTIVITY_UPDATES.has(notification.update.sessionUpdate)
             ) {
@@ -3610,6 +3651,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(interruptedToolCallIds, null);
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
@@ -6947,6 +6989,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return true;
         });
 
+        const suppressInterruptedToolWake = Effect.fnUntraced(function* (
+          notification: EffectAcpSchema.SessionNotification,
+        ) {
+          const update = notification.update;
+          if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+            return false;
+          }
+          const tracked = yield* Ref.get(interruptedToolCallIds);
+          if (
+            tracked === null ||
+            tracked.sessionId !== notification.sessionId ||
+            !tracked.ids.has(update.toolCallId)
+          ) {
+            return false;
+          }
+          // An unfinished tool_call reuses the id for a new tool, whose completion may wake.
+          if (
+            update.sessionUpdate === "tool_call" &&
+            !acpPostSettleContinuationOfferEvidence(notification, flavor)
+          ) {
+            const ids = new Set(tracked.ids);
+            ids.delete(update.toolCallId);
+            yield* Ref.set(interruptedToolCallIds, { ...tracked, ids });
+            return false;
+          }
+          return true;
+        });
+
         const bufferPostSettleWake = Effect.fnUntraced(function* (
           notification: EffectAcpSchema.SessionNotification,
         ) {
@@ -7464,10 +7534,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             return;
           }
+          if (context === null && (yield* Ref.get(stoppedRunQuarantine))) {
+            return;
+          }
+          if (yield* suppressInterruptedToolWake(notification)) {
+            return;
+          }
           if (context === null) {
-            if (yield* Ref.get(stoppedRunQuarantine)) {
-              return;
-            }
             const bufferOutcome = yield* bufferPostSettleWake(notification);
             // Completed roots retain subscribers and can project terminals now; interrupted roots may lack runId ownership.
             const carryover = yield* Ref.get(carryoverSubagents);
@@ -8679,6 +8752,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* flavor.onAvailableCommandsUpdate?.(advertisedCommands) ?? Effect.void;
               }
               if (
+                notification.update.sessionUpdate === "config_option_update" &&
+                notification.sessionId === (yield* Ref.get(activeSessionSetup))?.sessionId
+              ) {
+                yield* recordPickerModel(notification.update.configOptions, notification.sessionId);
+              }
+              if (
                 notification.update.sessionUpdate === "config_option_update" ||
                 notification.update.sessionUpdate === "current_mode_update"
               ) {
@@ -9622,6 +9701,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.gen(function* () {
                 yield* Ref.update(continuationGeneration, (value) => value + 1);
                 yield* Ref.set(stoppedRunQuarantine, false);
+                yield* Ref.set(interruptedToolCallIds, null);
                 yield* Ref.set(wakeBuffer, []);
                 yield* Ref.set(wakeReports, noWakeReports);
                 yield* Ref.set(continuationRequested, false);
@@ -9744,10 +9824,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             const option = findModelConfigOption(yield* targetRuntime.getConfigOptions);
             const models = sessionSetup?.sessionSetupResult.models;
+            const remembered = yield* Ref.get(lastKnownSessionModel);
+            const rememberedModel =
+              sessionSetup !== null && remembered?.sessionId === sessionSetup.sessionId
+                ? remembered.model
+                : undefined;
+            // A picker can omit the model the session is already running; when a legacy models
+            // catalog is active after configOptions withdrawal, only accept models it advertises.
+            const current =
+              option?.type === "select"
+                ? option.currentValue
+                : models == null
+                  ? rememberedModel
+                  : undefined;
+            if (current === model) return;
             const available =
               option?.type === "select"
                 ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
-                : models?.availableModels.some((choice) => choice.modelId === model);
+                : models != null
+                  ? models.availableModels.some((choice) => choice.modelId === model)
+                  : rememberedModel !== undefined
+                    ? false
+                    : undefined;
             if (available === false) {
               return yield* new AcpModelSelectionError({
                 model: modelSelection.model,
@@ -9856,9 +9954,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
             configuredSetup = applyModelToSetup(startResult);
             if (commitLiveState) {
-              yield* Ref.update(activeSessionSetup, (setup) =>
-                setup === null ? setup : applyModelToSetup(setup),
-              );
+              yield* recordSessionModel(applied, startResult.sessionId);
             }
           }
           const configOptions = yield* targetRuntime.getConfigOptions;
@@ -10298,6 +10394,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(interruptedToolCallIds, null);
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
@@ -10396,6 +10493,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* terminalizeOpenRunOwnedItems(context, {
               terminalizeSubagents: directStopQuarantine,
             });
+            if (
+              context.interrupted &&
+              !directStopQuarantine &&
+              postSettleContinuationEnabled &&
+              !followsAgentWorkState
+            ) {
+              // Ended tools count too: an agent can report the same end before and after the prompt returns.
+              const prior = yield* Ref.get(interruptedToolCallIds);
+              const ids = new Set<string>(
+                prior?.sessionId === context.nativeThreadId ? prior.ids : [],
+              );
+              for (const tool of context.tools.values()) {
+                if (extractSubagentUpdate(tool) === undefined) ids.add(tool.toolCallId);
+              }
+              yield* Ref.set(interruptedToolCallIds, { sessionId: context.nativeThreadId, ids });
+            }
           }
           if (directStopQuarantine) {
             yield* Effect.forEach(context.subagents.values(), stopSubagentTranscriptFollower, {
@@ -10690,6 +10803,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return false;
         });
+
+        // The inactivity watchdog, where a flavor has one, also replaces the agent, so it decides.
+        const busyRetryLimitPaused = (context: ActiveAcpTurn) =>
+          promptInactivityTimeoutMillis === undefined
+            ? promptInactivityPaused(context)
+            : Effect.succeed(true);
 
         /**
          * Holds the transition permit from the deadline check through process teardown,
@@ -11017,6 +11136,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sendPromptWhenIdle(
                         context,
                         () => runtime.prompt({ prompt: resumePrompt }, { dispatched, released }),
+                        busyRetryLimitPaused(context),
                         superseded,
                       ),
                     {
@@ -11457,6 +11577,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(runtimeRestartRequired, false);
           yield* Ref.set(activeSessionId, null);
           yield* Ref.set(activeSessionSetup, null);
+          yield* Ref.set(lastKnownSessionModel, null);
           yield* resetPublishedCatalogKey;
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
@@ -11998,6 +12119,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
               });
             }
+            yield* recordPickerModel(yield* runtime.getConfigOptions);
             yield* validateModelSelection(turnInput.modelSelection);
             yield* Ref.set(lastTurnRoute, {
               threadId: turnInput.threadId,
@@ -12177,6 +12299,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(stoppedRunQuarantine, false);
+            yield* Ref.update(interruptedToolCallIds, (tracked) =>
+              tracked?.sessionId === requestedSessionId ? tracked : null,
+            );
             const runningTurn = providerTurnPayload(context, "running", null);
             yield* emitProviderEvent({
               type: "provider_turn.updated",
@@ -12393,6 +12518,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               : runtime.prompt({ prompt }, promptOptions),
                           ),
                         ),
+                      busyRetryLimitPaused(context),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -12606,6 +12732,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               { prompt: steerPrompt },
                               { dispatched, released: releasedForSteer },
                             ),
+                          busyRetryLimitPaused(context),
                           superseded,
                         ),
                       {

@@ -15775,6 +15775,399 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  describe("busy retries, model picker withdrawal, and steering-cancelled tool wakes", () => {
+    type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+    const openTestSession = (input: {
+      readonly suffix: string;
+      readonly model?: string;
+      readonly enablePostSettleContinuation?: boolean;
+      readonly continuationRequests?: { readonly offer: (req: unknown) => Effect.Effect<void> };
+      readonly wrapRuntime: (
+        runtime: RuntimeService,
+        getSessionId: () => string,
+        getHandler: () => Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined,
+      ) => RuntimeService;
+    }) =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let sessionId = "";
+        const instanceId = ProviderInstanceId.make(`acp-test-${input.suffix}`);
+        const threadId = ThreadId.make(`thread-acp-${input.suffix}`);
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          ...(input.continuationRequests
+            ? { continuationRequests: input.continuationRequests }
+            : {}),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            ...(input.enablePostSettleContinuation
+              ? { enablePostSettleContinuation: () => true }
+              : {}),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (base) => {
+                const wrapped = input.wrapRuntime(
+                  base,
+                  () => sessionId,
+                  () => sessionUpdateHandler,
+                );
+                return {
+                  ...wrapped,
+                  handleSessionUpdate: (handler) =>
+                    Effect.sync(() => {
+                      sessionUpdateHandler = handler;
+                    }).pipe(Effect.andThen(wrapped.handleSessionUpdate(handler))),
+                };
+              },
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: input.model ?? "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(`provider-session-${input.suffix}`),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        sessionId = providerThread.nativeThreadRef?.nativeId ?? "";
+        assert.isNotEmpty(sessionId);
+        const start = (ordinal: number, messageText: string, model = input.model ?? "default") =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal,
+                messageText,
+              }),
+              modelSelection: { instanceId, model },
+            });
+          });
+        const nextTerminal = () =>
+          runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          );
+        return {
+          instanceId,
+          threadId,
+          providerThread,
+          runtime,
+          sessionId,
+          start,
+          nextTerminal,
+          emitUpdate: (update: EffectAcpSchema.SessionNotification["update"]) =>
+            sessionUpdateHandler!({ sessionId, update }),
+        };
+      });
+
+    it.effect("ends a turn whose agent keeps rejecting its prompt as busy without progress", () =>
+      Effect.gen(function* () {
+        let promptCalls = 0;
+        const rejected = yield* Deferred.make<void>();
+        const s = yield* openTestSession({
+          suffix: "busy-silent-limit",
+          wrapRuntime: (runtime) => ({
+            ...runtime,
+            prompt: (_payload, promptOptions) =>
+              Effect.gen(function* () {
+                if (++promptCalls === 1) {
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  return { stopReason: "end_turn" as const };
+                }
+                yield* Deferred.succeed(rejected, undefined);
+                return yield* new EffectAcpErrors.AcpRequestError({
+                  code: -32603,
+                  errorMessage:
+                    "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
+                  method: "session/prompt",
+                });
+              }),
+          }),
+        });
+        yield* s.start(1, "turn 1");
+        assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+
+        yield* s.start(2, "turn 2");
+        yield* Deferred.await(rejected);
+        const ended = yield* s.nextTerminal().pipe(Effect.forkScoped);
+        yield* TestClock.adjust("1 hour");
+        assert.equal(Option.getOrThrow(yield* Fiber.join(ended)).status, "failed");
+        // 1 initial turn + 1 initial prompt + 900 quiet retries + 1 final rejected attempt.
+        assert.equal(promptCalls, 902);
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("delivers a follow-up to an agent that stays busy while reporting progress", () =>
+      Effect.gen(function* () {
+        let promptCalls = 0;
+        let busy = true;
+        const rejected = yield* Deferred.make<void>();
+        const s = yield* openTestSession({
+          suffix: "busy-with-progress",
+          wrapRuntime: (runtime) => ({
+            ...runtime,
+            prompt: (_payload, promptOptions) =>
+              Effect.gen(function* () {
+                if (++promptCalls === 1 || !busy) {
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  return { stopReason: "end_turn" as const };
+                }
+                yield* Deferred.succeed(rejected, undefined);
+                return yield* new EffectAcpErrors.AcpRequestError({
+                  code: -32603,
+                  errorMessage: "Agent is already processing.",
+                  method: "session/prompt",
+                });
+              }),
+          }),
+        });
+        yield* s.start(1, "turn 1");
+        assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+
+        yield* s.start(2, "turn 2");
+        yield* Deferred.await(rejected);
+        const ended = yield* s.nextTerminal().pipe(Effect.forkScoped);
+        yield* TestClock.adjust("10 minutes");
+        yield* s.emitUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Still working." },
+        });
+        yield* TestClock.adjust("10 minutes");
+        busy = false;
+        yield* TestClock.adjust("1 second");
+        assert.equal(Option.getOrThrow(yield* Fiber.join(ended)).status, "completed");
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "keeps follow-ups running when the model picker omits the current model or is withdrawn",
+      () =>
+        Effect.gen(function* () {
+          const modelOpt = (currentValue: string, values: ReadonlyArray<string>) =>
+            ({
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue,
+              options: values.map((value) => ({ value, name: value })),
+            }) satisfies EffectAcpSchema.SessionConfigOption;
+          let currentOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+            modelOpt("current", ["current"]),
+          ];
+          const s = yield* openTestSession({
+            suffix: "picker-omits-model",
+            model: "current",
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              getConfigOptions: Effect.sync(() => currentOptions),
+              setConfigOption: () => Effect.sync(() => ({ configOptions: [...currentOptions] })),
+              start: () =>
+                runtime.start().pipe(
+                  Effect.map((result) => ({
+                    ...result,
+                    sessionSetupResult: {
+                      ...result.sessionSetupResult,
+                      models: null,
+                    },
+                  })),
+                ),
+              prompt: (_payload, promptOptions) =>
+                Effect.gen(function* () {
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  return { stopReason: "end_turn" as const };
+                }),
+            }),
+          });
+
+          // Agent narrows picker options to omit the active model; follow-up still runs.
+          currentOptions = [modelOpt("current", [])];
+          yield* s.start(1, "turn 1", "current");
+          assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+
+          // Agent switches picker to "changed", then withdraws the picker entirely.
+          const switched = [modelOpt("changed", ["changed"])];
+          currentOptions = switched;
+          yield* s.emitUpdate({
+            sessionUpdate: "config_option_update",
+            configOptions: [...switched],
+          });
+          currentOptions = [];
+          yield* s.emitUpdate({ sessionUpdate: "config_option_update", configOptions: [] });
+
+          // Follow-up with the last picker model ("changed") succeeds; stale "current" is rejected.
+          yield* s.start(2, "turn 2", "changed");
+          assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "completed");
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(s.start(3, "turn 3", "current"))));
+        }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "suppresses post-settle wakes for tools cancelled by a steering restart while allowing reused ids",
+      () =>
+        Effect.gen(function* () {
+          const promptCancelled = yield* Deferred.make<void>();
+          const toolsStarted = yield* Deferred.make<void>();
+          let promptCount = 0;
+          const offers: Array<unknown> = [];
+          const s = yield* openTestSession({
+            suffix: "cancelled-tool-wake",
+            enablePostSettleContinuation: true,
+            continuationRequests: {
+              offer: (req) =>
+                Effect.sync(() => {
+                  offers.push(req);
+                }),
+            },
+            wrapRuntime: (runtime, getSessionId, getHandler) => ({
+              ...runtime,
+              cancel: Deferred.succeed(promptCancelled, undefined).pipe(Effect.asVoid),
+              prompt: (_payload, promptOptions) =>
+                Effect.gen(function* () {
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  if (++promptCount > 1) {
+                    const sid = getSessionId();
+                    // Late failure for turn 1's cancelled tool arriving during turn 2 must be dropped.
+                    yield* getHandler()!({
+                      sessionId: sid,
+                      update: {
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "sched-2",
+                        status: "failed",
+                      },
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }
+                  const sid = getSessionId();
+                  const emit = getHandler()!;
+                  yield* emit({
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "sched-1",
+                      title: "schedule",
+                      kind: "other",
+                      status: "in_progress",
+                    },
+                  });
+                  yield* emit({
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "sched-2",
+                      title: "sleep",
+                      kind: "execute",
+                      status: "in_progress",
+                    },
+                  });
+                  yield* Deferred.succeed(toolsStarted, undefined);
+                  yield* Deferred.await(promptCancelled);
+                  yield* emit({
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: "tool_call_update",
+                      toolCallId: "sched-2",
+                      status: "failed",
+                    },
+                  });
+                  return { stopReason: "cancelled" as const };
+                }),
+            }),
+          });
+
+          yield* s.start(1, "initial prompt");
+          yield* Deferred.await(toolsStarted);
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const providerTurnId = idAllocator.derive.providerTurn({
+            driver: ACP_TEST_DRIVER,
+            nativeTurnId: acpScopedNativeId(s.instanceId, `${s.sessionId}:turn:1`),
+          });
+          yield* s.runtime.interruptTurn({
+            providerThread: s.providerThread,
+            providerTurnId,
+          });
+          assert.equal(Option.getOrThrow(yield* s.nextTerminal()).status, "interrupted");
+
+          // Start and complete a subsequent turn on the same session; turn 2 must not project turn 1's late tool update.
+          const turn2EventsFiber = yield* s.runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* s.start(2, "steered follow-up");
+          const turn2Events = Array.from(yield* Fiber.join(turn2EventsFiber));
+          assert.isTrue(
+            turn2Events.some(
+              (event) => event.type === "turn.terminal" && event.status === "completed",
+            ),
+          );
+          assert.isFalse(
+            turn2Events.some(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.nativeItemRef?.nativeId === "sched-2",
+            ),
+          );
+
+          // Late completion/failure updates for turn 1's cancelled tools must still not wake.
+          yield* s.emitUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "sched-1",
+            status: "completed",
+          });
+          yield* s.emitUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "sched-2",
+            status: "failed",
+          });
+          assert.lengthOf(offers, 0);
+
+          // Reusing a cancelled toolCallId for a fresh tool allows its later completion to wake.
+          yield* s.emitUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "sched-1",
+            title: "fresh tool",
+            kind: "other",
+            status: "in_progress",
+          });
+          yield* s.emitUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "sched-1",
+            status: "completed",
+          });
+          assert.lengthOf(offers, 1);
+        }).pipe(Effect.provide(layerTest)),
+    );
+  });
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {
