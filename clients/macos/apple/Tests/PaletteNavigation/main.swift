@@ -117,6 +117,66 @@ MainActor.assumeIsolated {
     splitDelegate.updateQuery("你", marked: false, event: splitCandidateKey)
     precondition(!splitDelegate.handle(enter, in: editor, event: splitCandidateKey))
     precondition(cmdActivated == 1 && activated == 2)
+
+    // Verify real AppKit window.performKeyEquivalent dispatch on PaletteNSTextField.
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 320, height: 80),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    let textField = PaletteSearchField.PaletteNSTextField(frame: NSRect(x: 8, y: 8, width: 300, height: 32))
+    textField.delegate = splitDelegate
+    window.contentView?.addSubview(textField)
+    precondition(window.makeFirstResponder(textField))
+    guard let liveEditor = textField.currentEditor() as? NSTextView else {
+        preconditionFailure("Expected PaletteNSTextField field editor to be active")
+    }
+
+    var liveCmdCount = 0
+    textField.onCommandSubmit = { liveCmdCount += 1 }
+    let cmdReturn = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 20,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+    )!
+    let cmdReturnRepeat = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 21,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: true, keyCode: 36
+    )!
+    let cmdKeypadEnter = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command, .numericPad], timestamp: 22,
+        windowNumber: window.windowNumber, context: nil, characters: "\u{3}",
+        charactersIgnoringModifiers: "\u{3}", isARepeat: false, keyCode: 76
+    )!
+    let cmdShiftReturn = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 23,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+    )!
+
+    // (a) QuickSwitcher with onCommandSubmit handles ⌘↩ and ⌘KeypadEnter, ignores repeats and extra modifiers.
+    precondition(window.performKeyEquivalent(with: cmdReturn))
+    precondition(window.performKeyEquivalent(with: cmdReturnRepeat))
+    precondition(window.performKeyEquivalent(with: cmdKeypadEnter))
+    precondition(!textField.performKeyEquivalent(with: cmdShiftReturn))
+    precondition(liveCmdCount == 2)
+
+    // (b) IME composition (hasMarkedText) must not trigger onCommandSubmit.
+    liveEditor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(liveEditor.hasMarkedText())
+    _ = window.performKeyEquivalent(with: cmdReturn)
+    precondition(liveCmdCount == 2)
+    liveEditor.unmarkText()
+
+    // (c) CommandPalette without onCommandSubmit must not trigger plain submit.
+    textField.onCommandSubmit = nil
+    textField.delegate = delegate
+    let prevActivated = activated
+    _ = window.performKeyEquivalent(with: cmdReturn)
+    precondition(activated == prevActivated)
 }
 print("AppKit field-editor checks passed")
 #endif

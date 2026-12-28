@@ -830,11 +830,7 @@ struct InlineThreadChanges: View {
                                 .padding(.leading, CGFloat(row.depth) * 12 + 12)
                                 .padding(.trailing, 8)
                                 .padding(.vertical, 4.5)
-                                .background(
-                                    selected ? theme.accent.opacity(0.16) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .contentShape(Rectangle())
+                                .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
                             }
                             .buttonStyle(.plain)
                             .help(fullPath)
@@ -846,42 +842,56 @@ struct InlineThreadChanges: View {
             }
             .background(theme.bgSidebar)
         } else {
-            List(files.files, id: \.diffID, selection: $selectedFileID) { file in
-                let repository = files.repositoryLabel(for: file)
-                let fStyle = FileTypeStyle.forPath(file.path)
-                let split = FileTypeStyle.splitPath(file.path)
-                HStack(spacing: 7) {
-                    Image(systemName: fStyle.symbol)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(fStyle.color)
-                        .frame(width: 14)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(verbatim: split.name)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        if let sub = split.directory ?? repository {
-                            Text(verbatim: sub)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(files.files, id: \.diffID) { file in
+                        let selected = selectedFileID == file.diffID
+                        let repository = files.repositoryLabel(for: file)
+                        let fStyle = FileTypeStyle.forPath(file.path)
+                        let split = FileTypeStyle.splitPath(file.path)
+                        Button {
+                            selectedFileID = file.diffID
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: fStyle.symbol)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(fStyle.color)
+                                    .frame(width: 14)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(verbatim: split.name)
+                                        .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                                        .foregroundStyle(theme.textPrimary)
+                                    if let sub = split.directory ?? repository {
+                                        Text(verbatim: sub)
+                                            .font(AppTypography.monoCaption)
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                }
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                                Spacer(minLength: 4)
+                                if file.additions > 0 {
+                                    Text("+\(file.additions)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(theme.statusSuccessText)
+                                }
+                                if file.deletions > 0 {
+                                    Text("-\(file.deletions)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(theme.statusDangerText)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
                         }
-                    }
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    Spacer(minLength: 4)
-                    if file.additions > 0 {
-                        Text("+\(file.additions)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(theme.statusSuccessText)
-                    }
-                    if file.deletions > 0 {
-                        Text("-\(file.deletions)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(theme.statusDangerText)
+                        .buttonStyle(.plain)
+                        .help(file.path)
                     }
                 }
-                .tag(file.diffID)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 4)
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
             .background(theme.bgSidebar)
         }
     }
