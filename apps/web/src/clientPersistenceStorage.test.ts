@@ -78,17 +78,4 @@ describe("clientPersistenceStorage", () => {
     expect(readBrowserClientSettings()).toEqual(settings);
     expect(write).not.toHaveBeenCalled();
   });
-
-  it("migrates old-only t3code:client-settings:v1 state in place", async () => {
-    const testWindow = getTestWindow();
-    const settings = { ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" as const };
-    testWindow.localStorage.setItem("t3code:client-settings:v1", JSON.stringify(settings));
-    const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
-
-    expect(readBrowserClientSettings()).toEqual(settings);
-    expect(testWindow.localStorage.getItem("zxcz:client-settings:v1")).toBe(
-      JSON.stringify(settings),
-    );
-    expect(testWindow.localStorage.getItem("t3code:client-settings:v1")).toBeNull();
-  });
 });

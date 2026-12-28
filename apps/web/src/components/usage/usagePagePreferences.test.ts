@@ -46,11 +46,4 @@ describe("Usage page preferences", () => {
     saveUsagePagePreferences({ metric: "tokens", windowDays: 7 });
     expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 7 });
   });
-
-  it("migrates legacy t3code usage preferences in place on first read", () => {
-    values.set("t3code:usage-page-preferences:v1", '{"metric":"cost","windowDays":90}');
-    expect(readUsagePagePreferences()).toEqual({ metric: "cost", windowDays: 90 });
-    expect(values.get(key)).toBe('{"metric":"cost","windowDays":90}');
-    expect(values.has("t3code:usage-page-preferences:v1")).toBe(false);
-  });
 });

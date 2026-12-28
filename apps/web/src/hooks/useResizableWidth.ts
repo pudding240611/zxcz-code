@@ -12,7 +12,6 @@ export const RESIZABLE_WIDTH_PROPERTY = "--resizable-width";
 
 export interface UseResizableWidthOptions {
   readonly storageKey: string;
-  readonly legacyStorageKeys?: ReadonlyArray<string> | undefined;
   readonly defaultWidth: number;
   readonly minWidth: number;
   readonly maxWidth: number;
@@ -34,7 +33,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   readonly setWidth: (width: number) => void;
   readonly handlers: ResizableWidthHandlers;
 } {
-  const { storageKey, legacyStorageKeys, defaultWidth, minWidth, maxWidth, edge } = options;
+  const { storageKey, defaultWidth, minWidth, maxWidth, edge } = options;
 
   const clamp = (value: number): number => {
     if (!Number.isFinite(value)) return defaultWidth;
@@ -44,7 +43,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   const readWidth = (): number | null => {
     if (typeof window === "undefined") return null;
     try {
-      const stored = getLocalStorageItem(storageKey, WidthSchema, legacyStorageKeys);
+      const stored = getLocalStorageItem(storageKey, WidthSchema);
       return stored === null ? null : clamp(stored);
     } catch (error) {
       console.error("Could not read persisted panel width.", error);
@@ -61,15 +60,11 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
     host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${clampedWidth}px`);
   });
 
-  const commitWidth = (
-    nextStorageKey: string,
-    nextWidth: number,
-    nextLegacyStorageKeys: ReadonlyArray<string> | undefined = legacyStorageKeys,
-  ) => {
+  const commitWidth = (nextStorageKey: string, nextWidth: number) => {
     // Resizing remains usable for this session when browser storage is unavailable.
     setWidthState({ storageKey: nextStorageKey, width: nextWidth });
     try {
-      setLocalStorageItem(nextStorageKey, nextWidth, WidthSchema, nextLegacyStorageKeys);
+      setLocalStorageItem(nextStorageKey, nextWidth, WidthSchema);
     } catch (error) {
       console.error("Could not persist panel width.", error);
     }
@@ -82,7 +77,6 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
     // The drag commits to the key and width it started from, even if the panel
     // switches keys before the pointer is released.
     const startStorageKey = storageKey;
-    const startLegacyStorageKeys = legacyStorageKeys;
     const startWidth = clampedWidth;
     return {
       width: startWidth,
@@ -93,7 +87,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
         return nextWidth;
       },
       finish(finalWidth, moved) {
-        if (moved) commitWidth(startStorageKey, finalWidth, startLegacyStorageKeys);
+        if (moved) commitWidth(startStorageKey, finalWidth);
         else restoreWidth(host);
       },
       cleanup(committed) {

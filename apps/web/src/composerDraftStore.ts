@@ -132,7 +132,6 @@ type ComposerPersistState =
   | PersistedComposerDraftStoreState;
 
 const composerDraftBaseStorage = createMigratedZustandStorage(
-  { [COMPOSER_DRAFT_STORAGE_KEY]: ["t3code:composer-drafts:v1"] },
   typeof localStorage !== "undefined" ? localStorage : undefined,
 );
 

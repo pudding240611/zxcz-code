@@ -194,7 +194,6 @@ type ReviewAnnotation = DiffLineAnnotation<ReviewAnnotationGroup>;
 const COMMIT_PAGE_SIZE = 10;
 
 const PULL_REQUEST_FILE_TREE_STORAGE_KEY = "zxcz:pull-request-file-tree-open";
-const LEGACY_PULL_REQUEST_FILE_TREE_STORAGE_KEYS = ["t3code.pullRequestFileTreeOpen"] as const;
 
 interface DiffSlice {
   readonly source: PullRequestDiffResult;
@@ -514,7 +513,6 @@ function PullRequestCodeTab({
     PULL_REQUEST_FILE_TREE_STORAGE_KEY,
     false,
     Schema.Boolean,
-    LEGACY_PULL_REQUEST_FILE_TREE_STORAGE_KEYS,
   );
   const [hideTestFiles, setHideTestFiles] = useHideTestFiles();
   const [selectedLines, setSelectedLines] = useState<{

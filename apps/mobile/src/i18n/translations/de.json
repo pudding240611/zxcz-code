@@ -1768,7 +1768,6 @@
   "a0c0f225d63f2870": "Der lokale Verbindungskatalog konnte nicht geladen werden: {cause}",
   "364d160e3fb7d011": "Der lokale Verbindungskatalog konnte nicht gespeichert werden: {cause}",
   "27172ec7f27db0fb": "Der lokale Verbindungskatalog konnte nicht gelöscht werden: {cause}",
-  "c4909e67a74f9cfe": "Der lokale Verbindungskatalog konnte nicht migriert werden: {cause}",
   "f8af0e170cb03987": "Melde dich bei {product} an, um diese Umgebung zu verbinden.",
   "8bdedbf15473479f": "Die {product}-Sitzung ist nicht verfügbar.",
   "23b1dfa942028e49": "Die Identität des Mobilgeräts konnte nicht geladen werden: {cause}",

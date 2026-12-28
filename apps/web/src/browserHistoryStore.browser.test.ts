@@ -4,9 +4,8 @@ import { expect, it, vi } from "vite-plus/test";
 import { resetBrowserHistoryForTests, useBrowserHistoryStore } from "./browserHistoryStore";
 import { randomUUID } from "./lib/utils";
 
-const idbKey = "t3code:browser-history:v1";
+const idbKey = "zxcz:browser-history:v1";
 const storageKey = "zxcz:browser-history:v1";
-const legacyStorageKey = "t3code:browser-history:v1";
 const oldEntry = { url: "http://example.test/removed", lastVisitedAt: 1 };
 const otherEntry = { url: "http://example.test/other", lastVisitedAt: 2 };
 const page = { url: "http://localhost:3000/page", lastVisitedAt: 3, title: "Page" };
@@ -187,7 +186,6 @@ function deleteHistoryDatabase() {
 
 async function resetHistoryFixture() {
   localStorage.removeItem(storageKey);
-  localStorage.removeItem(legacyStorageKey);
   await deleteHistoryDatabase();
   resetBrowserHistoryForTests();
 }
@@ -195,14 +193,13 @@ async function resetHistoryFixture() {
 it("moves the legacy snapshot into the shared database", async () => {
   await resetHistoryFixture();
   localStorage.setItem(
-    legacyStorageKey,
+    storageKey,
     JSON.stringify({ state: { byProjectKey: { a: [page] } }, version: 1 }),
   );
   try {
     const first = await openHistoryDocument();
     await vi.waitFor(() => expect(first.getState().byProjectKey).toEqual({ a: [page] }));
     expect(localStorage.getItem(storageKey)).toBeNull();
-    expect(localStorage.getItem(legacyStorageKey)).toBeNull();
     first.getState().recordVisit("b", otherEntry.url, otherEntry.lastVisitedAt);
     await vi.waitFor(() => expect(first.getState().byProjectKey.b).toEqual([otherEntry]));
 

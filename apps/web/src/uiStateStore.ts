@@ -6,19 +6,6 @@ import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state
 import { readMigratedStorageValue, writeMigratedStorageValue } from "./lib/zxczStorage";
 
 export const PERSISTED_STATE_KEY = "zxcz:ui-state:v1";
-const LEGACY_PERSISTED_STATE_KEYS = [
-  "t3code:ui-state:v1",
-  "t3code:renderer-state:v8",
-  "t3code:renderer-state:v7",
-  "t3code:renderer-state:v6",
-  "t3code:renderer-state:v5",
-  "t3code:renderer-state:v4",
-  "t3code:renderer-state:v3",
-  "codething:renderer-state:v4",
-  "codething:renderer-state:v3",
-  "codething:renderer-state:v2",
-  "codething:renderer-state:v1",
-] as const;
 
 export interface PersistedUiState {
   projectExpandedById?: Record<string, boolean>;
@@ -65,7 +52,6 @@ const initialState: UiState = {
 
 const LEGACY_PROJECT_CWD_PREFERENCE_PREFIX = "legacy-project-cwd:";
 const LEGACY_PROJECT_EXPANSION_DEFAULT_KEY = "legacy-project-expansion-default";
-let legacyKeysCleanedUp = false;
 
 export function legacyProjectCwdPreferenceKey(cwd: string): string {
   return `${LEGACY_PROJECT_CWD_PREFERENCE_PREFIX}${normalizeProjectPathForComparison(cwd)}`;
@@ -157,11 +143,7 @@ function readPersistedState(): UiState {
     return initialState;
   }
   try {
-    const raw = readMigratedStorageValue(
-      window.localStorage,
-      PERSISTED_STATE_KEY,
-      LEGACY_PERSISTED_STATE_KEYS,
-    );
+    const raw = readMigratedStorageValue(window.localStorage, PERSISTED_STATE_KEY);
     if (!raw) {
       return initialState;
     }
@@ -192,9 +174,7 @@ export function persistState(state: UiState): void {
             : null,
         pullRequestMergeMethod: state.pullRequestMergeMethod,
       } satisfies PersistedUiState),
-      legacyKeysCleanedUp ? [] : LEGACY_PERSISTED_STATE_KEYS,
     );
-    legacyKeysCleanedUp = true;
   } catch {}
 }
 

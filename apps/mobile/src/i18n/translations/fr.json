@@ -1768,7 +1768,6 @@
   "a0c0f225d63f2870": "Impossible de charger le catalogue de connexions local : {cause}",
   "364d160e3fb7d011": "Impossible d’enregistrer le catalogue de connexions local : {cause}",
   "27172ec7f27db0fb": "Impossible de supprimer le catalogue local des connexions : {cause}",
-  "c4909e67a74f9cfe": "Impossible de migrer le catalogue local des connexions : {cause}",
   "f8af0e170cb03987": "Connectez-vous à {product} pour connecter cet environnement.",
   "8bdedbf15473479f": "La session {product} n’est pas disponible.",
   "23b1dfa942028e49": "Impossible de charger l’identité de l’appareil mobile : {cause}",

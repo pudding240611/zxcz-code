@@ -1768,7 +1768,6 @@
   "a0c0f225d63f2870": "Could not load the local connection catalog: {cause}",
   "364d160e3fb7d011": "Could not save the local connection catalog: {cause}",
   "27172ec7f27db0fb": "Could not delete the local connection catalog: {cause}",
-  "c4909e67a74f9cfe": "Could not migrate the local connection catalog: {cause}",
   "f8af0e170cb03987": "Sign in to {product} to connect this environment.",
   "8bdedbf15473479f": "The {product} session is unavailable.",
   "23b1dfa942028e49": "Could not load the mobile device identity: {cause}",

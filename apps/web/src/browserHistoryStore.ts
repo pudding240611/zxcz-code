@@ -181,7 +181,7 @@ export function migratePersistedBrowserHistoryState(persistedState: unknown): {
   return { byProjectKey: evictExcessProjects(byProjectKey) };
 }
 
-const BROWSER_HISTORY_STORAGE_KEY = "t3code:browser-history:v1";
+const BROWSER_HISTORY_STORAGE_KEY = "zxcz:browser-history:v1";
 const BROWSER_HISTORY_LOCAL_STORAGE_KEY = "zxcz:browser-history:v1";
 
 const MAX_PERSISTED_THREAD_MAPPINGS = 100;
