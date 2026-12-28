@@ -77,16 +77,106 @@ import {
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
-const INLINE_AUTH_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:=]\s*(?:(\\"|\\'|["'])(?:(?:Bearer|Basic|Digest|Token|Negotiate)\s+)?(?:(?!\2)[^\r\n])+?\2|(?:Bearer|Basic|Digest|Token|Negotiate)\s+(?:(\\"|\\'|["'])(?:(?!\3)[^\r\n])+?\3|[^\s"',;}\]]+)|[^\s"',;}\]]+)/gi;
+const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization)\s*[:=]\s*/gi;
+const AUTH_SCHEME_PREFIX_PATTERN = /^(Bearer|Basic|Digest|Token|Negotiate)\s+/i;
+const AUTH_PARAM_KEY_PATTERN = /^[A-Za-z0-9_-]+\s*=\s*/;
+const AUTH_PARAM_SEP_PATTERN = /^[\s,]+/;
+
+function scanQuotedAuthSpan(text: string, start: number, end: number): number {
+  if (start >= end) return -1;
+  const first = text[start]!;
+  if (first === '"' || first === "'") {
+    let i = start + 1;
+    while (i < end) {
+      if (text[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (text[i] === first) return i + 1;
+      i += 1;
+    }
+    return end;
+  }
+  if (start + 1 < end && first === "\\" && (text[start + 1] === '"' || text[start + 1] === "'")) {
+    const quote = text[start + 1]!;
+    let i = start + 2;
+    while (i < end) {
+      if (text[i] === quote) {
+        let backslashes = 0;
+        while (i - 1 - backslashes >= start + 2 && text[i - 1 - backslashes] === "\\") {
+          backslashes += 1;
+        }
+        if (backslashes === 1) return i + 1;
+      }
+      i += 1;
+    }
+    return end;
+  }
+  return -1;
+}
+
+function scanBareAuthToken(text: string, start: number, end: number): number {
+  let i = start;
+  while (i < end && !/[\s"',;}\]]/.test(text[i]!)) {
+    i += 1;
+  }
+  return i;
+}
+
+function scrubInlineAuthHeaders(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (const match of text.matchAll(AUTH_HEADER_PREFIX_PATTERN)) {
+    const matchStart = match.index;
+    if (matchStart < cursor) continue;
+    const header = match[1]!;
+    const valueStart = matchStart + match[0].length;
+    const nl = text.indexOf("\n", valueStart);
+    let lineEnd = nl === -1 ? text.length : nl;
+    if (lineEnd > valueStart && text[lineEnd - 1] === "\r") {
+      lineEnd -= 1;
+    }
+    let valueEnd = scanQuotedAuthSpan(text, valueStart, lineEnd);
+    if (valueEnd === -1) {
+      const rest = text.slice(valueStart, lineEnd);
+      const schemeMatch = AUTH_SCHEME_PREFIX_PATTERN.exec(rest);
+      if (schemeMatch) {
+        const afterScheme = valueStart + schemeMatch[0].length;
+        const scheme = schemeMatch[1]!.toLowerCase();
+        if (scheme === "digest" || AUTH_PARAM_KEY_PATTERN.test(text.slice(afterScheme, lineEnd))) {
+          let p = afterScheme;
+          let lastEnd = afterScheme;
+          while (p < lineEnd) {
+            const paramMatch = AUTH_PARAM_KEY_PATTERN.exec(text.slice(p, lineEnd));
+            if (!paramMatch) break;
+            p += paramMatch[0].length;
+            const qEnd = scanQuotedAuthSpan(text, p, lineEnd);
+            p = qEnd !== -1 ? qEnd : scanBareAuthToken(text, p, lineEnd);
+            lastEnd = p;
+            const sepMatch = AUTH_PARAM_SEP_PATTERN.exec(text.slice(p, lineEnd));
+            if (!sepMatch) break;
+            p += sepMatch[0].length;
+          }
+          valueEnd =
+            lastEnd > afterScheme ? lastEnd : scanBareAuthToken(text, afterScheme, lineEnd);
+        } else {
+          const qEnd = scanQuotedAuthSpan(text, afterScheme, lineEnd);
+          valueEnd = qEnd !== -1 ? qEnd : scanBareAuthToken(text, afterScheme, lineEnd);
+        }
+      } else {
+        valueEnd = scanBareAuthToken(text, valueStart, lineEnd);
+      }
+    }
+    if (valueEnd > valueStart) {
+      out += text.slice(cursor, matchStart) + `${header}: ${REDACTED_SECRET}`;
+      cursor = valueEnd;
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {
-  const scrubInlineAuth = (text: string) =>
-    text.replace(
-      INLINE_AUTH_HEADER_PATTERN,
-      (_match, header: string) => `${header}: ${REDACTED_SECRET}`,
-    );
-  return scrubInlineAuth(scrubSecrets(redact(scrubInlineAuth(value))));
+  return scrubInlineAuthHeaders(scrubSecrets(redact(scrubInlineAuthHeaders(value))));
 }
 const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
   "merge_commit_parent_policy_required",

@@ -70,7 +70,7 @@ const HOST_MACHINE_ID_LABEL =
 const UNAME_HOSTNAME =
   /\b(Linux|Darwin|FreeBSD)(\s+)(?!localhost\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9._-]{1,63})(?=\s+\d+\.\d+\.\d+)/g;
 const URL_CREDENTIAL_IDENTITY =
-  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
+  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
 const SCP_IDENTITY_LITERAL =
   /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
 const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
@@ -367,13 +367,11 @@ export function resolveRemoteToolRedactionMode(
   return "strict";
 }
 
-const INTERNAL_SENTINEL_TEST = /__WS_[0-9a-f]{40}__/;
-
-function isAlreadyRedactedToken(value: string): boolean {
+function isAlreadyRedactedToken(value: string, activeSentinelExact?: RegExp): boolean {
   return (
     PLACEHOLDER_TEST.test(value) ||
     IRREVERSIBLE_TEST.test(value) ||
-    INTERNAL_SENTINEL_TEST.test(value)
+    activeSentinelExact?.test(value) === true
   );
 }
 
@@ -394,6 +392,7 @@ function applyPlainHostFingerprintRedaction(
   mode: RemoteRedactionMode,
   replacer: (raw: string) => string,
   extraUsers?: ReadonlySet<string>,
+  activeSentinelExact?: RegExp,
 ): string {
   const users = new Set<string>(extractHostUsernames(text));
   if (extraUsers) {
@@ -409,26 +408,29 @@ function applyPlainHostFingerprintRedaction(
           `${scheme}${replacer(userAt + host)}`,
       )
       .replace(SCP_IDENTITY_LITERAL, (match, user: string, host: string, repoPath: string) =>
-        isAlreadyRedactedToken(user) || isAlreadyRedactedToken(host)
+        isAlreadyRedactedToken(user, activeSentinelExact) ||
+        isAlreadyRedactedToken(host, activeSentinelExact)
           ? match
           : `${replacer(`${user}@${host}`)}:${repoPath}`,
       );
   }
   result = result
     .replace(HOST_PATH_LITERAL, (match) =>
-      isAlreadyRedactedToken(match) ? match : replacer(match),
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
     )
     .replace(HOSTNAME_ASSIGNMENT, (match) =>
-      isAlreadyRedactedToken(match) ? match : replacer(match),
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
     )
     .replace(USER_ENV_ASSIGNMENT, (match) =>
-      isAlreadyRedactedToken(match) ? match : replacer(match),
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
     )
     .replace(UID_IDENTITY_LITERAL, (match, prefix: string, user: string, suffix: string) =>
-      isAlreadyRedactedToken(user) ? match : `${prefix}${replacer(user)}${suffix}`,
+      isAlreadyRedactedToken(user, activeSentinelExact)
+        ? match
+        : `${prefix}${replacer(user)}${suffix}`,
     )
     .replace(TZ_ENV_ASSIGNMENT, (match, key: string, quote: string, colon: string, value: string) =>
-      SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value)
+      SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value, activeSentinelExact)
         ? match
         : `${key}=${quote}${colon}${replacer(value)}${quote}`,
     )
@@ -455,16 +457,20 @@ function applyPlainHostFingerprintRedaction(
   if (mode === "strict") {
     result = result
       .replace(HOST_PROBE_LABEL, (match, label: string, sep: string, host: string) =>
-        isAlreadyRedactedToken(host) ? match : `${label}${sep}${replacer(host)}`,
+        isAlreadyRedactedToken(host, activeSentinelExact)
+          ? match
+          : `${label}${sep}${replacer(host)}`,
       )
       .replace(HOST_MACHINE_ID_LABEL, (match, label: string, sep: string, id: string) =>
-        isAlreadyRedactedToken(id) ? match : `${label}${sep}${replacer(id)}`,
+        isAlreadyRedactedToken(id, activeSentinelExact) ? match : `${label}${sep}${replacer(id)}`,
       )
       .replace(UNAME_HOSTNAME, (match, kernel: string, ws: string, host: string) =>
-        isAlreadyRedactedToken(host) ? match : `${kernel}${ws}${replacer(host)}`,
+        isAlreadyRedactedToken(host, activeSentinelExact)
+          ? match
+          : `${kernel}${ws}${replacer(host)}`,
       )
       .replace(JSON_TIMEZONE_FIELD, (match, prefix: string, value: string, suffix: string) =>
-        SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value)
+        SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value, activeSentinelExact)
           ? match
           : `${prefix}${replacer(value)}${suffix}`,
       )
@@ -483,7 +489,6 @@ function applyPlainHostFingerprintRedaction(
 
 const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
-const JSON_STRING_TOKEN = /"(?:[^"\\]|\\.)*"/g;
 const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
@@ -563,11 +568,15 @@ function redactJsonRawTokenReversibly(
   rawToken: string,
   decoded: string,
   offsets: ReadonlyArray<number>,
-  runWithSentinel: (sentinelReplacer: (raw: string) => string) => string,
+  runWithSentinel: (
+    sentinelReplacer: (raw: string) => string,
+    activeSentinelExact: RegExp,
+  ) => string,
   maskReversible: (raw: string) => string,
 ): string {
   const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-  const sentinelRegex = new RegExp(`__WS_${nonceHex}([0-9a-f]{8})__`, "g");
+  const sentinelRegex = new RegExp(`\\u0001WS_${nonceHex}_([0-9a-f]{8})\\u0002`, "g");
+  const activeSentinelExact = new RegExp(`^\\u0001WS_${nonceHex}_[0-9a-f]{8}\\u0002$`);
   const originals: Array<string> = [];
   const expandSentinels = (value: string): string =>
     value.replace(sentinelRegex, (full, hex: string) => {
@@ -580,9 +589,9 @@ function redactJsonRawTokenReversibly(
       throw new Error("JSON redaction sentinel index overflow");
     }
     originals.push(expandSentinels(raw));
-    return `__WS_${nonceHex}${id.toString(16).padStart(8, "0")}__`;
+    return `\u0001WS_${nonceHex}_${id.toString(16).padStart(8, "0")}\u0002`;
   };
-  const redactedDecoded = runWithSentinel(sentinelReplacer);
+  const redactedDecoded = runWithSentinel(sentinelReplacer, activeSentinelExact);
   if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
 
   let out = rawToken.slice(0, offsets[0]!);
@@ -640,8 +649,27 @@ function previousNonWhitespaceCharSkippingDiffMarkers(
   return null;
 }
 
+function isFollowedByColon(source: string, startIndex: number): boolean {
+  let i = startIndex;
+  while (i < source.length) {
+    const ch = source[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    return ch === ":";
+  }
+  return false;
+}
+
 type JsonContainerFrame =
-  | { readonly kind: "object"; key: string | null; readonly usedKeys: Set<string> }
+  | {
+      readonly kind: "object";
+      key: string | null;
+      readonly rawOriginalKeys: ReadonlySet<string>;
+      readonly emittedKeys: Set<string>;
+      readonly nextSuffixByBase: Map<string, number>;
+    }
   | { readonly kind: "array"; readonly inheritedKey: string | null };
 
 interface JsonTokenRedactionOptions {
@@ -683,9 +711,47 @@ function redactJsonStringTokensInPlace(
     return undefined;
   }
   const sharedUsers = new Set<string>();
-  for (const match of text.matchAll(JSON_STRING_TOKEN)) {
+  const rawObjectKeysByOffset = new Map<number, Set<string>>();
+  const preScanStack: Array<
+    | { readonly kind: "object"; key: string | null; readonly keys: Set<string> }
+    | { readonly kind: "array" }
+  > = [];
+  for (const match of text.matchAll(JSON_STRUCTURAL_TOKEN)) {
+    const rawToken = match[0];
+    const offset = match.index;
+    if (rawToken === "{") {
+      const keys = new Set<string>();
+      rawObjectKeysByOffset.set(offset, keys);
+      preScanStack.push({ kind: "object", key: null, keys });
+      continue;
+    }
+    if (rawToken === "[") {
+      preScanStack.push({ kind: "array" });
+      continue;
+    }
+    if (rawToken === "}" || rawToken === "]") {
+      preScanStack.pop();
+      continue;
+    }
+    if (rawToken === ",") {
+      const top = preScanStack.at(-1);
+      if (top?.kind === "object") top.key = null;
+      continue;
+    }
+    if (rawToken === ":" || rawToken[0] !== '"') {
+      continue;
+    }
+    const top = preScanStack.at(-1);
+    const isObjectKey =
+      top?.kind === "object" &&
+      top.key === null &&
+      isFollowedByColon(text, offset + rawToken.length);
     try {
-      const decoded = JSON.parse(match[0]) as string;
+      const decoded = JSON.parse(rawToken) as string;
+      if (isObjectKey) {
+        top.key = decoded;
+        top.keys.add(decoded);
+      }
       for (const user of extractHostUsernames(decoded)) sharedUsers.add(user);
     } catch {
       // Skip malformed tokens; the main replacement pass will also skip them.
@@ -698,7 +764,13 @@ function redactJsonStringTokensInPlace(
   const stack: Array<JsonContainerFrame> = [];
   return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
     if (rawToken === "{") {
-      stack.push({ kind: "object", key: null, usedKeys: new Set<string>() });
+      stack.push({
+        kind: "object",
+        key: null,
+        rawOriginalKeys: rawObjectKeysByOffset.get(offset) ?? new Set<string>(),
+        emittedKeys: new Set<string>(),
+        nextSuffixByBase: new Map<string, number>(),
+      });
       return rawToken;
     }
     if (rawToken === "[") {
@@ -725,8 +797,10 @@ function redactJsonStringTokensInPlace(
     }
 
     const top = stack.at(-1);
-    const after = source.slice(offset + rawToken.length);
-    const isObjectKey = top?.kind === "object" && top.key === null && /^\s*:/.test(after);
+    const isObjectKey =
+      top?.kind === "object" &&
+      top.key === null &&
+      isFollowedByColon(source, offset + rawToken.length);
     const decodedWithOffsets = decodeJsonStringWithOffsets(rawToken);
     if (!decodedWithOffsets) return rawToken;
     const { decoded, offsets } = decodedWithOffsets;
@@ -739,21 +813,22 @@ function redactJsonStringTokensInPlace(
         ? transformLeaf(decoded, mode, sharedUsers)
         : applyPlainHostFingerprintRedaction(decoded, mode, replacer, sharedUsers);
       if (redactedKey === decoded) {
-        top.usedKeys.add(decoded);
+        top.emittedKeys.add(decoded);
         return rawToken;
       }
       let uniqueKey = redactedKey;
-      if (top.usedKeys.has(uniqueKey)) {
-        let suffix = 2;
+      if (top.rawOriginalKeys.has(uniqueKey) || top.emittedKeys.has(uniqueKey)) {
+        let suffix = top.nextSuffixByBase.get(redactedKey) ?? 2;
         do {
           uniqueKey =
             redactedKey === IRREVERSIBLE_REDACTED
               ? `⟦redacted#${suffix}⟧`
               : `${redactedKey}#${suffix}`;
           suffix += 1;
-        } while (top.usedKeys.has(uniqueKey));
+        } while (top.rawOriginalKeys.has(uniqueKey) || top.emittedKeys.has(uniqueKey));
+        top.nextSuffixByBase.set(redactedKey, suffix);
       }
-      top.usedKeys.add(uniqueKey);
+      top.emittedKeys.add(uniqueKey);
       return JSON.stringify(uniqueKey);
     }
     const key =
@@ -886,6 +961,7 @@ export function workspacePolicy(binding: RemoteBinding) {
       insideJsonString: boolean,
       extraUsers?: ReadonlySet<string>,
       leafReplacer: (raw: string) => string = replacer,
+      activeSentinelExact?: RegExp,
     ) => {
       const bound = leaf
         .replaceAll(binding.mcpEndpoint, leafReplacer)
@@ -896,6 +972,7 @@ export function workspacePolicy(binding: RemoteBinding) {
         leafMode,
         leafReplacer,
         extraUsers,
+        activeSentinelExact,
       );
       return replaceRunnerId(fingerprinted, leafMode, leafReplacer, insideJsonString);
     };
@@ -917,8 +994,15 @@ export function workspacePolicy(binding: RemoteBinding) {
                   rawToken,
                   decoded,
                   offsets,
-                  (sentinelReplacer) =>
-                    redactLeaf(decoded, fieldMode, true, sharedUsers, sentinelReplacer),
+                  (sentinelReplacer, activeSentinelExact) =>
+                    redactLeaf(
+                      decoded,
+                      fieldMode,
+                      true,
+                      sharedUsers,
+                      sentinelReplacer,
+                      activeSentinelExact,
+                    ),
                   maskReversible,
                 ),
             }

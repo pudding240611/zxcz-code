@@ -4049,7 +4049,15 @@ effectIt.effect(
               getGitStatusCalled = true;
               return {
                 output: {
-                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} Authorization: Bearer short123 header Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Bearer proxy456 Authorization: "Basic cXVvdGVkMTIz" Authorization: 'Bearer sq456' Proxy-Authorization="Token tok789" Authorization: \\"Basic ZXNjMTIz\\" Authorization: Basic "inner456"`,
+                  error:
+                    `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} ` +
+                    `Authorization: Bearer short123 header Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Bearer proxy456 ` +
+                    `Authorization: "Basic cXVvdGVkMTIz" Authorization: 'Bearer sq456' Proxy-Authorization="Token tok789" ` +
+                    `Authorization: \\"Basic ZXNjMTIz\\" Authorization: Basic "inner456" ` +
+                    `Authorization: "Digest username=\\"fixture-alice\\", realm=\\"git\\", nonce=\\"nonce12345\\", response=\\"digestresp01\\"" ` +
+                    `{"err":"Authorization: \\"Digest username=\\\\\\"fixture-bob\\\\\\", nonce=\\\\\\"nonce67890\\\\\\", response=\\\\\\"digestresp02\\\\\\"\\""} ` +
+                    `Authorization: Digest username="fixture-carol", realm="git", nonce="nonce54321", response="digestresp03" ` +
+                    `Proxy-Authorization: 'Basic cHJveHliYXNpYw=='`,
                 },
               };
             }
@@ -4077,6 +4085,13 @@ effectIt.effect(
         expect(innerErr.detail).not.toContain("tok789");
         expect(innerErr.detail).not.toContain("ZXNjMTIz");
         expect(innerErr.detail).not.toContain("inner456");
+        expect(innerErr.detail).not.toContain("nonce12345");
+        expect(innerErr.detail).not.toContain("digestresp01");
+        expect(innerErr.detail).not.toContain("nonce67890");
+        expect(innerErr.detail).not.toContain("digestresp02");
+        expect(innerErr.detail).not.toContain("nonce54321");
+        expect(innerErr.detail).not.toContain("digestresp03");
+        expect(innerErr.detail).not.toContain("cHJveHliYXNpYw==");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {

@@ -2716,6 +2716,24 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(Object.values(redactedMultiKeys)).toEqual(["a", "b", "c"]);
   expect(Object.keys(redactedMultiKeys)).toEqual(["⟦redacted⟧", "⟦redacted#2⟧", "⟦redacted#3⟧"]);
 
+  // Pre-scanned original keys prevent later literal "⟦redacted⟧"/"⟦redacted#2⟧" keys from overwriting earlier redacted keys.
+  const collidingLiteralKeys = '{"10.0.0.1":1,"10.0.0.2":2,"⟦redacted⟧":3,"⟦redacted#2⟧":4}';
+  const redactedCollidingKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(collidingLiteralKeys) as string,
+  ) as Record<string, number>;
+  expect(Object.keys(redactedCollidingKeys)).toHaveLength(4);
+  expect(Object.values(redactedCollidingKeys).toSorted((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+
+  // 20,000 colliding private IP keys deduplicate in linear O(N) time with zero member loss.
+  const manyIpKeysJson = `{${Array.from(
+    { length: 20_000 },
+    (_, idx) => `"10.0.${Math.floor(idx / 256)}.${idx % 256}":${idx}`,
+  ).join(",")}}`;
+  const redactedManyIpKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(manyIpKeysJson) as string,
+  ) as Record<string, number>;
+  expect(Object.keys(redactedManyIpKeys)).toHaveLength(20_000);
+
   const reversibleRedactedKeys = numericRunnerPolicy.redact(sensitiveKeysJson, {
     reversible: true,
     mode: "source",
@@ -2891,6 +2909,60 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
       {
         path: "large.json",
         edits: [{ old_text: largeRepeatJson, new_text: largeRepeatJson }],
+      },
+    ],
+  });
+
+  // A 40-hex __WS_...__ substring in user content must never bypass host path redaction,
+  // and a path containing a binding remoteProject must be fully redacted and round-trip cleanly.
+  const user40HexPathJson =
+    '{"p":"/Users/fixture-user/__WS_0123456789abcdef0123456789abcdef00000000__/secret"}';
+  const maskedUser40HexPath = numericRunnerPolicy.redact(user40HexPathJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedUser40HexPath).not.toContain("/Users/fixture-user/");
+  expect(maskedUser40HexPath).not.toContain("secret");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "p40.json",
+          edits: [{ old_text: maskedUser40HexPath, new_text: maskedUser40HexPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "p40.json",
+        edits: [{ old_text: user40HexPathJson, new_text: user40HexPathJson }],
+      },
+    ],
+  });
+
+  const adjacentBindingPathJson = `{"p":"/Users/fixture-user/${binding.remoteProject}/file.ts"}`;
+  const maskedAdjacentBindingPath = numericRunnerPolicy.redact(adjacentBindingPathJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedAdjacentBindingPath).not.toContain("/Users/fixture-user/");
+  expect(maskedAdjacentBindingPath).not.toContain(binding.remoteProject);
+  expect(maskedAdjacentBindingPath).not.toContain("file.ts");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "adj.json",
+          edits: [{ old_text: maskedAdjacentBindingPath, new_text: maskedAdjacentBindingPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "adj.json",
+        edits: [{ old_text: adjacentBindingPathJson, new_text: adjacentBindingPathJson }],
       },
     ],
   });
