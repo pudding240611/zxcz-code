@@ -106,6 +106,7 @@ interface CodexSetupSectionProps {
   readonly autoStart?: boolean;
   readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
+  readonly environmentLabel?: string | undefined;
   readonly quickAuthRequest?: number | undefined;
   readonly onQuickAuthConsumed?: (() => void) | undefined;
   readonly onBusyChange?: ((busy: boolean) => void) | undefined;
@@ -282,6 +283,7 @@ function ManagedCodexSetup({
   existingCliDisabled,
   presentation,
   displayName,
+  environmentLabel,
   quickAuthRequest = 0,
   onQuickAuthConsumed,
   onBusyChange,
@@ -860,6 +862,25 @@ function ManagedCodexSetup({
     </div>
   ) : null;
 
+  const confirmAndSetup = (methodId?: string) => {
+    const mayInterruptExistingSession =
+      authenticated || isProviderReauthRequired(provider) || Boolean(provider?.auth.email?.trim());
+    if (!mayInterruptExistingSession) {
+      void setup(methodId);
+      return;
+    }
+    void ensureLocalApi()
+      .dialogs.confirm(
+        gt(
+          "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
+          { environment: environmentLabel ?? displayName ?? "Codex" },
+        ),
+      )
+      .then((confirmed) => {
+        if (confirmed) void setup(methodId);
+      });
+  };
+
   const accountPicker = (
     <ChatGptAccountPicker
       open={accountPickerOpen}
@@ -873,7 +894,7 @@ function ManagedCodexSetup({
       }}
       onSelect={(methodId) => {
         setAccountPickerOpen(false);
-        void setup(
+        confirmAndSetup(
           auth?.methods?.some((method) => method.id === methodId)
             ? methodId
             : "chatgpt-change-account",
@@ -992,7 +1013,7 @@ function ManagedCodexSetup({
                 size="sm"
                 variant="ghost-muted"
                 disabled={unavailable || busy}
-                onClick={() => void setup("chatgpt-change-account")}
+                onClick={() => confirmAndSetup("chatgpt-change-account")}
               >
                 <T>Use a different account</T>
               </Button>

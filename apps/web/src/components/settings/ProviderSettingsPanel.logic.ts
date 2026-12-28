@@ -130,3 +130,40 @@ export function classifyProviderEnvironmentAccess(input: {
   }
   return { kind: "editable" };
 }
+
+export interface ManagedQuickAuthState {
+  readonly nextSeq: number;
+  readonly pending: {
+    readonly instanceId: ProviderInstanceId;
+    readonly seq: number;
+  } | null;
+}
+
+export const INITIAL_MANAGED_QUICK_AUTH_STATE: ManagedQuickAuthState = {
+  nextSeq: 0,
+  pending: null,
+};
+
+export function requestManagedQuickAuthState(
+  state: ManagedQuickAuthState,
+  instanceId: ProviderInstanceId,
+): ManagedQuickAuthState {
+  const seq = state.nextSeq + 1;
+  return { nextSeq: seq, pending: { instanceId, seq } };
+}
+
+export function consumeManagedQuickAuthState(
+  state: ManagedQuickAuthState,
+  instanceId: ProviderInstanceId,
+): ManagedQuickAuthState {
+  if (state.pending?.instanceId !== instanceId) return state;
+  return { nextSeq: state.nextSeq, pending: null };
+}
+
+export function clearManagedQuickAuthOnSelect(
+  state: ManagedQuickAuthState,
+  instanceId: ProviderInstanceId,
+): ManagedQuickAuthState {
+  if (state.pending === null || state.pending.instanceId === instanceId) return state;
+  return { nextSeq: state.nextSeq, pending: null };
+}

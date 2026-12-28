@@ -8,6 +8,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildProviderInstanceOverridePatch,
+  clearManagedQuickAuthOnSelect,
+  consumeManagedQuickAuthState,
+  INITIAL_MANAGED_QUICK_AUTH_STATE,
+  requestManagedQuickAuthState,
   resolveRemoteOperateAccess,
 } from "./ProviderSettingsPanel.logic";
 
@@ -110,5 +114,33 @@ describe("remote operate access", () => {
         hasError: false,
       }),
     ).toBe("denied");
+  });
+});
+
+describe("managed Codex quick-auth request sequence", () => {
+  it("keeps seq monotonic across repeated clicks on the same instance and never replays after switching instances", () => {
+    const codexA = ProviderInstanceId.make("codex-a");
+    const codexB = ProviderInstanceId.make("codex-b");
+
+    // 1st click on codexA -> seq 1 -> child consumes it (records lastConsumed = 1)
+    let state = requestManagedQuickAuthState(INITIAL_MANAGED_QUICK_AUTH_STATE, codexA);
+    expect(state.pending).toEqual({ instanceId: codexA, seq: 1 });
+    let lastConsumedOnMountedChild = state.pending!.seq;
+    state = consumeManagedQuickAuthState(state, codexA);
+    expect(state.pending).toBeNull();
+
+    // User cancels and clicks quick re-auth a 2nd time while staying on codexA -> seq must be 2 (> 1)
+    state = requestManagedQuickAuthState(state, codexA);
+    expect(state.pending).toEqual({ instanceId: codexA, seq: 2 });
+    expect(state.pending!.seq).toBeGreaterThan(lastConsumedOnMountedChild);
+    lastConsumedOnMountedChild = state.pending!.seq;
+    state = consumeManagedQuickAuthState(state, codexA);
+    expect(state.pending).toBeNull();
+
+    // Switch away to codexB and switch back to codexA (child remounts with ref=0) -> no pending request to replay
+    state = clearManagedQuickAuthOnSelect(state, codexB);
+    state = clearManagedQuickAuthOnSelect(state, codexA);
+    expect(state.pending).toBeNull();
+    expect(lastConsumedOnMountedChild).toBe(2);
   });
 });

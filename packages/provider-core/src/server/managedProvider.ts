@@ -27,6 +27,7 @@ import type { ManagedServerProvider } from "./snapshot.ts";
 interface ProviderSnapshotState {
   readonly snapshot: ServerProvider;
   readonly enrichmentGeneration: number;
+  readonly refreshGeneration: number;
   // null preserves an explicitly cleared plan across probes and enrichment.
   readonly usageAuthLabel: string | null | undefined;
   readonly checked: boolean;
@@ -144,6 +145,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const snapshotStateRef = yield* Ref.make<ProviderSnapshotState>({
     snapshot: initialSnapshot,
     enrichmentGeneration: 0,
+    refreshGeneration: 0,
     usageAuthLabel: undefined,
     checked: false,
   });
@@ -311,7 +313,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           : usageSnapshot;
         return [
           { snapshot, generation },
-          { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
+          {
+            snapshot,
+            enrichmentGeneration: generation,
+            refreshGeneration: state.refreshGeneration + 1,
+            usageAuthLabel,
+            checked: true,
+          },
         ] as const;
       },
     );
@@ -386,7 +394,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const applyUsageLimitsProbe = Effect.fn("ManagedServerProvider.applyUsageLimitsProbe")(function* (
     checkUsageLimits: Effect.Effect<UsageLimitsProbeResult>,
   ) {
-    const { snapshot: before } = yield* Ref.get(snapshotStateRef);
+    const { snapshot: before, refreshGeneration: startedGeneration } =
+      yield* Ref.get(snapshotStateRef);
     if (!canRefreshUsage(before) || !(yield* input.quotaAllowed ?? Effect.succeed(true))) return;
     const {
       usageLimits: probed,
@@ -396,6 +405,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     if (probed === undefined && authExpired === undefined) return;
     if (!(yield* input.quotaAllowed ?? Effect.succeed(true))) return;
     const next = yield* Ref.modify(snapshotStateRef, (state) => {
+      if (state.refreshGeneration !== startedGeneration) {
+        return [null, state] as const;
+      }
       if (!state.snapshot.enabled || state.snapshot.auth.status === "unauthenticated") {
         return [null, state] as const;
       }

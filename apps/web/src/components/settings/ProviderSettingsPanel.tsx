@@ -130,9 +130,14 @@ import {
   buildProviderEnvironmentOptions,
   buildProviderInstanceOverridePatch,
   classifyProviderEnvironmentAccess,
+  clearManagedQuickAuthOnSelect,
+  consumeManagedQuickAuthState,
+  INITIAL_MANAGED_QUICK_AUTH_STATE,
   isProviderSettingsEnvironmentAvailable,
+  type ManagedQuickAuthState,
   type ProviderEnvironmentAccess,
   type ProviderOperateAccess,
+  requestManagedQuickAuthState,
   resolveRemoteOperateAccess,
   resolveSelectedProviderEnvironmentId,
 } from "./ProviderSettingsPanel.logic";
@@ -966,23 +971,22 @@ export function EnvironmentProviderSettings({
 
   const stableUpdateModelPreferences = useStableCallback(updateModelPreferences);
   const stableToggleModelFavorite = useStableCallback(toggleModelFavorite);
-  const [managedQuickAuth, setManagedQuickAuth] = useState<{
-    readonly instanceId: ProviderInstanceId;
-    readonly seq: number;
-  } | null>(null);
+  const [managedQuickAuth, setManagedQuickAuth] = useState<ManagedQuickAuthState>(
+    INITIAL_MANAGED_QUICK_AUTH_STATE,
+  );
   const [managedBusyInstanceId, setManagedBusyInstanceId] = useState<ProviderInstanceId | null>(
     null,
   );
   const selectInstance = useStableCallback((instanceId: ProviderInstanceId) => {
     setSelectedInstanceId(instanceId);
-    setManagedQuickAuth((previous) => (previous?.instanceId === instanceId ? previous : null));
+    setManagedQuickAuth((previous) => clearManagedQuickAuthOnSelect(previous, instanceId));
   });
   const requestManagedQuickAuth = useStableCallback((instanceId: ProviderInstanceId) => {
     setSelectedInstanceId(instanceId);
-    setManagedQuickAuth((previous) => ({ instanceId, seq: (previous?.seq ?? 0) + 1 }));
+    setManagedQuickAuth((previous) => requestManagedQuickAuthState(previous, instanceId));
   });
   const consumeManagedQuickAuth = useStableCallback((instanceId: ProviderInstanceId) => {
-    setManagedQuickAuth((previous) => (previous?.instanceId === instanceId ? null : previous));
+    setManagedQuickAuth((previous) => consumeManagedQuickAuthState(previous, instanceId));
   });
   const setManagedInstanceBusy = useStableCallback(
     (instanceId: ProviderInstanceId, busy: boolean) => {
@@ -1049,7 +1053,7 @@ export function EnvironmentProviderSettings({
         modelPreferences={settings.providerModelPreferences?.[row.instanceId]}
         favorites={favorites}
         managedQuickAuthSeq={
-          managedQuickAuth?.instanceId === row.instanceId ? managedQuickAuth.seq : 0
+          managedQuickAuth.pending?.instanceId === row.instanceId ? managedQuickAuth.pending.seq : 0
         }
         isManagedBusy={managedBusyInstanceId === row.instanceId}
         actions={actions}
@@ -1555,6 +1559,7 @@ function ProviderInstanceRow({
         ) : mode === "editor" && codexSetupMode === "managed" ? (
           <CodexSetupSection
             environmentId={environmentId}
+            environmentLabel={environmentLabel}
             instanceId={instanceId}
             provider={liveProvider}
             mode={codexSetupMode}
