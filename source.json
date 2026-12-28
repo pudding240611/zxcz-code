@@ -17,11 +17,21 @@
       "bundleIdentifier": "de.zxcz.code",
       "developerName": "zxcz",
       "subtitle": "Self-hosted coding agent workspace",
-      "localizedDescription": "Connect to your self-hosted zxcz Code servers, manage coding agents, WebCodex remote workspaces, and custom OpenAI-compatible voice dictation on iOS.",
+      "localizedDescription": "Connect to your self-hosted zxcz Code servers, manage coding agents across isolated environments, and use custom OpenAI-compatible voice dictation on iOS.",
       "iconURL": "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/icon.png",
       "tintColor": "#09090B",
       "category": "developer",
       "versions": [
+        {
+          "version": "2.5.0",
+          "buildVersion": "4",
+          "date": "2026-12-28T07:40:38Z",
+          "localizedDescription": "zxcz Code iOS 2.5.0: SideStore in-app update checker, A+ remote multi-repo & base-branch diff comparison, remote WAN backoff & one-tap reconnect/retry, chat & model-picker quota/balance/auto-failover status, Codex/Claude browser OAuth, Environment Profile & Personal AGENTS.md roaming, and iOS 18+ SideStore compatibility.",
+          "downloadURL": "https://github.com/pudding240611/zxcz-code/releases/download/ios-v2.5.0-b4/zxcz-code-2.5.0-b4-ios-sidestore.ipa",
+          "size": 46724436,
+          "sha256": "cd2b95d50565571edb15b17344d573b8734587eb9e7fe4a883b2591789a97c28",
+          "minOSVersion": "18.0"
+        },
         {
           "version": "2.4.3",
           "buildVersion": "9",
@@ -42,7 +52,7 @@
           "NSCameraUsageDescription": "Allow zxcz Code to access your camera so you can scan pairing QR codes.",
           "NSPhotoLibraryAddUsageDescription": "Allow zxcz Code to save images to your photo library.",
           "NSMicrophoneUsageDescription": "Allow zxcz Code to use your microphone for voice input.",
-          "NSFaceIDUsageDescription": "Allow zxczCode to access your Face ID biometric data."
+          "NSFaceIDUsageDescription": "Allow zxcz Code to access your Face ID biometric data."
         }
       }
     }
