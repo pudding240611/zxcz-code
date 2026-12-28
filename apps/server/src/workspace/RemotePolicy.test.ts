@@ -3428,6 +3428,10 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               "password=barepre'mid space=fixture_eq_sec2'baresuf msg=\"O'Reilly\" note='keep_after_eq_quote'\n" +
               'password=barepre\'mid "quote token=inner_sec1\'baresuf_sec2 note="keep_dq_diag"\n' +
               'Failed: {"log":"password=barepre\'mid \\"quote token=inner_json_sec1\'baresuf_json_sec2 note=\\"keep_json_dq_diag\\""}\n' +
+              "password=barepre'mid secret_hidden_trunc1'baresuf_trunc1 note=\"truncated\n" +
+              "password=barepre'mid \"quote_trunc2'baresuf_trunc2 note=\"truncated\n" +
+              "password=O'Reilly_trunc3 msg=\"foo ' bar\"\n" +
+              "password=O'Reilly_trunc4 msg=\"foo ' \"\n" +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
               "token='$API_TOKEN!",
@@ -3516,6 +3520,15 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("inner_json_sec1");
     expect(prefixedMixedText).not.toContain("baresuf_json_sec2");
     expect(prefixedMixedText).toContain('note=\\"keep_json_dq_diag\\"');
+    expect(prefixedMixedText).not.toContain("secret_hidden_trunc1");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc1");
+    expect(prefixedMixedText).not.toContain("quote_trunc2");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc2");
+    expect(prefixedMixedText).toContain('note="truncated');
+    expect(prefixedMixedText).not.toContain("O'Reilly_trunc3");
+    expect(prefixedMixedText).toContain('msg="foo \' bar"');
+    expect(prefixedMixedText).not.toContain("O'Reilly_trunc4");
+    expect(prefixedMixedText).toContain('msg="foo \' "');
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
     expect(prefixedMixedText).not.toContain('"$VAR!');
     expect(prefixedMixedText).not.toContain('"$VAR\\"');
@@ -3637,4 +3650,33 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
       `msg = 'id: ⟦redacted⟧,\n+  "it's": ${numericId},`,
     );
   }
+
+  // Regex literals, comments, backtick literals, Rust lifetimes, and non-regex slash paths must not poison numeric slots.
+  const lexicalSourceCases = [
+    `+  const quote = /'/; const ids = [1, ${numericId}];`,
+    `+  const re = /['"/]/gi; const ids = [1, ${numericId}];`,
+    `+  /* user's */ const ids = [1, ${numericId}];`,
+    `+  const q = \`'\`; const ids = [1, ${numericId}];`,
+    `note = /foo; msg = "/"; const ids = [1, ${numericId}];`,
+    `+  type Ref<'a> = [1, ${numericId}];`,
+  ];
+  for (const sample of lexicalSourceCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
+    }
+  }
+
+  // Alternating top-level and double-quoted credential assignments on a single line must stay strictly O(N).
+  const alternatingParts: string[] = [];
+  for (let i = 0; i < 1_000; i += 1) {
+    alternatingParts.push(`password=top'sec_${i}'end {"m":"password=in'sec_${i}'end"}`);
+  }
+  const alternatingLine = alternatingParts.join(" ");
+  const scrubbedAlternating = numericPolicy.redact(alternatingLine, {
+    reversible: false,
+    mode: "strict",
+  }) as string;
+  expect(scrubbedAlternating).not.toContain("sec_0");
+  expect(scrubbedAlternating).not.toContain("sec_500");
+  expect(scrubbedAlternating).not.toContain("sec_999");
 });

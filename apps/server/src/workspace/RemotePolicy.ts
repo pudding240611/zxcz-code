@@ -987,10 +987,14 @@ function buildQuoteBalanceCache(
 ) {
   const len = Math.max(0, rangeEnd - rangeStart);
   const runBs = new Int32Array(len);
+  const dqPrefix = new Int32Array(len + 1);
   let bs = 0;
   for (let rel = 0; rel < len; rel += 1) {
     runBs[rel] = bs;
-    if (text[rangeStart + rel] === "\\") {
+    const ch = text[rangeStart + rel]!;
+    const isDq = ch === '"' && (enclosingQuote === '"' ? bs % 4 === 1 : bs % 2 === 0);
+    dqPrefix[rel + 1] = dqPrefix[rel]! + (isDq ? 1 : 0);
+    if (ch === "\\") {
       bs += 1;
     } else {
       bs = 0;
@@ -1026,8 +1030,10 @@ function buildQuoteBalanceCache(
       }
     }
   }
-  const suffixBalanced = new Uint8Array(len + 1);
-  suffixBalanced[len] = 1;
+  const suffixBalancedAllowAnyUnclosedDq = new Uint8Array(len + 1);
+  const suffixBalancedAllowOpenerUnclosedDq = new Uint8Array(len + 1);
+  suffixBalancedAllowAnyUnclosedDq[len] = 1;
+  suffixBalancedAllowOpenerUnclosedDq[len] = 1;
   for (let rel = len - 1; rel >= 0; rel -= 1) {
     const idx = rangeStart + rel;
     const ch = text[idx]!;
@@ -1035,47 +1041,87 @@ function buildQuoteBalanceCache(
       if (ch === "\\" && idx + 1 < rangeEnd) {
         if (text[idx + 1] === '"' && runBs[rel + 1]! % 4 === 1) {
           const cDq = nextCloseDqAfter[rel + 1]!;
-          suffixBalanced[rel] = cDq !== -1 ? suffixBalanced[cDq + 1 - rangeStart]! : 0;
+          if (cDq !== -1) {
+            const after = cDq + 1 - rangeStart;
+            suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[after]!;
+            suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
+          } else {
+            suffixBalancedAllowAnyUnclosedDq[rel] = 1;
+            suffixBalancedAllowOpenerUnclosedDq[rel] =
+              idx > rangeStart && /[=:([{,;]/.test(text[idx - 1]!) ? 1 : 0;
+          }
         } else {
-          suffixBalanced[rel] = suffixBalanced[Math.min(len, rel + 2)]!;
+          const next = Math.min(len, rel + 2);
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[next]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[next]!;
         }
       } else if (ch === "'") {
         if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
-          suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
         } else {
           const cSq = nextNonContrSqAfter[rel]!;
-          const paired = cSq !== -1 ? suffixBalanced[cSq + 1 - rangeStart]! : 0;
           const isMidWord =
             idx > rangeStart &&
             /[A-Za-z0-9]/.test(text[idx - 1]!) &&
             idx + 1 < rangeEnd &&
             /[A-Za-z0-9]/.test(text[idx + 1]!);
-          suffixBalanced[rel] = isMidWord ? paired || suffixBalanced[rel + 1]! : paired;
+          const pairedAny =
+            cSq !== -1 ? suffixBalancedAllowAnyUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          const pairedOpener =
+            cSq !== -1 ? suffixBalancedAllowOpenerUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          suffixBalancedAllowAnyUnclosedDq[rel] = isMidWord
+            ? pairedAny || suffixBalancedAllowAnyUnclosedDq[rel + 1]!
+            : pairedAny;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isMidWord
+            ? pairedOpener || suffixBalancedAllowOpenerUnclosedDq[rel + 1]!
+            : pairedOpener;
         }
       } else {
-        suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
       }
     } else {
       if (ch === "\\" && idx + 1 < rangeEnd) {
-        suffixBalanced[rel] = suffixBalanced[Math.min(len, rel + 2)]!;
+        const next = Math.min(len, rel + 2);
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[next]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[next]!;
       } else if (ch === '"') {
         const cDq = nextCloseDqAfter[rel]!;
-        suffixBalanced[rel] = cDq !== -1 ? suffixBalanced[cDq + 1 - rangeStart]! : 0;
+        if (cDq !== -1) {
+          const after = cDq + 1 - rangeStart;
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[after]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
+        } else {
+          suffixBalancedAllowAnyUnclosedDq[rel] = 1;
+          suffixBalancedAllowOpenerUnclosedDq[rel] =
+            idx > rangeStart && /[=:([{,;]/.test(text[idx - 1]!) ? 1 : 0;
+        }
       } else if (ch === "'") {
         if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
-          suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
         } else {
           const cSq = nextNonContrSqAfter[rel]!;
-          const paired = cSq !== -1 ? suffixBalanced[cSq + 1 - rangeStart]! : 0;
           const isMidWord =
             idx > rangeStart &&
             /[A-Za-z0-9]/.test(text[idx - 1]!) &&
             idx + 1 < rangeEnd &&
             /[A-Za-z0-9]/.test(text[idx + 1]!);
-          suffixBalanced[rel] = isMidWord ? paired || suffixBalanced[rel + 1]! : paired;
+          const pairedAny =
+            cSq !== -1 ? suffixBalancedAllowAnyUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          const pairedOpener =
+            cSq !== -1 ? suffixBalancedAllowOpenerUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          suffixBalancedAllowAnyUnclosedDq[rel] = isMidWord
+            ? pairedAny || suffixBalancedAllowAnyUnclosedDq[rel + 1]!
+            : pairedAny;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isMidWord
+            ? pairedOpener || suffixBalancedAllowOpenerUnclosedDq[rel + 1]!
+            : pairedOpener;
         }
       } else {
-        suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
       }
     }
   }
@@ -1083,9 +1129,11 @@ function buildQuoteBalanceCache(
     rangeStart,
     rangeEnd,
     enclosingQuote,
+    dqPrefix,
     nextRawSqAfter,
     nextNonContrSqAfter,
-    suffixBalanced,
+    suffixBalancedAllowAnyUnclosedDq,
+    suffixBalancedAllowOpenerUnclosedDq,
   };
 }
 
@@ -1098,20 +1146,32 @@ function scrubInlineCredentialAssignments(text: string): string {
   let enclosingQuote: '"' | "'" | null = null;
   let enclosingQuoteStart = 0;
   let cachedEnclosingEnd = -1;
-  let quoteBalanceCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
+  let lineTopQuoteCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
+  let enclosingQuoteCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
   const isInsideUrl = createMonotonicUrlTokenTracker(text);
 
   const ensureQuoteBalance = (rangeStart: number, rangeEnd: number, encQuote: '"' | "'" | null) => {
-    if (
-      quoteBalanceCache &&
-      quoteBalanceCache.rangeStart === rangeStart &&
-      quoteBalanceCache.rangeEnd === rangeEnd &&
-      quoteBalanceCache.enclosingQuote === encQuote
-    ) {
-      return quoteBalanceCache;
+    if (encQuote === null) {
+      if (
+        lineTopQuoteCache &&
+        lineTopQuoteCache.rangeStart === rangeStart &&
+        lineTopQuoteCache.rangeEnd === rangeEnd
+      ) {
+        return lineTopQuoteCache;
+      }
+      lineTopQuoteCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, null);
+      return lineTopQuoteCache;
     }
-    quoteBalanceCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, encQuote);
-    return quoteBalanceCache;
+    if (
+      enclosingQuoteCache &&
+      enclosingQuoteCache.rangeStart === rangeStart &&
+      enclosingQuoteCache.rangeEnd === rangeEnd &&
+      enclosingQuoteCache.enclosingQuote === encQuote
+    ) {
+      return enclosingQuoteCache;
+    }
+    enclosingQuoteCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, encQuote);
+    return enclosingQuoteCache;
   };
 
   for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
@@ -1228,9 +1288,17 @@ function scrubInlineCredentialAssignments(text: string): string {
         }
         const q2 =
           rel >= 0 && rel < qb.nextNonContrSqAfter.length ? qb.nextNonContrSqAfter[rel]! : -1;
-        if (q2 !== -1 && qb.suffixBalanced[q2 + 1 - qb.rangeStart] === 1) {
-          p = q2 + 1;
-          continue;
+        if (q2 !== -1) {
+          const q2Rel = q2 - qb.rangeStart;
+          const dqBetween = qb.dqPrefix[q2Rel]! - qb.dqPrefix[rel + 1]!;
+          const isBalanced =
+            dqBetween === 0
+              ? qb.suffixBalancedAllowAnyUnclosedDq[q2Rel + 1] === 1
+              : qb.suffixBalancedAllowOpenerUnclosedDq[q2Rel + 1] === 1;
+          if (isBalanced) {
+            p = q2 + 1;
+            continue;
+          }
         }
         p += 1;
         continue;
@@ -1969,11 +2037,214 @@ const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const JSON_NUMERIC_LINE_SUFFIX_STICKY = /[^\S\r\n]*(?:[,}\]\r\n]|$)/y;
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "of",
+  "yield",
+  "await",
+  "else",
+  "do",
+]);
+const REGEX_PRECEDING_PUNCT = "=([{,;:!&|?+-~^%<>";
+const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
+const REGEX_FLAG_CHAR = /[dgimsuvy]/;
+const RUST_LIFETIME_LOOKAHEAD = /^'[A-Za-z_]\w*(?:[\s>,:);]|$)/;
+
+function findLineEnd(text: string, from: number): number {
+  let k = from;
+  while (k < text.length && text[k] !== "\r" && text[k] !== "\n") {
+    k += 1;
+  }
+  return k;
+}
+
 function collectQuotedStringSpansLinear(text: string): Array<readonly [number, number]> {
   const spans: Array<readonly [number, number]> = [];
   let i = 0;
+  let lineStart = 0;
+  let prevSigChar: string | null = null;
+  let prevWord = "";
+  let prevIsIncDec = false;
+  let noBlockCommentClose = false;
+  let noBacktickCloseUntil = -1;
+  let noRegexRetryUntil = -1;
+
   while (i < text.length) {
     const ch = text[i]!;
+    if (ch === "\r" || ch === "\n") {
+      i += 1;
+      lineStart = i;
+      prevSigChar = null;
+      prevWord = "";
+      prevIsIncDec = false;
+      continue;
+    }
+    if (i === lineStart && (ch === "+" || ch === "-")) {
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/" && !(i > lineStart && text[i - 1] === ":")) {
+      const lineEnd = findLineEnd(text, i + 2);
+      spans.push([i, lineEnd]);
+      i = lineEnd;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      if (!noBlockCommentClose) {
+        const closeIdx = text.indexOf("*/", i + 2);
+        if (closeIdx !== -1) {
+          spans.push([i, closeIdx + 2]);
+          i = closeIdx + 2;
+          continue;
+        }
+        noBlockCommentClose = true;
+      }
+      prevSigChar = "/";
+      prevWord = "";
+      prevIsIncDec = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      if (i >= noBacktickCloseUntil) {
+        let j = i + 1;
+        let closed = false;
+        while (j < text.length) {
+          const inner = text[j]!;
+          if (inner === "\r" || inner === "\n") break;
+          if (inner === "\\") {
+            if (j + 1 >= text.length || text[j + 1] === "\r" || text[j + 1] === "\n") {
+              j += 1;
+              break;
+            }
+            j += 2;
+            continue;
+          }
+          if (inner === "`") {
+            spans.push([i, j + 1]);
+            i = j + 1;
+            prevSigChar = '"';
+            prevWord = "";
+            prevIsIncDec = false;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) continue;
+        noBacktickCloseUntil = j;
+      }
+      prevSigChar = "`";
+      prevWord = "";
+      prevIsIncDec = false;
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "/" &&
+      i + 1 < text.length &&
+      text[i + 1] !== "/" &&
+      text[i + 1] !== "*" &&
+      text[i + 1] !== "\r" &&
+      text[i + 1] !== "\n" &&
+      !prevIsIncDec &&
+      (prevSigChar === null ||
+        REGEX_PRECEDING_PUNCT.includes(prevSigChar) ||
+        REGEX_PRECEDING_KEYWORDS.has(prevWord)) &&
+      i >= noRegexRetryUntil
+    ) {
+      let k = i + 1;
+      let inCharClass = false;
+      let closingSlash = -1;
+      while (k < text.length) {
+        const inner = text[k]!;
+        if (inner === "\r" || inner === "\n") break;
+        if (inner === "\\") {
+          if (k + 1 >= text.length || text[k + 1] === "\r" || text[k + 1] === "\n") {
+            k += 1;
+            break;
+          }
+          k += 2;
+          continue;
+        }
+        if (inCharClass) {
+          if (inner === "]") inCharClass = false;
+          k += 1;
+          continue;
+        }
+        if (inner === "[") {
+          inCharClass = true;
+          k += 1;
+          continue;
+        }
+        if (inner === "/") {
+          closingSlash = k;
+          break;
+        }
+        k += 1;
+      }
+      if (closingSlash !== -1) {
+        let f = closingSlash + 1;
+        let seenFlags = "";
+        let validFlags = true;
+        while (f < text.length && REGEX_FLAG_CHAR.test(text[f]!)) {
+          const flag = text[f]!;
+          if (seenFlags.includes(flag)) {
+            validFlags = false;
+            break;
+          }
+          seenFlags += flag;
+          f += 1;
+        }
+        const afterCh = text[f];
+        const validAfter =
+          validFlags &&
+          (f >= text.length ||
+            afterCh === "\r" ||
+            afterCh === "\n" ||
+            /\s/.test(afterCh!) ||
+            REGEX_VALID_AFTER_FLAGS.test(afterCh!));
+        if (validAfter) {
+          spans.push([i, f]);
+          i = f;
+          prevSigChar = "/";
+          prevWord = "";
+          prevIsIncDec = false;
+          continue;
+        }
+        noRegexRetryUntil = Math.max(noRegexRetryUntil, f);
+      } else {
+        noRegexRetryUntil = Math.max(noRegexRetryUntil, k);
+      }
+      prevSigChar = "/";
+      prevWord = "";
+      prevIsIncDec = false;
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "'" &&
+      i > lineStart &&
+      (/[A-Za-z0-9]/.test(text[i - 1]!) ||
+        ((text[i - 1] === "<" || text[i - 1] === "&") &&
+          RUST_LIFETIME_LOOKAHEAD.test(text.slice(i, i + 32))))
+    ) {
+      prevSigChar = "'";
+      prevWord = "";
+      prevIsIncDec = false;
+      i += 1;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       let j = i + 1;
       let closed = false;
@@ -2000,8 +2271,32 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         spans.push([i, j]);
         i = j;
       }
+      prevSigChar = '"';
+      prevWord = "";
+      prevIsIncDec = false;
       continue;
     }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < text.length && /[A-Za-z0-9_$]/.test(text[wEnd]!)) {
+        wEnd += 1;
+      }
+      prevWord = text.slice(i, wEnd);
+      prevSigChar = text[wEnd - 1]!;
+      prevIsIncDec = false;
+      i = wEnd;
+      continue;
+    }
+    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
+      prevSigChar = ch;
+      prevWord = "";
+      prevIsIncDec = true;
+      i += 2;
+      continue;
+    }
+    prevSigChar = ch;
+    prevWord = "";
+    prevIsIncDec = false;
     i += 1;
   }
   return spans;
