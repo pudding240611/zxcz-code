@@ -3846,7 +3846,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const releaseCompletedRunHolds = Effect.fn("Orchestrator.releaseCompletedRunHolds")(function* (
     threadId: ThreadId,
     completed: OrchestrationV2Run,
+    options?: { readonly restartCompactionOnly?: boolean },
   ) {
+    if (
+      options?.restartCompactionOnly === true &&
+      completed.restartContinuationOfRunId === undefined
+    ) {
+      return false;
+    }
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return false;
     const projection = yield* projectionStore.getThreadRecords(
@@ -3867,11 +3874,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return false;
     const { messages } = projection;
-    const unattended = new Set(
-      messages
-        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
-        .map((message) => message.id),
-    );
+    const unattended =
+      options?.restartCompactionOnly === true
+        ? new Set<MessageId>()
+        : new Set(
+            messages
+              .filter(
+                (message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined,
+              )
+              .map((message) => message.id),
+          );
     const heldByRestart =
       completed.restartContinuationOfRunId === undefined
         ? []
@@ -3894,23 +3906,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
-  const releasePendingCompletedRunHolds = Effect.fn("Orchestrator.releasePendingCompletedRunHolds")(
-    function* (threadId: ThreadId) {
-      const held = yield* projectionStore.getHeldQueuedRuns(threadId);
-      if (held.length === 0) return false;
-      return yield* threadDispatch.withLock(
-        threadId,
-        Effect.gen(function* () {
-          const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-          const latest = latestExecutedRun(runs);
-          if (latest?.status !== "completed" || (yield* awaitsCheckpointCapture(latest))) {
-            return false;
-          }
-          return yield* releaseCompletedRunHolds(threadId, latest);
-        }),
-      );
-    },
-  );
+  const releasePendingCompactionRestartHolds = Effect.fn(
+    "Orchestrator.releasePendingCompactionRestartHolds",
+  )(function* (threadId: ThreadId) {
+    const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+    if (held.length === 0) return false;
+    return yield* threadDispatch.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+        const latest = latestExecutedRun(runs);
+        if (
+          latest?.status !== "completed" ||
+          latest.restartContinuationOfRunId === undefined ||
+          (yield* awaitsCheckpointCapture(latest))
+        ) {
+          return false;
+        }
+        return yield* releaseCompletedRunHolds(threadId, latest, {
+          restartCompactionOnly: true,
+        });
+      }),
+    );
+  });
 
   // A steer still pending after its run ended was never read: the provider marks one it read
   // completed, and one Stop dropped cancelled. It runs next, in its place among waiting messages.
@@ -4089,7 +4107,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let resumed = 0;
     for (const threadId of threadIds) {
       const resumedThread = yield* Effect.gen(function* () {
-        yield* releasePendingCompletedRunHolds(threadId);
         if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
         yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
         return true;
@@ -20057,14 +20074,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
       ),
     );
-    // A crash between a completed run's commit (e.g. a retried /compact) and its async
-    // handleRunUpdate reaction can leave restart-held or unattended queued runs paused.
+    // A crash between a retried /compact's completion commit and its async handleRunUpdate
+    // reaction can leave restart-held queued runs paused.
     yield* projectionStore.getRecoveryThreadIds("queued-runs").pipe(
       Effect.flatMap((threadIds) =>
         Effect.forEach(
           threadIds,
           (threadId) =>
-            releasePendingCompletedRunHolds(threadId).pipe(
+            releasePendingCompactionRestartHolds(threadId).pipe(
               Effect.flatMap((released) =>
                 released
                   ? threadDispatch
