@@ -400,12 +400,15 @@ const config: ExpoConfig = {
         mode: APP_VARIANT === "development" ? "development" : "production",
       },
     ],
-    // Gate Clerk here: omit the native config plugin when no publishable key is configured (e.g. SideStore / self-hosted builds).
+    // Gate Clerk here: omit the native config plugin when no publishable key is configured
+    // (e.g. SideStore / self-hosted builds), while keeping Android's META-INF packaging exclusion.
     ...(clerkPublishableKey
       ? ([
           ["@clerk/expo", { theme: "./clerk-theme.json", appleSignIn: !isIosPersonalTeamBuild }],
         ] satisfies NonNullable<ExpoConfig["plugins"]>)
-      : []),
+      : (["./plugins/withAndroidClerkPackagingCompat.cjs"] satisfies NonNullable<
+          ExpoConfig["plugins"]
+        >)),
     "expo-web-browser",
     [
       "expo-quick-actions",
