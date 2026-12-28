@@ -675,21 +675,25 @@ export const DurationFromString = Schema.String.pipe(
   ),
 );
 
-/** A token lifetime: `Infinity` or `100000000000d` would put the expiry outside the dates a token can carry. */
+/** A positive token lifetime whose expiry fits inside the dates a token can carry. */
 export const TtlFromString = DurationFromString.pipe(
   Schema.decodeTo(
     Schema.Duration,
     SchemaTransformation.transformEffect({
-      decode: (ttl) =>
-        DateTime.now.pipe(
-          Effect.flatMap((now) =>
-            Number.isNaN(
-              DateTime.add(now, { milliseconds: Duration.toMillis(ttl) }).epochMilliseconds,
-            )
-              ? invalidDuration
-              : Effect.succeed(ttl),
-          ),
-        ),
+      decode: (ttl) => {
+        const millis = Duration.toMillis(ttl);
+        if (!Number.isFinite(millis) || millis < 1) {
+          return invalidDuration;
+        }
+        return DateTime.now.pipe(
+          Effect.flatMap((now) => {
+            const expiry = DateTime.add(now, { milliseconds: millis }).epochMilliseconds;
+            return Number.isFinite(expiry) && expiry > now.epochMilliseconds
+              ? Effect.succeed(ttl)
+              : invalidDuration;
+          }),
+        );
+      },
       encode: Effect.succeed,
     }),
   ),
