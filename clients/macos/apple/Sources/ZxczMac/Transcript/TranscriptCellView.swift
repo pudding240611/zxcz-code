@@ -121,13 +121,31 @@ class TranscriptBaseCellView: NSTableCellView {
         view.layer?.borderColor = border.map { TranscriptRowRenderer.resolvedCGColor($0, isDark: isDark) }
     }
 
+    private final class TranscriptLinkTextView: NSTextView {
+        override func clicked(onLink link: Any, at charIndex: Int) {
+            let raw: String? = (link as? URL)?.absoluteString ?? (link as? String)
+            if let raw {
+                var cursor = superview
+                while let current = cursor {
+                    if let table = current as? TranscriptContentTableView,
+                       let handler = table.onClickLink,
+                       handler(raw) {
+                        return
+                    }
+                    cursor = current.superview
+                }
+            }
+            super.clicked(onLink: link, at: charIndex)
+        }
+    }
+
     static var makeProseTextViewCallCount = 0
 
     static func makeProseTextView() -> NSTextView {
         makeProseTextViewCallCount += 1
         // Initialize directly as pure TextKit 1 (usingTextLayoutManager: false) so AppKit owns
         // NSTextStorage/NSLayoutManager without allocating and downgrading a TextKit 2 stack.
-        let tv = NSTextView(usingTextLayoutManager: false)
+        let tv = TranscriptLinkTextView(usingTextLayoutManager: false)
         tv.frame = .zero
         if let layoutManager = tv.layoutManager {
             layoutManager.backgroundLayoutEnabled = false

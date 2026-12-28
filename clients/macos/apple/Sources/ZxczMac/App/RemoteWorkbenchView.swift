@@ -163,6 +163,7 @@ private struct WorkspaceSessionPane: View {
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
     @State private var showModelPopover: Bool = false
+    @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
     @State private var findCaseSensitive: Bool = false
@@ -937,6 +938,18 @@ private struct WorkspaceSessionPane: View {
                     onOpenChildThread: { childThreadId in
                         store.openChildThread(childThreadId)
                     },
+                    onClickLink: { href in
+                        let currentRoot = store.workspaceRoot(for: threadId)
+                        if let target = RemoteFilePreviewResolver.resolve(href: href, workspaceRoot: currentRoot) {
+                            requestedPreviewFile = RemoteFilePreviewRequest(
+                                path: target.relativePath,
+                                line: target.line
+                            )
+                            surface = .files
+                            return true
+                        }
+                        return RemoteFilePreviewResolver.shouldBlockHostOpen(href: href, workspaceRoot: currentRoot)
+                    },
                     onFetchStepDetail: { itemId in
                         await store.fetchTurnItemDetail(threadId: thread.threadId, itemId: itemId)
                     },
@@ -995,7 +1008,10 @@ private struct WorkspaceSessionPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .files:
                 if let resolvedWorkspaceRoot = store.workspaceRoot(for: threadId) {
-                    WorkspaceFileBrowserView(cwd: resolvedWorkspaceRoot) { path in
+                    WorkspaceFileBrowserView(
+                        cwd: resolvedWorkspaceRoot,
+                        requestedFile: requestedPreviewFile
+                    ) { path in
                         let current = owns(visit) ? draft.text : ""
                         let sep = current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n") ? "" : " "
                         let updated = "\(current)\(sep)@\(path) "

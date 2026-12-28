@@ -1,12 +1,19 @@
 import AppKit
 import SwiftUI
 
+struct RemoteFilePreviewRequest: Equatable, Identifiable {
+    let id = UUID()
+    let path: String
+    let line: Int?
+}
+
 /// Native project file browser, code search, and syntax-highlighted file preview (`#293`).
 struct WorkspaceFileBrowserView: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
 
     let cwd: String
+    var requestedFile: RemoteFilePreviewRequest? = nil
     let onMentionInChat: (String) -> Void
 
     enum LeftMode: String, CaseIterable, Identifiable {
@@ -41,6 +48,7 @@ struct WorkspaceFileBrowserView: View {
     @State private var isSearching = false
 
     @State private var selectedFilePath: String?
+    @State private var selectedFileLine: Int?
     @State private var fileContents: String?
     @State private var filePreviewText: String?
     @State private var filePreviewHighlighted: NSAttributedString?
@@ -67,7 +75,17 @@ struct WorkspaceFileBrowserView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(theme.bgApp)
-        .onAppear { loadDirectory("") }
+        .onAppear {
+            loadDirectory("")
+            if let requestedFile {
+                openFile(requestedFile.path, line: requestedFile.line)
+            }
+        }
+        .onChange(of: requestedFile?.id) { _, _ in
+            if let requestedFile {
+                openFile(requestedFile.path, line: requestedFile.line)
+            }
+        }
         .onDisappear {
             loadDirTask?.cancel()
             openFileTask?.cancel()
@@ -80,6 +98,7 @@ struct WorkspaceFileBrowserView: View {
             searchTask = nil
             currentDir = ""
             selectedFilePath = nil
+            selectedFileLine = nil
             fileContents = nil
             filePreviewText = nil
             filePreviewHighlighted = nil
@@ -292,6 +311,14 @@ struct WorkspaceFileBrowserView: View {
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if let line = selectedFileLine {
+                        Text("L\(line)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(theme.accent.opacity(0.14), in: Capsule())
+                    }
                     if fileByteLength > 0 {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(fileByteLength), countStyle: .file))
                             .font(.caption2.monospacedDigit())
@@ -425,9 +452,10 @@ struct WorkspaceFileBrowserView: View {
         }
     }
 
-    private func openFile(_ relativePath: String) {
+    private func openFile(_ relativePath: String, line: Int? = nil) {
         openFileTask?.cancel()
         selectedFilePath = relativePath
+        selectedFileLine = line
         isLoadingFile = true
         fileError = nil
         fileContents = nil

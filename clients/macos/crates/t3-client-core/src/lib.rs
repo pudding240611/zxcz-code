@@ -1827,6 +1827,7 @@ impl T3ClientCore {
         environment_id: String,
         cwd: String,
         source_kind: Option<String>,
+        base_ref: Option<String>,
         ignore_whitespace: bool,
     ) -> Result<FfiReviewDiffPreview, CoreError> {
         let trimmed_cwd = cwd.trim();
@@ -1844,9 +1845,14 @@ impl T3ClientCore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let normalized_base_ref = base_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let input = ReviewDiffPreviewInput {
             cwd: trimmed_cwd.to_string(),
-            base_ref: None,
+            base_ref: normalized_base_ref,
             ignore_whitespace: ignore_whitespace.then_some(true),
             source_kind: preferred_kind.clone(),
         };

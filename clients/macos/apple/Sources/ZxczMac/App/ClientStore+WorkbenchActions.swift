@@ -729,6 +729,7 @@ extension ClientStore {
     func fetchLiveGitDiff(
         cwd: String,
         sourceKind: String,
+        baseRef: String? = nil,
         ignoreWhitespace: Bool = false,
         environmentId explicitEnvironmentId: String? = nil,
         on expectedGeneration: UUID? = nil
@@ -754,6 +755,7 @@ extension ClientStore {
                 environmentId: env,
                 cwd: cwd,
                 sourceKind: sourceKind,
+                baseRef: baseRef,
                 ignoreWhitespace: ignoreWhitespace
             )
         }.value
@@ -951,7 +953,8 @@ extension ClientStore {
                     )
                 },
                 truncated: status.subReposTruncated,
-                historySupported: status.subRepoHistorySupported
+                historySupported: status.subRepoHistorySupported,
+                remoteRefsSupported: status.remoteRefsSupported ?? true
             )
         } catch {
             return nil

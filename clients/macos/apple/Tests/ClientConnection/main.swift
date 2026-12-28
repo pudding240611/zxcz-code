@@ -265,6 +265,7 @@ private final class Core: T3ClientCore, @unchecked Sendable {
         environmentId: String,
         cwd: String,
         sourceKind: String?,
+        baseRef: String?,
         ignoreWhitespace: Bool
     ) throws -> FfiReviewDiffPreview {
         precondition(!Thread.isMainThread, "getDiffPreview must execute off MainActor")

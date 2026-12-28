@@ -40,6 +40,7 @@ struct TranscriptTableView: View, Equatable {
     private let onReusePrompt: ((String) -> Void)?
     private let onForkResponse: ((String, String?) -> Void)?
     private let onOpenChildThread: ((String) -> Void)?
+    private let onClickLink: ((String) -> Bool)?
     private let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
     private let formatTimestamp: ((String?) -> String?)?
     private let hasMoreHistory: Bool
@@ -65,6 +66,7 @@ struct TranscriptTableView: View, Equatable {
         onReusePrompt: ((String) -> Void)? = nil,
         onForkResponse: ((String, String?) -> Void)? = nil,
         onOpenChildThread: ((String) -> Void)? = nil,
+        onClickLink: ((String) -> Bool)? = nil,
         onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)? = nil,
         formatTimestamp: ((String?) -> String?)? = nil,
         hasMoreHistory: Bool = false,
@@ -85,6 +87,7 @@ struct TranscriptTableView: View, Equatable {
         self.onReusePrompt = onReusePrompt
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
+        self.onClickLink = onClickLink
         self.onFetchStepDetail = onFetchStepDetail
         self.formatTimestamp = formatTimestamp
         self.hasMoreHistory = hasMoreHistory
@@ -119,6 +122,7 @@ struct TranscriptTableView: View, Equatable {
         self.onReusePrompt = nil
         self.onForkResponse = nil
         self.onOpenChildThread = nil
+        self.onClickLink = nil
         self.onFetchStepDetail = nil
         self.formatTimestamp = nil
         self.hasMoreHistory = hasMoreHistory
@@ -162,6 +166,7 @@ struct TranscriptTableView: View, Equatable {
                 onReusePrompt: onReusePrompt,
                 onForkResponse: onForkResponse,
                 onOpenChildThread: onOpenChildThread,
+                onClickLink: onClickLink,
                 onFetchStepDetail: onFetchStepDetail,
                 formatTimestamp: formatTimestamp,
                 hasMoreHistory: hasMoreHistory,
@@ -270,6 +275,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     let onReusePrompt: ((String) -> Void)?
     let onForkResponse: ((String, String?) -> Void)?
     let onOpenChildThread: ((String) -> Void)?
+    let onClickLink: ((String) -> Bool)?
     let onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?
     let formatTimestamp: ((String?) -> String?)?
     let hasMoreHistory: Bool
@@ -294,6 +300,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         onReusePrompt: ((String) -> Void)?,
         onForkResponse: ((String, String?) -> Void)?,
         onOpenChildThread: ((String) -> Void)?,
+        onClickLink: ((String) -> Bool)?,
         onFetchStepDetail: ((String) async -> FfiTurnItemDetail?)?,
         formatTimestamp: ((String?) -> String?)?,
         hasMoreHistory: Bool,
@@ -317,6 +324,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         self.onReusePrompt = onReusePrompt
         self.onForkResponse = onForkResponse
         self.onOpenChildThread = onOpenChildThread
+        self.onClickLink = onClickLink
         self.onFetchStepDetail = onFetchStepDetail
         self.formatTimestamp = formatTimestamp
         self.hasMoreHistory = hasMoreHistory
@@ -362,6 +370,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
         scrollView.contentInsets = NSEdgeInsets(top: TranscriptLayoutMetrics.topContentInset, left: 0, bottom: TranscriptLayoutMetrics.bottomContentInset, right: 0)
 
         let tableView = TranscriptContentTableView()
+        tableView.onClickLink = onClickLink
         tableView.headerView = nil; tableView.backgroundColor = .clear; tableView.selectionHighlightStyle = .none
         tableView.refusesFirstResponder = true; tableView.focusRingType = .none; tableView.allowsEmptySelection = true
         tableView.intercellSpacing = NSSize(width: 0, height: TranscriptLayoutMetrics.intercellSpacing)
@@ -382,6 +391,9 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
     func updateNSView(_ scrollView: TranscriptScrollView, context: Context) {
         _ = storeRevision
         let coord = context.coordinator
+        if let table = scrollView.documentView as? TranscriptContentTableView {
+            table.onClickLink = onClickLink
+        }
         coord.renderMarkdown = renderMarkdown.render
         coord.onPinnedChange = onPinnedChange
         coord.groupWorkItems = groupWorkItems
@@ -413,6 +425,7 @@ private struct TranscriptTableRepresentable: NSViewRepresentable {
 
 final class TranscriptContentTableView: NSTableView {
     override var acceptsFirstResponder: Bool { false }
+    var onClickLink: ((String) -> Bool)?
 }
 
 final class TranscriptScrollView: NSScrollView {

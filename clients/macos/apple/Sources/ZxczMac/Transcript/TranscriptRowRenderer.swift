@@ -2693,9 +2693,14 @@ enum TranscriptRowRenderer {
                 attrs[.font] = font
             }
             if span.strikethrough { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            if let link = span.linkUrl, let url = URL(string: link) {
-                attrs[.link] = url
-                attrs[.foregroundColor] = style.accentNSColor
+            if let link = span.linkUrl {
+                if let url = URL(string: link) {
+                    attrs[.link] = url
+                    attrs[.foregroundColor] = style.accentNSColor
+                } else if !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    attrs[.link] = link
+                    attrs[.foregroundColor] = style.accentNSColor
+                }
             }
             out.append(NSAttributedString(string: span.text, attributes: attrs))
         }

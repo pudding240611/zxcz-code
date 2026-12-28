@@ -112,6 +112,7 @@ jobs:
           run_check project-clone-helpers-check -swift-version 5 Sources/ZxczMac/Panels/ProjectCloneHelpers.swift Tests/ProjectCloneHelpers/main.swift
           run_check profile-roaming-helpers-check -swift-version 5 Sources/ZxczMac/Panels/Settings/ProfileRoamingHelpers.swift Tests/ProfileRoamingHelpers/main.swift
           run_check multi-pane-monitor-logic-check -swift-version 5 Sources/ZxczMac/Panels/MultiPaneMonitorLogic.swift Tests/MultiPaneMonitorLogic/main.swift
+          run_check remote-file-preview-resolver-check -swift-version 5 Sources/ZxczMac/Panels/RemoteFilePreviewResolver.swift Tests/RemoteFilePreviewResolver/main.swift
           run_check palette-check -swift-version 5 Sources/ZxczMac/Panels/PaletteNavigation.swift Sources/ZxczMac/Panels/PaletteSearchField.swift Tests/PaletteNavigation/main.swift
           run_check thread-archive-check -swift-version 5 Sources/ZxczMac/Archive/ThreadArchiveBrowser.swift Tests/ThreadArchiveBrowser/main.swift
           run_check cache-startup-check -swift-version 5 Sources/ZxczMac/App/CacheStartup.swift Tests/CacheStartup/main.swift
