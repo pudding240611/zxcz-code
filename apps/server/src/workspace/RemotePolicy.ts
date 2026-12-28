@@ -503,6 +503,7 @@ export interface ZxczV1InitCapabilities {
   readonly maxOutputBytes?: number | undefined;
   readonly supportedTools?: ReadonlySet<string> | undefined;
   readonly subRepoGitTools?: ReadonlySet<string> | undefined;
+  readonly subRepoFileTools?: ReadonlySet<string> | undefined;
   readonly gitSnapshot: boolean;
   readonly multiRepo: boolean;
 }
@@ -678,6 +679,7 @@ export function parseZxczV1InitCapabilities(
       : undefined;
   const supportedTools = parseSupportedToolsCapability(zxcz.supported_tools);
   const subRepoGitTools = parseSubRepoGitToolsCapability(zxcz.sub_repo_git_tools);
+  const subRepoFileTools = parseSubRepoGitToolsCapability(zxcz.sub_repo_file_tools);
   return {
     surface: "zxcz-v1",
     currentAdmissionSeq: zxcz.current_admission_seq,
@@ -688,6 +690,7 @@ export function parseZxczV1InitCapabilities(
     ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
     ...(supportedTools !== undefined ? { supportedTools } : {}),
     ...(subRepoGitTools !== undefined ? { subRepoGitTools } : {}),
+    ...(subRepoFileTools !== undefined ? { subRepoFileTools } : {}),
     gitSnapshot: zxcz.git_snapshot === true,
     multiRepo: zxcz.multi_repo === true,
   };

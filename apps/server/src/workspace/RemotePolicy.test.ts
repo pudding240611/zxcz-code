@@ -2441,3 +2441,30 @@ it("suppresses read caching while an async remote job remains active, restores c
   });
   expect(fresh).toEqual({ version: 3 });
 });
+
+it("parses zxcz-v1 sub_repo_file_tools capability strictly and fails closed when oversized or malformed", () => {
+  const wrap = (extra: Record<string, unknown>) =>
+    parseZxczV1InitCapabilities({
+      capabilities: {
+        experimental: {
+          zxcz: {
+            surface: "zxcz-v1",
+            current_admission_seq: 1,
+            ...extra,
+          },
+        },
+      },
+    });
+
+  expect(wrap({})?.subRepoFileTools).toBeUndefined();
+  expect([...(wrap({ sub_repo_file_tools: [] })?.subRepoFileTools ?? [])]).toEqual([]);
+  expect([...(wrap({ sub_repo_file_tools: ["read_files"] })?.subRepoFileTools ?? [])]).toEqual([
+    "read_files",
+  ]);
+  expect([...(wrap({ sub_repo_file_tools: "read_files" })?.subRepoFileTools ?? [])]).toEqual([]);
+  expect([
+    ...(wrap({ sub_repo_file_tools: ["read_files", "../bad"] })?.subRepoFileTools ?? []),
+  ]).toEqual([]);
+  const oversized = Array.from({ length: 129 }, (_, idx) => `tool_${idx}`);
+  expect([...(wrap({ sub_repo_file_tools: oversized })?.subRepoFileTools ?? [])]).toEqual([]);
+});
