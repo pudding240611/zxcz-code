@@ -1607,6 +1607,14 @@ function supportsSubRepoGitTool(
   );
 }
 
+function supportsSubRepoFileTool(
+  capabilities: ZxczV1InitCapabilities,
+  rawTools: ReadonlySet<string>,
+  toolName: string,
+): boolean {
+  return rawTools.has(toolName) && capabilities.subRepoFileTools?.has(toolName) === true;
+}
+
 function assertSubRepoGitToolSupported(
   capabilities: ZxczV1InitCapabilities,
   rawTools: ReadonlySet<string>,
@@ -2436,6 +2444,9 @@ export const readRemoteCapabilitiesIfRemote = Effect.fn("RemoteGitAdapter.readCa
               ...client.capabilities,
               ...(client.capabilities.supportedTools !== undefined
                 ? { supportedTools: new Set(client.capabilities.supportedTools) }
+                : {}),
+              ...(client.capabilities.subRepoFileTools !== undefined
+                ? { subRepoFileTools: new Set(client.capabilities.subRepoFileTools) }
                 : {}),
             },
             usedSupportedToolsFastPath: client.usedSupportedToolsFastPath,
@@ -4167,12 +4178,19 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
             };
 
             const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
-              const targetPath = subRepo !== undefined ? `${subRepo}/${filePath}` : filePath;
+              const useSubRepoFileConfinement =
+                subRepo !== undefined &&
+                supportsSubRepoFileTool(client.capabilities, client.rawTools, "read_files");
+              const targetPath =
+                subRepo !== undefined && !useSubRepoFileConfinement
+                  ? `${subRepo}/${filePath}`
+                  : filePath;
               if (subRepo !== undefined) {
                 if (!isSafeRelativePath(targetPath)) {
                   throw makeUserGitError("Diff file paths must be workspace-relative.");
                 }
                 if (
+                  !useSubRepoFileConfinement &&
                   !supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_blob") &&
                   !supportsSubRepoGitTool(
                     client.capabilities,
@@ -4189,6 +4207,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                 }
               }
               const filesOutput = await client.readFiles({
+                ...(useSubRepoFileConfinement ? { sub_repo: subRepo } : {}),
                 items: [{ path: targetPath }],
                 with_line_numbers: false,
               });
@@ -4571,12 +4590,15 @@ function classifyRemoteReadFileFailure(
   | "operation_failed" {
   const itemOut = asJsonRecord(item?.output);
   const errObj = asJsonRecord(item?.error);
-  const reasonCode = [itemOut?.reason_code, item?.reason_code, item?.error_kind, errObj?.code]
-    .find((value): value is string => typeof value === "string" && value.trim().length > 0)
-    ?.toLowerCase();
-  if (reasonCode !== undefined) {
+  const reasonCodes = [itemOut?.reason_code, item?.reason_code, item?.error_kind, errObj?.code]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .map((value) => value.trim().toLowerCase());
+  if (reasonCodes.some((code) => code === "sensitive_path" || code === "range_too_large")) {
+    return "operation_failed";
+  }
+  for (const code of reasonCodes) {
     for (const [kind, codes] of REMOTE_READ_FAILURE_RULES) {
-      if (codes.has(reasonCode)) return kind;
+      if (codes.has(code)) return kind;
     }
   }
   const hints = [
@@ -4589,6 +4611,9 @@ function classifyRemoteReadFileFailure(
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
     .join(" ")
     .toLowerCase();
+  if (/\b(?:sensitive_path|range_too_large)\b/.test(hints)) {
+    return "operation_failed";
+  }
   for (const [kind, , pattern] of REMOTE_READ_FAILURE_RULES) {
     if (pattern.test(hints)) return kind;
   }
@@ -4628,13 +4653,14 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
         ...(cause !== undefined ? { cause } : {}),
       });
 
-    // Keep allowSubRepo disabled so sub-repo paths fail closed until runner read_files enforces sub_repo confinement.
     const ctx = yield* resolveRemoteContext(
       "RemoteGitAdapter.readFilePreview",
       "remote read_files",
       input.cwd,
       "read_file_preview",
       options?.capturedServices,
+      undefined,
+      { allowSubRepo: true },
     ).pipe(
       Effect.mapError((cause) => previewError("operation_failed", cause.detail, "open", cause)),
     );
@@ -4664,7 +4690,18 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
           options?.transport,
           signal,
           async (client) => {
+            if (
+              ctx.subRepo !== undefined &&
+              !supportsSubRepoFileTool(client.capabilities, client.rawTools, "read_files")
+            ) {
+              throw makePreviewFailure(
+                "operation_failed",
+                "Remote runner does not advertise sub_repo confinement support for 'read_files'.",
+                "open",
+              );
+            }
             const filesOutput = await client.readFiles({
+              ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
               items: [{ path: relativePath }],
               with_line_numbers: false,
             });

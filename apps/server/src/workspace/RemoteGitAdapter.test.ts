@@ -3814,3 +3814,216 @@ effectIt.effect("emits read_diff_preview diagnostics for remote sub-repository d
     }).pipe(Effect.provide(fixture.layer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "gates sub_repo read_files previews on sub_repo_file_tools and enforces confinement, sensitive-path, binary, and truncation boundaries",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const subRepoCwd = `${fixture.placeholder}/sub-a`;
+        const recordedCalls: Array<Record<string, unknown>> = [];
+
+        const makeSubRepoFileTransport = (subRepoFileTools?: ReadonlyArray<string>) =>
+          makeMockMcpTransport(
+            (name, args) => {
+              if (name !== "read_files") return {};
+              recordedCalls.push(args);
+              const items = Array.isArray(args.items) ? args.items : [];
+              const first = (items[0] ?? {}) as { path?: string };
+              const filePath = first.path ?? "";
+              if (filePath === "src/app.ts") {
+                return {
+                  items: [
+                    {
+                      success: true,
+                      output: {
+                        text: "export const host = '/Users/alice/secret';\nexport const ok = 1;\n",
+                        total_bytes: 63,
+                        has_more: false,
+                      },
+                    },
+                  ],
+                };
+              }
+              if (filePath === "escape-link.ts") {
+                return {
+                  items: [
+                    {
+                      success: false,
+                      reason_code: "outside_project",
+                      error: { code: "outside_project", message: "escapes sub_repo" },
+                    },
+                  ],
+                };
+              }
+              if (filePath === "netrc-alias.txt") {
+                return {
+                  items: [
+                    {
+                      success: false,
+                      error_kind: "read_file_failed",
+                      error: {
+                        code: "sensitive_path",
+                        message: "sensitive target missing from readable allowlist",
+                      },
+                    },
+                  ],
+                };
+              }
+              if (filePath === "huge-range.txt") {
+                return {
+                  items: [
+                    {
+                      success: false,
+                      reason_code: "range_too_large",
+                      error: { code: "range_too_large", message: "requested range too large" },
+                    },
+                  ],
+                };
+              }
+              if (filePath === "bad-utf8.txt") {
+                return {
+                  items: [
+                    {
+                      success: false,
+                      reason_code: "invalid_utf8",
+                      error: { code: "invalid_utf8", message: "invalid utf-8" },
+                    },
+                  ],
+                };
+              }
+              if (filePath === "stream-truncated.txt") {
+                return {
+                  items: [
+                    {
+                      success: true,
+                      output: {
+                        text: "chunk-prefix\n",
+                        total_bytes: MAX_REMOTE_FILE_PREVIEW_BYTES + 1024,
+                        has_more: true,
+                      },
+                    },
+                  ],
+                };
+              }
+              return { items: [{ success: false, reason_code: "not_found" }] };
+            },
+            {
+              rawTools: ["read_files", "read_git_blob"],
+              initCapabilities: {
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 1,
+                    supported_tools: ["read_files", "read_git_blob"],
+                    git_snapshot: true,
+                    multi_repo: true,
+                    ...(subRepoFileTools !== undefined
+                      ? { sub_repo_file_tools: subRepoFileTools }
+                      : {}),
+                  },
+                },
+              },
+            },
+          );
+
+        // 1. Legacy runners (absent or empty sub_repo_file_tools) fail closed with zero read_files RPCs.
+        for (const legacyTools of [undefined, [] as ReadonlyArray<string>]) {
+          const legacyErr = yield* readRemoteFilePreviewIfRemote(
+            { cwd: subRepoCwd, relativePath: "src/app.ts" },
+            { transport: makeSubRepoFileTransport(legacyTools) },
+          ).pipe(Effect.flip);
+          expect(legacyErr.failure).toBe("operation_failed");
+          expect(legacyErr.message).toContain("sub_repo");
+        }
+        expect(recordedCalls).toHaveLength(0);
+
+        const capableTransport = makeSubRepoFileTransport(["read_files"]);
+
+        // 2. Capable runner forwards sub_repo and returns readOnly preview with redaction intact.
+        const okRes = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "src/app.ts" },
+          { transport: capableTransport },
+        );
+        expect(okRes).toMatchObject({
+          relativePath: "src/app.ts",
+          exists: true,
+          readOnly: true,
+          truncated: false,
+        });
+        expect(okRes!.contents).not.toContain("/Users/alice");
+        expect(recordedCalls[0]).toMatchObject({
+          sub_repo: "sub-a",
+          items: [{ path: "src/app.ts" }],
+        });
+
+        // 3. Traversal rejected pre-RPC; sibling-repo symlink escape maps to resolved_path_outside_root.
+        const callsBeforeTraversal = recordedCalls.length;
+        const traversalErr = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "../sub-b/secret.ts" },
+          { transport: capableTransport },
+        ).pipe(Effect.flip);
+        expect(traversalErr.failure).toBe("workspace_path_outside_root");
+        expect(recordedCalls.length).toBe(callsBeforeTraversal);
+
+        const escapeErr = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "escape-link.ts" },
+          { transport: capableTransport },
+        ).pipe(Effect.flip);
+        expect(escapeErr.failure).toBe("resolved_path_outside_root");
+
+        // 4. Symlink-to-credential (sensitive_path) and range_too_large fail closed even with allowMissing=true.
+        const sensitiveErr = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "netrc-alias.txt", allowMissing: true },
+          { transport: capableTransport },
+        ).pipe(Effect.flip);
+        expect(sensitiveErr.failure).toBe("operation_failed");
+
+        const rangeErr = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "huge-range.txt", allowMissing: true },
+          { transport: capableTransport },
+        ).pipe(Effect.flip);
+        expect(rangeErr.failure).toBe("operation_failed");
+
+        // 5. Binary (invalid_utf8) and streaming byte-budget truncation (has_more=true).
+        const binErr = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "bad-utf8.txt" },
+          { transport: capableTransport },
+        ).pipe(Effect.flip);
+        expect(binErr.failure).toBe("binary_file");
+
+        const truncRes = yield* readRemoteFilePreviewIfRemote(
+          { cwd: subRepoCwd, relativePath: "stream-truncated.txt" },
+          { transport: capableTransport },
+        );
+        expect(truncRes).toMatchObject({
+          relativePath: "stream-truncated.txt",
+          exists: true,
+          readOnly: true,
+          truncated: true,
+        });
+
+        // 6. Working-tree diff expansion also routes through sub_repo-scoped read_files when capable.
+        const callsBeforeExpand = recordedCalls.length;
+        const expanded = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: subRepoCwd,
+            oldPath: "src/app.ts",
+            newPath: "src/app.ts",
+            baseRef: "HEAD",
+            headRef: null,
+            sourceKind: "working-tree",
+            changeType: "new",
+          },
+          { transport: capableTransport },
+        );
+        expect(expanded?.newContents).toContain("export const ok = 1;");
+        expect(expanded?.newContents).not.toContain("/Users/alice");
+        expect(recordedCalls[callsBeforeExpand]).toMatchObject({
+          sub_repo: "sub-a",
+          items: [{ path: "src/app.ts" }],
+        });
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
