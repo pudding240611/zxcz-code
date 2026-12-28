@@ -3,7 +3,10 @@ import type { EnvironmentId, OrchestrationV2ShellSnapshot } from "@t3tools/contr
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
-import { presentConnectionState } from "../connection/presentation.ts";
+import {
+  type EnvironmentConnectionPhase,
+  presentConnectionState,
+} from "../connection/presentation.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import type { EnvironmentShellState, EnvironmentShellStatus } from "./shell.ts";
 
@@ -137,6 +140,52 @@ export function stepSteadyShells(
   return unchanged ? previous : { shells, releaseAt };
 }
 
+const now = () => {
+  // @effect-diagnostics-next-line globalDate:off - The release window and the app's return are wall-clock times.
+  return Date.now();
+};
+
+/** When the app was last opened: null while it is closed, 0 while it is open since its launch. */
+type AppOpenedAt = number | null;
+
+/** How long a return of the app keeps a reconnect out of status labels. */
+const RECONNECTING_SHOW_DELAY_MS = 800;
+
+/**
+ * True while the app is closed and for a moment after it is opened. A closed app rests its lost
+ * connections, so opening it always finds them connecting, and that says nothing about them yet.
+ */
+export function createAppReturningAtom(appOpenedAtAtom: Atom.Atom<AppOpenedAt>) {
+  return Atom.make((get) => {
+    const openedAt = get(appOpenedAtAtom);
+    if (openedAt === null) return true;
+    const remaining = openedAt + RECONNECTING_SHOW_DELAY_MS - now();
+    if (remaining <= 0) return false;
+    const timer = setTimeout(() => get.refreshSelf(), remaining);
+    get.addFinalizer(() => clearTimeout(timer));
+    return true;
+  }).pipe(Atom.withLabel("app-returning"));
+}
+
+/**
+ * The connection phase to show in thread rows and drafts: a machine that connects again right
+ * after the app is opened reads connected. Code that acts on the connection reads the real phase.
+ */
+export function createShownConnectionPhaseAtom(input: {
+  readonly connectionPhaseAtom: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<EnvironmentConnectionPhase | undefined>;
+  readonly appReturningAtom: Atom.Atom<boolean>;
+}) {
+  return Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const phase = get(input.connectionPhaseAtom(environmentId));
+      const connecting = phase === "connecting" || phase === "reconnecting";
+      return connecting && get(input.appReturningAtom) ? "connected" : phase;
+    }).pipe(Atom.withLabel(`shown-connection-phase:${environmentId}`)),
+  );
+}
+
 /**
  * Snapshots for lists that arrange threads across environments; see `stepSteadyShells`.
  * Point reads (a thread's own shell, route checks) keep the live snapshot, where a row
@@ -153,10 +202,6 @@ export function createSteadyShellAtoms<E>(input: {
     environmentId: EnvironmentId,
   ) => Atom.Atom<AsyncResult.AsyncResult<SupervisorConnectionState, E>>;
 }) {
-  const now = () => {
-    // @effect-diagnostics-next-line globalDate:off - The release window is wall-clock time.
-    return Date.now();
-  };
   // Outlives the atom's rebuilds, and its unmount while no list is on screen.
   let state = EMPTY_STEADY_SHELLS_STATE;
   const stateAtom = Atom.make((get) => {

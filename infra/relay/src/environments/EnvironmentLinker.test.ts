@@ -398,4 +398,84 @@ describe("EnvironmentLinker", () => {
       }
     }).pipe(Effect.provide(layerTest({ consume: () => Effect.succeed(false) }))),
   );
+
+  it.effect(
+    "records the link challenge past its expiry plus clock skew even if the proof expires sooner",
+    () => {
+      const consumed: Array<{ thumbprint: string; jti: string; expiresAt: DateTime.DateTime }> = [];
+      return Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const challengeExpiresAt = DateTime.add(now, { minutes: 5 });
+        const challengeExpSeconds = Math.floor(challengeExpiresAt.epochMilliseconds / 1_000);
+        const slowHostProofExpSeconds = Math.floor(now.epochMilliseconds / 1_000) + 30;
+        const relayTokens = yield* RelayTokens.RelayTokens;
+        const challenge = yield* relayTokens.issueLinkChallenge({
+          userId: "user_123",
+          request: {
+            notificationsEnabled: true,
+            liveActivitiesEnabled: true,
+            managedTunnelsEnabled: false,
+          },
+          jti: "slow-host-challenge-jti",
+          issuedAtEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
+          expiresAtEpochSeconds: challengeExpSeconds,
+        });
+        const payload = {
+          iss: "t3-env:env-link-test",
+          aud: "https://relay.example.test",
+          sub: "env-link-test",
+          jti: "slow-host-proof-jti",
+          iat: Math.floor(now.epochMilliseconds / 1_000) - 30,
+          exp: slowHostProofExpSeconds,
+          challenge,
+          environmentId: "env-link-test" as RelayEnvironmentLinkProofPayload["environmentId"],
+          descriptor: {
+            environmentId: "env-link-test" as RelayEnvironmentLinkProofPayload["environmentId"],
+            label: "Link Test Environment",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          },
+          environmentPublicKey: environmentKeyPair.publicKey.trim(),
+          endpoint: {
+            httpBaseUrl: "http://127.0.0.1:3773/",
+            wsBaseUrl: "ws://127.0.0.1:3773/",
+            providerKind: "manual",
+          },
+          origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+          scopes: ["agent_activity_notifications"],
+        } satisfies RelayEnvironmentLinkProofPayload;
+        const request = {
+          proof: signTestJwt(payload, RELAY_LINK_PROOF_TYP, environmentKeyPair.privateKey),
+          notificationsEnabled: true,
+          liveActivitiesEnabled: true,
+          managedTunnelsEnabled: false,
+        } satisfies RelayEnvironmentLinkRequest;
+        const linker = yield* EnvironmentLinker.EnvironmentLinker;
+        yield* linker.link({ userId: "user_123", request });
+
+        const challengeRecord = consumed.find(
+          (entry) => entry.thumbprint === "relay-environment-link-challenge",
+        );
+        expect(challengeRecord?.jti).toBe("slow-host-challenge-jti");
+        expect(challengeRecord?.expiresAt.epochMilliseconds).toBe(
+          (challengeExpSeconds + 61) * 1_000,
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            consume: (entry) =>
+              Effect.sync(() => {
+                consumed.push({
+                  thumbprint: entry.thumbprint,
+                  jti: entry.jti,
+                  expiresAt: entry.expiresAt,
+                });
+                return true;
+              }),
+          }),
+        ),
+      );
+    },
+  );
 });

@@ -84,13 +84,23 @@ export function isPathWord(
   return /[/\\]/.test(text.slice(wordStart + 1, wordEnd));
 }
 
+// News style writes millions, billions and trillions as `$40mn`, `£1.2bn` and `$3tn`.
+// The lookahead stops a long run of separators from being retried at every length.
+const NUMBER = String.raw`\p{Nd}[\p{Nd},._٫٬]*(?![\p{Nd},._٫٬])`;
+const AMOUNT = String.raw`${NUMBER}(?:[kK]|[mMbBtT]n?|[eE]\p{Nd}+)?`;
+const CURRENCY_AMOUNT_QUERY = new RegExp(
+  String.raw`^[.٫]?${AMOUNT}(?:[-–]\p{Sc}?(?:${AMOUNT})?)?(?:\+[\p{L}\p{M}]*|%)?(?:\/\p{Sc}?(?:${NUMBER})?[\p{L}\p{M}]*)*[.,;:!?\p{Pe}*~"'«“‘‹’”»›…]*$`,
+  "u",
+);
+
 /**
- * `$5`, `€9.99` and `$10k` are money, not skills. Matches the amounts the inline skill
- * token regexes already refuse to render as skills, plus the punctuation prose puts after
- * one (`$10k.`, `($5)`).
+ * `$5`, `€9.99` and `$10k` are money, not skills, as are prices as prose writes them
+ * (`$5-10`, `$1,000+`, `$5+tax`, `$20/month`, `$3/1M`, `$3/$15`, `$8/user/month`) and the
+ * punctuation after one (`$10k.`, `($5)`). Partial forms (`$5-`, `$20/`) match so the menu doesn't
+ * flash.
  */
 export function isCurrencyAmountQuery(query: string): boolean {
-  return /^\.?[0-9][0-9,._]*(?:[kKmMbBtT]|[eE][0-9]+)?[.,;:!?)]*$/.test(query);
+  return CURRENCY_AMOUNT_QUERY.test(query);
 }
 
 export function detectComposerPullRequestTrigger(token: string, cursor: number) {

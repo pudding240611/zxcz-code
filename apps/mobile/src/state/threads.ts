@@ -10,7 +10,11 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
 } from "@t3tools/client-runtime/state/threads";
-import { createSteadyShellAtoms } from "@t3tools/client-runtime/state/shell";
+import {
+  createAppReturningAtom,
+  createShownConnectionPhaseAtom,
+  createSteadyShellAtoms,
+} from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -23,6 +27,7 @@ import {
   selectThreadCreationDetail,
 } from "./pending-thread-creation";
 import { memoryEnvironment } from "./memory";
+import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
 import { environmentShell } from "./shell";
 import { threadOutboxManager } from "./thread-outbox";
@@ -45,6 +50,21 @@ export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAt
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );
+/** When the app was last opened: null in the background, 0 since its launch. `App.tsx` sets it. */
+export const appOpenedAtAtom = Atom.make<number | null>(0).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile-app-opened-at"),
+);
+export const appReturningAtom = createAppReturningAtom(appOpenedAtAtom);
+const connectionPhaseAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) => get(environmentPresentations.presentationAtom(environmentId))?.connection.phase,
+  ),
+);
+export const shownConnectionPhaseAtom = createShownConnectionPhaseAtom({
+  connectionPhaseAtom,
+  appReturningAtom,
+});
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   snapshotAtom: threadEnvironment.snapshotAtom,

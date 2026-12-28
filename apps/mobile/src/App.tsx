@@ -6,7 +6,7 @@ import * as SplashScreen from "expo-splash-screen";
 import { requireNativeModule } from "expo";
 import { useLocale } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
-import { Platform, StatusBar } from "react-native";
+import { AppState, Platform, StatusBar } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -53,7 +53,7 @@ import { setMobileEnvironmentTimeZone } from "./features/threads/messageTimestam
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { appAtomRegistry } from "./state/atom-registry";
 import { subscribeComposerDraftModelReconciliation } from "./state/use-composer-drafts";
-import { environmentThreadShells, threadEnvironment } from "./state/threads";
+import { appOpenedAtAtom, environmentThreadShells, threadEnvironment } from "./state/threads";
 import { activeEnvironmentTimeZoneAtom } from "./state/server";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
@@ -194,8 +194,19 @@ function handleNavigationReady(): void {
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
+function installAppOpenedAt(): () => void {
+  appAtomRegistry.set(appOpenedAtAtom, AppState.currentState === "background" ? null : 0);
+  const subscription = AppState.addEventListener("change", (state) => {
+    appAtomRegistry.update(appOpenedAtAtom, (openedAt) =>
+      state === "background" ? null : (openedAt ?? Date.now()),
+    );
+  });
+  return () => subscription.remove();
+}
+
 const appServiceDisposers = [
   installUiRuntimeMemoryWarningGc(),
+  installAppOpenedAt(),
   subscribeComposerDraftModelReconciliation({
     registry: appAtomRegistry,
     threadShellAtom: environmentThreadShells.threadShellAtom,

@@ -33,6 +33,7 @@ import * as ManagedRelay from "../relay/managedRelay.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { fetchEnvironmentSessionState } from "../state/session.ts";
+import { setBackgroundUse } from "./backgroundUse.ts";
 import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
@@ -200,6 +201,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly preflight?: (route: ConnectionRoute) => Effect.Effect<ConnectionDriver.RoutePreflight>;
   readonly inboundFrames?: Effect.Effect<number>;
   readonly awaitingReply?: (attempt: number) => Effect.Effect<boolean>;
+  readonly appState?: ConnectionWakeups.AppStateSource;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -299,6 +301,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
           Stream.drop(1),
           Stream.map((event) => event.reason),
         ),
+        ...(options?.appState === undefined ? {} : { appState: options.appState }),
       }),
     ),
     Layer.succeed(
@@ -3101,5 +3104,129 @@ describe("EnvironmentSupervisor background fibers", () => {
         "BearerConnectionTarget",
       );
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "rests lost connections after 30s in the background unless background work needs them",
+    () =>
+      Effect.gen(function* () {
+        let currentAppState = "active";
+        const listeners = new Set<(state: string) => void>();
+        const setAppState = (next: string) => {
+          currentAppState = next;
+          for (const listener of listeners) listener(next);
+        };
+        const harness = yield* makeHarness({
+          appState: {
+            current: () => currentAppState,
+            onChange: (listener) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+
+        // Background for 20s: still within the 30s grace window, so a drop reconnects.
+        setAppState("background");
+        yield* TestClock.adjust("20 seconds");
+        yield* harness.closeLatestSession();
+        yield* TestClock.adjust("2 seconds");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+
+        // Background past 30s with no background work: a drop rests until wakeup or background work.
+        yield* TestClock.adjust("20 seconds");
+        yield* harness.closeLatestSession();
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+
+        // Starting background work for this environment reconnects immediately even while closed.
+        setBackgroundUse("messages", [TARGET.environmentId]);
+        yield* TestClock.adjust("100 millis");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 3,
+        );
+
+        // Once background work finishes and 30s elapse, another drop rests again.
+        setBackgroundUse("messages", []);
+        yield* TestClock.adjust("40 seconds");
+        yield* harness.closeLatestSession();
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* Ref.get(harness.sessionCount)).toBe(3);
+
+        // Returning to foreground reconnects immediately.
+        setAppState("active");
+        yield* harness.wake("application-active-long");
+        yield* TestClock.adjust("100 millis");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 4,
+        );
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => setBackgroundUse("messages", []))),
+        Effect.provide(TestClock.layer()),
+      ),
+  );
+
+  it.effect(
+    "keeps a healthy session up instead of dropping it for a better route while resting",
+    () =>
+      Effect.gen(function* () {
+        let currentAppState = "active";
+        const listeners = new Set<(state: string) => void>();
+        const setAppState = (next: string) => {
+          currentAppState = next;
+          for (const listener of listeners) listener(next);
+        };
+        const lanReachable = yield* Ref.make(false);
+        const harness = yield* makeHarness({
+          appState: {
+            current: () => currentAppState,
+            onChange: (listener) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+          checkRoute: (route) =>
+            route.target._tag === "BearerConnectionTarget"
+              ? Ref.get(lanReachable).pipe(
+                  Effect.map((reachable) => (reachable ? "answered" : "silent")),
+                )
+              : Effect.succeed("unchecked"),
+          preflight: () =>
+            Ref.get(lanReachable).pipe(Effect.map((reachable) => (reachable ? "ready" : "silent"))),
+          prepare: (_attempt, target) => Effect.succeed(preparedFor(target)),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(LAN_THEN_RELAY_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+
+        setAppState("background");
+        yield* TestClock.adjust("40 seconds");
+        yield* Ref.set(lanReachable, true);
+        yield* TestClock.adjust("5 minutes");
+
+        expect(yield* SubscriptionRef.get(supervisor.state)).toMatchObject({
+          phase: "connected",
+          generation: 1,
+        });
+        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 });

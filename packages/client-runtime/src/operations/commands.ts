@@ -44,6 +44,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { setBackgroundUse } from "../connection/backgroundUse.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   currentSession,
@@ -330,7 +331,7 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
   A,
   E,
   R,
->(attempt: Effect.Effect<A, E, R>) {
+>(attempt: Effect.Effect<A, E, R>, kind: "command" | "read" = "command") {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   for (let resends = 0; ; resends += 1) {
     const attemptSession = yield* SubscriptionRef.get(supervisor.session);
@@ -341,20 +342,28 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
       Cause.hasInterruptsOnly(exit.cause) ||
       exit.cause.reasons.some((reason) => reason._tag === "Fail" && isRpcClientError(reason.error));
     if (!lostTransport || resends >= MAX_LOST_TRANSPORT_RESENDS) return yield* exit;
-    const replacement = yield* Effect.raceFirst(
-      SubscriptionRef.changes(supervisor.session).pipe(
-        Stream.filter(
-          (session) =>
-            Option.isSome(session) &&
-            !(Option.isSome(attemptSession) && session.value === attemptSession.value),
+    // Leaving a phone app must not hold back a message that was lost with its socket.
+    const resend = Symbol("resend");
+    const usedBy = kind === "command" ? [supervisor.target.environmentId] : [];
+    const replacement = yield* Effect.acquireUseRelease(
+      Effect.sync(() => setBackgroundUse(resend, usedBy)),
+      () =>
+        Effect.raceFirst(
+          SubscriptionRef.changes(supervisor.session).pipe(
+            Stream.filter(
+              (session) =>
+                Option.isSome(session) &&
+                !(Option.isSome(attemptSession) && session.value === attemptSession.value),
+            ),
+            Stream.runHead,
+          ),
+          SubscriptionRef.changes(supervisor.state).pipe(
+            Stream.filter((state) => state.phase === "available" || state.phase === "blocked"),
+            Stream.runHead,
+            Effect.as(Option.none()),
+          ),
         ),
-        Stream.runHead,
-      ),
-      SubscriptionRef.changes(supervisor.state).pipe(
-        Stream.filter((state) => state.phase === "available" || state.phase === "blocked"),
-        Stream.runHead,
-        Effect.as(Option.none()),
-      ),
+      () => Effect.sync(() => setBackgroundUse(resend, [])),
     );
     if (Option.isNone(replacement)) return yield* exit;
   }

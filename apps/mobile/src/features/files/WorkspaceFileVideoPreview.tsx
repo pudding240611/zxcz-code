@@ -1,7 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { View } from "react-native";
 
-import { useBarOverlap } from "../../components/ui/useBarInset";
+import { useBarOverlap, useUnadjustedBottomInset } from "../../components/ui/useBarInset";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import type { MediaVideoPreviewSource } from "../../lib/videoPreviewSource";
 
@@ -15,11 +15,12 @@ export function WorkspaceFileVideoPreview(props: {
 }) {
   const uri = props.uri;
   const barOverlap = useBarOverlap();
+  const bottomInset = useUnadjustedBottomInset();
 
   return (
     <View
       className="flex-1 items-center justify-center bg-sheet p-4"
-      style={{ marginTop: barOverlap }}
+      style={{ marginTop: barOverlap, paddingBottom: 16 + bottomInset }}
     >
       <MediaVideoPlayer
         uri={uri}

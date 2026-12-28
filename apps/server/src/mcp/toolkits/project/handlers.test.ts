@@ -45,6 +45,7 @@ import * as SourceControlProviderRegistry from "../../../sourceControl/SourceCon
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
@@ -1466,4 +1467,55 @@ it.effect("a project update or create that is refused tells the agent why", () =
       .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
     expect(dropped.at(-1)?.result).toMatchObject({ code: "invalid_request" });
   }),
+);
+
+it.effect(
+  "project_create tells the agent when the folder does not exist or is not a directory",
+  () =>
+    Effect.gen(function* () {
+      const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
+      const missingError = new WorkspacePaths.WorkspaceRootNotExistsError({
+        workspaceRoot: "/nonexistent/folder",
+        normalizedWorkspaceRoot: "/nonexistent/folder",
+      });
+      const notDirError = new WorkspacePaths.WorkspaceRootNotDirectoryError({
+        workspaceRoot: "/tmp/file.txt",
+        normalizedWorkspaceRoot: "/tmp/file.txt",
+      });
+      const dependencies = Layer.merge(
+        harness.dependencies,
+        Layer.mock(Project.ProjectService)({
+          create: (input) =>
+            Effect.fail(
+              new Project.ProjectOperationError({
+                operation: "normalize-workspace",
+                cause: input.workspaceRoot === "/tmp/file.txt" ? notDirError : missingError,
+              }),
+            ),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+
+      const missing = yield* toolkit
+        .handle("project_create", { title: "Missing", workspaceRoot: "/nonexistent/folder" })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      expect(missing.at(-1)?.result).toMatchObject({
+        code: "invalid_request",
+        message: missingError.message,
+      });
+
+      const notDir = yield* toolkit
+        .handle("project_create", { title: "Not Dir", workspaceRoot: "/tmp/file.txt" })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      expect(notDir.at(-1)?.result).toMatchObject({
+        code: "invalid_request",
+        message: notDirError.message,
+      });
+    }),
 );

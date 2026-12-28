@@ -1300,4 +1300,29 @@ describe("RpcSessionFactory", () => {
         expect(yield* connectAndInspect(PREPARED, 2)).toBeUndefined();
       }),
   );
+
+  it.effect("uses a configured pingTimeout before dropping a silent socket", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory({
+        pingInterval: "10 seconds",
+        pingTimeout: "20 seconds",
+      });
+      const session = yield* factory.connect(PREPARED);
+      const ready = yield* session.ready.pipe(Effect.forkChild);
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* completeInitialConfig(socket);
+      yield* Fiber.join(ready);
+
+      const closed = yield* session.closed.pipe(Effect.flip, Effect.forkChild);
+      // With pingInterval=10s and pingTimeout=20s, the default 15s timeout would fire at 25s.
+      yield* TestClock.adjust("26 seconds");
+      expect(closed.pollUnsafe()).toBeUndefined();
+
+      yield* TestClock.adjust("5 seconds");
+      const error = yield* Fiber.join(closed);
+      expect(error._tag).toBe("ConnectionTransientError");
+      expect(error.detail).toContain("stopped responding for 20s.");
+    }),
+  );
 });

@@ -1,5 +1,6 @@
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";
+import { setBackgroundUse } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../components/ui/Dialog";
 import {
@@ -61,6 +62,7 @@ import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { uploadComposerAttachmentShared } from "./composer-attachment-uploads";
 import { gitEnvironment } from "./git";
+import { sessionDeniesScope } from "@t3tools/client-runtime/state/session";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
 import {
   confirmThreadOutboxMessageQueued,
@@ -667,14 +669,13 @@ const preserveUploadedAttachmentsForEditor = Effect.fn(
 const deliveryInputsAtom = Atom.make((get) => {
   const connectedEnvironments = get(workspaceConnections.environmentsAtom);
   const operableEnvironments = new Set<EnvironmentId>();
+  const deniedOperateEnvironments = new Set<EnvironmentId>();
   for (const { environmentId } of connectedEnvironments) {
-    if (
-      sessionHasScope(
-        get(environmentSession.sessionStateAtom(environmentId)),
-        AuthOrchestrationOperateScope,
-      )
-    ) {
+    const sessionState = get(environmentSession.sessionStateAtom(environmentId));
+    if (sessionHasScope(sessionState, AuthOrchestrationOperateScope)) {
       operableEnvironments.add(environmentId);
+    } else if (sessionDeniesScope(sessionState, AuthOrchestrationOperateScope)) {
+      deniedOperateEnvironments.add(environmentId);
     }
   }
   return {
@@ -686,6 +687,7 @@ const deliveryInputsAtom = Atom.make((get) => {
     serverConfigs: get(environmentServerConfigsAtom),
     connectedEnvironments,
     operableEnvironments,
+    deniedOperateEnvironments,
   };
 }).pipe(Atom.withLabel("mobile:thread-outbox:delivery-inputs"));
 
@@ -799,7 +801,12 @@ export function createThreadOutboxDelivery(): {
   // unedited task whose reply was lost is resent in that workspace, not handed back.
   const launchedCreations = new Map<
     MessageId,
-    { readonly revision: number; readonly workspace: QueuedThreadCreation }
+    {
+      readonly revision: number;
+      readonly workspace: QueuedThreadCreation;
+      /** Set once the server has the task: what is left to do on this device. */
+      readonly finish?: Effect.Effect<void, DeliveryRetry>;
+    }
   >();
   // Targets the shell may have left out hold their thread family until they leave the queue, so
   // the row stays readable through dispatch.
@@ -858,9 +865,11 @@ export function createThreadOutboxDelivery(): {
       }
       blockedRecoveries.delete(queuedMessage.messageId);
       active.unsubscribe();
+      nameUnsentMessages();
       wakeThreads();
     });
     blockedRecoveries.set(queuedMessage.messageId, { message: queuedMessage, unsubscribe });
+    nameUnsentMessages();
   });
 
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
@@ -1045,6 +1054,7 @@ export function createThreadOutboxDelivery(): {
       return yield* restoreQueuedMessage(persistedMessage, failure.message);
     }
     acknowledgedExistingThreadMessageIds.add(persistedMessage.messageId);
+    nameUnsentMessages();
     const outcome = yield* completeQueuedMessageDelivery(
       persistedMessage,
       deliveryRevision,
@@ -1180,7 +1190,8 @@ export function createThreadOutboxDelivery(): {
         startFromOrigin: false,
       };
     }
-    launchedCreations.set(persistedMessage.messageId, { revision: deliveryRevision, workspace });
+    const launch = { revision: deliveryRevision, workspace };
+    launchedCreations.set(persistedMessage.messageId, launch);
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
       input: buildProjectThreadStartTurnInput({
@@ -1226,16 +1237,21 @@ export function createThreadOutboxDelivery(): {
       return yield* restoreQueuedMessage(persistedMessage, failure.message);
     }
     recordPendingThreadCreationOutcome({ kind: "delivered", message: persistedMessage });
-    const outcome = yield* completeQueuedMessageDelivery(
-      persistedMessage,
-      deliveryRevision,
-      deliveredSequence(deliveryResult),
-    );
-    if (outcome === "edited") {
-      if (isEditingQueuedMessage(queuedMessage.messageId)) return;
-      return yield* recoverEditedCreationAfterDelivery(persistedMessage);
-    }
-    if (outcome !== "removed") return yield* retryDelivery;
+    const finish = Effect.gen(function* () {
+      const outcome = yield* completeQueuedMessageDelivery(
+        persistedMessage,
+        deliveryRevision,
+        deliveredSequence(deliveryResult),
+      );
+      if (outcome === "edited") {
+        if (isEditingQueuedMessage(queuedMessage.messageId)) return;
+        return yield* recoverEditedCreationAfterDelivery(persistedMessage);
+      }
+      if (outcome !== "removed") return yield* retryDelivery;
+    });
+    launchedCreations.set(persistedMessage.messageId, { ...launch, finish });
+    nameUnsentMessages();
+    return yield* finish;
   });
 
   /** The head of one thread's queue, as the inputs stand now. */
@@ -1287,6 +1303,10 @@ export function createThreadOutboxDelivery(): {
     }
     if (retryNotBefore(messageId) > Date.now()) {
       return { _tag: "Wait", until: retryNotBefore(messageId) };
+    }
+    const launched = launchedCreations.get(messageId);
+    if (launched?.finish && launched.revision === threadOutboxRevision(messageId)) {
+      return { _tag: "Dispatch", messageId, run: launched.finish };
     }
     let thread = findThread(threads, nextQueuedMessage);
     if (thread && scopedThreadKey(thread.environmentId, thread.id) !== threadKey) {
@@ -1506,6 +1526,28 @@ export function createThreadOutboxDelivery(): {
       }),
     );
 
+  /** Keeps the machines in use that still have to get a message, also while the app is closed. */
+  function nameUnsentMessages(): void {
+    if (disposed) return;
+    const { queuedMessagesByThreadKey, editingQueuedMessageIds, deniedOperateEnvironments } =
+      appAtomRegistry.get(deliveryInputsAtom);
+    setBackgroundUse(
+      "messages",
+      // A thread sends in order, so a head that waits for the user holds the rest of its queue.
+      Object.values(queuedMessagesByThreadKey).flatMap(([head]) =>
+        head &&
+        !deniedOperateEnvironments.has(head.environmentId) &&
+        !editingQueuedMessageIds[head.messageId] &&
+        !acknowledgedExistingThreadMessageIds.has(head.messageId) &&
+        !launchedCreations.get(head.messageId)?.finish &&
+        blockedRecoveries.get(head.messageId)?.message !== head &&
+        (head.creation === undefined || isQueuedThreadCreationSendable(head))
+          ? [head.environmentId]
+          : [],
+      ),
+    );
+  }
+
   function wakeThreads(): void {
     for (const { wake } of threadFibers.values()) wake.openUnsafe();
   }
@@ -1533,6 +1575,7 @@ export function createThreadOutboxDelivery(): {
       }
     }
     readyEnvironmentIds = ready;
+    nameUnsentMessages();
 
     const queuedMessageIds = new Set(queued.map((message) => message.messageId));
     for (const messageId of acknowledgedExistingThreadMessageIds) {
@@ -1591,6 +1634,7 @@ export function createThreadOutboxDelivery(): {
     dispose: () => {
       disposed = true;
       stopDelivering();
+      setBackgroundUse("messages", []);
       stopCollectingOutcomes();
       for (const { fiber } of threadFibers.values()) {
         if (fiber !== undefined) Effect.runFork(Fiber.interrupt(fiber));

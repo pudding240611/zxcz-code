@@ -21,7 +21,7 @@ import {
   subscribeEnvironmentGatewayHeaders,
 } from "../../lib/environmentGatewayHeaders";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
-import { useContentTopInset } from "../../components/ui/useBarInset";
+import { useContentTopInset, useUnadjustedBottomInset } from "../../components/ui/useBarInset";
 
 function escapeHtmlAttribute(raw: string): string {
   return raw
@@ -60,6 +60,7 @@ function DocumentWebPreview(props: {
   readonly environmentId?: EnvironmentId | null;
 }) {
   const headerInset = useContentTopInset();
+  const bottomInset = useUnadjustedBottomInset();
   const gt = useGT();
   const [loadProgress, setLoadProgress] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -145,7 +146,9 @@ function DocumentWebPreview(props: {
   if (isPdfDocument) {
     return (
       <View className="flex-1" style={{ paddingTop: headerInset }}>
-        <PdfPreview uri={props.uri} environmentId={props.environmentId} />
+        <View className="flex-1 bg-card" style={{ paddingBottom: bottomInset }}>
+          <PdfPreview uri={props.uri} environmentId={props.environmentId} />
+        </View>
       </View>
     );
   }
@@ -178,7 +181,10 @@ function DocumentWebPreview(props: {
           </SafeAreaView>
         </View>
       ) : null}
-      <View className="flex-1" style={linkedPdf ? { display: "none" } : undefined}>
+      <View
+        className="flex-1"
+        style={linkedPdf ? { display: "none" } : { paddingBottom: bottomInset }}
+      >
         <WebView
           source={
             needsSandboxedFetch

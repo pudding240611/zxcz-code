@@ -40,10 +40,17 @@ export function reachesConnectionSupervisor(reason: ConnectionWakeup): boolean {
   return reason !== "application-focused";
 }
 
+export interface AppStateSource {
+  readonly current: () => string | null | undefined;
+  readonly onChange: (listener: (state: string) => void) => () => void;
+}
+
 export class ConnectionWakeups extends Context.Service<
   ConnectionWakeups,
   {
     readonly changes: Stream.Stream<ConnectionWakeup>;
+    /** Absent on web and desktop, which count as open for as long as they run. */
+    readonly appState?: AppStateSource;
   }
 >()("@t3tools/client-runtime/connection/wakeups/ConnectionWakeups") {}
 
