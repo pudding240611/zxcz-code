@@ -2630,13 +2630,49 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(parsedRedactedJson.safe_tz).toBe("UTC");
   expect(parsedRedactedJson.version).toBe("10.16.0.1");
 
-  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals.
+  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals,
+  // including top-level JSON numbers, diff hunk lines, and reversible read_files JSON.
   const numericRunnerPolicy = workspacePolicy({ ...binding, runnerId: "9007199254740993" });
   const numericJson = '{"id": 9007199254740993, "runner": "9007199254740993"}';
   const redactedNumericJson = numericRunnerPolicy.redactMetadata(numericJson) as string;
   expect(redactedNumericJson).toContain('"id": 9007199254740993');
   const parsedNumeric = JSON.parse(redactedNumericJson) as { id: number; runner: string };
   expect(parsedNumeric.runner).toBe("⟦redacted⟧");
+
+  expect(numericRunnerPolicy.redactMetadata("9007199254740993")).toBe("9007199254740993");
+  const diffHunk =
+    '+  "id": 9007199254740993,\n+  "runner": "9007199254740993",\n+  9007199254740993';
+  const redactedDiffHunk = numericRunnerPolicy.redactMetadata(diffHunk) as string;
+  expect(redactedDiffHunk).toContain('+  "id": 9007199254740993,');
+  expect(redactedDiffHunk).toContain('+  "runner": "⟦redacted⟧",');
+  expect(redactedDiffHunk).toContain("+  9007199254740993");
+
+  const reversibleNumericJson = numericRunnerPolicy.redact(numericJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleNumericJson).toContain('"id": 9007199254740993');
+  expect(reversibleNumericJson).toMatch(/"runner": "__WS_[0-9a-f]{36}__"/);
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "data.json",
+          edits: [{ old_text: reversibleNumericJson, new_text: reversibleNumericJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "data.json", edits: [{ old_text: numericJson, new_text: numericJson }] }],
+  });
+
+  // Binding runnerId matching version IPv4 or UTC must never bypass redaction via field exemptions.
+  const ipRunnerPolicy = workspacePolicy({ ...binding, runnerId: "10.16.0.1" });
+  expect(ipRunnerPolicy.redactMetadata('{"version": "10.16.0.1"}')).toBe(
+    '{"version": "⟦redacted⟧"}',
+  );
+  const utcRunnerPolicy = workspacePolicy({ ...binding, runnerId: "UTC" });
+  expect(utcRunnerPolicy.redactMetadata('{"runner": "UTC"}')).toBe('{"runner": "⟦redacted⟧"}');
 
   const codeSnippet = [
     'const listen = "127.0.0.1:5173";',
@@ -2673,16 +2709,16 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
 it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades structuredContent.success=false to strict end-to-end", async () => {
   const policy = workspacePolicy(binding);
   const tzSource =
-    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts'; const win = \"C:\\\\Users\\\\fixture-user\\\\reports\\\\file.txt\\nnext\";";
+    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts'; const win = \"C:\\\\Users\\\\fixture-user\\\\n\\\\file.txt\\nPASS\"; const win2 = \"C:\\\\\\\\Users\\\\\\\\fixture-user\\\\\\\\n\\\\\\\\file.txt\\\\nPASS\";";
   const masked = policy.redact(tzSource, { reversible: true, mode: "source" }) as string;
   expect(masked).not.toContain("/etc/localtime");
   expect(masked).not.toContain("10.20.30.40");
   expect(masked).not.toContain("seattle");
-  expect(masked).not.toContain("reports");
   expect(masked).not.toContain("file.txt");
-  expect(masked).toContain("\\nnext");
+  expect(masked).toContain("\\nPASS");
+  expect(masked).toContain("\\\\nPASS");
   expect(masked).toMatch(
-    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__'; const win = "__WS_[0-9a-f]{36}__\\nnext";$/,
+    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__'; const win = "__WS_[0-9a-f]{36}__\\nPASS"; const win2 = "__WS_[0-9a-f]{36}__\\\\nPASS";$/,
   );
   expect(
     policy.args("edit_project_files", {
