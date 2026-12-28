@@ -63,6 +63,8 @@ import { useAtomValue } from "@effect/atom-react";
 import type { SupervisorConnectionState } from "@t3tools/client-runtime/connection";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { environmentCatalog } from "../../connection/catalog";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { useGuardedRetryEnvironment } from "../connection/useRetryEnvironment";
 import { connectionTone } from "../connection/connectionTone";
 import { runtimeConnectionErrorText } from "../connection/environmentStatusText";
 import {
@@ -382,7 +384,6 @@ function ThreadRouteContent(
   const m = useMessages();
   const { layout, showInspector, toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
   const { connectionState } = useRemoteConnectionStatus();
-  const { onReconnectEnvironment } = useRemoteConnections();
   const {
     selectedThread,
     selectedThreadCreation,
@@ -407,7 +408,14 @@ function ThreadRouteContent(
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   const startSideChat = useStartSideChat();
-  const composer = useThreadComposerState({ startSideChat });
+  const guardedRetryEnvironment = useGuardedRetryEnvironment();
+  const composer = useThreadComposerState({
+    startSideChat,
+    isEnvironmentConnectedNow: (targetEnvironmentId) => {
+      const result = appAtomRegistry.get(environmentCatalog.stateAtom(targetEnvironmentId));
+      return result._tag === "Success" && result.value.phase === "connected";
+    },
+  });
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
   const requests = useSelectedThreadRequests();
@@ -600,7 +608,7 @@ function ThreadRouteContent(
     if (!environmentId) {
       return;
     }
-    onReconnectEnvironment(environmentId);
+    void guardedRetryEnvironment(environmentId);
   };
 
   const gitActionProgressTarget = {

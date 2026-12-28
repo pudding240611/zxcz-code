@@ -230,6 +230,8 @@ export function useThreadComposerState(input: {
     message: SideChatMessage,
     settings: { readonly runtimeMode: RuntimeMode; readonly modelSelection: ModelSelection },
   ) => Promise<boolean>;
+  /** Synchronously reads live connection state at send/save time; falls back to rendered runtime state in tests. */
+  readonly isEnvironmentConnectedNow?: (environmentId: EnvironmentId) => boolean;
 }) {
   const {
     selectedThread: selectedThreadShell,
@@ -256,11 +258,10 @@ export function useThreadComposerState(input: {
   });
   const [isSavingQueuedEdit, setIsSavingQueuedEdit] = useState(false);
   const savingQueuedEditRef = useRef(false);
-  const latestConnectedRef = useRef(selectedEnvironmentRuntime?.connectionState === "connected");
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks live connection state across async attachment preparation before editQueuedRun
-  useEffect(() => {
-    latestConnectedRef.current = selectedEnvironmentRuntime?.connectionState === "connected";
-  }, [selectedEnvironmentRuntime?.connectionState]);
+  const isConnectedNow = (environmentId: EnvironmentId) =>
+    input.isEnvironmentConnectedNow
+      ? input.isEnvironmentConnectedNow(environmentId)
+      : selectedEnvironmentRuntime?.connectionState === "connected";
   const startingSideChatRef = useRef(false);
 
   const selectedThreadKey = selectedThreadShell
@@ -509,12 +510,7 @@ export function useThreadComposerState(input: {
 
   const saveQueuedRunEdit = async () => {
     const thread = selectedThreadShell;
-    if (
-      !thread ||
-      savingQueuedEditRef.current ||
-      selectedEnvironmentRuntime?.connectionState !== "connected"
-    )
-      return;
+    if (!thread || savingQueuedEditRef.current || !isConnectedNow(thread.environmentId)) return;
     const threadKey = scopedThreadKey(thread.environmentId, thread.id);
     const edit = getQueuedRunEdit(threadKey);
     if (edit === null) return;
@@ -588,7 +584,7 @@ export function useThreadComposerState(input: {
       finishSave(false);
       return;
     }
-    if (!latestConnectedRef.current) {
+    if (!isConnectedNow(thread.environmentId)) {
       savingQueuedEditRef.current = false;
       setIsSavingQueuedEdit(false);
       finishSave(false);

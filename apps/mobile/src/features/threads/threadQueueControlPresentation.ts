@@ -14,22 +14,46 @@ export type ActiveQueueOperation =
       readonly kind: "run";
       readonly runId: RunId;
       readonly opId: number;
-      readonly epoch: number;
+      readonly environmentId: EnvironmentId;
+      readonly sessionGeneration: number;
     }
   | {
       readonly kind: "resume";
       readonly opId: number;
-      readonly epoch: number;
+      readonly environmentId: EnvironmentId;
+      readonly sessionGeneration: number;
     };
 
-/** Drops any operation started in an earlier connection epoch so reconnecting never resurrects stale spinners. */
+/** Drops any operation started in an earlier environment or session generation so reconnecting never resurrects stale spinners. */
 export function resolveVisibleQueueOperation(input: {
   readonly activeOp: ActiveQueueOperation | null;
   readonly connected: boolean;
-  readonly currentEpoch: number;
+  readonly environmentId: EnvironmentId;
+  readonly sessionGeneration: number;
 }): ActiveQueueOperation | null {
   if (!input.connected || input.activeOp === null) return null;
-  return input.activeOp.epoch === input.currentEpoch ? input.activeOp : null;
+  return input.activeOp.environmentId === input.environmentId &&
+    input.activeOp.sessionGeneration === input.sessionGeneration
+    ? input.activeOp
+    : null;
+}
+
+/** Returns true when an in-flight queue operation should abort because the connection dropped, switched environments, or replaced its session. */
+export function shouldAbortActiveQueueOperation(input: {
+  readonly activeSession: {
+    readonly environmentId: EnvironmentId;
+    readonly sessionGeneration: number;
+  } | null;
+  readonly disconnected: boolean;
+  readonly environmentId: EnvironmentId;
+  readonly sessionGeneration: number;
+}): boolean {
+  if (input.activeSession === null) return false;
+  return (
+    input.disconnected ||
+    input.activeSession.environmentId !== input.environmentId ||
+    input.activeSession.sessionGeneration !== input.sessionGeneration
+  );
 }
 
 export interface ThreadQueueRowControls {

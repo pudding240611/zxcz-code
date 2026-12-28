@@ -26,13 +26,18 @@ export interface LiveSupervisorPhaseSnapshot {
   readonly lastFailure?: { readonly reason?: string } | null;
 }
 
+/** Returns true only when manual Retry now can safely wake a non-connecting, non-approval-pending environment. */
+export function canManualRetrySupervisorState(state: LiveSupervisorPhaseSnapshot): boolean {
+  if (state.phase === "connecting" || state.phase === "connected" || state.phase === "offline") {
+    return false;
+  }
+  return !(state.phase === "backoff" && state.lastFailure?.reason === "approval-pending");
+}
+
 /** Skips manual RetryRequested whenever a live handshake, active session, offline state, or device approval is in flight. */
 export function shouldSkipManualRetry(state: LiveSupervisorPhaseSnapshot | null): boolean {
   if (state === null) return false;
-  if (state.phase === "connecting" || state.phase === "connected" || state.phase === "offline") {
-    return true;
-  }
-  return state.phase === "backoff" && state.lastFailure?.reason === "approval-pending";
+  return !canManualRetrySupervisorState(state);
 }
 
 export function runGuardedManualRetry(input: {

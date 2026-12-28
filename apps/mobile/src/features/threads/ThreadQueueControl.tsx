@@ -49,7 +49,7 @@ import { environmentThreadDetails, threadEnvironment } from "../../state/threads
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
 import { connectionTone } from "../connection/connectionTone";
-import { useRetryEnvironment } from "../connection/useRetryEnvironment";
+import { useGuardedRetryEnvironment } from "../connection/useRetryEnvironment";
 import {
   clearManualReconnectCooldown,
   MANUAL_RECONNECT_COOLDOWN_MS,
@@ -61,6 +61,7 @@ import {
   buildCancelQueuedRunCommand,
   resolveThreadQueueRowControls,
   resolveVisibleQueueOperation,
+  shouldAbortActiveQueueOperation,
 } from "./threadQueueControlPresentation";
 
 const REMOVE_ACTION_WIDTH = 76;
@@ -181,12 +182,15 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     environmentCatalog.stateAtom(target.environmentId),
     (result) => (result._tag === "Success" ? result.value.phase : null),
   );
+  const sessionGeneration = useAtomValue(
+    environmentCatalog.sessionGenerationAtom(target.environmentId),
+  );
   const connectionState = environmentRuntime?.connectionState ?? "available";
   const awaitingApproval = environmentRuntime?.connectionAwaitingApproval === true;
   const isHandshakeConnecting =
     supervisorPhase === "connecting" || connectionState === "connecting";
   const disconnected = connectionState !== "connected";
-  const retryEnvironment = useRetryEnvironment();
+  const retryEnvironment = useGuardedRetryEnvironment();
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -206,32 +210,12 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     label: "resume queue",
     reportFailure: false,
   });
-  const connected = !disconnected;
-  const [connectionEpochState, setConnectionEpochState] = useState(() => ({
-    environmentId: target.environmentId,
-    connected,
-    epoch: 0,
-  }));
-  if (
-    connectionEpochState.environmentId !== target.environmentId ||
-    connectionEpochState.connected !== connected
-  ) {
-    const nextEpoch =
-      connectionEpochState.environmentId !== target.environmentId || !connected
-        ? connectionEpochState.epoch + 1
-        : connectionEpochState.epoch;
-    setConnectionEpochState({
-      environmentId: target.environmentId,
-      connected,
-      epoch: nextEpoch,
-    });
-  }
-  const currentEpoch = connectionEpochState.epoch;
   const [activeQueueOp, setActiveQueueOp] = useState<ActiveQueueOperation | null>(null);
   const visibleQueueOp = resolveVisibleQueueOperation({
     activeOp: activeQueueOp,
-    connected,
-    currentEpoch,
+    connected: !disconnected,
+    environmentId: target.environmentId,
+    sessionGeneration,
   });
   const activeBusyRunId = visibleQueueOp?.kind === "run" ? visibleQueueOp.runId : null;
   const activeResuming = visibleQueueOp?.kind === "resume";
@@ -245,6 +229,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const mountedRef = useRef(true);
   const nextOpIdRef = useRef(0);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const activeOpSessionRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly sessionGeneration: number;
+  } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and aborts any in-flight queue command on unmount
@@ -254,20 +242,30 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       mountedRef.current = false;
       activeAbortControllerRef.current?.abort();
       activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
       busyRef.current = false;
     };
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts in-flight queue commands on disconnect and clears retry cooldown once reconnected
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts in-flight queue commands on disconnect or session replacement and clears retry cooldown once reconnected
   useEffect(() => {
-    if (disconnected) {
+    if (
+      shouldAbortActiveQueueOperation({
+        activeSession: activeOpSessionRef.current,
+        disconnected,
+        environmentId: target.environmentId,
+        sessionGeneration,
+      })
+    ) {
       activeAbortControllerRef.current?.abort();
       activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
       busyRef.current = false;
-      return;
     }
-    clearManualReconnectCooldown(target.environmentId);
-  }, [disconnected, target.environmentId]);
+    if (!disconnected) {
+      clearManualReconnectCooldown(target.environmentId);
+    }
+  }, [disconnected, sessionGeneration, target.environmentId]);
 
   const handleRetryConnection = () => {
     if (connectionState === "offline" || connectionState === "unsupported" || awaitingApproval) {
@@ -339,8 +337,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     const opId = ++nextOpIdRef.current;
     const controller = new AbortController();
     activeAbortControllerRef.current = controller;
+    activeOpSessionRef.current = {
+      environmentId: target.environmentId,
+      sessionGeneration,
+    };
     busyRef.current = true;
-    setActiveQueueOp({ kind: "run", runId, opId, epoch: currentEpoch });
+    setActiveQueueOp({
+      kind: "run",
+      runId,
+      opId,
+      environmentId: target.environmentId,
+      sessionGeneration,
+    });
     void Haptics.selectionAsync();
     const runCommand =
       action === "remove"
@@ -368,6 +376,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     const isCurrent = activeAbortControllerRef.current === controller;
     if (isCurrent) {
       activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
       busyRef.current = false;
     }
     if (mountedRef.current) {
@@ -450,8 +459,17 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               const opId = ++nextOpIdRef.current;
               const controller = new AbortController();
               activeAbortControllerRef.current = controller;
+              activeOpSessionRef.current = {
+                environmentId: target.environmentId,
+                sessionGeneration,
+              };
               busyRef.current = true;
-              setActiveQueueOp({ kind: "resume", opId, epoch: currentEpoch });
+              setActiveQueueOp({
+                kind: "resume",
+                opId,
+                environmentId: target.environmentId,
+                sessionGeneration,
+              });
               const outcome = await runAbortableQueueCommand(controller, (signal) =>
                 resumeHeldQueue(
                   {
@@ -464,6 +482,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               const isCurrent = activeAbortControllerRef.current === controller;
               if (isCurrent) {
                 activeAbortControllerRef.current = null;
+                activeOpSessionRef.current = null;
                 busyRef.current = false;
               }
               if (mountedRef.current) {

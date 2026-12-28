@@ -1,4 +1,4 @@
-import { ComposerContextId, RunId } from "@t3tools/contracts";
+import { ComposerContextId, EnvironmentId, RunId } from "@t3tools/contracts";
 import { formatAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   resolveThreadQueueRowControls,
   resolveVisibleQueueOperation,
+  shouldAbortActiveQueueOperation,
 } from "./threadQueueControlPresentation";
 
 describe("threadQueueControlPresentation", () => {
@@ -121,29 +122,70 @@ describe("threadQueueControlPresentation", () => {
     expect(controls.canEdit).toBe(true);
   });
 
-  it("never resurrects an unsettled queue operation after disconnect and immediate reconnect", () => {
+  it("aborts and hides an unsettled queue operation when sessionGeneration advances without rendering a disconnected frame", () => {
+    const environmentId = EnvironmentId.make("env-1");
     const staleOp = {
       kind: "run" as const,
       runId: RunId.make("run-1"),
       opId: 1,
-      epoch: 0,
+      environmentId,
+      sessionGeneration: 1,
     };
-    // Active in epoch 0 while connected.
+    const activeSession = { environmentId, sessionGeneration: 1 };
+    // Active in session generation 1 while connected.
     expect(
-      resolveVisibleQueueOperation({ activeOp: staleOp, connected: true, currentEpoch: 0 }),
+      resolveVisibleQueueOperation({
+        activeOp: staleOp,
+        connected: true,
+        environmentId,
+        sessionGeneration: 1,
+      }),
     ).toEqual(staleOp);
-    // Disconnecting advances the epoch to 1.
     expect(
-      resolveVisibleQueueOperation({ activeOp: staleOp, connected: false, currentEpoch: 1 }),
+      shouldAbortActiveQueueOperation({
+        activeSession,
+        disconnected: false,
+        environmentId,
+        sessionGeneration: 1,
+      }),
+    ).toBe(false);
+
+    // Fast disconnect + reconnect between React frames increments sessionGeneration 1 -> 2 while connected stays true.
+    const controller = new AbortController();
+    if (
+      shouldAbortActiveQueueOperation({
+        activeSession,
+        disconnected: false,
+        environmentId,
+        sessionGeneration: 2,
+      })
+    ) {
+      controller.abort();
+    }
+    expect(controller.signal.aborted).toBe(true);
+    expect(
+      resolveVisibleQueueOperation({
+        activeOp: staleOp,
+        connected: true,
+        environmentId,
+        sessionGeneration: 2,
+      }),
     ).toBeNull();
-    // Reconnecting immediately in epoch 1 while the old promise has not settled still shows zero busy state.
+
+    // A new operation started in session generation 2 is visible.
+    const freshOp = {
+      kind: "resume" as const,
+      opId: 2,
+      environmentId,
+      sessionGeneration: 2,
+    };
     expect(
-      resolveVisibleQueueOperation({ activeOp: staleOp, connected: true, currentEpoch: 1 }),
-    ).toBeNull();
-    // A new operation started after reconnect in epoch 1 is visible.
-    const freshOp = { kind: "resume" as const, opId: 2, epoch: 1 };
-    expect(
-      resolveVisibleQueueOperation({ activeOp: freshOp, connected: true, currentEpoch: 1 }),
+      resolveVisibleQueueOperation({
+        activeOp: freshOp,
+        connected: true,
+        environmentId,
+        sessionGeneration: 2,
+      }),
     ).toEqual(freshOp);
   });
 });
