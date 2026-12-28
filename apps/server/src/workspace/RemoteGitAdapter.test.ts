@@ -4131,6 +4131,81 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(unknownCodeErr.detail).not.toContain("fixture_host_10_1_2_3");
         expect(unknownCodeErr.detail).toContain("returned an error");
+
+        // Binding fields containing a brand token (`zxcz`) must still be scrubbed before branding neutralization.
+        const brandedBinding: RemoteBinding = {
+          ...binding,
+          runnerId: "zxcz",
+          remoteProject: "agent:zxcz:repo-a",
+        };
+        const brandedFixture = yield* makeRemoteFixture({
+          bindingsOverride: { [ProjectId.make("proj-remote-1")]: brandedBinding },
+        });
+        yield* Effect.gen(function* () {
+          const brandedTransport: typeof fetch = async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+            };
+            if (req.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      tools: {},
+                      experimental: {
+                        zxcz: { surface: "zxcz-v1", current_admission_seq: 1, git_snapshot: true },
+                      },
+                    },
+                  },
+                },
+                { headers: { "mcp-session-id": "sess-branded" } },
+              );
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "get_git_status",
+                      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    error: `fatal: failed for ${brandedBinding.remoteProject} at ${brandedBinding.mcpEndpoint}`,
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "error" }],
+              },
+            });
+          };
+          const brandedErr = yield* readRemoteBranchStatusIfRemote(brandedFixture.placeholder, {
+            transport: brandedTransport,
+            enableReadCache: false,
+          }).pipe(Effect.flip);
+          expect(brandedErr.detail).toContain("fatal:");
+          expect(brandedErr.detail).not.toContain("agent:zxcz:repo-a");
+          expect(brandedErr.detail).not.toContain("agent:workspace:repo-a");
+          expect(brandedErr.detail).not.toContain("18480");
+        }).pipe(Effect.provide(brandedFixture.layer));
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

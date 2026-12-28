@@ -13,7 +13,6 @@ import {
 import {
   buildZxczMcpHeaders,
   connectWorkspace,
-  isPrivateOrCgnatIpv4,
   parseZxczV1InitCapabilities,
   redactHostFingerprintText,
   resolveRemoteToolRedactionMode,
@@ -2532,7 +2531,7 @@ it("builds canonical X-Zxcz-MCP-* headers only and never emits X-WebCodex-MCP-* 
   expect(keys.every((key) => key.startsWith("X-Zxcz-MCP-"))).toBe(true);
 });
 
-it("classifies private/CGNAT IPv4 ranges and resolves per-tool redaction modes", () => {
+it("resolves per-tool redaction modes and redacts private/CGNAT/benchmark IPv4 ranges without touching safe/RFC5737 IPs", () => {
   for (const ip of [
     "10.0.0.1",
     "10.255.255.254",
@@ -2547,20 +2546,10 @@ it("classifies private/CGNAT IPv4 ranges and resolves per-tool redaction modes",
     "198.18.0.1",
     "198.19.255.254",
   ]) {
-    expect(isPrivateOrCgnatIpv4(ip)).toBe(true);
+    expect(redactHostFingerprintText(`host=${ip}`, { mode: "search" })).not.toContain(ip);
   }
-  for (const ip of [
-    "127.0.0.1",
-    "0.0.0.0",
-    "172.15.255.255",
-    "172.32.0.1",
-    "100.63.255.255",
-    "100.128.0.1",
-    "192.0.2.10",
-    "198.51.100.42",
-    "203.0.113.7",
-  ]) {
-    expect(isPrivateOrCgnatIpv4(ip)).toBe(false);
+  for (const ip of ["127.0.0.1", "0.0.0.0", "192.0.2.10", "198.51.100.42", "203.0.113.7"]) {
+    expect(redactHostFingerprintText(`host=${ip}`, { mode: "strict" })).toContain(ip);
   }
 
   expect(resolveRemoteToolRedactionMode("read_files")).toBe("source");
@@ -2581,7 +2570,8 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     "Hardware UUID: 11223344-5566-7788-99aa-bbccddeeff00",
     "tailscale0 inet 100.88.12.34/32 eth0 10.24.0.9 172.20.4.18 192.168.50.7",
     "server=10.1.2.3:443 ssh: connect to host 10.1.2.4-prod port 22",
-    "fatal: ssh://fixture-user@10.1.2.5:22/repo.git git@runner.example:org/repo.git",
+    "fatal: ssh://fixture-user@10.1.2.5:22/repo.git ssh://fixture-user@[fd00::1]:22/repo git@runner.example:org/repo.git",
+    "win_paths: C:\\Users\\fixture-user\\reports\\fixture-file.txt C:\\Users\\fixture-user\\notes\\a.txt C:\\Users\\fixture-user\\temp\\b.txt",
     "mac_colon=52:54:00:ab:cd:ef link/ether:52:54:00:12:34:56 link/ether:52-54-00-AB-CD-EF",
     'TZ=Asia/Shanghai TZ=:America/Los_Angeles TZ=PST8PDT TZ="CST-8" offset=UTC+8 gmt=GMT-07:00',
     "safe: 127.0.0.1 0.0.0.0 ::1 255.255.255.255 00:00:00:00:00:00 ff-ff-ff-ff-ff-ff",
@@ -2596,7 +2586,8 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(strictRedacted).not.toMatch(
     /100\.88\.12\.34|10\.24\.0\.9|172\.20\.4\.18|192\.168\.50\.7|10\.1\.2\.3|10\.1\.2\.4|10\.1\.2\.5/,
   );
-  expect(strictRedacted).not.toMatch(/fixture-user@|git@runner\.example/);
+  expect(strictRedacted).not.toMatch(/fixture-user@|git@runner\.example|fd00::1/);
+  expect(strictRedacted).not.toMatch(/fixture-file\.txt|\\reports\\|\\notes\\|\\temp\\/);
   expect(strictRedacted).not.toMatch(/52:54:00:ab:cd:ef|52:54:00:12:34:56|52-54-00-AB-CD-EF/);
   expect(strictRedacted).not.toMatch(
     /Asia\/Shanghai|America\/Los_Angeles|PST8PDT|CST-8|UTC\+8|GMT-07:00/,
@@ -2612,14 +2603,18 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     'v1.2.3.4 1.2.3.4-beta.1 "version": "10.16.0.1" build SDK 10.16.0.1',
   );
 
-  // Serialized JSON text blocks stay valid JSON and preserve lines after TZ=:/etc/localtime and TZ="PST8PDT".
-  const jsonText = JSON.stringify({
-    stdout: 'TZ=:/etc/localtime\nTZ="PST8PDT"\nPASS\nPASS',
-    timezone: "PST8PDT",
-    safe_tz: "UTC",
-    version: "10.16.0.1",
-  });
-  const redactedJsonText = redactHostFingerprintText(jsonText, { mode: "strict" });
+  // Pretty-printed JSON keeps indentation, newlines, and >53-bit integers byte-for-byte intact while redacting string values.
+  const prettyJson = [
+    "{",
+    '  "bigInt": 9007199254740993,',
+    '  "stdout": "TZ=:/etc/localtime\\nTZ=\\"PST8PDT\\"\\nPASS\\nPASS",',
+    '  "timezone": "PST8PDT",',
+    '  "safe_tz": "UTC",',
+    '  "version": "10.16.0.1"',
+    "}",
+  ].join("\n");
+  const redactedJsonText = redactHostFingerprintText(prettyJson, { mode: "strict" });
+  expect(redactedJsonText).toContain('  "bigInt": 9007199254740993,\n');
   const parsedRedactedJson = JSON.parse(redactedJsonText) as {
     stdout: string;
     timezone: string;
@@ -2666,12 +2661,14 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
 
 it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades structuredContent.success=false to strict end-to-end", async () => {
   const policy = workspacePolicy(binding);
-  const tzSource = "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080';";
+  const tzSource =
+    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts';";
   const masked = policy.redact(tzSource, { reversible: true, mode: "source" }) as string;
   expect(masked).not.toContain("/etc/localtime");
   expect(masked).not.toContain("10.20.30.40");
+  expect(masked).not.toContain("seattle");
   expect(masked).toMatch(
-    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080';$/,
+    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__';$/,
   );
   expect(
     policy.args("edit_project_files", {

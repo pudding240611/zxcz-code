@@ -70,9 +70,9 @@ const HOST_MACHINE_ID_LABEL =
 const UNAME_HOSTNAME =
   /\b(Linux|Darwin|FreeBSD)(\s+)(?!localhost\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9._-]{1,63})(?=\s+\d+\.\d+\.\d+)/g;
 const URL_CREDENTIAL_IDENTITY =
-  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)([A-Za-z0-9._-]+(?::\d+)?)/gi;
+  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
 const SCP_IDENTITY_LITERAL =
-  /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
+  /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
 const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
 const UID_IDENTITY_LITERAL = /\b(uid=\d+\()([\w.-]+)(\))/g;
 // Stop TZ values at real whitespace/newlines, escaped JSON newlines (\n/\r/\t/\"/\\), quotes, or delimiters.
@@ -85,7 +85,7 @@ const IANA_TIMEZONE =
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
 const ZERO_UTC_OFFSET = /^[+-]0?0(?::?00)?$/;
 const HOST_PATH_LITERAL =
-  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\(?![nrt"'\\])[^\\\s:"'<>)]*)*)/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\[^\s:"'<>)]*)?)/g;
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -367,10 +367,6 @@ export function resolveRemoteToolRedactionMode(
   return "strict";
 }
 
-export function isPrivateOrCgnatIpv4(ip: string): boolean {
-  return PRIVATE_OR_CGNAT_IPV4_LITERAL.test(ip);
-}
-
 function isAlreadyRedactedToken(value: string): boolean {
   return PLACEHOLDER_TEST.test(value) || IRREVERSIBLE_TEST.test(value);
 }
@@ -402,7 +398,9 @@ function applyPlainHostFingerprintRedaction(
       );
   }
   result = result
-    .replace(HOST_PATH_LITERAL, replacer)
+    .replace(HOST_PATH_LITERAL, (match) =>
+      isAlreadyRedactedToken(match) ? match : replacer(match),
+    )
     .replace(HOSTNAME_ASSIGNMENT, (match) =>
       isAlreadyRedactedToken(match) ? match : replacer(match),
     )
@@ -474,40 +472,66 @@ function applyPlainHostFingerprintRedaction(
 
 const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
+const JSON_STRING_TOKEN = /"(?:[^"\\]|\\.)*"/g;
+
+// Redacts JSON string value tokens in place so indentation, newlines, and >53-bit integers stay byte-for-byte intact.
+function redactJsonStringTokensInPlace(
+  text: string,
+  mode: RemoteRedactionMode,
+  replacer: (raw: string) => string,
+): string | undefined {
+  const trimmed = text.trim();
+  if (
+    !(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+    !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object") return undefined;
+  } catch {
+    return undefined;
+  }
+  let lastKey = "";
+  return text.replace(JSON_STRING_TOKEN, (rawToken, offset: number, source: string) => {
+    const after = source.slice(offset + rawToken.length);
+    const isObjectKey = /^\s*:/.test(after);
+    let decoded: string;
+    try {
+      decoded = JSON.parse(rawToken) as string;
+    } catch {
+      return rawToken;
+    }
+    if (isObjectKey) {
+      lastKey = decoded;
+      return rawToken;
+    }
+    const key = lastKey;
+    lastKey = "";
+    if (METADATA_RESPONSE_KEY.test(key)) {
+      const nextValue = SAFE_UTC_TZ_VALUE.test(decoded) ? decoded : IRREVERSIBLE_REDACTED;
+      return JSON.stringify(nextValue);
+    }
+    if (VERSION_FIELD_KEY.test(key) && EXACT_IPV4_PATTERN.test(decoded)) {
+      return rawToken;
+    }
+    const fieldMode: RemoteRedactionMode =
+      key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
+    const redacted = applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer);
+    return redacted === decoded ? rawToken : JSON.stringify(redacted);
+  });
+}
 
 function applyHostFingerprintRedaction(
   text: string,
   mode: RemoteRedactionMode,
   replacer: (raw: string) => string,
-  allowJsonParse = false,
+  allowJsonTokenScan = false,
 ): string {
-  if (allowJsonParse) {
-    const trimmed = text.trim();
-    if (
-      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-      (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    ) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (parsed && typeof parsed === "object") {
-          const redactedTree = mapTree(parsed, (key, value) => {
-            if (typeof value !== "string") return value;
-            if (METADATA_RESPONSE_KEY.test(key)) {
-              return SAFE_UTC_TZ_VALUE.test(value) ? value : IRREVERSIBLE_REDACTED;
-            }
-            if (VERSION_FIELD_KEY.test(key) && EXACT_IPV4_PATTERN.test(value)) {
-              return value;
-            }
-            const fieldMode: RemoteRedactionMode =
-              key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
-            return applyPlainHostFingerprintRedaction(value, fieldMode, replacer);
-          });
-          return JSON.stringify(redactedTree);
-        }
-      } catch {
-        // Fall through to plain-text redaction for non-JSON strings.
-      }
-    }
+  if (allowJsonTokenScan) {
+    const inPlace = redactJsonStringTokensInPlace(text, mode, replacer);
+    if (inPlace !== undefined) return inPlace;
   }
   return applyPlainHostFingerprintRedaction(text, mode, replacer);
 }
@@ -548,9 +572,10 @@ export function workspacePolicy(binding: RemoteBinding) {
     const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
     const bound = text
       .replaceAll(binding.mcpEndpoint, replacer)
-      .replaceAll(binding.remoteProject, replacer)
-      .replace(runnerRegex, replacer);
-    return applyHostFingerprintRedaction(bound, mode, replacer, !reversible);
+      .replaceAll(binding.remoteProject, replacer);
+    // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
+    const fingerprinted = applyHostFingerprintRedaction(bound, mode, replacer, !reversible);
+    return fingerprinted.replace(runnerRegex, replacer);
   };
   const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
     mapTree(value, (key, v) => {
