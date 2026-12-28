@@ -4256,6 +4256,9 @@ effectIt.effect(
                       '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
                       'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
                       "Cookie: prefs=a,b_comma_sec1; sid=after_comma_sec2\n" +
+                      "Cookie: sid=adj_cookie_sec1,Authorization: Bearer adj_auth_sec2\n" +
+                      "Cookie: sid=adj_cookie_sec3,X-Api-Key: adj_key_sec4\n" +
+                      "Set-Cookie: sid=adj_sc_sec5,X-Api-Key=adj_key_sec6\n" +
                       'Cookie: expires="cookie_exp_sec1"; sid=cookie_exp_sec2\n' +
                       "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
                       "fatal: couldn't authenticate, Cookie: owner=O'Reilly_sec3; sid=apostrophe_sec4\n" +
@@ -4292,6 +4295,12 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
         expect(nullAndCookieErr.detail).not.toContain("b_comma_sec1");
         expect(nullAndCookieErr.detail).not.toContain("after_comma_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("adj_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("adj_auth_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("adj_cookie_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("adj_key_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("adj_sc_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("adj_key_sec6");
         expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec1");
         expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec2");
         expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec1");

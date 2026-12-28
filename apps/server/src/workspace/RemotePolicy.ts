@@ -446,6 +446,8 @@ const SET_COOKIE_SEP_STICKY =
   /(?:[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=))/y;
 const SET_COOKIE_FOLD_COMMA_STICKY =
   /,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=)/y;
+const NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY =
+  /,[^\S\r\n\u2028\u2029]*(?=(?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token)[^\S\r\n\u2028\u2029]*[:=])/iy;
 const HTTP_EXPIRES_DATE_STICKY =
   /(?:[A-Za-z]{3,9},\s+\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})|[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?![A-Za-z0-9])/iy;
 const SHARED_JSON_HEADER_ARRAY_OPENER_RE =
@@ -556,11 +558,18 @@ function scanBareCookieValue(
   while (p < lineEnd) {
     const ch = text[p]!;
     if (/[\s"\\;}\]]/.test(ch)) break;
-    if (isSetCookie && ch === ",") {
-      SET_COOKIE_FOLD_COMMA_STICKY.lastIndex = p;
-      const foldMatch = SET_COOKIE_FOLD_COMMA_STICKY.exec(text);
-      if (foldMatch && foldMatch.index + foldMatch[0].length <= lineEnd) {
+    if (ch === ",") {
+      NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY.lastIndex = p;
+      const nextHeaderMatch = NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY.exec(text);
+      if (nextHeaderMatch && nextHeaderMatch.index + nextHeaderMatch[0].length <= lineEnd) {
         break;
+      }
+      if (isSetCookie) {
+        SET_COOKIE_FOLD_COMMA_STICKY.lastIndex = p;
+        const foldMatch = SET_COOKIE_FOLD_COMMA_STICKY.exec(text);
+        if (foldMatch && foldMatch.index + foldMatch[0].length <= lineEnd) {
+          break;
+        }
       }
     }
     if (ch === "'" && enclosingQuote === "'") {
@@ -842,6 +851,108 @@ function scrubInlineSensitiveHeaders(text: string): string {
   return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+function scanShellDoubleQuotedSpan(
+  text: string,
+  start: number,
+  end: number,
+  stopAtUnescapedQuote: '"' | "'" | null = null,
+): number {
+  if (start >= end) return -1;
+  if (text[start] === '"') {
+    let i = start + 1;
+    let innerBraceDepth = 0;
+    const quoteStack: number[] = [];
+    while (i < end) {
+      const ch = text[i]!;
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote) {
+        return i;
+      }
+      if (ch === "$" && i + 1 < end && text[i + 1] === "{") {
+        innerBraceDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "}" && innerBraceDepth > 0) {
+        innerBraceDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        if (innerBraceDepth > 0) {
+          quoteStack.push(innerBraceDepth);
+          innerBraceDepth = 0;
+          i += 1;
+          continue;
+        }
+        if (quoteStack.length > 0) {
+          innerBraceDepth = quoteStack.pop()!;
+          i += 1;
+          continue;
+        }
+        return i + 1;
+      }
+      i += 1;
+    }
+    return end;
+  }
+  if (start + 1 < end && text[start] === "\\" && text[start + 1] === '"') {
+    let i = start + 2;
+    let innerBraceDepth = 0;
+    while (i < end) {
+      const ch = text[i]!;
+      if (ch === "$" && i + 1 < end && text[i + 1] === "{") {
+        innerBraceDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "}" && innerBraceDepth > 0) {
+        innerBraceDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote)) {
+        let backslashes = 0;
+        while (i - 1 - backslashes >= start + 2 && text[i - 1 - backslashes] === "\\") {
+          backslashes += 1;
+        }
+        if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote && backslashes % 2 === 0) {
+          return i;
+        }
+        if (ch === '"' && innerBraceDepth === 0 && backslashes % 4 === 1) {
+          return i + 1;
+        }
+      }
+      i += 1;
+    }
+    return end;
+  }
+  return -1;
+}
+
+function findClosingShellSingleQuote(
+  text: string,
+  start: number,
+  end: number,
+  stopAtUnescapedQuote: '"' | "'" | null,
+): number {
+  let i = start + 1;
+  while (i < end) {
+    const ch = text[i]!;
+    if (stopAtUnescapedQuote !== null && ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") return i + 1;
+    if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote) return -1;
+    i += 1;
+  }
+  return -1;
+}
+
 function scrubInlineCredentialAssignments(text: string): string {
   let out = "";
   let cursor = 0;
@@ -849,6 +960,7 @@ function scrubInlineCredentialAssignments(text: string): string {
   let lineStart = 0;
   let quoteScanPos = 0;
   let enclosingQuote: '"' | "'" | null = null;
+  let noClosingSingleQuoteLineEnd = -1;
   const isInsideUrl = createMonotonicUrlTokenTracker(text);
   for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
     const matchStart = match.index;
@@ -916,27 +1028,37 @@ function scrubInlineCredentialAssignments(text: string): string {
       if (enclosingQuote !== null && ch === enclosingQuote) {
         break;
       }
-      if (
-        ch === "'" &&
-        p > valueStart &&
-        /[A-Za-z0-9]/.test(text[p - 1]!) &&
-        p + 1 < lineEnd &&
-        /[A-Za-z0-9]/.test(text[p + 1]!)
-      ) {
-        p += 1;
-        continue;
+      if (ch === '"' || (ch === "\\" && p + 1 < lineEnd && text[p + 1] === '"')) {
+        const qSpanEnd = scanShellDoubleQuotedSpan(text, p, lineEnd, enclosingQuote);
+        if (qSpanEnd > p) {
+          if (p === valueStart) firstQEnd = qSpanEnd;
+          p = qSpanEnd;
+          continue;
+        }
       }
-      if (
-        ch === '"' ||
-        ch === "'" ||
-        (ch === "\\" && p + 1 < lineEnd && (text[p + 1] === '"' || text[p + 1] === "'"))
-      ) {
+      if (ch === "\\" && p + 1 < lineEnd && text[p + 1] === "'") {
         const qSpanEnd = scanQuotedHeaderSpan(text, p, lineEnd, enclosingQuote);
         if (qSpanEnd > p) {
           if (p === valueStart) firstQEnd = qSpanEnd;
           p = qSpanEnd;
           continue;
         }
+      }
+      if (ch === "'") {
+        const sqClose =
+          enclosingQuote !== null || noClosingSingleQuoteLineEnd !== lineEnd
+            ? findClosingShellSingleQuote(text, p, lineEnd, enclosingQuote)
+            : -1;
+        if (sqClose > p) {
+          if (p === valueStart) firstQEnd = sqClose;
+          p = sqClose;
+          continue;
+        }
+        if (enclosingQuote === null) {
+          noClosingSingleQuoteLineEnd = lineEnd;
+        }
+        p += 1;
+        continue;
       }
       if (ch === "$" && p + 1 < lineEnd && text[p + 1] === "{") {
         braceDepth += 1;
@@ -2977,7 +3099,10 @@ function extractRequestedJobControlIds(
   return ids;
 }
 
-function hasEnvelopeErrorRecord(rec: Readonly<Record<string, unknown>> | undefined): boolean {
+function hasEnvelopeErrorRecord(
+  rec: Readonly<Record<string, unknown>> | undefined,
+  depth = 0,
+): boolean {
   if (!rec) return false;
   if (rec.success === false || rec.ok === false || rec.isError === true || rec.is_error === true) {
     return true;
@@ -2999,7 +3124,34 @@ function hasEnvelopeErrorRecord(rec: Readonly<Record<string, unknown>> | undefin
     }
     return true;
   }
+  if (depth < 2 && typeof rec.output === "string") {
+    const trimmedOutput = rec.output.trim();
+    if (trimmedOutput.startsWith("{") && trimmedOutput.endsWith("}")) {
+      try {
+        const parsedOutput = asOptionalRecord(JSON.parse(trimmedOutput));
+        if (hasEnvelopeErrorRecord(parsedOutput, depth + 1)) {
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON string output.
+      }
+    }
+  }
   return false;
+}
+
+function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown>>): boolean {
+  return (
+    Object.hasOwn(parsed, "output") ||
+    typeof parsed.success === "boolean" ||
+    typeof parsed.ok === "boolean" ||
+    typeof parsed.isError === "boolean" ||
+    typeof parsed.is_error === "boolean" ||
+    parsed.error_kind !== undefined ||
+    parsed.error_code !== undefined ||
+    typeof parsed.exit_code === "number" ||
+    typeof parsed.exitCode === "number"
+  );
 }
 
 function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): boolean {
@@ -3013,22 +3165,24 @@ function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): bo
   ) {
     return true;
   }
-  if (rawSc === undefined && Array.isArray(result.content) && result.content.length > 0) {
-    const first = asOptionalRecord(result.content[0]);
-    if (first && typeof first.text === "string") {
-      const trimmed = first.text.trim();
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        try {
-          const parsed = asOptionalRecord(JSON.parse(trimmed));
-          if (parsed && asOptionalRecord(parsed.output) !== undefined) {
-            return (
-              hasEnvelopeErrorRecord(parsed) ||
-              hasEnvelopeErrorRecord(asOptionalRecord(parsed.output))
-            );
-          }
-        } catch {
-          // Ignore non-JSON text blocks.
+  if (Array.isArray(result.content)) {
+    for (const rawItem of result.content) {
+      const item = asOptionalRecord(rawItem);
+      if (!item || typeof item.text !== "string") continue;
+      const trimmed = item.text.trim();
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+      try {
+        const parsed = asOptionalRecord(JSON.parse(trimmed));
+        if (
+          parsed &&
+          looksLikeMcpErrorEnvelopeObject(parsed) &&
+          (hasEnvelopeErrorRecord(parsed) ||
+            hasEnvelopeErrorRecord(asOptionalRecord(parsed.output)))
+        ) {
+          return true;
         }
+      } catch {
+        // Ignore non-JSON text blocks.
       }
     }
   }

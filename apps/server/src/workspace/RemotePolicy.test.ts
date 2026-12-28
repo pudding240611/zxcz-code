@@ -3322,6 +3322,34 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
         },
       });
     }
+    if (gitStatusCalls === 4) {
+      // Outer structuredContent: { success: true } with error envelope in content[1].text must upgrade to strict.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: { success: true },
+          content: [
+            { type: "text", text: "status preamble" },
+            { type: "text", text: '{"success":false,"output":"fatal: password=str_out_err_sec5"}' },
+          ],
+        },
+      });
+    }
+    if (gitStatusCalls === 5) {
+      // Outer structuredContent.output as a serialized JSON error string must also upgrade to strict.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: '{"error":"git failed"}',
+          },
+          content: [{ type: "text", text: "fatal: token=json_str_out_sec6" }],
+        },
+      });
+    }
     // Structured failure with object error and no top-level isError must still upgrade to strict redaction,
     // scrubbing serialized JSON credentials and inline Cookie headers in content[].text.
     return Response.json({
@@ -3360,6 +3388,8 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               'password="$2b$12$bcrypthashsecret123456" secret="${DB_PASS:-fallback_inline_sec}" ' +
               "secret=${DB_PASS:-bare_fallback_sec} " +
               "secret=${DB_PASS:-\"quoted_fallback_sec1\"} secret=${DB_PASS:-'sq_fallback_sec2'} " +
+              'secret="${DB_PASS:-"nested_dq_fallback_sec1"}" secret="${DB_PASS:-\'nested_sq_space_sec2\'}" ' +
+              "password=barepre'mid space sec3'baresuf password=O'Reilly_bare_ap_sec4 " +
               'password="$VAR"concat_suffix_sec3 token=${API_TOKEN}concat_tok_sec4\n' +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
@@ -3422,6 +3452,12 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("bare_fallback_sec");
     expect(prefixedMixedText).not.toContain("quoted_fallback_sec1");
     expect(prefixedMixedText).not.toContain("sq_fallback_sec2");
+    expect(prefixedMixedText).not.toContain("nested_dq_fallback_sec1");
+    expect(prefixedMixedText).not.toContain("nested_sq_space_sec2");
+    expect(prefixedMixedText).not.toContain("barepre");
+    expect(prefixedMixedText).not.toContain("mid space sec3");
+    expect(prefixedMixedText).not.toContain("baresuf");
+    expect(prefixedMixedText).not.toContain("O'Reilly_bare_ap_sec4");
     expect(prefixedMixedText).not.toContain("concat_suffix_sec3");
     expect(prefixedMixedText).not.toContain("concat_tok_sec4");
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
@@ -3434,6 +3470,18 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
       params: { name: "get_git_status", arguments: {} },
     })) as { content: Array<{ text: string }> };
     expect(nestedErrRes.content[0]!.text).not.toContain("nested_out_err_sec5");
+
+    const secondBlockErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(secondBlockErrRes.content[1]!.text).not.toContain("str_out_err_sec5");
+
+    const jsonStringOutErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(jsonStringOutErrRes.content[0]!.text).not.toContain("json_str_out_sec6");
   } finally {
     proxy.close();
   }
