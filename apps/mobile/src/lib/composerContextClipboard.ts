@@ -16,6 +16,9 @@ import {
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import {
+  collectComposerContextReferences,
+  formatComposerContextHref,
+  formatComposerContextReference,
   threadContextsOutsideEnvironment,
   threadLinkContextReferences,
 } from "@t3tools/shared/composerContextReferences";
@@ -41,10 +44,41 @@ import {
 } from "../state/use-composer-drafts";
 import { loadLocalAttachmentPreview } from "./localAttachmentPreview";
 
+export const COMPOSER_CONTEXT_PASTEBOARD_TYPE = "de.zxcz.context-fragment";
+
 export interface NativeContextClipboard {
   readonly text: string;
   readonly fragment: string;
   readonly html: string;
+}
+
+export function buildEnrichedSelectionClipboard(
+  contextClipboardFragment: string | undefined,
+  markdown: string,
+) {
+  const fragment = decodeComposerContextFragment(contextClipboardFragment);
+  if (!fragment || !contextClipboardFragment) return undefined;
+  const references = collectComposerContextReferences(markdown);
+  const linkTextByUrl = Object.fromEntries(
+    references.flatMap((reference) => {
+      const record = fragment.records.find((entry) => entry.contextId === reference.contextId);
+      return record
+        ? [
+            [
+              formatComposerContextHref(reference.kind, reference.contextId),
+              formatComposerContextReference({ ...reference, label: record.label }),
+            ],
+          ]
+        : [];
+    }),
+  );
+  return {
+    linkTextByUrl,
+    htmlAttributes: {
+      "data-t3-context-fragment": encodeURIComponent(contextClipboardFragment),
+    },
+    mimeTypes: { [COMPOSER_CONTEXT_PASTEBOARD_TYPE]: contextClipboardFragment },
+  };
 }
 
 function checkAborted(signal: AbortSignal): void {

@@ -61,7 +61,11 @@ vi.mock("./composerImages", () => ({
 }));
 vi.mock("./uuid", () => ({ uuidv4: () => `import-${++mocks.sequence}` }));
 
-import { importComposerContextClipboard } from "./composerContextClipboard";
+import {
+  buildEnrichedSelectionClipboard,
+  COMPOSER_CONTEXT_PASTEBOARD_TYPE,
+  importComposerContextClipboard,
+} from "./composerContextClipboard";
 import { createComposerContextHistory } from "./composerContext";
 
 const image = {
@@ -379,5 +383,49 @@ describe("mobile context clipboard imports", () => {
         new AbortController().signal,
       ),
     ).toBeNull();
+  });
+
+  it("recognizes zxcz-code://threads/ and workspace-thread://v2/ links alongside legacy formats", async () => {
+    const text = [
+      "zxcz-code://threads/destination/native-thread",
+      "<workspace-thread://v2/destination/v2-thread>",
+      "https://app.t3.codes/threads/destination/legacy-hosted",
+      "<t3-thread://v2/destination/legacy-v2>",
+    ].join(" ");
+    const result = await importComposerContextClipboard(
+      { text, fragment: "", html: "" },
+      0,
+      new AbortController().signal,
+      0,
+      EnvironmentId.make("destination"),
+    );
+    expect(
+      result!.context.records.flatMap((record) =>
+        record.kind === "thread" && "threadId" in record ? [record.threadId] : [],
+      ),
+    ).toEqual(["native-thread", "v2-thread", "legacy-hosted", "legacy-v2"]);
+  });
+
+  it("emits de.zxcz.context-fragment in enriched selection clipboard metadata", () => {
+    const rawFragment = encodeComposerContextFragment({
+      version: 1,
+      source: { environmentId: EnvironmentId.make("destination") },
+      records: [localThread],
+    })!;
+    const clipboard = buildEnrichedSelectionClipboard(
+      rawFragment,
+      `See [Thread](t3-context://v1/thread/${localThread.contextId})`,
+    );
+    expect(clipboard).toBeDefined();
+    expect(clipboard!.mimeTypes).toEqual({
+      [COMPOSER_CONTEXT_PASTEBOARD_TYPE]: rawFragment,
+    });
+    expect(clipboard!.mimeTypes).not.toHaveProperty("app.t3.context-fragment");
+    expect(clipboard!.htmlAttributes["data-t3-context-fragment"]).toBe(
+      encodeURIComponent(rawFragment),
+    );
+    expect(clipboard!.linkTextByUrl).toEqual({
+      [`t3-context://v1/thread/${localThread.contextId}`]: `[${localThread.label}](t3-context://v1/thread/${localThread.contextId})`,
+    });
   });
 });
