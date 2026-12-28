@@ -27,7 +27,11 @@ import {
   VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import { REDACTED_SECRET, scrubSecrets } from "@t3tools/shared/secretScrubber";
+import {
+  isSensitiveHeaderAttribute,
+  REDACTED_SECRET,
+  scrubSecrets,
+} from "@t3tools/shared/secretScrubber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -198,14 +202,173 @@ function scrubInlineAuthHeaders(text: string): string {
   return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+function scanJsonStringToken(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === '"') return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+function isAlreadyScrubbedJsonValue(inner: string): boolean {
+  const trimmed = inner.trim();
+  return (
+    trimmed.length === 0 ||
+    trimmed === REDACTED_SECRET ||
+    trimmed === "<redacted>" ||
+    trimmed === "⟦redacted⟧"
+  );
+}
+
+function scrubJsonStringArray(
+  text: string,
+  openBracketIdx: number,
+  escaped: boolean,
+): { readonly end: number; readonly replacement: string } | undefined {
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  let chunkStart = openBracketIdx;
+  let out = "";
+  while (i < text.length && depth > 0) {
+    if (!escaped && text[i] === '"') {
+      const strEnd = scanJsonStringToken(text, i);
+      if (strEnd === -1) return undefined;
+      const inner = text.slice(i + 1, strEnd - 1);
+      if (!isAlreadyScrubbedJsonValue(inner)) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        chunkStart = strEnd;
+      }
+      i = strEnd;
+      continue;
+    }
+    if (escaped && text[i] === "\\" && i + 1 < text.length && text[i + 1] === '"') {
+      const strEnd = scanQuotedAuthSpan(text, i, text.length);
+      if (strEnd < i + 4 || text[strEnd - 1] !== '"' || text[strEnd - 2] !== "\\") {
+        return undefined;
+      }
+      const inner = text.slice(i + 2, strEnd - 2);
+      if (!isAlreadyScrubbedJsonValue(inner)) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        chunkStart = strEnd;
+      }
+      i = strEnd;
+      continue;
+    }
+    if (text[i] === "[") {
+      depth += 1;
+    } else if (text[i] === "]") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  if (depth !== 0) return undefined;
+  return { end: i, replacement: out + text.slice(chunkStart, i) };
+}
+
+function scrubJsonSensitiveHeaders(text: string): string {
+  if (!text.includes('"') || !text.includes(":")) return text;
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < text.length) {
+    const q = text.indexOf('"', i);
+    if (q === -1) break;
+    let bs = 0;
+    while (q - 1 - bs >= cursor && text[q - 1 - bs] === "\\") {
+      bs += 1;
+    }
+    if (bs !== 0 && bs !== 1) {
+      i = q + 1;
+      continue;
+    }
+    const escaped = bs === 1;
+    const keyStart = escaped ? q - 1 : q;
+    const keyEnd = escaped
+      ? scanQuotedAuthSpan(text, keyStart, text.length)
+      : scanJsonStringToken(text, keyStart);
+    if (
+      keyEnd === -1 ||
+      (escaped && (keyEnd < keyStart + 4 || text[keyEnd - 1] !== '"' || text[keyEnd - 2] !== "\\"))
+    ) {
+      i = q + 1;
+      continue;
+    }
+    let p = keyEnd;
+    while (p < text.length && /\s/.test(text[p]!)) p += 1;
+    if (p >= text.length || text[p] !== ":") {
+      if (!escaped) {
+        const innerEsc = text.indexOf('\\"', keyStart + 1);
+        i = innerEsc !== -1 && innerEsc < keyEnd ? innerEsc + 1 : keyEnd;
+      } else {
+        i = keyEnd;
+      }
+      continue;
+    }
+    p += 1;
+    while (p < text.length && /\s/.test(text[p]!)) p += 1;
+    const rawInner = escaped
+      ? text.slice(keyStart + 2, keyEnd - 2)
+      : text.slice(keyStart + 1, keyEnd - 1);
+    let decodedKey = rawInner;
+    try {
+      decodedKey = JSON.parse(escaped ? `"${rawInner}"` : text.slice(keyStart, keyEnd)) as string;
+    } catch {
+      decodedKey = rawInner;
+    }
+    if (!isSensitiveHeaderAttribute(decodedKey)) {
+      i = p;
+      continue;
+    }
+    if (!escaped && text[p] === '"') {
+      const valEnd = scanJsonStringToken(text, p);
+      if (valEnd !== -1) {
+        const inner = text.slice(p + 1, valEnd - 1);
+        if (!isAlreadyScrubbedJsonValue(inner)) {
+          out += `${text.slice(cursor, p)}"${REDACTED_SECRET}"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
+      }
+    } else if (escaped && text[p] === "\\" && p + 1 < text.length && text[p + 1] === '"') {
+      const valEnd = scanQuotedAuthSpan(text, p, text.length);
+      if (valEnd >= p + 4 && text[valEnd - 1] === '"' && text[valEnd - 2] === "\\") {
+        const inner = text.slice(p + 2, valEnd - 2);
+        if (!isAlreadyScrubbedJsonValue(inner)) {
+          out += `${text.slice(cursor, p)}\\"${REDACTED_SECRET}\\"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
+      }
+    } else if (text[p] === "[") {
+      const arr = scrubJsonStringArray(text, p, escaped);
+      if (arr) {
+        out += text.slice(cursor, p) + arr.replacement;
+        cursor = arr.end;
+        i = arr.end;
+        continue;
+      }
+    }
+    i = p;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
 function scrubSecretsPreservingUnicodeLineBreaks(text: string): string {
-  if (!text.includes("\u2028") && !text.includes("\u2029")) {
-    return scrubSecrets(text);
+  const preScrubbed = scrubJsonSensitiveHeaders(text);
+  if (!preScrubbed.includes("\u2028") && !preScrubbed.includes("\u2029")) {
+    return scrubSecrets(preScrubbed);
   }
   const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
   const lsMarker = `\n\u0001LS_${nonceHex}\u0002\n`;
   const psMarker = `\n\u0001PS_${nonceHex}\u0002\n`;
-  const encoded = text.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker);
+  const encoded = preScrubbed.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker);
   return scrubSecrets(encoded).replaceAll(lsMarker, "\u2028").replaceAll(psMarker, "\u2029");
 }
 
