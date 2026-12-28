@@ -424,27 +424,24 @@ private struct MainContentView: View {
                     } label: {
                         Image(systemName: "sidebar.left")
                             .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
-                            .background(theme.bgSurface.opacity(0.9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 12)
-                    .padding(.top, 10)
+                    .buttonStyle(QuietIconButtonStyle(size: 28, cornerRadius: AppRadius.sm))
+                    .padding(.leading, AppSpacing.md)
+                    .padding(.top, 9)
                     .help("Show Sidebar")
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: AppRadius.xl, style: .continuous)
                     .strokeBorder(theme.canvasBorder, lineWidth: 0.9)
             )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.06), radius: 14, y: 4)
-            .padding(.top, 8)
-            .padding(.trailing, 8)
-            .padding(.bottom, 8)
-            .padding(.leading, showSidebar ? 0 : 8)
+            .shadow(color: theme.canvasShadow, radius: 14, y: 4)
+            .padding(.top, AppSpacing.sm)
+            .padding(.trailing, AppSpacing.sm)
+            .padding(.bottom, AppSpacing.sm)
+            .padding(.leading, showSidebar ? 0 : AppSpacing.sm)
         }
         .background(theme.bgShell)
         .borderlessOverlayScrollbars()

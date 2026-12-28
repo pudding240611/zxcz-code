@@ -20,6 +20,7 @@ private enum SessionSurface: String, CaseIterable, Identifiable {
 
 struct RemoteWorkbenchView: View {
     @Environment(ClientStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var compactSession: WorkbenchSession
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
@@ -32,12 +33,19 @@ struct RemoteWorkbenchView: View {
     @State private var primaryFileID: DiffFileID?
     @State private var secondaryFileID: DiffFileID?
 
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
+
     var body: some View {
         VStack(spacing: 0) {
             if let message = store.errorBanner {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
-                    Text(message).font(.callout).lineLimit(2)
+                HStack(spacing: AppSpacing.sm) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.statusWarning)
+                    Text(message)
+                        .font(AppTypography.callout)
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(2)
                     Spacer()
                     Button("Reconnect") { store.reconnectNow() }
                         .controlSize(.small)
@@ -46,14 +54,17 @@ struct RemoteWorkbenchView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.xs))
                     .help("Dismiss error")
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(.orange.opacity(0.1))
+                .padding(.horizontal, AppSpacing.lg)
+                .padding(.vertical, AppSpacing.sm)
+                .background(theme.statusWarning.opacity(0.10))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(theme.statusWarning.opacity(0.22)).frame(height: 0.75)
+                }
             }
 
             GeometryReader { geometry in
@@ -187,35 +198,46 @@ private struct WorkspaceSessionPane: View {
         VStack(spacing: 0) {
             if thread != nil || threadId != nil {
                 header
-                Divider().opacity(0.6)
+                Rectangle()
+                    .fill(theme.hairlineBorder)
+                    .frame(height: 0.75)
             }
             let paneError = isPrimary ? store.primaryError : store.secondaryError
             if let error = paneError {
-                HStack(spacing: 8) {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                HStack(spacing: AppSpacing.sm) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.statusWarning)
+                    Text(error)
+                        .font(AppTypography.caption)
+                        .foregroundStyle(theme.textPrimary.opacity(0.92))
+                        .lineLimit(2)
                     Spacer()
                     Button {
                         if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
                     .help("Dismiss error")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.orange.opacity(0.08))
+                .padding(.horizontal, AppSpacing.lg)
+                .padding(.vertical, 7)
+                .background(theme.statusWarning.opacity(0.08))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(theme.statusWarning.opacity(0.18)).frame(height: 0.75)
+                }
             }
             if let thread, let visit = draft.visit {
                 sessionBody(thread, visit: visit)
             } else if threadId != nil {
                 if case .live = store.connectionState {
                     ProgressView("Loading conversation…")
+                        .controlSize(.small)
+                        .foregroundStyle(theme.textSecondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView("Conversation Unavailable", systemImage: "wifi.slash",
@@ -223,19 +245,53 @@ private struct WorkspaceSessionPane: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
-                ContentUnavailableView {
-                    Label("Select a Conversation", systemImage: "bubble.left.and.bubble.right")
-                } description: {
-                    Text("Choose a thread from the sidebar or start a new one.")
-                } actions: {
-                    Button {
-                        store.showNewThreadSheet = true
-                    } label: {
-                        Label("New Thread", systemImage: "square.and.pencil")
+                VStack(spacing: AppSpacing.md) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                            .fill(theme.surface)
+                            .frame(width: 48, height: 48)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                                    .strokeBorder(theme.subtleBorder, lineWidth: 0.75)
+                            )
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                    .disabled(store.activeProfile == nil)
+
+                    VStack(spacing: AppSpacing.xs) {
+                        Text("Select a Conversation")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Choose a thread from the sidebar or start a new one.")
+                            .font(AppTypography.callout)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+
+                    HStack(spacing: AppSpacing.sm) {
+                        Button {
+                            store.showNewThreadSheet = true
+                        } label: {
+                            Label("New Thread", systemImage: "square.and.pencil")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(store.activeProfile == nil)
+
+                        Button {
+                            store.showCommandPalette = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("Command Palette")
+                                Text("⌘K")
+                                    .font(AppTypography.monoCaption)
+                                    .foregroundStyle(theme.textTertiary)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                    }
+                    .padding(.top, AppSpacing.xs)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -374,19 +430,18 @@ private struct WorkspaceSessionPane: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: AppSpacing.sm) {
             if showSidebarToggle, let onExpandSidebar {
                 Button(action: onExpandSidebar) {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
                 .help("Show Sidebar")
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 let parentId = thread?.parentThreadId ?? threadId.flatMap { store.threadsById[$0]?.parentThreadId }
                 let parentRel = thread?.relationshipToParent ?? threadId.flatMap { store.threadsById[$0]?.relationshipToParent }
 
@@ -401,50 +456,56 @@ private struct WorkspaceSessionPane: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                             Text(parentTitle.map { "Main: \($0)" } ?? "Back to Main")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(AppTypography.captionMedium)
                                 .lineLimit(1)
-                                .frame(maxWidth: 150, alignment: .leading)
+                                .frame(maxWidth: 148, alignment: .leading)
                         }
                         .foregroundStyle(theme.accent)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
-                        .background(theme.accent.opacity(0.12), in: Capsule())
+                        .background(theme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.accentBorder, lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
                     .help("Return to parent thread on the left and keep this subagent open on the right")
                 }
 
-                Circle()
-                    .trim(from: 0, to: thread?.activeRunId != nil ? 0.72 : 1.0)
-                    .stroke(
-                        thread?.activeRunId != nil ? theme.doneGreen : theme.accent.opacity(0.75),
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round)
-                    )
-                    .frame(width: 11, height: 11)
+                // Static status dot (no continuous animation)
+                ZStack {
+                    if thread?.activeRunId != nil {
+                        Circle()
+                            .fill(theme.statusRunning.opacity(0.22))
+                            .frame(width: 12, height: 12)
+                    }
+                    Circle()
+                        .fill(thread?.activeRunId != nil ? theme.statusRunning : theme.textQuaternary)
+                        .frame(width: 6.5, height: 6.5)
+                }
 
                 if let title = thread?.title, !title.isEmpty {
                     let isSummarizing = threadId.flatMap { store.threadsById[$0]?.isRegeneratingTitle } == true
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Text(verbatim: title)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.95))
+                            .font(AppTypography.windowTitle)
+                            .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .accessibilityAddTraits(.isHeader)
                         if isSummarizing {
                             Label("Summarizing…", systemImage: "sparkles")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(AppTypography.micro)
                                 .foregroundStyle(theme.accent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(theme.accent.opacity(0.12), in: Capsule())
+                                .background(theme.accentSoft, in: Capsule())
                         }
                     }
                 } else {
                     Text("Conversation")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(AppTypography.windowTitle)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -453,7 +514,7 @@ private struct WorkspaceSessionPane: View {
                     if let parentId, !parentId.isEmpty {
                         let badgeLabel = (parentRel == "fork") ? "Fork" : "Subagent"
                         Text(badgeLabel)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(AppTypography.microSemibold)
                             .foregroundStyle(theme.folderBlue)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
@@ -464,8 +525,8 @@ private struct WorkspaceSessionPane: View {
                                 store.returnToParentThread(parentThreadId: parentId)
                             } label: {
                                 Label("Main", systemImage: "arrow.left")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                    .font(AppTypography.micro)
+                                    .foregroundStyle(theme.textSecondary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(theme.bgSubtle, in: Capsule())
@@ -475,8 +536,8 @@ private struct WorkspaceSessionPane: View {
                         }
                     } else {
                         Text(lane.label)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.tertiary)
+                            .font(AppTypography.micro)
+                            .foregroundStyle(theme.textTertiary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(theme.bgSubtle, in: Capsule())
@@ -490,7 +551,7 @@ private struct WorkspaceSessionPane: View {
                 )
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: AppSpacing.sm)
 
             if thread != nil, let checkoutCwd = store.workspaceRoot(for: threadId) {
                 let row = threadId.flatMap { store.threadsById[$0] }
@@ -503,91 +564,7 @@ private struct WorkspaceSessionPane: View {
                 )
             }
 
-            if thread != nil {
-                Menu {
-                    Button {
-                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
-                        ThreadShareExporter.saveMarkdownWithPanel(
-                            title: thread?.title,
-                            branch: store.threadBranch(for: threadId),
-                            rows: rows
-                        )
-                    } label: {
-                        Label("Export as Markdown…", systemImage: "square.and.arrow.down")
-                    }
-
-                    Button {
-                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
-                        let md = ThreadShareExporter.buildMarkdown(
-                            title: thread?.title,
-                            branch: store.threadBranch(for: threadId),
-                            rows: rows
-                        )
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(md, forType: .string)
-                    } label: {
-                        Label("Copy as Markdown", systemImage: "doc.on.doc")
-                    }
-
-                    Divider()
-
-                    Button {
-                        let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
-                        ThreadShareExporter.shareMarkdown(
-                            title: thread?.title,
-                            branch: store.threadBranch(for: threadId),
-                            rows: rows
-                        )
-                    } label: {
-                        Label("Share…", systemImage: "square.and.arrow.up")
-                    }
-
-                    if let tid = threadId {
-                        let row = store.threadsById[tid]
-                        Divider()
-                        Button {
-                            Task {
-                                do {
-                                    try await store.regenerateThreadTitle(tid)
-                                } catch {
-                                    store.errorBanner = error.localizedDescription
-                                }
-                            }
-                        } label: {
-                            Label(
-                                row?.isRegeneratingTitle == true ? "Summarizing Title…" : "Regenerate Title",
-                                systemImage: "sparkles"
-                            )
-                        }
-                        .disabled(row?.isRegeneratingTitle == true || (row?.visibleItemCount ?? 0) == 0)
-                    }
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
-                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Export or Share Thread as Markdown")
-
-                Button {
-                    showThreadFamilySheet = true
-                } label: {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 24)
-                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
-                }
-                .buttonStyle(.plain)
-                .help("Subagents & Thread Family")
-            }
-
-            // Custom sleek pill segmented switcher (Chat | Changes | Files)
+            // Sleek segmented surface switcher (Chat | Changes | Files)
             HStack(spacing: 2) {
                 ForEach(SessionSurface.allCases) { item in
                     let active = surface == item
@@ -596,85 +573,171 @@ private struct WorkspaceSessionPane: View {
                     } label: {
                         Text(item == .conversation ? "Chat" : item.label)
                             .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .foregroundStyle(active ? theme.textPrimary : theme.textSecondary)
                             .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(active ? theme.bgSubtle : Color.clear)
+                                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                    .fill(active ? theme.elevated : Color.clear)
+                                    .shadow(
+                                        color: active ? theme.activeTabShadow : .clear,
+                                        radius: 2,
+                                        y: 1
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                    .strokeBorder(active ? theme.hairlineBorder : Color.clear, lineWidth: 0.75)
                             )
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2.5)
-            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                    .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+            )
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(2)
             .disabled(thread == nil)
 
-            if thread != nil, store.workspaceRoot(for: threadId) != nil {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showTerminalDrawer.toggle()
+            // Quiet borderless-until-hover toolbar utility actions
+            if thread != nil {
+                HStack(spacing: AppSpacing.xxs) {
+                    if store.workspaceRoot(for: threadId) != nil {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showTerminalDrawer.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(showTerminalDrawer ? theme.accent : theme.textSecondary)
+                        }
+                        .buttonStyle(QuietIconButtonStyle(isActive: showTerminalDrawer, size: 26, cornerRadius: AppRadius.sm))
+                        .help("Toggle Remote Terminal (⌘J)")
                     }
-                } label: {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(showTerminalDrawer ? theme.accent : Color.secondary)
-                        .frame(width: 26, height: 24)
-                        .background(showTerminalDrawer ? theme.accent.opacity(0.14) : theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(showTerminalDrawer ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Remote Terminal (⌘J)")
-            }
 
-            if !isPrimary {
-                let generation = store.connectionGeneration
-                let expectedThreadId = threadId
-                if let expectedThreadId, let title = thread?.title {
                     Button {
-                        openWindow(
-                            id: "thread-window",
-                            value: ThreadWindowRef(
-                                threadId: expectedThreadId,
-                                title: title,
-                                environmentId: store.activeProfile?.environmentId
-                            )
-                        )
+                        showThreadFamilySheet = true
                     } label: {
-                        Image(systemName: "macwindow.badge.plus")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                        Image(systemName: "person.2")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
-                    .help("Pop Out into Separate Window")
-                }
+                    .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
+                    .help("Subagents & Thread Family")
 
-                Button {
-                    guard store.connectionGeneration == generation,
-                          store.secondaryThreadId == expectedThreadId else { return }
-                    store.selectSecondaryThread(nil)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                    Menu {
+                        Button {
+                            let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                            ThreadShareExporter.saveMarkdownWithPanel(
+                                title: thread?.title,
+                                branch: store.threadBranch(for: threadId),
+                                rows: rows
+                            )
+                        } label: {
+                            Label("Export as Markdown…", systemImage: "square.and.arrow.down")
+                        }
+
+                        Button {
+                            let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                            let md = ThreadShareExporter.buildMarkdown(
+                                title: thread?.title,
+                                branch: store.threadBranch(for: threadId),
+                                rows: rows
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(md, forType: .string)
+                        } label: {
+                            Label("Copy as Markdown", systemImage: "doc.on.doc")
+                        }
+
+                        Divider()
+
+                        Button {
+                            let rows = (isPrimary ? store.activeThreadRows : store.secondaryThreadRows).rows.map(\.row)
+                            ThreadShareExporter.shareMarkdown(
+                                title: thread?.title,
+                                branch: store.threadBranch(for: threadId),
+                                rows: rows
+                            )
+                        } label: {
+                            Label("Share…", systemImage: "square.and.arrow.up")
+                        }
+
+                        if let tid = threadId {
+                            let row = store.threadsById[tid]
+                            Divider()
+                            Button {
+                                Task {
+                                    do {
+                                        try await store.regenerateThreadTitle(tid)
+                                    } catch {
+                                        store.errorBanner = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    row?.isRegeneratingTitle == true ? "Summarizing Title…" : "Regenerate Title",
+                                    systemImage: "sparkles"
+                                )
+                            }
+                            .disabled(row?.isRegeneratingTitle == true || (row?.visibleItemCount ?? 0) == 0)
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Export or Share Thread as Markdown")
+
+                    if !isPrimary {
+                        let generation = store.connectionGeneration
+                        let expectedThreadId = threadId
+                        if let expectedThreadId, let title = thread?.title {
+                            Button {
+                                openWindow(
+                                    id: "thread-window",
+                                    value: ThreadWindowRef(
+                                        threadId: expectedThreadId,
+                                        title: title,
+                                        environmentId: store.activeProfile?.environmentId
+                                    )
+                                )
+                            } label: {
+                                Image(systemName: "macwindow.badge.plus")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(theme.textSecondary)
+                            }
+                            .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
+                            .help("Pop Out into Separate Window")
+                        }
+
+                        Button {
+                            guard store.connectionGeneration == generation,
+                                  store.secondaryThreadId == expectedThreadId else { return }
+                            store.selectSecondaryThread(nil)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
+                        .help("Close Right Pane")
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Close Right Pane")
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
+        .padding(.horizontal, AppSpacing.lg)
+        .frame(height: 44)
         .background(theme.bgHeader)
     }
 
@@ -2362,23 +2425,23 @@ private struct TelemetryHudPillView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "cpu")
                         .font(.system(size: 9.5))
-                        .foregroundStyle(tel.cpuPercent >= 80 ? Color.red : Color.secondary)
+                        .foregroundStyle(tel.cpuPercent >= 80 ? theme.statusDanger : theme.textTertiary)
                     Text(String(format: "%.0f%%", tel.cpuPercent))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textSecondary)
                     if tel.rssBytes > 0 {
                         let mb = Double(tel.rssBytes) / 1_048_576.0
                         Text(mb >= 1024 ? String(format: "· %.1fG", mb / 1024.0) : String(format: "· %.0fM", mb))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(AppTypography.monoCaption)
+                            .foregroundStyle(theme.textTertiary)
                     }
                 }
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(theme.bgSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.6))
+                .padding(.vertical, 2.5)
+                .background(theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .layoutPriority(1)

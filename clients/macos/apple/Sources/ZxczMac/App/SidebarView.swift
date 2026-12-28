@@ -93,12 +93,17 @@ struct SidebarView: View {
         let generation = store.connectionGeneration
         VStack(spacing: 0) {
             // 1. Traffic-light aligned top utility icon strip
-            HStack(spacing: 10) {
-                Spacer().frame(width: 66)
+            HStack(spacing: AppSpacing.xs) {
+                Spacer().frame(width: 68)
                 if let onToggleSidebar {
                     sidebarIconButton("sidebar.left", help: "Hide Sidebar", action: onToggleSidebar)
                 }
-                sidebarIconButton("magnifyingglass", help: "Filter Threads / Quick Switcher (⌘P)") {
+                Spacer(minLength: 0)
+                sidebarIconButton(
+                    "magnifyingglass",
+                    isActive: showInlineFilter,
+                    help: "Filter Threads / Quick Switcher (⌘P)"
+                ) {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         showInlineFilter.toggle()
                         if !showInlineFilter { store.searchQuery = "" }
@@ -110,137 +115,147 @@ struct SidebarView: View {
                 sidebarIconButton("sparkles.rectangle.stack", help: "Multi-Model Broadcast (⌥⌘M)") {
                     store.showMultiModelSheet = true
                 }
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.top, 11)
+            .padding(.bottom, AppSpacing.sm)
 
-            // 2. Primary clean navigation rail
-            VStack(spacing: 2) {
-                navRow(
-                    title: "New thread",
-                    icon: "square.and.pencil",
-                    isActive: false,
-                    trailingText: "⌘N"
-                ) {
+            // 2. Primary action + clean navigation rail
+            VStack(spacing: AppSpacing.sm) {
+                NewThreadSidebarButton(theme: theme) {
                     store.quickCreateThread()
                 }
 
-                navRow(
-                    title: "Overview",
-                    icon: "square.grid.2x2",
-                    isActive: store.showGridMonitor,
-                    badgeCount: attentionCount
-                ) {
-                    store.showGridMonitor.toggle()
-                }
+                VStack(spacing: AppSpacing.xxs) {
+                    navRow(
+                        title: "Overview",
+                        icon: "square.grid.2x2",
+                        isActive: store.showGridMonitor,
+                        badgeCount: attentionCount
+                    ) {
+                        store.showGridMonitor.toggle()
+                    }
 
-                navRow(
-                    title: "Pull Requests",
-                    icon: "arrow.triangle.pull",
-                    isActive: !store.showGridMonitor && store.mainDestination == .pullRequests
-                ) {
-                    store.showGridMonitor = false
-                    store.mainDestination = .pullRequests
-                }
+                    navRow(
+                        title: "Pull Requests",
+                        icon: "arrow.triangle.pull",
+                        isActive: !store.showGridMonitor && store.mainDestination == .pullRequests
+                    ) {
+                        store.showGridMonitor = false
+                        store.mainDestination = .pullRequests
+                    }
 
-                navRow(
-                    title: "Issues",
-                    icon: "exclamationmark.circle",
-                    isActive: !store.showGridMonitor && store.mainDestination == .issues
-                ) {
-                    store.showGridMonitor = false
-                    store.mainDestination = .issues
-                }
+                    navRow(
+                        title: "Issues",
+                        icon: "exclamationmark.circle",
+                        isActive: !store.showGridMonitor && store.mainDestination == .issues
+                    ) {
+                        store.showGridMonitor = false
+                        store.mainDestination = .issues
+                    }
 
-                navRow(
-                    title: "Workflows",
-                    icon: "flowchart",
-                    isActive: !store.showGridMonitor && store.mainDestination == .workflows
-                ) {
-                    store.showGridMonitor = false
-                    store.mainDestination = .workflows
-                }
+                    navRow(
+                        title: "Workflows",
+                        icon: "flowchart",
+                        isActive: !store.showGridMonitor && store.mainDestination == .workflows
+                    ) {
+                        store.showGridMonitor = false
+                        store.mainDestination = .workflows
+                    }
 
-                navRow(
-                    title: "Routines",
-                    icon: "clock",
-                    isActive: !store.showGridMonitor && store.mainDestination == .scheduledTasks
-                ) {
-                    store.showGridMonitor = false
-                    store.mainDestination = .scheduledTasks
-                }
+                    navRow(
+                        title: "Routines",
+                        icon: "clock",
+                        isActive: !store.showGridMonitor && store.mainDestination == .scheduledTasks
+                    ) {
+                        store.showGridMonitor = false
+                        store.mainDestination = .scheduledTasks
+                    }
 
-                navRow(
-                    title: "Usage",
-                    icon: "chart.pie",
-                    isActive: !store.showGridMonitor && store.mainDestination == .usage,
-                    trailingText: compactQuotaHint
-                ) {
-                    store.showGridMonitor = false
-                    store.mainDestination = .usage
+                    navRow(
+                        title: "Usage",
+                        icon: "chart.pie",
+                        isActive: !store.showGridMonitor && store.mainDestination == .usage,
+                        trailingText: compactQuotaHint
+                    ) {
+                        store.showGridMonitor = false
+                        store.mainDestination = .usage
+                    }
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 10)
+            .padding(.bottom, AppSpacing.sm)
 
             if showInlineFilter {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.textTertiary)
                     TextField("Filter threads…", text: Binding(
                         get: { store.connectionGeneration == generation ? store.searchQuery : "" },
                         set: { if store.connectionGeneration == generation { store.searchQuery = $0 } }
                     ))
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(AppTypography.callout)
                     if !store.searchQuery.isEmpty {
                         Button {
                             store.searchQuery = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(theme.textTertiary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                        .strokeBorder(theme.subtleBorder, lineWidth: 0.75)
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, AppSpacing.sm)
             }
+
+            Rectangle()
+                .fill(theme.hairlineBorder)
+                .frame(height: 0.75)
+                .padding(.horizontal, AppSpacing.md)
+                .padding(.bottom, AppSpacing.sm)
 
             // 3. Pinned + Projects Scroll Area
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     if !pinnedThreads.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: AppSpacing.xxs) {
                             Text("Pinned")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 10)
-                                .padding(.bottom, 2)
+                                .font(AppTypography.sectionLabel)
+                                .foregroundStyle(theme.textTertiary)
+                                .padding(.horizontal, AppSpacing.sm)
+                                .padding(.bottom, AppSpacing.xxs)
                             ForEach(pinnedThreads, id: \.id) { thread in
                                 threadRowButton(thread, generation: generation, indented: false)
                             }
                         }
                     }
 
-                    LazyVStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: AppSpacing.xs) {
                         projectsHeaderRow
 
                         ForEach(visibleProjectSections) { section in
                             let project = section.project
                             let isCollapsed = collapsedProjectIds.contains(project.id)
                             let isScratch = project.title.lowercased() == "no project" || project.workspaceRoot.isEmpty
-                            LazyVStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Button {
+                            LazyVStack(alignment: .leading, spacing: AppSpacing.xxs) {
+                                ProjectSectionHeaderRow(
+                                    title: isScratch ? "Scratch" : project.title,
+                                    threadCount: section.threads.count,
+                                    isScratch: isScratch,
+                                    isCollapsed: isCollapsed,
+                                    theme: theme,
+                                    onToggleCollapse: {
                                         withAnimation(.easeInOut(duration: 0.14)) {
                                             if isCollapsed {
                                                 collapsedProjectIds.remove(project.id)
@@ -248,44 +263,11 @@ struct SidebarView: View {
                                                 collapsedProjectIds.insert(project.id)
                                             }
                                         }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                                                .font(.system(size: 8.5, weight: .semibold))
-                                                .foregroundStyle(.quaternary)
-                                                .frame(width: 9)
-                                            Image(systemName: isScratch ? "tray" : (isCollapsed ? "folder.fill" : "folder.fill"))
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(isScratch ? Color.secondary : theme.folderBlue)
-                                            Text(isScratch ? "Scratch" : project.title)
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(.primary.opacity(0.92))
-                                                .lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            if !section.threads.isEmpty {
-                                                Text("\(section.threads.count)")
-                                                    .font(.system(size: 10).monospacedDigit())
-                                                    .foregroundStyle(.quaternary)
-                                            }
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
+                                    },
+                                    onQuickNewThread: {
                                         store.quickCreateThread(projectId: project.id)
-                                    } label: {
-                                        Image(systemName: "plus")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(.tertiary)
-                                            .frame(width: 20, height: 20)
-                                            .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("New thread in \(project.title) (instant)")
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
+                                )
                                 .contextMenu {
                                     Button("New Thread (Instant)") {
                                         store.quickCreateThread(projectId: project.id)
@@ -365,52 +347,36 @@ struct SidebarView: View {
             }
 
             // 4. Bottom Docked Profile / Server Utility Bar
-            HStack(spacing: 8) {
-                Button {
+            Rectangle()
+                .fill(theme.hairlineBorder)
+                .frame(height: 0.75)
+
+            HStack(spacing: AppSpacing.xs) {
+                EnvironmentProfileButton(
+                    label: store.activeProfile?.label ?? "No Environment",
+                    initials: serverInitials,
+                    connectionState: store.connectionState,
+                    connectionLabel: connectionLabel,
+                    environmentKind: environmentKind,
+                    theme: theme
+                ) {
                     showEnvironmentPopover.toggle()
-                } label: {
-                    HStack(spacing: 8) {
-                        ZStack {
-                            Circle()
-                                .fill(theme.bgSubtle)
-                                .frame(width: 24, height: 24)
-                            Text(serverInitials)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: store.activeProfile?.label ?? "No Environment")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary.opacity(0.9))
-                                .lineLimit(1)
-                            HStack(spacing: 4) {
-                                ConnectionDotView(state: store.connectionState)
-                                Text(connectionLabel)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .help("Environment Status & Reconnect")
                 .popover(isPresented: $showEnvironmentPopover, arrowEdge: .top) {
                     environmentPopover
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 Button {
                     if store.connectionGeneration == generation { store.openThreadArchive() }
                 } label: {
                     Image(systemName: "archivebox")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
                 .disabled(store.activeProfile == nil)
                 .help("Archived Threads")
                 .sheet(item: Binding(
@@ -425,31 +391,29 @@ struct SidebarView: View {
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "tray")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(attentionCount > 0 ? Color.orange : Color.secondary)
-                            .frame(width: 24, height: 24)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(attentionCount > 0 ? theme.statusWarning : theme.textSecondary)
                         if attentionCount > 0 {
                             Circle()
-                                .fill(Color.orange)
-                                .frame(width: 6, height: 6)
-                                .offset(x: -1, y: 2)
+                                .fill(theme.statusWarning)
+                                .frame(width: 5.5, height: 5.5)
+                                .offset(x: 2, y: -2)
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(isActive: attentionCount > 0, size: 26, cornerRadius: AppRadius.sm))
                 .help("Approvals Inbox (⌘⇧A)")
 
                 SettingsLink {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
                 .help("Settings (⌘,)")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
         .background(theme.bgSidebar)
         .tint(theme.accent)
@@ -526,11 +490,11 @@ struct SidebarView: View {
     private var projectsHeaderRow: some View {
         let settledCount = store.settledActiveThreadCount
         let settledLabel = settledCount > 0 ? "Settled \(settledCount)" : "Settled"
-        let settledForeground: Color = store.showSettledThreads ? theme.accent : Color.secondary
-        return HStack(spacing: 8) {
+        let settledForeground: Color = store.showSettledThreads ? theme.accent : theme.textTertiary
+        return HStack(spacing: 6) {
             Text("Projects")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
+                .font(AppTypography.sectionLabel)
+                .foregroundStyle(theme.textTertiary)
             Spacer()
             if settledCount > 0 || store.showSettledThreads {
                 Button {
@@ -540,15 +504,15 @@ struct SidebarView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: store.showSettledThreads ? "checkmark.circle.fill" : "checkmark.circle")
-                            .font(.system(size: 10))
+                            .font(.system(size: 9.5))
                         Text(settledLabel)
-                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .font(AppTypography.micro.monospacedDigit())
                     }
                     .foregroundStyle(settledForeground)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
-                        store.showSettledThreads ? theme.accent.opacity(0.14) : Color.clear,
+                        store.showSettledThreads ? theme.accentSoft : Color.clear,
                         in: Capsule()
                     )
                 }
@@ -559,26 +523,29 @@ struct SidebarView: View {
                 store.showNewProjectSheet = true
             } label: {
                 Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(QuietIconButtonStyle(size: 22, cornerRadius: AppRadius.sm))
             .disabled(store.activeProfile == nil)
             .help("Add Project")
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 2)
+        .padding(.horizontal, AppSpacing.sm)
+        .padding(.bottom, AppSpacing.xxs)
     }
 
-    private func sidebarIconButton(_ systemImage: String, help: String, action: @escaping () -> Void) -> some View {
+    private func sidebarIconButton(
+        _ systemImage: String,
+        isActive: Bool = false,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isActive ? theme.accent : theme.textSecondary)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QuietIconButtonStyle(isActive: isActive, size: 24, cornerRadius: AppRadius.sm))
         .help(help)
     }
 
@@ -593,33 +560,29 @@ struct SidebarView: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .font(.system(size: 13))
-                    .foregroundStyle(isActive ? Color.primary : Color.secondary)
-                    .frame(width: 17)
-                Text(title)
                     .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.80))
+                    .foregroundStyle(isActive ? theme.textPrimary : theme.textSecondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(isActive ? AppTypography.rowTitleActive : AppTypography.rowTitle)
+                    .foregroundStyle(isActive ? theme.textPrimary : theme.textSecondary)
                 Spacer(minLength: 4)
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
-                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(AppTheme.foxAccent, in: Capsule())
+                        .background(theme.statusWarning, in: Capsule())
                 } else if let trailingText, !trailingText.isEmpty {
                     Text(trailingText)
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .font(AppTypography.micro.monospacedDigit())
+                        .foregroundStyle(theme.textTertiary)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6.5)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isActive ? theme.bgSubtle : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .interactiveRowBackground(isSelected: isActive, cornerRadius: AppRadius.md)
         }
         .buttonStyle(.plain)
     }
@@ -636,17 +599,12 @@ struct SidebarView: View {
                 isSelected: isSelected,
                 isInSecondSession: store.secondaryThreadId == thread.id,
                 activeModelLabel: isSelected ? store.liveTelemetry.activeDisplayModelLabel : nil,
-                accent: theme.accent,
-                doneGreen: theme.doneGreen
+                theme: theme
             )
-            .padding(.leading, indented ? 20 : 10)
+            .padding(.leading, indented ? 18 : 9)
             .padding(.trailing, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? theme.bgSubtle : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .padding(.vertical, 5.5)
+            .interactiveRowBackground(isSelected: isSelected, cornerRadius: AppRadius.md)
         }
         .buttonStyle(.plain)
         .onDrag {
@@ -765,25 +723,35 @@ struct SidebarView: View {
         }
     }
 
+    private var environmentKind: SidebarEnvironmentKind {
+        SidebarEnvironmentKind.classify(urlString: store.activeProfile?.url)
+    }
+
     private var environmentPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
+            HStack(spacing: AppSpacing.sm) {
                 ConnectionDotView(state: store.connectionState)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(store.activeProfile?.label ?? "Not Connected")
-                        .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(store.activeProfile?.label ?? "Not Connected")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                        if store.activeProfile != nil {
+                            EnvironmentKindBadge(kind: environmentKind, theme: theme)
+                        }
+                    }
                     if let url = store.activeProfile?.url {
                         Text(url)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(AppTypography.monoCaption)
+                            .foregroundStyle(theme.textTertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 }
                 Spacer(minLength: 6)
                 Text(connectionLabel)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(AppTypography.micro)
+                    .foregroundStyle(theme.textSecondary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(theme.bgSubtle, in: Capsule())
@@ -791,13 +759,20 @@ struct SidebarView: View {
 
             if let detail = connectionDiagnosticDetail {
                 Text(detail)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.orange)
+                    .font(AppTypography.monoCaption)
+                    .foregroundStyle(theme.statusWarning)
                     .lineLimit(4)
                     .textSelection(.enabled)
-                    .padding(8)
+                    .padding(AppSpacing.sm)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(
+                        theme.statusWarning.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                            .strokeBorder(theme.statusWarning.opacity(0.24), lineWidth: 0.75)
+                    )
             }
 
             HStack(spacing: 8) {
@@ -930,13 +905,207 @@ struct SidebarView: View {
     }
 }
 
+private enum SidebarEnvironmentKind {
+    case local
+    case remote
+    case none
+
+    static func classify(urlString: String?) -> SidebarEnvironmentKind {
+        guard let urlString, !urlString.isEmpty else { return .none }
+        let host = URL(string: urlString)?.host?.lowercased() ?? urlString.lowercased()
+        if host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "0.0.0.0"
+            || host.hasSuffix(".local")
+        {
+            return .local
+        }
+        return .remote
+    }
+}
+
+private struct EnvironmentKindBadge: View {
+    let kind: SidebarEnvironmentKind
+    let theme: AppTheme
+
+    var body: some View {
+        switch kind {
+        case .local:
+            Text("Local")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(theme.statusSuccess)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(theme.statusSuccess.opacity(0.14), in: Capsule())
+        case .remote:
+            Text("Remote")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(theme.statusInfo)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(theme.statusInfo.opacity(0.14), in: Capsule())
+        case .none:
+            EmptyView()
+        }
+    }
+}
+
+private struct NewThreadSidebarButton: View {
+    let theme: AppTheme
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
+                Text("New thread")
+                    .font(AppTypography.rowTitleActive)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: 4)
+                Text("⌘N")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                    .fill(isHovered ? theme.selected : theme.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                    .strokeBorder(isHovered ? theme.strongBorder : theme.subtleBorder, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ProjectSectionHeaderRow: View {
+    let title: String
+    let threadCount: Int
+    let isScratch: Bool
+    let isCollapsed: Bool
+    let theme: AppTheme
+    let onToggleCollapse: () -> Void
+    let onQuickNewThread: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Button(action: onToggleCollapse) {
+                HStack(spacing: 5.5) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(theme.textQuaternary)
+                        .frame(width: 9)
+                    Image(systemName: isScratch ? "tray" : (isCollapsed ? "folder" : "folder.fill"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(isScratch ? theme.textTertiary : theme.folderBlue.opacity(0.88))
+                    Text(title)
+                        .font(AppTypography.rowTitleActive)
+                        .foregroundStyle(theme.textPrimary.opacity(0.92))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if threadCount > 0 {
+                        Text("\(threadCount)")
+                            .font(AppTypography.micro.monospacedDigit())
+                            .foregroundStyle(theme.textQuaternary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onQuickNewThread) {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isHovered ? theme.textPrimary : theme.textTertiary)
+            }
+            .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+            .opacity(isHovered ? 1.0 : 0.45)
+            .help("New thread in \(title) (instant)")
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                .fill(isHovered ? theme.hover : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct EnvironmentProfileButton: View {
+    let label: String
+    let initials: String
+    let connectionState: FfiConnectionState
+    let connectionLabel: String
+    let environmentKind: SidebarEnvironmentKind
+    let theme: AppTheme
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                        .fill(theme.bgSubtle)
+                        .frame(width: 24, height: 24)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                    Text(initials)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: label)
+                            .font(AppTypography.calloutMedium)
+                            .foregroundStyle(theme.textPrimary.opacity(0.92))
+                            .lineLimit(1)
+                        EnvironmentKindBadge(kind: environmentKind, theme: theme)
+                    }
+                    HStack(spacing: 4) {
+                        ConnectionDotView(state: connectionState)
+                        Text(connectionLabel)
+                            .font(AppTypography.micro)
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                    .fill(isHovered ? theme.hover : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
 private struct ThreadSidebarRowView: View {
     let thread: FfiThreadRow
     let isSelected: Bool
     let isInSecondSession: Bool
     let activeModelLabel: String?
-    let accent: Color
-    let doneGreen: Color
+    let theme: AppTheme
 
     private var relativeTime: String? {
         guard let raw = thread.updatedAt, !raw.isEmpty else { return nil }
@@ -956,22 +1125,28 @@ private struct ThreadSidebarRowView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 7.5) {
             leadingBadge
                 .frame(width: 14, height: 14)
-                .padding(.top, 2)
+                .padding(.top, 1.5)
 
             VStack(alignment: .leading, spacing: 2.5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(thread.title)
-                        .font(.system(size: 12.5, weight: (isSelected || thread.isUnread || thread.isLiveRun) ? .medium : .regular))
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(thread.isUnread || thread.isLiveRun ? 0.94 : 0.76))
+                        .font((isSelected || thread.isUnread || thread.isLiveRun) ? AppTypography.rowTitleActive : AppTypography.rowTitle)
+                        .foregroundStyle(
+                            isSelected
+                                ? theme.textPrimary
+                                : (thread.isUnread || thread.isLiveRun
+                                    ? theme.textPrimary.opacity(0.94)
+                                    : theme.textSecondary)
+                        )
                         .lineLimit(1)
 
                     if thread.isRegeneratingTitle {
                         Image(systemName: "sparkles")
                             .font(.system(size: 9))
-                            .foregroundStyle(accent.opacity(0.85))
+                            .foregroundStyle(theme.accent.opacity(0.85))
                             .help("Summarizing title…")
                     }
 
@@ -980,13 +1155,13 @@ private struct ThreadSidebarRowView: View {
                     if isInSecondSession {
                         Image(systemName: "rectangle.split.2x1")
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(theme.textTertiary)
                     }
 
                     if let rel = relativeTime {
                         Text(rel)
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(thread.isLiveRun ? doneGreen : Color.secondary.opacity(0.65))
+                            .font(AppTypography.micro.monospacedDigit())
+                            .foregroundStyle(thread.isLiveRun ? theme.statusRunning : theme.textQuaternary)
                             .fixedSize()
                     }
                 }
@@ -995,23 +1170,23 @@ private struct ThreadSidebarRowView: View {
                     HStack(spacing: 5) {
                         if hasUnconfirmedRemoteStop {
                             Text("Stop unconfirmed")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(.orange)
+                                .font(AppTypography.microSemibold)
+                                .foregroundStyle(theme.statusDanger)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 0.5)
-                                .background(Color.orange.opacity(0.16), in: Capsule())
+                                .background(theme.statusDanger.opacity(0.14), in: Capsule())
                         } else if thread.pendingRequestId != nil {
                             let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
                             Text(isInput ? "Input" : "Approval")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(AppTheme.foxAccent)
+                                .font(AppTypography.microSemibold)
+                                .foregroundStyle(theme.statusWarning)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 0.5)
-                                .background(AppTheme.foxAccent.opacity(0.15), in: Capsule())
+                                .background(theme.statusWarning.opacity(0.15), in: Capsule())
                         } else if thread.isLiveRun {
                             Text("Running")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(doneGreen)
+                                .font(AppTypography.microSemibold)
+                                .foregroundStyle(theme.statusRunning)
                         }
 
                         if let branch = thread.branch, !branch.isEmpty {
@@ -1019,16 +1194,16 @@ private struct ThreadSidebarRowView: View {
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 8.5))
                                 Text(branch)
-                                    .font(.system(size: 10, design: .monospaced))
+                                    .font(AppTypography.monoCaption)
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(theme.textTertiary)
                         }
 
                         if let model = activeModelLabel, !model.isEmpty {
                             Text("· \(Self.shortModelName(model))")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.quaternary)
+                                .font(AppTypography.micro)
+                                .foregroundStyle(theme.textQuaternary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -1043,23 +1218,23 @@ private struct ThreadSidebarRowView: View {
         if hasUnconfirmedRemoteStop {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10))
-                .foregroundStyle(.orange)
+                .foregroundStyle(theme.statusDanger)
         } else if thread.isLiveRun {
-            LiveRunningPulseDot(color: doneGreen)
+            LiveRunningPulseDot(color: theme.statusRunning)
         } else if thread.pendingRequestId != nil {
-            LiveRunningPulseDot(color: AppTheme.foxAccent)
+            LiveRunningPulseDot(color: theme.statusWarning)
         } else if thread.snoozedUntil != nil {
             Image(systemName: "moon.zzz.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 9.5))
+                .foregroundStyle(theme.textTertiary)
         } else if thread.isUnread {
             Circle()
-                .fill(Color(hex: 0x38BDF8))
-                .frame(width: 6.5, height: 6.5)
+                .fill(theme.statusInfo)
+                .frame(width: 6, height: 6)
         } else {
-            Image(systemName: "bubble.left")
-                .font(.system(size: 9.5))
-                .foregroundStyle(isSelected ? accent.opacity(0.85) : Color.secondary.opacity(0.45))
+            Circle()
+                .fill(isSelected ? theme.accent.opacity(0.9) : theme.textQuaternary.opacity(0.65))
+                .frame(width: isSelected ? 5.5 : 4.5, height: isSelected ? 5.5 : 4.5)
         }
     }
 
@@ -1080,16 +1255,17 @@ private struct LiveRunningPulseDot: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(color.opacity(0.22))
-                .frame(width: 12, height: 12)
+                .fill(color.opacity(0.20))
+                .frame(width: 11, height: 11)
             Circle()
                 .fill(color)
-                .frame(width: 6.5, height: 6.5)
+                .frame(width: 6, height: 6)
         }
     }
 }
 
 struct ConnectionDotView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let state: FfiConnectionState
 
     var body: some View {
@@ -1099,11 +1275,12 @@ struct ConnectionDotView: View {
     }
 
     private var color: Color {
+        let theme = AppTheme(scheme: colorScheme)
         switch state {
-        case .live: return Color(hex: 0x34D399)
-        case .connecting, .handshaking, .reconnecting: return .orange
-        case .cfAccessBlocked, .authRequired: return .red
-        case .disconnected: return .gray
+        case .live: return theme.statusSuccess
+        case .connecting, .handshaking, .reconnecting: return theme.statusWarning
+        case .cfAccessBlocked, .authRequired: return theme.statusDanger
+        case .disconnected: return theme.textQuaternary
         }
     }
 }
