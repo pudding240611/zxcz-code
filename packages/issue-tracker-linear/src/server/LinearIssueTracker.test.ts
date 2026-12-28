@@ -647,7 +647,7 @@ describe("LinearIssueTracker", () => {
     });
   });
 
-  it.effect("prefers ZXCZ_LINEAR_API_URL and falls back to T3CODE_LINEAR_API_URL when blank", () =>
+  it.effect("reads ZXCZ_LINEAR_API_URL and ignores legacy T3CODE_LINEAR_API_URL", () =>
     Effect.gen(function* () {
       const urlFor = (env: Record<string, string>) =>
         Effect.gen(function* () {
@@ -670,7 +670,7 @@ describe("LinearIssueTracker", () => {
         });
 
       expect(yield* urlFor({ T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql" })).toBe(
-        "https://legacy.linear.test/graphql",
+        "https://api.linear.app/graphql",
       );
       expect(
         yield* urlFor({
@@ -678,12 +678,7 @@ describe("LinearIssueTracker", () => {
           T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql",
         }),
       ).toBe("https://zxcz.linear.test/graphql");
-      expect(
-        yield* urlFor({
-          ZXCZ_LINEAR_API_URL: "  ",
-          T3CODE_LINEAR_API_URL: "https://legacy.linear.test/graphql",
-        }),
-      ).toBe("https://legacy.linear.test/graphql");
+      expect(yield* urlFor({ ZXCZ_LINEAR_API_URL: "  " })).toBe("https://api.linear.app/graphql");
     }),
   );
 });

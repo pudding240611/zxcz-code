@@ -149,9 +149,9 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
       archivePath,
       archiveSha,
       runtimeId,
-      runtimeParent: `${work}/home/.t3/wsl-runtime`,
-      runtimeRoot: `${work}/home/.t3/wsl-runtime/${runtimeId}`,
-      serverEntry: `${work}/home/.t3/wsl-runtime/${runtimeId}/zxcz`,
+      runtimeParent: `${work}/home/.zxcz/wsl-runtime`,
+      runtimeRoot: `${work}/home/.zxcz/wsl-runtime/${runtimeId}`,
+      serverEntry: `${work}/home/.zxcz/wsl-runtime/${runtimeId}/zxcz`,
       installScript,
       install: (archive?: string, sha?: string, t3Home?: string | null) =>
         runShell(installScript(archive, sha, t3Home)),
@@ -200,7 +200,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
     expect(provider.stdout).toBe("linux-node-provider\n");
   });
 
-  it("stages the runtime under the login shell's T3CODE_HOME and reports it to the launcher", () => {
+  it("stages the runtime under the login shell's ZXCZ_HOME and reports it to the launcher", () => {
     const fixture = createFixture();
     const t3Home = `${fixture.work}/home/.config/t3 home`;
     const install = fixture.install(undefined, undefined, t3Home);
@@ -210,7 +210,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
 
     const probe = runShell(
       [
-        `bash() { ( export T3CODE_HOME=${sh(t3Home)}; eval "$2" ); }`,
+        `bash() { ( export ZXCZ_HOME=${sh(t3Home)}; eval "$2" ); }`,
         buildWslRuntimeProbeScript(),
       ].join("\n"),
     );
@@ -219,7 +219,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
   });
 
   it.each([
-    ["blank override falls back", " \t ", "/legacy home ", "/legacy home "],
+    ["blank override ignores legacy", " \t ", "/legacy home ", null],
     ["nonblank override stays verbatim", "/canonical home ", "/legacy home", "/canonical home "],
     ["both overrides blank", " ", "\t", null],
   ] as const)("reports the WSL home when %s", (_, canonical, legacy, expected) => {
@@ -520,7 +520,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
         "set -eu",
         "work=$(mktemp -d)",
         'home="$work/home"',
-        'runtime_parent="$home/.t3/wsl-runtime"',
+        'runtime_parent="$home/.zxcz/wsl-runtime"',
         'mkdir -p "$runtime_parent"',
         'make_ready() { mkdir -p "$runtime_parent/$1"; printf ready > "$runtime_parent/$1/.t3code-wsl-runtime-ready"; }',
         "make_ready sha256-current",

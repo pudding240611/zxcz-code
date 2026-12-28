@@ -280,9 +280,9 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const path = yield* Path.Path;
       const child = yield* liveProcess;
       assert(child.pid !== undefined);
-      for (const source of ["flag", "T3CODE_HOME", "default"] as const) {
+      for (const source of ["flag", "ZXCZ_HOME", "default"] as const) {
         const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-preflight-pair-" });
-        const baseDir = source === "default" ? path.join(home, ".t3") : home;
+        const baseDir = source === "default" ? path.join(home, ".zxcz") : home;
         const stateDir = path.join(baseDir, "userdata");
         yield* fs.makeDirectory(stateDir, { recursive: true });
         yield* fs.writeFileString(
@@ -309,7 +309,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               NetService.layer,
               ConfigProvider.layer(
                 ConfigProvider.fromEnv({
-                  env: source === "T3CODE_HOME" ? { T3CODE_HOME: baseDir } : {},
+                  env: source === "ZXCZ_HOME" ? { ZXCZ_HOME: baseDir } : {},
                 }),
               ),
             ),
@@ -350,7 +350,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const layerConfig = ConfigProvider.layer(
         ConfigProvider.fromEnv({
           env: {
-            T3CODE_DEV_AUTH_TOKEN: "  reusable-dev-auth-token-that-is-long-enough  ",
+            ZXCZ_DEV_AUTH_TOKEN: "  reusable-dev-auth-token-that-is-long-enough  ",
           },
         }),
       );
@@ -393,7 +393,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         lan: Option.none<boolean>(),
       };
       const layerConfig = ConfigProvider.layer(
-        ConfigProvider.fromEnv({ env: { T3CODE_DEV_AUTH_TOKEN: secret } }),
+        ConfigProvider.fromEnv({ env: { ZXCZ_DEV_AUTH_TOKEN: secret } }),
       );
       const error = yield* resolveServerConfig(flags, Option.none()).pipe(
         Effect.provide(Layer.mergeAll(layerConfig, NetService.layer)),
@@ -455,10 +455,10 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  T3CODE_BOOTSTRAP_FD: String(fd),
-                  T3CODE_NO_BROWSER: "true",
-                  T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
-                  T3CODE_LOG_WS_EVENTS: "true",
+                  ZXCZ_BOOTSTRAP_FD: String(fd),
+                  ZXCZ_NO_BROWSER: "true",
+                  ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
+                  ZXCZ_LOG_WS_EVENTS: "true",
                 },
               }),
             ),
@@ -532,12 +532,12 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  T3CODE_MODE: "web",
-                  T3CODE_BOOTSTRAP_FD: String(fd),
-                  T3CODE_HOME: baseDir,
-                  T3CODE_NO_BROWSER: "true",
-                  T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
-                  T3CODE_LOG_WS_EVENTS: "true",
+                  ZXCZ_MODE: "web",
+                  ZXCZ_BOOTSTRAP_FD: String(fd),
+                  ZXCZ_HOME: baseDir,
+                  ZXCZ_NO_BROWSER: "true",
+                  ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
+                  ZXCZ_LOG_WS_EVENTS: "true",
                 },
               }),
             ),
@@ -690,7 +690,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
-  it.effect("lets T3CODE_OTEL_SDK_DISABLED=false override an ambient OTEL_SDK_DISABLED=true", () =>
+  it.effect("lets ZXCZ_OTEL_SDK_DISABLED=false override an ambient OTEL_SDK_DISABLED=true", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -728,7 +728,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           Layer.mergeAll(
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
-                env: { T3CODE_OTEL_SDK_DISABLED: "false", OTEL_SDK_DISABLED: "true" },
+                env: { ZXCZ_OTEL_SDK_DISABLED: "false", OTEL_SDK_DISABLED: "true" },
               }),
             ),
             NetService.layer,
@@ -773,8 +773,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  T3CODE_NO_BROWSER: "false",
-                  T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
+                  ZXCZ_NO_BROWSER: "false",
+                  ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "true",
                 },
               }),
             ),
@@ -833,8 +833,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  T3CODE_OTLP_HEADERS: "authorization=Bearer abc==, x-tenant=t3",
-                  T3CODE_OTLP_TRACES_URL: "http://collector.internal:4318",
+                  ZXCZ_OTLP_HEADERS: "authorization=Bearer abc==, x-tenant=t3",
+                  ZXCZ_OTLP_TRACES_URL: "http://collector.internal:4318",
                 },
               }),
             ),
@@ -890,15 +890,13 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(
           yield* resolveLevels({ ZXCZ_LOG_LEVEL: value, ZXCZ_TRACE_MIN_LEVEL: value }),
         ).toEqual([level, level]);
-        expect(
-          yield* resolveLevels({ T3CODE_LOG_LEVEL: value, T3CODE_TRACE_MIN_LEVEL: value }),
-        ).toEqual([level, level]);
       }
 
       const error = yield* resolveLevels({ ZXCZ_LOG_LEVEL: "bogus" }).pipe(Effect.flip);
       expect(String(error)).toContain("Invalid log level. Use one of:");
-      const legacyError = yield* resolveLevels({ T3CODE_LOG_LEVEL: "bogus" }).pipe(Effect.flip);
-      expect(String(legacyError)).toContain("Invalid log level. Use one of:");
+      expect(
+        yield* resolveLevels({ T3CODE_LOG_LEVEL: "bogus", T3CODE_TRACE_MIN_LEVEL: "debug" }),
+      ).toEqual(["Info", "Info"]);
     }),
   );
 
@@ -918,7 +916,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         Effect.provide(
           Layer.merge(
             NetService.layer,
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_HOST: "[::]" } })),
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { ZXCZ_HOST: "[::]" } })),
           ),
         ),
       );
@@ -973,7 +971,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   );
 
   it.effect(
-    "resolves each signal's endpoint through T3CODE_OTLP_*_URL, an OTEL endpoint, the bootstrap envelope, and persisted Settings, in that order",
+    "resolves each signal's endpoint through ZXCZ_OTLP_*_URL, an OTEL endpoint, the bootstrap envelope, and persisted Settings, in that order",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1009,8 +1007,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               ConfigProvider.layer(
                 ConfigProvider.fromEnv({
                   env: {
-                    T3CODE_OTLP_TRACES_URL: "http://t3:4318/v1/traces",
-                    T3CODE_OTLP_HEADERS: "x-key=secret",
+                    ZXCZ_OTLP_TRACES_URL: "http://t3:4318/v1/traces",
+                    ZXCZ_OTLP_HEADERS: "x-key=secret",
                     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://otel-traces:4318/custom",
                     OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: "http://otel-metrics:4318/custom",
                     OTEL_EXPORTER_OTLP_HEADERS: "x-key=otel",
@@ -1033,7 +1031,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(resolved.otlpLogsUrl).toBe("http://settings:4318/v1/logs");
         expect(resolved.otlpLogsExport.headers).toEqual({ "x-key": "secret" });
         expect(resolved).toMatchObject({
-          otlpTracesVariable: "T3CODE_OTLP_TRACES_URL",
+          otlpTracesVariable: "ZXCZ_OTLP_TRACES_URL",
           otlpMetricsVariable: "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
         });
         expect(resolved.otlpLogsVariable).toBeUndefined();
@@ -1074,7 +1072,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
               ConfigProvider.layer(
                 ConfigProvider.fromEnv({
                   env: {
-                    T3CODE_OTLP_TRACES_URL: "http://t3:4318/v1/traces",
+                    ZXCZ_OTLP_TRACES_URL: "http://t3:4318/v1/traces",
                     OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel:4318",
                     OTEL_EXPORTER_OTLP_HEADERS: "x-key=%zz",
                   },
@@ -1091,7 +1089,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       }),
   );
 
-  it.effect("listens on private networks per T3CODE_LAN, else under the service launcher", () =>
+  it.effect("listens on private networks per ZXCZ_LAN, else under the service launcher", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
       const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-service-host");
@@ -1121,21 +1119,21 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           }),
         );
 
-      // A service installed before T3CODE_LAN existed.
+      // A service installed before ZXCZ_LAN existed.
       expect(yield* resolveHost({ connected: true })).toEqual({
         host: "0.0.0.0",
         privateNetworkOnly: true,
       });
       // `service.env` reaches the server as its environment.
-      expect(yield* resolveHost({ connected: true, env: { T3CODE_HOST: "127.0.0.1" } })).toEqual({
+      expect(yield* resolveHost({ connected: true, env: { ZXCZ_HOST: "127.0.0.1" } })).toEqual({
         host: "127.0.0.1",
         privateNetworkOnly: undefined,
       });
-      expect(yield* resolveHost({ connected: true, env: { T3CODE_LAN: "false" } })).toEqual({
+      expect(yield* resolveHost({ connected: true, env: { ZXCZ_LAN: "false" } })).toEqual({
         host: undefined,
         privateNetworkOnly: undefined,
       });
-      expect(yield* resolveHost({ connected: false, env: { T3CODE_LAN: "true" } })).toEqual({
+      expect(yield* resolveHost({ connected: false, env: { ZXCZ_LAN: "true" } })).toEqual({
         host: "0.0.0.0",
         privateNetworkOnly: true,
       });
@@ -1148,86 +1146,84 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
-  it.effect(
-    "resolves core server env vars with ZXCZ_ precedence and falls back to T3CODE_ when ZXCZ_ is blank",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const legacyHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-legacy-home-" });
-        const zxczHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-zxcz-home-" });
-        const legacyToken = "legacy-dev-auth-token-that-is-at-least-32-chars";
-        const zxczToken = "zxcz-dev-auth-token-that-is-at-least-32-chars-ok";
-        const resolveWith = (env: Record<string, string>) =>
-          resolveServerConfig(
-            {
-              ...minimalWebFlags(legacyHome),
-              baseDir: Option.none(),
-              port: Option.none(),
-              devUrl: Option.some(new URL("http://localhost:5173")),
-            },
-            Option.none(),
-            { prepareDirectories: false },
-          ).pipe(
-            Effect.provide(
-              Layer.mergeAll(
-                ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
-                NetService.layer,
-              ),
-            ),
-            Effect.map((c) => ({
-              baseDir: c.baseDir,
-              port: c.port,
-              host: c.host,
-              devAuthToken: c.devAuthToken && Redacted.value(c.devAuthToken),
-              otlpTracesUrl: c.otlpTracesUrl,
-              otlpTracesVariable: c.otlpTracesVariable,
-            })),
-          );
+  it.effect("resolves core server env vars from ZXCZ_* and ignores legacy T3CODE_*", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-default-home-" });
+      const legacyHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-legacy-home-" });
+      const zxczHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-zxcz-home-" });
+      const legacyToken = "legacy-dev-auth-token-that-is-at-least-32-chars";
+      const zxczToken = "zxcz-dev-auth-token-that-is-at-least-32-chars-ok";
+      const resolveWith = (env: Record<string, string>) =>
+        resolveServerConfig(
+          {
+            ...minimalWebFlags(legacyHome),
+            baseDir: Option.none(),
+            port: Option.none(),
+            devUrl: Option.some(new URL("http://localhost:5173")),
+          },
+          Option.none(),
+          { prepareDirectories: false, selectAutomaticPort: () => Effect.succeed(3773) },
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(ConfigProvider.layer(ConfigProvider.fromEnv({ env })), NetService.layer),
+          ),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.map((c) => ({
+            baseDir: c.baseDir,
+            port: c.port,
+            host: c.host,
+            devAuthToken: c.devAuthToken && Redacted.value(c.devAuthToken),
+            otlpTracesUrl: c.otlpTracesUrl,
+            otlpTracesVariable: c.otlpTracesVariable,
+          })),
+        );
 
-        const legacyEnv = {
-          T3CODE_HOME: legacyHome,
-          T3CODE_PORT: "4111",
-          T3CODE_HOST: "127.0.0.1",
-          T3CODE_DEV_AUTH_TOKEN: legacyToken,
-          T3CODE_OTLP_TRACES_URL: "http://legacy:4318/v1/traces",
-        };
-        const expectedLegacy = {
-          baseDir: legacyHome,
-          port: 4111,
-          host: "127.0.0.1",
-          devAuthToken: legacyToken,
-          otlpTracesUrl: "http://legacy:4318/v1/traces",
-          otlpTracesVariable: "T3CODE_OTLP_TRACES_URL",
-        };
-        expect(yield* resolveWith(legacyEnv)).toEqual(expectedLegacy);
-        expect(
-          yield* resolveWith({
-            ...legacyEnv,
-            ZXCZ_HOME: zxczHome,
-            ZXCZ_PORT: "4222",
-            ZXCZ_HOST: "127.0.0.2",
-            ZXCZ_DEV_AUTH_TOKEN: zxczToken,
-            ZXCZ_OTLP_TRACES_URL: "http://zxcz:4318/v1/traces",
-          }),
-        ).toEqual({
-          baseDir: zxczHome,
-          port: 4222,
-          host: "127.0.0.2",
-          devAuthToken: zxczToken,
-          otlpTracesUrl: "http://zxcz:4318/v1/traces",
-          otlpTracesVariable: "ZXCZ_OTLP_TRACES_URL",
-        });
-        expect(
-          yield* resolveWith({
-            ...legacyEnv,
-            ZXCZ_HOME: "   ",
-            ZXCZ_PORT: "",
-            ZXCZ_HOST: " \t ",
-            ZXCZ_DEV_AUTH_TOKEN: "   ",
-            ZXCZ_OTLP_TRACES_URL: "  ",
-          }),
-        ).toEqual(expectedLegacy);
-      }),
+      const legacyEnv = {
+        T3CODE_HOME: legacyHome,
+        T3CODE_PORT: "4111",
+        T3CODE_HOST: "127.0.0.1",
+        T3CODE_DEV_AUTH_TOKEN: legacyToken,
+        T3CODE_OTLP_TRACES_URL: "http://legacy:4318/v1/traces",
+      };
+      const expectedDefault = {
+        baseDir: NodePath.join(home, ".zxcz"),
+        port: 3773,
+        host: undefined,
+        devAuthToken: undefined,
+        otlpTracesUrl: undefined,
+        otlpTracesVariable: undefined,
+      };
+      expect(yield* resolveWith(legacyEnv)).toEqual(expectedDefault);
+      expect(
+        yield* resolveWith({
+          ...legacyEnv,
+          ZXCZ_HOME: zxczHome,
+          ZXCZ_PORT: "4222",
+          ZXCZ_HOST: "127.0.0.2",
+          ZXCZ_DEV_AUTH_TOKEN: zxczToken,
+          ZXCZ_OTLP_TRACES_URL: "http://zxcz:4318/v1/traces",
+        }),
+      ).toEqual({
+        baseDir: zxczHome,
+        port: 4222,
+        host: "127.0.0.2",
+        devAuthToken: zxczToken,
+        otlpTracesUrl: "http://zxcz:4318/v1/traces",
+        otlpTracesVariable: "ZXCZ_OTLP_TRACES_URL",
+      });
+      expect(
+        yield* resolveWith({
+          ...legacyEnv,
+          ZXCZ_HOME: "   ",
+          ZXCZ_PORT: "",
+          ZXCZ_HOST: " \t ",
+          ZXCZ_DEV_AUTH_TOKEN: "   ",
+          ZXCZ_OTLP_TRACES_URL: "  ",
+        }),
+      ).toEqual(expectedDefault);
+    }),
   );
 
   it.effect("rejects non-positive, sub-millisecond, and overflowing token TTLs", () =>

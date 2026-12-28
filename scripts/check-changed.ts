@@ -425,7 +425,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   // knip:check cannot be scoped to a package. Any code change can leave a file,
   // export, or dependency unused, so CI always runs it; locally skip by default unless
-  // --full, ZXCZ_PRECOMMIT_KNIP=1 (or T3CODE_PRECOMMIT_KNIP=1), or knip config itself changed.
+  // --full, ZXCZ_PRECOMMIT_KNIP=1, or knip config itself changed.
   const hasKnipInputs = files.some(
     (file) => CODE.test(file) || path.basename(file) === "package.json" || file === "knip.jsonc",
   );

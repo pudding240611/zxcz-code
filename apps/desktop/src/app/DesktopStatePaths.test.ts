@@ -12,17 +12,17 @@ describe("DesktopStatePaths", () => {
   it.each([
     { label: "fresh install defaults to ~/.zxcz", existing: [], expected: "/home/user/.zxcz" },
     {
-      label: "legacy-only stays on ~/.t3",
+      label: "legacy-only ~/.t3 still defaults to ~/.zxcz",
       existing: ["/home/user/.t3"],
-      expected: "/home/user/.t3",
+      expected: "/home/user/.zxcz",
     },
     {
-      label: "existing ~/.zxcz wins",
+      label: "existing ~/.zxcz uses ~/.zxcz",
       existing: ["/home/user/.zxcz"],
       expected: "/home/user/.zxcz",
     },
     {
-      label: "both exist prefers ~/.zxcz",
+      label: "both exist uses ~/.zxcz",
       existing: ["/home/user/.zxcz", "/home/user/.t3"],
       expected: "/home/user/.zxcz",
     },
@@ -57,7 +57,7 @@ describe("DesktopStatePaths", () => {
         t3Home: Option.some("   "),
         pathExists: (candidate) => present.has(candidate),
       }),
-      "/home/user/.t3",
+      "/home/user/.zxcz",
     );
   });
 });

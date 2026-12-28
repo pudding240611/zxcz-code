@@ -34,13 +34,13 @@ export class RelayUrlUnavailableError extends Schema.TaggedError<RelayUrlUnavail
 
 const relayClientConfigEnv = (config: RelayClientConfig & { readonly url: string }) =>
   ({
-    T3CODE_RELAY_URL: config.url,
-    T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl,
-    T3CODE_MOBILE_OTLP_TRACES_DATASET: config.mobileTracingDataset,
-    T3CODE_MOBILE_OTLP_TRACES_TOKEN: Redacted.value(config.mobileTracingToken),
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: config.clientTracingUrl,
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: config.clientTracingDataset,
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: Redacted.value(config.clientTracingToken),
+    ZXCZ_RELAY_URL: config.url,
+    ZXCZ_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl,
+    ZXCZ_MOBILE_OTLP_TRACES_DATASET: config.mobileTracingDataset,
+    ZXCZ_MOBILE_OTLP_TRACES_TOKEN: Redacted.value(config.mobileTracingToken),
+    ZXCZ_RELAY_CLIENT_OTLP_TRACES_URL: config.clientTracingUrl,
+    ZXCZ_RELAY_CLIENT_OTLP_TRACES_DATASET: config.clientTracingDataset,
+    ZXCZ_RELAY_CLIENT_OTLP_TRACES_TOKEN: Redacted.value(config.clientTracingToken),
   }) as const;
 
 export class EnvValueNotSingleLineError extends Schema.TaggedError<EnvValueNotSingleLineError>()(
@@ -93,15 +93,19 @@ export function reconcileEnvFile(
 const closesQuote = (value: string, quote: string): boolean =>
   value.length > 1 && value.slice(1).includes(quote);
 
+const CLIENT_CONFIG_SCHEMA_VERSION = "zxcz-v1";
+
 export const tokenDigest = (tokens: ReadonlyArray<Redacted.Redacted<string>>): string =>
-  NodeCrypto.createHash("sha256").update(tokens.map(Redacted.value).join("\n")).digest("hex");
+  NodeCrypto.createHash("sha256")
+    .update([CLIENT_CONFIG_SCHEMA_VERSION, ...tokens.map(Redacted.value)].join("\n"))
+    .digest("hex");
 
 export const PublishClientConfig = Alchemy.Action(
   "PublishClientConfig",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const override = yield* Config.String("T3CODE_RELAY_CLIENT_CONFIG_ENV").pipe(Config.option);
+    const override = yield* Config.String("ZXCZ_RELAY_CLIENT_CONFIG_ENV").pipe(Config.option);
     const repoRootEnv = path.fromFileUrl(new URL("../../../.env", import.meta.url));
     const target = Option.isSome(override) ? override.value : yield* repoRootEnv;
     return Effect.fn(function* (input: RelayClientConfig) {

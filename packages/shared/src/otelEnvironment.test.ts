@@ -13,8 +13,6 @@ const SPEC_OFF =
   "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set ZXCZ_OTEL_SDK_DISABLED=false to export anyway";
 const ZXCZ_OFF =
   "ZXCZ_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it";
-const T3_OFF =
-  "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it";
 const specIgnored = (value: string) =>
   `OTEL_SDK_DISABLED=${value} was read as false; the OpenTelemetry specification recognizes only the string true, so use OTEL_SDK_DISABLED=true or ZXCZ_OTEL_SDK_DISABLED to say it any other way`;
 
@@ -30,35 +28,22 @@ describe("OtelEnvironment", () => {
     },
     { name: "zxcz 1", env: { ZXCZ_OTEL_SDK_DISABLED: "1" }, disabled: true, warnings: [ZXCZ_OFF] },
     {
-      name: "zxcz beats legacy t3",
-      env: { ZXCZ_OTEL_SDK_DISABLED: "false", T3CODE_OTEL_SDK_DISABLED: "true" },
+      name: "zxcz false overrides spec true",
+      env: { ZXCZ_OTEL_SDK_DISABLED: "false", OTEL_SDK_DISABLED: "true" },
       disabled: false,
       warnings: [],
     },
     {
-      name: "blank zxcz falls back to legacy t3",
-      env: { ZXCZ_OTEL_SDK_DISABLED: "  ", T3CODE_OTEL_SDK_DISABLED: "true" },
+      name: "unreadable zxcz warns and falls through",
+      env: { ZXCZ_OTEL_SDK_DISABLED: "maybe", OTEL_SDK_DISABLED: "true" },
       disabled: true,
-      warnings: [T3_OFF],
+      warnings: ["ZXCZ_OTEL_SDK_DISABLED=maybe is not a yes or a no and was ignored", SPEC_OFF],
     },
     {
-      name: "unreadable zxcz warns and falls through to legacy t3",
-      env: { ZXCZ_OTEL_SDK_DISABLED: "maybe", T3CODE_OTEL_SDK_DISABLED: "true" },
-      disabled: true,
-      warnings: ["ZXCZ_OTEL_SDK_DISABLED=maybe is not a yes or a no and was ignored", T3_OFF],
-    },
-    { name: "t3 1", env: { T3CODE_OTEL_SDK_DISABLED: "1" }, disabled: true, warnings: [T3_OFF] },
-    {
-      name: "t3 false overrides spec true",
-      env: { T3CODE_OTEL_SDK_DISABLED: "false", OTEL_SDK_DISABLED: "true" },
+      name: "ignores legacy T3CODE_OTEL_SDK_DISABLED",
+      env: { T3CODE_OTEL_SDK_DISABLED: "1" },
       disabled: false,
       warnings: [],
-    },
-    {
-      name: "unreadable t3 warns and falls through",
-      env: { T3CODE_OTEL_SDK_DISABLED: "maybe", OTEL_SDK_DISABLED: "true" },
-      disabled: true,
-      warnings: ["T3CODE_OTEL_SDK_DISABLED=maybe is not a yes or a no and was ignored", SPEC_OFF],
     },
   ])("$name", ({ env, disabled, warnings }) =>
     Effect.gen(function* () {
@@ -163,13 +148,13 @@ describe("OtelEnvironment", () => {
       {
         name: "the kill switch wins outright over a valid endpoint",
         env: {
-          T3CODE_OTEL_SDK_DISABLED: "true",
+          ZXCZ_OTEL_SDK_DISABLED: "true",
           OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector:4318/base",
         },
         traces: "Unset",
         metrics: "Unset",
         logs: "Unset",
-        warnings: [T3_OFF],
+        warnings: [ZXCZ_OFF],
       },
       {
         name: "an exporter of none turns off only its signal",
@@ -421,31 +406,25 @@ describe("isCiEnvironment", () => {
 });
 
 describe("isRelayTracingEnabled", () => {
-  it("turns off for DO_NOT_TRACK, even when T3 telemetry is on", () => {
+  it("turns off for DO_NOT_TRACK, even when zxcz telemetry is on", () => {
     assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "1" }));
     assert.isFalse(
       OtelEnvironment.isRelayTracingEnabled({
         DO_NOT_TRACK: "true",
-        T3CODE_TELEMETRY_ENABLED: "1",
+        ZXCZ_TELEMETRY_ENABLED: "1",
       }),
     );
     assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "0" }));
     assert.isTrue(OtelEnvironment.isRelayTracingEnabled({ DO_NOT_TRACK: "" }));
   });
 
-  it("defaults on and respects the T3CODE SDK override of the standard kill switch", () => {
+  it("defaults on and respects the ZXCZ SDK override of the standard kill switch", () => {
     assert.isTrue(OtelEnvironment.isRelayTracingEnabled({}));
     assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ OTEL_SDK_DISABLED: "true" }));
     assert.isTrue(
       OtelEnvironment.isRelayTracingEnabled({
         OTEL_SDK_DISABLED: "true",
-        T3CODE_OTEL_SDK_DISABLED: "false",
-      }),
-    );
-    assert.isFalse(
-      OtelEnvironment.isRelayTracingEnabled({
-        OTEL_SDK_DISABLED: "false",
-        T3CODE_OTEL_SDK_DISABLED: "true",
+        ZXCZ_OTEL_SDK_DISABLED: "false",
       }),
     );
     assert.isFalse(
@@ -456,52 +435,30 @@ describe("isRelayTracingEnabled", () => {
     );
     assert.isTrue(
       OtelEnvironment.isRelayTracingEnabled({
-        ZXCZ_OTEL_SDK_DISABLED: "false",
-        T3CODE_OTEL_SDK_DISABLED: "true",
-      }),
-    );
-    assert.isFalse(
-      OtelEnvironment.isRelayTracingEnabled({
-        ZXCZ_OTEL_SDK_DISABLED: "  ",
         T3CODE_OTEL_SDK_DISABLED: "true",
       }),
     );
   });
 
-  it("is off on a CI runner unless T3CODE_TELEMETRY_ENABLED turns it on", () => {
+  it("is off on a CI runner unless ZXCZ_TELEMETRY_ENABLED turns it on", () => {
     assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ CI: "true" }));
     assert.isFalse(OtelEnvironment.isRelayTracingEnabled({ JENKINS_URL: "https://ci.example" }));
     assert.isTrue(
+      OtelEnvironment.isRelayTracingEnabled({ CI: "true", ZXCZ_TELEMETRY_ENABLED: "true" }),
+    );
+    assert.isFalse(
+      OtelEnvironment.isRelayTracingEnabled({ CI: "true", ZXCZ_TELEMETRY_ENABLED: "false" }),
+    );
+    assert.isFalse(
       OtelEnvironment.isRelayTracingEnabled({ CI: "true", T3CODE_TELEMETRY_ENABLED: "true" }),
-    );
-    assert.isFalse(
-      OtelEnvironment.isRelayTracingEnabled({ CI: "true", T3CODE_TELEMETRY_ENABLED: "false" }),
-    );
-    assert.isFalse(
-      OtelEnvironment.isRelayTracingEnabled({
-        ZXCZ_TELEMETRY_ENABLED: "false",
-        T3CODE_TELEMETRY_ENABLED: "true",
-      }),
-    );
-    assert.isTrue(
-      OtelEnvironment.isRelayTracingEnabled({
-        ZXCZ_TELEMETRY_ENABLED: "true",
-        T3CODE_TELEMETRY_ENABLED: "false",
-      }),
-    );
-    assert.isFalse(
-      OtelEnvironment.isRelayTracingEnabled({
-        ZXCZ_TELEMETRY_ENABLED: "   ",
-        T3CODE_TELEMETRY_ENABLED: "false",
-      }),
     );
   });
 
   it.effect("product opt-out beats SDK enable without disabling user-configured tracing", () =>
     Effect.gen(function* () {
       const env = {
-        T3CODE_TELEMETRY_ENABLED: "false",
-        T3CODE_OTEL_SDK_DISABLED: "false",
+        ZXCZ_TELEMETRY_ENABLED: "false",
+        ZXCZ_OTEL_SDK_DISABLED: "false",
         OTEL_SDK_DISABLED: "true",
         OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://user.example.test/v1/traces",
       };

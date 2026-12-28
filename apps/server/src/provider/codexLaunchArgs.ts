@@ -9,11 +9,6 @@ import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 
 const ZXCZ_CODEX_LAUNCH_ARGS_ENV = "ZXCZ_CODEX_LAUNCH_ARGS";
-const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
-const CODEX_LAUNCH_ARGS_ENV_NAMES = new Set([
-  ZXCZ_CODEX_LAUNCH_ARGS_ENV,
-  T3CODE_CODEX_LAUNCH_ARGS_ENV,
-]);
 
 export const resolveCodexLaunchArgs = (
   launchArgs?: string,
@@ -30,12 +25,11 @@ export const resolveCodexInstanceLaunch = Effect.fn(function* (
   hostEnvironment: NodeJS.ProcessEnv,
 ) {
   const overrides = yield* applyProviderInstanceEnvironment(
-    instanceEnvironment?.filter((variable) =>
-      CODEX_LAUNCH_ARGS_ENV_NAMES.has(variable.name.toUpperCase()),
+    instanceEnvironment?.filter(
+      (variable) => variable.name.toUpperCase() === ZXCZ_CODEX_LAUNCH_ARGS_ENV,
     ),
     {
       [ZXCZ_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[ZXCZ_CODEX_LAUNCH_ARGS_ENV],
-      [T3CODE_CODEX_LAUNCH_ARGS_ENV]: hostEnvironment[T3CODE_CODEX_LAUNCH_ARGS_ENV],
     },
   );
   const environment = yield* mergeProviderInstanceEnvironment(
@@ -44,7 +38,7 @@ export const resolveCodexInstanceLaunch = Effect.fn(function* (
     hostEnvironment,
   );
   delete environment[ZXCZ_CODEX_LAUNCH_ARGS_ENV];
-  delete environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
+  delete environment.T3CODE_CODEX_LAUNCH_ARGS;
   return {
     launchArgs:
       config.setupMode === "managed"

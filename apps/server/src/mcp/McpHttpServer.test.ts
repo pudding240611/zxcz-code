@@ -2764,7 +2764,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           const headers = {
             accept: "application/json, text/event-stream",
             authorization: `Bearer ${token}`,
-            ...(exposure === undefined ? {} : { "t3-tool-exposure": exposure }),
+            ...(exposure === undefined ? {} : { "workspace-tool-exposure": exposure }),
           };
           const initialize = yield* httpClient.post("/mcp", {
             headers,

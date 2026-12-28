@@ -108,9 +108,7 @@ function shellSingleQuote(value) {
 
 function preferredEnv(environment, suffix) {
   const preferred = environment[`ZXCZ_${suffix}`];
-  if (typeof preferred === "string" && preferred.trim().length > 0) return preferred;
-  const legacy = environment[`T3CODE_${suffix}`];
-  return typeof legacy === "string" && legacy.trim().length > 0 ? legacy : undefined;
+  return typeof preferred === "string" && preferred.trim().length > 0 ? preferred : undefined;
 }
 
 const DEV_ENV_SUFFIXES = [
@@ -139,11 +137,8 @@ export function makeDevelopmentEnvironmentScript(environment) {
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
   for (const [suffix, value] of pairedEntries) {
     const zxczName = `ZXCZ_${suffix}`;
-    const legacyName = `T3CODE_${suffix}`;
     const quoted = shellSingleQuote(value);
-    lines.push(
-      `if [ -z "\${${zxczName}:-}" ] && [ -z "\${${legacyName}:-}" ]; then export ${zxczName}=${quoted} ${legacyName}=${quoted}; fi`,
-    );
+    lines.push(`if [ -z "\${${zxczName}:-}" ]; then export ${zxczName}=${quoted}; fi`);
   }
   return [...lines, ""].join("\n");
 }

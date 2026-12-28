@@ -389,9 +389,7 @@ async function pathExists(target: string): Promise<boolean> {
 const MANAGED_SERVICE_ENV_NAMES = new Set([
   "PATH",
   "ZXCZ_HOME",
-  "T3CODE_HOME",
   "ZXCZ_INSTALL_BIN_DIR",
-  "T3CODE_INSTALL_BIN_DIR",
   SERVICE_UNIT_ENV,
   SERVICE_LAUNCHER_CONTEXT_ENV,
 ]);
@@ -412,20 +410,8 @@ export async function readServiceEnvironment(
     ([name]) =>
       /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !MANAGED_SERVICE_ENV_NAMES.has(name.toUpperCase()),
   );
-  const fileEnv: Record<string, string | undefined> = Object.fromEntries(parsedEntries);
   for (const [name, value] of parsedEntries) {
     environment[name] = value;
-  }
-  // Ensure a non-blank service.env entry is not shadowed by an inherited counterpart.
-  for (const [name, value] of parsedEntries) {
-    if (value === undefined || value.trim() === "") continue;
-    if (name.startsWith("ZXCZ_")) {
-      const legacyName = `T3CODE_${name.slice("ZXCZ_".length)}`;
-      if (!Object.hasOwn(fileEnv, legacyName)) delete environment[legacyName];
-    } else if (name.startsWith("T3CODE_")) {
-      const zxczName = `ZXCZ_${name.slice("T3CODE_".length)}`;
-      if (!Object.hasOwn(fileEnv, zxczName)) delete environment[zxczName];
-    }
   }
   return environment;
 }
@@ -2815,7 +2801,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     value !== undefined && value.trim() !== "" ? value : undefined;
   const baseDir = nonBlank(options.baseDir) ?? readZxczEnv(process.env, "HOME");
   if (baseDir === undefined) {
-    throw new Error("ZXCZ_HOME (or T3CODE_HOME) is required by the zxcz Code service launcher.");
+    throw new Error("ZXCZ_HOME is required by the zxcz Code service launcher.");
   }
   const installBinDir = readZxczEnv(process.env, "INSTALL_BIN_DIR")?.trim() || undefined;
   const output =
@@ -2831,13 +2817,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const managerEnvironment = {
       ...process.env,
       ZXCZ_HOME: baseDir,
-      T3CODE_HOME: baseDir,
-      ...(installBinDir === undefined
-        ? {}
-        : {
-            ZXCZ_INSTALL_BIN_DIR: installBinDir,
-            T3CODE_INSTALL_BIN_DIR: installBinDir,
-          }),
+      ...(installBinDir === undefined ? {} : { ZXCZ_INSTALL_BIN_DIR: installBinDir }),
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const environment = await readServiceEnvironment(baseDir, managerEnvironment);

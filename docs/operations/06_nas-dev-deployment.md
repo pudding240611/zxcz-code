@@ -1,6 +1,6 @@
 # 部署 fork 版本到 nas-dev
 
-nas-dev 是 Debian x86-64 主机。以现有服务所属用户登录 `ssh nas-dev`。使用原来的端口、配对入口和 `~/.t3/service.env`。
+nas-dev 是 Debian x86-64 主机。以现有服务所属用户登录 `ssh nas-dev`。使用原来的端口、配对入口和 `~/.zxcz/service.env`。
 
 ## 发布
 
@@ -29,11 +29,11 @@ systemctl --user daemon-reload
 `zxcz service install` 会直接切换服务，省略数据库迁移预检。旧版 `0.1.13-fork.gaa51d34f` 没有发布原生归档。先停服务，再制作停机快照。保留整个 `userdata`，包括 SQLite 的 WAL/SHM、配对和环境身份。快照中可能含有密钥，存放在仅服务所属用户可访问的位置。
 
 ```sh
-systemctl --user stop t3code.service
+systemctl --user disable --now t3code.service
 systemctl --user show t3code.service -p ActiveState -p MainPID
 ```
 
-确认 `ActiveState=inactive` 且 `MainPID=0` 后再备份。记录旧单元的启用状态，并确认记录有明确结果；新版安装会停用同一数据目录的旧单元，单独备份 unit 文件不能恢复原启用状态。
+确认 `ActiveState=inactive` 且 `MainPID=0` 后再备份（提前 `disable` 可防止宿主机重启后旧单元再次自启）。在停用前记录旧单元的启用状态，以便需要回退时恢复原状态。
 
 ```sh
 umask 077
@@ -49,7 +49,7 @@ tar -cpf "$snapshot/legacy.tar" "$@" &&
   printf '%s\n' "$snapshot"
 ```
 
-确认快照和旧单元状态记录完整。用此 fork 的 `scripts/install.sh` 下载并暂存已核实的版本，再通过新入口 `~/.local/bin/zxcz` 激活和检查 `zxcz.service`。此安装器写入新入口，不需要先移走旧的 `~/.local/bin/t3`。
+确认快照和旧单元状态记录完整。如果原有数据仍在 `~/.t3`，在服务保持停机状态下一次性将 `~/.t3/userdata` 迁至 `~/.zxcz/userdata`，并将 `~/.t3/service.env` 迁入/复制到 `~/.zxcz/service.env`（保留 `0600` 权限）后将其中的 `T3CODE_*` 键重命名为对应的 `ZXCZ_*`。随后用此 fork 的 `scripts/install.sh` 下载并暂存已核实的版本，再通过新入口 `~/.local/bin/zxcz` 激活和检查 `zxcz.service`。此安装器写入新入口，不需要先移走旧的 `~/.local/bin/t3`。
 
 ```sh
 version='<已核实的目标版本号，不含 v>'
@@ -72,4 +72,4 @@ ZXCZ_VERSION="$version" sh /path/to/install.sh &&
 
 对已有原生归档且能通过数据库预检的旧版，使用 `zxcz update <版本> --allow-downgrade`。回到 `0.1.13-fork.gaa51d34f` 时恢复首次切换的停机快照。
 
-`ZXCZ_RELEASE_BASE_URL`（旧版 `T3CODE_RELEASE_BASE_URL` 和 `T3CODE_VERSION` 在对应 `ZXCZ_*` 未设置或为空时仍作为回退兼容）只覆盖下载地址。镜像根目录下按 `v<版本>/` 存放归档和 `SHA256SUMS`。为 CLI 导出此变量，远程更新则写入 `~/.t3/service.env` 并重启服务。受管策略的 `limits.updates.feedUrl` 优先，也会用镜像根目录的平台更新清单（如 NAS 的 `latest-linux.yml`）替代 `zxcz update` 的 GitHub 版本发现。通过客户端安装公开发现的版本前，确认所用镜像有相同版本的归档和校验文件。[受管策略](../user/managed-policy.md)
+`ZXCZ_RELEASE_BASE_URL` 只覆盖下载地址。镜像根目录下按 `v<版本>/` 存放归档和 `SHA256SUMS`。为 CLI 导出此变量，远程更新则写入 `~/.zxcz/service.env` 并重启服务。受管策略的 `limits.updates.feedUrl` 优先，也会用镜像根目录的平台更新清单（如 NAS 的 `latest-linux.yml`）替代 `zxcz update` 的 GitHub 版本发现。通过客户端安装公开发现的版本前，确认所用镜像有相同版本的归档和校验文件。[受管策略](../user/managed-policy.md)

@@ -698,9 +698,7 @@ describe("RelayClient", () => {
       expect(
         yield* resolveWithOverride({ PATH: "", T3CODE_CLOUDFLARED_PATH: executablePath }),
       ).toEqual({
-        status: "available",
-        executablePath,
-        source: "override",
+        status: "missing",
         version: RelayClient.CLOUDFLARED_VERSION,
       });
       expect(
@@ -722,9 +720,7 @@ describe("RelayClient", () => {
           T3CODE_CLOUDFLARED_PATH: executablePath,
         }),
       ).toEqual({
-        status: "available",
-        executablePath,
-        source: "override",
+        status: "missing",
         version: RelayClient.CLOUDFLARED_VERSION,
       });
     }).pipe(
@@ -848,7 +844,7 @@ describe("RelayClient", () => {
             yield* writeExecutable(overridePath);
             versions[overridePath] = "2026.10.2";
             const manager = yield* RelayClient.makeCloudflaredRelayClient({ baseDir });
-            const env = { PATH: "", T3CODE_CLOUDFLARED_PATH: overridePath };
+            const env = { PATH: "", ZXCZ_CLOUDFLARED_PATH: overridePath };
             const withEnv = Effect.provideService(
               ConfigProvider.ConfigProvider,
               ConfigProvider.fromEnv({ env }),

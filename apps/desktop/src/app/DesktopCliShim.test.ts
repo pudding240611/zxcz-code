@@ -169,7 +169,7 @@ describe("renderCliShim", () => {
     expect(closedStdin.status).toBe(3);
   });
 
-  it("keeps the install's T3 home under sudo, unless one is set", () => {
+  it("keeps the install's zxcz home under sudo, unless one is set", () => {
     const root = tempRoot();
     writeExecutable(NodePath.join(root, "app"), REPORTER);
     const shim = writeShim(root, {
@@ -178,25 +178,20 @@ describe("renderCliShim", () => {
       entry: "/bin.mjs",
     });
     const defaultOut = run(shim, []).stdout;
-    expect(defaultOut).toContain(`home=${root}/home`);
     expect(defaultOut).toContain(`zxcz_home=${root}/home`);
     const legacyOut = run(shim, [], { T3CODE_HOME: "/elsewhere" }).stdout;
-    expect(legacyOut).toContain("home=/elsewhere");
-    expect(legacyOut).toContain("zxcz_home=/elsewhere");
+    expect(legacyOut).toContain(`zxcz_home=${root}/home`);
     const zxczWinsOut = run(shim, [], {
       ZXCZ_HOME: "/zxcz-home",
       T3CODE_HOME: "/elsewhere",
     }).stdout;
-    expect(zxczWinsOut).toContain("home=/zxcz-home");
     expect(zxczWinsOut).toContain("zxcz_home=/zxcz-home");
-    const blankFallbackOut = run(shim, [], {
+    const blankOut = run(shim, [], {
       ZXCZ_HOME: "  \t ",
       T3CODE_HOME: "/elsewhere",
     }).stdout;
-    expect(blankFallbackOut).toContain("home=/elsewhere");
-    expect(blankFallbackOut).toContain("zxcz_home=/elsewhere");
+    expect(blankOut).toContain(`zxcz_home=${root}/home`);
     const relative = NodeChildProcess.spawnSync("./bin/t3", [], { cwd: root, encoding: "utf8" });
-    expect(relative.stdout).toContain(`cli=${shim}`);
     expect(relative.stdout).toContain(`zxcz_cli=${shim}`);
   });
 
@@ -235,13 +230,9 @@ describe("renderCliShim", () => {
     );
     expect(bare).toEqual([]);
     expect(lines).toContain('set "ZXCZ_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
-    expect(lines).toContain('set "T3CODE_CLI_PATH=C:\\Users\\José\\.t3\\bin\\t3.cmd"');
-    expect(lines).toContain('if defined T3CODE_HOME set "t3_check=%T3CODE_HOME: =%"');
-    expect(lines).toContain('if defined t3_check set "t3_check=%t3_check:\t=%"');
     expect(lines).toContain('if defined ZXCZ_HOME set "t3_check=%ZXCZ_HOME: =%"');
+    expect(lines).toContain('if defined t3_check set "t3_check=%t3_check:\t=%"');
     expect(lines).toContain('set "ZXCZ_HOME=%t3_home%"');
-    expect(lines).toContain('set "T3CODE_HOME=%t3_home%"');
     expect(lines).toContain('set "ZXCZ_DESKTOP_CLI_LAUNCHER=1"');
-    expect(lines).toContain('set "T3CODE_DESKTOP_CLI_LAUNCHER=1"');
   });
 });

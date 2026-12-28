@@ -432,7 +432,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
             launchSource === "instance"
               ? [
                   {
-                    name: "T3CODE_CODEX_LAUNCH_ARGS",
+                    name: "ZXCZ_CODEX_LAUNCH_ARGS",
                     value: "-c model_auto_compact_token_limit=400000",
                     sensitive: false,
                   },
@@ -449,7 +449,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
             HostProcess.Environment,
             launchSource !== "settings"
               ? {
-                  T3CODE_CODEX_LAUNCH_ARGS: "-c model_auto_compact_token_limit=300000",
+                  ZXCZ_CODEX_LAUNCH_ARGS: "-c model_auto_compact_token_limit=300000",
                 }
               : {},
           ),
@@ -479,7 +479,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
 
         expect(launches).toHaveLength(1);
         const settings = launches[0]!.settings;
-        expect(launches[0]!.environment.T3CODE_CODEX_LAUNCH_ARGS).toBeUndefined();
+        expect(launches[0]!.environment.ZXCZ_CODEX_LAUNCH_ARGS).toBeUndefined();
         expect(settings.homePath).toBe(shadowHome);
         const bundledSource = NodePath.join(
           shadowHome,

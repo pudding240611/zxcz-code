@@ -45,20 +45,31 @@ it.effect("probes workflow storage without registering a runner or acquiring loc
   ),
 );
 
-it.effect.each(["primary", "blank primary"])(
-  "selects the workflow definitions directory with a %s override",
-  (mode) =>
-    Effect.gen(function* () {
-      const primary = "/test/definitions ";
-      const legacy = "/test/legacy-definitions";
-      const env = ConfigProvider.layer(
-        ConfigProvider.fromEnv({
-          env: { ZXCZ_WORKFLOWS: mode === "primary" ? primary : "  ", T3CODE_WORKFLOWS: legacy },
-        }),
-      );
-      const path = yield* WorkflowRuntime.workflowDefinitionsOverride.pipe(Effect.provide(env));
-      assert.deepStrictEqual(path, Option.some(mode === "primary" ? primary : legacy));
-    }),
+it.effect("selects the workflow definitions directory from ZXCZ_WORKFLOWS only", () =>
+  Effect.gen(function* () {
+    const primary = "/test/definitions ";
+    const legacy = "/test/legacy-definitions";
+    assert.deepStrictEqual(
+      yield* WorkflowRuntime.workflowDefinitionsOverride.pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { ZXCZ_WORKFLOWS: primary, T3CODE_WORKFLOWS: legacy } }),
+          ),
+        ),
+      ),
+      Option.some(primary),
+    );
+    assert.deepStrictEqual(
+      yield* WorkflowRuntime.workflowDefinitionsOverride.pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { ZXCZ_WORKFLOWS: "  ", T3CODE_WORKFLOWS: legacy } }),
+          ),
+        ),
+      ),
+      Option.none(),
+    );
+  }),
 );
 
 /** Waits to be let go. */

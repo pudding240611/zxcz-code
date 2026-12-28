@@ -91,7 +91,7 @@ it.effect.each(["primary", "blank primary", "empty primary", "invalid primary"] 
       const service = yield* IterationSteps.IterationSteps;
       const owner = { runId: "test", workflow: "autonomous-iteration", version: 1 };
       const claim = service.forRun(owner).claimNextAccepted({ projectId });
-      if (mode === "primary" || mode === "blank primary") {
+      if (mode === "primary") {
         assert.isNull(yield* claim);
       } else {
         const refused = yield* Effect.flip(claim);
@@ -583,7 +583,7 @@ const fixture = Effect.fn("AutonomousIterationTest.fixture")(function* (
     Layer.provide(
       ConfigProvider.layer(
         ConfigProvider.fromEnv({
-          env: { T3CODE_WORKFLOW_PROJECTS: '{"autonomous-iteration@1":["iteration-test"]}' },
+          env: { ZXCZ_WORKFLOW_PROJECTS: '{"autonomous-iteration@1":["iteration-test"]}' },
         }),
       ),
     ),

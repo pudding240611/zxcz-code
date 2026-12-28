@@ -51,11 +51,7 @@ import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as UsageService from "./UsageService.ts";
-import {
-  DESKTOP_HOST_SCOPE_ENV,
-  LEGACY_DESKTOP_HOST_SCOPE_ENV,
-  physicalSourceIdOf,
-} from "./usageTranscriptReader.ts";
+import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import { makeScanCacheWriter, SCAN_CACHE_FILE_NAME } from "./usageScanCache.ts";
@@ -737,7 +733,7 @@ describe("UsageService", () => {
               home,
               settings,
               hostname,
-              environment: override === undefined ? {} : { T3CODE_HOST_ID: override },
+              environment: override === undefined ? {} : { ZXCZ_HOST_ID: override },
             }),
           ),
         );
@@ -1628,12 +1624,12 @@ describe("UsageService", () => {
               platform: "win32",
               environment: {
                 [DESKTOP_HOST_SCOPE_ENV]: "  ",
-                [LEGACY_DESKTOP_HOST_SCOPE_ENV]: scope,
+                T3CODE_DESKTOP_HOST_SCOPE: scope,
               },
             }),
           ),
         );
-        assert.strictEqual(piFingerprint(legacySummary)?.physicalSourceId, expectedId);
+        assert.notStrictEqual(piFingerprint(legacySummary)?.physicalSourceId, expectedId);
       }).pipe(
         Effect.scoped,
         Effect.provide(

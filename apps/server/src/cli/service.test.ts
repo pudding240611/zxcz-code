@@ -21,8 +21,8 @@ const status = {
   supported: true,
   installed: true,
   current: true,
-  unitPath: "/home/me/.config/systemd/user/t3code.service",
-  logPath: "/home/me/.t3/userdata/logs/boot-service.log",
+  unitPath: "/home/me/.config/systemd/user/zxcz.service",
+  logPath: "/home/me/.zxcz/userdata/logs/boot-service.log",
 } as const;
 
 const newerServiceStatus = { ...status, current: false, installedVersion: "999.0.0" };
@@ -113,13 +113,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
 
   it.effect.each([
     { label: "a new service", installed: false, env: "", expected: "ZXCZ_LAN=false\n" },
-    // Services installed before ZXCZ_LAN/T3CODE_LAN existed keep listening on the local network.
+    // Services installed before ZXCZ_LAN existed keep listening on the local network.
     { label: "an older service", installed: true, env: "", expected: "" },
     {
-      label: "a set legacy host",
+      label: "a legacy host is ignored",
       installed: false,
       env: "T3CODE_HOST=::\n",
-      expected: "T3CODE_HOST=::\n",
+      expected: "T3CODE_HOST=::\nZXCZ_LAN=false\n",
     },
     {
       label: "a set zxcz host",
@@ -128,10 +128,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
       expected: "ZXCZ_HOST=::\n",
     },
     {
-      label: "an explicit legacy lan setting",
+      label: "a legacy lan setting is ignored",
       installed: false,
       env: "T3CODE_LAN=true\n",
-      expected: "T3CODE_LAN=true\n",
+      expected: "T3CODE_LAN=true\nZXCZ_LAN=false\n",
     },
     {
       label: "an explicit zxcz lan setting",
@@ -142,8 +142,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands
     {
       label: "a quoted multiline value",
       installed: false,
-      env: 'CUSTOM="first\nT3CODE_LAN=example\nlast"\n',
-      expected: 'CUSTOM="first\nT3CODE_LAN=example\nlast"\nZXCZ_LAN=false\n',
+      env: 'CUSTOM="first\nZXCZ_LAN=example\nlast"\n',
+      expected: 'CUSTOM="first\nZXCZ_LAN=example\nlast"\nZXCZ_LAN=false\n',
     },
   ])("install keeps $label off the local network only when it is new", (input) =>
     Effect.gen(function* () {

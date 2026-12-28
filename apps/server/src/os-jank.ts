@@ -21,8 +21,6 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the shared login shell probe runs synchronously through execFileSync.
 import * as NodeChildProcess from "node:child_process";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- fallback existence check when FileSystem is not in context.
-import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 
 function logPathHydrationWarning(message: string, error?: unknown): void {
@@ -40,7 +38,6 @@ const LOGIN_SHELL_ENV_NAMES = [
   "FNM_MULTISHELL_PATH",
   "JAVA_HOME",
   "ZXCZ_FEATURE_FLAGS",
-  "T3CODE_FEATURE_FLAGS",
 ] as const;
 const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
 const SLOW_LOGIN_SHELL_TIMEOUT_MS = 20_000;
@@ -94,9 +91,6 @@ function applyLoginShellEnvironment(
   // A headless server (systemd, launchd) reads no profile, yet flags belong where users export them.
   if (env.ZXCZ_FEATURE_FLAGS === undefined && shellEnvironment.ZXCZ_FEATURE_FLAGS) {
     env.ZXCZ_FEATURE_FLAGS = shellEnvironment.ZXCZ_FEATURE_FLAGS;
-  }
-  if (env.T3CODE_FEATURE_FLAGS === undefined && shellEnvironment.T3CODE_FEATURE_FLAGS) {
-    env.T3CODE_FEATURE_FLAGS = shellEnvironment.T3CODE_FEATURE_FLAGS;
   }
 }
 
@@ -279,26 +273,11 @@ export const expandHomePath = Effect.fn(function* (input: string) {
   return input;
 });
 
-const pathExists = (target: string) =>
-  Effect.flatMap(Effect.serviceOption(FileSystem.FileSystem), (fsOption) =>
-    Option.isSome(fsOption)
-      ? fsOption.value.exists(target).pipe(Effect.orElseSucceed(() => false))
-      : Effect.sync(() => NodeFS.existsSync(target)),
-  );
-
 export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
   const { join, resolve } = yield* Path.Path;
   if (!raw || raw.trim().length === 0) {
     const home = yield* HostProcess.HomeDirectory;
-    const zxczDir = join(home, ".zxcz");
-    if (yield* pathExists(zxczDir)) {
-      return zxczDir;
-    }
-    const legacyDir = join(home, ".t3");
-    if (yield* pathExists(legacyDir)) {
-      return legacyDir;
-    }
-    return zxczDir;
+    return join(home, ".zxcz");
   }
   return resolve(yield* expandHomePath(raw.trim()));
 });

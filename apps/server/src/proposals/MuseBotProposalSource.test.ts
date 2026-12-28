@@ -154,31 +154,24 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(layerHarness)),
 );
 
-it.effect(
-  "prefers ZXCZ_MUSE_BOT_BINARY over T3CODE_MUSE_BOT_BINARY and falls back when blank",
-  () =>
-    Effect.gen(function* () {
-      const { binaryPath, ...baseInput } = yield* fixture();
-      const pullWithEnv = (env: Record<string, string>) =>
-        MuseBotProposalSource.MuseBotProposalSource.use((source) =>
-          source.pull({ ...baseInput, sources: ["ideas"] }),
-        ).pipe(
-          Effect.provide(
-            layerHarness.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
-          ),
-        );
+it.effect("reads ZXCZ_MUSE_BOT_BINARY and ignores legacy T3CODE_MUSE_BOT_BINARY", () =>
+  Effect.gen(function* () {
+    const { binaryPath, ...baseInput } = yield* fixture();
+    const pullWithEnv = (env: Record<string, string>) =>
+      MuseBotProposalSource.MuseBotProposalSource.use((source) =>
+        source.pull({ ...baseInput, sources: ["ideas"] }),
+      ).pipe(
+        Effect.provide(
+          layerHarness.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+        ),
+      );
 
-      assert.strictEqual(
-        (yield* pullWithEnv({
-          ZXCZ_MUSE_BOT_BINARY: binaryPath,
-          T3CODE_MUSE_BOT_BINARY: "/no/bin",
-        })).sources.ideas?.inserted,
-        1,
-      );
-      assert.strictEqual(
-        (yield* pullWithEnv({ ZXCZ_MUSE_BOT_BINARY: "  ", T3CODE_MUSE_BOT_BINARY: binaryPath }))
-          .sources.ideas?.inserted,
-        1,
-      );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    assert.strictEqual(
+      (yield* pullWithEnv({
+        ZXCZ_MUSE_BOT_BINARY: binaryPath,
+        T3CODE_MUSE_BOT_BINARY: "/no/bin",
+      })).sources.ideas?.inserted,
+      1,
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

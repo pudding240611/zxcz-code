@@ -175,7 +175,7 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   readonly memoryToolVisible?: (name: string) => Effect.Effect<boolean>;
   readonly runOutputRequested?: Effect.Effect<boolean>;
-  /** Set from `t3-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
+  /** Set from `workspace-tool-exposure` when an ACP client defers optional zxcz Code MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
 

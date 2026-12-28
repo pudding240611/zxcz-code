@@ -30,7 +30,7 @@ const originalStdin = Object.getOwnPropertyDescriptor(process, "stdin")!;
 beforeEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
-  vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "1");
+  vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "1");
 });
 
 afterEach(() => {
@@ -46,24 +46,21 @@ describe("attachConsoleStdin", () => {
     expect(process.stdin.isTTY).toBe(true);
     expect(interactiveStdin()).toBe(42);
     expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
-    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
   });
 
-  it("prefers ZXCZ_DESKTOP_CLI_LAUNCHER, falls back when blank, and clears both vars", async () => {
+  it("reads ZXCZ_DESKTOP_CLI_LAUNCHER, ignores legacy T3CODE_DESKTOP_CLI_LAUNCHER, and clears ZXCZ_DESKTOP_CLI_LAUNCHER", async () => {
     vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "0");
     vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "1");
     let mod = await import("./consoleStdin.ts");
     expect(mod.attachConsoleStdin()).toBeUndefined();
     expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
-    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
 
     vi.resetModules();
     vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "  ");
     vi.stubEnv("T3CODE_DESKTOP_CLI_LAUNCHER", "1");
     mod = await import("./consoleStdin.ts");
-    expect(mod.attachConsoleStdin()).toBe(42);
+    expect(mod.attachConsoleStdin()).toBeUndefined();
     expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
-    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
 
     vi.resetModules();
     vi.stubEnv("ZXCZ_DESKTOP_CLI_LAUNCHER", "1");
@@ -71,7 +68,6 @@ describe("attachConsoleStdin", () => {
     mod = await import("./consoleStdin.ts");
     expect(mod.attachConsoleStdin()).toBe(42);
     expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
-    expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
   });
 
   it("releases console reads when the picker pauses stdin before launching an agent", async () => {
@@ -124,13 +120,13 @@ describe("attachConsoleStdin", () => {
     async (scenario) => {
       if (scenario === "console input") io.isatty.mockReturnValue(true);
       if (scenario === "redirected output") io.isatty.mockReturnValue(false);
-      if (scenario === "unmarked process") delete process.env.T3CODE_DESKTOP_CLI_LAUNCHER;
+      if (scenario === "unmarked process") delete process.env.ZXCZ_DESKTOP_CLI_LAUNCHER;
       if (scenario === "non-Windows") io.platform.mockReturnValue("darwin");
       const { attachConsoleStdin, interactiveStdin } = await import("./consoleStdin.ts");
       expect(attachConsoleStdin()).toBeUndefined();
       expect(interactiveStdin()).toBe("inherit");
       expect(io.open).not.toHaveBeenCalled();
-      expect(process.env.T3CODE_DESKTOP_CLI_LAUNCHER).toBeUndefined();
+      expect(process.env.ZXCZ_DESKTOP_CLI_LAUNCHER).toBeUndefined();
     },
   );
 

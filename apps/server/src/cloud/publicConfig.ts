@@ -117,7 +117,7 @@ export class HostedAppConfigurationError extends Schema.TaggedError<HostedAppCon
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "T3 Connect login and hosted agent approval are disabled. Set ZXCZ_HOSTED_APP_URL (or T3CODE_HOSTED_APP_URL) to a valid HTTPS origin (or HTTP loopback origin).";
+    return "T3 Connect login and hosted agent approval are disabled. Set ZXCZ_HOSTED_APP_URL to a valid HTTPS origin (or HTTP loopback origin).";
   }
 }
 

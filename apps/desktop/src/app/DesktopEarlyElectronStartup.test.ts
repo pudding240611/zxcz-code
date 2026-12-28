@@ -13,7 +13,7 @@ describe("DesktopEarlyElectronStartup", () => {
 
   it("reads the persisted linux password-store preference before Electron is ready", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
-      env: { T3CODE_HOME: "/home/user/.t3-test" },
+      env: { ZXCZ_HOME: "/home/user/.t3-test" },
       homeDirectory: "/home/user",
       joinPath,
       readFileString: (path) => {
@@ -25,7 +25,7 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "kwallet6");
   });
 
-  it("prefers ZXCZ_HOME over T3CODE_HOME and falls back when ZXCZ_HOME is whitespace", () => {
+  it("reads ZXCZ_HOME and ignores legacy T3CODE_HOME", () => {
     const seenPaths: Array<string> = [];
     const read = (env: NodeJS.ProcessEnv) =>
       resolveEarlyLinuxPasswordStorePreference({
@@ -42,11 +42,11 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(read({ ZXCZ_HOME: "  \t ", T3CODE_HOME: "/legacy-home" }), "kwallet6");
     assert.deepEqual(seenPaths, [
       "/zxcz-home/userdata/desktop-settings.json",
-      "/legacy-home/userdata/desktop-settings.json",
+      "/home/user/.zxcz/userdata/desktop-settings.json",
     ]);
   });
 
-  it("uses Plan B default home resolution when home env vars are unset", () => {
+  it("defaults to ~/.zxcz when ZXCZ_HOME is unset", () => {
     const readWith = (existing: ReadonlyArray<string>) => {
       let seenPath: string | undefined;
       const present = new Set(existing);
@@ -64,7 +64,7 @@ describe("DesktopEarlyElectronStartup", () => {
     };
 
     assert.equal(readWith([]), "/home/user/.zxcz/userdata/desktop-settings.json");
-    assert.equal(readWith(["/home/user/.t3"]), "/home/user/.t3/userdata/desktop-settings.json");
+    assert.equal(readWith(["/home/user/.t3"]), "/home/user/.zxcz/userdata/desktop-settings.json");
     assert.equal(
       readWith(["/home/user/.t3", "/home/user/.zxcz"]),
       "/home/user/.zxcz/userdata/desktop-settings.json",
@@ -73,7 +73,7 @@ describe("DesktopEarlyElectronStartup", () => {
 
   it("accepts JSONC in the early desktop settings file", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
-      env: { T3CODE_HOME: "/home/user/.t3-test" },
+      env: { ZXCZ_HOME: "/home/user/.t3-test" },
       homeDirectory: "/home/user",
       joinPath,
       readFileString: () => `{
@@ -179,7 +179,7 @@ describe("DesktopEarlyElectronStartup", () => {
 
 describe("Linux device scale persistence failures", () => {
   const input = {
-    env: { T3CODE_HOME: "/isolated" },
+    env: { ZXCZ_HOME: "/isolated" },
     homeDirectory: "/home/user",
     joinPath: NodePath.posix.join,
   };

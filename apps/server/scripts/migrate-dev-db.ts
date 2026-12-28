@@ -140,21 +140,12 @@ interface KeptProject {
 const resolveDefaultSharedHome = Effect.fn("resolveMigrateDevDbSharedHome")(function* (
   override: string | undefined,
 ) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (override !== undefined) {
     return path.resolve(override);
   }
   const home = yield* HostProcess.HomeDirectory;
-  const zxczHome = path.resolve(path.join(home, ".zxcz"));
-  if (yield* fs.exists(zxczHome).pipe(Effect.orElseSucceed(() => false))) {
-    return zxczHome;
-  }
-  const legacyHome = path.resolve(path.join(home, ".t3"));
-  if (yield* fs.exists(legacyHome).pipe(Effect.orElseSucceed(() => false))) {
-    return legacyHome;
-  }
-  return zxczHome;
+  return path.resolve(path.join(home, ".zxcz"));
 });
 
 const protectedSharedHomes = resolveProtectedHomes;

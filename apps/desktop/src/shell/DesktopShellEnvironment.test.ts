@@ -464,7 +464,7 @@ describe("DesktopShellEnvironment", () => {
             NODE_EXTRA_CA_CERTS: "/cached/ca.pem",
             SSL_CERT_FILE: "/cached/cert.pem",
             SSL_CERT_DIR: "/cached/certs",
-            T3CODE_TELEMETRY_ENABLED: "false",
+            ZXCZ_TELEMETRY_ENABLED: "false",
             SSH_AUTH_SOCK: "/stale.sock",
             NODE_OPTIONS: "--bad",
           },
@@ -505,7 +505,7 @@ describe("DesktopShellEnvironment", () => {
         assert.equal(env.NODE_EXTRA_CA_CERTS, "/launcher/ca.pem");
         assert.equal(env.SSL_CERT_FILE, "");
         assert.equal(env.SSL_CERT_DIR, "/cached/certs");
-        assert.equal(env.T3CODE_TELEMETRY_ENABLED, "false");
+        assert.equal(env.ZXCZ_TELEMETRY_ENABLED, "false");
         assert.equal(env.SSH_AUTH_SOCK, "/current.sock");
         assert.isUndefined(env.NODE_OPTIONS);
         assert.equal(yield* fs.readFileString(cachePath), contents);
@@ -1098,16 +1098,16 @@ describe("DesktopShellEnvironment", () => {
         platform: "win32",
         handler: (command) =>
           command._tag === "StandardCommand" &&
-          String(command.args.at(-1)).includes("T3CODE_TELEMETRY_ENABLED")
+          String(command.args.at(-1)).includes("ZXCZ_TELEMETRY_ENABLED")
             ? envOutput({
                 PATH: "C:\\Windows\\System32",
-                T3CODE_TELEMETRY_ENABLED: "false",
+                ZXCZ_TELEMETRY_ENABLED: "false",
                 DO_NOT_TRACK: "1",
               })
             : envOutput({ PATH: "C:\\Windows\\System32" }),
       });
 
-      assert.equal(env.T3CODE_TELEMETRY_ENABLED, "false");
+      assert.equal(env.ZXCZ_TELEMETRY_ENABLED, "false");
       assert.equal(env.DO_NOT_TRACK, "1");
     }),
   );
@@ -1156,37 +1156,33 @@ describe("DesktopShellEnvironment", () => {
     }),
   );
 
-  it.effect(
-    "hydrates ZXCZ_* and T3CODE_* shell vars with ZXCZ_* precedence, blank fallback, and inherited protection",
-    () =>
-      Effect.gen(function* () {
-        const env: NodeJS.ProcessEnv = {
-          SHELL: "/bin/zsh",
-          PATH: "/usr/bin",
-          T3CODE_RELEASE_BASE_URL: "https://inherited.example",
-        };
+  it.effect("hydrates ZXCZ_* shell vars while protecting inherited ZXCZ_* values", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = {
+        SHELL: "/bin/zsh",
+        PATH: "/usr/bin",
+        ZXCZ_RELEASE_BASE_URL: "https://inherited.example",
+      };
 
-        yield* runShellEnvironment({
-          env,
-          platform: "darwin",
-          handler: () =>
-            envOutput({
-              PATH: "/opt/homebrew/bin:/usr/bin",
-              ZXCZ_FEATURE_FLAGS: "new_flag",
-              T3CODE_FEATURE_FLAGS: "old_flag",
-              ZXCZ_TELEMETRY_ENABLED: "   ",
-              T3CODE_TELEMETRY_ENABLED: "false",
-              ZXCZ_RELEASE_BASE_URL: "https://shell.example",
-            }),
-        });
+      yield* runShellEnvironment({
+        env,
+        platform: "darwin",
+        handler: () =>
+          envOutput({
+            PATH: "/opt/homebrew/bin:/usr/bin",
+            ZXCZ_FEATURE_FLAGS: "new_flag",
+            T3CODE_FEATURE_FLAGS: "old_flag",
+            ZXCZ_TELEMETRY_ENABLED: "   ",
+            T3CODE_TELEMETRY_ENABLED: "false",
+            ZXCZ_RELEASE_BASE_URL: "https://shell.example",
+          }),
+      });
 
-        assert.equal(env.ZXCZ_FEATURE_FLAGS, "new_flag");
-        assert.equal(env.T3CODE_FEATURE_FLAGS, "new_flag");
-        assert.equal(env.ZXCZ_TELEMETRY_ENABLED, "false");
-        assert.equal(env.T3CODE_TELEMETRY_ENABLED, "false");
-        // Shell ZXCZ_* must not shadow an inherited T3CODE_* setting.
-        assert.isUndefined(env.ZXCZ_RELEASE_BASE_URL);
-        assert.equal(env.T3CODE_RELEASE_BASE_URL, "https://inherited.example");
-      }),
+      assert.equal(env.ZXCZ_FEATURE_FLAGS, "new_flag");
+      assert.isUndefined(env.T3CODE_FEATURE_FLAGS);
+      assert.isUndefined(env.ZXCZ_TELEMETRY_ENABLED);
+      assert.isUndefined(env.T3CODE_TELEMETRY_ENABLED);
+      assert.equal(env.ZXCZ_RELEASE_BASE_URL, "https://inherited.example");
+    }),
   );
 });

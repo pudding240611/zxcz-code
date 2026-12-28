@@ -28,13 +28,13 @@ describe("codexAppServerArgs", () => {
     {
       name: "preserves an escaped trailing space in the environment override",
       launchArgs: "--strict-config",
-      environment: { T3CODE_CODEX_LAUNCH_ARGS: "--cloud-skills-snapshot skills.json\\ " },
+      environment: { ZXCZ_CODEX_LAUNCH_ARGS: "--cloud-skills-snapshot skills.json\\ " },
       expected: ["--cloud-skills-snapshot", "skills.json "],
     },
     {
       name: "uses configured arguments when the environment override is blank",
       launchArgs: "--strict-config",
-      environment: { T3CODE_CODEX_LAUNCH_ARGS: " \t " },
+      environment: { ZXCZ_CODEX_LAUNCH_ARGS: " \t " },
       version: "0.167.0",
       expected: ["--strict-config"],
     },
@@ -173,19 +173,17 @@ describe("resolveCodexInstanceLaunch", () => {
     "resolves $setupMode launch configuration without forwarding host-only settings ($value)",
     ({ setupMode, value, expected }) =>
       Effect.gen(function* () {
-        const host = { PATH: "/bin", T3CODE_CODEX_LAUNCH_ARGS: "--profile host" };
+        const host = { PATH: "/bin", ZXCZ_CODEX_LAUNCH_ARGS: "--profile host" };
         const environment =
-          value === undefined
-            ? []
-            : [{ name: "T3CODE_CODEX_LAUNCH_ARGS", value, sensitive: false }];
+          value === undefined ? [] : [{ name: "ZXCZ_CODEX_LAUNCH_ARGS", value, sensitive: false }];
         const launch = yield* resolveCodexInstanceLaunch(
           { setupMode, launchArgs: "--profile configured" },
           environment,
           host,
         );
         NodeAssert.equal(launch.launchArgs, expected);
-        NodeAssert.equal(launch.environment.T3CODE_CODEX_LAUNCH_ARGS, undefined);
-        NodeAssert.equal(host.T3CODE_CODEX_LAUNCH_ARGS, "--profile host");
+        NodeAssert.equal(launch.environment.ZXCZ_CODEX_LAUNCH_ARGS, undefined);
+        NodeAssert.equal(host.ZXCZ_CODEX_LAUNCH_ARGS, "--profile host");
       }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 });

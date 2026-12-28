@@ -36,11 +36,11 @@ it.effect.each(["primary", "blank primary", "empty primary", "invalid primary"] 
     return Effect.gen(function* () {
       const collector = yield* OptimizationProposals.OptimizationProposals;
       const check = collector.checkEnrollment("session", projectId);
-      if (mode === "empty primary" || mode === "invalid primary") {
+      if (mode === "primary") {
+        yield* check;
+      } else {
         const refused = yield* Effect.flip(check);
         assert.equal(refused.reason, "source_not_enrolled");
-      } else {
-        yield* check;
       }
     }).pipe(Effect.provide(layerCollector.pipe(Layer.provide(env))));
   },

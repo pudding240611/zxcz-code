@@ -1385,7 +1385,6 @@ export function parseRunnerMetricsSnapshot(rawText: string): RunnerMetricsSnapsh
 
 export const resolveDefaultDiagFilePath = Effect.fn("remoteDiagReport.resolveDefaultPath")(
   function* () {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const configuredHome = yield* Effect.orElseSucceed(
       optionalZxczConfig("HOME", Config.String),
@@ -1402,12 +1401,7 @@ export const resolveDefaultDiagFilePath = Effect.fn("remoteDiagReport.resolveDef
             ? path.join(home, raw.slice(2))
             : path.resolve(raw);
     } else {
-      const zxczDir = path.join(home, ".zxcz");
-      const legacyDir = path.join(home, ".t3");
-      const zxczExists = yield* fs.exists(zxczDir).pipe(Effect.orElseSucceed(() => false));
-      const legacyExists =
-        !zxczExists && (yield* fs.exists(legacyDir).pipe(Effect.orElseSucceed(() => false)));
-      baseDir = legacyExists ? legacyDir : zxczDir;
+      baseDir = path.join(home, ".zxcz");
     }
     return path.join(baseDir, "userdata", "logs", "remote-diag.jsonl");
   },
@@ -1862,7 +1856,7 @@ const remoteDiagReportCommand = Command.make(
   {
     file: Flag.String("file").pipe(
       Flag.withDescription(
-        "Path to remote-diag.jsonl (defaults to <ZXCZ_HOME|T3CODE_HOME|~/.zxcz|~/.t3>/userdata/logs/remote-diag.jsonl).",
+        "Path to remote-diag.jsonl (defaults to <ZXCZ_HOME|~/.zxcz>/userdata/logs/remote-diag.jsonl).",
       ),
       Flag.optional,
     ),

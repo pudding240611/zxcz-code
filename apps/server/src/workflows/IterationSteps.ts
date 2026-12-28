@@ -1,4 +1,4 @@
-import { optionalEnvStringWithAlias } from "../config.ts";
+import { optionalEnvString } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -163,10 +163,7 @@ export const layer = Layer.effect(
     const workspace = yield* IterationWorkspace;
     const verification = yield* RevisionVerification;
     const { getEnvironmentId } = yield* ServerEnvironment;
-    const configured = yield* optionalEnvStringWithAlias(
-      "ZXCZ_WORKFLOW_PROJECTS",
-      "T3CODE_WORKFLOW_PROJECTS",
-    );
+    const configured = yield* optionalEnvString("WORKFLOW_PROJECTS");
     const enrollment = Option.flatMap(configured, DecodeEnrollments);
 
     const enrolled = (owner: ClaimOwner, projectId: ProjectId) => {

@@ -180,18 +180,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   );
 
   const testEnv = {
-    ...(options.env?.T3CODE_HOME === undefined
-      ? { ZXCZ_HOME: `/tmp/t3-desktop-updates-test-${process.pid}` }
-      : {}),
-    T3CODE_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
-    ...(options.env?.T3CODE_DESKTOP_MOCK_UPDATES === undefined
-      ? { ZXCZ_DESKTOP_MOCK_UPDATES: "true" }
-      : {}),
-    T3CODE_DESKTOP_MOCK_UPDATES: "true",
-    ...(options.env?.T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT === undefined
-      ? { ZXCZ_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141" }
-      : {}),
-    T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
+    ZXCZ_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
+    ZXCZ_DESKTOP_MOCK_UPDATES: "true",
+    ZXCZ_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
     ...options.env,
   };
 

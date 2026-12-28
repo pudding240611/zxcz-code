@@ -21,12 +21,9 @@ it.each([
         "</dict>",
       ].join("\n"),
   },
-])("$name prefers a nonblank zxcz home and still reads legacy installs", ({ unit }) => {
-  expect(serviceUnitBaseDirOf(unit(undefined, "/example/legacy home"))).toBe(
-    "/example/legacy home",
-  );
-  expect(serviceUnitBaseDirOf(unit("", "/example/legacy home"))).toBe("/example/legacy home");
-  expect(serviceUnitBaseDirOf(unit(" \t ", "/example/legacy home"))).toBe("/example/legacy home");
+])("$name reads nonblank ZXCZ_HOME and ignores legacy T3CODE_HOME", ({ unit }) => {
+  expect(serviceUnitBaseDirOf(unit(undefined, "/example/legacy home"))).toBeUndefined();
+  expect(serviceUnitBaseDirOf(unit(" \t ", "/example/legacy home"))).toBeUndefined();
   expect(serviceUnitBaseDirOf(unit("/example/new home ", "/example/legacy home"))).toBe(
     "/example/new home ",
   );
@@ -63,9 +60,12 @@ it.each([
         "</dict>",
       ].join("\n"),
   },
-])("$name prefers nonblank ZXCZ_INSTALL_BIN_DIR and falls back to legacy", ({ unit }) => {
-  expect(serviceUnitInstallBinDirOf(unit(undefined, "/legacy/bin"))).toBe("/legacy/bin");
-  expect(serviceUnitInstallBinDirOf(unit("  ", "/legacy/bin"))).toBe("/legacy/bin");
-  expect(serviceUnitInstallBinDirOf(unit("/zxcz/bin", "/legacy/bin"))).toBe("/zxcz/bin");
-  expect(serviceUnitInstallBinDirOf(unit("  ", " \t "))).toBeUndefined();
-});
+])(
+  "$name reads nonblank ZXCZ_INSTALL_BIN_DIR and ignores legacy T3CODE_INSTALL_BIN_DIR",
+  ({ unit }) => {
+    expect(serviceUnitInstallBinDirOf(unit(undefined, "/legacy/bin"))).toBeUndefined();
+    expect(serviceUnitInstallBinDirOf(unit("  ", "/legacy/bin"))).toBeUndefined();
+    expect(serviceUnitInstallBinDirOf(unit("/zxcz/bin", "/legacy/bin"))).toBe("/zxcz/bin");
+    expect(serviceUnitInstallBinDirOf(unit("  ", " \t "))).toBeUndefined();
+  },
+);

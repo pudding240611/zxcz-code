@@ -47,11 +47,11 @@ jobs:
     timeout-minutes: ${{ inputs.runner == 'macos-26-intel' && 180 || 60 }}
     env:
       APP_VARIANT: production
-      T3CODE_IOS_PERSONAL_TEAM: "1"
-      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: de.zxcz.code
-      T3CODE_MOBILE_APP_NAME: zxcz Code
-      T3CODE_MOBILE_UPDATES_ENABLED: "0"
-      T3CODE_TELEMETRY_ENABLED: "false"
+      ZXCZ_IOS_PERSONAL_TEAM: "1"
+      ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID: de.zxcz.code
+      ZXCZ_MOBILE_APP_NAME: zxcz Code
+      ZXCZ_MOBILE_UPDATES_ENABLED: "0"
+      ZXCZ_TELEMETRY_ENABLED: "false"
       NODE_OPTIONS: --max-old-space-size=8192
 
     steps:
@@ -85,8 +85,8 @@ jobs:
           fi
           tag="ios-v${version}-b${build_number}"
           ipa_name="zxcz-code-${version}-b${build_number}-ios-sidestore.ipa"
-          echo "T3CODE_MOBILE_VERSION=$version" >> "$GITHUB_ENV"
-          echo "T3CODE_MOBILE_IOS_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
+          echo "ZXCZ_MOBILE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "ZXCZ_MOBILE_IOS_BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

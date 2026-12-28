@@ -3108,9 +3108,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       increment(terminalSessionsTotal, { lifecycle: eventType }).pipe(
         Effect.andThen(
           Effect.gen(function* () {
-            const runtimeHasShellOverride =
-              session.runtimeEnv?.ZXCZ_TERMINAL_SHELL !== undefined ||
-              session.runtimeEnv?.T3CODE_TERMINAL_SHELL !== undefined;
+            const runtimeHasShellOverride = session.runtimeEnv?.ZXCZ_TERMINAL_SHELL !== undefined;
             const configuredTerminalShell = runtimeHasShellOverride
               ? (readZxczEnv(session.runtimeEnv ?? {}, "TERMINAL_SHELL") ?? "")
               : readZxczEnv(baseEnv, "TERMINAL_SHELL");

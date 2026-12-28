@@ -63,7 +63,7 @@ const layers = Layer.merge(McpHttpServer.layerProposalsToolkit, McpHttpServer.la
       Layer.provide(
         ConfigProvider.layer(
           ConfigProvider.fromUnknown({
-            T3CODE_PROPOSAL_SOURCE_PROJECTS: JSON.stringify({ [sessionId]: [projectId] }),
+            ZXCZ_PROPOSAL_SOURCE_PROJECTS: JSON.stringify({ [sessionId]: [projectId] }),
           }),
         ),
       ),

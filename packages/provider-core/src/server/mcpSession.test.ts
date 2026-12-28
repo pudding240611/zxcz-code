@@ -30,31 +30,11 @@ describe("device CLI environment", () => {
 });
 
 describe("isBuiltinMcpDisabledByEnv", () => {
-  it("supports T3CODE_ fallback, ZXCZ_ precedence, and blank ZXCZ_ fallback", () => {
-    expect(isBuiltinMcpDisabledByEnv({ T3CODE_DISABLE_BUILTIN_MCP: "1" })).toBe(true);
-    expect(
-      isBuiltinMcpDisabledByEnv({
-        ZXCZ_DISABLE_BUILTIN_MCP: "0",
-        T3CODE_DISABLE_BUILTIN_MCP: "1",
-      }),
-    ).toBe(false);
-    expect(
-      isBuiltinMcpDisabledByEnv({
-        ZXCZ_DISABLE_BUILTIN_MCP: "true",
-        T3CODE_DISABLE_BUILTIN_MCP: "0",
-      }),
-    ).toBe(true);
-    expect(
-      isBuiltinMcpDisabledByEnv({
-        ZXCZ_DISABLE_BUILTIN_MCP: "   ",
-        T3CODE_DISABLE_BUILTIN_MCP: "1",
-      }),
-    ).toBe(true);
-    expect(
-      isBuiltinMcpDisabledByEnv({
-        ZXCZ_DISABLE_BUILTIN_MCP: "",
-        T3CODE_DISABLE_BUILTIN_MCP: "true",
-      }),
-    ).toBe(true);
+  it("reads ZXCZ_DISABLE_BUILTIN_MCP and ignores legacy T3CODE_DISABLE_BUILTIN_MCP", () => {
+    expect(isBuiltinMcpDisabledByEnv({ T3CODE_DISABLE_BUILTIN_MCP: "1" })).toBe(false);
+    expect(isBuiltinMcpDisabledByEnv({ ZXCZ_DISABLE_BUILTIN_MCP: "0" })).toBe(false);
+    expect(isBuiltinMcpDisabledByEnv({ ZXCZ_DISABLE_BUILTIN_MCP: "1" })).toBe(true);
+    expect(isBuiltinMcpDisabledByEnv({ ZXCZ_DISABLE_BUILTIN_MCP: "true" })).toBe(true);
+    expect(isBuiltinMcpDisabledByEnv({ ZXCZ_DISABLE_BUILTIN_MCP: "   " })).toBe(false);
   });
 });

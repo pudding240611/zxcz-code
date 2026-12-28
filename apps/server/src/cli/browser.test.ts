@@ -141,9 +141,9 @@ it.effect.each([
 it.effect.each([
   { label: "fresh home defaults to ~/.zxcz", existing: [], expectedHome: "/home/me/.zxcz" },
   {
-    label: "legacy-only home stays on ~/.t3",
+    label: "legacy-only home still defaults to ~/.zxcz",
     existing: ["/home/me/.t3"],
-    expectedHome: "/home/me/.t3",
+    expectedHome: "/home/me/.zxcz",
   },
   {
     label: "both homes prefer ~/.zxcz",

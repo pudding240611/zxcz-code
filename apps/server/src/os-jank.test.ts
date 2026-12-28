@@ -178,9 +178,6 @@ effectIt.effect(
               "__T3CODE_ENV_ZXCZ_FEATURE_FLAGS_START__",
               "zxcz_flag",
               "__T3CODE_ENV_ZXCZ_FEATURE_FLAGS_END__",
-              "__T3CODE_ENV_T3CODE_FEATURE_FLAGS_START__",
-              "tanstack_source",
-              "__T3CODE_ENV_T3CODE_FEATURE_FLAGS_END__",
             ].join("\n"),
           ),
       ),
@@ -192,7 +189,6 @@ effectIt.effect(
             PATH: "/usr/bin",
             JAVA_HOME: "/custom/jdk",
             ZXCZ_FEATURE_FLAGS: "",
-            T3CODE_FEATURE_FLAGS: "",
           };
 
           for (const env of [missing, explicit]) {
@@ -207,8 +203,6 @@ effectIt.effect(
           assert.equal(explicit.JAVA_HOME, "/custom/jdk");
           assert.equal(missing.ZXCZ_FEATURE_FLAGS, "zxcz_flag");
           assert.equal(explicit.ZXCZ_FEATURE_FLAGS, "");
-          assert.equal(missing.T3CODE_FEATURE_FLAGS, "tanstack_source");
-          assert.equal(explicit.T3CODE_FEATURE_FLAGS, "");
         }),
       (probe) => Effect.sync(() => probe.mockRestore()),
     ),
@@ -288,49 +282,39 @@ effectIt.effect("adds a directory an installer wrote to the registry after launc
   }),
 );
 
-effectIt.effect(
-  "resolveBaseDir defaults fresh installs to ~/.zxcz, keeps existing ~/.t3, and honors explicit paths",
-  () =>
-    Effect.gen(function* () {
-      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-resolve-base-dir-"));
-      try {
-        const resolveWithFs = (home: string, raw?: string) =>
-          resolveBaseDir(raw).pipe(
-            Effect.provideService(HostProcess.HomeDirectory, home),
-            Effect.provide(NodeServices.layer),
-          );
-        const resolveWithoutFs = (home: string, raw?: string) =>
-          resolveBaseDir(raw).pipe(
-            Effect.provideService(HostProcess.HomeDirectory, home),
-            Effect.provide(NodePathLayer.layer),
-          );
+effectIt.effect("resolveBaseDir defaults to ~/.zxcz and honors explicit paths", () =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-resolve-base-dir-"));
+    try {
+      const resolveWithFs = (home: string, raw?: string) =>
+        resolveBaseDir(raw).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(NodeServices.layer),
+        );
+      const resolveWithoutFs = (home: string, raw?: string) =>
+        resolveBaseDir(raw).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(NodePathLayer.layer),
+        );
 
-        const freshHome = NodePath.join(root, "fresh");
-        NodeFS.mkdirSync(freshHome, { recursive: true });
-        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
-          assert.equal(yield* resolve(freshHome, undefined), NodePath.join(freshHome, ".zxcz"));
-          assert.equal(yield* resolve(freshHome, "   "), NodePath.join(freshHome, ".zxcz"));
-        }
-
-        const legacyHome = NodePath.join(root, "legacy");
-        NodeFS.mkdirSync(NodePath.join(legacyHome, ".t3"), { recursive: true });
-        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
-          assert.equal(yield* resolve(legacyHome, undefined), NodePath.join(legacyHome, ".t3"));
-        }
-        assert.isFalse(NodeFS.existsSync(NodePath.join(legacyHome, ".zxcz")));
-
-        const bothHome = NodePath.join(root, "both");
-        NodeFS.mkdirSync(NodePath.join(bothHome, ".t3"), { recursive: true });
-        NodeFS.mkdirSync(NodePath.join(bothHome, ".zxcz"), { recursive: true });
-        for (const resolve of [resolveWithFs, resolveWithoutFs]) {
-          assert.equal(yield* resolve(bothHome, undefined), NodePath.join(bothHome, ".zxcz"));
-          assert.equal(
-            yield* resolve(legacyHome, "~/custom-home"),
-            NodePath.join(legacyHome, "custom-home"),
-          );
-        }
-      } finally {
-        NodeFS.rmSync(root, { recursive: true, force: true });
+      const freshHome = NodePath.join(root, "fresh");
+      NodeFS.mkdirSync(freshHome, { recursive: true });
+      for (const resolve of [resolveWithFs, resolveWithoutFs]) {
+        assert.equal(yield* resolve(freshHome, undefined), NodePath.join(freshHome, ".zxcz"));
+        assert.equal(yield* resolve(freshHome, "   "), NodePath.join(freshHome, ".zxcz"));
       }
-    }),
+
+      const legacyHome = NodePath.join(root, "legacy");
+      NodeFS.mkdirSync(NodePath.join(legacyHome, ".t3"), { recursive: true });
+      for (const resolve of [resolveWithFs, resolveWithoutFs]) {
+        assert.equal(yield* resolve(legacyHome, undefined), NodePath.join(legacyHome, ".zxcz"));
+        assert.equal(
+          yield* resolve(legacyHome, "~/custom-home"),
+          NodePath.join(legacyHome, "custom-home"),
+        );
+      }
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  }),
 );

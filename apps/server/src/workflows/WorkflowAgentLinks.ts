@@ -193,8 +193,7 @@ export const make = Effect.gen(function* () {
     const canFallbackToJsonReply = (error: WorkflowAgentError) =>
       input.allowJsonReply === true &&
       input.outputSchema !== undefined &&
-      (error.reason.includes(BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE) ||
-        error.reason.includes("T3CODE_DISABLE_BUILTIN_MCP"));
+      error.reason.includes(BUILTIN_MCP_OUTPUT_SCHEMA_UNAVAILABLE);
     if (input.thread !== undefined) {
       if (input.launch !== undefined) return yield* launchOnContinue;
       const sendToRemote = (includeSchema: boolean, clientRequestId: string) =>

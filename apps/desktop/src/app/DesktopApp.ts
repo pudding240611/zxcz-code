@@ -43,7 +43,6 @@ import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
 
@@ -79,7 +78,7 @@ export class DesktopDevelopmentBackendPortRequiredError extends Schema.TaggedErr
   {},
 ) {
   override get message(): string {
-    return "ZXCZ_PORT (or T3CODE_PORT) is required in desktop development.";
+    return "ZXCZ_PORT is required in desktop development.";
   }
 }
 
@@ -176,7 +175,7 @@ const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
 
 // Spawns the local backend as soon as the protocol, IPC, and legacy storage that every window needs exist.
 /**
- * The server reads ZXCZ_FEATURE_FLAGS / T3CODE_FEATURE_FLAGS once at start, from the value cached
+ * The server reads ZXCZ_FEATURE_FLAGS once at start, from the value cached
  * at the last discovery. When the login shell now sets different flags, restart it so they apply.
  */
 const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange")(function* (
@@ -184,11 +183,10 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
 ) {
   const state = yield* DesktopState.DesktopState;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
-  const readFeatureFlags = (env: Readonly<Record<string, string | null | undefined>>) =>
-    preferredZxczEnvValue(
-      env.ZXCZ_FEATURE_FLAGS ?? undefined,
-      env.T3CODE_FEATURE_FLAGS ?? undefined,
-    );
+  const readFeatureFlags = (env: Readonly<Record<string, string | null | undefined>>) => {
+    const value = env.ZXCZ_FEATURE_FLAGS ?? undefined;
+    return value !== undefined && value.trim() !== "" ? value : undefined;
+  };
   let startedWith = readFeatureFlags(yield* HostProcess.Environment);
   yield* shellEnvironment.updates.pipe(
     Stream.filter((snapshot) => snapshot.discovered),

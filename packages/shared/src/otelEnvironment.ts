@@ -78,8 +78,8 @@ const flag = (
   );
 
 // `Config.Boolean`'s literals, which effect does not export on their own.
-const T3CODE_TRUE = ["true", "yes", "on", "1", "y"];
-const T3CODE_FALSE = ["false", "no", "off", "0", "n"];
+const ZXCZ_TRUE = ["true", "yes", "on", "1", "y"];
+const ZXCZ_FALSE = ["false", "no", "off", "0", "n"];
 
 const RESOURCE_ATTRIBUTES = "OTEL_RESOURCE_ATTRIBUTES";
 
@@ -255,15 +255,9 @@ const endpointSignal = (name: OtlpSignalName, own: Settings, generic: Settings):
 const sdkFlags = {
   zxcz: flag(
     "ZXCZ_OTEL_SDK_DISABLED",
-    T3CODE_TRUE,
-    T3CODE_FALSE,
+    ZXCZ_TRUE,
+    ZXCZ_FALSE,
     (value) => `ZXCZ_OTEL_SDK_DISABLED=${value} is not a yes or a no and was ignored`,
-  ),
-  t3: flag(
-    "T3CODE_OTEL_SDK_DISABLED",
-    T3CODE_TRUE,
-    T3CODE_FALSE,
-    (value) => `T3CODE_OTEL_SDK_DISABLED=${value} is not a yes or a no and was ignored`,
   ),
   // OTEL booleans are true only for case-insensitive true; warn on unrecognized values.
   spec: flag(
@@ -288,8 +282,8 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
     logs: exporter("OTEL_LOGS_EXPORTER"),
   }),
 }).pipe(
-  Effect.map(({ zxcz, t3, spec, resource, generic, exporters, ...own }) => {
-    const disabled = zxcz.value ?? t3.value ?? spec.value ?? false;
+  Effect.map(({ zxcz, spec, resource, generic, exporters, ...own }) => {
+    const disabled = zxcz.value ?? spec.value ?? false;
     const signals = disabled
       ? undefined
       : {
@@ -302,7 +296,6 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
     );
     const warnings = [
       zxcz.warning,
-      zxcz.value === undefined ? t3.warning : undefined,
       spec.warning,
       resource.warning,
       ...Array.from(used, (setting) => setting.warning),
@@ -311,9 +304,7 @@ export const load: Effect.Effect<OtelEnvironment> = Config.all({
       warnings.push(
         zxcz.value
           ? "ZXCZ_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
-          : t3.value
-            ? "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it"
-            : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set ZXCZ_OTEL_SDK_DISABLED=false to export anyway",
+          : "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set ZXCZ_OTEL_SDK_DISABLED=false to export anyway",
       );
     }
     return {
@@ -345,7 +336,7 @@ const CI_VARIABLES = [
   "APPVEYOR",
 ] as const;
 
-/** CI runs are not installs, so telemetry is off there unless `ZXCZ_TELEMETRY_ENABLED` or `T3CODE_TELEMETRY_ENABLED` says otherwise. */
+/** CI runs are not installs, so telemetry is off there unless `ZXCZ_TELEMETRY_ENABLED` says otherwise. */
 export const isCiEnvironment = (env: Readonly<Record<string, string | undefined>>) =>
   CI_VARIABLES.some((name) => {
     const value = env[name]?.trim().toLowerCase();
@@ -354,22 +345,22 @@ export const isCiEnvironment = (env: Readonly<Record<string, string | undefined>
 
 /** The cross-tool `DO_NOT_TRACK=1` convention turns off product analytics and relay tracing. */
 export const isDoNotTrackSet = (env: Readonly<Record<string, string | undefined>>) =>
-  T3CODE_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
+  ZXCZ_TRUE.includes(env.DO_NOT_TRACK?.trim().toLowerCase() ?? "");
 
 export const isRelayTracingEnabled = (env: Readonly<Record<string, string | undefined>>) =>
   Config.all(sdkFlags).pipe(
-    Effect.map(({ zxcz, t3, spec }) => {
+    Effect.map(({ zxcz, spec }) => {
       const raw = readZxczEnv(env, "TELEMETRY_ENABLED")?.trim().toLowerCase();
       const telemetry =
-        raw !== undefined && T3CODE_TRUE.includes(raw)
+        raw !== undefined && ZXCZ_TRUE.includes(raw)
           ? true
-          : raw !== undefined && T3CODE_FALSE.includes(raw)
+          : raw !== undefined && ZXCZ_FALSE.includes(raw)
             ? false
             : undefined;
       return (
         (telemetry ?? !isCiEnvironment(env)) &&
         !isDoNotTrackSet(env) &&
-        !(zxcz.value ?? t3.value ?? spec.value ?? false)
+        !(zxcz.value ?? spec.value ?? false)
       );
     }),
     Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),

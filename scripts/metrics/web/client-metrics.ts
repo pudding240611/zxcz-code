@@ -236,13 +236,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   }
   yield* forge.setupProject(project);
 
-  const dropped = new Set([
-    "ZXCZ_HOME",
-    "T3CODE_HOME",
-    "XDG_CONFIG_HOME",
-    "VITE_HTTP_URL",
-    "VITE_WS_URL",
-  ]);
+  const dropped = new Set(["ZXCZ_HOME", "XDG_CONFIG_HOME", "VITE_HTTP_URL", "VITE_WS_URL"]);
   const env: Record<string, string> = {
     ...Object.fromEntries(
       Object.entries(hostEnvironment).filter(
@@ -254,9 +248,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     PATH: [path.join(baseDir, "bin"), hostEnvironment.PATH ?? ""].join(":"),
     OTEL_SDK_DISABLED: "true",
     ZXCZ_DEV_SEED: "0",
-    T3CODE_DEV_SEED: "0",
     ZXCZ_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     ...SCENARIO_MACHINE_ENV,
     ...forge.env,
     // The fake GitHub's proxy only tunnels its host; the Browser case's headless shell downloads direct.

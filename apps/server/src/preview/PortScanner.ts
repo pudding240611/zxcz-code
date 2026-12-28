@@ -381,38 +381,25 @@ const lsofProcessIds = (raw: string): ReadonlyArray<number> => {
   return [...pids];
 };
 
-const LEGACY_AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
-const LEGACY_AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
 const AGENT_THREAD_ASSIGNMENT = new RegExp(`(?:^|\\s)${AGENT_THREAD_ENV}=(\\S+)`);
-const LEGACY_AGENT_THREAD_ASSIGNMENT = new RegExp(`(?:^|\\s)${LEGACY_AGENT_THREAD_ENV}=(\\S+)`);
 const AGENT_MCP_SERVER_ASSIGNMENT = new RegExp(`(?:^|\\s)${AGENT_MCP_SERVER_ENV}=`);
-const LEGACY_AGENT_MCP_SERVER_ASSIGNMENT = new RegExp(`(?:^|\\s)${LEGACY_AGENT_MCP_SERVER_ENV}=`);
 
 /** A browser an agent's tool drives listens only for DevTools, which is not a page to preview. */
 const DEVTOOLS_PORT_ARGUMENT = /(?:^|[\s\0])--remote-debugging-port=/;
 
 /** Reads `/proc/<pid>/environ`, whose entries are NUL-separated. */
 const parseProcEnvironThread = (raw: string): ThreadId | null => {
-  const entries = raw.split("\0");
-  for (const envName of [AGENT_THREAD_ENV, LEGACY_AGENT_THREAD_ENV]) {
-    const prefix = `${envName}=`;
-    const value = entries
-      .find((entry) => entry.startsWith(prefix))
-      ?.slice(prefix.length)
-      .trim();
-    if (value) return ThreadId.make(value);
-  }
-  return null;
+  const prefix = `${AGENT_THREAD_ENV}=`;
+  const value = raw
+    .split("\0")
+    .find((entry) => entry.startsWith(prefix))
+    ?.slice(prefix.length)
+    .trim();
+  return value ? ThreadId.make(value) : null;
 };
 
 const hasProcEnvironMcpServer = (raw: string): boolean =>
-  raw
-    .split("\0")
-    .some(
-      (entry) =>
-        entry.startsWith(`${AGENT_MCP_SERVER_ENV}=`) ||
-        entry.startsWith(`${LEGACY_AGENT_MCP_SERVER_ENV}=`),
-    );
+  raw.split("\0").some((entry) => entry.startsWith(`${AGENT_MCP_SERVER_ENV}=`));
 
 /**
  * A listener with an agent thread in its environment. An agent CLI is spawned directly by this
@@ -462,15 +449,11 @@ const parsePsEnvironmentRows = (raw: string): ReadonlyMap<number, PsEnvironmentR
   for (const line of raw.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line);
     if (!match) continue;
-    const value =
-      AGENT_THREAD_ASSIGNMENT.exec(match[3]!)?.[1] ??
-      LEGACY_AGENT_THREAD_ASSIGNMENT.exec(match[3]!)?.[1];
+    const value = AGENT_THREAD_ASSIGNMENT.exec(match[3]!)?.[1];
     rows.set(Number(match[1]), {
       parent: Number(match[2]),
       threadId: value && !DEVTOOLS_PORT_ARGUMENT.test(match[3]!) ? ThreadId.make(value) : null,
-      mcpServer:
-        AGENT_MCP_SERVER_ASSIGNMENT.test(match[3]!) ||
-        LEGACY_AGENT_MCP_SERVER_ASSIGNMENT.test(match[3]!),
+      mcpServer: AGENT_MCP_SERVER_ASSIGNMENT.test(match[3]!),
     });
   }
   return rows;

@@ -25,10 +25,7 @@ const readEnv = (
   suffix: string,
 ): string | undefined => {
   const current = env[`ZXCZ_${suffix}`];
-  if (current !== undefined && current.trim().length > 0) return current;
-  const legacy = env[`T3CODE_${suffix}`];
-  if (legacy !== undefined && legacy.trim().length > 0) return legacy;
-  return undefined;
+  return current !== undefined && current.trim().length > 0 ? current : undefined;
 };
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 // The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
@@ -41,7 +38,7 @@ const TELEMETRY_CHANNELS = ["stable", "nightly", "preview", "dev"];
 const telemetryChannel = readEnv(process.env, "TELEMETRY_CHANNEL")?.trim() || "dev";
 if (!TELEMETRY_CHANNELS.includes(telemetryChannel)) {
   throw new Error(
-    `ZXCZ_TELEMETRY_CHANNEL (or T3CODE_TELEMETRY_CHANNEL) must be one of ${TELEMETRY_CHANNELS.join(", ")}, got "${telemetryChannel}".`,
+    `ZXCZ_TELEMETRY_CHANNEL must be one of ${TELEMETRY_CHANNELS.join(", ")}, got "${telemetryChannel}".`,
   );
 }
 
@@ -69,7 +66,7 @@ if (packExecutable && !packExecutableTarget && process.versions.node !== cliNode
 }
 if (packExecutableTarget && !Object.hasOwn(SEA_TARGETS, packExecutableTarget)) {
   throw new Error(
-    `ZXCZ_PACK_EXE_TARGET (or T3CODE_PACK_EXE_TARGET) must be one of ${Object.keys(SEA_TARGETS).join(", ")}, got "${packExecutableTarget}".`,
+    `ZXCZ_PACK_EXE_TARGET must be one of ${Object.keys(SEA_TARGETS).join(", ")}, got "${packExecutableTarget}".`,
   );
 }
 const packExecutableTargets = packExecutableTarget

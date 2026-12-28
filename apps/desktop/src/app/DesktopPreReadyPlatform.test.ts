@@ -83,7 +83,7 @@ describe("DesktopPreReadyPlatform", () => {
   });
 
   it.effect("persists Linux scaling synchronously across relaunches and settings rewrites", () => {
-    vi.stubEnv("T3CODE_HOME", "/isolated");
+    vi.stubEnv("ZXCZ_HOME", "/isolated");
     vi.stubEnv("VITE_DEV_SERVER_URL", "");
     const settingsPath = "/isolated/userdata/desktop-settings.json";
     const files = new Map([[settingsPath, "{}"]]);
@@ -242,7 +242,7 @@ describe("DesktopPreReadyPlatform", () => {
               DesktopConfig.layerTest({
                 XDG_DATA_HOME: "/xdg",
                 APPIMAGE: "/Applications/current.AppImage",
-                T3CODE_DESKTOP_LAUNCHER_PATH: " /opt/zxcz Code/t3code ",
+                ZXCZ_DESKTOP_LAUNCHER_PATH: " /opt/zxcz Code/t3code ",
               }),
             ),
           ),
@@ -256,7 +256,7 @@ describe("DesktopPreReadyPlatform", () => {
   });
 
   it.effect(
-    "prefers ZXCZ_DESKTOP_LAUNCHER_PATH over T3CODE_DESKTOP_LAUNCHER_PATH and falls back when blank",
+    "reads ZXCZ_DESKTOP_LAUNCHER_PATH and ignores legacy T3CODE_DESKTOP_LAUNCHER_PATH",
     () => {
       vi.stubEnv("VITE_DEV_SERVER_URL", "");
       getSwitchValueMock.mockReturnValue("");
@@ -296,7 +296,7 @@ describe("DesktopPreReadyPlatform", () => {
             ZXCZ_DESKTOP_LAUNCHER_PATH: "   ",
             T3CODE_DESKTOP_LAUNCHER_PATH: "/opt/legacy/bin",
           }),
-          "Exec=/opt/legacy/bin %U",
+          "Exec=/Applications/current.AppImage %U",
         );
       }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())));
     },

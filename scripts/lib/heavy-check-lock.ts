@@ -9,20 +9,6 @@ import * as NodeURL from "node:url";
 export const HEAVY_CHECK_LOCK_HELD_ENV = "ZXCZ_HEAVY_CHECK_LOCK_HELD";
 /** A lock file path to share, or `off` to disable queueing. */
 export const HEAVY_CHECK_LOCK_ENV = "ZXCZ_HEAVY_CHECK_LOCK";
-const LEGACY_HEAVY_CHECK_LOCK_HELD_ENV = "T3CODE_HEAVY_CHECK_LOCK_HELD";
-const LEGACY_HEAVY_CHECK_LOCK_ENV = "T3CODE_HEAVY_CHECK_LOCK";
-
-function readPreferredEnv(
-  env: NodeJS.ProcessEnv,
-  primaryName: string,
-  legacyName: string,
-): string | undefined {
-  const primary = env[primaryName];
-  if (primary !== undefined && primary.trim() !== "") return primary;
-  const legacy = env[legacyName];
-  if (legacy !== undefined && legacy.trim() !== "") return legacy;
-  return undefined;
-}
 
 const SHARED_LOCK_DIR = "/tmp";
 
@@ -41,20 +27,10 @@ export function planHeavyCheckLock(input: {
   readonly uid: number | undefined;
   readonly hasFlock: boolean;
 }): HeavyCheckLockPlan {
-  if (
-    readPreferredEnv(
-      input.env,
-      HEAVY_CHECK_LOCK_HELD_ENV,
-      LEGACY_HEAVY_CHECK_LOCK_HELD_ENV,
-    )?.trim() === "1"
-  ) {
+  if (input.env[HEAVY_CHECK_LOCK_HELD_ENV]?.trim() === "1") {
     return { kind: "skip", reason: "held" };
   }
-  const configured = readPreferredEnv(
-    input.env,
-    HEAVY_CHECK_LOCK_ENV,
-    LEGACY_HEAVY_CHECK_LOCK_ENV,
-  )?.trim();
+  const configured = input.env[HEAVY_CHECK_LOCK_ENV]?.trim();
   if (configured === "off" || configured === "0") return { kind: "skip", reason: "disabled" };
   if (input.platform === "win32" || !input.hasFlock) return { kind: "skip", reason: "unsupported" };
   // A fixed per-user path, never $TMPDIR: test setups and agents point TMPDIR at per-worktree or
@@ -62,7 +38,7 @@ export function planHeavyCheckLock(input: {
   const path =
     configured && configured.length > 0
       ? configured
-      : NodePath.posix.join(SHARED_LOCK_DIR, `t3code-heavy-checks-${input.uid ?? "user"}.lock`);
+      : NodePath.posix.join(SHARED_LOCK_DIR, `zxcz-heavy-checks-${input.uid ?? "user"}.lock`);
   return { kind: "lock", path };
 }
 
@@ -105,7 +81,6 @@ export function runWithHeavyCheckLock(command: ReadonlyArray<string>, label: str
   const env = {
     ...process.env,
     [HEAVY_CHECK_LOCK_HELD_ENV]: "1",
-    [LEGACY_HEAVY_CHECK_LOCK_HELD_ENV]: "1",
   };
   // exit 75 from `flock -n -E 75 ... true` means another process holds the lock.
   const probe = NodeChildProcess.spawnSync("flock", ["-n", "-E", "75", plan.path, "true"], {
@@ -123,7 +98,7 @@ interface ProcessLockState {
 
 // Vitest can run a root and several project global setups in one process, possibly at once.
 // Share a single holder per process so they never queue behind each other.
-const processLockKey = Symbol.for("t3code.heavyCheckLock");
+const processLockKey = Symbol.for("zxcz.heavyCheckLock");
 type LockGlobal = { [processLockKey]?: ProcessLockState };
 
 function startHolder(label: string, path: string): ProcessLockState {
@@ -171,7 +146,6 @@ export async function acquireHeavyCheckLock(label: string): Promise<() => void> 
     throw error;
   }
   process.env[HEAVY_CHECK_LOCK_HELD_ENV] = "1";
-  process.env[LEGACY_HEAVY_CHECK_LOCK_HELD_ENV] = "1";
   let released = false;
   return () => {
     if (released) return;
@@ -180,7 +154,6 @@ export async function acquireHeavyCheckLock(label: string): Promise<() => void> 
     if (owned.refs > 0) return;
     if (scope[processLockKey] === owned) delete scope[processLockKey];
     delete process.env[HEAVY_CHECK_LOCK_HELD_ENV];
-    delete process.env[LEGACY_HEAVY_CHECK_LOCK_HELD_ENV];
     owned.release();
   };
 }

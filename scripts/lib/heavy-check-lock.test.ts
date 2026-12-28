@@ -12,14 +12,14 @@ describe("planHeavyCheckLock", () => {
   it("shares one per-user lock across worktrees", () => {
     expect(planHeavyCheckLock({ ...base, env: {} })).toEqual({
       kind: "lock",
-      path: "/tmp/t3code-heavy-checks-1005.lock",
+      path: "/tmp/zxcz-heavy-checks-1005.lock",
     });
   });
 
   it("ignores a per-process TMPDIR so every worktree shares the lock", () => {
     expect(planHeavyCheckLock({ ...base, env: { TMPDIR: "/tmp/worktree-a/tmp" } })).toEqual({
       kind: "lock",
-      path: "/tmp/t3code-heavy-checks-1005.lock",
+      path: "/tmp/zxcz-heavy-checks-1005.lock",
     });
   });
 
@@ -41,10 +41,10 @@ describe("planHeavyCheckLock", () => {
     });
   });
 
-  it("supports T3CODE_* fallbacks, ZXCZ_* precedence, and blank ZXCZ_* fallback", () => {
+  it("reads ZXCZ_HEAVY_CHECK_LOCK* and ignores legacy T3CODE_HEAVY_CHECK_LOCK*", () => {
     expect(planHeavyCheckLock({ ...base, env: { T3CODE_HEAVY_CHECK_LOCK_HELD: "1" } })).toEqual({
-      kind: "skip",
-      reason: "held",
+      kind: "lock",
+      path: "/tmp/zxcz-heavy-checks-1005.lock",
     });
     expect(
       planHeavyCheckLock({
@@ -57,7 +57,7 @@ describe("planHeavyCheckLock", () => {
         ...base,
         env: { ZXCZ_HEAVY_CHECK_LOCK: " \t ", T3CODE_HEAVY_CHECK_LOCK: "/old.lock" },
       }),
-    ).toEqual({ kind: "lock", path: "/old.lock" });
+    ).toEqual({ kind: "lock", path: "/tmp/zxcz-heavy-checks-1005.lock" });
   });
 
   it("runs unlocked where flock is unavailable", () => {

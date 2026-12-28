@@ -96,18 +96,12 @@ export const readManagedPolicyFile = Effect.fn("readManagedPolicyFile")(function
 
 /** Where a configuration profile's managed preferences land on macOS. */
 export const MACOS_MANAGED_PREFERENCES_PATH = "/Library/Managed Preferences/de.zxcz.code.plist";
-/** Previous configuration profile domain kept readable so deployed MDM profiles still apply. */
-export const LEGACY_MACOS_MANAGED_PREFERENCES_PATH =
-  "/Library/Managed Preferences/com.t3tools.t3code.plist";
 const WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\zxcz\\Code";
-const LEGACY_WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\T3Tools\\T3Code";
 /**
  * The registry key Group Policy and Intune write to on Windows. It holds either the Group Policy
  * template's values, one per control, or a `Policy` string with the whole policy as JSON.
  */
 export const WINDOWS_POLICY_KEY = `HKLM\\${WINDOWS_POLICY_SUBKEY}`;
-/** Previous registry key kept readable so existing Group Policy and Intune deployments still apply. */
-export const LEGACY_WINDOWS_POLICY_KEY = `HKLM\\${LEGACY_WINDOWS_POLICY_SUBKEY}`;
 
 /** Each value a Group Policy control writes, and where it lands in the document. */
 export const WINDOWS_POLICY_VALUES = {
@@ -504,27 +498,18 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
 ) {
   if (platform === "darwin") {
     const fs = yield* FileSystem.FileSystem;
-    let path: string | undefined;
-    for (const candidate of [
-      MACOS_MANAGED_PREFERENCES_PATH,
-      LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
-    ]) {
-      const exists = yield* fs.exists(candidate).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ManagedPolicyFileError({
-              path: candidate,
-              reason: "the profile cannot be checked",
-              cause,
-            }),
-        ),
-      );
-      if (exists) {
-        path = candidate;
-        break;
-      }
-    }
-    if (path === undefined) return undefined;
+    const path = MACOS_MANAGED_PREFERENCES_PATH;
+    const exists = yield* fs.exists(path).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ManagedPolicyFileError({
+            path,
+            reason: "the profile cannot be checked",
+            cause,
+          }),
+      ),
+    );
+    if (!exists) return undefined;
     const converted = yield* run(PLUTIL, ["-convert", "json", "-o", "-", path]).pipe(
       Effect.mapError(
         (cause) =>
@@ -600,9 +585,7 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
       return { source: path, document: yield* decodeDocument(path, built.document) };
     });
 
-    const primary = yield* readWindowsPolicyKey(WINDOWS_POLICY_SUBKEY);
-    if (primary !== undefined) return primary;
-    return yield* readWindowsPolicyKey(LEGACY_WINDOWS_POLICY_SUBKEY);
+    return yield* readWindowsPolicyKey(WINDOWS_POLICY_SUBKEY);
   }
   return undefined;
 });

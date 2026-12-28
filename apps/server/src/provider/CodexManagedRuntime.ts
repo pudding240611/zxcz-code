@@ -123,7 +123,6 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     };
     delete environment.ACCESS_TOKEN;
     delete environment.ZXCZ_CODEX_LAUNCH_ARGS;
-    delete environment.T3CODE_CODEX_LAUNCH_ARGS;
     delete environment.OPENAI_API_KEY;
     delete environment.OPENAI_BASE_URL;
     return {

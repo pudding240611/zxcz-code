@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      T3CODE_TELEMETRY_ENABLED: "false"
+      ZXCZ_TELEMETRY_ENABLED: "false"
     steps:
       # Match the fork CLI checkout: do not process gitlinks in the reference trees.
       - name: Check out the source commit

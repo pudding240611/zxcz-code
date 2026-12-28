@@ -711,7 +711,7 @@ it.effect.each(["http://localhost:7001", "https://workspace.example"])(
           ConfigProvider.layer(
             ConfigProvider.fromEnv({
               env: {
-                T3CODE_HOSTED_APP_URL: "https://workspace.example",
+                ZXCZ_HOSTED_APP_URL: "https://workspace.example",
               },
             }),
           ),

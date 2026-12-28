@@ -267,8 +267,7 @@ describe("DesktopClerk", () => {
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  ZXCZ_HOSTED_APP_URL: "   ",
-                  T3CODE_HOSTED_APP_URL: "https://workspace.example",
+                  ZXCZ_HOSTED_APP_URL: "https://workspace.example",
                 },
               }),
             ),
@@ -459,7 +458,7 @@ it.effect.each(["startup", "open-url", "early-second-instance"] as const)(
                           ZXCZ_HOSTED_APP_URL: "https://workspace.example",
                           T3CODE_HOSTED_APP_URL: "https://ignored.example",
                         }
-                      : { T3CODE_HOSTED_APP_URL: "https://workspace.example" },
+                      : { ZXCZ_HOSTED_APP_URL: "https://workspace.example" },
                 }),
               ),
             ),
