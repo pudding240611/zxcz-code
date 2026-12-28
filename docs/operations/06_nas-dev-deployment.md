@@ -29,11 +29,11 @@ systemctl --user daemon-reload
 `zxcz service install` 会直接切换服务，省略数据库迁移预检。旧版 `0.1.13-fork.gaa51d34f` 没有发布原生归档。先停服务，再制作停机快照。保留整个 `userdata`，包括 SQLite 的 WAL/SHM、配对和环境身份。快照中可能含有密钥，存放在仅服务所属用户可访问的位置。
 
 ```sh
-systemctl --user stop t3code.service
+systemctl --user disable --now t3code.service
 systemctl --user show t3code.service -p ActiveState -p MainPID
 ```
 
-确认 `ActiveState=inactive` 且 `MainPID=0` 后再备份。记录旧单元的启用状态，并确认记录有明确结果；新版安装会停用同一数据目录的旧单元，单独备份 unit 文件不能恢复原启用状态。
+确认 `ActiveState=inactive` 且 `MainPID=0` 后再备份（提前 `disable` 可防止宿主机重启后旧单元再次自启）。在停用前记录旧单元的启用状态，以便需要回退时恢复原状态。
 
 ```sh
 umask 077
@@ -49,7 +49,7 @@ tar -cpf "$snapshot/legacy.tar" "$@" &&
   printf '%s\n' "$snapshot"
 ```
 
-确认快照和旧单元状态记录完整。如果原有数据仍在 `~/.t3`，在服务保持停机状态下一次性将 `~/.t3/userdata` 迁至 `~/.zxcz/userdata`，并将 `~/.zxcz/service.env` 中原有 `T3CODE_*` 键改为对应的 `ZXCZ_*`。随后用此 fork 的 `scripts/install.sh` 下载并暂存已核实的版本，再通过新入口 `~/.local/bin/zxcz` 激活和检查 `zxcz.service`。此安装器写入新入口，不需要先移走旧的 `~/.local/bin/t3`。
+确认快照和旧单元状态记录完整。如果原有数据仍在 `~/.t3`，在服务保持停机状态下一次性将 `~/.t3/userdata` 迁至 `~/.zxcz/userdata`，并将 `~/.t3/service.env` 迁入/复制到 `~/.zxcz/service.env`（保留 `0600` 权限）后将其中的 `T3CODE_*` 键重命名为对应的 `ZXCZ_*`。随后用此 fork 的 `scripts/install.sh` 下载并暂存已核实的版本，再通过新入口 `~/.local/bin/zxcz` 激活和检查 `zxcz.service`。此安装器写入新入口，不需要先移走旧的 `~/.local/bin/t3`。
 
 ```sh
 version='<已核实的目标版本号，不含 v>'

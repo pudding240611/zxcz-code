@@ -93,8 +93,12 @@ export function reconcileEnvFile(
 const closesQuote = (value: string, quote: string): boolean =>
   value.length > 1 && value.slice(1).includes(quote);
 
+const CLIENT_CONFIG_SCHEMA_VERSION = "zxcz-v1";
+
 export const tokenDigest = (tokens: ReadonlyArray<Redacted.Redacted<string>>): string =>
-  NodeCrypto.createHash("sha256").update(tokens.map(Redacted.value).join("\n")).digest("hex");
+  NodeCrypto.createHash("sha256")
+    .update([CLIENT_CONFIG_SCHEMA_VERSION, ...tokens.map(Redacted.value)].join("\n"))
+    .digest("hex");
 
 export const PublishClientConfig = Alchemy.Action(
   "PublishClientConfig",
