@@ -42,6 +42,8 @@ import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { useThreadDraftForThread } from "../../state/use-thread-composer-state";
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
+import { isRemoteWorkspacePlaceholderPath } from "../files/remoteWorkspacePath";
+import { useWanReadBackoff } from "../remote/wanReadBackoff";
 import { EnvironmentConnectionNotice } from "../connection/EnvironmentConnectionNotice";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -649,8 +651,16 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const NativeReviewDiffView = resolveNativeReviewDiffView();
   const nativeReviewDiffViewRef = useRef<NativeReviewDiffViewHandle>(null);
   const showcasedReviewDrawRef = useRef<string | null>(null);
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(activeDiffCwd ?? selectedThreadCwd);
+  const wanBackoff = useWanReadBackoff({
+    enabled: isRemoteWorkspace,
+    error,
+    isPending: isSelectedSectionPending,
+    scopeKey: `${environmentId}:${activeDiffCwd ?? ""}:${selectedSection?.id ?? ""}`,
+  });
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const handlePullToRefresh = async () => {
+    wanBackoff.clearBackoff();
     setIsPullRefreshing(true);
     await refreshSelectedSection();
     setIsPullRefreshing(false);
@@ -823,11 +833,36 @@ export function ReviewSheet(props: ReviewSheetProps) {
 
     if (error) {
       children.push(
-        <ContentBand key="review-error">
+        <ContentBand key="review-error" tone={wanBackoff.isTransientError ? "warning" : undefined}>
           <Text className="text-sm font-t3-bold text-foreground">
             <T>Review unavailable</T>
           </Text>
           <Text className="text-xs leading-normal text-foreground-muted">{error}</Text>
+          {wanBackoff.isBackoffActive ? (
+            <Text className="mt-1 text-xs leading-normal text-foreground-muted">
+              {gt(
+                "Remote workspace read paused for {seconds}s to avoid retrying over a weak link.",
+                { seconds: wanBackoff.backoffDelaySeconds },
+              )}
+            </Text>
+          ) : null}
+          <View className="mt-2.5 flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Try again")}
+              disabled={isRefreshing}
+              onPress={() => void handlePullToRefresh()}
+            />
+            {wanBackoff.isTransientError || !isEnvironmentReady ? (
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Reconnect")}
+                onPress={handleRetryEnvironment}
+              />
+            ) : null}
+          </View>
         </ContentBand>,
       );
     }

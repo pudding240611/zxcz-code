@@ -19,6 +19,9 @@ vi.mock("react-native", () => ({
   Pressable: ({ children }: { children: ReactNode }) => <button type="button">{children}</button>,
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
+vi.mock("../../components/ui/AppSymbol", () => ({
+  SymbolView: () => null,
+}));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }));
