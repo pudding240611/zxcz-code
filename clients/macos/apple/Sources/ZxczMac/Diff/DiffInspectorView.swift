@@ -84,6 +84,7 @@ struct InlineThreadChanges: View {
     @State private var controller = LiveGitChangesController<LiveDiffPreviewResult, GitRefItem>()
     @State private var reviewComments: [DiffReviewComment] = []
     @State private var collapsedFolderIds: Set<String> = []
+    @FocusState private var isFlatFileListFocused: Bool
 
     @AppStorage("zxcz.diffViewStyle") private var viewStyleRaw: String = DiffViewStyle.unified.rawValue
     @AppStorage("zxcz.diffHideWhitespace") private var hideWhitespace: Bool = false
@@ -842,57 +843,76 @@ struct InlineThreadChanges: View {
             }
             .background(theme.bgSidebar)
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(files.files, id: \.diffID) { file in
-                        let selected = selectedFileID == file.diffID
-                        let repository = files.repositoryLabel(for: file)
-                        let fStyle = FileTypeStyle.forPath(file.path)
-                        let split = FileTypeStyle.splitPath(file.path)
-                        Button {
-                            selectedFileID = file.diffID
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: fStyle.symbol)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(fStyle.color)
-                                    .frame(width: 14)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(verbatim: split.name)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
-                                        .foregroundStyle(theme.textPrimary)
-                                    if let sub = split.directory ?? repository {
-                                        Text(verbatim: sub)
-                                            .font(AppTypography.monoCaption)
-                                            .foregroundStyle(theme.textSecondary)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(files.files, id: \.diffID) { file in
+                            let selected = selectedFileID == file.diffID
+                            let repository = files.repositoryLabel(for: file)
+                            let fStyle = FileTypeStyle.forPath(file.path)
+                            let split = FileTypeStyle.splitPath(file.path)
+                            Button {
+                                selectedFileID = file.diffID
+                                isFlatFileListFocused = true
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: fStyle.symbol)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(fStyle.color)
+                                        .frame(width: 14)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(verbatim: split.name)
+                                            .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                                            .foregroundStyle(theme.textPrimary)
+                                        if let sub = split.directory ?? repository {
+                                            Text(verbatim: sub)
+                                                .font(AppTypography.monoCaption)
+                                                .foregroundStyle(theme.textSecondary)
+                                        }
+                                    }
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                                    Spacer(minLength: 4)
+                                    if file.additions > 0 {
+                                        Text("+\(file.additions)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(theme.statusSuccessText)
+                                    }
+                                    if file.deletions > 0 {
+                                        Text("-\(file.deletions)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(theme.statusDangerText)
                                     }
                                 }
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                                Spacer(minLength: 4)
-                                if file.additions > 0 {
-                                    Text("+\(file.additions)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(theme.statusSuccessText)
-                                }
-                                if file.deletions > 0 {
-                                    Text("-\(file.deletions)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(theme.statusDangerText)
-                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
+                            .buttonStyle(.plain)
+                            .id(file.diffID)
+                            .help(file.path)
                         }
-                        .buttonStyle(.plain)
-                        .help(file.path)
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 4)
+                }
+                .background(theme.bgSidebar)
+                .focusable()
+                .focused($isFlatFileListFocused)
+                .focusEffectDisabled()
+                .onMoveCommand { direction in
+                    guard direction == .up || direction == .down else { return }
+                    let ids = files.files.map(\.diffID)
+                    if let nextID = DiffFileListNavigation.adjacentFileID(
+                        in: ids,
+                        selectedID: selectedFileID,
+                        movingUp: direction == .up
+                    ) {
+                        selectedFileID = nextID
+                        scrollProxy.scrollTo(nextID)
                     }
                 }
-                .padding(.vertical, 6)
-                .padding(.horizontal, 4)
             }
-            .background(theme.bgSidebar)
         }
     }
 

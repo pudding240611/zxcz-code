@@ -155,20 +155,34 @@ MainActor.assumeIsolated {
         windowNumber: window.windowNumber, context: nil, characters: "\r",
         charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
     )!
+    let cmdOptionReturn = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command, .option], timestamp: 24,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+    )!
+    let cmdControlReturn = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command, .control], timestamp: 25,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+    )!
 
     // (a) QuickSwitcher with onCommandSubmit handles ⌘↩ and ⌘KeypadEnter, ignores repeats and extra modifiers.
     precondition(window.performKeyEquivalent(with: cmdReturn))
     precondition(window.performKeyEquivalent(with: cmdReturnRepeat))
     precondition(window.performKeyEquivalent(with: cmdKeypadEnter))
-    precondition(!textField.performKeyEquivalent(with: cmdShiftReturn))
+    precondition(!window.performKeyEquivalent(with: cmdShiftReturn))
+    precondition(!window.performKeyEquivalent(with: cmdOptionReturn))
+    precondition(!window.performKeyEquivalent(with: cmdControlReturn))
     precondition(liveCmdCount == 2)
 
-    // (b) IME composition (hasMarkedText) must not trigger onCommandSubmit.
+    // (b) IME composition (hasMarkedText) must return false and not trigger onCommandSubmit or plain submit.
+    let activatedBeforeIme = activated
     liveEditor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0),
                              replacementRange: NSRange(location: NSNotFound, length: 0))
     precondition(liveEditor.hasMarkedText())
-    _ = window.performKeyEquivalent(with: cmdReturn)
-    precondition(liveCmdCount == 2)
+    precondition(!textField.performKeyEquivalent(with: cmdReturn))
+    precondition(!window.performKeyEquivalent(with: cmdReturn))
+    precondition(liveCmdCount == 2 && activated == activatedBeforeIme)
     liveEditor.unmarkText()
 
     // (c) CommandPalette without onCommandSubmit must not trigger plain submit.
