@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   deleteDatabaseAsync: vi.fn(async () => {}),
   defaultDatabaseDirectory: undefined as string | undefined,
   legacyFileExists: false,
+  directoryListEntries: undefined as ReadonlyArray<{ readonly name: string }> | undefined,
   directoryListThrows: false,
   lastFileDirectory: undefined as string | undefined,
 }));
@@ -28,6 +29,9 @@ vi.mock("expo-file-system", () => ({
     list() {
       if (mocks.directoryListThrows) {
         throw new Error("EACCES: permission denied");
+      }
+      if (mocks.directoryListEntries !== undefined) {
+        return mocks.directoryListEntries;
       }
       return mocks.legacyFileExists ? [{ name: "t3code-client.db" }] : [];
     }
@@ -75,6 +79,7 @@ describe("offline pull request cache", () => {
   async function sqliteDatabase() {
     mocks.defaultDatabaseDirectory = undefined;
     mocks.legacyFileExists = false;
+    mocks.directoryListEntries = undefined;
     mocks.directoryListThrows = false;
     mocks.deleteDatabaseAsync.mockClear();
     const { sqlite, database } = await createSqliteWrapper();
@@ -410,6 +415,137 @@ describe("offline pull request cache", () => {
         Option.some({ payload: JSON.stringify({ themeMode: "dark" }), updatedAt: 10 }),
       );
       expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect(
+    "skips writing corrupt legacy preferences and preserves legacy DB when zxcz-client.db has no preferences row yet",
+    () =>
+      Effect.gen(function* () {
+        const nextDb = yield* Effect.promise(createSqliteWrapper);
+        const legacyDb = yield* Effect.promise(createSqliteWrapper);
+        legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
+          )
+          .run("{corrupt-json", 50);
+
+        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.legacyFileExists = true;
+        mocks.directoryListEntries = undefined;
+        mocks.directoryListThrows = false;
+        mocks.deleteDatabaseAsync.mockClear();
+        mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+          name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+        );
+
+        const database = yield* MobileDatabase.make;
+        expect(yield* database.loadPreferencesJson).toEqual(Option.none());
+        expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect(
+    "does not resurrect cleared client_cache rows on restart when legacy DB is preserved due to corrupt preferences",
+    () =>
+      Effect.gen(function* () {
+        const nextDb = yield* Effect.promise(createSqliteWrapper);
+        const legacyDb = yield* Effect.promise(createSqliteWrapper);
+        legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE client_cache (
+            environment_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cache_key TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (environment_id, kind, cache_key)
+          ) WITHOUT ROWID;
+        `);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
+          )
+          .run("{corrupt-json", 50);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_cache (environment_id, kind, cache_key, schema_version, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(environmentId, "shell", "k1", 1, '{"stale":true}', 100);
+        // Keep the in-memory legacy handle readable across simulated restarts.
+        legacyDb.database.closeAsync = async () => {};
+
+        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.legacyFileExists = true;
+        mocks.directoryListEntries = undefined;
+        mocks.directoryListThrows = false;
+        mocks.deleteDatabaseAsync.mockClear();
+        mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+          name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+        );
+
+        // First launch: migrates client_cache once, preserves legacy DB because preferences JSON is corrupt.
+        const firstLaunchDb = yield* MobileDatabase.make;
+        expect(yield* firstLaunchDb.loadCache(environmentId, "shell", "k1")).toEqual(
+          Option.some('{"stale":true}'),
+        );
+        expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+
+        // User clears caches in the new DB.
+        yield* firstLaunchDb.clearAllCaches;
+        expect(yield* firstLaunchDb.loadCache(environmentId, "shell", "k1")).toEqual(Option.none());
+
+        // Second launch: legacy DB is still present, but cleared cache must not resurrect.
+        const secondLaunchDb = yield* MobileDatabase.make;
+        expect(yield* secondLaunchDb.loadCache(environmentId, "shell", "k1")).toEqual(
+          Option.none(),
+        );
+        expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect("falls back to File.exists when Directory.list returns empty array on Android", () =>
+    Effect.gen(function* () {
+      const nextDb = yield* Effect.promise(createSqliteWrapper);
+      const legacyDb = yield* Effect.promise(createSqliteWrapper);
+      legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+      legacyDb.sqlite
+        .prepare("INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)")
+        .run(JSON.stringify({ baseFontSize: 20 }), 77);
+
+      mocks.defaultDatabaseDirectory = "/data/user/0/de.zxcz.code/files/SQLite";
+      mocks.directoryListEntries = [];
+      mocks.legacyFileExists = true;
+      mocks.directoryListThrows = false;
+      mocks.deleteDatabaseAsync.mockClear();
+      mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+        name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+      );
+
+      const database = yield* MobileDatabase.make;
+      expect(yield* database.loadPreferencesJson).toEqual(
+        Option.some({ payload: JSON.stringify({ baseFontSize: 20 }), updatedAt: 77 }),
+      );
+      expect(mocks.deleteDatabaseAsync).toHaveBeenCalledWith(MobileDatabase.LEGACY_DATABASE_NAME);
+      mocks.directoryListEntries = undefined;
     }),
   );
 });

@@ -214,47 +214,62 @@ async function migrateLegacyDatabase(
   if (migratedPreferences !== null || migratedCacheRows.length > 0) {
     await database.withExclusiveTransactionAsync(async (transaction) => {
       if (migratedPreferences !== null) {
-        const existing = await transaction.getFirstAsync<StoredPreferencesJson>(
-          `SELECT payload, updated_at AS updatedAt
-           FROM client_preferences
-           WHERE singleton = 1`,
-        );
-        if (!existing) {
-          await transaction.runAsync(
-            `INSERT INTO client_preferences (singleton, payload, updated_at)
-             VALUES (1, ?, ?)`,
-            migratedPreferences.payload,
-            migratedPreferences.updatedAt,
-          );
+        const legacyObject = parsePlainJsonObject(migratedPreferences.payload);
+        if (legacyObject === null) {
+          // Preserve the legacy database when its preferences payload is not a valid JSON object.
+          migrationCompletedCleanly = false;
         } else {
-          const legacyObject = parsePlainJsonObject(migratedPreferences.payload);
-          const existingObject = parsePlainJsonObject(existing.payload);
-          if (legacyObject !== null && existingObject !== null) {
-            const mergedPayload = JSON.stringify({ ...legacyObject, ...existingObject });
+          const existing = await transaction.getFirstAsync<StoredPreferencesJson>(
+            `SELECT payload, updated_at AS updatedAt
+             FROM client_preferences
+             WHERE singleton = 1`,
+          );
+          if (!existing) {
             await transaction.runAsync(
-              `UPDATE client_preferences
-               SET payload = ?
-               WHERE singleton = 1`,
-              mergedPayload,
+              `INSERT INTO client_preferences (singleton, payload, updated_at)
+               VALUES (1, ?, ?)`,
+              migratedPreferences.payload,
+              migratedPreferences.updatedAt,
             );
           } else {
-            // Preserve the legacy database when either preferences JSON cannot be merged cleanly.
-            migrationCompletedCleanly = false;
+            const existingObject = parsePlainJsonObject(existing.payload);
+            if (existingObject !== null) {
+              const mergedPayload = JSON.stringify({ ...legacyObject, ...existingObject });
+              await transaction.runAsync(
+                `UPDATE client_preferences
+                 SET payload = ?
+                 WHERE singleton = 1`,
+                mergedPayload,
+              );
+            } else {
+              // Preserve the legacy database when existing preferences JSON cannot be merged cleanly.
+              migrationCompletedCleanly = false;
+            }
           }
         }
       }
-      for (const row of migratedCacheRows) {
+      const cacheMigrated = await transaction.getFirstAsync<{ readonly step: string }>(
+        `SELECT step FROM legacy_migration_state WHERE step = 'client_cache'`,
+      );
+      if (!cacheMigrated) {
+        for (const row of migratedCacheRows) {
+          await transaction.runAsync(
+            `INSERT INTO client_cache
+              (environment_id, kind, cache_key, schema_version, payload, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (environment_id, kind, cache_key) DO NOTHING`,
+            row.environment_id,
+            row.kind,
+            row.cache_key,
+            row.schema_version,
+            row.payload,
+            row.updated_at,
+          );
+        }
         await transaction.runAsync(
-          `INSERT INTO client_cache
-            (environment_id, kind, cache_key, schema_version, payload, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT (environment_id, kind, cache_key) DO NOTHING`,
-          row.environment_id,
-          row.kind,
-          row.cache_key,
-          row.schema_version,
-          row.payload,
-          row.updated_at,
+          `INSERT OR IGNORE INTO legacy_migration_state (step, completed_at)
+           VALUES ('client_cache', ?)`,
+          Date.now(),
         );
       }
     });
@@ -311,6 +326,11 @@ const makeAvailable = Effect.gen(function* () {
                 singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
                 payload TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+              );
+
+              CREATE TABLE IF NOT EXISTS legacy_migration_state (
+                step TEXT PRIMARY KEY NOT NULL,
+                completed_at INTEGER NOT NULL
               );
             `);
       });
