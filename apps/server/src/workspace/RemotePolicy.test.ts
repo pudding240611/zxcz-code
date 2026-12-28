@@ -3430,6 +3430,8 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               'Failed: {"log":"password=barepre\'mid \\"quote token=inner_json_sec1\'baresuf_json_sec2 note=\\"keep_json_dq_diag\\""}\n' +
               "password=barepre'mid secret_hidden_trunc1'baresuf_trunc1 note=\"truncated\n" +
               "password=barepre'mid \"quote_trunc2'baresuf_trunc2 note=\"truncated\n" +
+              "password=barepre'mid \"quote_trunc5'baresuf_trunc5 note= \"truncated_spaced\n" +
+              "password=barepre'mid \"quote_trunc6'baresuf_trunc6 \"truncated_bare_arg\n" +
               "password=O'Reilly_trunc3 msg=\"foo ' bar\"\n" +
               "password=O'Reilly_trunc4 msg=\"foo ' \"\n" +
               'password="$VAR!\n' +
@@ -3525,6 +3527,12 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("quote_trunc2");
     expect(prefixedMixedText).not.toContain("baresuf_trunc2");
     expect(prefixedMixedText).toContain('note="truncated');
+    expect(prefixedMixedText).not.toContain("quote_trunc5");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc5");
+    expect(prefixedMixedText).toContain('note= "truncated_spaced');
+    expect(prefixedMixedText).not.toContain("quote_trunc6");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc6");
+    expect(prefixedMixedText).toContain('"truncated_bare_arg');
     expect(prefixedMixedText).not.toContain("O'Reilly_trunc3");
     expect(prefixedMixedText).toContain('msg="foo \' bar"');
     expect(prefixedMixedText).not.toContain("O'Reilly_trunc4");
@@ -3656,13 +3664,27 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `+  const quote = /'/; const ids = [1, ${numericId}];`,
     `+  const re = /['"/]/gi; const ids = [1, ${numericId}];`,
     `+  /* user's */ const ids = [1, ${numericId}];`,
+    `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];`,
     `+  const q = \`'\`; const ids = [1, ${numericId}];`,
     `note = /foo; msg = "/"; const ids = [1, ${numericId}];`,
     `+  type Ref<'a> = [1, ${numericId}];`,
+    `+  if (ok) /'/.test(s); const ids = [1, ${numericId}];`,
+    `+  if (a && (b || c)) /'/.test(s); const ids = [1, ${numericId}];`,
+    `+  if (ok) { step(); } /'/.test(s); const ids = [1, ${numericId}];`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
+    }
+  }
+  const divisionCases = [
+    `const x = (a + b) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
+    `const x = obj.if(a) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
+  ];
+  for (const sample of divisionCases) {
+    const expected = sample.replace(`"${numericId}"`, '"⟦redacted⟧"');
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
     }
   }
 

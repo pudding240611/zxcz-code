@@ -988,18 +988,39 @@ function buildQuoteBalanceCache(
   const len = Math.max(0, rangeEnd - rangeStart);
   const runBs = new Int32Array(len);
   const dqPrefix = new Int32Array(len + 1);
+  const prevNonWsCode = new Uint16Array(len);
   let bs = 0;
+  let lastNonWs = 0;
   for (let rel = 0; rel < len; rel += 1) {
     runBs[rel] = bs;
+    prevNonWsCode[rel] = lastNonWs;
     const ch = text[rangeStart + rel]!;
     const isDq = ch === '"' && (enclosingQuote === '"' ? bs % 4 === 1 : bs % 2 === 0);
     dqPrefix[rel + 1] = dqPrefix[rel]! + (isDq ? 1 : 0);
+    if (!/\s/.test(ch)) {
+      lastNonWs = ch.charCodeAt(0);
+    }
     if (ch === "\\") {
       bs += 1;
     } else {
       bs = 0;
     }
   }
+  const isTruncatedOpenerDq = (rel: number, idx: number, contentStart: number): 0 | 1 => {
+    const prevCode = prevNonWsCode[rel]!;
+    if (prevCode === 0 || /[=:([{,;]/.test(String.fromCharCode(prevCode))) {
+      return 1;
+    }
+    if (
+      idx > rangeStart &&
+      /\s/.test(text[idx - 1]!) &&
+      contentStart < rangeEnd &&
+      !/[\s,;)\]}]/.test(text[contentStart]!)
+    ) {
+      return 1;
+    }
+    return 0;
+  };
   const nextRawSqAfter = new Int32Array(len);
   const nextNonContrSqAfter = new Int32Array(len);
   const nextCloseDqAfter = new Int32Array(len);
@@ -1047,8 +1068,7 @@ function buildQuoteBalanceCache(
             suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
           } else {
             suffixBalancedAllowAnyUnclosedDq[rel] = 1;
-            suffixBalancedAllowOpenerUnclosedDq[rel] =
-              idx > rangeStart && /[=:([{,;]/.test(text[idx - 1]!) ? 1 : 0;
+            suffixBalancedAllowOpenerUnclosedDq[rel] = isTruncatedOpenerDq(rel, idx, idx + 2);
           }
         } else {
           const next = Math.min(len, rel + 2);
@@ -1094,8 +1114,7 @@ function buildQuoteBalanceCache(
           suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
         } else {
           suffixBalancedAllowAnyUnclosedDq[rel] = 1;
-          suffixBalancedAllowOpenerUnclosedDq[rel] =
-            idx > rangeStart && /[=:([{,;]/.test(text[idx - 1]!) ? 1 : 0;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isTruncatedOpenerDq(rel, idx, idx + 1);
         }
       } else if (ch === "'") {
         if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
@@ -2041,17 +2060,21 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "return",
   "throw",
   "case",
+  "default",
   "typeof",
   "void",
   "delete",
   "in",
   "of",
+  "instanceof",
+  "new",
   "yield",
   "await",
   "else",
   "do",
 ]);
-const REGEX_PRECEDING_PUNCT = "=([{,;:!&|?+-~^%<>";
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
 const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
 const RUST_LIFETIME_LOOKAHEAD = /^'[A-Za-z_]\w*(?:[\s>,:);]|$)/;
@@ -2068,10 +2091,12 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
   const spans: Array<readonly [number, number]> = [];
   let i = 0;
   let lineStart = 0;
+  let regexAllowed = true;
   let prevSigChar: string | null = null;
   let prevWord = "";
-  let prevIsIncDec = false;
-  let noBlockCommentClose = false;
+  let prevPrevWord = "";
+  const parenStack: boolean[] = [];
+  const braceStack: boolean[] = [];
   let noBacktickCloseUntil = -1;
   let noRegexRetryUntil = -1;
 
@@ -2080,9 +2105,12 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
     if (ch === "\r" || ch === "\n") {
       i += 1;
       lineStart = i;
+      regexAllowed = true;
       prevSigChar = null;
       prevWord = "";
-      prevIsIncDec = false;
+      prevPrevWord = "";
+      parenStack.length = 0;
+      braceStack.length = 0;
       continue;
     }
     if (i === lineStart && (ch === "+" || ch === "-")) {
@@ -2100,19 +2128,22 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
       continue;
     }
     if (ch === "/" && text[i + 1] === "*") {
-      if (!noBlockCommentClose) {
-        const closeIdx = text.indexOf("*/", i + 2);
-        if (closeIdx !== -1) {
-          spans.push([i, closeIdx + 2]);
-          i = closeIdx + 2;
-          continue;
+      let k = i + 2;
+      let closeIdx = -1;
+      while (k < text.length && text[k] !== "\r" && text[k] !== "\n") {
+        if (text[k] === "*" && k + 1 < text.length && text[k + 1] === "/") {
+          closeIdx = k;
+          break;
         }
-        noBlockCommentClose = true;
+        k += 1;
       }
-      prevSigChar = "/";
-      prevWord = "";
-      prevIsIncDec = false;
-      i += 1;
+      if (closeIdx !== -1) {
+        spans.push([i, closeIdx + 2]);
+        i = closeIdx + 2;
+      } else {
+        spans.push([i, k]);
+        i = k;
+      }
       continue;
     }
     if (ch === "`") {
@@ -2133,9 +2164,10 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
           if (inner === "`") {
             spans.push([i, j + 1]);
             i = j + 1;
+            regexAllowed = false;
             prevSigChar = '"';
             prevWord = "";
-            prevIsIncDec = false;
+            prevPrevWord = "";
             closed = true;
             break;
           }
@@ -2144,9 +2176,10 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         if (closed) continue;
         noBacktickCloseUntil = j;
       }
+      regexAllowed = false;
       prevSigChar = "`";
       prevWord = "";
-      prevIsIncDec = false;
+      prevPrevWord = "";
       i += 1;
       continue;
     }
@@ -2157,10 +2190,7 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
       text[i + 1] !== "*" &&
       text[i + 1] !== "\r" &&
       text[i + 1] !== "\n" &&
-      !prevIsIncDec &&
-      (prevSigChar === null ||
-        REGEX_PRECEDING_PUNCT.includes(prevSigChar) ||
-        REGEX_PRECEDING_KEYWORDS.has(prevWord)) &&
+      regexAllowed &&
       i >= noRegexRetryUntil
     ) {
       let k = i + 1;
@@ -2217,18 +2247,20 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         if (validAfter) {
           spans.push([i, f]);
           i = f;
+          regexAllowed = false;
           prevSigChar = "/";
           prevWord = "";
-          prevIsIncDec = false;
+          prevPrevWord = "";
           continue;
         }
         noRegexRetryUntil = Math.max(noRegexRetryUntil, f);
       } else {
         noRegexRetryUntil = Math.max(noRegexRetryUntil, k);
       }
+      regexAllowed = true;
       prevSigChar = "/";
       prevWord = "";
-      prevIsIncDec = false;
+      prevPrevWord = "";
       i += 1;
       continue;
     }
@@ -2239,9 +2271,10 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         ((text[i - 1] === "<" || text[i - 1] === "&") &&
           RUST_LIFETIME_LOOKAHEAD.test(text.slice(i, i + 32))))
     ) {
+      regexAllowed = false;
       prevSigChar = "'";
       prevWord = "";
-      prevIsIncDec = false;
+      prevPrevWord = "";
       i += 1;
       continue;
     }
@@ -2271,9 +2304,57 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         spans.push([i, j]);
         i = j;
       }
+      regexAllowed = false;
       prevSigChar = '"';
       prevWord = "";
-      prevIsIncDec = false;
+      prevPrevWord = "";
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(
+        CONTROL_PAREN_KEYWORDS.has(prevWord) || (prevWord === "await" && prevPrevWord === "for"),
+      );
+      regexAllowed = true;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = "(";
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      const wasControlHeader = parenStack.pop() === true;
+      regexAllowed = wasControlHeader;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = ")";
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      const isBlock =
+        prevSigChar === null ||
+        prevSigChar === ";" ||
+        prevSigChar === "}" ||
+        prevSigChar === ")" ||
+        prevWord === "else" ||
+        prevWord === "do" ||
+        prevWord === "try" ||
+        prevWord === "finally";
+      braceStack.push(isBlock);
+      regexAllowed = true;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = "{";
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      const wasBlock = braceStack.pop() ?? true;
+      regexAllowed = wasBlock;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = "}";
+      i += 1;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -2281,22 +2362,47 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
       while (wEnd < text.length && /[A-Za-z0-9_$]/.test(text[wEnd]!)) {
         wEnd += 1;
       }
-      prevWord = text.slice(i, wEnd);
+      const word = text.slice(i, wEnd);
+      if (prevSigChar === ".") {
+        prevPrevWord = "";
+        prevWord = "";
+        regexAllowed = false;
+      } else {
+        prevPrevWord = prevWord;
+        prevWord = word;
+        regexAllowed = REGEX_PRECEDING_KEYWORDS.has(word);
+      }
       prevSigChar = text[wEnd - 1]!;
-      prevIsIncDec = false;
       i = wEnd;
       continue;
     }
     if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
-      prevSigChar = ch;
+      regexAllowed = false;
+      prevPrevWord = "";
       prevWord = "";
-      prevIsIncDec = true;
+      prevSigChar = ch;
       i += 2;
       continue;
     }
-    prevSigChar = ch;
+    if (/[0-9]/.test(ch) || ch === "]" || ch === ".") {
+      regexAllowed = false;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" || REGEX_OPERATOR_CHARS.includes(ch)) {
+      regexAllowed = true;
+      prevPrevWord = "";
+      prevWord = "";
+      prevSigChar = ch;
+      i += 1;
+      continue;
+    }
+    prevPrevWord = "";
     prevWord = "";
-    prevIsIncDec = false;
+    prevSigChar = ch;
     i += 1;
   }
   return spans;
