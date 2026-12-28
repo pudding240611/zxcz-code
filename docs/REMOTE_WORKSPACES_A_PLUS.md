@@ -25,7 +25,14 @@ The runner must independently enforce project scope and deny access outside its 
    `read-only`/`plan` modes (allowing concurrent read-only reviews), or may temporarily borrow
    the parent's exclusive write lock via **Write-Lease Handoff** when delegated in
    `full-access` mode (suspending parent writes until the child settles and atomically
-   returning the write lock on child exit). For blind review provision a separate immutable
+   returning the write lock on child exit). An umbrella remote project may optionally list
+   explicit standalone target project IDs in `allowedDelegateProjects` (default `[]`,
+   fail-closed). Only a live top-level non-peer thread may delegate via `target.projectId`
+   into an allowlisted remote target binding on the same `runnerId` and `mcpEndpoint` with
+   a distinct `remoteProject`; each child receives only the target project's placeholder,
+   remote home, bearer token, and independent writer lock (never Write-Lease Handoff from
+   the parent), enabling concurrent writable children across distinct allowlisted projects.
+   For blind review provision a separate immutable
    snapshot at a fixed commit and permit only reads.
 2. **MCP Policy & Redaction Adapter** exposes the `workspace` remote tools plus an explicit
    project-scoped orchestration allowlist (`orchestrator_capabilities`, `delegate_task`,
@@ -87,11 +94,17 @@ preserving all retired entries.
       "mcpEndpoint": "http://127.0.0.1:18480/mcp",
       "remoteProject": "agent:seattle:renewal-radar",
       "runnerId": "seattle",
-      "access": "read-only"
+      "access": "read-only",
+      "allowedDelegateProjects": ["target-subrepo-id"]
     }
   }
 }
 ```
+
+When configuring `allowedDelegateProjects` on an umbrella workspace, keep the umbrella
+thread in planning/coordination (or set the umbrella binding to `access: "read-only"`)
+while delegated children hold target sub-repo write locks, and ensure each writable target
+project in `allowedDelegateProjects` points to a disjoint checkout root on the runner.
 
 Store a project-scoped bearer token in `workspace-<project-id>.token` in the server's
 secrets directory with mode 0600. Keep this file out of the provider sandbox. The endpoint

@@ -205,6 +205,7 @@ import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/s
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as QuotaRoutingService from "./usage/QuotaRoutingService.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
 import * as NpmRelease from "./cloud/npmRelease.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
@@ -1563,6 +1564,9 @@ export const layerWsRpc = (
               Effect.orElseSucceed(() => null),
             );
       const usage = yield* UsageService.UsageService;
+      const quotaRoutingOption = yield* Effect.serviceOption(
+        QuotaRoutingService.QuotaRoutingService,
+      );
       const autoResetCredits = Option.getOrUndefined(
         yield* Effect.serviceOption(AutoResetCreditService.AutoResetCreditService),
       );
@@ -3118,6 +3122,17 @@ export const layerWsRpc = (
           resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
+        [WS_METHODS.serverGetQuotaRoutingStatus]: (_input) =>
+          Option.isSome(quotaRoutingOption)
+            ? quotaRoutingOption.value.getObservabilitySnapshot()
+            : DateTime.now.pipe(
+                Effect.map((now) => ({
+                  capturedAt: DateTime.formatIso(now),
+                  recentWindowMs: 5 * 60_000,
+                  totalRecentAssignments: 0,
+                  accounts: [],
+                })),
+              ),
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
         [WS_METHODS.serverListTextGeneratorModels]: (input) => textGenerators.listModels(input),

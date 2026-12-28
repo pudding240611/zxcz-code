@@ -2273,6 +2273,9 @@ export function threadShellFromProjection(
     lastTitleRegeneration: projection.thread.lastTitleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
     remoteStopStatus: projection.thread.remoteStopStatus ?? null,
+    ...(projection.thread.remoteWorkspaceBound === true
+      ? { remoteWorkspaceBound: true as const }
+      : {}),
     deletedAt: projection.thread.deletedAt,
   };
 }
@@ -2579,6 +2582,9 @@ function shellFromState(input: {
     lastTitleRegeneration: input.state.thread.lastTitleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
     remoteStopStatus: input.state.thread.remoteStopStatus ?? null,
+    ...(input.state.thread.remoteWorkspaceBound === true
+      ? { remoteWorkspaceBound: true as const }
+      : {}),
     deletedAt: input.state.thread.deletedAt,
   };
 }

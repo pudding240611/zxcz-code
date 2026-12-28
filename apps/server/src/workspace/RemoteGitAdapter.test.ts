@@ -29,6 +29,7 @@ import {
   readRemoteDiffPreviewIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "./RemoteGitAdapter.ts";
+import type { RemoteDiagEventInput, RemoteDiagSink } from "./RemoteDiagnostics.ts";
 import { invalidateRemoteGitCacheForProject } from "./RemoteGitCache.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
 
@@ -3409,3 +3410,215 @@ it("sanitizeRemoteBranch preserves Unicode whitespace consistent with GitRefName
   );
   expect(asciiSpaceBranch.branch).toBeNull();
 });
+
+effectIt.effect(
+  "applies per-project transient error backoff across sibling reads and clears immediately on invalidation",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        let shouldFail503 = true;
+        let toolCalls = 0;
+        const transport: typeof fetch = async (_input, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: unknown;
+            method?: string;
+            params?: { name?: string };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  serverInfo: { name: "zxcz-runner", version: "0.6.2" },
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: {
+                        surface: "zxcz-v1",
+                        protocol_version: "1.1",
+                        current_admission_seq: 1,
+                        metadata_source: "runner",
+                        supported_tools: ["get_git_status", "read_workspace_changes"],
+                        git_snapshot: true,
+                        multi_repo: true,
+                      },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "sess-backoff" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: ["get_git_status", "read_workspace_changes"].map((name) => ({
+                  name,
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                })),
+              },
+            });
+          }
+          toolCalls += 1;
+          if (shouldFail503) {
+            return new Response("Service Unavailable", { status: 503 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: true,
+                output: {
+                  branch: "main",
+                  non_git_project: false,
+                  files: [],
+                },
+              },
+              content: [{ type: "text", text: "ok" }],
+            },
+          });
+        };
+
+        // First call fails with 503 (session retry runs once inside withReadOnlyMcpClient).
+        const firstErr = yield* Effect.flip(
+          readRemoteLocalStatusIfRemote(fixture.placeholder, {
+            transport,
+            enableSessionPool: true,
+            enableReadCache: true,
+          }),
+        );
+        expect(firstErr._tag).toBe("GitCommandError");
+        const callsAfterFirstFailure = toolCalls;
+        expect(callsAfterFirstFailure).toBeGreaterThanOrEqual(1);
+
+        // Sibling read on the same project fails fast during backoff without new network RPCs.
+        const backedOffErr = yield* Effect.flip(
+          readRemoteBranchStatusIfRemote(fixture.placeholder, {
+            transport,
+            enableSessionPool: true,
+            enableReadCache: true,
+          }),
+        );
+        expect(backedOffErr._tag).toBe("GitCommandError");
+        expect(toolCalls).toBe(callsAfterFirstFailure);
+
+        // Invalidation clears backoff immediately so the next read succeeds live.
+        shouldFail503 = false;
+        invalidateRemoteGitCacheForProject(transport, binding.mcpEndpoint, binding.remoteProject);
+        const recovered = yield* readRemoteLocalStatusIfRemote(fixture.placeholder, {
+          transport,
+          enableSessionPool: true,
+          enableReadCache: true,
+        });
+        expect(recovered?.refName).toBe("main");
+        expect(toolCalls).toBe(callsAfterFirstFailure + 1);
+
+        // A transient 503 on a heavy sub-repo diff preview must NOT arm backoff on root local status.
+        invalidateRemoteGitCacheForProject(transport, binding.mcpEndpoint, binding.remoteProject);
+        shouldFail503 = true;
+        const diffErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            { cwd: `${fixture.placeholder}/frontend`, sourceKind: "working-tree" },
+            { transport, enableSessionPool: true, enableReadCache: true },
+          ),
+        );
+        expect(diffErr._tag).toBe("GitCommandError");
+        const callsAfterDiff503 = toolCalls;
+        shouldFail503 = false;
+        const rootStatusDuringDiffBackoff = yield* readRemoteLocalStatusIfRemote(
+          fixture.placeholder,
+          { transport, enableSessionPool: true, enableReadCache: true },
+        );
+        expect(rootStatusDuringDiffBackoff?.refName).toBe("main");
+        expect(toolCalls).toBe(callsAfterDiff503 + 1);
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("emits read_diff_preview diagnostics for remote sub-repository diff previews", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeRemoteFixture();
+    yield* Effect.gen(function* () {
+      const emitted: Array<RemoteDiagEventInput> = [];
+      const diag: RemoteDiagSink = {
+        enabled: true,
+        emit: (event) => {
+          emitted.push(event);
+        },
+        flush: async () => {},
+        close: async () => {},
+      };
+      const transport = makeMockMcpTransport(
+        (tool, args) => {
+          if (tool === "read_workspace_changes" && args.sub_repo === "frontend") {
+            return {
+              branch: "feat/web",
+              sub_repo: "frontend",
+              clean: false,
+              files: [
+                {
+                  path: "src/App.tsx",
+                  status: "modified",
+                  kind: "text",
+                  additions: 1,
+                  deletions: 0,
+                },
+              ],
+              hunks: [
+                {
+                  path: "src/App.tsx",
+                  status: "modified",
+                  hunks: [
+                    { header: "@@ -1 +1,2 @@", diff: "@@ -1 +1,2 @@\n a\n+b", truncated: false },
+                  ],
+                },
+              ],
+              hunks_truncated: false,
+            };
+          }
+          return {};
+        },
+        {
+          rawTools: ["read_workspace_changes"],
+          initCapabilities: {
+            experimental: {
+              zxcz: {
+                surface: "zxcz-v1",
+                protocol_version: "1.1",
+                current_admission_seq: 1,
+                metadata_source: "runner",
+                supported_tools: ["read_workspace_changes"],
+                git_snapshot: true,
+                multi_repo: true,
+              },
+            },
+          },
+        },
+      );
+
+      const preview = yield* readRemoteDiffPreviewIfRemote(
+        { cwd: `${fixture.placeholder}/frontend`, sourceKind: "working-tree" },
+        { transport, enableSessionPool: true, diag },
+      );
+      expect(preview?.sources[0]?.title).toBe("Uncommitted");
+      expect(
+        emitted.some(
+          (entry) =>
+            entry.event === "remote.git_adapter" &&
+            entry.phase === "read_diff_preview" &&
+            entry.outcome === "ok" &&
+            entry.fileCount === 1,
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
