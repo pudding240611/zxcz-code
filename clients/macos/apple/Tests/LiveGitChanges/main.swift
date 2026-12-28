@@ -426,9 +426,87 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(unicodeRootChanges == 2)
 }
 
+@MainActor private func checkSubRepoHistoryCapabilityTransitions() async {
+    let controller = LiveGitChangesController<String, String>(workspaceRoot: "/remote/workspace")
+    precondition(!controller.subRepoHistorySupported && !controller.isSubRepoHistoryLimited)
+
+    // Legacy runner (historySupported omitted / false) marks sub-repo history as limited.
+    let tLegacy = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+            ],
+            truncated: false
+        )
+    }!
+    await tLegacy.value
+    precondition(controller.isViewingSubRepo)
+    precondition(!controller.subRepoHistorySupported)
+    precondition(controller.isSubRepoHistoryLimited)
+
+    // Capable runner advertises historySupported = true -> unlocks sub-repo branch diff and fires summary change.
+    var summaryChanges = 0
+    let tCapable = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+                ],
+                truncated: false,
+                historySupported: true
+            )
+        },
+        onSubRepoSummaryChanged: { summaryChanges += 1 }
+    )!
+    await tCapable.value
+    precondition(controller.subRepoHistorySupported)
+    precondition(!controller.isSubRepoHistoryLimited)
+    precondition(summaryChanges == 1)
+
+    // Downgrade back to historySupported = false re-limits history and notifies view to fall back.
+    let tDowngrade = controller.refreshSubRepos(
+        fetch: { _ in
+            VcsSubRepoDiscovery(
+                isRootRepo: false,
+                subRepos: [
+                    VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+                ],
+                truncated: false,
+                historySupported: false
+            )
+        },
+        onSubRepoSummaryChanged: { summaryChanges += 1 }
+    )!
+    await tDowngrade.value
+    precondition(!controller.subRepoHistorySupported)
+    precondition(controller.isSubRepoHistoryLimited)
+    precondition(summaryChanges == 2)
+
+    // Re-enable then reset workspace root -> historySupported resets cleanly to false.
+    let tReenable = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+            ],
+            truncated: false,
+            historySupported: true
+        )
+    }!
+    await tReenable.value
+    precondition(controller.subRepoHistorySupported)
+
+    controller.setRootWorkspace("/remote/other-workspace")
+    precondition(!controller.subRepoHistorySupported)
+    precondition(!controller.isSubRepoHistoryLimited)
+}
+
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()
 await checkStaleSwitchBranchRefsCannotOverwriteNewCheckout()
 await checkStaleErrorAndModeSwitchDoNotOverwriteNewerResult()
 await checkSubRepoDiscoverySelectionAndFallback()
 await checkSubRepoPathSanitizationAndDeduplication()
+await checkSubRepoHistoryCapabilityTransitions()
 print("Live Git changes generation isolation tests passed.")

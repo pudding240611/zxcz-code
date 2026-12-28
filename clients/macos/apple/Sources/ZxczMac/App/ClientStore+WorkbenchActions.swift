@@ -890,7 +890,8 @@ extension ClientStore {
                         dirtyCount: Int($0.dirtyCount)
                     )
                 },
-                truncated: status.subReposTruncated
+                truncated: status.subReposTruncated,
+                historySupported: status.subRepoHistorySupported
             )
         } catch {
             return nil

@@ -28,6 +28,19 @@ struct VcsSubRepoDiscovery: Equatable, Sendable {
     let isRootRepo: Bool
     let subRepos: [VcsSubRepoSummary]
     let truncated: Bool
+    let historySupported: Bool
+
+    init(
+        isRootRepo: Bool,
+        subRepos: [VcsSubRepoSummary],
+        truncated: Bool,
+        historySupported: Bool = false
+    ) {
+        self.isRootRepo = isRootRepo
+        self.subRepos = subRepos
+        self.truncated = truncated
+        self.historySupported = historySupported
+    }
 }
 
 private let maxSubRepoPathBytes = 256
@@ -64,6 +77,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     private(set) var isRootRepo: Bool = true
     private(set) var subRepos: [VcsSubRepoSummary] = []
     private(set) var subReposTruncated: Bool = false
+    private(set) var subRepoHistorySupported: Bool = false
     private(set) var selectedSubRepoPath: String?
     private(set) var isRefreshingSubRepos: Bool = false
     var liveDiff: DiffValue?
@@ -75,6 +89,10 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     var isViewingSubRepo: Bool {
         !isRootRepo && selectedSubRepoPath != nil
+    }
+
+    var isSubRepoHistoryLimited: Bool {
+        isViewingSubRepo && !subRepoHistorySupported
     }
 
     var selectedSubRepoSummary: VcsSubRepoSummary? {
@@ -166,6 +184,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         isRootRepo = true
         subRepos = []
         subReposTruncated = false
+        subRepoHistorySupported = false
         selectedSubRepoPath = nil
         isRefreshingSubRepos = false
         setWorkspaceRoot(nextRoot)
@@ -190,7 +209,8 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     func refreshSubRepos(
         fetch: @escaping @MainActor (String) async -> VcsSubRepoDiscovery?,
         onEffectiveRootChanged: (@MainActor () -> Void)? = nil,
-        onSubRepoSummaryChanged: (@MainActor () -> Void)? = nil
+        onSubRepoSummaryChanged: (@MainActor () -> Void)? = nil,
+        onUnchanged: (@MainActor () -> Void)? = nil
     ) -> Task<Void, Never>? {
         guard let root = rootWorkspacePath else {
             subReposTask?.cancel()
@@ -216,10 +236,13 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             let previousEffective = self.workspaceRoot
             let previousSubRepo = self.selectedSubRepoPath
             let previousSummary = self.selectedSubRepoSummary
+            let previousHistorySupported = self.subRepoHistorySupported
             let sanitizedSubRepos = discovery.isRootRepo ? [] : Self.sanitizeSubRepos(discovery.subRepos)
             self.isRootRepo = discovery.isRootRepo
             self.subRepos = sanitizedSubRepos
             self.subReposTruncated = discovery.isRootRepo ? false : discovery.truncated
+            self.subRepoHistorySupported =
+                discovery.isRootRepo || sanitizedSubRepos.isEmpty ? false : discovery.historySupported
 
             if discovery.isRootRepo || sanitizedSubRepos.isEmpty {
                 self.selectedSubRepoPath = nil
@@ -243,8 +266,12 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
             if !Self.pathsEqualExactUTF8(self.workspaceRoot, previousEffective) {
                 onEffectiveRootChanged?()
-            } else if !self.isRootRepo, self.selectedSubRepoSummary != previousSummary {
+            } else if !self.isRootRepo,
+                      self.selectedSubRepoSummary != previousSummary
+                          || self.subRepoHistorySupported != previousHistorySupported {
                 onSubRepoSummaryChanged?()
+            } else {
+                onUnchanged?()
             }
         }
         subReposTask = task

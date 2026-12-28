@@ -428,8 +428,12 @@ struct InlineThreadChanges: View {
             .help(showFileTree ? "Switch to flat file list" : "Switch to hierarchical file tree")
 
             Button(action: {
-                refreshSubRepos(refreshDiffOnSummaryChange: false)
-                triggerRefresh()
+                if controller.isViewingSubRepo {
+                    refreshSubRepos(refreshDiffOnSummaryChange: false, refreshDiffAfterProbe: true)
+                } else {
+                    refreshSubRepos(refreshDiffOnSummaryChange: false)
+                    triggerRefresh()
+                }
             }) {
                 Label("Refresh Changes", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
             }
@@ -457,7 +461,7 @@ struct InlineThreadChanges: View {
                 } label: {
                     scopeMenuLabel("Branch Diff", active: scope == .branchRange)
                 }
-                .disabled(controller.isViewingSubRepo)
+                .disabled(controller.isSubRepoHistoryLimited)
                 Divider()
             }
 
@@ -522,7 +526,7 @@ struct InlineThreadChanges: View {
                 Button {
                     if controller.selectSubRepo(repo.path) {
                         selectedFileID = nil
-                        if scope != .workingTree {
+                        if (controller.isSubRepoHistoryLimited && scope == .branchRange) || !scope.isLiveGit {
                             scope = .workingTree
                         } else {
                             triggerRefresh()
@@ -544,8 +548,12 @@ struct InlineThreadChanges: View {
             }
             Divider()
             Button {
-                refreshSubRepos(refreshDiffOnSummaryChange: false)
-                triggerRefresh()
+                if controller.isViewingSubRepo {
+                    refreshSubRepos(refreshDiffOnSummaryChange: false, refreshDiffAfterProbe: true)
+                } else {
+                    refreshSubRepos(refreshDiffOnSummaryChange: false)
+                    triggerRefresh()
+                }
             } label: {
                 Label("Refresh Repositories", systemImage: "arrow.clockwise")
             }
@@ -878,7 +886,10 @@ struct InlineThreadChanges: View {
         }
     }
 
-    private func refreshSubRepos(refreshDiffOnSummaryChange: Bool = false) {
+    private func refreshSubRepos(
+        refreshDiffOnSummaryChange: Bool = false,
+        refreshDiffAfterProbe: Bool = false
+    ) {
         let envId = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         controller.refreshSubRepos(
@@ -888,7 +899,7 @@ struct InlineThreadChanges: View {
             onEffectiveRootChanged: {
                 selectedFileID = nil
                 if controller.isViewingSubRepo {
-                    if scope != .workingTree {
+                    if (controller.isSubRepoHistoryLimited && scope == .branchRange) || !scope.isLiveGit {
                         scope = .workingTree
                     } else {
                         triggerRefresh()
@@ -899,7 +910,14 @@ struct InlineThreadChanges: View {
                 }
             },
             onSubRepoSummaryChanged: {
-                if refreshDiffOnSummaryChange && scope.isLiveGit {
+                if controller.isSubRepoHistoryLimited && scope == .branchRange {
+                    scope = .workingTree
+                } else if (refreshDiffOnSummaryChange || refreshDiffAfterProbe) && scope.isLiveGit {
+                    triggerRefresh()
+                }
+            },
+            onUnchanged: {
+                if refreshDiffAfterProbe {
                     triggerRefresh()
                 }
             }
