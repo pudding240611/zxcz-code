@@ -2506,6 +2506,19 @@ it("builds canonical X-Zxcz-MCP-* headers only and never emits X-WebCodex-MCP-* 
     [ZXCZ_MCP_HEADERS.profile]: "direct",
   });
 
+  // Non-safe integers (e.g. 1e21 -> "1e+21"), non-finite, and negative values must not emit budget header.
+  for (const invalidBudget of [1e21, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY, -5]) {
+    expect(buildZxczMcpHeaders({ budgetSecs: invalidBudget })).toEqual({
+      [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+      [ZXCZ_MCP_HEADERS.profile]: "direct",
+    });
+  }
+  expect(buildZxczMcpHeaders({ budgetSecs: Number.MAX_SAFE_INTEGER })).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+    [ZXCZ_MCP_HEADERS.budgetSecs]: String(Number.MAX_SAFE_INTEGER),
+  });
+
   const keys = Object.keys(
     buildZxczMcpHeaders({
       includeProject: true,

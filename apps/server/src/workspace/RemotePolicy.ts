@@ -517,10 +517,11 @@ export function buildZxczMcpHeaders(
       ? input.remoteProject
       : undefined;
   const budgetSecs =
-    typeof input.budgetSecs === "number" &&
-    Number.isFinite(input.budgetSecs) &&
-    input.budgetSecs > 0
-      ? String(Math.ceil(input.budgetSecs))
+    typeof input.budgetSecs === "number"
+      ? (() => {
+          const rounded = Math.ceil(input.budgetSecs);
+          return Number.isSafeInteger(rounded) && rounded > 0 ? String(rounded) : undefined;
+        })()
       : undefined;
   return {
     [ZXCZ_MCP_HEADERS.surface]: ZXCZ_MCP_HEADERS.surfaceValue,
