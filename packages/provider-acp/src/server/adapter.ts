@@ -9829,11 +9829,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               sessionSetup !== null && remembered?.sessionId === sessionSetup.sessionId
                 ? remembered.model
                 : undefined;
-            // A picker can omit the model the session is already running.
+            // A picker can omit the model the session is already running; when a legacy models
+            // catalog is active after configOptions withdrawal, only accept models it advertises.
             const current =
               option?.type === "select"
                 ? option.currentValue
-                : (models?.currentModelId ?? rememberedModel);
+                : models == null
+                  ? rememberedModel
+                  : undefined;
             if (current === model) return;
             const available =
               option?.type === "select"
