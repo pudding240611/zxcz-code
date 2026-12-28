@@ -493,6 +493,44 @@ export interface ConnectWorkspaceOptions {
   readonly diag?: RemoteDiagSink | undefined;
 }
 
+export const ZXCZ_MCP_HEADERS = {
+  surface: "X-Zxcz-MCP-Surface",
+  profile: "X-Zxcz-MCP-Profile",
+  project: "X-Zxcz-MCP-Project",
+  budgetSecs: "X-Zxcz-MCP-Budget-Secs",
+  surfaceValue: "zxcz-v1",
+  profileValue: "direct",
+} as const;
+
+/** Builds canonical `X-Zxcz-MCP-*` request headers for `zxcz-v1` runner calls. */
+export function buildZxczMcpHeaders(
+  input: {
+    readonly includeProject?: boolean | undefined;
+    readonly remoteProject?: string | undefined;
+    readonly budgetSecs?: number | undefined;
+  } = {},
+): Record<string, string> {
+  const project =
+    input.includeProject === true &&
+    typeof input.remoteProject === "string" &&
+    input.remoteProject.length > 0
+      ? input.remoteProject
+      : undefined;
+  const budgetSecs =
+    typeof input.budgetSecs === "number"
+      ? (() => {
+          const rounded = Math.ceil(input.budgetSecs);
+          return Number.isSafeInteger(rounded) && rounded > 0 ? String(rounded) : undefined;
+        })()
+      : undefined;
+  return {
+    [ZXCZ_MCP_HEADERS.surface]: ZXCZ_MCP_HEADERS.surfaceValue,
+    [ZXCZ_MCP_HEADERS.profile]: ZXCZ_MCP_HEADERS.profileValue,
+    ...(project !== undefined ? { [ZXCZ_MCP_HEADERS.project]: project } : {}),
+    ...(budgetSecs !== undefined ? { [ZXCZ_MCP_HEADERS.budgetSecs]: budgetSecs } : {}),
+  };
+}
+
 export interface ZxczV1InitCapabilities {
   readonly surface: "zxcz-v1";
   readonly currentAdmissionSeq: number;
@@ -796,12 +834,10 @@ export function createMcpHttpClient(clientInput: {
     if (onWireMetrics) {
       requestBytes = Buffer.byteLength(body, "utf8");
     }
-    const projectHeader =
-      method === "initialize" &&
-      typeof clientInput.remoteProject === "string" &&
-      clientInput.remoteProject.length > 0
-        ? { "X-WebCodex-MCP-Project": clientInput.remoteProject }
-        : {};
+    const mcpHeaders = buildZxczMcpHeaders({
+      includeProject: method === "initialize",
+      remoteProject: clientInput.remoteProject,
+    });
     let response: Response;
     try {
       response = await transportFn(clientInput.mcpEndpoint, {
@@ -812,9 +848,7 @@ export function createMcpHttpClient(clientInput: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Authorization: "Bearer " + clientInput.token,
-          "X-WebCodex-MCP-Surface": "zxcz-v1",
-          "X-WebCodex-MCP-Profile": "direct",
-          ...projectHeader,
+          ...mcpHeaders,
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
         body,

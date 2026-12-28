@@ -19,6 +19,7 @@ import {
   readRemoteDiffPreviewIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "../src/workspace/RemoteGitAdapter.ts";
+import { buildZxczMcpHeaders } from "../src/workspace/RemotePolicy.ts";
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:18481/mcp";
 const PROTECTED_PROD_PORTS = new Set([18480, 3773]);
@@ -296,19 +297,17 @@ async function createSession(
   ): Promise<McpWireResponse> => {
     const id = ++reqId;
     const t0 = performance.now();
-    const projectHeader =
-      method === "initialize" && options.remoteProject
-        ? { "X-WebCodex-MCP-Project": options.remoteProject }
-        : {};
+    const mcpHeaders = buildZxczMcpHeaders({
+      includeProject: method === "initialize",
+      remoteProject: options.remoteProject,
+    });
     const res = await transportFn(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
-        "X-WebCodex-MCP-Surface": "zxcz-v1",
-        "X-WebCodex-MCP-Profile": "direct",
-        ...projectHeader,
+        ...mcpHeaders,
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
         ...options.overrideHeaders,
         ...customHeaders,
