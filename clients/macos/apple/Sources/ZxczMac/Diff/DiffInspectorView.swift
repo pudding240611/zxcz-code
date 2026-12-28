@@ -300,8 +300,11 @@ struct InlineThreadChanges: View {
             turnDiffTask = nil
             controller.invalidateAll()
         }
-        .onChange(of: scope) { _, _ in
+        .onChange(of: scope) { _, nextScope in
             selectedFileID = nil
+            if nextScope == .branchRange {
+                loadRefsIfNeeded()
+            }
             triggerRefresh()
         }
         .onChange(of: hideWhitespace) { _, _ in
@@ -343,6 +346,10 @@ struct InlineThreadChanges: View {
     private var header: some View {
         HStack(spacing: 8) {
             scopeMenu
+
+            if scope == .branchRange, controller.workspaceRoot != nil {
+                baseRefMenu
+            }
 
             if !controller.isRootRepo && !controller.subRepos.isEmpty {
                 subRepoMenu
@@ -529,6 +536,9 @@ struct InlineThreadChanges: View {
                         if (controller.isSubRepoHistoryLimited && scope == .branchRange) || !scope.isLiveGit {
                             scope = .workingTree
                         } else {
+                            if scope == .branchRange {
+                                loadRefsIfNeeded(force: true)
+                            }
                             triggerRefresh()
                         }
                     }
@@ -601,6 +611,103 @@ struct InlineThreadChanges: View {
         .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
         .fixedSize()
         .help("Current branch of \(repo.path): \(branchLabel)\(dirtySummary)")
+    }
+
+    @ViewBuilder
+    private var baseRefMenu: some View {
+        let currentBaseLabel = controller.selectedBaseRef
+            ?? controller.liveDiff?.baseRef
+            ?? "Auto"
+        if !controller.remoteRefsSupported {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 9.5))
+                Text(verbatim: "vs \(currentBaseLabel)")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(theme.bgSubtle.opacity(0.6), in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.borderSubtle.opacity(0.6), lineWidth: 0.7))
+            .fixedSize()
+            .help("Base branch selection requires a newer remote runner.")
+        } else {
+            Menu {
+                Button {
+                    if controller.selectBaseRef(nil) {
+                        selectedFileID = nil
+                        triggerRefresh()
+                    }
+                } label: {
+                    scopeMenuLabel("Auto (default base)", active: controller.selectedBaseRef == nil)
+                }
+
+                let localRefs = controller.gitRefs.filter { !$0.isRemote }
+                let remoteRefs = controller.gitRefs.filter { $0.isRemote }
+
+                if !localRefs.isEmpty {
+                    Divider()
+                    Section("Local Branches") {
+                        ForEach(localRefs) { ref in
+                            Button {
+                                if controller.selectBaseRef(ref.name) {
+                                    selectedFileID = nil
+                                    triggerRefresh()
+                                }
+                            } label: {
+                                scopeMenuLabel(ref.name, active: controller.selectedBaseRef == ref.name)
+                            }
+                        }
+                    }
+                }
+
+                if !remoteRefs.isEmpty {
+                    Divider()
+                    Section("Remote Branches") {
+                        ForEach(remoteRefs) { ref in
+                            Button {
+                                if controller.selectBaseRef(ref.name) {
+                                    selectedFileID = nil
+                                    triggerRefresh()
+                                }
+                            } label: {
+                                scopeMenuLabel(ref.name, active: controller.selectedBaseRef == ref.name)
+                            }
+                        }
+                    }
+                }
+
+                if localRefs.isEmpty && remoteRefs.isEmpty {
+                    Divider()
+                    Text("No branches loaded")
+                }
+
+                Divider()
+                Button("Reload Branches") { loadRefsIfNeeded(force: true) }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: "vs \(currentBaseLabel)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(theme.bgSubtle, in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(!canRefresh || controller.isGitBusy)
+            .help("Change comparison target. Currently \(currentBaseLabel)")
+        }
     }
 
     private func branchMenu(cwd: String) -> some View {
@@ -806,10 +913,11 @@ struct InlineThreadChanges: View {
             let envId = store.activeProfile?.environmentId
             let generation = store.connectionGeneration
             let ignoreWS = hideWhitespace
-            controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind in
+            controller.refreshLiveDiff(sourceKind: kind) { cwd, sourceKind, baseRef in
                 try await store.fetchLiveGitDiff(
                     cwd: cwd,
                     sourceKind: sourceKind,
+                    baseRef: baseRef,
                     ignoreWhitespace: ignoreWS,
                     environmentId: envId,
                     on: generation
@@ -902,6 +1010,9 @@ struct InlineThreadChanges: View {
                     if (controller.isSubRepoHistoryLimited && scope == .branchRange) || !scope.isLiveGit {
                         scope = .workingTree
                     } else {
+                        if scope == .branchRange {
+                            loadRefsIfNeeded(force: true)
+                        }
                         triggerRefresh()
                     }
                 } else {
@@ -912,8 +1023,13 @@ struct InlineThreadChanges: View {
             onSubRepoSummaryChanged: {
                 if controller.isSubRepoHistoryLimited && scope == .branchRange {
                     scope = .workingTree
-                } else if (refreshDiffOnSummaryChange || refreshDiffAfterProbe) && scope.isLiveGit {
-                    triggerRefresh()
+                } else {
+                    if scope == .branchRange && controller.canListRefsForCurrentTarget {
+                        loadRefsIfNeeded(force: true)
+                    }
+                    if (refreshDiffOnSummaryChange || refreshDiffAfterProbe) && scope.isLiveGit {
+                        triggerRefresh()
+                    }
                 }
             },
             onUnchanged: {
@@ -925,7 +1041,7 @@ struct InlineThreadChanges: View {
     }
 
     private func loadRefsIfNeeded(force: Bool = false) {
-        guard !controller.isViewingSubRepo else { return }
+        guard controller.canListRefsForCurrentTarget else { return }
         let envId = store.activeProfile?.environmentId
         let generation = store.connectionGeneration
         controller.loadRefs(force: force) { cwd in

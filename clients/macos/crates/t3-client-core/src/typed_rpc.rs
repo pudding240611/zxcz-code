@@ -123,6 +123,7 @@ pub struct FfiVcsStatusLocal {
     pub sub_repos: Vec<FfiVcsSubRepositorySummary>,
     pub sub_repos_truncated: bool,
     pub sub_repo_history_supported: bool,
+    pub remote_refs_supported: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -509,6 +510,7 @@ impl T3ClientCore {
                 .collect(),
             sub_repos_truncated: res.sub_repos_truncated,
             sub_repo_history_supported: res.sub_repo_history_supported,
+            remote_refs_supported: res.remote_refs_supported,
         })
     }
 

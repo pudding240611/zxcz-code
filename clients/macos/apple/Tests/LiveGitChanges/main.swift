@@ -503,10 +503,77 @@ private final class UncancellableGate: @unchecked Sendable {
     precondition(!controller.isSubRepoHistoryLimited)
 }
 
+@MainActor private func checkRemoteRefsCapabilityAndBaseRefSelection() async {
+    let controller = LiveGitChangesController<String, String>(workspaceRoot: "/home/dev/.zxcz-remote/umbrella")
+
+    // 1. Legacy remote runner (`remoteRefsSupported: false`) disables ref listing and clears selectedBaseRef.
+    let tLegacy = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+                VcsSubRepoSummary(path: "backend", branch: "dev", clean: true, dirtyCount: 0),
+            ],
+            truncated: false,
+            historySupported: true,
+            remoteRefsSupported: false
+        )
+    }!
+    await tLegacy.value
+    precondition(!controller.remoteRefsSupported)
+    precondition(!controller.canListRefsForCurrentTarget)
+    precondition(controller.selectedBaseRef == nil)
+
+    // 2. Newer remote runner (`remoteRefsSupported: true`) enables ref listing on sub-repo and forwards baseRef.
+    let tSupported = controller.refreshSubRepos { _ in
+        VcsSubRepoDiscovery(
+            isRootRepo: false,
+            subRepos: [
+                VcsSubRepoSummary(path: "frontend", branch: "main", clean: false, dirtyCount: 1),
+                VcsSubRepoSummary(path: "backend", branch: "dev", clean: true, dirtyCount: 0),
+            ],
+            truncated: false,
+            historySupported: true,
+            remoteRefsSupported: true
+        )
+    }!
+    await tSupported.value
+    precondition(controller.remoteRefsSupported)
+    precondition(controller.canListRefsForCurrentTarget)
+
+    precondition(controller.selectBaseRef("release/1.0"))
+    precondition(!controller.selectBaseRef("  release/1.0 "))
+    precondition(controller.selectedBaseRef == "release/1.0")
+
+    var capturedBaseRefs: [(String, String, String?)] = []
+    let tBranchDiff = controller.refreshLiveDiff(sourceKind: "branch-range") { cwd, kind, baseRef in
+        capturedBaseRefs.append((cwd, kind, baseRef))
+        return "branch-diff"
+    }!
+    await tBranchDiff.value
+    precondition(capturedBaseRefs.count == 1)
+    precondition(capturedBaseRefs[0].0 == "/home/dev/.zxcz-remote/umbrella/frontend")
+    precondition(capturedBaseRefs[0].1 == "branch-range")
+    precondition(capturedBaseRefs[0].2 == "release/1.0")
+
+    // Working-tree diff must NOT forward selectedBaseRef.
+    let tWorkingDiff = controller.refreshLiveDiff(sourceKind: "working-tree") { cwd, kind, baseRef in
+        capturedBaseRefs.append((cwd, kind, baseRef))
+        return "wt-diff"
+    }!
+    await tWorkingDiff.value
+    precondition(capturedBaseRefs[1].2 == nil)
+
+    // Switching sub-repo resets selectedBaseRef cleanly.
+    precondition(controller.selectSubRepo("backend"))
+    precondition(controller.selectedBaseRef == nil)
+}
+
 await checkStaleDiffAndRefsAcrossSameVisitCheckoutChange()
 await checkStaleSwitchBranchRefsCannotOverwriteNewCheckout()
 await checkStaleErrorAndModeSwitchDoNotOverwriteNewerResult()
 await checkSubRepoDiscoverySelectionAndFallback()
 await checkSubRepoPathSanitizationAndDeduplication()
 await checkSubRepoHistoryCapabilityTransitions()
+await checkRemoteRefsCapabilityAndBaseRefSelection()
 print("Live Git changes generation isolation tests passed.")

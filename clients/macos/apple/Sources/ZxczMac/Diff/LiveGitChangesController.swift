@@ -29,17 +29,20 @@ struct VcsSubRepoDiscovery: Equatable, Sendable {
     let subRepos: [VcsSubRepoSummary]
     let truncated: Bool
     let historySupported: Bool
+    let remoteRefsSupported: Bool
 
     init(
         isRootRepo: Bool,
         subRepos: [VcsSubRepoSummary],
         truncated: Bool,
-        historySupported: Bool = false
+        historySupported: Bool = false,
+        remoteRefsSupported: Bool = true
     ) {
         self.isRootRepo = isRootRepo
         self.subRepos = subRepos
         self.truncated = truncated
         self.historySupported = historySupported
+        self.remoteRefsSupported = remoteRefsSupported
     }
 }
 
@@ -78,6 +81,8 @@ final class LiveGitChangesController<DiffValue, RefValue> {
     private(set) var subRepos: [VcsSubRepoSummary] = []
     private(set) var subReposTruncated: Bool = false
     private(set) var subRepoHistorySupported: Bool = false
+    private(set) var remoteRefsSupported: Bool = true
+    private(set) var selectedBaseRef: String?
     private(set) var selectedSubRepoPath: String?
     private(set) var isRefreshingSubRepos: Bool = false
     var liveDiff: DiffValue?
@@ -93,6 +98,11 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
     var isSubRepoHistoryLimited: Bool {
         isViewingSubRepo && !subRepoHistorySupported
+    }
+
+    var canListRefsForCurrentTarget: Bool {
+        guard remoteRefsSupported else { return false }
+        return !isViewingSubRepo || subRepoHistorySupported
     }
 
     var selectedSubRepoSummary: VcsSubRepoSummary? {
@@ -185,6 +195,8 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         subRepos = []
         subReposTruncated = false
         subRepoHistorySupported = false
+        remoteRefsSupported = true
+        selectedBaseRef = nil
         selectedSubRepoPath = nil
         isRefreshingSubRepos = false
         setWorkspaceRoot(nextRoot)
@@ -201,7 +213,16 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         }
         guard !Self.pathsEqualExactUTF8(selectedSubRepoPath, normalizedPath) else { return false }
         selectedSubRepoPath = normalizedPath
+        selectedBaseRef = nil
         setWorkspaceRoot(joinedRoot)
+        return true
+    }
+
+    @discardableResult
+    func selectBaseRef(_ rawRef: String?) -> Bool {
+        let normalized = rawRef.map(trimJsWhitespace).flatMap { $0.isEmpty ? nil : $0 }
+        guard !Self.pathsEqualExactUTF8(selectedBaseRef, normalized) else { return false }
+        selectedBaseRef = normalized
         return true
     }
 
@@ -237,12 +258,18 @@ final class LiveGitChangesController<DiffValue, RefValue> {
             let previousSubRepo = self.selectedSubRepoPath
             let previousSummary = self.selectedSubRepoSummary
             let previousHistorySupported = self.subRepoHistorySupported
+            let previousRemoteRefsSupported = self.remoteRefsSupported
             let sanitizedSubRepos = discovery.isRootRepo ? [] : Self.sanitizeSubRepos(discovery.subRepos)
             self.isRootRepo = discovery.isRootRepo
             self.subRepos = sanitizedSubRepos
             self.subReposTruncated = discovery.isRootRepo ? false : discovery.truncated
             self.subRepoHistorySupported =
                 discovery.isRootRepo || sanitizedSubRepos.isEmpty ? false : discovery.historySupported
+            self.remoteRefsSupported = discovery.remoteRefsSupported
+            if !discovery.remoteRefsSupported {
+                self.selectedBaseRef = nil
+                self.gitRefs = []
+            }
 
             if discovery.isRootRepo || sanitizedSubRepos.isEmpty {
                 self.selectedSubRepoPath = nil
@@ -266,9 +293,9 @@ final class LiveGitChangesController<DiffValue, RefValue> {
 
             if !Self.pathsEqualExactUTF8(self.workspaceRoot, previousEffective) {
                 onEffectiveRootChanged?()
-            } else if !self.isRootRepo,
-                      self.selectedSubRepoSummary != previousSummary
-                          || self.subRepoHistorySupported != previousHistorySupported {
+            } else if (!self.isRootRepo && (self.selectedSubRepoSummary != previousSummary
+                          || self.subRepoHistorySupported != previousHistorySupported))
+                      || self.remoteRefsSupported != previousRemoteRefsSupported {
                 onSubRepoSummaryChanged?()
             } else {
                 onUnchanged?()
@@ -299,6 +326,7 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         isLoadingLive = false
         liveError = nil
         gitRefs = []
+        selectedBaseRef = nil
         isGitBusy = false
         gitStatusNote = nil
     }
@@ -323,6 +351,16 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         sourceKind: String,
         fetch: @escaping @MainActor (String, String) async throws -> DiffValue
     ) -> Task<Void, Never>? {
+        refreshLiveDiff(sourceKind: sourceKind) { cwd, kind, _ in
+            try await fetch(cwd, kind)
+        }
+    }
+
+    @discardableResult
+    func refreshLiveDiff(
+        sourceKind: String,
+        fetch: @escaping @MainActor (String, String, String?) async throws -> DiffValue
+    ) -> Task<Void, Never>? {
         guard let cwd = workspaceRoot else {
             cancelLiveDiff()
             return nil
@@ -331,12 +369,13 @@ final class LiveGitChangesController<DiffValue, RefValue> {
         let expectedCheckout = checkoutGeneration
         diffGeneration &+= 1
         let expectedDiff = diffGeneration
+        let requestedBaseRef = sourceKind == "branch-range" ? selectedBaseRef : nil
         isLoadingLive = true
         liveError = nil
 
         let task = Task { [weak self] in
             do {
-                let fetched = try await fetch(cwd, sourceKind)
+                let fetched = try await fetch(cwd, sourceKind, requestedBaseRef)
                 guard let self,
                       self.checkoutGeneration == expectedCheckout,
                       self.diffGeneration == expectedDiff,

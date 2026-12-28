@@ -1279,6 +1279,7 @@ final class ClientStore {
                 environmentId: environmentId,
                 cwd: trimmedRoot,
                 sourceKind: "working-tree",
+                baseRef: nil,
                 ignoreWhitespace: ignoreWhitespace
             )
             return LoadedCheckpointDiff(

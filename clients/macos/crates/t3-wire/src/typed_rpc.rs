@@ -284,6 +284,8 @@ pub struct VcsStatusLocalWireResult {
     pub sub_repos_truncated: bool,
     #[serde(default)]
     pub sub_repo_history_supported: bool,
+    #[serde(default)]
+    pub remote_refs_supported: Option<bool>,
 }
 
 // MARK: - Orchestration (search, family, launch with workspace strategy, fork, custom dispatch)
@@ -648,6 +650,7 @@ mod tests {
         assert!(legacy.sub_repos.is_empty());
         assert!(!legacy.sub_repos_truncated);
         assert!(!legacy.sub_repo_history_supported);
+        assert_eq!(legacy.remote_refs_supported, None);
 
         let multi: VcsStatusLocalWireResult = serde_json::from_value(serde_json::json!({
             "isRepo": false,
@@ -657,7 +660,8 @@ mod tests {
                 { "path": "services/api", "branch": null, "clean": true, "dirtyCount": 0 }
             ],
             "subReposTruncated": true,
-            "subRepoHistorySupported": true
+            "subRepoHistorySupported": true,
+            "remoteRefsSupported": true
         }))
         .unwrap();
         assert!(!multi.is_repo);
@@ -668,5 +672,15 @@ mod tests {
         assert_eq!(multi.sub_repos[1].branch, None);
         assert!(multi.sub_repos_truncated);
         assert!(multi.sub_repo_history_supported);
+        assert_eq!(multi.remote_refs_supported, Some(true));
+
+        let legacy_runner: VcsStatusLocalWireResult = serde_json::from_value(serde_json::json!({
+            "isRepo": false,
+            "subRepos": [{ "path": "frontend", "branch": "main", "clean": true, "dirtyCount": 0 }],
+            "subRepoHistorySupported": true,
+            "remoteRefsSupported": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_runner.remote_refs_supported, Some(false));
     }
 }
