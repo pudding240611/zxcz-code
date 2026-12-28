@@ -199,22 +199,4 @@ describe("recordPromptSent", () => {
     expect(openExternal).toHaveBeenCalledOnce();
     vi.unstubAllGlobals();
   });
-
-  it("migrates legacy t3code star-prompt count and dismissal keys in place", async () => {
-    const store = setup();
-    store.clear();
-    store.set("t3code:github-star-prompt:sent", "5");
-    await (await startSession()).send();
-    expect(add).toHaveBeenCalledOnce();
-    expect(store.get("zxcz:github-star-prompt:sent")).toBe("6");
-    expect(store.has("t3code:github-star-prompt:sent")).toBe(false);
-
-    store.clear();
-    store.set("t3code:github-star-prompt:dismissed", "true");
-    await (await startSession()).send();
-    expect(add).toHaveBeenCalledOnce();
-    expect(store.get("zxcz:github-star-prompt:dismissed")).toBe("true");
-    expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
-    vi.unstubAllGlobals();
-  });
 });

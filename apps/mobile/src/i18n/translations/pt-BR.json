@@ -1768,7 +1768,6 @@
   "a0c0f225d63f2870": "Não foi possível carregar o catálogo de conexões local: {cause}",
   "364d160e3fb7d011": "Não foi possível salvar o catálogo de conexões local: {cause}",
   "27172ec7f27db0fb": "Não foi possível excluir o catálogo local de conexões: {cause}",
-  "c4909e67a74f9cfe": "Não foi possível migrar o catálogo local de conexões: {cause}",
   "f8af0e170cb03987": "Entre no {product} para conectar este ambiente.",
   "8bdedbf15473479f": "A sessão do {product} não está disponível.",
   "23b1dfa942028e49": "Não foi possível carregar a identidade do dispositivo móvel: {cause}",

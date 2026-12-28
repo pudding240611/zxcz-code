@@ -20,25 +20,7 @@
         const THEME_APPEARANCE_MODE_STORAGE_KEY = "zxcz:theme-appearance-mode";
         const THEME_HALVES_STORAGE_KEY = "zxcz:theme-halves:v1";
         const THEME_STORAGE_KEY = "zxcz:theme";
-        const readStorageValue = (newKey) => {
-          const current = window.localStorage.getItem(newKey);
-          if (current !== null) return current;
-          if (!newKey.startsWith("zxcz:")) return null;
-          const legacyKey = `t3code:${newKey.slice(5)}`;
-          const legacy = window.localStorage.getItem(legacyKey);
-          if (legacy === null) return null;
-          if (typeof window.localStorage.setItem === "function") {
-            try {
-              window.localStorage.setItem(newKey, legacy);
-              if (typeof window.localStorage.removeItem === "function") {
-                try {
-                  window.localStorage.removeItem(legacyKey);
-                } catch {}
-              }
-            } catch {}
-          }
-          return legacy;
-        };
+        const readStorageValue = (key) => window.localStorage.getItem(key);
         const SPLASH_COLORS = {
           light: {
             background: "#ffffff",

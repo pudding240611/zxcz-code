@@ -1,79 +1,29 @@
 import type { StateStorage } from "./storage";
 
-const ZXCZ_STORAGE_PREFIX = "zxcz:";
-const LEGACY_T3CODE_STORAGE_PREFIX = "t3code:";
+type ReadableStorage = Pick<Storage, "getItem">;
+type WritableStorage = Pick<Storage, "setItem">;
 
-type ReadableStorage = Pick<Storage, "getItem"> & Partial<Pick<Storage, "setItem" | "removeItem">>;
-type WritableStorage = Pick<Storage, "setItem"> & Partial<Pick<Storage, "removeItem">>;
-
-export function defaultLegacyStorageKeys(newKey: string): ReadonlyArray<string> {
-  return newKey.startsWith(ZXCZ_STORAGE_PREFIX)
-    ? [`${LEGACY_T3CODE_STORAGE_PREFIX}${newKey.slice(ZXCZ_STORAGE_PREFIX.length)}`]
-    : [];
+export function matchesStorageKey(eventKey: string | null, key: string): boolean {
+  return eventKey === key;
 }
 
-export function matchesStorageKey(
-  eventKey: string | null,
-  newKey: string,
-  legacyKeys: ReadonlyArray<string> = defaultLegacyStorageKeys(newKey),
-): boolean {
-  return eventKey === newKey || (eventKey !== null && legacyKeys.includes(eventKey));
-}
-
-function removeLegacyKeys(
-  storage: Partial<Pick<Storage, "removeItem">>,
-  newKey: string,
-  legacyKeys: ReadonlyArray<string>,
-): void {
-  if (typeof storage.removeItem !== "function") return;
-  for (const legacyKey of legacyKeys) {
-    if (legacyKey === newKey) continue;
-    try {
-      storage.removeItem(legacyKey);
-    } catch {}
-  }
-}
-
-export function readMigratedStorageValue(
-  storage: ReadableStorage,
-  newKey: string,
-  legacyKeys: ReadonlyArray<string> = defaultLegacyStorageKeys(newKey),
-): string | null {
-  const current = storage.getItem(newKey);
-  if (current !== null) return current;
-  for (const legacyKey of legacyKeys) {
-    if (legacyKey === newKey) continue;
-    const legacyValue = storage.getItem(legacyKey);
-    if (legacyValue === null) continue;
-    if (typeof storage.setItem !== "function") return legacyValue;
-    try {
-      storage.setItem(newKey, legacyValue);
-    } catch {
-      return legacyValue;
-    }
-    removeLegacyKeys(storage, newKey, legacyKeys);
-    return legacyValue;
-  }
-  return null;
+export function readMigratedStorageValue(storage: ReadableStorage, key: string): string | null {
+  return storage.getItem(key);
 }
 
 export function writeMigratedStorageValue(
   storage: WritableStorage,
-  newKey: string,
+  key: string,
   value: string,
-  legacyKeys: ReadonlyArray<string> = defaultLegacyStorageKeys(newKey),
 ): void {
-  storage.setItem(newKey, value);
-  removeLegacyKeys(storage, newKey, legacyKeys);
+  storage.setItem(key, value);
 }
 
 export function removeMigratedStorageValue(
   storage: Pick<Storage, "removeItem">,
-  newKey: string,
-  legacyKeys: ReadonlyArray<string> = defaultLegacyStorageKeys(newKey),
+  key: string,
 ): void {
-  storage.removeItem(newKey);
-  removeLegacyKeys(storage, newKey, legacyKeys);
+  storage.removeItem(key);
 }
 
 function safeLocalStorage(): Storage | undefined {
@@ -106,24 +56,18 @@ function resolveBaseStorage(storage: Partial<StateStorage> | null | undefined): 
   };
 }
 
-export function createMigratedZustandStorage(
-  legacyKeyMap: Readonly<Record<string, ReadonlyArray<string>>> = {},
-  storage?: Partial<StateStorage> | null,
-): StateStorage {
+export function createMigratedZustandStorage(storage?: Partial<StateStorage> | null): StateStorage {
   const base = resolveBaseStorage(storage === undefined ? safeLocalStorage() : storage);
-  const keysFor = (name: string): ReadonlyArray<string> =>
-    Object.hasOwn(legacyKeyMap, name) ? legacyKeyMap[name]! : defaultLegacyStorageKeys(name);
-  const sync: Pick<Storage, "getItem" | "setItem" | "removeItem"> = {
-    getItem: (key) => {
-      const value = base.getItem(key);
+  return {
+    getItem: (name) => {
+      const value = base.getItem(name);
       return typeof value === "string" ? value : null;
     },
-    setItem: (key, value) => void base.setItem(key, value),
-    removeItem: (key) => void base.removeItem(key),
-  };
-  return {
-    getItem: (name) => readMigratedStorageValue(sync, name, keysFor(name)),
-    setItem: (name, value) => writeMigratedStorageValue(sync, name, value, keysFor(name)),
-    removeItem: (name) => removeMigratedStorageValue(sync, name, keysFor(name)),
+    setItem: (name, value) => {
+      base.setItem(name, value);
+    },
+    removeItem: (name) => {
+      base.removeItem(name);
+    },
   };
 }

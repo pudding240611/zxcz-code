@@ -157,28 +157,4 @@ describe("theme startup reads", () => {
 
     expect(browser.frames).toHaveLength(0);
   });
-
-  it("migrates old-only t3code:* theme keys in place on startup", async () => {
-    using browser = setup({
-      storage: {
-        "t3code:theme": "grove",
-        "t3code:theme-appearance-mode": "dark",
-        "t3code:theme-halves:v1": '{"dark":"ember"}',
-      },
-    });
-    const { getThemeSnapshot } = await import("./useTheme");
-
-    expect(getThemeSnapshot()).toMatchObject({
-      theme: "grove",
-      appearanceMode: "dark",
-      resolvedTheme: "dark",
-      themeHalves: { dark: "ember" },
-    });
-    expect(browser.storage.get(STORAGE_KEY)).toBe("grove");
-    expect(browser.storage.get(MODE_KEY)).toBe("dark");
-    expect(browser.storage.get(HALVES_KEY)).toBe('{"dark":"ember"}');
-    expect(browser.storage.has("t3code:theme")).toBe(false);
-    expect(browser.storage.has("t3code:theme-appearance-mode")).toBe(false);
-    expect(browser.storage.has("t3code:theme-halves:v1")).toBe(false);
-  });
 });

@@ -29,58 +29,70 @@ const drafts = (version: number, threadKey: string, prompt: string) =>
   });
 
 describe("mergeLegacyLocalStorage", () => {
-  it("copies V1 keys into an empty profile, except the per-install client id", () => {
+  it("copies keys into an empty profile, except per-install, resume, and legacy t3code keys", () => {
     const storage = memoryStorage();
     mergeLegacyLocalStorage(storage, {
-      "t3code:theme": "dark",
-      "t3code:prompt-stash:v2": stash("a"),
+      "zxcz:theme": "dark",
+      "zxcz:prompt-stash:v2": stash("a"),
+      "zxcz:composer-drafts:v1": drafts(9, "env:draft", "saved draft"),
       "t3.backgroundActivity.clientId": "v1-client",
+      "zxcz:analytics-device-id": "device-1",
+      "zxcz:snap-shot-setup-resume:v1": "skip-me",
+      "t3code:theme": "light",
+      "t3code:snap-shot-setup-resume:v1": "legacy-resume",
+      "t3code.fileExplorerWidth": "300",
     });
-    assert.equal(storage.getItem("t3code:theme"), "dark");
-    assert.equal(storage.getItem("t3code:prompt-stash:v2"), stash("a"));
+    assert.equal(storage.getItem("zxcz:theme"), "dark");
+    assert.equal(storage.getItem("zxcz:prompt-stash:v2"), stash("a"));
+    assert.equal(storage.getItem("zxcz:composer-drafts:v1"), drafts(9, "env:draft", "saved draft"));
     assert.equal(storage.getItem("t3.backgroundActivity.clientId"), null);
+    assert.equal(storage.getItem("zxcz:analytics-device-id"), null);
+    assert.equal(storage.getItem("zxcz:snap-shot-setup-resume:v1"), null);
+    assert.equal(storage.getItem("t3code:theme"), null);
+    assert.equal(storage.getItem("t3code:snap-shot-setup-resume:v1"), null);
+    assert.equal(storage.getItem("t3code.fileExplorerWidth"), null);
   });
 
-  it("keeps V2 values for plain keys", () => {
-    const storage = memoryStorage({ "t3code:theme": "light" });
-    mergeLegacyLocalStorage(storage, { "t3code:theme": "dark" });
-    assert.equal(storage.getItem("t3code:theme"), "light");
+  it("keeps existing values for plain keys", () => {
+    const storage = memoryStorage({ "zxcz:theme": "light" });
+    mergeLegacyLocalStorage(storage, { "zxcz:theme": "dark" });
+    assert.equal(storage.getItem("zxcz:theme"), "light");
   });
 
-  it("appends V1 stash entries after V2's without duplicating ids", () => {
-    const storage = memoryStorage({ "t3code:prompt-stash:v2": stash("new", "shared") });
-    mergeLegacyLocalStorage(storage, { "t3code:prompt-stash:v2": stash("shared", "old") });
-    const ids = JSON.parse(storage.getItem("t3code:prompt-stash:v2")!).state.entries.map(
+  it("appends imported stash entries after existing ones without duplicating ids", () => {
+    const storage = memoryStorage({ "zxcz:prompt-stash:v2": stash("new", "shared") });
+    mergeLegacyLocalStorage(storage, { "zxcz:prompt-stash:v2": stash("shared", "old") });
+    const ids = JSON.parse(storage.getItem("zxcz:prompt-stash:v2")!).state.entries.map(
       (entry: { id: string }) => entry.id,
     );
     assert.deepStrictEqual(ids, ["new", "shared", "old"]);
   });
 
-  it("adds V1 drafts for other threads and keeps V2's draft for the same thread", () => {
+  it("adds imported drafts for other threads and keeps existing drafts for the same thread", () => {
     const storage = memoryStorage({
-      "t3code:composer-drafts:v1": drafts(9, "env:shared", "v2 text"),
+      "zxcz:composer-drafts:v1": drafts(9, "env:shared", "v2 text"),
     });
     const legacy = JSON.parse(drafts(9, "env:shared", "v1 text"));
     legacy.state.draftsByThreadKey["env:old"] = { prompt: "v1 only" };
-    mergeLegacyLocalStorage(storage, { "t3code:composer-drafts:v1": JSON.stringify(legacy) });
-    const merged = JSON.parse(storage.getItem("t3code:composer-drafts:v1")!);
+    mergeLegacyLocalStorage(storage, { "zxcz:composer-drafts:v1": JSON.stringify(legacy) });
+    const merged = JSON.parse(storage.getItem("zxcz:composer-drafts:v1")!);
     assert.equal(merged.state.draftsByThreadKey["env:shared"].prompt, "v2 text");
     assert.equal(merged.state.draftsByThreadKey["env:old"].prompt, "v1 only");
   });
 
-  it("leaves V2 drafts alone when the stored shapes differ in version", () => {
+  it("leaves drafts alone when the stored shapes differ in version", () => {
     const current = drafts(10, "env:a", "v2");
-    const storage = memoryStorage({ "t3code:composer-drafts:v1": current });
-    mergeLegacyLocalStorage(storage, { "t3code:composer-drafts:v1": drafts(9, "env:b", "v1") });
-    assert.equal(storage.getItem("t3code:composer-drafts:v1"), current);
+    const storage = memoryStorage({ "zxcz:composer-drafts:v1": current });
+    mergeLegacyLocalStorage(storage, { "zxcz:composer-drafts:v1": drafts(9, "env:b", "v1") });
+    assert.equal(storage.getItem("zxcz:composer-drafts:v1"), current);
   });
 
-  it("caps the merged stash at the store's entry limit, dropping the oldest V1 entries", () => {
+  it("caps the merged stash at the store's entry limit, dropping the oldest imported entries", () => {
     const v2Ids = Array.from({ length: 15 }, (_, index) => `v2-${index}`);
     const v1Ids = Array.from({ length: 10 }, (_, index) => `v1-${index}`);
-    const storage = memoryStorage({ "t3code:prompt-stash:v2": stash(...v2Ids) });
-    mergeLegacyLocalStorage(storage, { "t3code:prompt-stash:v2": stash(...v1Ids) });
-    const ids = JSON.parse(storage.getItem("t3code:prompt-stash:v2")!).state.entries.map(
+    const storage = memoryStorage({ "zxcz:prompt-stash:v2": stash(...v2Ids) });
+    mergeLegacyLocalStorage(storage, { "zxcz:prompt-stash:v2": stash(...v1Ids) });
+    const ids = JSON.parse(storage.getItem("zxcz:prompt-stash:v2")!).state.entries.map(
       (entry: { id: string }) => entry.id,
     );
     assert.deepStrictEqual(ids, [...v2Ids, ...v1Ids.slice(0, 5)]);
@@ -90,177 +102,14 @@ describe("mergeLegacyLocalStorage", () => {
     const storage = memoryStorage();
     const setItem = storage.setItem;
     storage.setItem = (key, value) => {
-      if (key === "t3code:theme") throw new DOMException("full", "QuotaExceededError");
+      if (key === "zxcz:theme") throw new DOMException("full", "QuotaExceededError");
       setItem(key, value);
     };
-    const complete = mergeLegacyLocalStorage(storage, {
-      "t3code:theme": "dark",
-      "t3code:last-editor": "zed",
-    });
-    assert.equal(storage.getItem("t3code:last-editor"), "zed");
-    assert.isFalse(complete);
-  });
-
-  it("merges legacy t3code:* stash and drafts into migrated zxcz:* keys and keeps zxcz:* plain values", () => {
-    const storage = memoryStorage({
-      "zxcz:theme": "light",
-      "zxcz:prompt-stash:v2": stash("new", "shared"),
-      "zxcz:composer-drafts:v1": drafts(9, "env:shared", "zxcz text"),
-    });
-    const legacyDrafts = JSON.parse(drafts(9, "env:shared", "legacy text"));
-    legacyDrafts.state.draftsByThreadKey["env:old"] = { prompt: "legacy only" };
-
-    mergeLegacyLocalStorage(storage, {
-      "t3code:theme": "dark",
-      "t3code:prompt-stash:v2": stash("shared", "old"),
-      "t3code:composer-drafts:v1": JSON.stringify(legacyDrafts),
-      "zxcz:snap-shot-setup-resume:v1": "skip-me",
-    });
-
-    assert.equal(storage.getItem("zxcz:theme"), "light");
-    assert.equal(storage.getItem("t3code:theme"), null);
-    assert.equal(storage.getItem("zxcz:snap-shot-setup-resume:v1"), null);
-    const stashIds = JSON.parse(storage.getItem("zxcz:prompt-stash:v2")!).state.entries.map(
-      (entry: { id: string }) => entry.id,
-    );
-    assert.deepStrictEqual(stashIds, ["new", "shared", "old"]);
-    const mergedDrafts = JSON.parse(storage.getItem("zxcz:composer-drafts:v1")!);
-    assert.equal(mergedDrafts.state.draftsByThreadKey["env:shared"].prompt, "zxcz text");
-    assert.equal(mergedDrafts.state.draftsByThreadKey["env:old"].prompt, "legacy only");
-  });
-
-  it("promotes imported zxcz:* values over stale target t3code:* values without losing mergeable items", () => {
-    const staleTargetDrafts = JSON.parse(drafts(9, "env:shared", "stale target"));
-    staleTargetDrafts.state.draftsByThreadKey["env:target-only"] = { prompt: "target only" };
-    const importedDrafts = JSON.parse(drafts(9, "env:shared", "fresh zxcz"));
-    importedDrafts.state.draftsByThreadKey["env:imported-only"] = { prompt: "imported only" };
-
-    const storage = memoryStorage({
-      "t3code:theme": "light",
-      "t3code:prompt-stash:v2": stash("shared", "target-old"),
-      "t3code:composer-drafts:v1": JSON.stringify(staleTargetDrafts),
-    });
-
     const complete = mergeLegacyLocalStorage(storage, {
       "zxcz:theme": "dark",
-      "zxcz:prompt-stash:v2": stash("imported-new", "shared"),
-      "zxcz:composer-drafts:v1": JSON.stringify(importedDrafts),
-    });
-
-    assert.isTrue(complete);
-    assert.equal(storage.getItem("zxcz:theme"), "dark");
-    assert.equal(storage.getItem("t3code:theme"), null);
-
-    const stashIds = JSON.parse(storage.getItem("zxcz:prompt-stash:v2")!).state.entries.map(
-      (entry: { id: string }) => entry.id,
-    );
-    assert.deepStrictEqual(stashIds, ["imported-new", "shared", "target-old"]);
-    assert.equal(storage.getItem("t3code:prompt-stash:v2"), null);
-
-    const mergedDrafts = JSON.parse(storage.getItem("zxcz:composer-drafts:v1")!);
-    assert.equal(mergedDrafts.state.draftsByThreadKey["env:shared"].prompt, "fresh zxcz");
-    assert.equal(mergedDrafts.state.draftsByThreadKey["env:imported-only"].prompt, "imported only");
-    assert.equal(mergedDrafts.state.draftsByThreadKey["env:target-only"].prompt, "target only");
-    assert.equal(storage.getItem("t3code:composer-drafts:v1"), null);
-  });
-
-  it("keeps existing target zxcz:* plain values and preserves stale target t3code:* on quota failure", () => {
-    const storage = memoryStorage({
-      "zxcz:theme": "current-zxcz",
-      "t3code:last-editor": "vscode",
-    });
-    const setItem = storage.setItem;
-    storage.setItem = (key, value) => {
-      if (key === "zxcz:last-editor") throw new DOMException("full", "QuotaExceededError");
-      setItem(key, value);
-    };
-
-    const complete = mergeLegacyLocalStorage(storage, {
-      "zxcz:theme": "imported-zxcz",
       "zxcz:last-editor": "zed",
     });
-
+    assert.equal(storage.getItem("zxcz:last-editor"), "zed");
     assert.isFalse(complete);
-    assert.equal(storage.getItem("zxcz:theme"), "current-zxcz");
-    assert.equal(storage.getItem("zxcz:last-editor"), null);
-    assert.equal(storage.getItem("t3code:last-editor"), "vscode");
-  });
-
-  it.each([
-    ["t3code-first", true],
-    ["zxcz-first", false],
-  ] as const)(
-    "prefers zxcz:* and merges cleanly when imported snapshot contains both prefixes (%s)",
-    (_label, legacyFirst) => {
-      const legacyDrafts = JSON.parse(drafts(9, "env:shared", "legacy draft"));
-      legacyDrafts.state.draftsByThreadKey["env:legacy-only"] = { prompt: "legacy only" };
-      const zxczDrafts = JSON.parse(drafts(9, "env:shared", "zxcz draft"));
-      zxczDrafts.state.draftsByThreadKey["env:zxcz-only"] = { prompt: "zxcz only" };
-
-      const entries: Array<[string, string]> = legacyFirst
-        ? [
-            ["t3code:theme", "light"],
-            ["zxcz:theme", "dark"],
-            ["t3code:last-editor", "vscode"],
-            ["zxcz:last-editor", "zed"],
-            ["t3code:prompt-stash:v2", stash("shared", "legacy-old")],
-            ["zxcz:prompt-stash:v2", stash("zxcz-new", "shared")],
-            ["t3code:composer-drafts:v1", JSON.stringify(legacyDrafts)],
-            ["zxcz:composer-drafts:v1", JSON.stringify(zxczDrafts)],
-          ]
-        : [
-            ["zxcz:theme", "dark"],
-            ["t3code:theme", "light"],
-            ["zxcz:last-editor", "zed"],
-            ["t3code:last-editor", "vscode"],
-            ["zxcz:prompt-stash:v2", stash("zxcz-new", "shared")],
-            ["t3code:prompt-stash:v2", stash("shared", "legacy-old")],
-            ["zxcz:composer-drafts:v1", JSON.stringify(zxczDrafts)],
-            ["t3code:composer-drafts:v1", JSON.stringify(legacyDrafts)],
-          ];
-
-      const storage = memoryStorage({ "t3code:theme": "stale-target" });
-      mergeLegacyLocalStorage(storage, Object.fromEntries(entries));
-
-      assert.equal(storage.getItem("zxcz:theme"), "dark");
-      assert.equal(storage.getItem("t3code:theme"), null);
-      assert.equal(storage.getItem("zxcz:last-editor"), "zed");
-      assert.equal(storage.getItem("t3code:last-editor"), null);
-
-      const stashIds = JSON.parse(storage.getItem("zxcz:prompt-stash:v2")!).state.entries.map(
-        (entry: { id: string }) => entry.id,
-      );
-      assert.deepStrictEqual(stashIds, ["zxcz-new", "shared", "legacy-old"]);
-      assert.equal(storage.getItem("t3code:prompt-stash:v2"), null);
-
-      const mergedDrafts = JSON.parse(storage.getItem("zxcz:composer-drafts:v1")!);
-      assert.equal(mergedDrafts.state.draftsByThreadKey["env:shared"].prompt, "zxcz draft");
-      assert.equal(mergedDrafts.state.draftsByThreadKey["env:zxcz-only"].prompt, "zxcz only");
-      assert.equal(mergedDrafts.state.draftsByThreadKey["env:legacy-only"].prompt, "legacy only");
-      assert.equal(storage.getItem("t3code:composer-drafts:v1"), null);
-    },
-  );
-
-  it("preserves stale target t3code:* mergeable data when imported zxcz:* has an incompatible version", () => {
-    const staleDrafts = drafts(8, "env:target-only", "keep target draft");
-    const incompatibleImported = drafts(9, "env:imported-only", "newer imported draft");
-    const staleStash = JSON.stringify({ version: 1, state: { entries: [{ id: "target-stash" }] } });
-    const incompatibleStash = stash("imported-stash");
-
-    const storage = memoryStorage({
-      "t3code:composer-drafts:v1": staleDrafts,
-      "t3code:prompt-stash:v2": staleStash,
-    });
-
-    const complete = mergeLegacyLocalStorage(storage, {
-      "zxcz:composer-drafts:v1": incompatibleImported,
-      "zxcz:prompt-stash:v2": incompatibleStash,
-    });
-
-    assert.isTrue(complete);
-    assert.equal(storage.getItem("t3code:composer-drafts:v1"), staleDrafts);
-    assert.equal(storage.getItem("zxcz:composer-drafts:v1"), null);
-    assert.equal(storage.getItem("t3code:prompt-stash:v2"), staleStash);
-    assert.equal(storage.getItem("zxcz:prompt-stash:v2"), null);
   });
 });

@@ -130,27 +130,6 @@ describe("startDesktopUpdateLaunchNotice", () => {
     }
   });
 
-  it("restores and cleans up a legacy t3code update result saved before upgrade", async () => {
-    const environmentId = EnvironmentId.make("legacy-update-machine");
-    const { stop, store } = relaunchWhileRestarting(
-      environmentId,
-      undefined,
-      "t3code:update-everything-result:v1",
-    );
-    try {
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(appAtomRegistry.get(serverEnvironment.updateStateAtom(environmentId))).toMatchObject({
-        status: "running",
-        stage: "resuming",
-        targetVersion: "9.9.9",
-      });
-      expect(store.size).toBe(0);
-    } finally {
-      await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
-      stop();
-    }
-  });
-
   it("retries the connection to a restarting server instead of waiting out its backoff", async () => {
     const environmentId = EnvironmentId.make("backing-off-machine");
     using _connection = vi

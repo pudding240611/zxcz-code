@@ -759,7 +759,6 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
 });
 
 const PULL_REQUEST_ROUTING_KEY_PREFIX = "zxcz:github-routing:";
-const LEGACY_PULL_REQUEST_ROUTING_KEY_PREFIX = "t3code:github-routing:";
 const PULL_REQUEST_ROUTING_CHANGED = "t3code:github-routing-changed";
 const isStoredPullRequestRoutingPermission = Schema.is(StoredPullRequestRoutingPermission);
 const encodeStoredPullRequestRoutingPermission = Schema.encodeSync(
@@ -771,13 +770,9 @@ export function makeBrowserPullRequestRoutingPermissions(
   browser: Pick<Window, "localStorage"> & EventTarget = window,
 ) {
   const keyFor = (environmentId: string) => `${PULL_REQUEST_ROUTING_KEY_PREFIX}${environmentId}`;
-  const legacyKeyFor = (environmentId: string) =>
-    `${LEGACY_PULL_REQUEST_ROUTING_KEY_PREFIX}${environmentId}`;
   const readForEnvironment = (environmentId: string): StoredPullRequestRoutingPermission | null => {
     try {
-      const raw = readMigratedStorageValue(browser.localStorage, keyFor(environmentId), [
-        legacyKeyFor(environmentId),
-      ]);
+      const raw = readMigratedStorageValue(browser.localStorage, keyFor(environmentId));
       const value: unknown = raw === null ? null : JSON.parse(raw);
       return isStoredPullRequestRoutingPermission(value) && value.environmentId === environmentId
         ? value
@@ -794,8 +789,6 @@ export function makeBrowserPullRequestRoutingPermissions(
         const key = storage.key(index);
         if (key?.startsWith(PULL_REQUEST_ROUTING_KEY_PREFIX)) {
           environmentIds.add(key.slice(PULL_REQUEST_ROUTING_KEY_PREFIX.length));
-        } else if (key?.startsWith(LEGACY_PULL_REQUEST_ROUTING_KEY_PREFIX)) {
-          environmentIds.add(key.slice(LEGACY_PULL_REQUEST_ROUTING_KEY_PREFIX.length));
         }
       }
       const values: StoredPullRequestRoutingPermission[] = [];
@@ -812,14 +805,12 @@ export function makeBrowserPullRequestRoutingPermissions(
     Effect.try({
       try: () => {
         const key = keyFor(environmentId);
-        const legacyKeys = [legacyKeyFor(environmentId)];
-        if (value === null) removeMigratedStorageValue(browser.localStorage, key, legacyKeys);
+        if (value === null) removeMigratedStorageValue(browser.localStorage, key);
         else {
           writeMigratedStorageValue(
             browser.localStorage,
             key,
             encodeStoredPullRequestRoutingPermission(value),
-            legacyKeys,
           );
         }
         browser.dispatchEvent(new Event(PULL_REQUEST_ROUTING_CHANGED));
@@ -839,11 +830,7 @@ export function makeBrowserPullRequestRoutingPermissions(
           const listener = (event: Event) => {
             if (event.type === "storage") {
               const key = (event as StorageEvent).key;
-              if (
-                key !== null &&
-                !key?.startsWith(PULL_REQUEST_ROUTING_KEY_PREFIX) &&
-                !key?.startsWith(LEGACY_PULL_REQUEST_ROUTING_KEY_PREFIX)
-              ) {
+              if (key !== null && !key?.startsWith(PULL_REQUEST_ROUTING_KEY_PREFIX)) {
                 return;
               }
             }

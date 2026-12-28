@@ -10,8 +10,6 @@ import { createMemoryStorage, type StateStorage } from "./lib/storage";
 import { createMigratedZustandStorage } from "./lib/zxczStorage";
 
 export const PROMPT_STASH_STORAGE_KEY = "zxcz:prompt-stash:v2";
-const LEGACY_PROMPT_STASH_V2_STORAGE_KEYS = ["t3code:prompt-stash:v2"] as const;
-const LEGACY_PROMPT_STASH_STORAGE_KEY = "t3code:prompt-stash:v1";
 const PROMPT_STASH_STORAGE_VERSION = 2;
 
 // A sanity bound; storage quota is the real limit and reports its own failure.
@@ -86,10 +84,7 @@ function resolveBaseStorage(): { storage: StateStorage; durable: boolean } {
 }
 
 const { storage: rawStashStorage, durable: storageIsDurable } = resolveBaseStorage();
-const baseStashStorage = createMigratedZustandStorage(
-  { [PROMPT_STASH_STORAGE_KEY]: LEGACY_PROMPT_STASH_V2_STORAGE_KEYS },
-  rawStashStorage,
-);
+const baseStashStorage = createMigratedZustandStorage(rawStashStorage);
 
 const unpersistedFinalizedEntryIds = new Set<string>();
 
@@ -228,9 +223,6 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
 }));
 
 {
-  try {
-    baseStashStorage.removeItem(LEGACY_PROMPT_STASH_STORAGE_KEY);
-  } catch {}
   const persisted = readPersistedEntries();
   if (persisted) {
     usePromptStashStore.setState({ entries: persisted });
