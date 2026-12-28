@@ -10,7 +10,13 @@ import {
   RemoteRoutes,
   type RemoteBinding,
 } from "./RemoteBinding.ts";
-import { connectWorkspace, parseZxczV1InitCapabilities, workspacePolicy } from "./RemotePolicy.ts";
+import {
+  buildZxczMcpHeaders,
+  connectWorkspace,
+  parseZxczV1InitCapabilities,
+  workspacePolicy,
+  ZXCZ_MCP_HEADERS,
+} from "./RemotePolicy.ts";
 import { runCachedRemoteGitRead } from "./RemoteGitCache.ts";
 import { parseWorkspaceJson } from "./RemoteRevision.ts";
 
@@ -183,11 +189,16 @@ it("uses direct CLI headers, restricts discovery and prevents concurrent writers
   const forwarded: string[] = [];
   const proxy = await connectWorkspace(binding, "test", async (url, init) => {
     expect(url).toBe(binding.mcpEndpoint);
+    const headers = new Headers(init?.headers);
     expect(init?.headers).toMatchObject({
-      "X-WebCodex-MCP-Surface": "zxcz-v1",
-      "X-WebCodex-MCP-Profile": "direct",
+      "X-Zxcz-MCP-Surface": "zxcz-v1",
+      "X-Zxcz-MCP-Profile": "direct",
       Authorization: "Bearer test",
     });
+    expect(headers.get("x-webcodex-mcp-surface")).toBeNull();
+    expect(headers.get("x-webcodex-mcp-profile")).toBeNull();
+    expect(headers.get("x-webcodex-mcp-project")).toBeNull();
+    expect(headers.get("x-webcodex-mcp-budget-secs")).toBeNull();
     const body = String(init?.body);
     forwarded.push(body);
     const request = JSON.parse(body) as { id: number; method: string };
@@ -2192,7 +2203,8 @@ it("parses bounded zxcz-v1.1 capabilities, ignores invalid optional fields, and 
     };
     const headers = new Headers(init?.headers);
     if (req.method === "initialize") {
-      initHeaders.push(headers.get("x-webcodex-mcp-project"));
+      expect(headers.get("x-webcodex-mcp-project")).toBeNull();
+      initHeaders.push(headers.get("x-zxcz-mcp-project"));
       return Response.json({
         jsonrpc: "2.0",
         id: req.id,
@@ -2467,4 +2479,39 @@ it("parses zxcz-v1 sub_repo_file_tools capability strictly and fails closed when
   ]).toEqual([]);
   const oversized = Array.from({ length: 129 }, (_, idx) => `tool_${idx}`);
   expect([...(wrap({ sub_repo_file_tools: oversized })?.subRepoFileTools ?? [])]).toEqual([]);
+});
+
+it("builds canonical X-Zxcz-MCP-* headers only and never emits X-WebCodex-MCP-* headers", () => {
+  expect(
+    buildZxczMcpHeaders({
+      includeProject: true,
+      remoteProject: "agent:seattle:repo-a",
+      budgetSecs: 12.2,
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+    [ZXCZ_MCP_HEADERS.project]: "agent:seattle:repo-a",
+    [ZXCZ_MCP_HEADERS.budgetSecs]: "13",
+  });
+
+  expect(
+    buildZxczMcpHeaders({
+      includeProject: false,
+      remoteProject: "agent:seattle:repo-a",
+      budgetSecs: 0,
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+  });
+
+  const keys = Object.keys(
+    buildZxczMcpHeaders({
+      includeProject: true,
+      remoteProject: "agent:seattle:repo-a",
+      budgetSecs: 30,
+    }),
+  );
+  expect(keys.every((key) => key.startsWith("X-Zxcz-MCP-"))).toBe(true);
 });

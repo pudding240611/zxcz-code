@@ -143,10 +143,14 @@ function makeMcpFetch(
       method: string;
       params?: { name?: string; arguments?: Record<string, unknown> };
     };
+    const headers = new Headers(init?.headers);
     expect(init?.headers).toMatchObject({
-      "X-WebCodex-MCP-Surface": "zxcz-v1",
-      "X-WebCodex-MCP-Profile": "direct",
+      "X-Zxcz-MCP-Surface": "zxcz-v1",
+      "X-Zxcz-MCP-Profile": "direct",
     });
+    expect(headers.get("x-webcodex-mcp-surface")).toBeNull();
+    expect(headers.get("x-webcodex-mcp-profile")).toBeNull();
+    expect(headers.get("x-webcodex-mcp-project")).toBeNull();
     if (req.method === "initialize") {
       return Response.json(
         {
@@ -2216,9 +2220,10 @@ effectIt.effect(
             readonly params?: { readonly name?: string };
           };
           const headers = new Headers(init?.headers);
+          expect(headers.get("x-webcodex-mcp-project")).toBeNull();
           fastMethods.push({
             method: req.method,
-            projectHeader: headers.get("x-webcodex-mcp-project"),
+            projectHeader: headers.get("x-zxcz-mcp-project"),
           });
           if (req.method === "notifications/initialized") {
             return new Response(null, { status: 202 });

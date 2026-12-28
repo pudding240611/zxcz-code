@@ -453,8 +453,9 @@ describe("RemoteBinding allowlisted cross-project delegation", () => {
           const headers = new Headers(init?.headers);
           const req = JSON.parse(String(init?.body)) as { id?: number; method: string };
           if (req.method === "initialize") {
+            expect(headers.get("x-webcodex-mcp-project")).toBeNull();
             seenAuthHeaders.push({
-              project: headers.get("x-webcodex-mcp-project"),
+              project: headers.get("x-zxcz-mcp-project"),
               auth: headers.get("authorization") ?? "",
             });
             return Response.json(

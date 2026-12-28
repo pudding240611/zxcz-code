@@ -37,14 +37,15 @@ The runner must independently enforce project scope and deny access outside its 
 2. **MCP Policy & Redaction Adapter** exposes the `workspace` remote tools plus an explicit
    project-scoped orchestration allowlist (`orchestrator_capabilities`, `delegate_task`,
    `task_status`, `task_cancel`, `background_wait`, `thread_read`, `thread_send`,
-   `thread_wait`, `thread_interrupt`), and sends `X-WebCodex-MCP-Surface: zxcz-v1` and
-   `X-WebCodex-MCP-Profile: direct`. Handshake verifies `capabilities.experimental.zxcz`
+   `thread_wait`, `thread_interrupt`), and sends `X-Zxcz-MCP-Surface: zxcz-v1` and
+   `X-Zxcz-MCP-Profile: direct` (with `X-Zxcz-MCP-Project` on `initialize` and optional
+   `X-Zxcz-MCP-Budget-Secs`). Handshake verifies `capabilities.experimental.zxcz`
    (`surface: "zxcz-v1"` and `current_admission_seq`) and fails closed otherwise. Adapters
    consume and validate `structuredContent` internally, then strip `structuredContent` before
    forwarding redacted `content[0].text` to the model. Host, worktree, browser, preview,
    scheduled-task, cross-project, and linked-environment tools remain fail-closed. Bind every
    remote call server-side. Reject conflicting selectors before forwarding.
-   `X-WebCodex-MCP-Project` is a preference and grants no authority. Preserve exact
+   `X-Zxcz-MCP-Project` is a preference and grants no authority. Preserve exact
    `read_revision` values and edit text. Restore only placeholders issued for that scope. No
    additional branding or sensitive host information may reach the model. Isolate the provider
    process too, with a restricted home, tools and network. Output filtering is defense in depth.

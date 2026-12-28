@@ -994,7 +994,13 @@ it("rebuilds expired MCP control sessions on 404 with bounded budget and zxcz-v1
     "tok",
     async (_url, init) => {
       const req = parseReq(init);
-      const sentSession = new Headers(init?.headers).get("mcp-session-id");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+      expect(headers.get("x-zxcz-mcp-profile")).toBe("direct");
+      expect(headers.get("x-webcodex-mcp-surface")).toBeNull();
+      expect(headers.get("x-webcodex-mcp-profile")).toBeNull();
+      expect(headers.get("x-webcodex-mcp-project")).toBeNull();
+      const sentSession = headers.get("mcp-session-id");
       if (req.method === "initialize") {
         activeSession = `sess-${++sessionSeq}`;
         if (sessionSeq > 1) rebuildCalls += 1;
