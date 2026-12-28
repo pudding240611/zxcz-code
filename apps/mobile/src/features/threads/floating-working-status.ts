@@ -21,6 +21,40 @@ export function clearManualReconnectCooldown(environmentId: string): void {
   lastManualReconnectAt.delete(environmentId);
 }
 
+export interface LiveSupervisorPhaseSnapshot {
+  readonly phase: string;
+  readonly lastFailure?: { readonly reason?: string } | null;
+}
+
+/** Skips manual RetryRequested whenever a live handshake, active session, offline state, or device approval is in flight. */
+export function shouldSkipManualRetry(state: LiveSupervisorPhaseSnapshot | null): boolean {
+  if (state === null) return false;
+  if (state.phase === "connecting" || state.phase === "connected" || state.phase === "offline") {
+    return true;
+  }
+  return state.phase === "backoff" && state.lastFailure?.reason === "approval-pending";
+}
+
+export function runGuardedManualRetry(input: {
+  readonly environmentId: string;
+  readonly readLiveSupervisorState: () => LiveSupervisorPhaseSnapshot | null;
+  readonly retry: () => void;
+  readonly nowMs?: number;
+}): boolean {
+  if (shouldSkipManualRetry(input.readLiveSupervisorState())) {
+    return false;
+  }
+  if (!tryClaimManualReconnect(input.environmentId, input.nowMs)) {
+    return false;
+  }
+  if (shouldSkipManualRetry(input.readLiveSupervisorState())) {
+    clearManualReconnectCooldown(input.environmentId);
+    return false;
+  }
+  input.retry();
+  return true;
+}
+
 export interface FloatingStatusAction {
   readonly label: string;
   readonly accessibilityLabel: string;

@@ -53,12 +53,14 @@ import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import {
   clearManualReconnectCooldown,
   MANUAL_RECONNECT_COOLDOWN_MS,
-  tryClaimManualReconnect,
+  runGuardedManualRetry,
 } from "./floating-working-status";
 import {
+  type ActiveQueueOperation,
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
   resolveThreadQueueRowControls,
+  resolveVisibleQueueOperation,
 } from "./threadQueueControlPresentation";
 
 const REMOVE_ACTION_WIDTH = 76;
@@ -204,18 +206,44 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     label: "resume queue",
     reportFailure: false,
   });
-  const [resuming, setResuming] = useState(false);
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const connected = !disconnected;
+  const [connectionEpochState, setConnectionEpochState] = useState(() => ({
+    environmentId: target.environmentId,
+    connected,
+    epoch: 0,
+  }));
+  if (
+    connectionEpochState.environmentId !== target.environmentId ||
+    connectionEpochState.connected !== connected
+  ) {
+    const nextEpoch =
+      connectionEpochState.environmentId !== target.environmentId || !connected
+        ? connectionEpochState.epoch + 1
+        : connectionEpochState.epoch;
+    setConnectionEpochState({
+      environmentId: target.environmentId,
+      connected,
+      epoch: nextEpoch,
+    });
+  }
+  const currentEpoch = connectionEpochState.epoch;
+  const [activeQueueOp, setActiveQueueOp] = useState<ActiveQueueOperation | null>(null);
+  const visibleQueueOp = resolveVisibleQueueOperation({
+    activeOp: activeQueueOp,
+    connected,
+    currentEpoch,
+  });
+  const activeBusyRunId = visibleQueueOp?.kind === "run" ? visibleQueueOp.runId : null;
+  const activeResuming = visibleQueueOp?.kind === "resume";
   const [retryCooldownUntil, setRetryCooldownUntil] = useState<number | null>(null);
   const retryCooldownExpired = useDeadlinePassed(retryCooldownUntil);
   const retryCooldown =
     isHandshakeConnecting ||
     (retryCooldownUntil !== null && !retryCooldownExpired && connectionState !== "connected");
-  const activeBusyRunId = disconnected ? null : busyRunId;
-  const activeResuming = disconnected ? false : resuming;
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
+  const nextOpIdRef = useRef(0);
   const activeAbortControllerRef = useRef<AbortController | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
 
@@ -242,18 +270,24 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   }, [disconnected, target.environmentId]);
 
   const handleRetryConnection = () => {
-    if (
-      isHandshakeConnecting ||
-      connectionState === "offline" ||
-      connectionState === "unsupported" ||
-      awaitingApproval
-    ) {
+    if (connectionState === "offline" || connectionState === "unsupported" || awaitingApproval) {
       return;
     }
     const now = Date.now();
-    if (!tryClaimManualReconnect(target.environmentId, now)) return;
-    setRetryCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
-    void retryEnvironment(target.environmentId);
+    const dispatched = runGuardedManualRetry({
+      environmentId: target.environmentId,
+      nowMs: now,
+      readLiveSupervisorState: () => {
+        const result = appAtomRegistry.get(environmentCatalog.stateAtom(target.environmentId));
+        return result._tag === "Success" ? result.value : null;
+      },
+      retry: () => {
+        void retryEnvironment(target.environmentId);
+      },
+    });
+    if (dispatched) {
+      setRetryCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
+    }
   };
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
@@ -302,10 +336,11 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     }
     if (action !== "steer" && action !== "remove") return;
     if (disconnected) return;
+    const opId = ++nextOpIdRef.current;
     const controller = new AbortController();
     activeAbortControllerRef.current = controller;
     busyRef.current = true;
-    setBusyRunId(runId);
+    setActiveQueueOp({ kind: "run", runId, opId, epoch: currentEpoch });
     void Haptics.selectionAsync();
     const runCommand =
       action === "remove"
@@ -335,9 +370,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       activeAbortControllerRef.current = null;
       busyRef.current = false;
     }
-    // Always clear this row's spinner if no newer command replaced it, preventing stale spinners after reconnect.
-    if (mountedRef.current && (isCurrent || activeAbortControllerRef.current === null)) {
-      setBusyRunId(null);
+    if (mountedRef.current) {
+      setActiveQueueOp((current) => (current?.opId === opId ? null : current));
     }
     if (!mountedRef.current || !isCurrent) return;
     if (outcome?.timedOut) {
@@ -413,10 +447,11 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             disabled={disconnected || activeResuming || activeBusyRunId !== null}
             onPress={async () => {
               if (disconnected || busyRef.current) return;
+              const opId = ++nextOpIdRef.current;
               const controller = new AbortController();
               activeAbortControllerRef.current = controller;
               busyRef.current = true;
-              setResuming(true);
+              setActiveQueueOp({ kind: "resume", opId, epoch: currentEpoch });
               const outcome = await runAbortableQueueCommand(controller, (signal) =>
                 resumeHeldQueue(
                   {
@@ -431,8 +466,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                 activeAbortControllerRef.current = null;
                 busyRef.current = false;
               }
-              if (mountedRef.current && (isCurrent || activeAbortControllerRef.current === null)) {
-                setResuming(false);
+              if (mountedRef.current) {
+                setActiveQueueOp((current) => (current?.opId === opId ? null : current));
               }
               if (!mountedRef.current || !isCurrent) return;
               if (outcome.timedOut) {

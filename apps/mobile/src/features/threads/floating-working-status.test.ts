@@ -5,6 +5,8 @@ import {
   connectionFloatingStatus,
   connectionRetryLabel,
   MANUAL_RECONNECT_COOLDOWN_MS,
+  runGuardedManualRetry,
+  shouldSkipManualRetry,
   tryClaimManualReconnect,
 } from "./floating-working-status";
 
@@ -159,5 +161,40 @@ describe("floating-working-status", () => {
     expect(tryClaimManualReconnect("env-1", 10_000 + MANUAL_RECONNECT_COOLDOWN_MS)).toBe(true);
     clearManualReconnectCooldown("env-1");
     expect(tryClaimManualReconnect("env-1", 10_000 + MANUAL_RECONNECT_COOLDOWN_MS)).toBe(true);
+  });
+
+  it("skips manual retry when live supervisor phase has already entered connecting or approval-pending", () => {
+    clearManualReconnectCooldown("env-live");
+    const retry = vi.fn();
+    let reads = 0;
+    const dispatchedWhileConnecting = runGuardedManualRetry({
+      environmentId: "env-live",
+      nowMs: 20_000,
+      // Simulates phase transitioning from backoff to connecting between initial check and dispatch.
+      readLiveSupervisorState: () =>
+        ++reads === 1 ? { phase: "backoff" } : { phase: "connecting" },
+      retry,
+    });
+    expect(dispatchedWhileConnecting).toBe(false);
+    expect(retry).not.toHaveBeenCalled();
+
+    expect(shouldSkipManualRetry({ phase: "connecting" })).toBe(true);
+    expect(shouldSkipManualRetry({ phase: "connected" })).toBe(true);
+    expect(shouldSkipManualRetry({ phase: "offline" })).toBe(true);
+    expect(
+      shouldSkipManualRetry({ phase: "backoff", lastFailure: { reason: "approval-pending" } }),
+    ).toBe(true);
+    expect(shouldSkipManualRetry({ phase: "backoff", lastFailure: { reason: "timeout" } })).toBe(
+      false,
+    );
+
+    const dispatchedDuringBackoff = runGuardedManualRetry({
+      environmentId: "env-live",
+      nowMs: 20_000,
+      readLiveSupervisorState: () => ({ phase: "backoff", lastFailure: { reason: "timeout" } }),
+      retry,
+    });
+    expect(dispatchedDuringBackoff).toBe(true);
+    expect(retry).toHaveBeenCalledTimes(1);
   });
 });

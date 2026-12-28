@@ -208,7 +208,7 @@ import {
   clearManualReconnectCooldown,
   connectionFloatingStatus,
   MANUAL_RECONNECT_COOLDOWN_MS,
-  tryClaimManualReconnect,
+  runGuardedManualRetry,
   type FloatingStatusAction,
   type FloatingWorkingStatus,
 } from "./floating-working-status";
@@ -886,11 +886,19 @@ function ThreadDetailBody(
     }
   }, [props.connectionStateLabel, props.environmentId]);
   const handleFloatingReconnect = () => {
-    if (isHandshakeConnecting) return;
     const now = Date.now();
-    if (!tryClaimManualReconnect(props.environmentId, now)) return;
-    setReconnectCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
-    props.onReconnectEnvironment();
+    const dispatched = runGuardedManualRetry({
+      environmentId: props.environmentId,
+      nowMs: now,
+      readLiveSupervisorState: () => {
+        const result = appAtomRegistry.get(environmentCatalog.stateAtom(props.environmentId));
+        return result._tag === "Success" ? result.value : null;
+      },
+      retry: props.onReconnectEnvironment,
+    });
+    if (dispatched) {
+      setReconnectCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
+    }
   };
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus(

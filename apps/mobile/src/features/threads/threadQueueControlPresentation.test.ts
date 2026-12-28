@@ -1,9 +1,12 @@
-import { ComposerContextId } from "@t3tools/contracts";
+import { ComposerContextId, RunId } from "@t3tools/contracts";
 import { formatAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveThreadQueueRowControls } from "./threadQueueControlPresentation";
+import {
+  resolveThreadQueueRowControls,
+  resolveVisibleQueueOperation,
+} from "./threadQueueControlPresentation";
 
 describe("threadQueueControlPresentation", () => {
   it.each([
@@ -116,5 +119,31 @@ describe("threadQueueControlPresentation", () => {
     expect(controls.canSend).toBe(false);
     expect(controls.canDismiss).toBe(false);
     expect(controls.canEdit).toBe(true);
+  });
+
+  it("never resurrects an unsettled queue operation after disconnect and immediate reconnect", () => {
+    const staleOp = {
+      kind: "run" as const,
+      runId: RunId.make("run-1"),
+      opId: 1,
+      epoch: 0,
+    };
+    // Active in epoch 0 while connected.
+    expect(
+      resolveVisibleQueueOperation({ activeOp: staleOp, connected: true, currentEpoch: 0 }),
+    ).toEqual(staleOp);
+    // Disconnecting advances the epoch to 1.
+    expect(
+      resolveVisibleQueueOperation({ activeOp: staleOp, connected: false, currentEpoch: 1 }),
+    ).toBeNull();
+    // Reconnecting immediately in epoch 1 while the old promise has not settled still shows zero busy state.
+    expect(
+      resolveVisibleQueueOperation({ activeOp: staleOp, connected: true, currentEpoch: 1 }),
+    ).toBeNull();
+    // A new operation started after reconnect in epoch 1 is visible.
+    const freshOp = { kind: "resume" as const, opId: 2, epoch: 1 };
+    expect(
+      resolveVisibleQueueOperation({ activeOp: freshOp, connected: true, currentEpoch: 1 }),
+    ).toEqual(freshOp);
   });
 });

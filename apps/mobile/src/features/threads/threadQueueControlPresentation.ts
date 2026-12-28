@@ -9,6 +9,29 @@ import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineToke
 
 export const REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL = msg("Remove queued message");
 
+export type ActiveQueueOperation =
+  | {
+      readonly kind: "run";
+      readonly runId: RunId;
+      readonly opId: number;
+      readonly epoch: number;
+    }
+  | {
+      readonly kind: "resume";
+      readonly opId: number;
+      readonly epoch: number;
+    };
+
+/** Drops any operation started in an earlier connection epoch so reconnecting never resurrects stale spinners. */
+export function resolveVisibleQueueOperation(input: {
+  readonly activeOp: ActiveQueueOperation | null;
+  readonly connected: boolean;
+  readonly currentEpoch: number;
+}): ActiveQueueOperation | null {
+  if (!input.connected || input.activeOp === null) return null;
+  return input.activeOp.epoch === input.currentEpoch ? input.activeOp : null;
+}
+
 export interface ThreadQueueRowControls {
   readonly canDismiss: boolean;
   readonly canEdit: boolean;

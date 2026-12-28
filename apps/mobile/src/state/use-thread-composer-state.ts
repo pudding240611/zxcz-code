@@ -81,6 +81,7 @@ import {
   selectPendingAcknowledgedMessages,
 } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
+import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
@@ -578,6 +579,13 @@ export function useThreadComposerState(input: {
       return;
     }
     if (prepared.value.status !== "ready") {
+      savingQueuedEditRef.current = false;
+      setIsSavingQueuedEdit(false);
+      finishSave(false);
+      return;
+    }
+    const liveConnection = appAtomRegistry.get(environmentCatalog.stateAtom(thread.environmentId));
+    if (liveConnection._tag !== "Success" || liveConnection.value.phase !== "connected") {
       savingQueuedEditRef.current = false;
       setIsSavingQueuedEdit(false);
       finishSave(false);
