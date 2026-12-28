@@ -23,6 +23,7 @@ final class TranscriptCopyButton: NSButton {
     private var textToCopy = "", copied = false
     private var showLabel = false
     private var isDarkTheme = true
+    private var hasConfiguredAppearance = false
     private var resetWorkItem: DispatchWorkItem?
     var onCopiedStateChange: ((Bool) -> Void)?
     var isShowingCopied: Bool { copied }
@@ -41,14 +42,22 @@ final class TranscriptCopyButton: NSButton {
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
     func configure(text: String, isDark: Bool) {
-        if text != textToCopy && copied {
-            resetWorkItem?.cancel()
-            resetWorkItem = nil
-            copied = false
+        var needsAppearanceUpdate = !hasConfiguredAppearance || isDark != isDarkTheme
+        if copied {
+            let changed = text.utf8.count != textToCopy.utf8.count || text != textToCopy
+            if changed {
+                resetWorkItem?.cancel()
+                resetWorkItem = nil
+                copied = false
+                needsAppearanceUpdate = true
+            }
         }
         textToCopy = text
         isDarkTheme = isDark
-        updateAppearance()
+        if needsAppearanceUpdate {
+            hasConfiguredAppearance = true
+            updateAppearance()
+        }
     }
 
     func reset() { resetWorkItem?.cancel(); resetWorkItem = nil; copied = false; updateAppearance() }
@@ -500,8 +509,8 @@ final class TranscriptCodeCardView: NSView {
             lineCountLabel.sizeToFit()
             let countX = langBadge.frame.maxX + 6
             let availW = leftLimit - countX
-            if availW >= 24 {
-                lineCountLabel.frame = NSRect(x: countX, y: (headerH - lineCountLabel.frame.height) / 2, width: min(lineCountLabel.frame.width, availW), height: lineCountLabel.frame.height)
+            if availW >= lineCountLabel.frame.width {
+                lineCountLabel.frame = NSRect(x: countX, y: (headerH - lineCountLabel.frame.height) / 2, width: lineCountLabel.frame.width, height: lineCountLabel.frame.height)
             } else {
                 lineCountLabel.frame = .zero
             }
