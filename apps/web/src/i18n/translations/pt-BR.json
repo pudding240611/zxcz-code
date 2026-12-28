@@ -9922,7 +9922,7 @@
     "no seu navegador."
   ],
   "a11d2816a2b3106c": "Carregando terminal de login…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "Em um Hub remoto, se o navegador parar em",
     " ",
     {
@@ -9939,7 +9939,8 @@
       ]
     },
     " ",
-    "(ou ",
+    "(ou",
+    " ",
     {
       "t": "code",
       "i": 3,

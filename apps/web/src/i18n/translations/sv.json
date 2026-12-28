@@ -9928,7 +9928,7 @@
     "i din webbläsare."
   ],
   "a11d2816a2b3106c": "Läser in inloggningsterminalen…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "På en fjärr-Hub, om webbläsaren stannar på",
     " ",
     {
@@ -9945,7 +9945,8 @@
       ]
     },
     " ",
-    "(eller ",
+    "(eller",
+    " ",
     {
       "t": "code",
       "i": 3,

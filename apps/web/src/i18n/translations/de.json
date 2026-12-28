@@ -9922,7 +9922,7 @@
     "in deinem Browser ein."
   ],
   "a11d2816a2b3106c": "Anmeldeterminal wird geladen…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "Wenn der Browser auf einem Remote-Hub bei",
     " ",
     {
@@ -9939,7 +9939,8 @@
       ]
     },
     " ",
-    "(oder ",
+    "(oder",
+    " ",
     {
       "t": "code",
       "i": 3,

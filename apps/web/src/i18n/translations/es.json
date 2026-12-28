@@ -9920,7 +9920,7 @@
     "en tu navegador."
   ],
   "a11d2816a2b3106c": "Cargando la terminal de inicio de sesión…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "En un Hub remoto, si el navegador se detiene en",
     " ",
     {
@@ -9937,7 +9937,8 @@
       ]
     },
     " ",
-    "(o ",
+    "(o",
+    " ",
     {
       "t": "code",
       "i": 3,

@@ -9922,7 +9922,7 @@
     "dans votre navigateur."
   ],
   "a11d2816a2b3106c": "Chargement du terminal de connexion…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "Sur un Hub distant, si le navigateur s’arrête sur",
     " ",
     {
@@ -9939,7 +9939,8 @@
       ]
     },
     " ",
-    "(ou ",
+    "(ou",
+    " ",
     {
       "t": "code",
       "i": 3,

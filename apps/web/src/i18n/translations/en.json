@@ -9929,7 +9929,7 @@
     "in your browser."
   ],
   "a11d2816a2b3106c": "Loading sign-in terminal…",
-  "749579ed20043791": [
+  "a549425050fd5c6f": [
     "On a remote Hub, if the browser stops on",
     " ",
     {
@@ -9946,7 +9946,8 @@
       ]
     },
     " ",
-    "(or ",
+    "(or",
+    " ",
     {
       "t": "code",
       "i": 3,
