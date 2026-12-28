@@ -202,10 +202,11 @@ function scrubSecretsPreservingUnicodeLineBreaks(text: string): string {
   if (!text.includes("\u2028") && !text.includes("\u2029")) {
     return scrubSecrets(text);
   }
-  return text
-    .split(/([\u2028\u2029])/)
-    .map((part, idx) => (idx % 2 === 1 ? part : scrubSecrets(part)))
-    .join("");
+  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const lsMarker = `\n\u0001LS_${nonceHex}\u0002\n`;
+  const psMarker = `\n\u0001PS_${nonceHex}\u0002\n`;
+  const encoded = text.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker);
+  return scrubSecrets(encoded).replaceAll(lsMarker, "\u2028").replaceAll(psMarker, "\u2029");
 }
 
 function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {

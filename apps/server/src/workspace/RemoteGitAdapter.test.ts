@@ -4130,7 +4130,8 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(manyAuthErr.detail).not.toContain("dXNlcjpw=");
 
-        // Leading Authorization headers followed by U+2028/U+2029 must scrub credentials without swallowing subsequent diagnostics.
+        // Leading Authorization headers, Cookie headers, PEM private keys, and JSON headers across U+2028/U+2029
+        // must scrub all secrets without swallowing subsequent diagnostics.
         const unicodeBreakTransport = makeMcpFetch(
           (name) =>
             name === "get_git_status"
@@ -4138,7 +4139,10 @@ effectIt.effect(
                   output: {
                     error:
                       "Authorization: Basic Zml4OnB3\u2028fatal: repository not found\n" +
-                      "Proxy-Authorization: Bearer tok123\u2029remote: access denied",
+                      "Proxy-Authorization: Bearer tok123\u2029remote: access denied\n" +
+                      "remote: error\u2028Cookie: session=supersecret\u2029fatal: failed\n" +
+                      "-----BEGIN OPENSSH PRIVATE KEY-----\u2028b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\u2029-----END OPENSSH PRIVATE KEY-----\n" +
+                      '{"authorization":"Bearer part1\u2028part2","cookie":["sid=abc",\u2029"tok=def"]}',
                   },
                 }
               : { output: {} },
@@ -4151,8 +4155,16 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(unicodeBreakErr.detail).not.toContain("Zml4OnB3");
         expect(unicodeBreakErr.detail).not.toContain("tok123");
+        expect(unicodeBreakErr.detail).not.toContain("supersecret");
+        expect(unicodeBreakErr.detail).not.toContain("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=");
+        expect(unicodeBreakErr.detail).not.toContain("part1");
+        expect(unicodeBreakErr.detail).not.toContain("part2");
+        expect(unicodeBreakErr.detail).not.toContain("sid=abc");
+        expect(unicodeBreakErr.detail).not.toContain("tok=def");
         expect(unicodeBreakErr.detail).toContain("\u2028fatal: repository not found");
         expect(unicodeBreakErr.detail).toContain("\u2029remote: access denied");
+        expect(unicodeBreakErr.detail).toContain("remote: error\u2028Cookie:");
+        expect(unicodeBreakErr.detail).toContain("\u2029fatal: failed");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
