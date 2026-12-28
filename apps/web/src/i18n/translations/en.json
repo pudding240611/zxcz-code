@@ -9892,6 +9892,7 @@
   "5bee53e8f73ed9c6": "Could not copy the sign-in link.",
   "31ec0bc3424717ae": "Cancel sign-in",
   "0af35846388d7fdf": "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
+  "7ebc969bc2a0ffad": "Start a new {provider} sign-in on {environment}? Running threads sharing this login may be interrupted.",
   "eca9d366156febf4": "Re-authenticate",
   "421b7cb4d98385f6": "Re-authenticate / Switch account",
   "99bb27b91bab1824": "Change account",

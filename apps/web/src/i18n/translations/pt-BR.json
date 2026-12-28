@@ -9885,6 +9885,7 @@
   "5bee53e8f73ed9c6": "Não foi possível copiar o link de login.",
   "31ec0bc3424717ae": "Cancelar login",
   "0af35846388d7fdf": "Iniciar um novo login do Codex em {environment}? Iniciar o login pelo Codex CLI limpa o login atual mesmo se você cancelar.",
+  "7ebc969bc2a0ffad": "Iniciar um novo login do {provider} em {environment}? Threads em execução que compartilham este login podem ser interrompidos.",
   "eca9d366156febf4": "Reautenticar",
   "421b7cb4d98385f6": "Reautenticar / Trocar conta",
   "99bb27b91bab1824": "Trocar de conta",

@@ -50,29 +50,45 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:http[\s]+)?(?:403|5\d\d)\b/i,
+  /\bforbidden\b/i,
+  /\bservice[\s]+unavailable\b/i,
+  /\bbad[\s]+gateway\b/i,
+  /\bgateway[\s]+timeout\b/i,
+];
+
 const AUTH_EXPIRED_PATTERNS: ReadonlyArray<RegExp> = [
   /refresh[\s_-]*token[\s_-]*(?:was[\s_-]*)?(?:revoked|expired|invalidated|reused|invalid)/i,
   /\binvalid_grant\b/i,
   /\binvalid_refresh_token\b/i,
-  /\b(?:oauth[\s_-]*)?token[\s_-]*(?:has[\s_-]*)?expired\b/i,
+  /\b(?:oauth[\s_-]*|access[\s_-]*|id[\s_-]*)?token[\s_-]*(?:has[\s_-]*)?expired\b/i,
   /\bsession[\s_-]*(?:has[\s_-]*)?expired\b/i,
-  /\bauthentication[\s_-]*error\b/i,
-  /\bre-?authenticate\b/i,
-  /\b(?:please[\s]+)?(?:log|sign)[\s]+in[\s]+again\b/i,
-  /\b(?:http[\s]+)?401\b|\bunauthorized\b/i,
+  /\bauthentication_error\b/i,
+  /\b(?:http[\s]+)?401\b(?:\s+unauthorized)?/i,
+  /\bauthentication[\s]+expired[\s]+or[\s]+was[\s]+revoked\b/i,
 ];
+
+const USAGE_PERMISSION_CONTEXT = /\b(?:usage|quota|billing|plan|permission|scope)\b/i;
 
 export function isProviderAuthExpiredMessage(message: string | null | undefined): boolean {
   if (!message) return false;
   const trimmed = message.trim();
   if (trimmed.length === 0) return false;
-  return AUTH_EXPIRED_PATTERNS.some((pattern) => pattern.test(trimmed));
+  if (NON_AUTH_HTTP_OR_GATEWAY_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return false;
+  }
+  if (AUTH_EXPIRED_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return true;
+  }
+  return /\bunauthorized\b/i.test(trimmed) && !USAGE_PERMISSION_CONTEXT.test(trimmed);
 }
 
 export function isProviderReauthRequired(provider: ServerProvider | undefined): boolean {
   if (!provider || !provider.enabled || !provider.installed) return false;
+  if (isProviderAuthExpiredMessage(provider.message)) return true;
   return (
-    isProviderAuthExpiredMessage(provider.message) ||
+    provider.auth.status === "unauthenticated" &&
     isProviderAuthExpiredMessage(provider.usageLimits?.unavailable?.message)
   );
 }

@@ -106,6 +106,7 @@ interface CodexSetupSectionProps {
   readonly autoStart?: boolean;
   readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
+  readonly quickAuthRequest?: number | undefined;
   readonly onSignInCancelled?: (() => void) | undefined;
 }
 
@@ -279,6 +280,7 @@ function ManagedCodexSetup({
   existingCliDisabled,
   presentation,
   displayName,
+  quickAuthRequest = 0,
   onSignInCancelled,
 }: CodexSetupSectionProps & {
   readonly autoStart: boolean;
@@ -738,6 +740,22 @@ function ManagedCodexSetup({
               : gt("Signing in...")}
     </Button>
   );
+  const lastQuickAuthRequestRef = useRef(0);
+  const triggerQuickAuth = useEffectEvent(() => {
+    if (unavailable || busy) return;
+    if (authenticated) {
+      void setup("chatgpt-change-account");
+    } else {
+      void setup();
+    }
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reacts to parent quick-authenticate clicks by launching CodexSetupSection's managed OAuth flow
+  useEffect(() => {
+    if (quickAuthRequest <= lastQuickAuthRequestRef.current) return;
+    lastQuickAuthRequestRef.current = quickAuthRequest;
+    triggerQuickAuth();
+  }, [quickAuthRequest]);
+
   const callbackCompletion =
     !handoff && auth?.phase === "waiting" && url ? (
       <div className="flex w-full flex-col gap-3 text-xs leading-relaxed text-muted-foreground">
@@ -989,7 +1007,11 @@ function ManagedCodexSetup({
   }
 
   return (
-    <section aria-label={gt("Codex setup")} className="divide-y divide-border/50">
+    <section
+      data-provider-auth-section
+      aria-label={gt("Codex setup")}
+      className="divide-y divide-border/50"
+    >
       {accountPicker}
       <SettingsRow
         title={gt("ChatGPT account")}

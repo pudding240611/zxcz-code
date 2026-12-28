@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -12,12 +13,14 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
+  accountProbeStatus,
   applyPreferredCodexDefaultModel,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   codexSupportedRuntimeModes,
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
+  readCodexRateLimits,
 } from "./CodexProvider.ts";
 
 function makeFakeCodexAppServers() {
@@ -357,3 +360,71 @@ it("offers only the modes whose sandbox Codex's managed requirements allow", () 
   assert.strictEqual(codexSupportedRuntimeModes({ requirements: {} }), undefined);
   assert.strictEqual(codexSupportedRuntimeModes(undefined), undefined);
 });
+
+it.effect(
+  "preserves authExpired across readCodexRateLimits JSON-RPC normalization while keeping 403/503 healthy",
+  () =>
+    Effect.gen(function* () {
+      const revokedClient = {
+        request: () =>
+          Effect.fail({
+            _tag: "CodexAppServerRequestError",
+            code: -32603,
+            message: "JSON-RPC error -32603",
+            cause: new Error("Your refresh token was revoked. Please log in again."),
+          }),
+      } as unknown as Parameters<typeof readCodexRateLimits>[0];
+
+      const deadlineMs = (yield* Clock.currentTimeMillis) + 5_000;
+      const revokedRateLimits = yield* readCodexRateLimits(revokedClient, deadlineMs);
+      assert.strictEqual("failure" in revokedRateLimits, true);
+      if ("failure" in revokedRateLimits) {
+        assert.strictEqual(revokedRateLimits.authExpired, true);
+      }
+
+      const revokedStatus = accountProbeStatus(
+        {
+          account: {
+            account: { type: "chatgpt", email: "user@example.com", planType: "plus" },
+            requiresOpenaiAuth: true,
+          },
+          rateLimits: revokedRateLimits,
+          nativeUsage: true,
+          skills: [],
+        } as unknown as Parameters<typeof accountProbeStatus>[0],
+        undefined,
+      );
+      assert.strictEqual(revokedStatus.status, "error");
+      assert.strictEqual(revokedStatus.auth.status, "unauthenticated");
+      assert.ok(revokedStatus.message?.includes("authentication expired or was revoked"));
+
+      const transientClient = {
+        request: () =>
+          Effect.fail({
+            _tag: "CodexAppServerRequestError",
+            code: -32603,
+            message: "HTTP 503 Service Unavailable: please sign in again later",
+          }),
+      } as unknown as Parameters<typeof readCodexRateLimits>[0];
+
+      const transientRateLimits = yield* readCodexRateLimits(transientClient, deadlineMs);
+      assert.strictEqual("failure" in transientRateLimits, true);
+      if ("failure" in transientRateLimits) {
+        assert.strictEqual(transientRateLimits.authExpired, undefined);
+      }
+      const healthyStatus = accountProbeStatus(
+        {
+          account: {
+            account: { type: "chatgpt", email: "user@example.com", planType: "plus" },
+            requiresOpenaiAuth: true,
+          },
+          rateLimits: transientRateLimits,
+          nativeUsage: true,
+          skills: [],
+        } as unknown as Parameters<typeof accountProbeStatus>[0],
+        undefined,
+      );
+      assert.strictEqual(healthyStatus.status, "ready");
+      assert.strictEqual(healthyStatus.auth.status, "authenticated");
+    }),
+);

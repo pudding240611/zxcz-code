@@ -9891,6 +9891,7 @@
   "5bee53e8f73ed9c6": "Kunde inte kopiera inloggningslänken.",
   "31ec0bc3424717ae": "Avbryt inloggning",
   "0af35846388d7fdf": "Starta en ny Codex-inloggning på {environment}? Att starta Codex CLI-inloggning rensar den nuvarande inloggningen även om du avbryter.",
+  "7ebc969bc2a0ffad": "Starta en ny {provider}-inloggning på {environment}? Pågående trådar som delar denna inloggning kan avbrytas.",
   "eca9d366156febf4": "Logga in igen",
   "421b7cb4d98385f6": "Logga in igen / Byt konto",
   "99bb27b91bab1824": "Byt konto",

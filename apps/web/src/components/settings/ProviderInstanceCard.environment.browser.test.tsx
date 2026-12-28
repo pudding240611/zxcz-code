@@ -200,14 +200,10 @@ describe("ProviderInstanceCard re-authentication affordances", () => {
     const onSelect = vi.fn();
     const onQuickAuthenticate = vi.fn();
     const revokedProvider = makeLiveCodexProvider({
-      usageLimits: {
-        checkedAt: "2026-12-28T00:00:00.000Z",
-        windows: [],
-        unavailable: {
-          reason: "probeFailed",
-          message: "refresh token was revoked",
-        },
-      },
+      status: "error",
+      auth: { status: "unauthenticated", label: "ChatGPT Plus", email: "user@example.com" },
+      message:
+        "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
     });
 
     await using screen = await render(

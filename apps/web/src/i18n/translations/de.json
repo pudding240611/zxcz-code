@@ -9885,6 +9885,7 @@
   "5bee53e8f73ed9c6": "Der Anmeldelink konnte nicht kopiert werden.",
   "31ec0bc3424717ae": "Anmeldung abbrechen",
   "0af35846388d7fdf": "Neue Codex-Anmeldung auf {environment} starten? Das Starten der Codex-CLI-Anmeldung löscht die aktuelle Anmeldung, auch wenn du abbrichst.",
+  "7ebc969bc2a0ffad": "Eine neue {provider}-Anmeldung auf {environment} starten? Laufende Threads, die diese Anmeldung teilen, werden möglicherweise unterbrochen.",
   "eca9d366156febf4": "Erneut anmelden",
   "421b7cb4d98385f6": "Erneut anmelden / Konto wechseln",
   "99bb27b91bab1824": "Konto wechseln",
