@@ -3678,18 +3678,41 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `const g = () => {} / [1, ${numericId}][0] / 2`,
     `function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
     `if (\n  ok\n)\n  /'/.test(s);\nconst ids = [1, ${numericId}];`,
+    `const ready = true\nfunction f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const ready = true\n/* note */\nasync function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const ready = true\n{ step(); } /'/.test(s); const ids = [1, ${numericId}];`,
+    `export async function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `export default function () {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `function () {}\n/ [1, ${numericId}][0] / 2`,
+    `const f =\nfunction named() {} / [1, ${numericId}][0] / 2`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
     }
   }
-  const multiLineBlockComment = `/*\n * [1, ${numericId}]\n */\nconst ids = [1, ${numericId}];`;
-  const multiLineBlockCommentExpected = `/*\n * [1, ⟦redacted⟧]\n */\nconst ids = [1, ${numericId}];`;
-  for (const mode of ["source", "search"] as const) {
-    expect(numericPolicy.redact(multiLineBlockComment, { reversible: false, mode })).toBe(
-      multiLineBlockCommentExpected,
-    );
+  const blockCommentRedactionCases: Array<readonly [string, string]> = [
+    [
+      `/*\n * [1, ${numericId}]\n */\nconst ids = [1, ${numericId}];`,
+      `/*\n * [1, ⟦redacted⟧]\n */\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `/*\n--- note\n[1, ${numericId}]\n*/\nconst ids = [1, ${numericId}];`,
+      `/*\n--- note\n[1, ⟦redacted⟧]\n*/\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `+  /*\n+++ note\n+  [1, ${numericId}]\n+  */\n+  const ids = [1, ${numericId}];`,
+      `+  /*\n+++ note\n+  [1, ⟦redacted⟧]\n+  */\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `-  /*\n   [1, ${numericId}]\n-  */\nconst ids = [1, ${numericId}];`,
+      `-  /*\n   [1, ⟦redacted⟧]\n-  */\nconst ids = [1, ${numericId}];`,
+    ],
+  ];
+  for (const [sample, expected] of blockCommentRedactionCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
+    }
   }
   const divisionCases = [
     `const x = (a + b) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
