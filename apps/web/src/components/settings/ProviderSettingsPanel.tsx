@@ -107,6 +107,7 @@ import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetup
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
+import { isProviderReauthRequired } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
 import { useSearchableSetting } from "./settingsSearch";
 import { CompactIdleThreadsRow } from "./SettingsPanels";
@@ -1363,6 +1364,61 @@ function ProviderInstanceRow({
       }
     : undefined;
   const codexSetupMode = driver === "codex" ? readCodexSetupMode(instance.config) : null;
+  const startProviderAuth = useAtomCommand(serverEnvironment.startProviderAuth, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [isQuickAuthenticating, setIsQuickAuthenticating] = useState(false);
+  const canQuickAuthenticate =
+    !readOnly &&
+    codexSetupMode !== "managed" &&
+    liveProvider?.installed === true &&
+    liveProvider.setup?.canAuthenticate === true;
+  const handleQuickAuthenticate = useStableCallback(() => {
+    if (!canQuickAuthenticate || isQuickAuthenticating) return;
+    if (mode === "list") actions.selectInstance(instanceId);
+    const begin = () => {
+      setIsQuickAuthenticating(true);
+      void startProviderAuth({ environmentId, input: { instanceId } })
+        .then((result) => {
+          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            const failure = squashAtomCommandFailure(result);
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: gt("Provider sign-in failed"),
+                description:
+                  failure instanceof Error
+                    ? (thrownErrorMessage(failure, resolveNow) ?? failure.message)
+                    : gt("Provider sign-in failed. Try again."),
+              }),
+            );
+          }
+        })
+        .finally(() => {
+          setIsQuickAuthenticating(false);
+        });
+    };
+    const reauthRequired = isProviderReauthRequired(liveProvider);
+    if (
+      !reauthRequired &&
+      liveProvider.auth.status === "authenticated" &&
+      liveProvider.driver === "codex"
+    ) {
+      void ensureLocalApi()
+        .dialogs.confirm(
+          gt(
+            "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
+            { environment: environmentLabel },
+          ),
+        )
+        .then((confirmed) => {
+          if (confirmed) begin();
+        });
+      return;
+    }
+    begin();
+  });
   const recommendedVersion = liveProvider?.compatibilityAdvisory?.recommendedVersion;
   const canInstallRecommended =
     !readOnly &&
@@ -1380,6 +1436,8 @@ function ProviderInstanceRow({
       onAcceptUrlAuth={
         readOnly ? undefined : (action) => actions.acceptUrlAuthentication(instanceId, action)
       }
+      onQuickAuthenticate={canQuickAuthenticate ? handleQuickAuthenticate : undefined}
+      isQuickAuthenticating={isQuickAuthenticating}
       instanceId={instanceId}
       instance={instance}
       driverOption={driverOption}

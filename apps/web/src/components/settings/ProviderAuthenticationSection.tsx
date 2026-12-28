@@ -28,6 +28,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { SettingsRow } from "./settingsLayout";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { isProviderReauthRequired } from "./providerStatus";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
@@ -64,9 +65,11 @@ export function ProviderAuthenticationSection({
   const interaction = auth?.interaction;
   const active =
     auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
+  const reauthRequired = isProviderReauthRequired(provider);
   const signedIn =
-    provider.auth.status === "authenticated" ||
-    (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+    !reauthRequired &&
+    (provider.auth.status === "authenticated" ||
+      (provider.auth.status === "unknown" && auth?.phase === "succeeded"));
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -106,15 +109,19 @@ export function ProviderAuthenticationSection({
               ? gt("Open your browser to sign in, then paste the code below.")
               : gt("Enter your credentials below.")
             : gt("Finish signing in in your browser.")
-    : signedIn
-      ? gt("Signed in.")
-      : isDiscovering
-        ? gt("Discovering sign-in methods…")
-        : needsExternalSetup
-          ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-          : usesCredentials
-            ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
-            : gt("Sign in on {environment}.", { environment: environmentLabel });
+    : reauthRequired
+      ? gt("Session expired or revoked. Re-authenticate on {environment}.", {
+          environment: environmentLabel,
+        })
+      : signedIn
+        ? gt("Signed in.")
+        : isDiscovering
+          ? gt("Discovering sign-in methods…")
+          : needsExternalSetup
+            ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
+            : usesCredentials
+              ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
+              : gt("Sign in on {environment}.", { environment: environmentLabel });
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
@@ -313,7 +320,7 @@ export function ProviderAuthenticationSection({
             ) : !active && !needsExternalSetup && provider.setup?.canAuthenticate !== false ? (
               <Button
                 size="sm"
-                variant="outline"
+                variant={reauthRequired || !signedIn ? "default" : "outline"}
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
                 onClick={() => {
                   const beginSignIn = () =>
@@ -328,7 +335,7 @@ export function ProviderAuthenticationSection({
                         },
                       }),
                     );
-                  if (signedIn && provider.driver === "codex") {
+                  if (signedIn && !reauthRequired && provider.driver === "codex") {
                     void ensureLocalApi()
                       .dialogs.confirm(
                         gt(
@@ -344,15 +351,19 @@ export function ProviderAuthenticationSection({
                   beginSignIn();
                 }}
               >
-                {signedIn
-                  ? gt("Change account")
-                  : auth?.phase === "failed" || auth?.phase === "cancelled"
-                    ? usesCredentials
-                      ? gt("Retry connection")
-                      : gt("Retry sign-in")
-                    : usesCredentials
-                      ? gt("Connect")
-                      : gt("Sign in")}
+                {reauthRequired
+                  ? gt("Re-authenticate")
+                  : signedIn
+                    ? provider.driver === "codex" || provider.driver === "claudeAgent"
+                      ? gt("Re-authenticate / Switch account")
+                      : gt("Change account")
+                    : auth?.phase === "failed" || auth?.phase === "cancelled"
+                      ? usesCredentials
+                        ? gt("Retry connection")
+                        : gt("Retry sign-in")
+                      : usesCredentials
+                        ? gt("Connect")
+                        : gt("Sign in")}
               </Button>
             ) : null}
             {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
@@ -516,11 +527,15 @@ export function ProviderAuthenticationSection({
               <label className="grid gap-1">
                 {provider.driver === "codex" ? (
                   <T>
-                    If you are remote and the browser stops on{" "}
+                    On a remote Hub, if the browser stops on{" "}
                     <code>
-                      localhost:<Var>{callbackPort}</Var>/auth/callback
+                      http://127.0.0.1:<Var>{callbackPort}</Var>/auth/callback?...
+                    </code>{" "}
+                    (or{" "}
+                    <code>
+                      localhost:<Var>{callbackPort}</Var>
                     </code>
-                    , paste that full redirect URL (including query parameters) here.
+                    ), paste the full redirect URL from the address bar here.
                   </T>
                 ) : (
                   <T>If the final localhost page does not load, paste its full URL here.</T>
@@ -533,7 +548,7 @@ export function ProviderAuthenticationSection({
                   autoComplete="off"
                   placeholder={
                     provider.driver === "codex"
-                      ? `http://localhost:${callbackPort}/auth/callback?code=...&state=...`
+                      ? `http://127.0.0.1:${callbackPort}/auth/callback?code=...&state=...`
                       : undefined
                   }
                   value={values.callback ?? ""}

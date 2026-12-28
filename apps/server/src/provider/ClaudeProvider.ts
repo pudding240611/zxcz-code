@@ -54,6 +54,7 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
   claudeSignedOutMessage,
@@ -907,6 +908,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     parsedVersion
       ? yield* resolveResetCredits(parsedVersion)
       : undefined;
+  const usageAuthExpired =
+    !customApiEndpoint && isProviderAuthExpiredMessage(usageLimits.unavailable?.message);
   const provider = buildServerProvider({
     presentation: CLAUDE_PRESENTATION,
     enabled: claudeSettings.enabled,
@@ -918,14 +921,20 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probe: {
       installed: true,
       version: parsedVersion,
-      status: "ready",
+      status: usageAuthExpired ? "error" : "ready",
       auth: {
-        status: "authenticated",
+        status: usageAuthExpired ? "unauthenticated" : "authenticated",
         ...(capabilities.email ? { email: capabilities.email } : {}),
         ...(capabilities.workspaceId ? { workspaceId: capabilities.workspaceId } : {}),
         ...(authMetadata ? authMetadata : {}),
       },
-      ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
+      ...(usageAuthExpired
+        ? {
+            message: `Claude authentication expired or was revoked (${usageLimits.unavailable?.message}). Sign in again.`,
+          }
+        : versionUpgradeMessage
+          ? { message: versionUpgradeMessage }
+          : {}),
       usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
     },
   });

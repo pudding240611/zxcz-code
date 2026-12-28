@@ -43,6 +43,7 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { waitForQuerySettled } from "../../state/waitForQuerySettled";
 import { Button } from "../ui/button";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
+import { isProviderReauthRequired } from "./providerStatus";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
 import { Input } from "../ui/input";
@@ -356,7 +357,8 @@ function ManagedCodexSetup({
   useEffect(() => () => operation.current?.abort(), []);
   const [autoStartHandled, setAutoStartHandled] = useState(false);
   const installed = installation?.installedVersion != null;
-  const authenticated = provider?.auth.status === "authenticated";
+  const authenticated =
+    !isProviderReauthRequired(provider) && provider?.auth.status === "authenticated";
   const updateAvailable =
     installed &&
     installation?.source !== "local" &&

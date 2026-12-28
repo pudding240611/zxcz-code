@@ -44,6 +44,7 @@ import {
   formatCodexModelName,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 import {
   codexAppServerArgs,
   codexUsesStrictConfig,
@@ -1196,6 +1197,15 @@ function accountProbeStatus(
     ...(authEmail ? { email: authEmail } : {}),
     ...(workspaceId ? { workspaceId } : {}),
   } satisfies ServerProvider["auth"];
+
+  const rateLimitFailure = rateLimits && "failure" in rateLimits ? rateLimits.failure : undefined;
+  if (account.account && isProviderAuthExpiredMessage(rateLimitFailure)) {
+    return {
+      status: "error",
+      auth: { ...auth, status: "unauthenticated" },
+      message: `Codex authentication expired or was revoked (${rateLimitFailure}). Sign in again.`,
+    };
+  }
 
   if (account.account) {
     return { status: "ready", auth };
