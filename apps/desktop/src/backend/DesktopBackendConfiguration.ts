@@ -8,7 +8,7 @@ import {
   isValidDesktopReadinessProof,
 } from "@t3tools/shared/desktopReadinessProof";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { legacyT3CodeEnvName, readZxczEnv, zxczEnvName } from "@t3tools/shared/zxczEnv";
+import { readZxczEnv, zxczEnvName } from "@t3tools/shared/zxczEnv";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -90,10 +90,7 @@ const DESKTOP_BACKEND_ENV_SUFFIXES = [
   "TAILSCALE_SERVE_PORT",
 ] as const;
 
-const DESKTOP_BACKEND_ENV_NAMES = DESKTOP_BACKEND_ENV_SUFFIXES.flatMap((suffix) => [
-  zxczEnvName(suffix),
-  legacyT3CodeEnvName(suffix),
-]);
+const DESKTOP_BACKEND_ENV_NAMES = DESKTOP_BACKEND_ENV_SUFFIXES.map((suffix) => zxczEnvName(suffix));
 
 // Windows forwards these variables into WSL only through WSLENV.
 const WSL_FORWARDED_ZXCZ_ENV_SUFFIXES = [
@@ -155,7 +152,6 @@ const backendChildEnvPatch = (
       const value = readZxczEnv(env, suffix);
       if (value !== undefined) {
         patch[zxczEnvName(suffix)] = value;
-        patch[legacyT3CodeEnvName(suffix)] = value;
       }
     }
   }
@@ -281,9 +277,8 @@ interface SharedBootstrapInput {
   readonly hostScope: string;
 }
 
-// Matches the server's DESKTOP_HOST_SCOPE_ENV (plus the ZXCZ_* twin).
+// Matches the server's DESKTOP_HOST_SCOPE_ENV.
 const DESKTOP_HOST_SCOPE_ZXCZ_ENV = zxczEnvName("DESKTOP_HOST_SCOPE");
-const DESKTOP_HOST_SCOPE_LEGACY_ENV = legacyT3CodeEnvName("DESKTOP_HOST_SCOPE");
 const HOST_SCOPE_FILE_NAME = "desktop-host-scope";
 const HOST_SCOPE_PATTERN = /^[0-9a-f]{32}$/;
 
@@ -459,7 +454,7 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
 
   if (input.runtimeArchive !== null) {
     // Staged runtimes bundle Node and node-pty; provider PATH discovery must not require them.
-    // Probe first: the runtime cache lives under the login shell's T3CODE_HOME.
+    // Probe first: the runtime cache lives under the login shell's ZXCZ_HOME.
     const stagedProbe = yield* wslEnv.probeRuntime(runningDistro);
     if (stagedProbe.ok) {
       const runtime = yield* wslEnv.prepareRuntime(
@@ -611,11 +606,8 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ...backendChildEnvPatch(hostEnv),
         ELECTRON_RUN_AS_NODE: "1",
         ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         ZXCZ_CLI_PATH: cliPath,
-        T3CODE_CLI_PATH: cliPath,
         [DESKTOP_HOST_SCOPE_ZXCZ_ENV]: input.hostScope,
-        [DESKTOP_HOST_SCOPE_LEGACY_ENV]: input.hostScope,
       },
       extendEnv: true,
       bootstrap,
@@ -721,9 +713,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
   const forwardedEnv: Record<string, string> = {
     [DESKTOP_HOST_SCOPE_ZXCZ_ENV]: input.hostScope,
-    [DESKTOP_HOST_SCOPE_LEGACY_ENV]: input.hostScope,
   };
-  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ZXCZ_ENV, DESKTOP_HOST_SCOPE_LEGACY_ENV];
+  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ZXCZ_ENV];
   for (const name of WSL_FORWARDED_ENV_NAMES) {
     const value = env[name];
     if (value !== undefined && value.length > 0) {
@@ -735,10 +726,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     const value = readZxczEnv(env, suffix);
     if (value !== undefined) {
       const zxczName = zxczEnvName(suffix);
-      const legacyName = legacyT3CodeEnvName(suffix);
       forwardedEnv[zxczName] = value;
-      forwardedEnv[legacyName] = value;
-      forwardedEnvNames.push(zxczName, legacyName);
+      forwardedEnvNames.push(zxczName);
     }
   }
 
@@ -760,7 +749,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       ...forwardedEnv,
       ...(wslEnv !== undefined ? { WSLENV: wslEnv } : {}),
     },
-    // env already excludes ZXCZ_HOME / T3CODE_HOME; merging the host env would restore them.
+    // env already excludes ZXCZ_HOME; merging the host env would restore it.
     extendEnv: false,
     bootstrap,
     bootstrapDelivery: "stdin" as const,
@@ -812,9 +801,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "--exec",
       "env",
       `PATH=${launchPath}`,
-      ...(preflight.t3Home === null
-        ? []
-        : [`ZXCZ_HOME=${preflight.t3Home}`, `T3CODE_HOME=${preflight.t3Home}`]),
+      ...(preflight.t3Home === null ? [] : [`ZXCZ_HOME=${preflight.t3Home}`]),
       ...command,
       "--bootstrap-fd",
       "0",

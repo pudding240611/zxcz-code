@@ -650,7 +650,7 @@ describe("AgentScope service", () => {
     return withFakeSystemd(
       ({ scope, calls, env }) =>
         Effect.gen(function* () {
-          env.T3CODE_AGENT_MEMORY_MAX = "8GB";
+          env.ZXCZ_AGENT_MEMORY_MAX = "8GB";
           expect(yield* scope.resourceBudget).toEqual({
             effectiveCpuCores: 3,
             memoryMaxBytes,
@@ -658,7 +658,7 @@ describe("AgentScope service", () => {
           });
           expect(messages).toContainEqual([
             "Ignoring invalid agent resource limit overrides",
-            { invalidOverrides: { T3CODE_AGENT_MEMORY_MAX: "8GB" } },
+            { invalidOverrides: { ZXCZ_AGENT_MEMORY_MAX: "8GB" } },
           ]);
           expect(propertiesOf(calls)).toEqual([defaultProperties, defaultProperties.slice(0, 2)]);
           expect(messages.flat()).toContain(
@@ -708,8 +708,8 @@ describe("AgentScope service", () => {
           "CPUQuota=150%",
         ]);
 
-        env.T3CODE_AGENT_CPU_QUOTA = "Infinity";
-        env.T3CODE_AGENT_MEMORY_MAX = "4G";
+        env.ZXCZ_AGENT_CPU_QUOTA = "Infinity";
+        env.ZXCZ_AGENT_MEMORY_MAX = "4G";
         expect((yield* scope.resourceBudget)?.cpuQuotaPercent).toBe("infinity");
         expect(propertiesOf(calls).at(-1)).toEqual([
           "MemoryHigh=infinity",
@@ -781,18 +781,6 @@ describe("AgentScope service", () => {
     ),
   );
 
-  it.effect("stops leftover agents from a legacy app-t3code-agents slice on upgrade", () =>
-    withFakeSystemd(
-      ({ calls, stateDir }) =>
-        Effect.sync(() => {
-          const legacySlice = ownedAgentSlice(stateDir).replace(/^app-zxcz-/, "app-t3code-");
-          expect(ownedAgentSlice(stateDir)).toMatch(/^app-zxcz-agents-[0-9a-f]{12}\.slice$/);
-          expect(stopsOf(calls)).toEqual([["--user", "stop", legacySlice]]);
-        }),
-      { legacyLeftovers: true },
-    ),
-  );
-
   it.effect("leaves the slice to another live server sharing this home", () =>
     withFakeSystemd(({ calls }) => Effect.sync(() => expect(stopsOf(calls)).toEqual([])), {
       leftovers: true,
@@ -822,14 +810,6 @@ describe("AgentScope service", () => {
         yield* scope.stop(unit);
         expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", unit]]);
         expect(yield* scope.oomKilled("a")).toBe(false);
-
-        const legacyUnit = "t3code-codex-legacy12.scope";
-        exitedAgent(units, cgroupRoot, legacyUnit, { populated: true, oomKills: 0 });
-        yield* scope.stop(legacyUnit);
-        expect(stopsOf(calls)).toEqual([
-          ["--user", "stop", "--no-block", unit],
-          ["--user", "stop", "--no-block", legacyUnit],
-        ]);
       }),
     ),
   );

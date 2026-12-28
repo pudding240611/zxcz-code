@@ -34,7 +34,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
-import { optionalEnvStringWithAlias } from "../config.ts";
+import { optionalEnvString } from "../config.ts";
 import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
 import { GitRevision } from "../workflows/verificationRecord.ts";
 import {
@@ -203,10 +203,7 @@ const make = Effect.gen(function* () {
     return Hex.encode(result);
   });
   const handoffLock = yield* KeyedLock.make<string>();
-  const configuredEnrollments = yield* optionalEnvStringWithAlias(
-    "ZXCZ_PROPOSAL_SOURCE_PROJECTS",
-    "T3CODE_PROPOSAL_SOURCE_PROJECTS",
-  );
+  const configuredEnrollments = yield* optionalEnvString("PROPOSAL_SOURCE_PROJECTS");
   const enrollments = Option.flatMap(configuredEnrollments, decodeEnrollments);
 
   const summaryFields = sql`

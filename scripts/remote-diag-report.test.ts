@@ -201,7 +201,7 @@ describe("remote-diag-report", () => {
   );
 
   effectIt.effect(
-    "resolves default log path across ZXCZ_HOME, legacy T3CODE_HOME, and ~/.t3 fallback",
+    "resolves default log path across ZXCZ_HOME and ~/.zxcz without legacy fallbacks",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -211,17 +211,17 @@ describe("remote-diag-report", () => {
           const legacyT3Dir = path.join(tempHome, ".t3");
           yield* fs.makeDirectory(legacyT3Dir, { recursive: true });
 
-          const fromLegacyDir = yield* resolveDefaultDiagFilePath().pipe(
+          const fromDefaultDir = yield* resolveDefaultDiagFilePath().pipe(
             Effect.provideService(HostProcess.HomeDirectory, tempHome),
             Effect.provide(
               Layer.succeed(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env: {} })),
             ),
           );
-          expect(fromLegacyDir).toBe(
-            path.join(legacyT3Dir, "userdata", "logs", "remote-diag.jsonl"),
+          expect(fromDefaultDir).toBe(
+            path.join(tempHome, ".zxcz", "userdata", "logs", "remote-diag.jsonl"),
           );
 
-          const fromLegacyEnv = yield* resolveDefaultDiagFilePath().pipe(
+          const ignoringLegacyEnv = yield* resolveDefaultDiagFilePath().pipe(
             Effect.provideService(HostProcess.HomeDirectory, tempHome),
             Effect.provide(
               Layer.succeed(
@@ -230,8 +230,8 @@ describe("remote-diag-report", () => {
               ),
             ),
           );
-          expect(fromLegacyEnv).toBe(
-            path.join("/custom/t3", "userdata", "logs", "remote-diag.jsonl"),
+          expect(ignoringLegacyEnv).toBe(
+            path.join(tempHome, ".zxcz", "userdata", "logs", "remote-diag.jsonl"),
           );
 
           const fromZxczEnv = yield* resolveDefaultDiagFilePath().pipe(

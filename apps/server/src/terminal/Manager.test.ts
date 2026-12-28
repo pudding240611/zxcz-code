@@ -2704,7 +2704,7 @@ it.layer(
   ] as const)("prefers the configured terminal shell on $platform: $shell", ({ platform, shell }) =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {
-        env: { T3CODE_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
+        env: { ZXCZ_TERMINAL_SHELL: ` ${shell} `, SHELL: "/bin/zsh" },
       }).pipe(Effect.provide(layerWithHostPlatform(platform)));
 
       yield* manager.open(openInput());
@@ -2723,16 +2723,14 @@ it.layer(
         },
       }).pipe(Effect.provide(layerWithHostPlatform("win32")));
 
-      yield* manager.open(
-        openInput({ env: { ZXCZ_TERMINAL_SHELL: "", T3CODE_TERMINAL_SHELL: "" } }),
-      );
+      yield* manager.open(openInput({ env: { ZXCZ_TERMINAL_SHELL: "" } }));
       yield* manager.open(openInput({ terminalId: "interactive" }));
 
       expect(ptyAdapter.spawnInputs.map((input) => input.shell)).toEqual(["pwsh.exe", gitBash]);
     }),
   );
 
-  it.effect("falls back from blank ZXCZ_TERMINAL_SHELL to T3CODE_TERMINAL_SHELL", () =>
+  it.effect("ignores legacy T3CODE_TERMINAL_SHELL when ZXCZ_TERMINAL_SHELL is blank", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {
         env: {
@@ -2744,7 +2742,7 @@ it.layer(
 
       yield* manager.open(openInput());
 
-      expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/opt/legacy/bash");
+      expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/bin/zsh");
     }),
   );
 
@@ -2794,7 +2792,7 @@ it.layer(
               },
             },
             shellResolver: () => "/bin/sh",
-            env: { ...process.env, T3CODE_TERMINAL_SHELL: shell, PATH: searchPath },
+            env: { ...process.env, ZXCZ_TERMINAL_SHELL: shell, PATH: searchPath },
           });
           const snapshot = yield* manager.open(openInput({ cwd: cwd ?? baseDir }));
           expect(spawnedShells).toEqual([expectedShell]);
@@ -2957,7 +2955,7 @@ it.layer(
       const { manager } = yield* createManager(5, {
         ptyAdapter,
         env: {
-          T3CODE_TERMINAL_SHELL: "C:\\missing\\custom-shell.exe",
+          ZXCZ_TERMINAL_SHELL: "C:\\missing\\custom-shell.exe",
           ComSpec: "C:\\Windows\\System32\\cmd.exe",
           PATH: "C:\\Windows\\System32",
           SystemRoot: "C:\\Windows",

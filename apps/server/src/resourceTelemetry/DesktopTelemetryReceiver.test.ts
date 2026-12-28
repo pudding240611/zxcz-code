@@ -95,7 +95,6 @@ NodeAssert.deepEqual(fingerprints(NodeTls.getCACertificates("default")), expecte
       yield* fs.writeFileString(certificatePath, `${extra}\n${replacement}`);
       const environment: NodeJS.ProcessEnv = {
         ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
       };
       const applySnapshot = makeApplyDesktopShellEnvironmentSnapshot(environment, "darwin");
       const message = {
@@ -110,14 +109,12 @@ NodeAssert.deepEqual(fingerprints(NodeTls.getCACertificates("default")), expecte
       yield* applySnapshot({ ...message, platform: "win32" });
       expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(fingerprints([baseline]));
       expect(environment.ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING).toBe("1");
-      expect(environment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING).toBe("1");
       yield* applySnapshot(message);
       expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(
         fingerprints([baseline, extra, replacement]),
       );
       expect(environment.NODE_EXTRA_CA_CERTS).toBe(certificatePath);
       expect(environment.ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING).toBeUndefined();
-      expect(environment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING).toBeUndefined();
 
       yield* fs.writeFileString(certificatePath, replacement);
       yield* applySnapshot(message);
@@ -174,7 +171,7 @@ NodeAssert.deepEqual(fingerprints(NodeTls.getCACertificates("default")), expecte
           PATH: "/old/bin",
           JAVA_HOME: "/old/java",
           UNRELATED: "keep",
-          T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
+          ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         };
         yield* makeApplyDesktopShellEnvironmentSnapshot(
           environment,
@@ -190,7 +187,7 @@ NodeAssert.deepEqual(fingerprints(NodeTls.getCACertificates("default")), expecte
           PATH: applied ? "/fresh/bin" : "/old/bin",
           ...(applied ? {} : { JAVA_HOME: "/old/java" }),
           UNRELATED: "keep",
-          ...(pending ? { T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" } : {}),
+          ...(pending ? { ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING: "1" } : {}),
         });
       }).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -42,10 +42,6 @@ export function ownedAgentSlice(stateDir: string): string {
   return `app-zxcz-agents-${ownedAgentSliceHash(stateDir)}.slice`;
 }
 
-function legacyOwnedAgentSlice(stateDir: string): string {
-  return `app-t3code-agents-${ownedAgentSliceHash(stateDir)}.slice`;
-}
-
 export interface ScopeState {
   readonly loadState: string;
   readonly activeState: string;
@@ -125,7 +121,6 @@ export const make = Effect.gen(function* () {
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const { hasOtherLiveOwner } = yield* ProviderProcesses.ProviderProcesses;
   const ownedSlice = ownedAgentSlice(stateDir);
-  const legacyOwnedSlice = legacyOwnedAgentSlice(stateDir);
   const layerScope = yield* Effect.scope;
 
   const resolve = (command: string, env: NodeJS.ProcessEnv) =>
@@ -157,7 +152,7 @@ export const make = Effect.gen(function* () {
     systemctl: string,
   ) {
     if (hasOtherLiveOwner) return;
-    for (const slice of [ownedSlice, legacyOwnedSlice]) {
+    for (const slice of [ownedSlice]) {
       const shown = yield* run(systemctl, [
         "--user",
         "show",
@@ -573,8 +568,7 @@ export const make = Effect.gen(function* () {
   });
 
   const stop: AgentScopeShape["stop"] = Effect.fn("AgentScope.stop")(function* (unit, options) {
-    if ((!unit.startsWith("zxcz-") && !unit.startsWith("t3code-")) || !unit.endsWith(".scope"))
-      return;
+    if (!unit.startsWith("zxcz-") || !unit.endsWith(".scope")) return;
     const scope = yield* systemd;
     if (scope === undefined) return;
     if (yield* stopExited(scope, unit, options)) return;

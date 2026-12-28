@@ -28,7 +28,6 @@ import * as ServerRuntimeState from "./serverRuntimeState.ts";
 
 const startBesideBootService = Effect.fn("test.startBesideBootService")(function* (input: {
   readonly platform: "darwin" | "linux";
-  readonly legacyUnit?: boolean;
   readonly outputs: Readonly<Record<string, { readonly code: number; readonly stdout?: string }>>;
   readonly unitServesOtherHome?: boolean;
   readonly restartPending?: boolean;
@@ -78,16 +77,11 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   const [unitPath, unit] =
     input.platform === "darwin"
       ? [
-          path.join(
-            root,
-            "Library",
-            "LaunchAgents",
-            input.legacyUnit ? "com.t3tools.t3code.service.plist" : "de.zxcz.code.service.plist",
-          ),
+          path.join(root, "Library", "LaunchAgents", "de.zxcz.code.service.plist"),
           renderBootServicePlist(plan, { homeDir: root, environmentPath: "" }),
         ]
       : [
-          path.join(root, ".config", "systemd", "user", "t3code.service"),
+          path.join(root, ".config", "systemd", "user", "zxcz.service"),
           renderBootServiceUnit(plan),
         ];
   yield* fs.makeDirectory(path.dirname(unitPath), { recursive: true });
@@ -367,17 +361,6 @@ describe("server ownership", () => {
             },
           },
           {
-            platform: "darwin",
-            legacyUnit: true,
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": {
-                code: 0,
-                stdout: '"com.t3tools.t3code.service" => false',
-              },
-            },
-          },
-          {
             platform: "linux",
             outputs: {
               // Restart= keeps an otherwise disabled service alive during its restart delay.
@@ -487,17 +470,6 @@ describe("server ownership", () => {
               "launchctl print-disabled": {
                 code: 0,
                 stdout: '"de.zxcz.code.service" => disabled',
-              },
-            },
-          },
-          {
-            platform: "darwin",
-            legacyUnit: true,
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": {
-                code: 0,
-                stdout: '"com.t3tools.t3code.service" => disabled',
               },
             },
           },

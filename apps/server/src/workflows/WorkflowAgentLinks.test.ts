@@ -474,13 +474,14 @@ it.effect.each([true, false])(
     }),
 );
 
-it.effect.each(["ZXCZ_DISABLE_BUILTIN_MCP", "T3CODE_DISABLE_BUILTIN_MCP"])(
-  "falls back without outputSchema only when allowJsonReply is enabled and the peer names %s",
-  (variable) =>
+it.effect(
+  "falls back without outputSchema only when allowJsonReply is enabled and the peer reports ZXCZ_DISABLE_BUILTIN_MCP",
+  () =>
     Effect.gen(function* () {
       const refusal = new OrchestratorMcpFailure({
         code: "invalid_request",
-        message: `Structured output requires built-in workspace MCP tools, which are disabled on this server (${variable}=1).`,
+        message:
+          "Structured output requires built-in workspace MCP tools, which are disabled on this server (ZXCZ_DISABLE_BUILTIN_MCP=1).",
       });
       const allowPeer = peer({
         thread_send: [
@@ -532,7 +533,7 @@ it.effect.each(["ZXCZ_DISABLE_BUILTIN_MCP", "T3CODE_DISABLE_BUILTIN_MCP"])(
           strictPeer.layer,
         ),
       );
-      assert.include(failure.reason, `(${variable}=1)`);
+      assert.include(failure.reason, "(ZXCZ_DISABLE_BUILTIN_MCP=1)");
       assert.lengthOf(strictPeer.calls, 1);
     }),
 );

@@ -39,7 +39,10 @@ const readEnvName = (
 const readEnv = (
   env: Readonly<Record<string, string | undefined>>,
   suffix: string,
-): string | undefined => readEnvName(env, `ZXCZ_${suffix}`, `T3CODE_${suffix}`);
+): string | undefined => {
+  const value = env[`ZXCZ_${suffix}`];
+  return value !== undefined && value.trim().length > 0 ? value : undefined;
+};
 
 const isTest = Boolean(process.env.VITEST);
 // Signal single-origin dev explicitly; loadRepoEnv can restore deleted URL keys from .env.
@@ -53,8 +56,7 @@ const configuredHttpUrl =
   isTest || isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
 const configuredRelayUrl =
   (
-    readEnvName(repoEnv, "VITE_ZXCZ_RELAY_URL", "ZXCZ_RELAY_URL") ??
-    readEnvName(repoEnv, "VITE_T3CODE_RELAY_URL", "T3CODE_RELAY_URL")
+    readEnvName(repoEnv, "VITE_ZXCZ_RELAY_URL", "ZXCZ_RELAY_URL") ?? repoEnv.VITE_T3CODE_RELAY_URL
   )?.trim() || "";
 const configuredClerkPublishableKey = repoEnv.VITE_CLERK_PUBLISHABLE_KEY?.trim() || "";
 const configuredClerkJwtTemplate = repoEnv.VITE_CLERK_JWT_TEMPLATE?.trim() || "";

@@ -129,11 +129,8 @@ const buildExeCmd = Command.make(
             env: {
               ...process.env,
               ZXCZ_PACK_EXE: packMode,
-              T3CODE_PACK_EXE: packMode,
               ZXCZ_CLI_ASSET_DIR: cliAssetDir,
-              T3CODE_CLI_ASSET_DIR: cliAssetDir,
               ZXCZ_PACK_EXE_TARGET: target ?? "",
-              T3CODE_PACK_EXE_TARGET: target ?? "",
             },
             stdout: config.verbose ? "inherit" : "ignore",
             stderr: "inherit",

@@ -686,7 +686,7 @@ it.effect(
       expect(yield* service.hasRunOutputRequest(threadId)).toBe(true);
 
       // When built-in MCP is disabled by env, untilOutput settles instead of hanging forever.
-      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      vi.stubEnv("ZXCZ_DISABLE_BUILTIN_MCP", "1");
       try {
         runs = [run(runId, 1, { status: "completed", outputSchema })];
         expect(yield* service.waitForThread({ ...wait, untilOutput: true })).toMatchObject({

@@ -156,15 +156,12 @@ test("a version override rewrites only the app version", () => {
   assert.throws(() => setMobileVersion("export default {};", "1.2.3"), /Could not update/);
 });
 
-test("fingerprint.config.js reads app.config.ts default version and honors ZXCZ_MOBILE_VERSION fallback", () => {
+test("fingerprint.config.js reads app.config.ts default version and honors ZXCZ_MOBILE_VERSION", () => {
   const fingerprintPath = join(__dirname, "../../apps/mobile/fingerprint.config.js");
   const loadMajor = (env) => {
     const prevZxcz = process.env.ZXCZ_MOBILE_VERSION;
-    const prevLegacy = process.env.T3CODE_MOBILE_VERSION;
     if (env.ZXCZ_MOBILE_VERSION === undefined) delete process.env.ZXCZ_MOBILE_VERSION;
     else process.env.ZXCZ_MOBILE_VERSION = env.ZXCZ_MOBILE_VERSION;
-    if (env.T3CODE_MOBILE_VERSION === undefined) delete process.env.T3CODE_MOBILE_VERSION;
-    else process.env.T3CODE_MOBILE_VERSION = env.T3CODE_MOBILE_VERSION;
     delete require.cache[require.resolve(fingerprintPath)];
     try {
       const cfg = require(fingerprintPath);
@@ -172,15 +169,13 @@ test("fingerprint.config.js reads app.config.ts default version and honors ZXCZ_
     } finally {
       if (prevZxcz === undefined) delete process.env.ZXCZ_MOBILE_VERSION;
       else process.env.ZXCZ_MOBILE_VERSION = prevZxcz;
-      if (prevLegacy === undefined) delete process.env.T3CODE_MOBILE_VERSION;
-      else process.env.T3CODE_MOBILE_VERSION = prevLegacy;
       delete require.cache[require.resolve(fingerprintPath)];
     }
   };
 
   assert.match(loadMajor({}), /^\d+$/);
-  assert.equal(loadMajor({ ZXCZ_MOBILE_VERSION: "7.1.0", T3CODE_MOBILE_VERSION: "5.0.0" }), "7");
-  assert.equal(loadMajor({ ZXCZ_MOBILE_VERSION: "  ", T3CODE_MOBILE_VERSION: "5.0.0" }), "5");
+  assert.equal(loadMajor({ ZXCZ_MOBILE_VERSION: "7.1.0" }), "7");
+  assert.match(loadMajor({ ZXCZ_MOBILE_VERSION: "  " }), /^\d+$/);
 });
 
 test("a release version bump rewrites only the version of each release manifest", () => {

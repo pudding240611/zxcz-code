@@ -39,7 +39,6 @@ describe("resolveDesktopSshCliRunner", () => {
         }),
         {
           archiveVersion: "0.0.22",
-          releaseBaseUrl: "https://mirror.example.com/t3code",
         },
       );
 
@@ -61,7 +60,6 @@ describe("resolveDesktopSshCliRunner", () => {
         }),
         {
           archiveVersion: "0.0.22",
-          releaseBaseUrl: "https://mirror.example.com/t3code",
         },
       );
     }),

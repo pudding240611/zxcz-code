@@ -231,7 +231,7 @@ const withFixture = <A, E, R>(
                 "mcp-protocol-version": "2026-07-28",
                 ...(scope.toolExposure === undefined
                   ? {}
-                  : { "t3-tool-exposure": scope.toolExposure }),
+                  : { "workspace-tool-exposure": scope.toolExposure }),
               },
               body: JSON.stringify({
                 jsonrpc: "2.0",

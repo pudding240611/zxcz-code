@@ -274,7 +274,6 @@ export function makeApplyDesktopShellEnvironmentSnapshot(
     }
     if (message.discovered) {
       delete environment.ZXCZ_DESKTOP_SHELL_DISCOVERY_PENDING;
-      delete environment.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING;
     }
   });
 }

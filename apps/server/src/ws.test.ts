@@ -3454,7 +3454,7 @@ it.effect("restricts ingest-only WebSocket clients to their enrolled project", (
           Layer.provide(
             ConfigProvider.layer(
               ConfigProvider.fromUnknown({
-                T3CODE_PROPOSAL_SOURCE_PROJECTS: JSON.stringify({
+                ZXCZ_PROPOSAL_SOURCE_PROJECTS: JSON.stringify({
                   "proposal-ingest-test": [proposalProjectId],
                 }),
               }),

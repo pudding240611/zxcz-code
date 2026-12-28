@@ -42,7 +42,7 @@ describe("computeHostResourceBudget", () => {
     assert.isTrue(budget.stagedSerial);
   });
 
-  it("caps typecheckConcurrency at 1 on tight memory and honors T3CODE_TYPECHECK_CONCURRENCY", () => {
+  it("caps typecheckConcurrency at 1 on tight memory and honors ZXCZ_TYPECHECK_CONCURRENCY", () => {
     const tight = computeHostResourceBudget({
       platform: "linux",
       hostTotalMemoryBytes: 8 * GiB,
@@ -62,7 +62,7 @@ describe("computeHostResourceBudget", () => {
     assert.equal(
       computeHostResourceBudget({ ...probe, env: { T3CODE_TYPECHECK_CONCURRENCY: "3" } })
         .typecheckConcurrency,
-      3,
+      1,
     );
     assert.equal(
       computeHostResourceBudget({
@@ -76,7 +76,7 @@ describe("computeHostResourceBudget", () => {
         ...probe,
         env: { ZXCZ_TYPECHECK_CONCURRENCY: " \t ", T3CODE_TYPECHECK_CONCURRENCY: "3" },
       }).typecheckConcurrency,
-      3,
+      1,
     );
   });
 

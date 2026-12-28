@@ -4,16 +4,16 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/pudding240611/zxcz-code/HEAD/scripts/install.sh | sh
 #
-# Environment (legacy T3CODE_* names are also accepted as fallbacks):
+# Environment:
 #   ZXCZ_CHANNEL           release train to follow: stable, nightly, or preview
 #                          (default: stable; preview is a maintainers' test train)
 #   ZXCZ_VERSION           exact version to install (overrides ZXCZ_CHANNEL)
-#   ZXCZ_HOME              zxcz home directory (default: ~/.zxcz, or ~/.t3 if present)
+#   ZXCZ_HOME              zxcz home directory (default: ~/.zxcz)
 #   ZXCZ_INSTALL_BIN_DIR   where the `zxcz` command goes (default: ~/.local/bin)
 #   ZXCZ_RELEASE_BASE_URL  mirror for releases/download (default: GitHub)
 #
 # The archive is unpacked into $ZXCZ_HOME/runtime/versions/<version>, the
-# same layout `t3 service install` uses, so the service reuses this download
+# same layout `zxcz service install` uses, so the service reuses this download
 # instead of fetching the release again.
 set -eu
 
@@ -26,19 +26,9 @@ has_value() {
 
 repo="pudding240611/zxcz-code"
 base_url="${ZXCZ_RELEASE_BASE_URL:-}"
-has_value "$base_url" || base_url="${T3CODE_RELEASE_BASE_URL:-}"
 has_value "$base_url" || base_url="https://github.com/${repo}/releases/download"
 t3_home="${ZXCZ_HOME:-}"
-has_value "$t3_home" || t3_home="${T3CODE_HOME:-}"
-if ! has_value "$t3_home"; then
-  if [ -e "$HOME/.zxcz" ]; then
-    t3_home="$HOME/.zxcz"
-  elif [ -e "$HOME/.t3" ]; then
-    t3_home="$HOME/.t3"
-  else
-    t3_home="$HOME/.zxcz"
-  fi
-fi
+has_value "$t3_home" || t3_home="$HOME/.zxcz"
 case "$t3_home" in
   /*) ;;
   *)
@@ -48,7 +38,6 @@ case "$t3_home" in
     ;;
 esac
 bin_dir="${ZXCZ_INSTALL_BIN_DIR:-}"
-has_value "$bin_dir" || bin_dir="${T3CODE_INSTALL_BIN_DIR:-}"
 has_value "$bin_dir" || bin_dir="$HOME/.local/bin"
 # Trailing slashes would put `//` in the paths the t3 command guard compares.
 while [ "${t3_home%/}" != "$t3_home" ] && [ "$t3_home" != / ]; do t3_home="${t3_home%/}"; done
@@ -323,16 +312,14 @@ select_release() {
 }
 
 channel="${ZXCZ_CHANNEL:-}"
-has_value "$channel" || channel="${T3CODE_CHANNEL:-}"
 has_value "$channel" || channel="stable"
 version="${ZXCZ_VERSION:-}"
-has_value "$version" || version="${T3CODE_VERSION:-}"
 has_value "$version" || version=""
 explicit_version="$version"
 if [ -z "$version" ]; then
   case "$channel" in
     stable | nightly | preview) ;;
-    *) fail "ZXCZ_CHANNEL (or T3CODE_CHANNEL) must be stable, nightly, or preview" ;;
+    *) fail "ZXCZ_CHANNEL must be stable, nightly, or preview" ;;
   esac
   tmp_index="$(mktemp)"
   trap 'rm -f "$tmp_index"' EXIT
@@ -348,7 +335,7 @@ if [ -z "$version" ]; then
   done
   rm -f "$tmp_index"
   trap - EXIT
-  [ -n "$version" ] || fail "could not find a ${channel} release; set ZXCZ_VERSION (or T3CODE_VERSION)"
+  [ -n "$version" ] || fail "could not find a ${channel} release; set ZXCZ_VERSION"
 fi
 case "$version" in
   *-preview.*)

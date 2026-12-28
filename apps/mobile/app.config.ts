@@ -24,7 +24,10 @@ const readEnvName = (
 const readEnv = (
   env: Readonly<Record<string, string | undefined>>,
   suffix: string,
-): string | undefined => readEnvName(env, `ZXCZ_${suffix}`, `T3CODE_${suffix}`);
+): string | undefined => {
+  const value = env[`ZXCZ_${suffix}`];
+  return value !== undefined && value.trim().length > 0 ? value : undefined;
+};
 
 const APP_VARIANT = resolveAppVariant(repoEnv.APP_VARIANT);
 const isIosPersonalTeamBuild = readEnv(repoEnv, "IOS_PERSONAL_TEAM") === "1";
@@ -44,7 +47,7 @@ if (
     !IOS_BUNDLE_IDENTIFIER_PATTERN.test(personalTeamBundleIdentifier))
 ) {
   throw new Error(
-    "ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID (or T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID) must be a reverse-DNS identifier such as com.example.zxcz when ZXCZ_IOS_PERSONAL_TEAM=1.",
+    "ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.zxcz when ZXCZ_IOS_PERSONAL_TEAM=1.",
   );
 }
 
@@ -249,10 +252,7 @@ const iosBuildNumber = readEnv(repoEnv, "MOBILE_IOS_BUILD_NUMBER")?.trim();
 const appDisplayName = readEnv(repoEnv, "MOBILE_APP_NAME")?.trim() || variant.appName;
 const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") !== "0";
 const androidGoogleServicesFile = readEnv(repoEnv, "ANDROID_GOOGLE_SERVICES_FILE");
-const relayUrl =
-  readEnvName(repoEnv, "ZXCZ_RELAY_URL", "EXPO_PUBLIC_ZXCZ_RELAY_URL") ??
-  readEnvName(repoEnv, "T3CODE_RELAY_URL", "EXPO_PUBLIC_T3CODE_RELAY_URL") ??
-  null;
+const relayUrl = readEnvName(repoEnv, "ZXCZ_RELAY_URL", "EXPO_PUBLIC_ZXCZ_RELAY_URL") ?? null;
 
 const config: ExpoConfig = {
   name: appDisplayName,

@@ -33,11 +33,11 @@ async function installFromIndex(root: string, server: NodeHttp.Server, channel: 
     const child = NodeChildProcess.spawn(command, args, {
       env: {
         ...process.env,
-        T3CODE_VERSION: "",
-        T3CODE_CHANNEL: channel,
-        T3CODE_HOME: NodePath.join(root, "home"),
-        T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
-        T3CODE_RELEASE_BASE_URL: origin,
+        ZXCZ_VERSION: "",
+        ZXCZ_CHANNEL: channel,
+        ZXCZ_HOME: NodePath.join(root, "home"),
+        ZXCZ_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
+        ZXCZ_RELEASE_BASE_URL: origin,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -72,10 +72,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home
           env: {
             ...process.env,
             HOME: root,
-            T3CODE_HOME: homeName,
-            T3CODE_VERSION: version,
-            T3CODE_INSTALL_BIN_DIR: NodePath.dirname(launcher),
-            T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:1",
+            ZXCZ_HOME: homeName,
+            ZXCZ_VERSION: version,
+            ZXCZ_INSTALL_BIN_DIR: NodePath.dirname(launcher),
+            ZXCZ_RELEASE_BASE_URL: "http://127.0.0.1:1",
           },
           encoding: "utf8",
         });
@@ -101,8 +101,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home
 
   it.each([
     { label: "fresh home defaults to ~/.zxcz", create: [], expectedDir: ".zxcz" },
-    { label: "legacy-only home stays on ~/.t3", create: [".t3"], expectedDir: ".t3" },
-    { label: "both homes prefer ~/.zxcz", create: [".t3", ".zxcz"], expectedDir: ".zxcz" },
+    { label: "ignores existing ~/.t3 and uses ~/.zxcz", create: [".t3"], expectedDir: ".zxcz" },
+    { label: "both homes use ~/.zxcz", create: [".t3", ".zxcz"], expectedDir: ".zxcz" },
   ])("default home resolution ($label)", async ({ create, expectedDir }) => {
     const root = await NodeFSP.realpath(
       await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-planb-")),
@@ -153,9 +153,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer home
                 ...process.env,
                 HOME: root,
                 ZXCZ_HOME: "",
-                T3CODE_HOME: "",
                 ZXCZ_VERSION: version,
-                T3CODE_VERSION: "",
                 ZXCZ_INSTALL_BIN_DIR: binDir,
                 ZXCZ_RELEASE_BASE_URL: releaseBaseUrl,
               },
@@ -368,11 +366,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
               {
                 env: {
                   ...process.env,
-                  T3CODE_CHANNEL: "",
-                  T3CODE_VERSION: "1.2.3",
-                  T3CODE_HOME: NodePath.join(root, "home"),
-                  T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
-                  T3CODE_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
+                  ZXCZ_CHANNEL: "",
+                  ZXCZ_VERSION: "1.2.3",
+                  ZXCZ_HOME: NodePath.join(root, "home"),
+                  ZXCZ_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
+                  ZXCZ_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
                 },
                 stdio: ["ignore", "pipe", "pipe"],
               },
@@ -421,11 +419,11 @@ async function installOver(input: {
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     env: {
       ...process.env,
-      T3CODE_CHANNEL: "",
-      T3CODE_VERSION: "1.2.3",
-      T3CODE_HOME: input.home,
-      T3CODE_INSTALL_BIN_DIR: input.binDir,
-      T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:9",
+      ZXCZ_CHANNEL: "",
+      ZXCZ_VERSION: "1.2.3",
+      ZXCZ_HOME: input.home,
+      ZXCZ_INSTALL_BIN_DIR: input.binDir,
+      ZXCZ_RELEASE_BASE_URL: "http://127.0.0.1:9",
       ...input.env,
     },
   });
@@ -435,20 +433,13 @@ async function installOver(input: {
 describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()))(
   "installer path overrides",
   () => {
-    it.each([
-      ["falls back from blank canonical paths", false],
-      ["preserves nonblank canonical paths", true],
-    ] as const)("%s", async (_, preferCanonical) => {
+    it("preserves nonblank ZXCZ_* paths and ignores legacy T3CODE_* overrides", async () => {
       const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-overrides-"));
       try {
         const windows = HostProcess.Platform.defaultValue() === "win32";
-        const blank = " \t ";
-        const suffix = !windows && preferCanonical ? " " : "";
+        const suffix = !windows ? " " : "";
         const home = NodePath.join(root, "selected-home" + suffix);
         const binDir = NodePath.join(root, "selected-bin" + suffix);
-        // On Linux the old installer treated the blank value as a relative path. Block it
-        // locally so the regression fails without attempting a download.
-        if (!windows) await NodeFSP.writeFile(NodePath.join(root, blank), "");
         const result = await installOver({
           script: windows ? "install.ps1" : "install.sh",
           home,
@@ -456,10 +447,10 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
           cwd: root,
           env: {
             HOME: root,
-            ZXCZ_HOME: preferCanonical ? home : blank,
-            ZXCZ_INSTALL_BIN_DIR: preferCanonical ? binDir : blank,
-            T3CODE_HOME: preferCanonical ? NodePath.join(root, "unused-home") : home,
-            T3CODE_INSTALL_BIN_DIR: preferCanonical ? NodePath.join(root, "unused-bin") : binDir,
+            ZXCZ_HOME: home,
+            ZXCZ_INSTALL_BIN_DIR: binDir,
+            T3CODE_HOME: NodePath.join(root, "unused-home"),
+            T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "unused-bin"),
           },
         });
         expect(result.code, result.output).toBe(0);
@@ -473,11 +464,7 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
       }
     });
 
-    it.each([
-      ["uses legacy T3CODE_VERSION", { ZXCZ_VERSION: "", T3CODE_VERSION: "1.2.3" }],
-      ["prefers ZXCZ_VERSION", { ZXCZ_VERSION: "1.2.3", T3CODE_VERSION: "9.9.9" }],
-      ["falls back from blank ZXCZ_VERSION", { ZXCZ_VERSION: " \t ", T3CODE_VERSION: "1.2.3" }],
-    ] as const)("%s", async (_, versionEnv) => {
+    it("uses ZXCZ_VERSION and ignores legacy T3CODE_VERSION", async () => {
       const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-install-version-env-"));
       try {
         const windows = HostProcess.Platform.defaultValue() === "win32";
@@ -489,10 +476,9 @@ describe.skipIf(!["linux", "win32"].includes(HostProcess.Platform.defaultValue()
           env: {
             ZXCZ_HOME: home,
             ZXCZ_INSTALL_BIN_DIR: binDir,
-            ZXCZ_CHANNEL: " \t ",
-            T3CODE_CHANNEL: "stable",
-            ZXCZ_RELEASE_BASE_URL: " \t ",
-            ...versionEnv,
+            ZXCZ_CHANNEL: "stable",
+            ZXCZ_VERSION: "1.2.3",
+            T3CODE_VERSION: "9.9.9",
           },
         });
         expect(result.code, result.output).toBe(0);
@@ -777,10 +763,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer chec
                   env: {
                     ...process.env,
                     PATH: tools,
-                    T3CODE_VERSION: version,
-                    T3CODE_HOME: home,
-                    T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
-                    T3CODE_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
+                    ZXCZ_VERSION: version,
+                    ZXCZ_HOME: home,
+                    ZXCZ_INSTALL_BIN_DIR: NodePath.join(root, "bin"),
+                    ZXCZ_RELEASE_BASE_URL: `http://127.0.0.1:${address.port}`,
                   },
                   stdio: ["ignore", "pipe", "pipe"],
                 },
@@ -885,10 +871,10 @@ if (process.env.T3_TEST_INSTALLER === 'first') await fetch(process.env.T3_TEST_O
               env: {
                 ...process.env,
                 PATH: `${tools}:${process.env.PATH}`,
-                T3CODE_VERSION: version,
-                T3CODE_HOME: NodePath.join(root, "home"),
-                T3CODE_INSTALL_BIN_DIR: NodePath.join(root, "bin", id),
-                T3CODE_RELEASE_BASE_URL: origin,
+                ZXCZ_VERSION: version,
+                ZXCZ_HOME: NodePath.join(root, "home"),
+                ZXCZ_INSTALL_BIN_DIR: NodePath.join(root, "bin", id),
+                ZXCZ_RELEASE_BASE_URL: origin,
                 T3_TEST_ORIGIN: origin,
                 T3_TEST_INSTALLER: id,
               },

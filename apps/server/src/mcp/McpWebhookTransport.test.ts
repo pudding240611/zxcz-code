@@ -66,13 +66,13 @@ it.effect("refuses private callbacks unless allowlisted, and the client never re
   }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("reads webhook allowed hosts with ZXCZ_ precedence and blank ZXCZ_ fallback", () =>
+it.effect("reads webhook allowed hosts from ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS only", () =>
   Effect.gen(function* () {
     const read = (env: Readonly<Record<string, string>>) =>
       McpWebhookTransport.allowedHosts.pipe(
         Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
       );
-    expect(yield* read({ T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1" })).toEqual(["127.0.0.1"]);
+    expect(yield* read({ T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1" })).toEqual([]);
     expect(
       yield* read({
         ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS: "localhost",
@@ -84,6 +84,6 @@ it.effect("reads webhook allowed hosts with ZXCZ_ precedence and blank ZXCZ_ fal
         ZXCZ_MCP_WEBHOOK_ALLOWED_HOSTS: "   ",
         T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1",
       }),
-    ).toEqual(["127.0.0.1"]);
+    ).toEqual([]);
   }),
 );

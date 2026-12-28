@@ -10,21 +10,7 @@ it.each([
   { platform: "freebsd", hostArch: "x64", arch: 1, reason: "unsupported target freebsd" },
   { platform: "linux", hostArch: "x64", arch: 3, reason: "unexecutable target linux/arm64" },
   { platform: "linux", hostArch: "arm64", arch: 1, reason: "unexecutable target linux/x64" },
-  {
-    platform: "darwin",
-    hostArch: "arm64",
-    arch: 3,
-    reason: "untrusted bundle",
-    untrusted: "legacy",
-  },
   { platform: "darwin", hostArch: "arm64", arch: 3, reason: "untrusted bundle", untrusted: "zxcz" },
-  {
-    platform: "darwin",
-    hostArch: "arm64",
-    arch: 3,
-    reason: "untrusted bundle",
-    untrusted: "blank",
-  },
 ])(
   "skips cache generation for $reason",
   async ({ platform, hostArch, arch, reason, untrusted }) => {
@@ -44,10 +30,7 @@ it.each([
         encoding: "utf8",
         env: {
           ...process.env,
-          ZXCZ_DESKTOP_UNTRUSTED_BUNDLE:
-            untrusted === "zxcz" ? "true" : untrusted === "blank" ? " \t " : "",
-          T3CODE_DESKTOP_UNTRUSTED_BUNDLE:
-            untrusted === "legacy" || untrusted === "blank" ? "true" : "",
+          ZXCZ_DESKTOP_UNTRUSTED_BUNDLE: untrusted === "zxcz" ? "true" : "",
         },
       },
     );

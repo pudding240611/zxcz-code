@@ -118,11 +118,7 @@ export function computeHostResourceBudget(probe: HostResourceProbe): HostResourc
           1,
           Math.min(Math.floor(effectiveCpuCores / 2), Math.floor(memoryHeadroomBytes / (4 * GiB))),
         );
-  const rawTypecheckConcurrency = [
-    env?.ZXCZ_TYPECHECK_CONCURRENCY,
-    env?.T3CODE_TYPECHECK_CONCURRENCY,
-  ].find((value) => value !== undefined && value.trim() !== "");
-  const envTypecheckConcurrency = readPositiveInt(rawTypecheckConcurrency);
+  const envTypecheckConcurrency = readPositiveInt(env?.ZXCZ_TYPECHECK_CONCURRENCY);
   // effect-tsgo is Go-native with much lower memory pressure than V8 workers, so 2.5+ core hosts
   // with >= 6 GiB headroom can safely run 2 packages in parallel.
   const typecheckConcurrency =

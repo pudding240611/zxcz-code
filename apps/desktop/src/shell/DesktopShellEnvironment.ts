@@ -8,12 +8,7 @@ import {
   setWindowsPath,
   windowsEnvironmentValueCommand,
 } from "@t3tools/shared/shell";
-import {
-  legacyT3CodeEnvName,
-  preferredZxczEnvValue,
-  readZxczEnv,
-  zxczEnvName,
-} from "@t3tools/shared/zxczEnv";
+import { readZxczEnv, zxczEnvName } from "@t3tools/shared/zxczEnv";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -129,12 +124,9 @@ const LOGIN_SHELL_ENV_NAMES = [
   "SSL_CERT_DIR",
   "NODE_EXTRA_CA_CERTS",
   "ZXCZ_TELEMETRY_ENABLED",
-  "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
   "ZXCZ_FEATURE_FLAGS",
-  "T3CODE_FEATURE_FLAGS",
   "ZXCZ_RELEASE_BASE_URL",
-  "T3CODE_RELEASE_BASE_URL",
   "__MISE_DIFF",
   "JAVA_HOME",
   "PNPM_HOME",
@@ -144,7 +136,6 @@ const WINDOWS_PROFILE_ENV_NAMES = [
   "FNM_DIR",
   "FNM_MULTISHELL_PATH",
   "ZXCZ_TELEMETRY_ENABLED",
-  "T3CODE_TELEMETRY_ENABLED",
   "DO_NOT_TRACK",
 ] as const;
 const WINDOWS_PAIRED_ZXCZ_ENV_SUFFIXES = ["TELEMETRY_ENABLED"] as const;
@@ -163,14 +154,9 @@ const hydratePairedZxczEnv = (
   for (const suffix of suffixes) {
     if (readZxczEnv(target, suffix) !== undefined) continue;
     const zxczName = zxczEnvName(suffix);
-    const legacyName = legacyT3CodeEnvName(suffix);
-    const value = preferredZxczEnvValue(
-      source[zxczName] ?? undefined,
-      source[legacyName] ?? undefined,
-    );
-    if (value !== undefined) {
+    const value = source[zxczName] ?? undefined;
+    if (value !== undefined && value.trim() !== "") {
       target[zxczName] = value;
-      target[legacyName] = value;
     }
   }
 };
@@ -712,10 +698,7 @@ const CACHED_UNPAIRED_ENV_NAMES = [
 ] as const;
 const CACHED_ENV_NAMES = [
   ...CACHED_UNPAIRED_ENV_NAMES,
-  ...CACHED_PAIRED_ZXCZ_ENV_SUFFIXES.flatMap((suffix) => [
-    zxczEnvName(suffix),
-    legacyT3CodeEnvName(suffix),
-  ]),
+  ...CACHED_PAIRED_ZXCZ_ENV_SUFFIXES.map((suffix) => zxczEnvName(suffix)),
 ] as const;
 
 /** @public */

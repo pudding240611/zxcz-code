@@ -1,8 +1,5 @@
 #!/usr/bin/env node
 
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Fallback existence check when FileSystem is not in context.
-import * as NodeFS from "node:fs";
-
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
@@ -73,20 +70,7 @@ function sharedBackendTargetHost(host: string | undefined): string {
 export const DEFAULT_T3_HOME = Effect.gen(function* () {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
-  const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
-  const exists = (target: string) =>
-    Option.isSome(fsOption)
-      ? fsOption.value.exists(target).pipe(Effect.orElseSucceed(() => false))
-      : Effect.sync(() => NodeFS.existsSync(target));
-  const zxczDir = path.join(home, ".zxcz");
-  if (yield* exists(zxczDir)) {
-    return zxczDir;
-  }
-  const legacyDir = path.join(home, ".t3");
-  if (yield* exists(legacyDir)) {
-    return legacyDir;
-  }
-  return zxczDir;
+  return path.join(home, ".zxcz");
 });
 
 const MODE_ARGS = {
@@ -141,7 +125,7 @@ export class DevRunnerConfigurationError extends Schema.TaggedError<DevRunnerCon
 export class DevRunnerInvalidPortOffsetError extends Schema.TaggedError<DevRunnerInvalidPortOffsetError>()(
   "DevRunnerInvalidPortOffsetError",
   {
-    configKey: Schema.Literals(["ZXCZ_PORT_OFFSET", "T3CODE_PORT_OFFSET"]),
+    configKey: Schema.Literals(["ZXCZ_PORT_OFFSET"]),
     portOffset: Schema.Number,
     minimum: Schema.Number,
   },
@@ -238,12 +222,10 @@ const OffsetConfig = Config.all({
 
 function setDualEnv(env: NodeJS.ProcessEnv, suffix: string, value: string): void {
   env[`ZXCZ_${suffix}`] = value;
-  env[`T3CODE_${suffix}`] = value;
 }
 
 function deleteDualEnv(env: NodeJS.ProcessEnv, suffix: string): void {
   delete env[`ZXCZ_${suffix}`];
-  delete env[`T3CODE_${suffix}`];
 }
 
 export function resolveOffset(config: {
@@ -358,15 +340,13 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   };
 
   const path = yield* Path.Path;
-  // The server stores an explicit home's state in userdata, which for ~/.zxcz or ~/.t3 is the live
-  // install; left implicit, dev state goes to <default-home>/dev (~/.zxcz/dev or existing ~/.t3/dev).
+  // The server stores an explicit home's state in userdata, which for ~/.zxcz is the live
+  // install; left implicit, dev state goes to ~/.zxcz/dev.
   // Drop HOME only when the selected live home matches that default so explicit overrides win.
   const homeDir = yield* HostProcess.HomeDirectory;
   const normalizedBaseDir = stripTrailingSeparators(resolvedBaseDir);
   const defaultBaseDir = stripTrailingSeparators(yield* DEFAULT_T3_HOME);
-  const isLiveHome =
-    normalizedBaseDir === stripTrailingSeparators(path.join(homeDir, ".t3")) ||
-    normalizedBaseDir === stripTrailingSeparators(path.join(homeDir, ".zxcz"));
+  const isLiveHome = normalizedBaseDir === stripTrailingSeparators(path.join(homeDir, ".zxcz"));
   if (configuredBaseDir !== undefined && (!isLiveHome || normalizedBaseDir !== defaultBaseDir)) {
     setDualEnv(output, "HOME", normalizedBaseDir);
   } else {
@@ -376,6 +356,7 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   // Managed service shells leak launcher variables that make dev servers fail version checks.
   // Dev-runner servers are never launcher-managed (serviceLauncherClient.ts resolveStartup).
   delete output.T3_SERVICE_LAUNCHER_CONTEXT;
+  delete output.ZXCZ_BOOT_SERVICE_UNIT;
   delete output.T3_BOOT_SERVICE_UNIT;
 
   // Each worktree has its own state, so a dev server would count as a new
@@ -693,9 +674,7 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
       }
     }
     const homeDir = yield* HostProcess.HomeDirectory;
-    const zxczSource = path.join(homeDir, ".zxcz", "userdata", "statev2.sqlite");
-    const legacySource = path.join(homeDir, ".t3", "userdata", "statev2.sqlite");
-    const source = (yield* exists(zxczSource)) ? zxczSource : legacySource;
+    const source = path.join(homeDir, ".zxcz", "userdata", "statev2.sqlite");
     // A V1 state.sqlite counts as data too: the server imports it only while
     // statev2.sqlite is missing, so seeding would hide it.
     if (
@@ -793,12 +772,7 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
     Effect.mapError(
       (cause) =>
         new DevRunnerConfigurationError({
-          configKeys: [
-            "ZXCZ_PORT_OFFSET",
-            "T3CODE_PORT_OFFSET",
-            "ZXCZ_DEV_INSTANCE",
-            "T3CODE_DEV_INSTANCE",
-          ],
+          configKeys: ["ZXCZ_PORT_OFFSET", "ZXCZ_DEV_INSTANCE"],
           cause,
         }),
     ),
@@ -1041,7 +1015,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   t3Home: Flag.String("home-dir").pipe(
     Flag.withDescription(
-      "Explicit zxcz Code data directory; runtime state is stored under userdata (equivalent to ZXCZ_HOME / T3CODE_HOME). Inside a git worktree this defaults to that worktree's own .t3 so dev state stays off the shared home.",
+      "Explicit zxcz Code data directory; runtime state is stored under userdata (equivalent to ZXCZ_HOME). Inside a git worktree this defaults to that worktree's own .t3 so dev state stays off the shared home.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -1063,7 +1037,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   host: Flag.String("host").pipe(
     Flag.withDescription(
-      "Server host/interface override (forwards to ZXCZ_HOST / T3CODE_HOST). Ambient host env vars are ignored: agent shells inherit them from the server that spawned them.",
+      "Server host/interface override (forwards to ZXCZ_HOST). Ambient host env vars are ignored: agent shells inherit them from the server that spawned them.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -1071,7 +1045,7 @@ const devRunnerCli = Command.make("dev-runner", {
   port: Flag.Int("port").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
     Flag.withDescription(
-      "Server port override (forwards to ZXCZ_PORT / T3CODE_PORT). Ambient port env vars are ignored: agent shells inherit them from the server that spawned them.",
+      "Server port override (forwards to ZXCZ_PORT). Ambient port env vars are ignored: agent shells inherit them from the server that spawned them.",
     ),
     Flag.optional,
     Flag.map(Option.getOrUndefined),
@@ -1096,7 +1070,7 @@ const devRunnerCli = Command.make("dev-runner", {
   ),
   seed: Flag.Boolean("seed").pipe(
     Flag.withDescription(
-      "Seed an empty worktree database from ~/.zxcz (or ~/.t3) on first start (read-only, via migrate-dev-db) if the source is at most 500 MiB. On by default; --no-seed or ZXCZ_DEV_SEED=0 skips it.",
+      "Seed an empty worktree database from ~/.zxcz on first start (read-only, via migrate-dev-db) if the source is at most 500 MiB. On by default; --no-seed or ZXCZ_DEV_SEED=0 skips it.",
     ),
     Flag.withFallbackConfig(optionalZxczBooleanConfig("DEV_SEED")),
   ),

@@ -34,8 +34,6 @@ In the desktop app, change **Settings → About → Update track** to switch con
 | `npx` server                        | Use the new version of your original launcher and registry, with the same flags and data directory.       |
 | Package manager (Nix, AUR)          | Update via your package manager.                                                                          |
 
-When an update reinstalls and restarts the background service, it automatically migrates an old Linux `t3code.service` unit to `zxcz.service` or an old macOS `com.t3tools.t3code.service` launch agent to `de.zxcz.code.service` for the same zxcz Code home. If you still have the old unit, run `zxcz service install` to migrate it.
-
 By default, the server looks up zxcz Code versions in [this fork’s GitHub Releases](https://github.com/pudding240611/zxcz-code/releases). If you publish your own npm launcher and want the server to look up its versions there, set `ZXCZ_CODE_NPM_RELEASES=1` in the server environment. Provider updates use each server’s local registry and proxy settings.
 
 ## Automatic background service updates

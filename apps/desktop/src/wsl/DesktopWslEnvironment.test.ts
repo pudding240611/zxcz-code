@@ -200,7 +200,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
     expect(provider.stdout).toBe("linux-node-provider\n");
   });
 
-  it("stages the runtime under the login shell's T3CODE_HOME and reports it to the launcher", () => {
+  it("stages the runtime under the login shell's ZXCZ_HOME and reports it to the launcher", () => {
     const fixture = createFixture();
     const t3Home = `${fixture.work}/home/.config/t3 home`;
     const install = fixture.install(undefined, undefined, t3Home);
@@ -210,7 +210,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
 
     const probe = runShell(
       [
-        `bash() { ( export T3CODE_HOME=${sh(t3Home)}; eval "$2" ); }`,
+        `bash() { ( export ZXCZ_HOME=${sh(t3Home)}; eval "$2" ); }`,
         buildWslRuntimeProbeScript(),
       ].join("\n"),
     );
@@ -219,7 +219,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
   });
 
   it.each([
-    ["blank override falls back", " \t ", "/legacy home ", "/legacy home "],
+    ["blank override ignores legacy", " \t ", "/legacy home ", null],
     ["nonblank override stays verbatim", "/canonical home ", "/legacy home", "/canonical home "],
     ["both overrides blank", " ", "\t", null],
   ] as const)("reports the WSL home when %s", (_, canonical, legacy, expected) => {

@@ -43,20 +43,17 @@ interface Setup {
   /** T3 Connect revoked the link; `t3 connect` links again. */
   readonly connectRevoked: boolean;
   readonly lan: boolean;
-  /** An installed service with no ZXCZ_LAN/T3CODE_LAN or ZXCZ_HOST/T3CODE_HOST keeps the old default: on. */
+  /** An installed service with no ZXCZ_LAN or ZXCZ_HOST keeps the old default: on. */
   readonly lanFromOldDefault: boolean;
   readonly host: string | undefined;
-  readonly hostVariable: "ZXCZ_HOST" | "T3CODE_HOST" | undefined;
+  readonly hostVariable: "ZXCZ_HOST" | undefined;
 }
 
 function readHostOverride(
   env: Readonly<Record<string, string | undefined>>,
-): { readonly variable: "ZXCZ_HOST" | "T3CODE_HOST"; readonly value: string } | undefined {
+): { readonly variable: "ZXCZ_HOST"; readonly value: string } | undefined {
   if (env.ZXCZ_HOST !== undefined && env.ZXCZ_HOST.trim() !== "") {
     return { variable: "ZXCZ_HOST", value: env.ZXCZ_HOST };
-  }
-  if (env.T3CODE_HOST !== undefined && env.T3CODE_HOST.trim() !== "") {
-    return { variable: "T3CODE_HOST", value: env.T3CODE_HOST };
   }
   return undefined;
 }
@@ -132,7 +129,7 @@ export const planRoutes = (
   };
 };
 
-/** A running service reads T3CODE_LAN and its T3 Connect link only when it starts. */
+/** A running service reads ZXCZ_LAN and its T3 Connect link only when it starts. */
 const needsRestart = (before: Routes, after: Routes) =>
   after.lan !== before.lan || (after.connect && !before.connect);
 
@@ -309,7 +306,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
       yield* disconnectCloud({ clearAuthorization: false });
     }
     if (current.lan) {
-      yield* CliService.writeServiceEnv(baseDir, { ZXCZ_LAN: "false", T3CODE_LAN: undefined });
+      yield* CliService.writeServiceEnv(baseDir, { ZXCZ_LAN: "false" });
     }
     return yield* Console.log(formatNextSteps(routes, false, hints));
   }
@@ -359,7 +356,6 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   // Also with no service manager: the file records the choice that `zxcz status` shows.
   yield* CliService.writeServiceEnv(baseDir, {
     ZXCZ_LAN: String(routes.lan),
-    T3CODE_LAN: undefined,
   });
   // When the service step fails, an installed service still runs with the old
   // value, so the file goes back to match it.
@@ -390,7 +386,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   const printServeCommand = Effect.fn(function* (reason: string) {
     const { command } = yield* resolveHostCliCommand("serve", [
       ...baseDirArgs,
-      // Explicit either way, so a ZXCZ_LAN / T3CODE_LAN in the shell cannot override the choice.
+      // Explicit either way, so a ZXCZ_LAN in the shell cannot override the choice.
       routes.lan ? "--lan" : "--no-lan",
     ]);
     yield* Console.log(`${reason} Keep this command running:\n  ${command}`);

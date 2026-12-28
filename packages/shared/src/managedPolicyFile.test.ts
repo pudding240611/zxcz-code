@@ -10,8 +10,6 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
 
 import {
-  LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
-  LEGACY_WINDOWS_POLICY_KEY,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
   readManagedPolicy,
@@ -32,7 +30,6 @@ type CommandReply = Result | ((args: ReadonlyArray<string>) => Result);
 type RegistryAnswer = Readonly<Record<string, RegistryKey>> | WindowsRegistryError;
 const isRegistryError = Schema.is(WindowsRegistryError);
 const POLICY_SUBKEY = WINDOWS_POLICY_KEY.slice("HKLM\\".length);
-const LEGACY_POLICY_SUBKEY = LEGACY_WINDOWS_POLICY_KEY.slice("HKLM\\".length);
 
 const lookupRegistryKey = (
   registry: Readonly<Record<string, RegistryKey>>,
@@ -213,63 +210,37 @@ describe("readManagedPolicy", () => {
     }),
   );
 
-  it.effect(
-    "reads legacy macOS managed preferences and prefers de.zxcz.code.plist when both exist",
-    () =>
-      Effect.gen(function* () {
-        assert.equal(
-          MACOS_MANAGED_PREFERENCES_PATH,
-          "/Library/Managed Preferences/de.zxcz.code.plist",
-        );
-        assert.equal(
-          LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
-          "/Library/Managed Preferences/com.t3tools.t3code.plist",
-        );
-        const newPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
-        const legacyPolicy = JSON.stringify({ schemaVersion: 1, organization: "Legacy Corp" });
-        const plutilByPath = {
-          "/usr/bin/plutil": (args: ReadonlyArray<string>) => {
-            const target = args.at(-1);
-            return target === MACOS_MANAGED_PREFERENCES_PATH
-              ? { stdout: newPolicy, exitCode: 0 }
-              : target === LEGACY_MACOS_MANAGED_PREFERENCES_PATH
-                ? { stdout: legacyPolicy, exitCode: 0 }
-                : { stdout: "", exitCode: 1 };
-          },
-        };
-        const readFull = (files: Readonly<Record<string, string>>) =>
-          readManagedPolicy("darwin").pipe(Effect.provide(machine(files, plutilByPath, {})));
+  it.effect("reads macOS managed preferences from de.zxcz.code.plist only", () =>
+    Effect.gen(function* () {
+      assert.equal(
+        MACOS_MANAGED_PREFERENCES_PATH,
+        "/Library/Managed Preferences/de.zxcz.code.plist",
+      );
+      const newPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
+      const plutilByPath = {
+        "/usr/bin/plutil": (args: ReadonlyArray<string>) =>
+          args.at(-1) === MACOS_MANAGED_PREFERENCES_PATH
+            ? { stdout: newPolicy, exitCode: 0 }
+            : { stdout: "", exitCode: 1 },
+      };
+      const readFull = (files: Readonly<Record<string, string>>) =>
+        readManagedPolicy("darwin").pipe(Effect.provide(machine(files, plutilByPath, {})));
 
-        const legacyOnly = yield* readFull({
-          [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
-        });
-        assert.deepStrictEqual(legacyOnly, {
-          source: LEGACY_MACOS_MANAGED_PREFERENCES_PATH,
-          document: { schemaVersion: 1, organization: "Legacy Corp" },
-        });
-
-        const both = yield* readFull({
+      assert.isUndefined(
+        yield* readFull({
+          "/Library/Managed Preferences/com.t3tools.t3code.plist": "<legacy binary plist>",
+        }),
+      );
+      assert.deepStrictEqual(
+        yield* readFull({
           [MACOS_MANAGED_PREFERENCES_PATH]: "<new binary plist>",
-          [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
-        });
-        assert.deepStrictEqual(both, {
+        }),
+        {
           source: MACOS_MANAGED_PREFERENCES_PATH,
           document: { schemaVersion: 1, organization: "New Corp" },
-        });
-
-        // A legacy profile beside a policy file still refuses rather than merging.
-        assert.include(
-          yield* read(
-            "darwin",
-            {
-              [LEGACY_MACOS_MANAGED_PREFERENCES_PATH]: "<legacy binary plist>",
-              [managedPolicyPath("darwin")]: policy,
-            },
-            plutilByPath,
-          ),
-          "deploy the policy one way",
-        );
-      }),
+        },
+      );
+    }),
   );
 
   it.effect(
@@ -318,107 +289,32 @@ describe("readManagedPolicy", () => {
       }),
   );
 
-  it.effect(
-    "reads legacy Windows registry policy and prefers HKLM\\SOFTWARE\\Policies\\zxcz\\Code when both exist",
-    () =>
-      Effect.gen(function* () {
-        assert.equal(WINDOWS_POLICY_KEY, "HKLM\\SOFTWARE\\Policies\\zxcz\\Code");
-        assert.equal(LEGACY_WINDOWS_POLICY_KEY, "HKLM\\SOFTWARE\\Policies\\T3Tools\\T3Code");
-        const readFull = (files: Readonly<Record<string, string>>, registry: RegistryAnswer) =>
-          readManagedPolicy("win32", ["codex", "claudeAgent"]).pipe(
-            Effect.provide(machine(files, {}, registry)),
-          );
-        const primaryPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
-        const legacyPolicy = JSON.stringify({ schemaVersion: 1, organization: "Legacy Corp" });
-
-        // Legacy-only JSON Policy value.
-        assert.deepStrictEqual(
-          yield* readFull(
-            {},
-            atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
-          ),
-          {
-            source: LEGACY_WINDOWS_POLICY_KEY,
-            document: { schemaVersion: 1, organization: "Legacy Corp" },
-          },
+  it.effect("reads Windows registry policy from HKLM\\SOFTWARE\\Policies\\zxcz\\Code only", () =>
+    Effect.gen(function* () {
+      assert.equal(WINDOWS_POLICY_KEY, "HKLM\\SOFTWARE\\Policies\\zxcz\\Code");
+      const readFull = (files: Readonly<Record<string, string>>, registry: RegistryAnswer) =>
+        readManagedPolicy("win32", ["codex", "claudeAgent"]).pipe(
+          Effect.provide(machine(files, {}, registry)),
         );
+      const primaryPolicy = JSON.stringify({ schemaVersion: 1, organization: "New Corp" });
 
-        // Legacy-only Group Policy template values + checkbox subkey.
-        assert.deepStrictEqual(
-          yield* readFull(
-            {},
-            atSubkey(
-              LEGACY_POLICY_SUBKEY,
-              policyKey([text("Organization", "Legacy GPO"), dword("Clients", 1)], {
-                Clients: { desktop: 1 },
-              }),
-            ),
+      assert.isUndefined(
+        yield* readFull(
+          {},
+          atSubkey(
+            "SOFTWARE\\Policies\\T3Tools\\T3Code",
+            policyKey([text("Policy", primaryPolicy)]),
           ),
-          {
-            source: LEGACY_WINDOWS_POLICY_KEY,
-            document: {
-              schemaVersion: 1,
-              organization: "Legacy GPO",
-              limits: { clients: ["desktop"] },
-            },
-          },
-        );
-
-        // Primary key takes precedence over legacy when both exist.
-        assert.deepStrictEqual(
-          yield* readFull(
-            {},
-            {
-              ...atSubkey(POLICY_SUBKEY, policyKey([text("Policy", primaryPolicy)])),
-              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
-            },
-          ),
-          {
-            source: WINDOWS_POLICY_KEY,
-            document: { schemaVersion: 1, organization: "New Corp" },
-          },
-        );
-
-        // Empty primary key falls back to active legacy key.
-        assert.deepStrictEqual(
-          yield* readFull(
-            {},
-            {
-              ...atSubkey(POLICY_SUBKEY, policyKey([])),
-              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
-            },
-          ),
-          {
-            source: LEGACY_WINDOWS_POLICY_KEY,
-            document: { schemaVersion: 1, organization: "Legacy Corp" },
-          },
-        );
-
-        // Invalid primary key fails closed instead of falling back to legacy.
-        assert.include(
-          yield* read(
-            "win32",
-            {},
-            {},
-            {
-              ...atSubkey(POLICY_SUBKEY, policyKey([text("Policy", "{ not json")])),
-              ...atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
-            },
-          ),
-          "does not match the policy schema",
-        );
-
-        // Legacy registry policy beside a policy file still refuses rather than merging.
-        assert.include(
-          yield* read(
-            "win32",
-            { [managedPolicyPath("win32")]: policy },
-            {},
-            atSubkey(LEGACY_POLICY_SUBKEY, policyKey([text("Policy", legacyPolicy)])),
-          ),
-          "deploy the policy one way",
-        );
-      }),
+        ),
+      );
+      assert.deepStrictEqual(
+        yield* readFull({}, atSubkey(POLICY_SUBKEY, policyKey([text("Policy", primaryPolicy)]))),
+        {
+          source: WINDOWS_POLICY_KEY,
+          document: { schemaVersion: 1, organization: "New Corp" },
+        },
+      );
+    }),
   );
 
   it.effect("builds the policy from the values the Group Policy template writes", () =>

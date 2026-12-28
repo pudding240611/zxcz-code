@@ -21,9 +21,8 @@ describe("electron development launcher", () => {
       VITE_DEV_SERVER_URL: "http://127.0.0.1:8526",
       ZXCZ_PORT: "17777",
       T3CODE_PORT: "16566",
-      ZXCZ_HOME: "   ",
-      T3CODE_HOME: "/tmp/t3",
-      T3CODE_OTLP_PROTOCOL: "http/protobuf",
+      ZXCZ_HOME: "/tmp/zxcz",
+      ZXCZ_OTLP_PROTOCOL: "http/protobuf",
     });
 
     assert.include(
@@ -32,16 +31,17 @@ describe("electron development launcher", () => {
     );
     assert.include(
       environmentScript,
-      "if [ -z \"${ZXCZ_PORT:-}\" ] && [ -z \"${T3CODE_PORT:-}\" ]; then export ZXCZ_PORT='17777' T3CODE_PORT='17777'; fi",
+      "if [ -z \"${ZXCZ_PORT:-}\" ]; then export ZXCZ_PORT='17777'; fi",
     );
     assert.include(
       environmentScript,
-      "if [ -z \"${ZXCZ_HOME:-}\" ] && [ -z \"${T3CODE_HOME:-}\" ]; then export ZXCZ_HOME='/tmp/t3' T3CODE_HOME='/tmp/t3'; fi",
+      "if [ -z \"${ZXCZ_HOME:-}\" ]; then export ZXCZ_HOME='/tmp/zxcz'; fi",
     );
     assert.include(
       environmentScript,
-      "if [ -z \"${ZXCZ_OTLP_PROTOCOL:-}\" ] && [ -z \"${T3CODE_OTLP_PROTOCOL:-}\" ]; then export ZXCZ_OTLP_PROTOCOL='http/protobuf' T3CODE_OTLP_PROTOCOL='http/protobuf'; fi",
+      "if [ -z \"${ZXCZ_OTLP_PROTOCOL:-}\" ]; then export ZXCZ_OTLP_PROTOCOL='http/protobuf'; fi",
     );
+    assert.notInclude(environmentScript, "T3CODE_");
     assert.notInclude(environmentScript, "\nexport VITE_DEV_SERVER_URL=");
   });
 
@@ -215,7 +215,7 @@ function makeFakeClock() {
   };
 }
 
-it("dev supervisor reads ZXCZ_DESKTOP_REMOTE_DEBUGGING_PORT with T3CODE fallback", async () => {
+it("dev supervisor reads ZXCZ_DESKTOP_REMOTE_DEBUGGING_PORT and ignores T3CODE_*", async () => {
   const capturedArgs = [];
   for (const env of [
     {
@@ -244,7 +244,7 @@ it("dev supervisor reads ZXCZ_DESKTOP_REMOTE_DEBUGGING_PORT with T3CODE fallback
   }
 
   assert.include(capturedArgs[0], "--remote-debugging-port=9222");
-  assert.include(capturedArgs[1], "--remote-debugging-port=9333");
+  assert.notInclude(capturedArgs[1], "--remote-debugging-port=9333");
 });
 
 it("dev supervisor stops Electron and exits once its parent process goes away", async () => {

@@ -69,9 +69,6 @@ describe("probeResourceBudget", () => {
     "app-zxcz.slice/app-zxcz-agents.slice/zxcz-codex-123.scope",
     "app-zxcz-agents-123.slice/zxcz-codex-123.scope",
     "zxcz-codex-123.scope",
-    "app-t3code.slice/app-t3code-agents.slice/t3code-codex-123.scope",
-    "app-t3code-agents-123.slice/t3code-codex-123.scope",
-    "t3code-codex-123.scope",
   ])("skips %s and everything inside it", (agentPath) =>
     Effect.gen(function* () {
       const firstComponent = agentPath.split("/")[0];
@@ -193,10 +190,10 @@ describe("agentResourceLimits", () => {
       const budget = yield* probe();
       for (const value of [" 8g ", "8192M", "8589934592"]) {
         const { limits, invalidOverrides } = agentResourceLimits(budget, {
-          T3CODE_AGENT_MEMORY_MAX: value,
-          T3CODE_AGENT_MEMORY_HIGH: "6G",
-          T3CODE_AGENT_SWAP_MAX: "0",
-          T3CODE_AGENT_CPU_QUOTA: "250.25%",
+          ZXCZ_AGENT_MEMORY_MAX: value,
+          ZXCZ_AGENT_MEMORY_HIGH: "6G",
+          ZXCZ_AGENT_SWAP_MAX: "0",
+          ZXCZ_AGENT_CPU_QUOTA: "250.25%",
         });
         assert.deepEqual(invalidOverrides, {});
         assert.deepEqual(limits, {
@@ -208,10 +205,10 @@ describe("agentResourceLimits", () => {
         });
       }
       const { limits } = agentResourceLimits(budget, {
-        T3CODE_AGENT_MEMORY_MAX: "0",
-        T3CODE_AGENT_MEMORY_HIGH: "Infinity",
-        T3CODE_AGENT_SWAP_MAX: "INFINITY",
-        T3CODE_AGENT_CPU_QUOTA: "infinity",
+        ZXCZ_AGENT_MEMORY_MAX: "0",
+        ZXCZ_AGENT_MEMORY_HIGH: "Infinity",
+        ZXCZ_AGENT_SWAP_MAX: "INFINITY",
+        ZXCZ_AGENT_CPU_QUOTA: "infinity",
       });
       assert.deepEqual(limits, {
         effectiveCpuCores: 4,
@@ -223,9 +220,10 @@ describe("agentResourceLimits", () => {
     }),
   );
 
-  it.effect("prefers nonblank ZXCZ_AGENT_* overrides and falls back when blank", () =>
+  it.effect("reads nonblank ZXCZ_AGENT_* overrides and ignores legacy T3CODE_AGENT_*", () =>
     Effect.gen(function* () {
       const budget = yield* probe();
+      const defaults = agentResourceLimits(budget, {}).limits;
       const { limits, overrides, invalidOverrides } = agentResourceLimits(budget, {
         ZXCZ_AGENT_MEMORY_MAX: "4G",
         T3CODE_AGENT_MEMORY_MAX: "8G",
@@ -239,26 +237,17 @@ describe("agentResourceLimits", () => {
       assert.deepEqual(invalidOverrides, {});
       assert.deepEqual(overrides, {
         ZXCZ_AGENT_MEMORY_MAX: 4 * GiB,
-        T3CODE_AGENT_MEMORY_HIGH: 3 * GiB,
         ZXCZ_AGENT_SWAP_MAX: 256 * MiB,
-        T3CODE_AGENT_CPU_QUOTA: 175,
       });
-      assert.deepEqual(limits, {
-        effectiveCpuCores: 4,
-        memoryMaxBytes: 4 * GiB,
-        memoryHighBytes: 3 * GiB,
-        memorySwapMaxBytes: 256 * MiB,
-        cpuQuotaPercent: 175,
-      });
+      assert.equal(limits.memoryMaxBytes, 4 * GiB);
+      assert.equal(limits.memorySwapMaxBytes, 256 * MiB);
+      assert.equal(limits.cpuQuotaPercent, defaults.cpuQuotaPercent);
 
       const invalidPrimary = agentResourceLimits(budget, {
         ZXCZ_AGENT_MEMORY_MAX: "8GB",
         T3CODE_AGENT_MEMORY_MAX: "4G",
       });
-      assert.equal(
-        invalidPrimary.limits.memoryMaxBytes,
-        agentResourceLimits(budget, {}).limits.memoryMaxBytes,
-      );
+      assert.equal(invalidPrimary.limits.memoryMaxBytes, defaults.memoryMaxBytes);
       assert.deepEqual(invalidPrimary.overrides, {});
       assert.deepEqual(invalidPrimary.invalidOverrides, { ZXCZ_AGENT_MEMORY_MAX: "8GB" });
     }),
@@ -268,10 +257,10 @@ describe("agentResourceLimits", () => {
     Effect.gen(function* () {
       const budget = yield* probe();
       const invalid = {
-        T3CODE_AGENT_MEMORY_MAX: "8GB",
-        T3CODE_AGENT_MEMORY_HIGH: "-1",
-        T3CODE_AGENT_SWAP_MAX: "9999999999999999G",
-        T3CODE_AGENT_CPU_QUOTA: "0%",
+        ZXCZ_AGENT_MEMORY_MAX: "8GB",
+        ZXCZ_AGENT_MEMORY_HIGH: "-1",
+        ZXCZ_AGENT_SWAP_MAX: "9999999999999999G",
+        ZXCZ_AGENT_CPU_QUOTA: "0%",
       };
       const { limits, overrides, invalidOverrides } = agentResourceLimits(budget, invalid);
       assert.deepEqual(limits, agentResourceLimits(budget, {}).limits);

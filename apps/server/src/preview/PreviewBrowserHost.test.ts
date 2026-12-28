@@ -83,8 +83,8 @@ describe("diagnoseLaunchFailure", () => {
       expect(error).toBeInstanceOf(PreviewBrowserHost.PreviewBrowserRootError);
       expect(error?.message).toContain("zxcz Code server is running as root");
       expect(error?.message).toContain("zxcz Code server's environment and restart the server");
-      expect(error?.message).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0 t3 serve");
-      expect(error?.message).toContain("Environment=T3CODE_SERVER_BROWSER_SANDBOX=0");
+      expect(error?.message).toContain("ZXCZ_SERVER_BROWSER_SANDBOX=0 zxcz serve");
+      expect(error?.message).toContain("Environment=ZXCZ_SERVER_BROWSER_SANDBOX=0");
       expect(error?.message).toContain("this disables Chrome's sandbox");
       expect(commands).toEqual([]);
     }),
@@ -130,8 +130,9 @@ describe("diagnoseLaunchFailure", () => {
     }),
   );
 
-  it("reads browser sandbox opt-out with ZXCZ_ precedence and blank ZXCZ_ fallback", () => {
-    expect(PreviewBrowserHost.sandboxDisabled({ T3CODE_SERVER_BROWSER_SANDBOX: "0" })).toBe(true);
+  it("reads ZXCZ_SERVER_BROWSER_SANDBOX and ignores legacy T3CODE_SERVER_BROWSER_SANDBOX", () => {
+    expect(PreviewBrowserHost.sandboxDisabled({ T3CODE_SERVER_BROWSER_SANDBOX: "0" })).toBe(false);
+    expect(PreviewBrowserHost.sandboxDisabled({ ZXCZ_SERVER_BROWSER_SANDBOX: "0" })).toBe(true);
     expect(
       PreviewBrowserHost.sandboxDisabled({
         ZXCZ_SERVER_BROWSER_SANDBOX: "1",
@@ -143,6 +144,6 @@ describe("diagnoseLaunchFailure", () => {
         ZXCZ_SERVER_BROWSER_SANDBOX: "  ",
         T3CODE_SERVER_BROWSER_SANDBOX: "0",
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 });

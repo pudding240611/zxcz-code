@@ -177,7 +177,7 @@ describe("RemoteDiagnostics", () => {
   });
 
   effectIt.effect(
-    "stays completely off with zero file I/O by default and supports both ZXCZ_REMOTE_DIAG and legacy T3CODE_REMOTE_DIAG",
+    "stays completely off with zero file I/O by default and enables via ZXCZ_REMOTE_DIAG",
     () =>
       Effect.gen(function* () {
         const tempDir = yield* Effect.promise(() =>
@@ -218,10 +218,7 @@ describe("RemoteDiagnostics", () => {
             NodeFS.existsSync(NodePath.join(baseOff, "userdata", "logs", REMOTE_DIAG_FILE_NAME)),
           ).toBe(false);
 
-          for (const [label, envKey] of [
-            ["zxcz", "ZXCZ_REMOTE_DIAG"],
-            ["legacy", "T3CODE_REMOTE_DIAG"],
-          ] as const) {
+          for (const [label, envKey] of [["zxcz", "ZXCZ_REMOTE_DIAG"]] as const) {
             const baseOn = NodePath.join(tempDir, label);
             const onConfig = ServerConfig.layerTest(tempDir, baseOn);
             yield* Effect.scoped(

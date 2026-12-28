@@ -50,9 +50,9 @@ const run = Effect.fn("test.run")(function* (
 const serveFakeRelease = Effect.fn("test.serveFakeRelease")(function* (
   root: string,
   executable = `#!/bin/sh
-if [ -n "$T3CODE_TEST_CALLS" ]; then echo "$*|$T3CODE_NPM_LAUNCHER_PATH" >> "$T3CODE_TEST_CALLS"; fi
+if [ -n "$T3CODE_TEST_CALLS" ]; then echo "$*|$ZXCZ_NPM_LAUNCHER_PATH" >> "$T3CODE_TEST_CALLS"; fi
 if [ "$1" = "--version" ]; then echo "${VERSION}"; exit 0; fi
-echo "stub $* launcher=$T3CODE_NPM_LAUNCHER_PATH zxcz_launcher=$ZXCZ_NPM_LAUNCHER_PATH"
+echo "stub $* zxcz_launcher=$ZXCZ_NPM_LAUNCHER_PATH"
 exit 7
 `,
 ) {
@@ -157,20 +157,16 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
         const home = path.join(root, "home");
         const env = {
           PATH: (yield* HostProcess.Environment).PATH,
-          T3CODE_HOME: home,
+          ZXCZ_HOME: home,
           T3CODE_TEST_CALLS: path.join(root, "calls"),
-          T3CODE_RELEASE_BASE_URL: release.baseUrl,
+          ZXCZ_RELEASE_BASE_URL: release.baseUrl,
         };
         const launcher = path.join(packageDir, "bin/t3.mjs");
         const first = yield* run(process.execPath, [launcher, "serve", "a b"], {
           cwd: root,
           env,
         });
-        assert.equal(
-          first.stdout.trim(),
-          `stub serve a b launcher=${launcher} zxcz_launcher=${launcher}`,
-          first.stderr,
-        );
+        assert.equal(first.stdout.trim(), `stub serve a b zxcz_launcher=${launcher}`, first.stderr);
         assert.equal(first.exitCode, 7);
         assert.deepStrictEqual(
           (yield* fs.readFileString(env.T3CODE_TEST_CALLS)).trim().split("\n"),
@@ -230,38 +226,24 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           assert.deepStrictEqual(await exit, [23, null]);
         });
 
-        for (const [homeDir, overrideEnv] of [
-          [
-            path.join(root, "zxcz-home"),
-            {
-              ZXCZ_HOME: path.join(root, "zxcz-home"),
-              T3CODE_HOME: path.join(root, "ignored-home"),
-              ZXCZ_RELEASE_BASE_URL: release.baseUrl,
-              T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:1",
-            },
-          ],
-          [
-            path.join(root, "blank-fallback-home"),
-            {
-              ZXCZ_HOME: " \t ",
-              T3CODE_HOME: path.join(root, "blank-fallback-home"),
-              ZXCZ_RELEASE_BASE_URL: " \t ",
-              T3CODE_RELEASE_BASE_URL: release.baseUrl,
-            },
-          ],
-        ] as const) {
-          const res = yield* run(process.execPath, [launcher, "--version"], {
-            cwd: root,
-            env: { PATH: (yield* HostProcess.Environment).PATH, ...overrideEnv },
-          });
-          assert.equal(res.exitCode, 0, res.stderr);
-          assert.isTrue(yield* fs.exists(path.join(homeDir, "runtime/versions", VERSION)));
-        }
+        const zxczHomeDir = path.join(root, "zxcz-home");
+        const overrideRes = yield* run(process.execPath, [launcher, "--version"], {
+          cwd: root,
+          env: {
+            PATH: (yield* HostProcess.Environment).PATH,
+            ZXCZ_HOME: zxczHomeDir,
+            T3CODE_HOME: path.join(root, "ignored-home"),
+            ZXCZ_RELEASE_BASE_URL: release.baseUrl,
+            T3CODE_RELEASE_BASE_URL: "http://127.0.0.1:1",
+          },
+        });
+        assert.equal(overrideRes.exitCode, 0, overrideRes.stderr);
+        assert.isTrue(yield* fs.exists(path.join(zxczHomeDir, "runtime/versions", VERSION)));
 
-        for (const { label, create, expectedDir } of [
-          { label: "fresh", create: [] as ReadonlyArray<string>, expectedDir: ".zxcz" },
-          { label: "legacy-only", create: [".t3"], expectedDir: ".t3" },
-          { label: "both", create: [".t3", ".zxcz"], expectedDir: ".zxcz" },
+        for (const { label, create } of [
+          { label: "fresh", create: [] as ReadonlyArray<string> },
+          { label: "legacy-only", create: [".t3"] },
+          { label: "both", create: [".t3", ".zxcz"] },
         ]) {
           const fakeHome = path.join(root, `planb-${label}`);
           yield* fs.makeDirectory(fakeHome, { recursive: true });
@@ -278,16 +260,13 @@ it.layer(NodeServices.layer)("build-npm-launcher", (it) => {
           });
           assert.equal(res.exitCode, 0, res.stderr);
           assert.isTrue(
-            yield* fs.exists(path.join(fakeHome, expectedDir, "runtime/versions", VERSION)),
+            yield* fs.exists(path.join(fakeHome, ".zxcz", "runtime/versions", VERSION)),
           );
-          if (expectedDir === ".t3") {
-            assert.isFalse(yield* fs.exists(path.join(fakeHome, ".zxcz")));
-          }
         }
         const raceHome = path.join(root, "race-home");
         const launch = run(process.execPath, [launcher, "--version"], {
           cwd: root,
-          env: { ...env, T3CODE_HOME: raceHome },
+          env: { ...env, ZXCZ_HOME: raceHome },
         });
         const [one, two] = yield* Effect.all([launch, launch], { concurrency: "unbounded" });
         assert.equal(one.exitCode, 0, one.stderr);
@@ -365,7 +344,7 @@ fs.readFileSync = (file, ...rest) => {
         const recovered = yield* run(
           process.execPath,
           ["--import", peerHook, launcher, "--version"],
-          { cwd: root, env: { ...env, T3CODE_HOME: staleHome } },
+          { cwd: root, env: { ...env, ZXCZ_HOME: staleHome } },
         );
         const checks = (yield* fs.readFileString(peerChecks)).trim().split("\n");
         assert.isAtLeast(checks.length, 2);
@@ -385,7 +364,7 @@ fs.readFileSync = (file, ...rest) => {
         yield* fs.makeDirectory(`${staleOnlyDir}.lock`);
         const locked = yield* run(process.execPath, [launcher, "--version"], {
           cwd: root,
-          env: { ...env, T3CODE_HOME: staleOnlyHome },
+          env: { ...env, ZXCZ_HOME: staleOnlyHome },
         });
         assert.equal(locked.exitCode, 1);
         assert.include(locked.stderr, `delete ${staleOnlyDir}.lock`);
@@ -395,7 +374,7 @@ fs.readFileSync = (file, ...rest) => {
         yield* fs.remove(`${staleOnlyDir}.lock`, { recursive: true });
         const replaced = yield* run(process.execPath, [launcher, "--version"], {
           cwd: root,
-          env: { ...env, T3CODE_HOME: staleOnlyHome },
+          env: { ...env, ZXCZ_HOME: staleOnlyHome },
         });
         assert.equal(replaced.stdout.trim(), VERSION, replaced.stderr);
         assert.equal(replaced.exitCode, 0);
@@ -407,7 +386,7 @@ fs.readFileSync = (file, ...rest) => {
         release.corruptChecksum();
         const corrupt = yield* run(process.execPath, [launcher, "--version"], {
           cwd: root,
-          env: { ...env, T3CODE_HOME: path.join(root, "other-home") },
+          env: { ...env, ZXCZ_HOME: path.join(root, "other-home") },
         });
         assert.equal(corrupt.exitCode, 1);
         assert.include(corrupt.stderr, "checksum mismatch");
@@ -422,7 +401,7 @@ fs.readFileSync = (file, ...rest) => {
         const requestsBeforeMissing = release.requests.length;
         const missing = yield* run(process.execPath, [launcher, "--version"], {
           cwd: root,
-          env: { ...env, T3CODE_HOME: path.join(root, "other-home") },
+          env: { ...env, ZXCZ_HOME: path.join(root, "other-home") },
         });
         assert.equal(missing.exitCode, 1, missing.stderr);
         assert.include(missing.stderr, "is not listed in the release's SHA256SUMS");
@@ -464,8 +443,8 @@ syncBuiltinESMExports();
           );
           const env = {
             PATH: (yield* HostProcess.Environment).PATH,
-            T3CODE_HOME: home,
-            T3CODE_RELEASE_BASE_URL: release.baseUrl,
+            ZXCZ_HOME: home,
+            ZXCZ_RELEASE_BASE_URL: release.baseUrl,
             T3CODE_TEST_READY: path.join(root, "probe-ready"),
             T3CODE_TEST_TERM: path.join(root, "probe-term"),
           };
@@ -537,7 +516,7 @@ console.log(process.pid, provider.pid);
         const launcher = NodeChildProcess.spawn(
           process.execPath,
           [path.join(installed, "package/bin/t3.mjs"), "serve"],
-          { cwd: root, env: { PATH: hostPath, T3CODE_HOME: home }, stdio: "pipe" },
+          { cwd: root, env: { PATH: hostPath, ZXCZ_HOME: home }, stdio: "pipe" },
         );
         let pids: Array<number> = [];
         yield* Effect.addFinalizer(() =>

@@ -16,18 +16,9 @@ export function resolveDesktopBaseDir(input: {
   readonly t3Home: Option.Option<string>;
   readonly pathExists?: (path: string) => boolean;
 }): string {
-  return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () => {
-    const zxczDir = input.joinPath(input.homeDirectory, ".zxcz");
-    const pathExists = input.pathExists ?? (() => false);
-    if (pathExists(zxczDir)) {
-      return zxczDir;
-    }
-    const legacyDir = input.joinPath(input.homeDirectory, ".t3");
-    if (pathExists(legacyDir)) {
-      return legacyDir;
-    }
-    return zxczDir;
-  });
+  return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
+    input.joinPath(input.homeDirectory, ".zxcz"),
+  );
 }
 
 export function resolveDesktopStateDir(input: {

@@ -44,10 +44,7 @@ import * as Workflows from "./Workflows.ts";
 import { IterationSteps } from "./IterationSteps.ts";
 import { layerProposals, ProposalSteps } from "./stepServices.ts";
 
-export const workflowDefinitionsOverride = ServerConfig.optionalEnvStringWithAlias(
-  "ZXCZ_WORKFLOWS",
-  "T3CODE_WORKFLOWS",
-);
+export const workflowDefinitionsOverride = ServerConfig.optionalEnvString("WORKFLOWS");
 
 // An editor saves in several writes, and a save from here is followed by its own file event.
 const RELOAD_SETTLE = "300 millis";

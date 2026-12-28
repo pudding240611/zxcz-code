@@ -6802,29 +6802,27 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
 );
 
 const setDisableBuiltinMcpEnv = (value: string | undefined) => {
-  const previous = process.env.T3CODE_DISABLE_BUILTIN_MCP;
-  if (value === undefined) delete process.env.T3CODE_DISABLE_BUILTIN_MCP;
-  else process.env.T3CODE_DISABLE_BUILTIN_MCP = value;
+  const previous = process.env.ZXCZ_DISABLE_BUILTIN_MCP;
+  if (value === undefined) delete process.env.ZXCZ_DISABLE_BUILTIN_MCP;
+  else process.env.ZXCZ_DISABLE_BUILTIN_MCP = value;
   return previous;
 };
 
-it.effect(
-  "ProviderSessionManagerV2 skips built-in MCP setup when T3CODE_DISABLE_BUILTIN_MCP=1",
-  () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => setDisableBuiltinMcpEnv("1")),
-      () =>
-        Effect.gen(function* () {
-          const bound = yield* runBrowserAccessScenario({
-            enableAgentBrowserAccess: true,
-            projectOverride: true,
-            enableAgentDeviceAccess: true,
-            enableDeviceSupport: true,
-          });
-          assert.isUndefined(bound);
-        }),
-      (previous) => Effect.sync(() => void setDisableBuiltinMcpEnv(previous)),
-    ),
+it.effect("ProviderSessionManagerV2 skips built-in MCP setup when ZXCZ_DISABLE_BUILTIN_MCP=1", () =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => setDisableBuiltinMcpEnv("1")),
+    () =>
+      Effect.gen(function* () {
+        const bound = yield* runBrowserAccessScenario({
+          enableAgentBrowserAccess: true,
+          projectOverride: true,
+          enableAgentDeviceAccess: true,
+          enableDeviceSupport: true,
+        });
+        assert.isUndefined(bound);
+      }),
+    (previous) => Effect.sync(() => void setDisableBuiltinMcpEnv(previous)),
+  ),
 );
 
 it.effect(

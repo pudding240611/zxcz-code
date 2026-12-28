@@ -22,7 +22,7 @@ import {
 } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { type ReleaseChannel, releaseResourceAttributes } from "@t3tools/shared/releaseResource";
-import { optionalZxczConfigName } from "@t3tools/shared/zxczEnv";
+import { optionalZxczConfig } from "@t3tools/shared/zxczEnv";
 import packageJson from "../package.json" with { type: "json" };
 
 // Official release workflows set this telemetry channel; other builds report dev.
@@ -32,8 +32,7 @@ export const telemetryChannel: ReleaseChannel =
   typeof __T3CODE_TELEMETRY_CHANNEL__ === "undefined" ? "dev" : __T3CODE_TELEMETRY_CHANNEL__;
 
 /** A blank value is unset; nonblank values (including paths) retain their original whitespace. */
-export const optionalEnvStringWithAlias = (primary: string, legacy: string) =>
-  optionalZxczConfigName(primary, legacy, Config.String);
+export const optionalEnvString = (suffix: string) => optionalZxczConfig(suffix, Config.String);
 
 export const DEFAULT_PORT = 3773;
 

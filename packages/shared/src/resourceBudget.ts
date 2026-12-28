@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { legacyT3CodeEnvName, zxczEnvName } from "./zxczEnv.ts";
+import { zxczEnvName } from "./zxczEnv.ts";
 
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
@@ -18,8 +18,7 @@ export const AgentResourceBudgetSummary = Schema.Struct({
 export type AgentResourceBudgetSummary = typeof AgentResourceBudgetSummary.Type;
 
 const CGROUP_ROOT = "/sys/fs/cgroup";
-const AGENT_CGROUP =
-  /^(?:app-(?:zxcz|t3code)\.slice|app-(?:zxcz|t3code)-agents.*\.slice|(?:zxcz|t3code)-.*\.scope)$/;
+const AGENT_CGROUP = /^(?:app-zxcz\.slice|app-zxcz-agents.*\.slice|zxcz-.*\.scope)$/;
 
 const readBytes = (value: string | undefined) => {
   const digits = value?.trim();
@@ -125,7 +124,7 @@ const overrideParsers = {
 } as const;
 
 type OverrideSuffix = keyof typeof overrideParsers;
-type OverrideEnvName = `ZXCZ_${OverrideSuffix}` | `T3CODE_${OverrideSuffix}`;
+type OverrideEnvName = `ZXCZ_${OverrideSuffix}`;
 
 export function agentResourceLimits(budget: ResourceBudget, env: NodeJS.ProcessEnv) {
   const { effectiveMemoryBytes, effectiveCpuCores, effectiveSwapBytes, hasSwap } = budget;
@@ -134,24 +133,13 @@ export function agentResourceLimits(budget: ResourceBudget, env: NodeJS.ProcessE
   const invalidOverrides: Partial<Record<OverrideEnvName, string>> = {};
   for (const suffix of Object.keys(overrideParsers) as Array<OverrideSuffix>) {
     const zxczKey = zxczEnvName(suffix);
-    const legacyKey = legacyT3CodeEnvName(suffix);
-    const zxczValue = env[zxczKey];
-    const legacyValue = env[legacyKey];
-    let sourceKey: OverrideEnvName | undefined;
-    let value: string | undefined;
-    if (zxczValue !== undefined && zxczValue.trim() !== "") {
-      sourceKey = zxczKey;
-      value = zxczValue;
-    } else if (legacyValue !== undefined && legacyValue.trim() !== "") {
-      sourceKey = legacyKey;
-      value = legacyValue;
-    }
-    if (sourceKey === undefined || value === undefined) continue;
+    const value = env[zxczKey];
+    if (value === undefined || value.trim() === "") continue;
     const parsed = overrideParsers[suffix](value);
-    if (parsed === undefined) invalidOverrides[sourceKey] = value;
+    if (parsed === undefined) invalidOverrides[zxczKey] = value;
     else {
       parsedOverrides[suffix] = parsed;
-      overrides[sourceKey] = parsed;
+      overrides[zxczKey] = parsed;
     }
   }
 

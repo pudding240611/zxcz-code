@@ -808,7 +808,6 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
   const dropped = new Set([
     "ANTHROPIC_AUTH_TOKEN",
     "ZXCZ_HOME",
-    "T3CODE_HOME",
     "CLAUDE_CONFIG_DIR",
     ...(environment.noAgentScope ? ["XDG_RUNTIME_DIR"] : []),
   ]);
@@ -825,7 +824,6 @@ const startServer = Effect.fn("serverMetrics.startServer")(function* (
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     OTEL_SDK_DISABLED: "true",
     ZXCZ_DEV_SEED: "0",
-    T3CODE_DEV_SEED: "0",
     ...options.forge?.env,
   };
   const port = yield* freePort;

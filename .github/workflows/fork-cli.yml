@@ -76,7 +76,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       RESOURCE_KEY: ${{ matrix.resource_key }}
       RUST_TARGET: ${{ matrix.rust_target }}
-      T3CODE_TELEMETRY_ENABLED: "false"
+      ZXCZ_TELEMETRY_ENABLED: "false"
 
     steps:
       # The vendored reference trees include gitlinks that have no .gitmodules

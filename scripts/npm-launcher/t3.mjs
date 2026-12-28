@@ -17,20 +17,13 @@ const TERMINATE_GRACE_MS = 5_000;
 function readZxczEnv(suffix) {
   const primary = process.env[`ZXCZ_${suffix}`];
   if (primary !== undefined && primary.trim() !== "") return primary;
-  const legacy = process.env[`T3CODE_${suffix}`];
-  if (legacy !== undefined && legacy.trim() !== "") return legacy;
   return undefined;
 }
 
 function t3Home() {
   const raw = (readZxczEnv("HOME") || "").trim();
   if (raw === "") {
-    const home = os.homedir();
-    const zxczDir = path.join(home, ".zxcz");
-    if (fs.existsSync(zxczDir)) return zxczDir;
-    const legacyDir = path.join(home, ".t3");
-    if (fs.existsSync(legacyDir)) return legacyDir;
-    return zxczDir;
+    return path.join(os.homedir(), ".zxcz");
   }
   if (raw === "~") return os.homedir();
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return path.join(os.homedir(), raw.slice(2));
@@ -214,11 +207,10 @@ async function main() {
   const ipc = process.send !== undefined;
   const child = spawn(runtimeExecutable(dir), process.argv.slice(2), {
     stdio: ipc ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
-    // The executable lives in the T3 home, so this is how it knows npm launched it.
+    // The executable lives in the zxcz home, so this is how it knows npm launched it.
     env: {
       ...process.env,
       ZXCZ_NPM_LAUNCHER_PATH: import.meta.filename,
-      T3CODE_NPM_LAUNCHER_PATH: import.meta.filename,
     },
   });
   if (ipc) {

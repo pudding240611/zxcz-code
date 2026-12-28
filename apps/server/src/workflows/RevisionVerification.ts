@@ -6,7 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimers from "node:timers";
-import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import { ignoredCheckInputs, installCheckInputs } from "@t3tools/shared/checkChangedInputs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { stableStringify } from "@t3tools/shared/relaySigning";
@@ -104,10 +104,9 @@ const verificationEnvironment = (tmpStateDir: string): NodeJS.ProcessEnv => {
     }
   }
   env.ZXCZ_HOME = tmpStateDir;
-  env.T3CODE_HOME = tmpStateDir;
   env.GOMAXPROCS = "2";
   env.GOMEMLIMIT = "1800MiB";
-  delete env.T3_BOOT_SERVICE_UNIT;
+  delete env[SERVICE_UNIT_ENV];
   delete env[SERVICE_LAUNCHER_CONTEXT_ENV];
   return env;
 };

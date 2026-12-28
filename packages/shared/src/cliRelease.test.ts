@@ -102,50 +102,38 @@ describe("cliRelease", () => {
     expect(newestCliReleaseVersion(releases, "stable", "linux-arm64")).toBe("0.1.14-fork.34");
   });
 
-  it.effect(
-    "reads ZXCZ_RELEASE_BASE_URL ahead of T3CODE_RELEASE_BASE_URL and falls back when blank",
-    () =>
-      Effect.gen(function* () {
-        const parseConfig = (env: Readonly<Record<string, string>>) =>
-          cliReleaseBaseUrlConfig.pipe(
-            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
-          );
+  it.effect("reads ZXCZ_RELEASE_BASE_URL and ignores legacy T3CODE_RELEASE_BASE_URL", () =>
+    Effect.gen(function* () {
+      const parseConfig = (env: Readonly<Record<string, string>>) =>
+        cliReleaseBaseUrlConfig.pipe(
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+        );
 
-        expect(readCliReleaseBaseUrl({})).toBeUndefined();
-        expect(yield* parseConfig({})).toEqual(Option.none());
+      expect(readCliReleaseBaseUrl({})).toBeUndefined();
+      expect(yield* parseConfig({})).toEqual(Option.none());
 
-        expect(
-          readCliReleaseBaseUrl({ T3CODE_RELEASE_BASE_URL: " https://legacy.example/releases " }),
-        ).toBe("https://legacy.example/releases");
-        expect(
-          yield* parseConfig({ T3CODE_RELEASE_BASE_URL: " https://legacy.example/releases " }),
-        ).toEqual(Option.some("https://legacy.example/releases"));
+      expect(
+        readCliReleaseBaseUrl({ T3CODE_RELEASE_BASE_URL: " https://legacy.example/releases " }),
+      ).toBeUndefined();
+      expect(
+        yield* parseConfig({ T3CODE_RELEASE_BASE_URL: " https://legacy.example/releases " }),
+      ).toEqual(Option.none());
 
-        expect(
-          readCliReleaseBaseUrl({
-            ZXCZ_RELEASE_BASE_URL: "https://zxcz.example/releases",
-            T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
-          }),
-        ).toBe("https://zxcz.example/releases");
-        expect(
-          yield* parseConfig({
-            ZXCZ_RELEASE_BASE_URL: "https://zxcz.example/releases",
-            T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
-          }),
-        ).toEqual(Option.some("https://zxcz.example/releases"));
+      expect(
+        readCliReleaseBaseUrl({
+          ZXCZ_RELEASE_BASE_URL: " https://zxcz.example/releases ",
+          T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
+        }),
+      ).toBe("https://zxcz.example/releases");
+      expect(
+        yield* parseConfig({
+          ZXCZ_RELEASE_BASE_URL: " https://zxcz.example/releases ",
+          T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
+        }),
+      ).toEqual(Option.some("https://zxcz.example/releases"));
 
-        expect(
-          readCliReleaseBaseUrl({
-            ZXCZ_RELEASE_BASE_URL: "   ",
-            T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
-          }),
-        ).toBe("https://legacy.example/releases");
-        expect(
-          yield* parseConfig({
-            ZXCZ_RELEASE_BASE_URL: "   ",
-            T3CODE_RELEASE_BASE_URL: "https://legacy.example/releases",
-          }),
-        ).toEqual(Option.some("https://legacy.example/releases"));
-      }),
+      expect(readCliReleaseBaseUrl({ ZXCZ_RELEASE_BASE_URL: "   " })).toBeUndefined();
+      expect(yield* parseConfig({ ZXCZ_RELEASE_BASE_URL: "   " })).toEqual(Option.none());
+    }),
   );
 });

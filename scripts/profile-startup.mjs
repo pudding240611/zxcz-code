@@ -10,10 +10,7 @@ import * as NodeURL from "node:url";
 
 import { profileStartupModules } from "./profile-startup-modules.mjs";
 
-const directory = [
-  process.env.ZXCZ_STARTUP_PROFILE_DIR,
-  process.env.T3CODE_STARTUP_PROFILE_DIR,
-].find((value) => value !== undefined && value.trim() !== "");
+const directory = process.env.ZXCZ_STARTUP_PROFILE_DIR?.trim() || undefined;
 const isLauncher = process.argv[1] === NodeURL.fileURLToPath(import.meta.url);
 if (directory && !isLauncher) {
   NodeFS.mkdirSync(directory, { recursive: true });
@@ -150,7 +147,6 @@ if (isLauncher) {
       env: {
         ...process.env,
         ZXCZ_STARTUP_PROFILE_DIR: output,
-        T3CODE_STARTUP_PROFILE_DIR: output,
         // Node 26's snapshotted loader cannot accept the debugger breakpoint used by this profiler.
         NODE_OPTIONS:
           `${process.env.NODE_OPTIONS ?? ""} --no-node-snapshot --import=${import.meta.url}`.trim(),

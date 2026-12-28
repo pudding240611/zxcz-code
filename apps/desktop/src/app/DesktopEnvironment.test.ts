@@ -73,7 +73,7 @@ describe("DesktopEnvironment", () => {
     }),
   );
 
-  it.effect("resolves default baseDir with Plan B and honors explicit home overrides", () =>
+  it.effect("defaults baseDir to ~/.zxcz and honors ZXCZ_HOME overrides", () =>
     Effect.gen(function* () {
       const legacyOnly = yield* makeEnvironment({
         pathExists: (candidate) => candidate === "/Users/alice/.t3",
@@ -86,15 +86,15 @@ describe("DesktopEnvironment", () => {
         { pathExists: (candidate) => candidate === "/Users/alice/.t3" },
         { ZXCZ_HOME: "/custom/zxcz", T3CODE_HOME: "/custom/legacy" },
       );
-      const explicitLegacy = yield* makeEnvironment(
+      const ignoredLegacy = yield* makeEnvironment(
         { pathExists: (candidate) => candidate === "/Users/alice/.zxcz" },
         { T3CODE_HOME: "/custom/legacy" },
       );
 
-      assert.equal(legacyOnly.baseDir, "/Users/alice/.t3");
+      assert.equal(legacyOnly.baseDir, "/Users/alice/.zxcz");
       assert.equal(bothExist.baseDir, "/Users/alice/.zxcz");
       assert.equal(explicitZxcz.baseDir, "/custom/zxcz");
-      assert.equal(explicitLegacy.baseDir, "/custom/legacy");
+      assert.equal(ignoredLegacy.baseDir, "/Users/alice/.zxcz");
     }),
   );
 });

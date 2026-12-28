@@ -19,9 +19,9 @@ import * as ExternalLauncher from "../process/externalLauncher.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
 
 const TEST_ENV = {
-  T3CODE_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
-  T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_test",
-  T3CODE_HOSTED_APP_URL: "https://hosted.example.test",
+  ZXCZ_CLERK_PUBLISHABLE_KEY: "pk_test_Y2xlcmsuZXhhbXBsZS50ZXN0JA==",
+  ZXCZ_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_client_test",
+  ZXCZ_HOSTED_APP_URL: "https://hosted.example.test",
 };
 
 interface RecordedTokenRequest {
@@ -141,8 +141,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const env = {
-        T3CODE_CLERK_PUBLISHABLE_KEY: TEST_ENV.T3CODE_CLERK_PUBLISHABLE_KEY,
-        T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: TEST_ENV.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID,
+        ZXCZ_CLERK_PUBLISHABLE_KEY: TEST_ENV.ZXCZ_CLERK_PUBLISHABLE_KEY,
+        ZXCZ_CLERK_CLI_OAUTH_CLIENT_ID: TEST_ENV.ZXCZ_CLERK_CLI_OAUTH_CLIENT_ID,
       };
       const server: DeviceFlowServer = { requests: [], tokenReplies: [] };
       const deviceError = yield* CliTokenManager.deviceAuthorizationLogin(() =>
@@ -157,7 +157,7 @@ it.effect(
         Effect.flip,
       );
       assert.equal(deviceError._tag, "HostedAppConfigurationError");
-      assert.include(deviceError.message, "T3CODE_HOSTED_APP_URL");
+      assert.include(deviceError.message, "ZXCZ_HOSTED_APP_URL");
       assert.deepEqual(server.requests, []);
       const browserError = yield* Effect.gen(function* () {
         return yield* (yield* CliTokenManager.CloudCliTokenManager).get;

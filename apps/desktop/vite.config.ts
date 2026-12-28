@@ -14,12 +14,8 @@ const domTests = ["src/preview/PickPreload.test.ts"];
 // Install only bundle externals; the server bundle already carries its dependency tree.
 const isMainProcessExternal = (id: string) =>
   id === "electron" || id.startsWith("electron/") || isDesktopRuntimeExternalDependency(id);
-const readEnv = (env: Record<string, string | undefined>, suffix: string): string | undefined => {
-  const preferred = env[`ZXCZ_${suffix}`]?.trim();
-  if (preferred) return preferred;
-  const legacy = env[`T3CODE_${suffix}`]?.trim();
-  return legacy || undefined;
-};
+const readEnv = (env: Record<string, string | undefined>, suffix: string): string | undefined =>
+  env[`ZXCZ_${suffix}`]?.trim() || undefined;
 const shouldLaunchElectronAfterPack = readEnv(process.env, "DESKTOP_DEV") === "1";
 // tsdown runs onSuccess through a shell. dash forks instead of exec'ing the last command, which
 // would leave an `sh` between `vp pack` and the supervisor and hide `vp pack` dying from it.
@@ -73,7 +69,7 @@ export default defineConfig({
       },
       dev: {
         command:
-          "node scripts/build-browser-secret.mjs && node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && cross-env ZXCZ_DESKTOP_DEV=1 T3CODE_DESKTOP_DEV=1 vp pack --watch",
+          "node scripts/build-browser-secret.mjs && node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && cross-env ZXCZ_DESKTOP_DEV=1 vp pack --watch",
         dependsOn: ["t3#build"],
         cache: false,
       },

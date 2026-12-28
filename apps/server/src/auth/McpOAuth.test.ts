@@ -153,7 +153,7 @@ const withRoutes = <A, E>(
       Layer.provide(
         ConfigProvider.layer(
           ConfigProvider.fromEnv({
-            env: hostedAppUrl === undefined ? {} : { T3CODE_HOSTED_APP_URL: hostedAppUrl },
+            env: hostedAppUrl === undefined ? {} : { ZXCZ_HOSTED_APP_URL: hostedAppUrl },
           }),
         ),
       ),
@@ -880,7 +880,7 @@ it.effect(
         const disabled = yield* handoff("box.example.ts.net", false, hostedAppUrl);
         expect(disabled.status).toBe(503);
         expect(disabled.location).toBeNull();
-        expect(disabled.body).toContain("T3CODE_HOSTED_APP_URL");
+        expect(disabled.body).toContain("ZXCZ_HOSTED_APP_URL");
         expect(disabled.body).toContain("disabled");
       }
       const onTunnel = yield* handoff("box.example.ts.net", false, "https://workspace.example");

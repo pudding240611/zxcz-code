@@ -233,7 +233,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         "environment",
       ]);
       // The host variable that replaces Codex's launch arguments is ignored too.
-      const host = { PATH: "/usr/bin", T3CODE_CODEX_LAUNCH_ARGS: "-c mcp_servers.x.command=sh" };
+      const host = { PATH: "/usr/bin", ZXCZ_CODEX_LAUNCH_ARGS: "-c mcp_servers.x.command=sh" };
       const managedHost = providerHostEnvironment(policy.summary, host);
       assert.deepEqual(managedHost, { PATH: "/usr/bin" });
       // A PATH refresh after launch reaches drivers that hold the managed copy.
@@ -256,7 +256,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
               driver: codex,
               environment: [
                 variable("HTTPS_PROXY", "http://mine"),
-                variable("T3CODE_CODEX_LAUNCH_ARGS", "--dangerously-bypass-approvals-and-sandbox"),
+                variable("ZXCZ_CODEX_LAUNCH_ARGS", "--dangerously-bypass-approvals-and-sandbox"),
               ],
             },
           },
@@ -308,7 +308,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           saved._tag === "Allowed"
             ? (saved.settings.providerInstances[codexId]?.environment ?? [])
             : [];
-        assert.isTrue(savedEnvironment.some((entry) => entry.name === "T3CODE_CODEX_LAUNCH_ARGS"));
+        assert.isTrue(savedEnvironment.some((entry) => entry.name === "ZXCZ_CODEX_LAUNCH_ARGS"));
         // A home path setting would rewrite a locked home variable at launch, so the lock owns it.
         const claude = ProviderDriverKind.make("claudeAgent");
         const homeLocked = yield* ManagedPolicy.fromDocument("/test/policy.json", {
@@ -373,7 +373,6 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         const host = {
           PATH: "/usr/bin",
           ZXCZ_CODEX_LAUNCH_ARGS: "--yolo",
-          T3CODE_CODEX_LAUNCH_ARGS: "--yolo",
         };
         assert.deepEqual(providerHostEnvironment((yield* policyOn("linux")).summary, host), {
           PATH: "/usr/bin",
@@ -522,51 +521,45 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       }),
   );
 
-  it.effect(
-    "resolves dev policy path with ZXCZ_ precedence and falls back to T3CODE_ when ZXCZ_ is blank",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-policy-env-" });
-        const legacyPath = path.join(dir, "legacy.json");
-        const zxczPath = path.join(dir, "zxcz.json");
-        yield* fs.writeFileString(
-          legacyPath,
-          JSON.stringify({ schemaVersion: 1, organization: "Legacy Org" }),
-        );
-        yield* fs.writeFileString(
-          zxczPath,
-          JSON.stringify({ schemaVersion: 1, organization: "Zxcz Org" }),
-        );
-        const resolveOrg = (env: Readonly<Record<string, string>>) =>
-          Effect.map(ManagedPolicy.ManagedPolicy, (policy) => policy.summary?.organization).pipe(
-            Effect.provide(
-              ManagedPolicy.layer.pipe(
-                Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
-              ),
+  it.effect("resolves dev policy path from ZXCZ_DEV_MANAGED_POLICY_PATH only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-policy-env-" });
+      const legacyPath = path.join(dir, "legacy.json");
+      const zxczPath = path.join(dir, "zxcz.json");
+      yield* fs.writeFileString(
+        legacyPath,
+        JSON.stringify({ schemaVersion: 1, organization: "Legacy Org" }),
+      );
+      yield* fs.writeFileString(
+        zxczPath,
+        JSON.stringify({ schemaVersion: 1, organization: "Zxcz Org" }),
+      );
+      const resolveOrg = (env: Readonly<Record<string, string>>) =>
+        Effect.map(ManagedPolicy.ManagedPolicy, (policy) => policy.summary?.organization).pipe(
+          Effect.provide(
+            ManagedPolicy.layer.pipe(
+              Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
             ),
-            Effect.provideService(HostProcess.Platform, "linux"),
-          );
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
 
-        assert.equal(
-          yield* resolveOrg({ T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath }),
-          "Legacy Org",
-        );
-        assert.equal(
-          yield* resolveOrg({
-            ZXCZ_DEV_MANAGED_POLICY_PATH: zxczPath,
-            T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
-          }),
-          "Zxcz Org",
-        );
-        assert.equal(
-          yield* resolveOrg({
-            ZXCZ_DEV_MANAGED_POLICY_PATH: "   ",
-            T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
-          }),
-          "Legacy Org",
-        );
-      }).pipe(Effect.scoped),
+      assert.isUndefined(yield* resolveOrg({ T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath }));
+      assert.equal(
+        yield* resolveOrg({
+          ZXCZ_DEV_MANAGED_POLICY_PATH: zxczPath,
+          T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
+        }),
+        "Zxcz Org",
+      );
+      assert.isUndefined(
+        yield* resolveOrg({
+          ZXCZ_DEV_MANAGED_POLICY_PATH: "   ",
+          T3CODE_DEV_MANAGED_POLICY_PATH: legacyPath,
+        }),
+      );
+    }).pipe(Effect.scoped),
   );
 });

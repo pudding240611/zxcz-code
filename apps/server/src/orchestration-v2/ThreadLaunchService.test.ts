@@ -890,7 +890,7 @@ it.effect(
     return Effect.gen(function* () {
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const threads = yield* ThreadManagement.ThreadManagementService;
-      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      vi.stubEnv("ZXCZ_DISABLE_BUILTIN_MCP", "1");
       try {
         const refusedLaunch = yield* launches
           .launch({
@@ -925,7 +925,7 @@ it.effect(
         createdBy: "system" as const,
         creationSource: "server" as const,
       };
-      vi.stubEnv("T3CODE_DISABLE_BUILTIN_MCP", "1");
+      vi.stubEnv("ZXCZ_DISABLE_BUILTIN_MCP", "1");
       try {
         const refusedSend = yield* threads.sendToThread(sendInput).pipe(Effect.flip);
         assert.include(

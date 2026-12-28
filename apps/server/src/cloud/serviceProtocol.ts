@@ -1,5 +1,4 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
-import { preferredZxczEnvValue } from "@t3tools/shared/zxczEnv";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -21,7 +20,7 @@ export const PROBATION_CAPABILITY = "probation-v1";
 export const SERVICE_HEALTH_PROBE_HEADER = "x-t3-service-health-probe";
 /** Set by the unit or launch agent to its own file name, so the launcher can
     find the definition that started it. */
-export const SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
+export const SERVICE_UNIT_ENV = "ZXCZ_BOOT_SERVICE_UNIT";
 /** Written before explicit stop to distinguish shutdown from update handoff. */
 export const SERVICE_STOP_MARKER_FILE = ".service-stopping";
 /** Marks a repointed unit whose service still runs the old version; launcher startup clears it. */
@@ -66,7 +65,7 @@ export const disabledServiceTask = (taskXml: string): string =>
 
 function serviceUnitEnvironmentValueOf(
   contents: string,
-  name: "ZXCZ_HOME" | "T3CODE_HOME" | "ZXCZ_INSTALL_BIN_DIR" | "T3CODE_INSTALL_BIN_DIR",
+  name: "ZXCZ_HOME" | "ZXCZ_INSTALL_BIN_DIR",
 ): string | undefined {
   const systemd = new RegExp(`^Environment=${name}=(.*)$`, "m").exec(contents)?.[1];
   if (systemd !== undefined) return unquoteSystemdValue(systemd.trim());
@@ -75,20 +74,15 @@ function serviceUnitEnvironmentValueOf(
 }
 
 export function serviceUnitBaseDirOf(contents: string): string | undefined {
-  const unix = preferredZxczEnvValue(
-    serviceUnitEnvironmentValueOf(contents, "ZXCZ_HOME"),
-    serviceUnitEnvironmentValueOf(contents, "T3CODE_HOME"),
-  );
-  if (unix !== undefined) return unix;
+  const unix = serviceUnitEnvironmentValueOf(contents, "ZXCZ_HOME");
+  if (unix !== undefined && unix.trim() !== "") return unix;
   const task = /<Arguments>[^<]* "--base-dir" "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
 }
 
 export function serviceUnitInstallBinDirOf(contents: string): string | undefined {
-  return preferredZxczEnvValue(
-    serviceUnitEnvironmentValueOf(contents, "ZXCZ_INSTALL_BIN_DIR"),
-    serviceUnitEnvironmentValueOf(contents, "T3CODE_INSTALL_BIN_DIR"),
-  )?.trim();
+  const value = serviceUnitEnvironmentValueOf(contents, "ZXCZ_INSTALL_BIN_DIR")?.trim();
+  return value && value.length > 0 ? value : undefined;
 }
 
 /**

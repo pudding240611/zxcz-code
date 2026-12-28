@@ -203,7 +203,10 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 it.layer(NodeServices.layer)("server self update", (it) => {
   it.effect.each([
     [{}, "https://github.com/pudding240611/zxcz-code/releases/download"],
-    [{ T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/" }, "https://mirror.example/t3"],
+    [
+      { T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/" },
+      "https://github.com/pudding240611/zxcz-code/releases/download",
+    ],
     [
       {
         ZXCZ_RELEASE_BASE_URL: "https://mirror.example/zxcz/",
@@ -216,7 +219,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         ZXCZ_RELEASE_BASE_URL: "   ",
         T3CODE_RELEASE_BASE_URL: "https://mirror.example/t3/",
       },
-      "https://mirror.example/t3",
+      "https://github.com/pudding240611/zxcz-code/releases/download",
     ],
   ] as const)("checks and installs a fork archive with release base url env %o", ([env, baseUrl]) =>
     Effect.gen(function* () {
@@ -666,7 +669,6 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   // In-place updates move the active version but leave the launch agent on the launcher's runtime.
   it.effect.each([
     { name: "", throughLink: false, plistFile: "de.zxcz.code.service.plist" },
-    { name: " (legacy plist)", throughLink: false, plistFile: "com.t3tools.t3code.service.plist" },
     {
       name: " through a symlinked zxcz Code home",
       throughLink: true,

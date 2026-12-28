@@ -9,7 +9,6 @@ import type * as Effect from "effect/Effect";
  * freeze their toolbox per turn).
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "workspace-tool-exposure";
-export const LEGACY_MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
 export type McpToolExposureMode = "deferred" | "deferred-proxy";
 
@@ -20,7 +19,7 @@ export function parseMcpToolExposureMode(
   return trimmed === "deferred" || trimmed === "deferred-proxy" ? trimmed : undefined;
 }
 
-/** True when `ZXCZ_DISABLE_BUILTIN_MCP` (or legacy `T3CODE_DISABLE_BUILTIN_MCP`) disables per-thread built-in MCP registration. */
+/** True when `ZXCZ_DISABLE_BUILTIN_MCP` disables per-thread built-in MCP registration. */
 export function isBuiltinMcpDisabledByEnv(env: EnvRecord = process.env): boolean {
   const raw = readZxczEnv(env, "DISABLE_BUILTIN_MCP")?.trim().toLowerCase();
   return raw === "1" || raw === "true";

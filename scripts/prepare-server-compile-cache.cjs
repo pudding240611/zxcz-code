@@ -7,8 +7,6 @@ const os = require("node:os");
 function readZxczEnv(suffix) {
   const primary = process.env[`ZXCZ_${suffix}`];
   if (primary !== undefined && primary.trim() !== "") return primary;
-  const legacy = process.env[`T3CODE_${suffix}`];
-  if (legacy !== undefined && legacy.trim() !== "") return legacy;
   return undefined;
 }
 
@@ -61,9 +59,8 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
       delete env[name];
     }
   }
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), "t3-release-cache-"));
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "zxcz-release-cache-"));
   env.ZXCZ_HOME = state;
-  env.T3CODE_HOME = state;
   let result;
   try {
     // Run a script file, not -e: -e defines a global __filename of "[eval]", which
