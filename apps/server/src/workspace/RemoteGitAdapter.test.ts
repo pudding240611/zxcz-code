@@ -3603,6 +3603,7 @@ effectIt.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+effectIt.effect(
   "applies per-project transient error backoff across sibling reads and clears immediately on invalidation",
   () =>
     Effect.gen(function* () {
