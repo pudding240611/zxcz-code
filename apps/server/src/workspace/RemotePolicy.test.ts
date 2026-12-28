@@ -2607,6 +2607,7 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   const prettyJson = [
     "{",
     '  "bigInt": 9007199254740993,',
+    '  "hostname": ["fixture-box-1", "fixture-box-2", "fixture-box-3"],',
     '  "stdout": "TZ=:/etc/localtime\\nTZ=\\"PST8PDT\\"\\nPASS\\nPASS",',
     '  "timezone": "PST8PDT",',
     '  "safe_tz": "UTC",',
@@ -2616,16 +2617,26 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   const redactedJsonText = redactHostFingerprintText(prettyJson, { mode: "strict" });
   expect(redactedJsonText).toContain('  "bigInt": 9007199254740993,\n');
   const parsedRedactedJson = JSON.parse(redactedJsonText) as {
+    hostname: Array<string>;
     stdout: string;
     timezone: string;
     safe_tz: string;
     version: string;
   };
+  expect(parsedRedactedJson.hostname).toEqual(["⟦redacted⟧", "⟦redacted⟧", "⟦redacted⟧"]);
   expect(parsedRedactedJson.stdout).toContain("\nPASS\nPASS");
   expect(parsedRedactedJson.stdout).not.toMatch(/localtime|PST8PDT/);
   expect(parsedRedactedJson.timezone).toBe("⟦redacted⟧");
   expect(parsedRedactedJson.safe_tz).toBe("UTC");
   expect(parsedRedactedJson.version).toBe("10.16.0.1");
+
+  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals.
+  const numericRunnerPolicy = workspacePolicy({ ...binding, runnerId: "9007199254740993" });
+  const numericJson = '{"id": 9007199254740993, "runner": "9007199254740993"}';
+  const redactedNumericJson = numericRunnerPolicy.redactMetadata(numericJson) as string;
+  expect(redactedNumericJson).toContain('"id": 9007199254740993');
+  const parsedNumeric = JSON.parse(redactedNumericJson) as { id: number; runner: string };
+  expect(parsedNumeric.runner).toBe("⟦redacted⟧");
 
   const codeSnippet = [
     'const listen = "127.0.0.1:5173";',
@@ -2662,13 +2673,16 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
 it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades structuredContent.success=false to strict end-to-end", async () => {
   const policy = workspacePolicy(binding);
   const tzSource =
-    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts';";
+    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts'; const win = \"C:\\\\Users\\\\fixture-user\\\\reports\\\\file.txt\\nnext\";";
   const masked = policy.redact(tzSource, { reversible: true, mode: "source" }) as string;
   expect(masked).not.toContain("/etc/localtime");
   expect(masked).not.toContain("10.20.30.40");
   expect(masked).not.toContain("seattle");
+  expect(masked).not.toContain("reports");
+  expect(masked).not.toContain("file.txt");
+  expect(masked).toContain("\\nnext");
   expect(masked).toMatch(
-    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__';$/,
+    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__'; const win = "__WS_[0-9a-f]{36}__\\nnext";$/,
   );
   expect(
     policy.args("edit_project_files", {

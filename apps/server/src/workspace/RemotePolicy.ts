@@ -85,7 +85,7 @@ const IANA_TIMEZONE =
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
 const ZERO_UTC_OFFSET = /^[+-]0?0(?::?00)?$/;
 const HOST_PATH_LITERAL =
-  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\[^\s:"'<>)]*)?)/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\\\\\?\\\\)?[A-Za-z]:\\\\Users\\\\[^\\\s:"'<>)]+(?:\\\\(?![nrt"\\](?:[^A-Za-z0-9_.-]|$))[^\\\s:"'<>)]+)*|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\[^\s:"'<>)]*)?)/g;
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -472,13 +472,18 @@ function applyPlainHostFingerprintRedaction(
 
 const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
-const JSON_STRING_TOKEN = /"(?:[^"\\]|\\.)*"/g;
+const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|[{}[\],:]/g;
+
+type JsonContainerFrame =
+  | { readonly kind: "object"; key: string | null }
+  | { readonly kind: "array"; readonly inheritedKey: string | null };
 
 // Redacts JSON string value tokens in place so indentation, newlines, and >53-bit integers stay byte-for-byte intact.
 function redactJsonStringTokensInPlace(
   text: string,
   mode: RemoteRedactionMode,
   replacer: (raw: string) => string,
+  transformLeaf?: (decoded: string, fieldMode: RemoteRedactionMode) => string,
 ): string | undefined {
   const trimmed = text.trim();
   if (
@@ -493,10 +498,35 @@ function redactJsonStringTokensInPlace(
   } catch {
     return undefined;
   }
-  let lastKey = "";
-  return text.replace(JSON_STRING_TOKEN, (rawToken, offset: number, source: string) => {
+  const stack: Array<JsonContainerFrame> = [];
+  return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
+    if (rawToken === "{") {
+      stack.push({ kind: "object", key: null });
+      return rawToken;
+    }
+    if (rawToken === "[") {
+      const top = stack.at(-1);
+      const inheritedKey =
+        top?.kind === "object" ? top.key : top?.kind === "array" ? top.inheritedKey : null;
+      stack.push({ kind: "array", inheritedKey });
+      return rawToken;
+    }
+    if (rawToken === "}" || rawToken === "]") {
+      stack.pop();
+      return rawToken;
+    }
+    if (rawToken === ",") {
+      const top = stack.at(-1);
+      if (top?.kind === "object") top.key = null;
+      return rawToken;
+    }
+    if (rawToken === ":") {
+      return rawToken;
+    }
+
+    const top = stack.at(-1);
     const after = source.slice(offset + rawToken.length);
-    const isObjectKey = /^\s*:/.test(after);
+    const isObjectKey = top?.kind === "object" && top.key === null && /^\s*:/.test(after);
     let decoded: string;
     try {
       decoded = JSON.parse(rawToken) as string;
@@ -504,11 +534,15 @@ function redactJsonStringTokensInPlace(
       return rawToken;
     }
     if (isObjectKey) {
-      lastKey = decoded;
+      top.key = decoded;
       return rawToken;
     }
-    const key = lastKey;
-    lastKey = "";
+    const key =
+      top?.kind === "object"
+        ? (top.key ?? "")
+        : top?.kind === "array"
+          ? (top.inheritedKey ?? "")
+          : "";
     if (METADATA_RESPONSE_KEY.test(key)) {
       const nextValue = SAFE_UTC_TZ_VALUE.test(decoded) ? decoded : IRREVERSIBLE_REDACTED;
       return JSON.stringify(nextValue);
@@ -518,7 +552,9 @@ function redactJsonStringTokensInPlace(
     }
     const fieldMode: RemoteRedactionMode =
       key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
-    const redacted = applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer);
+    const redacted = transformLeaf
+      ? transformLeaf(decoded, fieldMode)
+      : applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer);
     return redacted === decoded ? rawToken : JSON.stringify(redacted);
   });
 }
@@ -570,12 +606,19 @@ export function workspacePolicy(binding: RemoteBinding) {
   const redactText = (text: string, reversible: boolean, mode: RemoteRedactionMode) => {
     if (PLACEHOLDER_TEST.test(text)) return deny();
     const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
-    const bound = text
-      .replaceAll(binding.mcpEndpoint, replacer)
-      .replaceAll(binding.remoteProject, replacer);
-    // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
-    const fingerprinted = applyHostFingerprintRedaction(bound, mode, replacer, !reversible);
-    return fingerprinted.replace(runnerRegex, replacer);
+    const redactLeaf = (leaf: string, leafMode: RemoteRedactionMode) => {
+      const bound = leaf
+        .replaceAll(binding.mcpEndpoint, replacer)
+        .replaceAll(binding.remoteProject, replacer);
+      // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
+      const fingerprinted = applyPlainHostFingerprintRedaction(bound, leafMode, replacer);
+      return fingerprinted.replace(runnerRegex, replacer);
+    };
+    if (!reversible) {
+      const inPlaceJson = redactJsonStringTokensInPlace(text, mode, replacer, redactLeaf);
+      if (inPlaceJson !== undefined) return inPlaceJson;
+    }
+    return redactLeaf(text, mode);
   };
   const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
     mapTree(value, (key, v) => {
