@@ -111,7 +111,27 @@ vi.mock("~/state/use-atom-command", () => ({
     };
   },
 }));
-vi.mock("~/editorPreferences", () => ({ useOpenInPreferredEditor: () => async () => {} }));
+vi.mock("~/editorPreferences", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/editorPreferences")>();
+  return {
+    ...actual,
+    useOpenInPreferredEditor:
+      (
+        environmentId: EnvironmentId | null,
+        _availableEditors: readonly string[],
+        projectRoot?: string,
+        threadRef?: ScopedThreadRef | null,
+      ) =>
+      async (targetPath: string) => {
+        const preview = actual.resolveRemoteWorkspacePreviewTarget(targetPath, projectRoot);
+        if (preview && threadRef && threadRef.environmentId === environmentId) {
+          useRightPanelStore.getState().openFile(threadRef, preview.relativePath, preview.line);
+          return AsyncResult.success("in-app-preview" as const);
+        }
+        return AsyncResult.success("vscode" as const);
+      },
+  };
+});
 vi.mock("~/fileContextMenu", () => ({ useFileContextMenuHandler: () => () => {} }));
 vi.mock("~/browser/useOpenLink", () => ({ useOpenLink: () => async () => {} }));
 vi.mock("./diffs/DiffCommentAnnotation", () => ({ DiffCommentAnnotation: () => null }));
@@ -569,11 +589,13 @@ it("opens a file from a tool call's diff by the path its agent recorded", async 
   );
 });
 
-it("isolates collapse state, shows sub-repo branch, skips local editor open, and surfaces errors across remote sub-repositories", async () => {
+it("isolates collapse state, shows sub-repo branch, routes sub-repo click to preview, and surfaces errors across remote sub-repositories", async () => {
   using context = setup("origin/orphan");
-  const frontendCwd = `${cwd}/frontend`;
-  const backendCwd = `${cwd}/backend`;
-  const brokenCwd = `${cwd}/broken`;
+  const remoteCwd = "/srv/.zxcz-remote/umbrella-ui";
+  state.thread = { ...state.thread!, worktreePath: remoteCwd };
+  const frontendCwd = `${remoteCwd}/frontend`;
+  const backendCwd = `${remoteCwd}/backend`;
+  const brokenCwd = `${remoteCwd}/broken`;
   const baseStatus = AsyncResult.getOrThrow(context.registry.get(state.status));
   state.status = Atom.make(
     AsyncResult.success({
@@ -662,12 +684,13 @@ it("isolates collapse state, shows sub-repo branch, skips local editor open, and
     .element(screen.getByRole("button", { name: "Expand src/App.tsx", exact: true }))
     .toHaveAttribute("aria-expanded", "false");
 
-  // Clicking a remote sub-repo file does not open a broken local preview tab for the placeholder path.
+  // Clicking a remote sub-repo file routes to the in-app read-only preview panel without host editor calls.
   await userEvent.click(screen.getByText("src/App.tsx", { exact: true }));
   expect(
     selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, context.threadRef)
       .activeSurfaceId,
-  ).not.toBe("file:frontend/src/App.tsx");
+  ).toBe("file:frontend/src/App.tsx");
+  expect(state.atomCommandCalls).toEqual([]);
 
   // Switching to "backend" isolates collapse state (src/App.tsx starts expanded, not collapsed).
   const repoPicker = screen.getByRole("button", { name: "Repository: frontend" });

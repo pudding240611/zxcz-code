@@ -121,7 +121,11 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
 import { recordVisitForThread } from "../browserHistoryStore";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../contextMenuSource";
 import {
+  extractRemotePlaceholderRoot,
+  hasUnsafeRemoteFileUri,
+  isRemoteWorkspacePlaceholderPath,
   PreferredEditorEnvironmentRequiredError,
+  resolveRemoteWorkspacePreviewTarget,
   useOpenInPreferredEditor,
   usePreferredEditor,
 } from "../editorPreferences";
@@ -411,6 +415,7 @@ const GITHUB_ALERT_PRESENTATIONS: Record<
 
 function normalizeMarkdownLinkHrefKey(href: string): string {
   const normalizedHref = normalizeMarkdownLinkDestination(href);
+  if (hasUnsafeRemoteFileUri(normalizedHref)) return "";
   const rewrittenHref = rewriteMarkdownFileUriHref(normalizedHref) ?? normalizedHref;
   return WINDOWS_DRIVE_PATH_REGEX.test(rewrittenHref)
     ? rewrittenHref.replaceAll("\\", "/")
@@ -448,6 +453,7 @@ function markdownUrlTransform(href: string) {
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
   if (parseMarkdownSandboxFileLink(href)) return href;
+  if (hasUnsafeRemoteFileUri(href)) return "";
   return rewriteMarkdownFileUriHref(href) ?? safeUrl(href);
 }
 
@@ -652,6 +658,7 @@ function useChatMarkdownState(
   const pullRequestLinking = usePullRequestLinking(threadRef?.environmentId);
   const environmentId = threadRef?.environmentId ?? explicitEnvironmentId ?? null;
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
   const remoteOpen = useRemoteOpenResolution(environmentId);
@@ -747,11 +754,24 @@ function useChatMarkdownState(
     ).data ?? undefined;
   const [preferredEditor] = usePreferredEditor(availableEditors);
   const preferredEditorMenuLabel = openInEditorMenuLabel(preferredEditor, messages);
-  const openInPreferredEditor = useOpenInPreferredEditor(environmentId, availableEditors, cwd);
+  const remotePreviewRoot = extractRemotePlaceholderRoot(cwd) ?? cwd;
+  const openInPreferredEditor = useOpenInPreferredEditor(
+    environmentId,
+    availableEditors,
+    remotePreviewRoot,
+    threadRef,
+  );
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
   const revealFileInFileManager = (filePath: string) => {
+    if (isRemoteWorkspacePlaceholderPath(cwd) || isRemoteWorkspacePlaceholderPath(filePath)) {
+      return Promise.resolve(
+        AsyncResult.failure<void, Error>(
+          Cause.fail(new Error(gt("Cannot reveal files in a remote workspace."))),
+        ),
+      );
+    }
     if (environmentId === null) {
       return Promise.resolve(
         AsyncResult.failure<void, PreferredEditorEnvironmentRequiredError>(
@@ -955,7 +975,25 @@ function useChatMarkdownState(
       projects.find(
         (project) => project.environmentId === environmentId && project.id === shell?.projectId,
       )?.workspaceRoot;
-    const openAt = (path: string) =>
+    const openAt = (path: string) => {
+      const effectiveRoot = panelRoot ?? cwd;
+      if (
+        isRemoteWorkspacePlaceholderPath(effectiveRoot) ||
+        isRemoteWorkspacePlaceholderPath(cwd) ||
+        isRemoteWorkspacePlaceholderPath(path)
+      ) {
+        if (!readEnvironmentScope(threadRef.environmentId, AuthFilesystemReadScope)) return;
+        const candidate =
+          cwd && effectiveRoot !== undefined && cwd !== effectiveRoot
+            ? resolveWorkspaceFilePath(path, cwd)
+            : path;
+        const previewTarget = resolveRemoteWorkspacePreviewTarget(candidate, effectiveRoot);
+        if (previewTarget === null) return;
+        useRightPanelStore
+          .getState()
+          .openFile(threadRef, previewTarget.relativePath, previewTarget.line ?? fileLinkMeta.line);
+        return;
+      }
       useRightPanelStore
         .getState()
         .openFile(
@@ -965,6 +1003,7 @@ function useChatMarkdownState(
             : path,
           fileLinkMeta.line,
         );
+    };
     if (
       fileLinkMeta.workspaceLookupPath === null ||
       !cwd ||
@@ -998,8 +1037,13 @@ function useChatMarkdownState(
         cwd,
         findWorkspaceMatch: () => findWorkspaceFileMatch(fileLinkMeta),
       });
+    const isRemoteWorkspacePath =
+      isRemoteWorkspacePlaceholderPath(cwd) ||
+      isRemoteWorkspacePlaceholderPath(fileLinkMeta.filePath) ||
+      isRemoteWorkspacePlaceholderPath(fileLinkMeta.targetPath);
     const isAppBundle = isMacOS && fileLinkMeta.filePath.endsWith(".app");
     const canOpenApp =
+      !isRemoteWorkspacePath &&
       environmentId !== null &&
       isAppBundle &&
       isClientHost &&
@@ -1010,10 +1054,17 @@ function useChatMarkdownState(
       mediaMimeTypeFromExtension(
         fileLinkMeta.basename.slice(fileLinkMeta.basename.lastIndexOf(".")),
       ) !== null;
-    const panelPath =
-      (canPreviewMedia ? null : fileLinkMeta.homePanelPath) ??
-      fileLinkMeta.workspaceRelativePath ??
-      (!canPreviewMedia && isHostPath(fileLinkMeta.filePath) ? fileLinkMeta.filePath : null);
+    const remotePreviewTarget = isRemoteWorkspacePath
+      ? (resolveRemoteWorkspacePreviewTarget(fileLinkMeta.targetPath, remotePreviewRoot) ??
+        resolveRemoteWorkspacePreviewTarget(fileLinkMeta.filePath, remotePreviewRoot))
+      : null;
+    const panelPath = isRemoteWorkspacePath
+      ? canReadFiles
+        ? (remotePreviewTarget?.relativePath ?? null)
+        : null
+      : ((canPreviewMedia ? null : fileLinkMeta.homePanelPath) ??
+        fileLinkMeta.workspaceRelativePath ??
+        (!canPreviewMedia && isHostPath(fileLinkMeta.filePath) ? fileLinkMeta.filePath : null));
 
     return (
       <MarkdownFileLink
@@ -1042,18 +1093,25 @@ function useChatMarkdownState(
         theme={resolvedTheme}
         threadRef={threadRef}
         onOpen={
-          canOpenApp
-            ? async () =>
-                openInEditor({
-                  environmentId,
-                  input: { cwd: (await resolveHostPath()).absolutePath, editor: "file-manager" },
-                })
-            : canUseShellActions
+          isRemoteWorkspacePath
+            ? threadRef !== undefined && canReadFiles
               ? async () =>
                   openInPreferredEditor(
                     markdownFileEditorTarget(fileLinkMeta, await resolveHostPath()),
                   )
               : undefined
+            : canOpenApp
+              ? async () =>
+                  openInEditor({
+                    environmentId,
+                    input: { cwd: (await resolveHostPath()).absolutePath, editor: "file-manager" },
+                  })
+              : canUseShellActions
+                ? async () =>
+                    openInPreferredEditor(
+                      markdownFileEditorTarget(fileLinkMeta, await resolveHostPath()),
+                    )
+                : undefined
         }
         resolveDragPath={async () =>
           resolvePathLinkTarget((await resolveHostPath()).absolutePath, cwd ?? "")
@@ -1063,23 +1121,27 @@ function useChatMarkdownState(
         }
         onOpenInPanel={(path) => openFileInPanel(fileLinkMeta, path)}
         onOpenMedia={
-          threadRef &&
-          canPreviewMedia &&
-          !(cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote"))
+          threadRef && canPreviewMedia && !isRemoteWorkspacePath
             ? () => openMarkdownMedia(mediaPath, fileLinkMeta.filePath)
             : undefined
         }
-        openInEditorMenuLabel={canOpenApp ? gt("Open app") : preferredEditorMenuLabel}
+        openInEditorMenuLabel={
+          isRemoteWorkspacePath
+            ? gt("Open read-only preview")
+            : canOpenApp
+              ? gt("Open app")
+              : preferredEditorMenuLabel
+        }
         onReveal={
-          canUseShellActions && revealInFileManagerLabel !== undefined
+          !isRemoteWorkspacePath && canUseShellActions && revealInFileManagerLabel !== undefined
             ? async () => revealFileInFileManager((await resolveHostPath()).absolutePath)
             : undefined
         }
-        revealLabel={revealInFileManagerLabel}
+        revealLabel={isRemoteWorkspacePath ? undefined : revealInFileManagerLabel}
         onOpenInBrowser={
           threadRef &&
           canOperatePreview &&
-          !(cwd !== undefined && cwd.split(/[\\/]/).includes(".zxcz-remote")) &&
+          !isRemoteWorkspacePath &&
           isPreviewAvailableFor(threadRef.environmentId) &&
           isBrowserPreviewFile(fileLinkMeta.filePath)
             ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
@@ -1116,6 +1178,7 @@ function useChatMarkdownState(
     openIssueLink,
     openDeferredMarkdownLink,
     openExternalLinkInPreview,
+    openInPreferredEditor,
     openMarkdownMedia,
     projects,
     issueProjects,
@@ -1289,6 +1352,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       openDeferredMarkdownLink,
       linkTargetPreference,
       openExternalLinkInPreview,
+      openInPreferredEditor,
       projects,
       issueProjects,
       issueTrackers,
@@ -1379,6 +1443,25 @@ const CHAT_MARKDOWN_COMPONENTS = {
           : { environmentId, input: issueTarget.ref };
       const isSameDocumentLink = href?.startsWith("#") ?? false;
       const onClick = props.onClick;
+      const openRemoteEditorHref = (targetHref: string) => {
+        void openInPreferredEditor(targetHref).then((result) => {
+          if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+          reportMarkdownActionFailure(
+            { operation: "open-file-in-editor", target: targetHref },
+            result.cause,
+          );
+          const error = squashAtomCommandFailure(result);
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt("Unable to open file"),
+              description: error instanceof Error ? error.message : gt("An error occurred."),
+            }),
+          );
+        });
+      };
+      const isRemoteEditorLink =
+        href !== undefined && isLocalEditorFileHref(href) && isRemoteWorkspacePlaceholderPath(href);
       const canOpenInPreview =
         canOperatePreview && Boolean(threadRef && isPreviewAvailableFor(threadRef.environmentId));
       const linkChildren = <MarkdownLinkContext value>{children}</MarkdownLinkContext>;
@@ -1437,6 +1520,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
             ) {
               // Open desktop Alt-clicks before Chromium downloads them so link routers can read the held key.
               // Editor links also go over IPC: the desktop popup handler only passes web links.
+              if (isRemoteEditorLink) {
+                event.preventDefault();
+                event.stopPropagation();
+                openRemoteEditorHref(href);
+                return;
+              }
               if (isElectron && (event.altKey || isLocalEditorFileHref(href))) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1465,7 +1554,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
           }}
           onAuxClick={(event) => {
             // A middle-click raises no click event, and the desktop popup handler only passes web links.
-            if (!isElectron || event.button !== 1 || !href || !isLocalEditorFileHref(href)) return;
+            if (event.button !== 1 || !href || !isLocalEditorFileHref(href)) return;
+            if (isRemoteEditorLink) {
+              event.preventDefault();
+              event.stopPropagation();
+              openRemoteEditorHref(href);
+              return;
+            }
+            if (!isElectron) return;
             event.preventDefault();
             void readLocalApi()
               ?.shell.openExternal(href)

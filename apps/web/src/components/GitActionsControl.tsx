@@ -91,7 +91,11 @@ import { Textarea } from "~/components/ui/textarea";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
-import { useOpenInPreferredEditor } from "~/editorPreferences";
+import {
+  extractRemotePlaceholderRoot,
+  isRemoteWorkspacePlaceholderPath,
+  useOpenInPreferredEditor,
+} from "~/editorPreferences";
 import {
   useGitStackedAction,
   useSourceControlActionRunning,
@@ -1020,9 +1024,13 @@ function CheckoutGitActionsControl({
   );
   const canOperateThread = useEnvironmentScope(activeEnvironmentId, AuthOrchestrationOperateScope);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(activeEnvironmentId));
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(gitCwd);
+  const remotePreviewRoot = extractRemotePlaceholderRoot(gitCwd);
   const openInPreferredEditor = useOpenInPreferredEditor(
     activeEnvironmentId,
     serverConfig?.availableEditors ?? [],
+    remotePreviewRoot ?? gitCwd ?? undefined,
+    activeThreadRef,
   );
   const threadToastData = activeThreadRef ? { threadRef: activeThreadRef } : undefined;
   const canCreateFeatureBranch = canWriteSourceControl && (branchFollower?.canFollow() ?? true);
@@ -1129,6 +1137,7 @@ function CheckoutGitActionsControl({
   // Changed-file paths are repository-relative, so they must resolve against
   // the worktree root from the same status snapshot, not the project cwd.
   const workingTreeRoot = gitStatusForActions?.workingTree.rootPath ?? null;
+  const fileOpenRoot = workingTreeRoot ?? (isRemoteWorkspace ? gitCwd : null);
   // A stash can temporarily hide excluded paths. Only current files affect the commit.
   const selectedFiles = allFiles.filter((f) => !excludedFiles.has(f.path));
   const allSelected = selectedFiles.length === allFiles.length;
@@ -1430,7 +1439,7 @@ function CheckoutGitActionsControl({
   };
 
   const openChangedFileInEditor = (filePath: string) => {
-    if (workingTreeRoot === null) {
+    if (fileOpenRoot === null) {
       toastManager.add({
         type: "error",
         title: gt("Editor opening is unavailable."),
@@ -1438,7 +1447,7 @@ function CheckoutGitActionsControl({
       });
       return;
     }
-    const target = resolvePathLinkTarget(filePath, workingTreeRoot);
+    const target = resolvePathLinkTarget(filePath, fileOpenRoot);
     void (async () => {
       const result = await openInPreferredEditor(target);
       if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
@@ -1904,7 +1913,11 @@ function CheckoutGitActionsControl({
                                 <button
                                   type="button"
                                   className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left enabled:cursor-pointer"
-                                  disabled={!canOperateThread || workingTreeRoot === null}
+                                  disabled={
+                                    isRemoteWorkspace
+                                      ? !canReadFiles || fileOpenRoot === null
+                                      : !canOperateThread || fileOpenRoot === null
+                                  }
                                   aria-label={gt("Open {path} in editor", { path: file.path })}
                                   onClick={() => openChangedFileInEditor(file.path)}
                                 >

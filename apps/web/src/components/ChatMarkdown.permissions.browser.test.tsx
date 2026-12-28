@@ -1,4 +1,5 @@
 import {
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   EnvironmentId,
   ProjectId,
@@ -16,6 +17,7 @@ import { useRightPanelStore } from "../rightPanelStore";
 
 const state = vi.hoisted(() => ({
   allowed: true,
+  readAllowed: true,
   listeners: new Set<() => void>(),
   openEditor: vi.fn(),
   link: vi.fn(),
@@ -48,7 +50,11 @@ vi.mock(import("../state/session"), async (original) => {
   const { useSyncExternalStore } = await import("react");
   const readEnvironmentScope = (id: EnvironmentId | null, scope: AuthEnvironmentScope) =>
     id !== null &&
-    (scope !== AuthOrchestrationOperateScope || id !== threadRef.environmentId || state.allowed);
+    (scope === AuthOrchestrationOperateScope
+      ? id !== threadRef.environmentId || state.allowed
+      : scope === AuthFilesystemReadScope
+        ? id !== threadRef.environmentId || state.readAllowed
+        : true);
   return {
     ...(await original()),
     readEnvironmentScope,
@@ -131,6 +137,7 @@ const serverConfig = {
 function setup() {
   using stack = new DisposableStack();
   state.allowed = true;
+  state.readAllowed = true;
   state.listeners.clear();
   state.pullRequests = [];
   state.openEditor.mockReset().mockResolvedValue(AsyncResult.success(undefined));
@@ -154,8 +161,8 @@ function setup() {
   return stack.move();
 }
 
-async function renderMarkdown(text: string) {
-  const screen = await render(<ChatMarkdown cwd="/work" threadRef={threadRef} text={text} />);
+async function renderMarkdown(text: string, cwd = "/work") {
+  const screen = await render(<ChatMarkdown cwd={cwd} threadRef={threadRef} text={text} />);
   const anchor = () => screen.container.querySelector("a")!;
   return Object.assign(screen, {
     anchor,
@@ -339,4 +346,60 @@ it("opens an editor link over the desktop bridge on a click and on a middle-clic
     expect(state.openExternal).toHaveBeenLastCalledWith(href);
   }
   expect(state.openExternal).toHaveBeenCalledTimes(2);
+});
+
+it("hides host reveal and routes remote .zxcz-remote file links to read-only preview", async () => {
+  using _setup = setup();
+  const remoteCwd = "/srv/.zxcz-remote/umbrella-ui";
+  await using screen = await renderMarkdown("[App](frontend/src/App.tsx#L42)", remoteCwd);
+  state.choose.mockResolvedValueOnce("open");
+  await screen.openContextMenu();
+  expect(offeredActions()).toEqual(["open", "copy-relative", "copy-full"]);
+  expect(state.choose.mock.lastCall?.[0][0]).toMatchObject({
+    id: "open",
+    label: "Open read-only preview",
+  });
+  await vi.waitFor(() =>
+    expect(state.openFile).toHaveBeenCalledExactlyOnceWith(threadRef, "frontend/src/App.tsx", 42),
+  );
+  expect(state.openEditor).not.toHaveBeenCalled();
+
+  // Revoking filesystem read scope degrades the chip to a file-options button without preview.
+  await act(async () => {
+    state.readAllowed = false;
+    for (const listener of state.listeners) listener();
+  });
+  expect(screen.container.querySelector("a")).toBeNull();
+  const optionsButton = screen.container.querySelector("button")!;
+  await act(async () => {
+    optionsButton.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 10,
+        clientY: 10,
+      }),
+    );
+  });
+  expect(offeredActions()).toEqual(["copy-relative", "copy-full"]);
+  expect(state.openEditor).not.toHaveBeenCalled();
+});
+
+it("routes vscode:// editor links targeting .zxcz-remote to read-only preview instead of shell.openExternal", async () => {
+  using _setup = setup();
+  const remoteCwd = "/srv/.zxcz-remote/umbrella-ui";
+  const href = `vscode://file${remoteCwd}/frontend/src/App.tsx:21`;
+  await using screen = await renderMarkdown(`[Open remote](${href})`, remoteCwd);
+  for (const [type, button] of [
+    ["click", 0],
+    ["auxclick", 1],
+  ] as const) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button });
+    await act(async () => screen.anchor().dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(true);
+  }
+  expect(state.openExternal).not.toHaveBeenCalled();
+  expect(state.openEditor).not.toHaveBeenCalled();
+  expect(state.openFile).toHaveBeenNthCalledWith(1, threadRef, "frontend/src/App.tsx", 21);
+  expect(state.openFile).toHaveBeenNthCalledWith(2, threadRef, "frontend/src/App.tsx", 21);
 });

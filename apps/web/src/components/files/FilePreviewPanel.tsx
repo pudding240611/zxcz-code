@@ -65,6 +65,8 @@ import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPre
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { fileManagerActionForPath } from "~/components/chat/OpenInPicker.logic";
+import { useOpenFavoriteEditorShortcut } from "~/components/chat/OpenInPickerShortcut";
+import { isRemoteWorkspacePlaceholderPath } from "~/editorPreferences";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
 import { useRemoteOpenState } from "~/remoteOpen";
@@ -1315,7 +1317,7 @@ export default function FilePreviewPanel({
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
-  const isRemoteWorkspace = cwd.split(/[\\/]/).includes(".zxcz-remote");
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(cwd);
   const isVideo = relativePath !== null && isWorkspaceVideoPreviewPath(relativePath);
   const isAudio = relativePath !== null && !isVideo && isWorkspaceAudioPreviewPath(relativePath);
   const isImage = relativePath !== null && !isVideo && isWorkspaceImagePreviewPath(relativePath);
@@ -1548,6 +1550,18 @@ export default function FilePreviewPanel({
       : relativePath && attachment === undefined
         ? resolvePathLinkTarget(relativePath, cwd)
         : null;
+  useOpenFavoriteEditorShortcut({
+    enabled:
+      openInShortcutEnabled &&
+      (isRemoteWorkspace || isRemoteWorkspacePlaceholderPath(absolutePath)),
+    environmentId,
+    keybindings,
+    availableEditors,
+    openInCwd: absolutePath,
+    openInCwdIsFile: file.isFile,
+    workspaceRoot: cwd,
+    threadRef,
+  });
   const fileLineReveal = useFileLineReveal(relativePath, revealLine, revealRequestId);
   // Mounting the file read under the workspace mutation id refetches it after each mutation.
   useAtomMount(
@@ -1659,6 +1673,8 @@ export default function FilePreviewPanel({
             </div>
           </ScrollArea>
           {absolutePath &&
+          !isRemoteWorkspace &&
+          !isRemoteWorkspacePlaceholderPath(absolutePath) &&
           (environmentId === primaryEnvironmentId ||
             environmentId === hostEnvironmentId ||
             remoteOpenState.mode !== "local-exec") ? (

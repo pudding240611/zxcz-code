@@ -222,17 +222,19 @@ function filePreview(
   relativePath: string,
   workspaceMutationId: string | null = null,
   reveal: { line: number; requestId: number } | null = null,
+  cwd = "/workspace",
+  availableEditors: ReadonlyArray<import("@t3tools/contracts").EditorId> = [],
 ) {
   return (
     <FilePreviewPanel
       environmentId={environmentId}
-      cwd="/workspace"
+      cwd={cwd}
       projectName="Project"
       relativePath={relativePath}
       threadRef={threadRef}
       composerDraftTarget={threadRef}
       keybindings={[]}
-      availableEditors={[]}
+      availableEditors={availableEditors}
       openInShortcutEnabled={false}
       revealLine={reveal?.line ?? null}
       revealRequestId={reveal?.requestId ?? 0}
@@ -1058,5 +1060,23 @@ describe("rendered Markdown footnotes across chunks", () => {
     });
     expect(state.assetResources).toEqual([]);
     expect(state.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("omits OpenInPicker when previewing a remote .zxcz-remote workspace file", async () => {
+    using _settings = setup();
+    state.file = {
+      relativePath: "frontend/src/App.tsx",
+      contents: "export const App = () => null;\n",
+      byteLength: 31,
+      truncated: false,
+      readOnly: true,
+    };
+    await using screen = await render(
+      filePreview("frontend/src/App.tsx", null, null, "/srv/.zxcz-remote/umbrella-ui", ["vscode"]),
+    );
+    expect(
+      screen.container.querySelector('[aria-label="Open file in preferred editor"]'),
+    ).toBeNull();
+    expect(screen.container.querySelector('[aria-label="Choose editor"]')).toBeNull();
   });
 });

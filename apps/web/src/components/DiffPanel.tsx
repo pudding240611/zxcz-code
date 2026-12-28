@@ -379,6 +379,8 @@ export default function DiffPanel({
   const openInPreferredEditor = useOpenInPreferredEditor(
     activeThread?.environmentId ?? null,
     serverConfig?.availableEditors ?? [],
+    activeCwd,
+    panelThreadRef,
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
   const gitStatusQuery = useEnvironmentQuery(
@@ -1031,8 +1033,6 @@ export default function DiffPanel({
     };
   };
   const openDiffFile = (filePath: string) => {
-    // Remote sub-repository paths live on the remote runner; never launch a local editor on the placeholder dir.
-    if (isGitSelection && isRemoteSubRepo) return;
     const repositoryFile = repositoryFileTarget(filePath);
     openDiffFilePrimaryAction({
       // The file viewer reads below the thread's folder; a repository outside it opens in the editor.
@@ -1911,7 +1911,6 @@ export default function DiffPanel({
                     else if (action?.type === "toggle") toggleDiffFileCollapsed(action.fileKey);
                   }}
                   onContextMenuCapture={(event) => {
-                    if (isGitSelection && isRemoteSubRepo) return;
                     const composedPath = event.nativeEvent.composedPath?.() ?? [];
                     const title = composedPath.find(
                       (node): node is HTMLElement =>
@@ -1928,11 +1927,15 @@ export default function DiffPanel({
                             filePath,
                             workspaceRoot: activeCwd,
                             repositoryRoot: repositoryFile ? undefined : diffPathRepositoryRoot,
+                            threadRef: panelThreadRef,
+                            previewWorkspaceRoot: activeCwd,
                           }
                         : {
                             environmentId: activeThread?.environmentId ?? null,
                             filePath: repositoryFile.path,
                             workspaceRoot: repositoryFile.cwd,
+                            threadRef: panelThreadRef,
+                            previewWorkspaceRoot: activeCwd,
                           },
                       event,
                     );

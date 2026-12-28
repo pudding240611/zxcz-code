@@ -12,7 +12,7 @@ import { BackgroundThreadContext } from "./backgroundThread";
 import { shortcutLabelForCommand } from "../../keybindings";
 import type { FileManagerAction } from "./OpenInPicker.logic";
 import { OPEN_FAVORITE_EDITOR_ATTRIBUTE } from "./OpenInPickerShortcut";
-import { usePreferredEditor } from "../../editorPreferences";
+import { isRemoteWorkspacePlaceholderPath, usePreferredEditor } from "../../editorPreferences";
 import { editorLabelForPlatform } from "../../editorLabels";
 import type { MessageResolver } from "../../i18n/messages";
 import {
@@ -102,9 +102,12 @@ export const OpenInPicker = memo(function OpenInPicker({
   const panelAnchorRef = useRef<HTMLDivElement | null>(null);
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
   const remote = useRemoteOpenState(environmentId);
+  const isRemotePlaceholder = isRemoteWorkspacePlaceholderPath(openInCwd);
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
-  const isHostEditorDenied = remote.mode === "local-exec" && !canOperateHost;
-  const canOpenEditor = remote.mode !== "remote-unavailable" && !isHostEditorDenied;
+  const isHostEditorDenied =
+    !isRemotePlaceholder && remote.mode === "local-exec" && !canOperateHost;
+  const canOpenEditor =
+    !isRemotePlaceholder && remote.mode !== "remote-unavailable" && !isHostEditorDenied;
   const [menuOpen, setMenuOpen] = useComposerMenuState(isHostEditorDenied);
   const remoteCapableEditors = useRemoteCapableEditors();
   const [remoteHintSeen, markRemoteHintSeen] = useRemoteOpenHint();
@@ -116,7 +119,7 @@ export const OpenInPicker = memo(function OpenInPicker({
     editor === "file-manager" && fileManagerAction === "unavailable";
 
   const openInEditor = async (editorId: EditorId | null): Promise<boolean> => {
-    if (!openInCwd) return false;
+    if (!openInCwd || isRemotePlaceholder) return false;
     const editor = editorId ?? preferredEditor;
     if (!editor || isEditorUnavailable(editor)) return false;
     if (remote.mode === "remote-unavailable") return false;
@@ -163,8 +166,9 @@ export const OpenInPicker = memo(function OpenInPicker({
       : gt("Open in editor")
     : gt("Open", { $context: "verb, opens the project in the preferred editor" });
 
-  const unavailableReason =
-    remote.mode === "remote-unavailable"
+  const unavailableReason = isRemotePlaceholder
+    ? gt("External editors are unavailable for remote workspaces")
+    : remote.mode === "remote-unavailable"
       ? environmentLabel !== null
         ? gt("No SSH route to {environment}", { environment: environmentLabel })
         : gt("No SSH route to this machine")
