@@ -27,7 +27,12 @@ vi.mock("expo-secure-store", () => ({
   setItemAsync: vi.fn(),
 }));
 
-import { CONNECTION_CATALOG_KEY, LEGACY_CONNECTION_CATALOG_KEY, make } from "./catalog-store";
+import {
+  CONNECTION_CATALOG_KEY,
+  LEGACY_CONNECTION_CATALOG_KEY,
+  LEGACY_CONNECTIONS_KEY,
+  make,
+} from "./catalog-store";
 import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 
 const encodeCatalogDocument = Schema.encodeEffect(Schema.fromJsonString(ConnectionCatalogDocument));
@@ -212,5 +217,52 @@ describe("mobile connection catalog storage", () => {
       expect(values.get(LEGACY_CONNECTION_CATALOG_KEY)).toBe(legacyDoc);
       expect(deleted).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "migrates legacy v0 t3code.connections (bearer + relay) and preserves undecodable v1 key",
+    () =>
+      Effect.gen(function* () {
+        const bearerEnv = EnvironmentId.make("env-v0-bearer");
+        const relayEnv = EnvironmentId.make("env-v0-relay");
+        const legacyV0 = JSON.stringify({
+          connections: [
+            {
+              environmentId: bearerEnv,
+              environmentLabel: "Direct VPS",
+              pairingUrl: "https://code.zxcz.de/",
+              displayUrl: "code.zxcz.de",
+              httpBaseUrl: "https://code.zxcz.de/",
+              wsBaseUrl: "wss://code.zxcz.de/",
+              bearerToken: "v0-secret-token",
+            },
+            {
+              environmentId: relayEnv,
+              environmentLabel: "Relay Host",
+              pairingUrl: "https://relay.example.com/",
+              displayUrl: "relay.example.com",
+              httpBaseUrl: "https://relay.example.com/",
+              wsBaseUrl: "wss://relay.example.com/",
+              bearerToken: null,
+              relayManaged: true,
+            },
+          ],
+        });
+        const memory = makeStorage({
+          [LEGACY_CONNECTION_CATALOG_KEY]: "{corrupt-v1",
+          [LEGACY_CONNECTIONS_KEY]: legacyV0,
+        });
+        const catalog = yield* make().pipe(
+          Effect.provideService(MobileSecureStorage.MobileSecureStorage, memory.storage),
+        );
+
+        const loaded = yield* catalog.read;
+        expect(loaded.targets.map((target) => target.environmentId)).toEqual([bearerEnv, relayEnv]);
+        expect(memory.values.get(CONNECTION_CATALOG_KEY)).toBeDefined();
+        expect(memory.values.get(LEGACY_CONNECTIONS_KEY)).toBeUndefined();
+        // Undecodable legacy v1 key must be preserved rather than deleted.
+        expect(memory.values.get(LEGACY_CONNECTION_CATALOG_KEY)).toBe("{corrupt-v1");
+        expect(memory.deleted).toEqual([LEGACY_CONNECTIONS_KEY]);
+      }),
   );
 });

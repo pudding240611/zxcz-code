@@ -102,6 +102,19 @@ export class MobileStorage extends Context.Service<
 export const make = Effect.fn("MobileStorage.make")(function* () {
   const secureStorage = yield* MobileSecureStorage.MobileSecureStorage;
   const deviceIdLock = yield* Semaphore.make(1);
+  const registrationLock = yield* Semaphore.make(1);
+  const shortcutsLock = yield* Semaphore.make(1);
+
+  const removeLegacyBestEffort = (legacyKey: string) =>
+    secureStorage
+      .removeItem(legacyKey)
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not remove migrated legacy mobile storage key.").pipe(
+            Effect.annotateLogs({ legacyKey, error }),
+          ),
+        ),
+      );
 
   const parseJson = <A>(key: string, raw: string): A | null => {
     if (!raw.trim()) return null;
@@ -116,24 +129,18 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     }
   };
 
+  // A non-null empty string in the new key acts as an explicit tombstone (e.g. cleared registration)
+  // and must never resurrect a stale legacy value.
   const readWithLegacyMigration = Effect.fn("MobileStorage.readWithLegacyMigration")(function* (
     key: string,
     legacyKey: string,
   ) {
     const existing = yield* secureStorage.getItem(key);
-    if (existing?.trim()) return existing;
+    if (existing !== null) return existing.trim() ? existing : null;
     const legacy = yield* secureStorage.getItem(legacyKey);
     if (!legacy?.trim()) return null;
     yield* secureStorage.setItem(key, legacy);
-    yield* secureStorage
-      .removeItem(legacyKey)
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Could not remove migrated legacy mobile storage key.").pipe(
-            Effect.annotateLogs({ legacyKey, error }),
-          ),
-        ),
-      );
+    yield* removeLegacyBestEffort(legacyKey);
     return legacy;
   });
 
@@ -148,11 +155,18 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     return parseJson<A>(key, raw);
   });
 
-  const writeJson = Effect.fn("MobileStorage.writeJson")(function* (key: string, value: unknown) {
+  const writeJson = Effect.fn("MobileStorage.writeJson")(function* (
+    key: string,
+    value: unknown,
+    legacyKey?: string,
+  ) {
     const encoded = yield* encodeJson(value).pipe(
       Effect.mapError((cause) => new MobileStorageEncodeError({ key, cause })),
     );
     yield* secureStorage.setItem(key, encoded);
+    if (legacyKey) {
+      yield* removeLegacyBestEffort(legacyKey);
+    }
   });
 
   const loadOrCreateAgentAwarenessDeviceId = Effect.gen(function* () {
@@ -175,7 +189,7 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
   const loadAgentAwarenessDeviceId = readWithLegacyMigration(
     AGENT_AWARENESS_DEVICE_ID_KEY,
     LEGACY_AGENT_AWARENESS_DEVICE_ID_KEY,
-  );
+  ).pipe(deviceIdLock.withPermits(1), Effect.withSpan("MobileStorage.loadAgentAwarenessDeviceId"));
 
   const loadAgentAwarenessRegistrationRecord = readJson<AgentAwarenessRegistrationRecord>(
     AGENT_AWARENESS_REGISTRATION_KEY,
@@ -198,6 +212,8 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
           : {}),
       };
     }),
+    registrationLock.withPermits(1),
+    Effect.withSpan("MobileStorage.loadAgentAwarenessRegistrationRecord"),
   );
 
   const loadRecentThreadShortcuts = readJson<{
@@ -216,6 +232,8 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
         ),
       ),
     ),
+    shortcutsLock.withPermits(1),
+    Effect.withSpan("MobileStorage.loadRecentThreadShortcuts"),
   );
 
   return MobileStorage.of({
@@ -224,25 +242,25 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     loadAgentAwarenessRegistrationRecord,
     saveAgentAwarenessRegistrationRecord: Effect.fn(
       "MobileStorage.saveAgentAwarenessRegistrationRecord",
-    )((record) => writeJson(AGENT_AWARENESS_REGISTRATION_KEY, record)),
+    )((record) =>
+      writeJson(
+        AGENT_AWARENESS_REGISTRATION_KEY,
+        record,
+        LEGACY_AGENT_AWARENESS_REGISTRATION_KEY,
+      ).pipe(registrationLock.withPermits(1)),
+    ),
     clearAgentAwarenessRegistrationRecord: secureStorage
       .setItem(AGENT_AWARENESS_REGISTRATION_KEY, "")
       .pipe(
-        Effect.andThen(
-          secureStorage
-            .removeItem(LEGACY_AGENT_AWARENESS_REGISTRATION_KEY)
-            .pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("Could not remove legacy agent awareness registration.").pipe(
-                  Effect.annotateLogs({ error }),
-                ),
-              ),
-            ),
-        ),
+        Effect.andThen(removeLegacyBestEffort(LEGACY_AGENT_AWARENESS_REGISTRATION_KEY)),
+        registrationLock.withPermits(1),
+        Effect.withSpan("MobileStorage.clearAgentAwarenessRegistrationRecord"),
       ),
     loadRecentThreadShortcuts,
     saveRecentThreadShortcuts: Effect.fn("MobileStorage.saveRecentThreadShortcuts")((threads) =>
-      writeJson(RECENT_THREAD_SHORTCUTS_KEY, { threads }),
+      writeJson(RECENT_THREAD_SHORTCUTS_KEY, { threads }, LEGACY_RECENT_THREAD_SHORTCUTS_KEY).pipe(
+        shortcutsLock.withPermits(1),
+      ),
     ),
   });
 });

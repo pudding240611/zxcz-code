@@ -136,4 +136,40 @@ describe("mobile device identity", () => {
       expect(deleteItemAsync).not.toHaveBeenCalled();
     }),
   );
+
+  it.effect(
+    "serializes concurrent loadOrCreate and load so legacy device id is never overwritten",
+    () =>
+      Effect.gen(function* () {
+        values.set("t3code.agent-awareness.device-id", "legacy-device-id");
+        const storage = yield* makeStorage;
+
+        const [createdOrLoaded, readOnly] = yield* Effect.all(
+          [storage.loadOrCreateAgentAwarenessDeviceId, storage.loadAgentAwarenessDeviceId],
+          { concurrency: "unbounded" },
+        );
+
+        expect(createdOrLoaded).toBe("legacy-device-id");
+        expect(readOnly).toBe("legacy-device-id");
+        expect(values.get("zxcz.agent-awareness.device-id")).toBe("legacy-device-id");
+        expect(values.has("t3code.agent-awareness.device-id")).toBe(false);
+        expect(uuidv4).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect(
+    "does not resurrect a cleared registration from legacy storage even if legacy deletion fails",
+    () =>
+      Effect.gen(function* () {
+        values.set(
+          "t3code.agent-awareness.registration",
+          JSON.stringify({ identity: "old-id", signature: "old-sig" }),
+        );
+        deleteItemAsync.mockRejectedValueOnce(new Error("delete failed"));
+        const storage = yield* makeStorage;
+
+        yield* storage.clearAgentAwarenessRegistrationRecord;
+        expect(yield* storage.loadAgentAwarenessRegistrationRecord).toBeNull();
+      }),
+  );
 });

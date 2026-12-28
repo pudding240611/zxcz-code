@@ -120,64 +120,113 @@ export class MobileDatabase extends Context.Service<
   }
 >()("@t3tools/mobile/persistence/mobile-database/MobileDatabase") {}
 
-async function legacyDatabaseExists(SQLite: typeof import("expo-sqlite")): Promise<boolean> {
+function normalizeDirectoryUri(directory: string): string {
+  if (directory.startsWith("file://")) return directory;
+  return `file://${directory.startsWith("/") ? "" : "/"}${encodeURI(directory)}`;
+}
+
+async function probeLegacyDatabase(
+  SQLite: typeof import("expo-sqlite"),
+): Promise<"exists" | "missing" | "error"> {
+  let directory: string | undefined;
   try {
-    const directory = SQLite.defaultDatabaseDirectory;
-    if (!directory) return false;
-    const { File } = await import("expo-file-system");
-    return new File(directory, LEGACY_DATABASE_NAME).exists;
+    directory = SQLite.defaultDatabaseDirectory;
   } catch {
-    return false;
+    return "missing";
   }
+  if (!directory) return "missing";
+  try {
+    const { File } = await import("expo-file-system");
+    return new File(normalizeDirectoryUri(directory), LEGACY_DATABASE_NAME).exists
+      ? "exists"
+      : "missing";
+  } catch {
+    return "error";
+  }
+}
+
+interface LegacyClientCacheRow {
+  readonly environment_id: string;
+  readonly kind: string;
+  readonly cache_key: string;
+  readonly schema_version: number;
+  readonly payload: string;
+  readonly updated_at: number;
 }
 
 async function migrateLegacyDatabase(
   SQLite: typeof import("expo-sqlite"),
   database: SQLiteDatabase,
 ): Promise<void> {
-  if (!(await legacyDatabaseExists(SQLite))) return;
+  if ((await probeLegacyDatabase(SQLite)) !== "exists") return;
   let legacyDb: SQLiteDatabase | null = null;
   let migratedPreferences: StoredPreferencesJson | null = null;
+  let migratedCacheRows: ReadonlyArray<LegacyClientCacheRow> = [];
+  let closedLegacy = false;
   try {
     legacyDb = await SQLite.openDatabaseAsync(LEGACY_DATABASE_NAME);
-    const hasPreferencesTable = await legacyDb.getFirstAsync<{ readonly name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'client_preferences'",
+    const tables = await legacyDb.getAllAsync<{ readonly name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('client_preferences', 'client_cache')",
     );
-    if (hasPreferencesTable) {
+    const tableNames = new Set(tables.map((table) => table.name));
+    if (tableNames.has("client_preferences")) {
       migratedPreferences = await legacyDb.getFirstAsync<StoredPreferencesJson>(
         `SELECT payload, updated_at AS updatedAt
          FROM client_preferences
          WHERE singleton = 1`,
       );
     }
+    if (tableNames.has("client_cache")) {
+      migratedCacheRows = await legacyDb.getAllAsync<LegacyClientCacheRow>(
+        `SELECT environment_id, kind, cache_key, schema_version, payload, updated_at
+         FROM client_cache`,
+      );
+    }
+    await legacyDb.closeAsync();
+    closedLegacy = true;
   } catch {
+    if (legacyDb && !closedLegacy) {
+      await legacyDb.closeAsync().catch(() => {});
+    }
     return;
-  } finally {
-    await legacyDb?.closeAsync().catch(() => {});
   }
 
-  if (migratedPreferences !== null) {
-    const existing = await database.getFirstAsync<StoredPreferencesJson>(
-      `SELECT payload, updated_at AS updatedAt
-       FROM client_preferences
-       WHERE singleton = 1`,
-    );
-    if (!existing || migratedPreferences.updatedAt > existing.updatedAt) {
-      await database.withExclusiveTransactionAsync(async (transaction) => {
+  if (migratedPreferences !== null || migratedCacheRows.length > 0) {
+    await database.withExclusiveTransactionAsync(async (transaction) => {
+      if (migratedPreferences !== null) {
         await transaction.runAsync(
           `INSERT INTO client_preferences (singleton, payload, updated_at)
            VALUES (1, ?, ?)
            ON CONFLICT (singleton) DO UPDATE SET
              payload = excluded.payload,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at
+           WHERE excluded.updated_at > client_preferences.updated_at`,
           migratedPreferences.payload,
           migratedPreferences.updatedAt,
         );
-      });
-    }
+      }
+      for (const row of migratedCacheRows) {
+        await transaction.runAsync(
+          `INSERT INTO client_cache
+            (environment_id, kind, cache_key, schema_version, payload, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (environment_id, kind, cache_key) DO UPDATE SET
+             schema_version = excluded.schema_version,
+             payload = excluded.payload,
+             updated_at = excluded.updated_at
+           WHERE excluded.updated_at > client_cache.updated_at`,
+          row.environment_id,
+          row.kind,
+          row.cache_key,
+          row.schema_version,
+          row.payload,
+          row.updated_at,
+        );
+      }
+    });
   }
 
-  if (typeof SQLite.deleteDatabaseAsync === "function") {
+  if (closedLegacy && typeof SQLite.deleteDatabaseAsync === "function") {
     await SQLite.deleteDatabaseAsync(LEGACY_DATABASE_NAME).catch(() => {});
   }
 }

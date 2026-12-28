@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   deleteDatabaseAsync: vi.fn(async () => {}),
   defaultDatabaseDirectory: undefined as string | undefined,
   legacyFileExists: false,
+  lastFileDirectory: undefined as string | undefined,
 }));
 
 vi.mock("expo-sqlite", () => ({
@@ -20,6 +21,9 @@ vi.mock("expo-sqlite", () => ({
 
 vi.mock("expo-file-system", () => ({
   File: class MockFile {
+    constructor(directory: string) {
+      mocks.lastFileDirectory = directory;
+    }
     get exists() {
       return mocks.legacyFileExists;
     }
@@ -85,7 +89,7 @@ describe("offline pull request cache", () => {
   );
 
   it.effect(
-    "migrates preferences from legacy t3code-client.db into zxcz-client.db and deletes legacy db",
+    "migrates both client_preferences and client_cache from legacy t3code-client.db with Android POSIX path normalization",
     () =>
       Effect.gen(function* () {
         const nextDb = yield* Effect.promise(createSqliteWrapper);
@@ -96,26 +100,75 @@ describe("offline pull request cache", () => {
             payload TEXT NOT NULL,
             updated_at INTEGER NOT NULL
           );
+          CREATE TABLE client_cache (
+            environment_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cache_key TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (environment_id, kind, cache_key)
+          ) WITHOUT ROWID;
         `);
         legacyDb.sqlite
           .prepare(
             "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
           )
           .run(JSON.stringify({ baseFontSize: 19 }), 42);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_cache (environment_id, kind, cache_key, schema_version, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(environmentId, "shell", "k1", 1, '{"ok":true}', 100);
 
-        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.defaultDatabaseDirectory = "/data/user/0/de.zxcz.code/files/SQLite";
         mocks.legacyFileExists = true;
+        mocks.lastFileDirectory = undefined;
         mocks.deleteDatabaseAsync.mockClear();
         mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
           name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
         );
 
         const database = yield* MobileDatabase.make;
+        expect(mocks.lastFileDirectory).toBe("file:///data/user/0/de.zxcz.code/files/SQLite");
         expect(yield* database.loadPreferencesJson).toEqual(
           Option.some({ payload: JSON.stringify({ baseFontSize: 19 }), updatedAt: 42 }),
         );
+        expect(yield* database.loadCache(environmentId, "shell", "k1")).toEqual(
+          Option.some('{"ok":true}'),
+        );
         expect(mocks.deleteDatabaseAsync).toHaveBeenCalledWith(MobileDatabase.LEGACY_DATABASE_NAME);
       }),
+  );
+
+  it.effect("does not delete legacy t3code-client.db if closing the legacy handle fails", () =>
+    Effect.gen(function* () {
+      const nextDb = yield* Effect.promise(createSqliteWrapper);
+      const legacyDb = yield* Effect.promise(createSqliteWrapper);
+      legacyDb.sqlite.exec(`
+        CREATE TABLE client_preferences (
+          singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+          payload TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacyDb.sqlite
+        .prepare("INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)")
+        .run(JSON.stringify({ baseFontSize: 19 }), 42);
+      legacyDb.database.closeAsync = async () => {
+        throw new Error("busy");
+      };
+
+      mocks.defaultDatabaseDirectory = "/mock/sqlite";
+      mocks.legacyFileExists = true;
+      mocks.deleteDatabaseAsync.mockClear();
+      mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+        name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+      );
+
+      yield* MobileDatabase.make;
+      expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+    }),
   );
 
   it.effect("does not delete legacy t3code-client.db if writing to zxcz-client.db fails", () =>

@@ -39,6 +39,10 @@ vi.mock("expo-secure-store", () => ({
     secureStore.set(key, value);
     return Promise.resolve();
   },
+  deleteItemAsync: (key: string) => {
+    secureStore.delete(key);
+    return Promise.resolve();
+  },
 }));
 
 vi.mock("expo", async () => {
@@ -65,6 +69,25 @@ describe("mobile DPoP", () => {
 
       expect(second.privateJwk).toEqual(first.privateJwk);
     }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect(
+    "migrates legacy t3code.cloud.dpop-proof-key in place without changing the public key",
+    () =>
+      Effect.gen(function* () {
+        secureStore.clear();
+        const generated = yield* loadOrCreateDpopProofKeyPair();
+        const raw = secureStore.get("zxcz.cloud.dpop-proof-key")!;
+        secureStore.clear();
+        secureStore.set("t3code.cloud.dpop-proof-key", raw);
+
+        const migrated = yield* loadOrCreateDpopProofKeyPair();
+
+        expect(migrated.publicJwk).toEqual(generated.publicJwk);
+        expect(migrated.privateJwk).toEqual(generated.privateJwk);
+        expect(secureStore.get("zxcz.cloud.dpop-proof-key")).toBe(raw);
+        expect(secureStore.has("t3code.cloud.dpop-proof-key")).toBe(false);
+      }).pipe(Effect.provide(Dpop.layer)),
   );
 
   it.effect("rejects malformed persisted proof keys", () =>

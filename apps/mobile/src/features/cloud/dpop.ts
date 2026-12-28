@@ -76,6 +76,7 @@ export interface DpopProofKeyPair {
 }
 
 const DPOP_PROOF_KEY_STORAGE_KEY = "zxcz.cloud.dpop-proof-key";
+const LEGACY_DPOP_PROOF_KEY_STORAGE_KEY = "t3code.cloud.dpop-proof-key";
 
 interface NativeDpopKeys {
   /** A 32-byte private scalar followed by its 65-byte uncompressed public point. */
@@ -145,12 +146,8 @@ export const generateDpopProofKeyPair = Effect.fn("dpop.generateDpopProofKeyPair
 
 export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProofKeyPair")(
   function* (): Effect.fn.Return<DpopProofKeyPair, CloudDpopError> {
-    const stored = yield* Effect.tryPromise({
-      try: () => SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
-      catch: cloudDpopError(m(msg("Could not read the DPoP proof key."))),
-    });
-    if (stored) {
-      const storedPrivateJwk = yield* decodeDpopPrivateJwkJson(stored).pipe(
+    const decodeAndVerify = Effect.fn("dpop.decodeAndVerify")(function* (raw: string) {
+      const storedPrivateJwk = yield* decodeDpopPrivateJwkJson(raw).pipe(
         Effect.mapError(cloudDpopError(m(msg("Stored DPoP proof key is invalid.")))),
       );
       const { d, ...publicJwk } = storedPrivateJwk;
@@ -163,9 +160,36 @@ export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProo
         catch: cloudDpopError(m(msg("Stored DPoP proof key is invalid."))),
       });
       if (!matches) {
-        return yield* new CloudDpopError({ message: m(msg("Stored DPoP proof key is invalid.")) });
+        return yield* new CloudDpopError({
+          message: m(msg("Stored DPoP proof key is invalid.")),
+        });
       }
-      return { privateJwk: storedPrivateJwk, publicJwk };
+      return { privateJwk: storedPrivateJwk, publicJwk } satisfies DpopProofKeyPair;
+    });
+
+    const stored = yield* Effect.tryPromise({
+      try: () => SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
+      catch: cloudDpopError(m(msg("Could not read the DPoP proof key."))),
+    });
+    if (stored) {
+      return yield* decodeAndVerify(stored);
+    }
+
+    const legacyStored = yield* Effect.tryPromise({
+      try: () => SecureStore.getItemAsync(LEGACY_DPOP_PROOF_KEY_STORAGE_KEY),
+      catch: cloudDpopError(m(msg("Could not read the DPoP proof key."))),
+    });
+    if (legacyStored) {
+      const verified = yield* decodeAndVerify(legacyStored);
+      yield* Effect.tryPromise({
+        try: () => SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, legacyStored),
+        catch: cloudDpopError(m(msg("Could not store the DPoP proof key."))),
+      });
+      yield* Effect.tryPromise({
+        try: () => SecureStore.deleteItemAsync(LEGACY_DPOP_PROOF_KEY_STORAGE_KEY),
+        catch: cloudDpopError(m(msg("Could not remove the legacy DPoP proof key."))),
+      }).pipe(Effect.ignore);
+      return verified;
     }
     const generated = yield* generateDpopProofKeyPair();
     const encodedPrivateJwk = yield* encodeDpopPrivateJwkJson(generated.privateJwk).pipe(
