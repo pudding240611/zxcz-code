@@ -2079,82 +2079,150 @@ const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
 const RUST_LIFETIME_LOOKAHEAD = /^'[A-Za-z_]\w*(?:[\s>,:);]|$)/;
 
-function findLineEnd(text: string, from: number): number {
-  let k = from;
-  while (k < text.length && text[k] !== "\r" && text[k] !== "\n") {
-    k += 1;
-  }
-  return k;
+type ParenKind = "control" | "catch" | "fn_decl" | "fn_expr" | "expr";
+type FnHeaderState =
+  | "none"
+  | "decl_wait_name"
+  | "decl_has_name"
+  | "expr"
+  | "class_decl_wait_name"
+  | "class_decl"
+  | "class_expr"
+  | "arrow";
+
+interface LexStreamState {
+  inBlockComment: boolean;
+  regexAllowed: boolean;
+  stmtStart: boolean;
+  pendingAsyncStmtStart: boolean;
+  fnHeaderState: FnHeaderState;
+  nextBraceOverride: "block" | "expr" | null;
+  nextBraceOverrideDepth: number;
+  inTsReturnType: boolean;
+  prevSigChar: string | null;
+  prevWord: string;
+  prevPrevWord: string;
+  parenStack: ParenKind[];
+  braceStack: boolean[];
 }
 
-function collectQuotedStringSpansLinear(text: string): Array<readonly [number, number]> {
-  const spans: Array<readonly [number, number]> = [];
-  let i = 0;
-  let lineStart = 0;
-  let regexAllowed = true;
-  let prevSigChar: string | null = null;
-  let prevWord = "";
-  let prevPrevWord = "";
-  const parenStack: boolean[] = [];
-  const braceStack: boolean[] = [];
+function createLexStreamState(): LexStreamState {
+  return {
+    inBlockComment: false,
+    regexAllowed: true,
+    stmtStart: true,
+    pendingAsyncStmtStart: false,
+    fnHeaderState: "none",
+    nextBraceOverride: null,
+    nextBraceOverrideDepth: 0,
+    inTsReturnType: false,
+    prevSigChar: null,
+    prevWord: "",
+    prevPrevWord: "",
+    parenStack: [],
+    braceStack: [],
+  };
+}
+
+function resetLexStreamState(state: LexStreamState): void {
+  state.inBlockComment = false;
+  state.regexAllowed = true;
+  state.stmtStart = true;
+  state.pendingAsyncStmtStart = false;
+  state.fnHeaderState = "none";
+  state.nextBraceOverride = null;
+  state.nextBraceOverrideDepth = 0;
+  state.inTsReturnType = false;
+  state.prevSigChar = null;
+  state.prevWord = "";
+  state.prevPrevWord = "";
+  state.parenStack.length = 0;
+  state.braceStack.length = 0;
+}
+
+function scanLexLineSegment(
+  text: string,
+  segStart: number,
+  lineEnd: number,
+  state: LexStreamState,
+  outSpans: Array<readonly [number, number]> | null,
+): void {
+  let i = segStart;
   let noBacktickCloseUntil = -1;
   let noRegexRetryUntil = -1;
 
-  while (i < text.length) {
+  if (state.inBlockComment) {
+    let k = i;
+    let closeIdx = -1;
+    while (k < lineEnd) {
+      if (text[k] === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
+        closeIdx = k;
+        break;
+      }
+      k += 1;
+    }
+    if (closeIdx !== -1) {
+      if (outSpans) outSpans.push([i, closeIdx + 2]);
+      state.inBlockComment = false;
+      i = closeIdx + 2;
+    } else {
+      if (outSpans && lineEnd > i) outSpans.push([i, lineEnd]);
+      return;
+    }
+  }
+
+  const clearPendingNonTsBrace = () => {
+    if (!state.inTsReturnType) {
+      state.nextBraceOverride = null;
+    }
+  };
+
+  while (i < lineEnd) {
     const ch = text[i]!;
-    if (ch === "\r" || ch === "\n") {
-      i += 1;
-      lineStart = i;
-      regexAllowed = true;
-      prevSigChar = null;
-      prevWord = "";
-      prevPrevWord = "";
-      parenStack.length = 0;
-      braceStack.length = 0;
-      continue;
-    }
-    if (i === lineStart && (ch === "+" || ch === "-")) {
-      i += 1;
-      continue;
-    }
     if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
       i += 1;
       continue;
     }
-    if (ch === "/" && text[i + 1] === "/" && !(i > lineStart && text[i - 1] === ":")) {
-      const lineEnd = findLineEnd(text, i + 2);
-      spans.push([i, lineEnd]);
-      i = lineEnd;
-      continue;
+    if (
+      ch === "/" &&
+      i + 1 < lineEnd &&
+      text[i + 1] === "/" &&
+      !(i > segStart && text[i - 1] === ":")
+    ) {
+      if (outSpans) outSpans.push([i, lineEnd]);
+      return;
     }
-    if (ch === "/" && text[i + 1] === "*") {
+    if (ch === "/" && i + 1 < lineEnd && text[i + 1] === "*") {
       let k = i + 2;
       let closeIdx = -1;
-      while (k < text.length && text[k] !== "\r" && text[k] !== "\n") {
-        if (text[k] === "*" && k + 1 < text.length && text[k + 1] === "/") {
+      while (k < lineEnd) {
+        if (text[k] === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
           closeIdx = k;
           break;
         }
         k += 1;
       }
       if (closeIdx !== -1) {
-        spans.push([i, closeIdx + 2]);
+        if (outSpans) outSpans.push([i, closeIdx + 2]);
         i = closeIdx + 2;
       } else {
-        spans.push([i, k]);
-        i = k;
+        if (outSpans) outSpans.push([i, lineEnd]);
+        state.inBlockComment = true;
+        return;
       }
       continue;
     }
     if (ch === "`") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
       if (i >= noBacktickCloseUntil) {
         let j = i + 1;
         let closed = false;
-        while (j < text.length) {
+        while (j < lineEnd) {
           const inner = text[j]!;
-          if (inner === "\r" || inner === "\n") break;
           if (inner === "\\") {
-            if (j + 1 >= text.length || text[j + 1] === "\r" || text[j + 1] === "\n") {
+            if (j + 1 >= lineEnd) {
               j += 1;
               break;
             }
@@ -2162,12 +2230,13 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
             continue;
           }
           if (inner === "`") {
-            spans.push([i, j + 1]);
+            if (outSpans) outSpans.push([i, j + 1]);
             i = j + 1;
-            regexAllowed = false;
-            prevSigChar = '"';
-            prevWord = "";
-            prevPrevWord = "";
+            state.regexAllowed = false;
+            state.stmtStart = false;
+            state.prevSigChar = '"';
+            state.prevWord = "";
+            state.prevPrevWord = "";
             closed = true;
             break;
           }
@@ -2176,31 +2245,29 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         if (closed) continue;
         noBacktickCloseUntil = j;
       }
-      regexAllowed = false;
-      prevSigChar = "`";
-      prevWord = "";
-      prevPrevWord = "";
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = "`";
+      state.prevWord = "";
+      state.prevPrevWord = "";
       i += 1;
       continue;
     }
     if (
       ch === "/" &&
-      i + 1 < text.length &&
+      i + 1 < lineEnd &&
       text[i + 1] !== "/" &&
       text[i + 1] !== "*" &&
-      text[i + 1] !== "\r" &&
-      text[i + 1] !== "\n" &&
-      regexAllowed &&
+      state.regexAllowed &&
       i >= noRegexRetryUntil
     ) {
       let k = i + 1;
       let inCharClass = false;
       let closingSlash = -1;
-      while (k < text.length) {
+      while (k < lineEnd) {
         const inner = text[k]!;
-        if (inner === "\r" || inner === "\n") break;
         if (inner === "\\") {
-          if (k + 1 >= text.length || text[k + 1] === "\r" || text[k + 1] === "\n") {
+          if (k + 1 >= lineEnd) {
             k += 1;
             break;
           }
@@ -2227,7 +2294,7 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         let f = closingSlash + 1;
         let seenFlags = "";
         let validFlags = true;
-        while (f < text.length && REGEX_FLAG_CHAR.test(text[f]!)) {
+        while (f < lineEnd && REGEX_FLAG_CHAR.test(text[f]!)) {
           const flag = text[f]!;
           if (seenFlags.includes(flag)) {
             validFlags = false;
@@ -2236,56 +2303,66 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
           seenFlags += flag;
           f += 1;
         }
-        const afterCh = text[f];
+        const afterCh = f < lineEnd ? text[f] : undefined;
         const validAfter =
           validFlags &&
-          (f >= text.length ||
-            afterCh === "\r" ||
-            afterCh === "\n" ||
-            /\s/.test(afterCh!) ||
-            REGEX_VALID_AFTER_FLAGS.test(afterCh!));
+          (afterCh === undefined || /\s/.test(afterCh) || REGEX_VALID_AFTER_FLAGS.test(afterCh));
         if (validAfter) {
-          spans.push([i, f]);
+          if (outSpans) outSpans.push([i, f]);
           i = f;
-          regexAllowed = false;
-          prevSigChar = "/";
-          prevWord = "";
-          prevPrevWord = "";
+          clearPendingNonTsBrace();
+          state.fnHeaderState = "none";
+          state.pendingAsyncStmtStart = false;
+          state.regexAllowed = false;
+          state.stmtStart = false;
+          state.prevSigChar = "/";
+          state.prevWord = "";
+          state.prevPrevWord = "";
           continue;
         }
         noRegexRetryUntil = Math.max(noRegexRetryUntil, f);
       } else {
         noRegexRetryUntil = Math.max(noRegexRetryUntil, k);
       }
-      regexAllowed = true;
-      prevSigChar = "/";
-      prevWord = "";
-      prevPrevWord = "";
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.prevSigChar = "/";
+      state.prevWord = "";
+      state.prevPrevWord = "";
       i += 1;
       continue;
     }
     if (
       ch === "'" &&
-      i > lineStart &&
+      i > segStart &&
       (/[A-Za-z0-9]/.test(text[i - 1]!) ||
         ((text[i - 1] === "<" || text[i - 1] === "&") &&
-          RUST_LIFETIME_LOOKAHEAD.test(text.slice(i, i + 32))))
+          RUST_LIFETIME_LOOKAHEAD.test(text.slice(i, Math.min(lineEnd, i + 32)))))
     ) {
-      regexAllowed = false;
-      prevSigChar = "'";
-      prevWord = "";
-      prevPrevWord = "";
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = "'";
+      state.prevWord = "";
+      state.prevPrevWord = "";
       i += 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
       let j = i + 1;
       let closed = false;
-      while (j < text.length) {
+      while (j < lineEnd) {
         const inner = text[j]!;
-        if (inner === "\r" || inner === "\n") break;
         if (inner === "\\") {
-          if (j + 1 >= text.length || text[j + 1] === "\r" || text[j + 1] === "\n") {
+          if (j + 1 >= lineEnd) {
             j += 1;
             break;
           }
@@ -2293,7 +2370,7 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
           continue;
         }
         if (inner === ch) {
-          spans.push([i, j + 1]);
+          if (outSpans) outSpans.push([i, j + 1]);
           i = j + 1;
           closed = true;
           break;
@@ -2301,109 +2378,350 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         j += 1;
       }
       if (!closed) {
-        spans.push([i, j]);
+        if (outSpans) outSpans.push([i, j]);
         i = j;
       }
-      regexAllowed = false;
-      prevSigChar = '"';
-      prevWord = "";
-      prevPrevWord = "";
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = '"';
+      state.prevWord = "";
+      state.prevPrevWord = "";
+      continue;
+    }
+    if (ch === "=" && i + 1 < lineEnd && text[i + 1] === ">") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "arrow";
+      state.pendingAsyncStmtStart = false;
+      state.stmtStart = false;
+      state.regexAllowed = true;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ">";
+      i += 2;
       continue;
     }
     if (ch === "(") {
-      parenStack.push(
-        CONTROL_PAREN_KEYWORDS.has(prevWord) || (prevWord === "await" && prevPrevWord === "for"),
-      );
-      regexAllowed = true;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = "(";
+      clearPendingNonTsBrace();
+      if (state.fnHeaderState === "decl_has_name") {
+        state.parenStack.push("fn_decl");
+        state.fnHeaderState = "none";
+      } else if (state.fnHeaderState === "decl_wait_name" || state.fnHeaderState === "expr") {
+        state.parenStack.push("fn_expr");
+        state.fnHeaderState = "none";
+      } else if (
+        CONTROL_PAREN_KEYWORDS.has(state.prevWord) ||
+        (state.prevWord === "await" && state.prevPrevWord === "for")
+      ) {
+        state.parenStack.push("control");
+        state.fnHeaderState = "none";
+      } else if (state.prevWord === "catch" || state.prevWord === "switch") {
+        state.parenStack.push("catch");
+        state.fnHeaderState = "none";
+      } else {
+        state.parenStack.push("expr");
+        if (state.fnHeaderState === "arrow") {
+          state.fnHeaderState = "none";
+        }
+      }
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.pendingAsyncStmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "(";
       i += 1;
       continue;
     }
     if (ch === ")") {
-      const wasControlHeader = parenStack.pop() === true;
-      regexAllowed = wasControlHeader;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = ")";
+      const tag = state.parenStack.pop() ?? "expr";
+      state.pendingAsyncStmtStart = false;
+      state.inTsReturnType = false;
+      if (tag === "control") {
+        state.regexAllowed = true;
+        state.stmtStart = true;
+        state.nextBraceOverride = "block";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else if (tag === "catch" || tag === "fn_decl") {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = "block";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else if (tag === "fn_expr") {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = "expr";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = null;
+      }
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ")";
       i += 1;
       continue;
     }
     if (ch === "{") {
-      const isBlock =
-        prevSigChar === null ||
-        prevSigChar === ";" ||
-        prevSigChar === "}" ||
-        prevSigChar === ")" ||
-        prevWord === "else" ||
-        prevWord === "do" ||
-        prevWord === "try" ||
-        prevWord === "finally";
-      braceStack.push(isBlock);
-      regexAllowed = true;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = "{";
+      let isBlock: boolean;
+      if (
+        state.fnHeaderState === "arrow" ||
+        state.fnHeaderState === "class_expr" ||
+        state.fnHeaderState === "class_decl_wait_name"
+      ) {
+        isBlock = false;
+        state.fnHeaderState = "none";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else if (state.fnHeaderState === "class_decl") {
+        isBlock = true;
+        state.fnHeaderState = "none";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else if (
+        state.prevSigChar === ":" &&
+        state.nextBraceOverride !== null &&
+        state.braceStack.length === state.nextBraceOverrideDepth
+      ) {
+        isBlock = false;
+      } else if (
+        state.nextBraceOverride !== null &&
+        state.braceStack.length === state.nextBraceOverrideDepth
+      ) {
+        isBlock = state.nextBraceOverride === "block";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else {
+        isBlock =
+          state.stmtStart ||
+          state.prevWord === "else" ||
+          state.prevWord === "do" ||
+          state.prevWord === "try" ||
+          state.prevWord === "finally";
+      }
+      state.braceStack.push(isBlock);
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = true;
+      state.stmtStart = isBlock;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "{";
       i += 1;
       continue;
     }
     if (ch === "}") {
-      const wasBlock = braceStack.pop() ?? true;
-      regexAllowed = wasBlock;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = "}";
+      const wasBlock = state.braceStack.pop() ?? true;
+      if (
+        state.nextBraceOverride !== null &&
+        state.braceStack.length < state.nextBraceOverrideDepth
+      ) {
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      }
+      state.pendingAsyncStmtStart = false;
+      state.fnHeaderState = "none";
+      state.regexAllowed = wasBlock;
+      state.stmtStart = wasBlock;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "}";
       i += 1;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
       let wEnd = i + 1;
-      while (wEnd < text.length && /[A-Za-z0-9_$]/.test(text[wEnd]!)) {
+      while (wEnd < lineEnd && /[A-Za-z0-9_$]/.test(text[wEnd]!)) {
         wEnd += 1;
       }
       const word = text.slice(i, wEnd);
-      if (prevSigChar === ".") {
-        prevPrevWord = "";
-        prevWord = "";
-        regexAllowed = false;
+      if (state.prevSigChar === ".") {
+        clearPendingNonTsBrace();
+        state.pendingAsyncStmtStart = false;
+        state.prevPrevWord = "";
+        state.prevWord = "";
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (state.fnHeaderState === "decl_wait_name") {
+        state.fnHeaderState = "decl_has_name";
+        state.pendingAsyncStmtStart = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (state.fnHeaderState === "class_decl_wait_name") {
+        state.fnHeaderState = "class_decl";
+        state.pendingAsyncStmtStart = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (
+        state.fnHeaderState === "expr" ||
+        state.fnHeaderState === "class_decl" ||
+        state.fnHeaderState === "class_expr"
+      ) {
+        state.pendingAsyncStmtStart = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (word === "async") {
+        clearPendingNonTsBrace();
+        state.pendingAsyncStmtStart = state.stmtStart;
+        state.fnHeaderState = "none";
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else if (word === "function") {
+        clearPendingNonTsBrace();
+        const isDecl =
+          state.stmtStart || state.pendingAsyncStmtStart || state.prevWord === "export";
+        state.fnHeaderState = isDecl ? "decl_wait_name" : "expr";
+        state.pendingAsyncStmtStart = false;
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else if (word === "class") {
+        clearPendingNonTsBrace();
+        const isDecl = state.stmtStart || state.prevWord === "export";
+        state.fnHeaderState = isDecl ? "class_decl_wait_name" : "class_expr";
+        state.pendingAsyncStmtStart = false;
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
       } else {
-        prevPrevWord = prevWord;
-        prevWord = word;
-        regexAllowed = REGEX_PRECEDING_KEYWORDS.has(word);
+        clearPendingNonTsBrace();
+        state.fnHeaderState = "none";
+        state.pendingAsyncStmtStart = false;
+        state.stmtStart = word === "else" || word === "do";
+        state.regexAllowed = REGEX_PRECEDING_KEYWORDS.has(word);
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
       }
-      prevSigChar = text[wEnd - 1]!;
+      state.prevSigChar = text[wEnd - 1]!;
       i = wEnd;
       continue;
     }
-    if ((ch === "+" && text[i + 1] === "+") || (ch === "-" && text[i + 1] === "-")) {
-      regexAllowed = false;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = ch;
+    if (
+      (ch === "+" && i + 1 < lineEnd && text[i + 1] === "+") ||
+      (ch === "-" && i + 1 < lineEnd && text[i + 1] === "-")
+    ) {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
       i += 2;
       continue;
     }
+    if (
+      ch === "*" &&
+      (state.fnHeaderState === "decl_wait_name" || state.fnHeaderState === "expr")
+    ) {
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "*";
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      state.stmtStart = true;
+      state.regexAllowed = true;
+      state.nextBraceOverride = null;
+      state.inTsReturnType = false;
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ";";
+      i += 1;
+      continue;
+    }
+    if (ch === ":" && state.nextBraceOverride !== null && state.prevSigChar === ")") {
+      state.inTsReturnType = true;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.pendingAsyncStmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ":";
+      i += 1;
+      continue;
+    }
     if (/[0-9]/.test(ch) || ch === "]" || ch === ".") {
-      regexAllowed = false;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = ch;
+      clearPendingNonTsBrace();
+      if (state.fnHeaderState === "arrow") state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
       i += 1;
       continue;
     }
     if (ch === "/" || REGEX_OPERATOR_CHARS.includes(ch)) {
-      regexAllowed = true;
-      prevPrevWord = "";
-      prevWord = "";
-      prevSigChar = ch;
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
       i += 1;
       continue;
     }
-    prevPrevWord = "";
-    prevWord = "";
-    prevSigChar = ch;
+    clearPendingNonTsBrace();
+    state.fnHeaderState = "none";
+    state.pendingAsyncStmtStart = false;
+    state.stmtStart = false;
+    state.prevPrevWord = "";
+    state.prevWord = "";
+    state.prevSigChar = ch;
     i += 1;
+  }
+}
+
+function collectQuotedStringSpansLinear(text: string): Array<readonly [number, number]> {
+  const spans: Array<readonly [number, number]> = [];
+  const plusState = createLexStreamState();
+  const minusState = createLexStreamState();
+  let pos = 0;
+  while (pos < text.length) {
+    let lineEnd = pos;
+    while (lineEnd < text.length && text[lineEnd] !== "\r" && text[lineEnd] !== "\n") {
+      lineEnd += 1;
+    }
+    const nextLineStart =
+      lineEnd < text.length
+        ? text[lineEnd] === "\r" && text[lineEnd + 1] === "\n"
+          ? lineEnd + 2
+          : lineEnd + 1
+        : text.length;
+    const isDiffHeader =
+      text.startsWith("@@ ", pos) ||
+      text.startsWith("diff --git ", pos) ||
+      text.startsWith("--- ", pos) ||
+      text.startsWith("+++ ", pos);
+    if (isDiffHeader) {
+      resetLexStreamState(plusState);
+      resetLexStreamState(minusState);
+    } else if (pos < lineEnd && text[pos] === "+") {
+      scanLexLineSegment(text, pos + 1, lineEnd, plusState, spans);
+    } else if (pos < lineEnd && text[pos] === "-") {
+      scanLexLineSegment(text, pos + 1, lineEnd, minusState, spans);
+    } else {
+      scanLexLineSegment(text, pos, lineEnd, plusState, spans);
+      scanLexLineSegment(text, pos, lineEnd, minusState, null);
+    }
+    pos = nextLineStart;
   }
   return spans;
 }

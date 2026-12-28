@@ -3664,18 +3664,32 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `+  const quote = /'/; const ids = [1, ${numericId}];`,
     `+  const re = /['"/]/gi; const ids = [1, ${numericId}];`,
     `+  /* user's */ const ids = [1, ${numericId}];`,
-    `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];`,
+    `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];\n-  */`,
     `+  const q = \`'\`; const ids = [1, ${numericId}];`,
     `note = /foo; msg = "/"; const ids = [1, ${numericId}];`,
     `+  type Ref<'a> = [1, ${numericId}];`,
     `+  if (ok) /'/.test(s); const ids = [1, ${numericId}];`,
     `+  if (a && (b || c)) /'/.test(s); const ids = [1, ${numericId}];`,
     `+  if (ok) { step(); } /'/.test(s); const ids = [1, ${numericId}];`,
+    `function () {} / [1, ${numericId}][0] / 2`,
+    `const f = function named() {} / [1, ${numericId}][0] / 2`,
+    `async function () {} / [1, ${numericId}][0] / 2`,
+    `class {} / [1, ${numericId}][0] / 2`,
+    `const g = () => {} / [1, ${numericId}][0] / 2`,
+    `function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `if (\n  ok\n)\n  /'/.test(s);\nconst ids = [1, ${numericId}];`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
     }
+  }
+  const multiLineBlockComment = `/*\n * [1, ${numericId}]\n */\nconst ids = [1, ${numericId}];`;
+  const multiLineBlockCommentExpected = `/*\n * [1, ⟦redacted⟧]\n */\nconst ids = [1, ${numericId}];`;
+  for (const mode of ["source", "search"] as const) {
+    expect(numericPolicy.redact(multiLineBlockComment, { reversible: false, mode })).toBe(
+      multiLineBlockCommentExpected,
+    );
   }
   const divisionCases = [
     `const x = (a + b) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
