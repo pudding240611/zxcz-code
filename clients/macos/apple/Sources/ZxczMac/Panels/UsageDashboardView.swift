@@ -268,8 +268,8 @@ struct UsageDashboardView: View {
                                             Text(row.model)
                                                 .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                                             Text(row.provider)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
+                                                .font(AppTypography.micro)
+                                                .foregroundStyle(theme.textSecondary)
                                         }
                                         Spacer()
                                         Text("\(row.sessions) sess")

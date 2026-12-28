@@ -44,7 +44,7 @@ struct CommandPaletteView: View {
                 ResultItem(
                     id: .command("diff", threadID: activeThreadId),
                     title: "Inspect Thread Diff",
-                    subtitle: shortcut(for: "view.changes"),
+                    subtitle: shortcut(for: "view.inspectDiff"),
                     icon: "doc.text.magnifyingglass",
                     isShortcut: true
                 ) {
@@ -88,7 +88,7 @@ struct CommandPaletteView: View {
                 ResultItem(
                     id: .command("browser", threadID: activeThreadId),
                     title: "Open Current Thread in Browser",
-                    subtitle: shortcut(for: "thread.openInBrowser"),
+                    subtitle: shortcut(for: "file.openInBrowser"),
                     icon: "safari",
                     isShortcut: true
                 ) {
@@ -231,19 +231,22 @@ struct CommandPaletteView: View {
                 PaletteSearchField(text: $query, move: { down in
                     navigation.move(down: down, in: (actions + matchingThreads).map(\.id))
                 }, submit: { activate(navigation.selected) }, cancel: { dismiss() })
-                Button("Esc") { dismiss() }
-                    .buttonStyle(.plain)
-                    .font(AppTypography.monoCaption)
-                    .foregroundStyle(theme.textSecondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
-                    )
-                    .accessibilityLabel("Close command palette")
-                    .onExitCommand { dismiss() }
+                Button { dismiss() } label: {
+                    Text("Esc")
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close command palette")
+                .onExitCommand { dismiss() }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -268,9 +271,6 @@ struct CommandPaletteView: View {
                         .padding(8)
                     }
                     .onExitCommand { dismiss() }
-                    .onChange(of: results, initial: true) { old, new in
-                        navigation.reconcile(from: old, to: new)
-                    }
                     .onChange(of: navigation.selected) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
@@ -291,5 +291,8 @@ struct CommandPaletteView: View {
         }
         .frame(width: 560, height: 424)
         .background(theme.canvas)
+        .onChange(of: results, initial: true) { old, new in
+            navigation.reconcile(from: old, to: new)
+        }
     }
 }

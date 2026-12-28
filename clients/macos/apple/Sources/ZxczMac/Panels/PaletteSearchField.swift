@@ -5,6 +5,7 @@ struct PaletteSearchField: NSViewRepresentable {
     @Binding var text: String
     var move: (Bool) -> Void
     var submit: () -> Void
+    var onCommandSubmit: (() -> Void)? = nil
     var cancel: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -66,7 +67,16 @@ struct PaletteSearchField: NSViewRepresentable {
             guard !textView.hasMarkedText() else { return false }
             if let key, key.type == .keyDown {
                 if key.timestamp == compositionKeyTime { return false }
-                if !key.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+                let mods = key.modifierFlags.intersection([.command, .control, .option, .shift])
+                if !mods.isEmpty {
+                    if selector == #selector(NSStandardKeyBindingResponding.insertNewline(_:)),
+                       mods == .command,
+                       let onCommandSubmit = parent.onCommandSubmit {
+                        if key.isARepeat != true { onCommandSubmit() }
+                        return true
+                    }
+                    return false
+                }
             }
             switch selector {
             case #selector(NSStandardKeyBindingResponding.moveUp(_:)): parent.move(false)

@@ -93,6 +93,30 @@ MainActor.assumeIsolated {
     precondition(query == "你" && !delegate.handle(enter, in: editor, event: candidateKey))
     precondition(delegate.handle(enter, in: editor, event: key(time: 3)))
     precondition(moves == [false, true] && activated == 2 && cancelled == 1)
+
+    // Verify optional ⌘↩ command-submit callback respects repeats, extra modifiers, and IME composition.
+    var cmdActivated = 0
+    let splitField = PaletteSearchField(
+        text: Binding(get: { query }, set: { query = $0 }),
+        move: { _ in },
+        submit: { activated += 1 },
+        onCommandSubmit: { cmdActivated += 1 },
+        cancel: { cancelled += 1 }
+    )
+    let splitDelegate = splitField.makeCoordinator()
+    precondition(splitDelegate.handle(enter, in: editor, event: key(.command, time: 10)))
+    precondition(splitDelegate.handle(enter, in: editor, event: key(.command, repeated: true, time: 11)))
+    precondition(!splitDelegate.handle(enter, in: editor, event: key([.command, .shift], time: 12)))
+    precondition(!splitDelegate.handle(enter, in: editor, event: key(.option, time: 13)))
+    editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                         replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(!splitDelegate.handle(enter, in: editor, event: key(.command, time: 14)))
+    editor.unmarkText()
+    let splitCandidateKey = key(.command, time: 15)
+    splitDelegate.updateQuery("ni", marked: true, event: nil)
+    splitDelegate.updateQuery("你", marked: false, event: splitCandidateKey)
+    precondition(!splitDelegate.handle(enter, in: editor, event: splitCandidateKey))
+    precondition(cmdActivated == 1 && activated == 2)
 }
 print("AppKit field-editor checks passed")
 #endif

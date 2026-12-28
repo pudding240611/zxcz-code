@@ -173,11 +173,11 @@ enum QuotaWindowFormatter {
     }
 
     static func leftTextColor(for remainingPercent: Int, muted: Bool, scheme: ColorScheme? = nil) -> Color {
-        if muted {
-            return Color.secondary.opacity(0.72)
-        }
         if let scheme {
             let theme = AppTheme(scheme: scheme)
+            if muted {
+                return theme.textSecondary
+            }
             if remainingPercent == 0 {
                 return theme.statusDangerText
             }
@@ -185,6 +185,9 @@ enum QuotaWindowFormatter {
                 return theme.statusWarningText
             }
             return theme.textSecondary
+        }
+        if muted {
+            return .secondary
         }
         if remainingPercent == 0 {
             return Color(hex: 0xB91C1C)

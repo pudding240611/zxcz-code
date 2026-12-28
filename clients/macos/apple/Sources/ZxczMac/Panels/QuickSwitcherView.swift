@@ -71,7 +71,7 @@ struct QuickSwitcherView: View {
 
     var body: some View {
         let items = combinedItems
-        let quickShortcut = store.resolvedMenuBindingsById["view.quickSwitcher"]?.displayShortcut
+        let quickShortcut = store.resolvedMenuBindingsById["go.quickSwitcher"]?.displayShortcut
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass")
@@ -87,7 +87,12 @@ struct QuickSwitcherView: View {
                     submit: {
                         guard !items.isEmpty else { return }
                         let idx = min(max(selectedIndex, 0), items.count - 1)
-                        open(items[idx], inSplit: NSEvent.modifierFlags.contains(.command))
+                        open(items[idx], inSplit: false)
+                    },
+                    onCommandSubmit: {
+                        guard !items.isEmpty else { return }
+                        let idx = min(max(selectedIndex, 0), items.count - 1)
+                        open(items[idx], inSplit: true)
                     },
                     cancel: { dismiss() }
                 )

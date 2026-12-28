@@ -374,12 +374,12 @@ struct InlineThreadChanges: View {
 
             if let diff = activeDiff {
                 Text("\(diff.files.count) files")
-                    .foregroundStyle(.secondary)
-                Text("+\(diff.totalAdditions)").foregroundStyle(.green)
-                Text("-\(diff.totalDeletions)").foregroundStyle(.red)
+                    .foregroundStyle(theme.textSecondary)
+                Text("+\(diff.totalAdditions)").foregroundStyle(theme.statusSuccessText)
+                Text("-\(diff.totalDeletions)").foregroundStyle(theme.statusDangerText)
                 if let badge = activeNotice.badgeLabel {
                     Label(badge, systemImage: activeNotice.hasWarning ? "exclamationmark.triangle" : "eye")
-                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                        .foregroundStyle(activeNotice.hasWarning ? theme.statusWarningText : theme.textSecondary)
                         .help(activeNotice.bannerMessage ?? badge)
                 }
             }
@@ -414,11 +414,11 @@ struct InlineThreadChanges: View {
                     Text("WS")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(hideWhitespace ? theme.accent : Color.secondary)
+                .foregroundStyle(hideWhitespace ? theme.accentText : theme.textSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
-                .background(hideWhitespace ? theme.accent.opacity(0.14) : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(hideWhitespace ? theme.accent.opacity(0.35) : theme.borderSubtle, lineWidth: 0.7))
+                .background(hideWhitespace ? theme.accentSoft : theme.bgSubtle, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(hideWhitespace ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
             .help(hideWhitespace ? "Showing diff without whitespace changes (click to include whitespace)" : "Hide whitespace-only changes")
@@ -819,12 +819,12 @@ struct InlineThreadChanges: View {
                                     if additions > 0 {
                                         Text("+\(additions)")
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.green)
+                                            .foregroundStyle(theme.statusSuccessText)
                                     }
                                     if deletions > 0 {
                                         Text("-\(deletions)")
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.red)
+                                            .foregroundStyle(theme.statusDangerText)
                                     }
                                 }
                                 .padding(.leading, CGFloat(row.depth) * 12 + 12)
@@ -870,12 +870,12 @@ struct InlineThreadChanges: View {
                     if file.additions > 0 {
                         Text("+\(file.additions)")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.green)
+                            .foregroundStyle(theme.statusSuccessText)
                     }
                     if file.deletions > 0 {
                         Text("-\(file.deletions)")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.red)
+                            .foregroundStyle(theme.statusDangerText)
                     }
                 }
                 .tag(file.diffID)
@@ -1504,10 +1504,17 @@ private struct SplitDiffHunkLinesView: View {
             case .context, .whitespaceMuted, .empty: return theme.textSecondary
             }
         }()
+        let lineNumColor: Color = {
+            switch cell.kind {
+            case .added: return theme.statusSuccessText
+            case .removed: return theme.statusDangerText
+            case .context, .whitespaceMuted, .empty: return theme.textSecondary
+            }
+        }()
         HStack(alignment: .top, spacing: 6) {
             Text(cell.lineNumber.map(String.init) ?? "")
                 .frame(width: 36, alignment: .trailing)
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(lineNumColor)
                 .monospacedDigit()
                 .accessibilityHidden(true)
             Text(sidePrefix)
@@ -1543,12 +1550,12 @@ private struct DiffLineRowView: View {
         HStack(spacing: 8) {
             Text(line.oldLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(prefixColor)
                 .monospacedDigit()
                 .accessibilityHidden(true)
             Text(line.newLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(prefixColor)
                 .monospacedDigit()
                 .accessibilityHidden(true)
             Text(prefix)

@@ -442,11 +442,11 @@ struct MultiPaneGridView: View {
                                         .lineLimit(1)
                                         .frame(maxWidth: 160, alignment: .leading)
                                 }
-                                .foregroundStyle(selected ? theme.accent : .secondary)
+                                .foregroundStyle(selected ? theme.accentText : theme.textSecondary)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(
-                                    (selected ? theme.accent.opacity(0.14) : theme.bgSubtle),
+                                    (selected ? theme.accentSoft : theme.bgSubtle),
                                     in: Capsule()
                                 )
                             }
@@ -971,10 +971,10 @@ private struct GridThreadCard: View {
             HStack(spacing: 7) {
                 Image(systemName: info.isInput ? "questionmark.bubble.fill" : "hand.raised.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(theme.statusWarning)
                 Text(info.title)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(theme.statusWarningText)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if info.canApproveInline {
@@ -1305,28 +1305,37 @@ private struct GridThreadCard: View {
         let queuedCount = detail?.queuedRuns.count ?? 0
         let contextPct = detail?.telemetry.contextUsedPercent
 
+        let statusBadgeTextColor: Color = {
+            if hasAttention { return theme.statusWarningText }
+            if thread.isLiveRun { return theme.statusRunningText }
+            if thread.status.lowercased() == "error" || thread.status.lowercased() == "failed" {
+                return theme.statusDangerText
+            }
+            return theme.textSecondary
+        }()
+
         return HStack(spacing: 7) {
             Text(thread.isLiveRun ? "Running" : thread.status.capitalized)
                 .font(.system(size: 10, weight: .semibold))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 1.5)
-                .background(statusColor(for: thread).opacity(0.14), in: Capsule())
-                .foregroundStyle(statusColor(for: thread))
+                .background(statusColor(for: thread).opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
+                .foregroundStyle(statusBadgeTextColor)
 
             Text("\(thread.visibleItemCount) items")
                 .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(theme.textSecondary)
 
             if queuedCount > 0 {
                 Text("+\(queuedCount) queued")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(theme.accentText)
             }
 
             if let contextPct {
                 Text("Ctx \(Int(contextPct.rounded()))%")
                     .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(contextPct >= 85 ? Color.orange : Color.secondary.opacity(0.75))
+                    .foregroundStyle(contextPct >= 85 ? theme.statusWarningText : theme.textSecondary)
             }
 
             Spacer(minLength: 4)
@@ -1361,11 +1370,11 @@ private struct GridThreadCard: View {
                 } label: {
                     Text(steerWhenRunning ? "Steer" : "Queue")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(steerWhenRunning ? theme.accent : .secondary)
+                        .foregroundStyle(steerWhenRunning ? theme.accentText : theme.textSecondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
                         .background(
-                            (steerWhenRunning ? theme.accent.opacity(0.15) : theme.bgSubtle),
+                            (steerWhenRunning ? theme.accentSoft : theme.bgSubtle),
                             in: Capsule()
                         )
                 }

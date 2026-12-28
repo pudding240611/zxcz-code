@@ -2070,8 +2070,13 @@ struct SettingsView: View {
                                             .font(.system(size: 10, weight: .medium))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
-                                            .background(theme.accent.opacity(0.15), in: Capsule())
-                                            .foregroundStyle(theme.accent)
+                                            .background(
+                                                store.isLiveConnection
+                                                    ? theme.statusSuccess.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                                                    : theme.accentSoft,
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(store.isLiveConnection ? theme.statusSuccessText : theme.accentText)
                                     }
                                 }
                                 Text(profile.url)
