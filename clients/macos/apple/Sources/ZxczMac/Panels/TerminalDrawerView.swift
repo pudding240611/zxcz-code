@@ -604,11 +604,11 @@ private struct TerminalOutputTextView: NSViewRepresentable {
 }
 
 private final class CoreTerminalStreamTransport: TerminalStreamTransport, @unchecked Sendable {
-    private let core: T3ClientCore
+    private let core: ZxczClientCore
     private let store: ClientStore
     private let generation: UUID
 
-    init(core: T3ClientCore, store: ClientStore, generation: UUID) {
+    init(core: ZxczClientCore, store: ClientStore, generation: UUID) {
         self.core = core
         self.store = store
         self.generation = generation

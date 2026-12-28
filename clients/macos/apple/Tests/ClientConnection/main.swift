@@ -61,7 +61,7 @@ private final class RichDraft: PreparedRichMessage, @unchecked Sendable {
 }
 private enum CommitFault { case none, before, after }
 
-private final class Core: T3ClientCore, @unchecked Sendable {
+private final class Core: ZxczClientCore, @unchecked Sendable {
     var observers: [ClientObserver] = []
     let proposal = Gate(), slowOpen = Gate()
     var pairing: Gate?
@@ -1178,7 +1178,7 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
             removedItemIds: [], upserts: [], textAppends: [append]
         )
     }
-    let realCore = try T3ClientCore.newInMemory()
+    let realCore = try ZxczClientCore.newInMemory()
     let firstBox = store.activeThreadRows.rows[0]
     let tailBox = store.activeThreadRows.rows[rowCount - 1]
     var durationsMs: [Double] = []

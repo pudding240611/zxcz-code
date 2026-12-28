@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/t3-wire",
-  "crates/t3-proto",
-  "crates/t3-auth",
-  "crates/t3-render",
-  "crates/t3-sync",
-  "crates/t3-cache",
-  "crates/t3-client-core",
+  "crates/zxcz-wire",
+  "crates/zxcz-proto",
+  "crates/zxcz-auth",
+  "crates/zxcz-render",
+  "crates/zxcz-sync",
+  "crates/zxcz-cache",
+  "crates/zxcz-client-core",
 ]
 
 [workspace.package]

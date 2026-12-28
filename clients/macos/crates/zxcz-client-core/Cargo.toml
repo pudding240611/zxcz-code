@@ -1,0 +1,29 @@
+[package]
+name = "zxcz-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+serde_json.workspace = true
+zxcz-auth = { path = "../zxcz-auth" }
+zxcz-cache = { path = "../zxcz-cache" }
+zxcz-proto = { path = "../zxcz-proto" }
+zxcz-render = { path = "../zxcz-render" }
+zxcz-sync = { path = "../zxcz-sync" }
+zxcz-wire = { path = "../zxcz-wire" }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { workspace = true, features = ["cli"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

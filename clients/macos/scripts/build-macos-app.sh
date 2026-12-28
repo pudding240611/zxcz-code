@@ -37,22 +37,22 @@ export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
 echo "==> 1. Building Rust staticlib + cdylib (release)"
 cd "$MACOS_ROOT"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$MACOS_ROOT/target}"
-cargo build --locked --release -p t3-client-core --lib
+cargo build --locked --release -p zxcz-client-core --lib
 
 echo "==> 2. Generating Swift UniFFI bindings"
 GEN_TMP="$(mktemp -d)"
 trap 'rm -rf "$GEN_TMP"' EXIT
-cargo run --locked -p t3-client-core --bin uniffi-bindgen -- generate --metadata-no-deps --no-format \
-  --library "$CARGO_TARGET_DIR/release/libt3_client_core.dylib" \
+cargo run --locked -p zxcz-client-core --bin uniffi-bindgen -- generate --metadata-no-deps --no-format \
+  --library "$CARGO_TARGET_DIR/release/libzxcz_client_core.dylib" \
   --language swift \
   --out-dir "$GEN_TMP"
 
 mkdir -p "$APPLE_DIR/Generated/FFI" "$APPLE_DIR/Generated/Lib" "$APPLE_DIR/Sources/ZxczMac/Generated"
-cp "$GEN_TMP/t3_client_coreFFI.h" "$APPLE_DIR/Generated/FFI/"
-cp "$GEN_TMP/t3_client_coreFFI.modulemap" "$APPLE_DIR/Generated/FFI/module.modulemap"
-cp "$GEN_TMP/t3_client_core.swift" "$APPLE_DIR/Sources/ZxczMac/Generated/"
+cp "$GEN_TMP/zxcz_client_coreFFI.h" "$APPLE_DIR/Generated/FFI/"
+cp "$GEN_TMP/zxcz_client_coreFFI.modulemap" "$APPLE_DIR/Generated/FFI/module.modulemap"
+cp "$GEN_TMP/zxcz_client_core.swift" "$APPLE_DIR/Sources/ZxczMac/Generated/"
 # Copy ONLY the staticlib so ld64 embeds Rust statically into the standalone .app binary.
-cp "$CARGO_TARGET_DIR/release/libt3_client_core.a" "$APPLE_DIR/Generated/Lib/"
+cp "$CARGO_TARGET_DIR/release/libzxcz_client_core.a" "$APPLE_DIR/Generated/Lib/"
 # Keep C target non-empty for SwiftPM
 touch "$APPLE_DIR/Generated/FFI/shim.c"
 

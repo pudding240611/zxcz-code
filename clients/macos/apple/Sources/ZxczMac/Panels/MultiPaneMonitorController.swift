@@ -39,7 +39,7 @@ final class MultiPaneMonitorController {
     private var activeStreams: [String: ActiveSlotStream] = [:]
     private var boundEnvironmentId: String?
     private var boundGeneration: UUID?
-    private var lastCore: T3ClientCore?
+    private var lastCore: ZxczClientCore?
 
     func syncSubscriptions(visibleThreadIds: [String], store: ClientStore) {
         let env = store.activeProfile?.environmentId
@@ -88,7 +88,7 @@ final class MultiPaneMonitorController {
         startStream(threadId: threadId, environmentId: env, generation: store.connectionGeneration, core: core)
     }
 
-    func stopAll(core explicitCore: T3ClientCore? = nil) {
+    func stopAll(core explicitCore: ZxczClientCore? = nil) {
         let core = explicitCore ?? lastCore
         for (_, slot) in activeStreams {
             core?.closeStream(streamId: slot.streamId)
@@ -113,7 +113,7 @@ final class MultiPaneMonitorController {
         threadId: String,
         environmentId: String,
         generation: UUID,
-        core: T3ClientCore
+        core: ZxczClientCore
     ) {
         let reservedId: UInt64
         do {

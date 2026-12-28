@@ -131,7 +131,7 @@ final class ThreadLiveTelemetryStore {
 @Observable
 @MainActor
 final class ClientStore {
-    let core: T3ClientCore
+    let core: ZxczClientCore
     private let credentials: LoginKeychainStore
     private let draftWriterQueue: DispatchQueue
     private let persistedDraftVersions: PersistedDraftVersions
@@ -390,7 +390,7 @@ final class ClientStore {
         return nil
     }
 
-    nonisolated static func openLocalCore() throws -> T3ClientCore {
+    nonisolated static func openLocalCore() throws -> ZxczClientCore {
         let manager = FileManager.default
         guard let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw CocoaError(.fileNoSuchFile)
@@ -398,17 +398,17 @@ final class ClientStore {
         let supportDir = support.appendingPathComponent("zxczCodeMac", isDirectory: true)
         try manager.createDirectory(at: supportDir, withIntermediateDirectories: true)
         let dbPath = supportDir.appendingPathComponent("cache.sqlite").path
-        return try T3ClientCore(cacheDbPath: dbPath)
+        return try ZxczClientCore(cacheDbPath: dbPath)
     }
 
     #if canImport(Security)
-    convenience init(core: T3ClientCore, autoConnectFirstProfile: Bool = true) throws {
+    convenience init(core: ZxczClientCore, autoConnectFirstProfile: Bool = true) throws {
         try self.init(core: core, credentials: .system, autoConnectFirstProfile: autoConnectFirstProfile)
     }
     #endif
 
     init(
-        core: T3ClientCore,
+        core: ZxczClientCore,
         credentials: LoginKeychainStore,
         autoConnectFirstProfile: Bool = true,
         draftDebounceNanoseconds: UInt64 = DraftSaveDebouncer.defaultDebounceNanoseconds,
@@ -1243,7 +1243,7 @@ final class ClientStore {
     }
 
     nonisolated static func loadCheckpointOrPreviewDiff(
-        core: T3ClientCore,
+        core: ZxczClientCore,
         environmentId: String,
         threadId: String,
         workspaceRoot: String?,

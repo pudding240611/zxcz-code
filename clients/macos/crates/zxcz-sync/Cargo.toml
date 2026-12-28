@@ -1,0 +1,20 @@
+[package]
+name = "zxcz-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zxcz-auth = { path = "../zxcz-auth" }
+zxcz-proto = { path = "../zxcz-proto" }
+zxcz-wire = { path = "../zxcz-wire" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

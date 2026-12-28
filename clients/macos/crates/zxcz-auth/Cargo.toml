@@ -1,0 +1,20 @@
+[package]
+name = "zxcz-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+p256.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zxcz-wire = { path = "../zxcz-wire" }
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

@@ -13,7 +13,7 @@ private enum TranscriptSnapshot: ComponentSnapshot {
             .appendingPathComponent("transcript-snapshot-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let core = try T3ClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
+        let core = try ZxczClientCore(cacheDbPath: tempDir.appendingPathComponent("cache.sqlite").path)
 
         let assistantMarkdown = """
         ## Incremental Diff Summary
@@ -55,7 +55,7 @@ private enum TranscriptSnapshot: ComponentSnapshot {
         try writePNG(image, to: outputPath)
     }
 
-    nonisolated private static func makeMarkdownRenderer(core: T3ClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
+    nonisolated private static func makeMarkdownRenderer(core: ZxczClientCore) -> @Sendable (String, String) -> [FfiRenderedBlock] {
         { [core] id, md in core.renderMarkdown(itemId: id, markdown: md) }
     }
 

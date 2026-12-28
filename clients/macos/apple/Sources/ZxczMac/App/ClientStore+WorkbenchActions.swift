@@ -107,7 +107,7 @@ extension ClientStore {
     func runTypedCore<T: Sendable>(
         environmentId explicitEnvironmentId: String? = nil,
         on expectedGeneration: UUID? = nil,
-        _ work: @escaping @Sendable (T3ClientCore, String) throws -> T
+        _ work: @escaping @Sendable (ZxczClientCore, String) throws -> T
     ) async throws -> T {
         if let expectedGeneration, connectionGeneration != expectedGeneration {
             throw CancellationError()

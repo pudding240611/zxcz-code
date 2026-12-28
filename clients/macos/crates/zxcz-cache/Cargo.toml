@@ -1,0 +1,16 @@
+[package]
+name = "zxcz-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zxcz-wire = { path = "../zxcz-wire" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
