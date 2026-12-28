@@ -62,6 +62,7 @@ vi.mock("./composerImages", () => ({
 vi.mock("./uuid", () => ({ uuidv4: () => `import-${++mocks.sequence}` }));
 
 import {
+  applyPlainTextPasteFallback,
   buildEnrichedSelectionClipboard,
   COMPOSER_CONTEXT_PASTEBOARD_TYPE,
   importComposerContextClipboard,
@@ -406,26 +407,42 @@ describe("mobile context clipboard imports", () => {
     ).toEqual(["native-thread", "v2-thread", "legacy-hosted", "legacy-v2"]);
   });
 
-  it("emits de.zxcz.context-fragment in enriched selection clipboard metadata", () => {
+  it("emits de.zxcz.context-fragment in enriched selection clipboard metadata and filters unreferenced records", () => {
     const rawFragment = encodeComposerContextFragment({
       version: 1,
       source: { environmentId: EnvironmentId.make("destination") },
-      records: [localThread],
+      records: [localThread, foreignThread],
     })!;
     const clipboard = buildEnrichedSelectionClipboard(
       rawFragment,
       `See [Thread](t3-context://v1/thread/${localThread.contextId})`,
     );
     expect(clipboard).toBeDefined();
-    expect(clipboard!.mimeTypes).toEqual({
-      [COMPOSER_CONTEXT_PASTEBOARD_TYPE]: rawFragment,
+    const encoded = clipboard!.mimeTypes[COMPOSER_CONTEXT_PASTEBOARD_TYPE];
+    expect(encoded).toBeDefined();
+    expect(JSON.parse(encoded!)).toEqual({
+      version: 1,
+      source: { environmentId: "destination" },
+      records: [localThread],
     });
     expect(clipboard!.mimeTypes).not.toHaveProperty("app.t3.context-fragment");
     expect(clipboard!.htmlAttributes["data-t3-context-fragment"]).toBe(
-      encodeURIComponent(rawFragment),
+      encodeURIComponent(encoded!),
     );
     expect(clipboard!.linkTextByUrl).toEqual({
       [`t3-context://v1/thread/${localThread.contextId}`]: `[${localThread.label}](t3-context://v1/thread/${localThread.contextId})`,
+    });
+  });
+
+  it("falls back to inserting raw thread-link text when pasting into a composer without draftKey", () => {
+    const pasted = applyPlainTextPasteFallback(
+      "Check [here] please",
+      { start: 6, end: 12 },
+      "zxcz-code://threads/destination/local-thread",
+    );
+    expect(pasted).toEqual({
+      text: "Check zxcz-code://threads/destination/local-thread please",
+      selection: { start: 50, end: 50 },
     });
   });
 });

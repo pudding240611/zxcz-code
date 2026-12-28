@@ -22,6 +22,17 @@ interface NativeProps {
   readonly ref?: Ref<unknown>;
   readonly controlledDocumentJson: string;
   readonly onComposerChange: (event: { readonly nativeEvent: NativeEvent }) => void;
+  readonly onComposerPasteContext?: (event: {
+    readonly nativeEvent: {
+      readonly value: string;
+      readonly eventCount: number;
+      readonly resetGeneration: number;
+      readonly selection: { readonly start: number; readonly end: number };
+      readonly text: string;
+      readonly fragment: string;
+      readonly html: string;
+    };
+  }) => void;
 }
 
 // Mirrors the iOS editor's revision and reset bookkeeping (T3ComposerEditorView.setControlledDocumentJson).
@@ -281,4 +292,37 @@ it("does not flush past a paste whose event has not reached JS", async () => {
   expect(getComposerDraftSnapshot(DRAFT_KEY).text).toBe("Before pasted");
   await act(async () => native.deliver!(caretMove));
   expect(getComposerDraftSnapshot(DRAFT_KEY).text).toBe("Before pasted");
+});
+
+it("inserts raw thread-link text when pasting into a ComposerEditor without draftKey", async () => {
+  const onChangeText = vi.fn();
+  const onSelectionChange = vi.fn();
+  const root = createRoot(document.createElement("div"));
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <ComposerEditor
+          value="See "
+          onChangeText={onChangeText}
+          onSelectionChange={onSelectionChange}
+        />
+      </RegistryContext.Provider>,
+    ),
+  );
+  await act(async () => {
+    native.props!.onComposerPasteContext?.({
+      nativeEvent: {
+        value: "See ",
+        eventCount: 1,
+        resetGeneration: 0,
+        selection: { start: 4, end: 4 },
+        text: "zxcz-code://threads/env/thread-1",
+        fragment: "",
+        html: "",
+      },
+    });
+  });
+  expect(onChangeText).toHaveBeenCalledWith("See zxcz-code://threads/env/thread-1");
+  expect(onSelectionChange).toHaveBeenCalledWith({ start: 36, end: 36 });
+  await act(async () => root.unmount());
 });
