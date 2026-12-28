@@ -78,9 +78,9 @@ const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
 const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization)\s*[:=]\s*/gi;
-const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[ \t]+/iy;
-const DIGEST_PARAM_KEY_STICKY = /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[ \t]*=[ \t]*/y;
-const AUTH_PARAM_SEP_STICKY = /(?:[ \t]*,[ \t]*|[ \t]+)/y;
+const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n]+/iy;
+const DIGEST_PARAM_KEY_STICKY = /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[^\S\r\n]*=[^\S\r\n]*/y;
+const AUTH_PARAM_SEP_STICKY = /(?:[^\S\r\n]*,[^\S\r\n]*|[^\S\r\n]+)/y;
 const AUTH_HEADER_NAME_EXACT = /^(?:Proxy-)?Authorization$/i;
 
 function scanQuotedAuthSpan(text: string, start: number, end: number): number {

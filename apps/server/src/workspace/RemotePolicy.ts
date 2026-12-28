@@ -60,21 +60,41 @@ const SAFE_IPV6_LITERAL = /^2001:0?db8(?::|$)/i;
 // Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
 const PRIVATE_FQDN_LITERAL =
   /(?<![A-Za-z0-9_.-])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
+// Disjoint placeholder atoms so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
+const REDACTED_NONWORD_ATOM = "(?:⟦redacted(?:#\\d+)?⟧|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
+const REDACTED_INLINE_ATOM =
+  "(?:⟦redacted(?:#\\d+)?⟧|__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
 // Only match single `=` assignments (never `==` / `===` or `echo "=== HOSTNAME ==="`).
-const HOSTNAME_ASSIGNMENT =
-  /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
-const HOST_PROBE_LABEL =
-  /\b((?:Static|Transient|Pretty)\s+hostname|LocalHostName|ComputerName|HostName)(\s*:\s*)(?!localhost\b|127\.0\.0\.1\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9 ._-]{0,62}[A-Za-z0-9._-])/g;
+const HOSTNAME_ASSIGNMENT = new RegExp(
+  `\\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\\b|127\\.0\\.0\\.1\\b|\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+`,
+  "g",
+);
+const HOST_PROBE_LABEL = new RegExp(
+  `\\b((?:Static|Transient|Pretty)\\s+hostname|LocalHostName|ComputerName|HostName)(\\s*:\\s*)(?!localhost\\b|127\\.0\\.0\\.1\\b|sandbox\\b)((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9 ._-]){0,62}(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]))`,
+  "g",
+);
 const HOST_MACHINE_ID_LABEL =
   /\b(Machine\s+ID|Boot\s+ID|Hardware\s+UUID)(\s*:\s*)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})\b/gi;
-const UNAME_HOSTNAME =
-  /\b(Linux|Darwin|FreeBSD)(\s+)(?!localhost\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9._-]{1,63})(?=\s+\d+\.\d+\.\d+)/g;
-const URL_CREDENTIAL_IDENTITY =
-  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:⟦redacted(?:#\d+)?⟧|__WS_[0-9a-f]{36}__|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
-const SCP_IDENTITY_LITERAL =
-  /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@(⟦redacted(?:#\d+)?⟧|__WS_[0-9a-f]{36}__|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
-const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
-const UID_IDENTITY_LITERAL = /\b(uid=\d+\()([\w.-]+)(\))/g;
+const UNAME_HOSTNAME = new RegExp(
+  `\\b(Linux|Darwin|FreeBSD)(\\s+)(?!localhost\\b|sandbox\\b)((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]){1,63})(?=\\s+\\d+\\.\\d+\\.\\d+)`,
+  "g",
+);
+const URL_CREDENTIAL_IDENTITY = new RegExp(
+  `\\b((?:ssh|https?|git|sftp):\\/\\/)([^\\s/@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
+  "gi",
+);
+const SCP_IDENTITY_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_INLINE_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_INLINE_ATOM}|[A-Za-z0-9-])+)*)):([A-Za-z0-9._~/-][^\\s"'<>\\\\]*)`,
+  "g",
+);
+const USER_ENV_ASSIGNMENT = new RegExp(
+  `\\b(USER|LOGNAME)=(?!=)(?!\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]){2,}`,
+  "g",
+);
+const UID_IDENTITY_LITERAL = new RegExp(
+  `\\b(uid=\\d+\\()((?:${REDACTED_NONWORD_ATOM}|[\\w.-])+)(\\))`,
+  "g",
+);
 // Stop TZ values at real whitespace/newlines, escaped JSON newlines (\n/\r/\t/\"/\\), quotes, or delimiters.
 const TZ_ENV_ASSIGNMENT = /\b(TZ)=(?!=)(\\?["']?)(:?)((?:(?!\\[nrt"'\\])[^\s"'`;,)\]}])+)\2/g;
 const JSON_TIMEZONE_FIELD = /("(?:timezone|time_zone|tz|host_timezone)"\s*:\s*")([^"\r\n\\]+)(")/gi;
