@@ -925,6 +925,9 @@ private enum SidebarEnvironmentKind {
         if host == "localhost" || host == "127.0.0.1" || host == "::1" {
             return .loopback
         }
+        if host == "0.0.0.0" || host == "::" {
+            return .none
+        }
         return .remote
     }
 }
@@ -1026,7 +1029,7 @@ private struct ProjectSectionHeaderRow: View {
                     if threadCount > 0 {
                         Text("\(threadCount)")
                             .font(AppTypography.micro.monospacedDigit())
-                            .foregroundStyle(theme.textTertiary)
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -1216,7 +1219,7 @@ private struct ThreadSidebarRowView: View {
                         if let model = activeModelLabel, !model.isEmpty {
                             Text("· \(Self.shortModelName(model))")
                                 .font(AppTypography.micro)
-                                .foregroundStyle(theme.textQuaternary)
+                                .foregroundStyle(isSelected ? theme.textSecondary : theme.textTertiary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }

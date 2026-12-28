@@ -181,6 +181,44 @@ struct AppTheme {
         accent.opacity(scheme == .dark ? 0.34 : 0.28)
     }
 
+    /// High-contrast (>= 4.5:1 WCAG AA) accent foreground for text/labels on `accentSoft` pills across all 5 presets.
+    @MainActor
+    var accentText: Color {
+        switch MacPreferences.shared.accentPreset {
+        case .fox:     scheme == .dark ? Color(hex: 0xFDBA74) : Color(hex: 0x9A3412)
+        case .blue:    scheme == .dark ? Color(hex: 0x93C5FD) : Color(hex: 0x1D4ED8)
+        case .emerald: scheme == .dark ? Color(hex: 0x6EE7B7) : Color(hex: 0x166534)
+        case .violet:  scheme == .dark ? Color(hex: 0xDDD6FE) : Color(hex: 0x5B21B6)
+        case .rose:    scheme == .dark ? Color(hex: 0xFDA4AF) : Color(hex: 0x9F1239)
+        }
+    }
+
+    /// High-contrast solid fill for primary CTA pills/buttons paired with `accentOnSolid` (>= 5.0:1 across all 5 presets).
+    @MainActor
+    var accentSolidFill: Color {
+        if scheme == .dark { return accent }
+        switch MacPreferences.shared.accentPreset {
+        case .fox:     return Color(hex: 0xC2410C)
+        case .blue:    return Color(hex: 0x1D4ED8)
+        case .emerald: return Color(hex: 0x15803D)
+        case .violet:  return Color(hex: 0x6D28D9)
+        case .rose:    return Color(hex: 0xBE123C)
+        }
+    }
+
+    /// High-contrast (>= 5.0:1) foreground for text/icons rendered on `accentSolidFill` across all 5 presets.
+    @MainActor
+    var accentOnSolid: Color {
+        if scheme == .light { return Color.white }
+        switch MacPreferences.shared.accentPreset {
+        case .fox:     return Color(hex: 0x111318)
+        case .blue:    return Color(hex: 0x0B1220)
+        case .emerald: return Color(hex: 0x052E16)
+        case .violet:  return Color(hex: 0x1E1038)
+        case .rose:    return Color(hex: 0x2A0810)
+        }
+    }
+
     var folderBlue: Color {
         scheme == .dark ? Color(hex: 0x5B9BFF) : Color(hex: 0x2563EB)
     }
@@ -213,7 +251,7 @@ struct AppTheme {
     var statusSuccessText: Color { statusRunningText }
 
     var statusWarningText: Color {
-        scheme == .dark ? Color(hex: 0xFCD34D) : Color(hex: 0x92400E)
+        scheme == .dark ? Color(hex: 0xFCD34D) : Color(hex: 0x78350F)
     }
 
     var statusDangerText: Color {
