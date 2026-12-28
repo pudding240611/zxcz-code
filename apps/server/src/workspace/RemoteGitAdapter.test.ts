@@ -4144,7 +4144,14 @@ effectIt.effect(
                       "-----BEGIN OPENSSH PRIVATE KEY-----\u2028b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\u2029-----END OPENSSH PRIVATE KEY-----\n" +
                       '{"authorization":"Bearer part1\u2028part2","cookie":["sid=[abc]",\u2029"tok=[def]"]}\n' +
                       '{"\\u0063ookie"\u2028:\u2029[\u2028"sid=[1]"\u2028,\u2029"tok=2"\u2028]}\n' +
-                      '{\\"cookie\\":[\\"escsid=[ghi]\\",\u2029\\"esctok=jkl\\"]}',
+                      '{\\"cookie\\":[\\"escsid=[ghi]\\",\u2029\\"esctok=jkl\\"]}\n' +
+                      '{"note":"hello \\"world\\"","cookie":["quotedprev=[mno]",\u2029"quotednext=pqr"]}\n' +
+                      `${JSON.stringify({
+                        payload: JSON.stringify({
+                          "\\u0063ookie": ["nestedbs=[stu]\\", "nestednext=vwx"],
+                        }).replace("\\\\u0063", "\\u0063"),
+                      })}\n` +
+                      'fatal: body={\\"\\\\u0063ookie\\":[\\"barebs=[yz1]\\\\\\\\\\",\u2029\\"barenext=234\\"]}',
                   },
                 }
               : { output: {} },
@@ -4167,10 +4174,35 @@ effectIt.effect(
         expect(unicodeBreakErr.detail).not.toContain("tok=2");
         expect(unicodeBreakErr.detail).not.toContain("escsid=[ghi]");
         expect(unicodeBreakErr.detail).not.toContain("esctok=jkl");
+        expect(unicodeBreakErr.detail).toContain('"note":"hello \\"world\\""');
+        expect(unicodeBreakErr.detail).not.toContain("quotedprev=[mno]");
+        expect(unicodeBreakErr.detail).not.toContain("quotednext=pqr");
+        expect(unicodeBreakErr.detail).not.toContain("nestedbs=[stu]");
+        expect(unicodeBreakErr.detail).not.toContain("nestednext=vwx");
+        expect(unicodeBreakErr.detail).not.toContain("barebs=[yz1]");
+        expect(unicodeBreakErr.detail).not.toContain("barenext=234");
         expect(unicodeBreakErr.detail).toContain("\u2028fatal: repository not found");
         expect(unicodeBreakErr.detail).toContain("\u2029remote: access denied");
         expect(unicodeBreakErr.detail).toContain("remote: error\u2028Cookie:");
         expect(unicodeBreakErr.detail).toContain("\u2029fatal: failed");
+
+        // 20,000 non-key strings followed by a sensitive JSON cookie array must scrub linearly in O(N).
+        const largeJsonArrayPayload = `${JSON.stringify(
+          Array.from({ length: 20_000 }, (_, k) => `item-${k}`),
+        )} {"cookie":["tailsecret=[abc]"]}`;
+        const largeJsonArrayTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${largeJsonArrayPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const largeJsonArrayErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: largeJsonArrayTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(largeJsonArrayErr.detail).not.toContain("tailsecret=[abc]");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
