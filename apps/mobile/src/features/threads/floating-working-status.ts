@@ -3,6 +3,24 @@ import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
+export const MANUAL_RECONNECT_COOLDOWN_MS = 3_000;
+
+const lastManualReconnectAt = new Map<string, number>();
+
+/** Synchronous same-frame dedupe for manual Retry now taps across thread UI surfaces. */
+export function tryClaimManualReconnect(environmentId: string, nowMs = Date.now()): boolean {
+  const previous = lastManualReconnectAt.get(environmentId) ?? 0;
+  if (nowMs - previous < MANUAL_RECONNECT_COOLDOWN_MS) {
+    return false;
+  }
+  lastManualReconnectAt.set(environmentId, nowMs);
+  return true;
+}
+
+export function clearManualReconnectCooldown(environmentId: string): void {
+  lastManualReconnectAt.delete(environmentId);
+}
+
 export interface FloatingStatusAction {
   readonly label: string;
   readonly accessibilityLabel: string;

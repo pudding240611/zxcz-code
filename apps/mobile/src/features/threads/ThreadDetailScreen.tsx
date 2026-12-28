@@ -205,7 +205,10 @@ import {
   FloatingWorkingControl,
 } from "./floating-working-control";
 import {
+  clearManualReconnectCooldown,
   connectionFloatingStatus,
+  MANUAL_RECONNECT_COOLDOWN_MS,
+  tryClaimManualReconnect,
   type FloatingStatusAction,
   type FloatingWorkingStatus,
 } from "./floating-working-status";
@@ -258,6 +261,7 @@ export interface ThreadDetailScreenProps {
   readonly screenTone: StatusTone;
   readonly connectionError: string | null;
   readonly connectionAwaitingApproval?: boolean;
+  readonly connectionSupervisorPhase?: string | null;
   readonly environmentLabel: string | null;
   readonly feedbackSubmissions: ReadonlyArray<CodexFeedbackSubmission>;
   readonly onDismissFeedback: (id: MessageId) => void;
@@ -868,13 +872,24 @@ function ThreadDetailBody(
   const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
   const [reconnectCooldownUntil, setReconnectCooldownUntil] = useState<number | null>(null);
   const reconnectCooldownExpired = useDeadlinePassed(reconnectCooldownUntil);
+  const isHandshakeConnecting =
+    props.connectionSupervisorPhase === "connecting" || props.connectionStateLabel === "connecting";
   const reconnectCooldown =
-    reconnectCooldownUntil !== null &&
-    !reconnectCooldownExpired &&
-    props.connectionStateLabel !== "connected";
+    isHandshakeConnecting ||
+    (reconnectCooldownUntil !== null &&
+      !reconnectCooldownExpired &&
+      props.connectionStateLabel !== "connected");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears module cooldown map once connected so a future drop can retry immediately
+  useEffect(() => {
+    if (props.connectionStateLabel === "connected") {
+      clearManualReconnectCooldown(props.environmentId);
+    }
+  }, [props.connectionStateLabel, props.environmentId]);
   const handleFloatingReconnect = () => {
-    if (reconnectCooldown || props.connectionStateLabel === "connecting") return;
-    setReconnectCooldownUntil(Date.now() + 3000);
+    if (isHandshakeConnecting) return;
+    const now = Date.now();
+    if (!tryClaimManualReconnect(props.environmentId, now)) return;
+    setReconnectCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
     props.onReconnectEnvironment();
   };
   const floatingStatus = ((): FloatingWorkingStatus | null => {

@@ -514,7 +514,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     (pendingPastedTextAttachmentCount > 0 ? gt("Attaching pasted text") : null) ??
     attachmentBlockReason;
   const canSend =
-    (props.canOperateThread || props.connectionState !== "connected") &&
+    (queuedEdit !== undefined
+      ? props.canOperateThread && props.connectionState === "connected"
+      : props.canOperateThread || props.connectionState !== "connected") &&
     hasContent &&
     !contextImports[composerDraftKey] &&
     !isSubmissionLocked &&

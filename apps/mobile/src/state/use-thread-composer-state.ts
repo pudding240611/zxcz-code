@@ -504,7 +504,12 @@ export function useThreadComposerState(input: {
 
   const saveQueuedRunEdit = async () => {
     const thread = selectedThreadShell;
-    if (!thread || savingQueuedEditRef.current) return;
+    if (
+      !thread ||
+      savingQueuedEditRef.current ||
+      selectedEnvironmentRuntime?.connectionState !== "connected"
+    )
+      return;
     const threadKey = scopedThreadKey(thread.environmentId, thread.id);
     const edit = getQueuedRunEdit(threadKey);
     if (edit === null) return;

@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { connectionFloatingStatus, connectionRetryLabel } from "./floating-working-status";
+import {
+  clearManualReconnectCooldown,
+  connectionFloatingStatus,
+  connectionRetryLabel,
+  MANUAL_RECONNECT_COOLDOWN_MS,
+  tryClaimManualReconnect,
+} from "./floating-working-status";
 
 describe("floating-working-status", () => {
   it("keeps the floating pill hidden during brief reconnects without a delayed error", () => {
@@ -143,5 +149,15 @@ describe("floating-working-status", () => {
         connectionAwaitingApproval: true,
       }),
     ).toBe("Awaiting device approval");
+  });
+
+  it("synchronously deduplicates rapid manual reconnect taps within the cooldown window", () => {
+    clearManualReconnectCooldown("env-1");
+    expect(tryClaimManualReconnect("env-1", 10_000)).toBe(true);
+    expect(tryClaimManualReconnect("env-1", 10_000)).toBe(false);
+    expect(tryClaimManualReconnect("env-1", 10_000 + MANUAL_RECONNECT_COOLDOWN_MS - 1)).toBe(false);
+    expect(tryClaimManualReconnect("env-1", 10_000 + MANUAL_RECONNECT_COOLDOWN_MS)).toBe(true);
+    clearManualReconnectCooldown("env-1");
+    expect(tryClaimManualReconnect("env-1", 10_000 + MANUAL_RECONNECT_COOLDOWN_MS)).toBe(true);
   });
 });

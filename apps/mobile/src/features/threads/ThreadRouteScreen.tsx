@@ -59,6 +59,10 @@ import { connectionRetryLabel } from "./floating-working-status";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useThreadShell } from "../../state/entities";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
+import { useAtomValue } from "@effect/atom-react";
+import type { SupervisorConnectionState } from "@t3tools/client-runtime/connection";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { environmentCatalog } from "../../connection/catalog";
 import { connectionTone } from "../connection/connectionTone";
 import { runtimeConnectionErrorText } from "../connection/environmentStatusText";
 import {
@@ -140,6 +144,10 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
   const first = Array.isArray(value) ? value[0] : value;
   return first === undefined || first.trim().length === 0 ? null : first;
 }
+
+const EMPTY_SUPERVISOR_STATE_ATOM = Atom.make(
+  AsyncResult.initial<SupervisorConnectionState>(),
+).pipe(Atom.withLabel("mobile-thread-route:empty-supervisor-phase"));
 
 const RECONNECT_ERROR_DELAY_MS = 5_000;
 
@@ -530,6 +538,10 @@ function ThreadRouteContent(
     if (previewTarget) revealPreview();
   }, [previewTarget]);
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
+  const routeSupervisorPhase = useAtomValue(
+    environmentId ? environmentCatalog.stateAtom(environmentId) : EMPTY_SUPERVISOR_STATE_ATOM,
+    (result) => (result._tag === "Success" ? result.value.phase : null),
+  );
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime
@@ -1078,6 +1090,7 @@ function ThreadRouteContent(
         )}
         connectionError={connectionRetrying ? retryConnectionError : routeConnectionError}
         connectionAwaitingApproval={routeEnvironmentRuntime?.connectionAwaitingApproval === true}
+        connectionSupervisorPhase={routeSupervisorPhase}
         environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
         feedbackSubmissions={composer.feedbackSubmissions}
         onDismissFeedback={composer.dismissFeedback}

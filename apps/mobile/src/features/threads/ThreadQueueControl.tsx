@@ -34,6 +34,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { environmentCatalog } from "../../connection/catalog";
 import { useDeadlinePassed } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useAssetUrl } from "../../state/assets";
@@ -50,6 +51,11 @@ import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-
 import { connectionTone } from "../connection/connectionTone";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import {
+  clearManualReconnectCooldown,
+  MANUAL_RECONNECT_COOLDOWN_MS,
+  tryClaimManualReconnect,
+} from "./floating-working-status";
+import {
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
   resolveThreadQueueRowControls,
@@ -58,19 +64,29 @@ import {
 const REMOVE_ACTION_WIDTH = 76;
 const THUMBNAIL_LIMIT = 3;
 const QUEUE_ACTION_TIMEOUT_MS = 15_000;
-const RETRY_COOLDOWN_MS = 3_000;
 
-async function withQueueTimeout<T>(promise: Promise<T>): Promise<T | "timeout"> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+async function runAbortableQueueCommand<T>(
+  controller: AbortController,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<{ readonly value: T; readonly timedOut: false } | { readonly timedOut: true }> {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, QUEUE_ACTION_TIMEOUT_MS);
   try {
-    return await Promise.race([
-      promise,
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), QUEUE_ACTION_TIMEOUT_MS);
-      }),
-    ]);
+    const value = await run(controller.signal);
+    if (timedOut) {
+      return { timedOut: true };
+    }
+    return { value, timedOut: false };
+  } catch (error) {
+    if (timedOut) {
+      return { timedOut: true };
+    }
+    throw error;
   } finally {
-    if (timer !== null) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
@@ -159,8 +175,14 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
   const environmentRuntime = useRemoteEnvironmentRuntime(target.environmentId);
+  const supervisorPhase = useAtomValue(
+    environmentCatalog.stateAtom(target.environmentId),
+    (result) => (result._tag === "Success" ? result.value.phase : null),
+  );
   const connectionState = environmentRuntime?.connectionState ?? "available";
   const awaitingApproval = environmentRuntime?.connectionAwaitingApproval === true;
+  const isHandshakeConnecting =
+    supervisorPhase === "connecting" || connectionState === "connecting";
   const disconnected = connectionState !== "connected";
   const retryEnvironment = useRetryEnvironment();
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
@@ -187,44 +209,50 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [retryCooldownUntil, setRetryCooldownUntil] = useState<number | null>(null);
   const retryCooldownExpired = useDeadlinePassed(retryCooldownUntil);
   const retryCooldown =
-    retryCooldownUntil !== null && !retryCooldownExpired && connectionState !== "connected";
+    isHandshakeConnecting ||
+    (retryCooldownUntil !== null && !retryCooldownExpired && connectionState !== "connected");
   const activeBusyRunId = disconnected ? null : busyRunId;
   const activeResuming = disconnected ? false : resuming;
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
-  const activeRequestIdRef = useRef(0);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and invalidates in-flight callbacks on unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and aborts any in-flight queue command on unmount
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      activeRequestIdRef.current += 1;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
       busyRef.current = false;
     };
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases in-flight ref locks immediately when the environment leaves connected state
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts in-flight queue commands on disconnect and clears retry cooldown once reconnected
   useEffect(() => {
     if (disconnected) {
-      activeRequestIdRef.current += 1;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
       busyRef.current = false;
+      return;
     }
-  }, [disconnected]);
+    clearManualReconnectCooldown(target.environmentId);
+  }, [disconnected, target.environmentId]);
 
   const handleRetryConnection = () => {
     if (
-      retryCooldown ||
-      connectionState === "connecting" ||
+      isHandshakeConnecting ||
       connectionState === "offline" ||
       connectionState === "unsupported" ||
       awaitingApproval
     ) {
       return;
     }
-    setRetryCooldownUntil(Date.now() + RETRY_COOLDOWN_MS);
+    const now = Date.now();
+    if (!tryClaimManualReconnect(target.environmentId, now)) return;
+    setRetryCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
     void retryEnvironment(target.environmentId);
   };
 
@@ -274,32 +302,45 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     }
     if (action !== "steer" && action !== "remove") return;
     if (disconnected) return;
-    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
-    const pending =
+    const runCommand =
       action === "remove"
-        ? cancel(buildCancelQueuedRunCommand({ ...target, runId }))
+        ? (signal: AbortSignal) =>
+            cancel(buildCancelQueuedRunCommand({ ...target, runId }), { signal })
         : workflow?.canSendNow
-          ? resume({ ...target, input: { threadId: target.threadId, runId } })
+          ? (signal: AbortSignal) =>
+              resume({ ...target, input: { threadId: target.threadId, runId } }, { signal })
           : workflow?.activeRun && workflow.canPromoteToSteer
-            ? promote({
-                ...target,
-                input: {
-                  threadId: target.threadId,
-                  queuedRunId: runId,
-                  targetRunId: workflow.activeRun.id,
-                },
-              })
+            ? (signal: AbortSignal) =>
+                promote(
+                  {
+                    ...target,
+                    input: {
+                      threadId: target.threadId,
+                      queuedRunId: runId,
+                      targetRunId: workflow.activeRun!.id,
+                    },
+                  },
+                  { signal },
+                )
             : null;
-    const result = pending !== null ? await withQueueTimeout(pending) : null;
-    if (activeRequestIdRef.current === requestId) {
+    const outcome =
+      runCommand !== null ? await runAbortableQueueCommand(controller, runCommand) : null;
+    const isCurrent = activeAbortControllerRef.current === controller;
+    if (isCurrent) {
+      activeAbortControllerRef.current = null;
       busyRef.current = false;
-      if (mountedRef.current) setBusyRunId(null);
     }
-    if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
-    if (result === "timeout") {
+    // Always clear this row's spinner if no newer command replaced it, preventing stale spinners after reconnect.
+    if (mountedRef.current && (isCurrent || activeAbortControllerRef.current === null)) {
+      setBusyRunId(null);
+    }
+    if (!mountedRef.current || !isCurrent) return;
+    if (outcome?.timedOut) {
       Dialog.alert(
         action === "remove"
           ? m(msg("Could not remove queued message"))
@@ -308,6 +349,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       );
       return;
     }
+    const result = outcome?.value ?? null;
     if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       Dialog.alert(
@@ -355,7 +397,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               size="compact"
               tone="secondary"
               label={gt("Retry now")}
-              disabled={connectionState === "connecting" || retryCooldown}
+              disabled={retryCooldown}
               onPress={handleRetryConnection}
             />
           ) : null}
@@ -371,26 +413,35 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             disabled={disconnected || activeResuming || activeBusyRunId !== null}
             onPress={async () => {
               if (disconnected || busyRef.current) return;
-              const requestId = ++activeRequestIdRef.current;
+              const controller = new AbortController();
+              activeAbortControllerRef.current = controller;
               busyRef.current = true;
               setResuming(true);
-              const result = await withQueueTimeout(
-                resumeHeldQueue({
-                  ...target,
-                  input: { threadId: target.threadId },
-                }),
+              const outcome = await runAbortableQueueCommand(controller, (signal) =>
+                resumeHeldQueue(
+                  {
+                    ...target,
+                    input: { threadId: target.threadId },
+                  },
+                  { signal },
+                ),
               );
-              if (activeRequestIdRef.current === requestId) {
+              const isCurrent = activeAbortControllerRef.current === controller;
+              if (isCurrent) {
+                activeAbortControllerRef.current = null;
                 busyRef.current = false;
-                if (mountedRef.current) setResuming(false);
               }
-              if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
-              if (result === "timeout") {
+              if (mountedRef.current && (isCurrent || activeAbortControllerRef.current === null)) {
+                setResuming(false);
+              }
+              if (!mountedRef.current || !isCurrent) return;
+              if (outcome.timedOut) {
                 Dialog.alert(gt("Could not resume queue"), gt("Try again."));
                 return;
               }
+              const result = outcome.value;
               // A usage limit holds the queue until the composer's Resume thread continues the run.
-              if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+              if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                 const error = squashAtomCommandFailure(result);
                 Dialog.alert(
                   gt("Could not resume queue"),
