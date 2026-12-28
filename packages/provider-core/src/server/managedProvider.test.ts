@@ -1220,4 +1220,44 @@ describe("makeManagedServerProvider", () => {
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "transitions snapshot to error/unauthenticated when usage-only refresh reports authExpired",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({
+              ...refreshedSnapshot,
+              status: "ready",
+              auth: { status: "authenticated", email: "user@example.com", label: "Plus" },
+            }),
+            checkUsageLimits: Effect.succeed({
+              usageLimits: {
+                checkedAt: "2026-04-10T00:06:00.000Z",
+                windows: [],
+                unavailable: { reason: "probeFailed", message: "JSON-RPC -32603" },
+              },
+              authExpired: {
+                message:
+                  "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+              },
+            }),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          yield* provider.refreshUsage!;
+          const expired = yield* provider.getSnapshot;
+          assert.strictEqual(expired.status, "error");
+          assert.strictEqual(expired.auth.status, "unauthenticated");
+          assert.strictEqual(expired.auth.email, "user@example.com");
+          assert.ok(expired.message?.includes("authentication expired or was revoked"));
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

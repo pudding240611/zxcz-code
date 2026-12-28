@@ -970,10 +970,27 @@ export function EnvironmentProviderSettings({
     readonly instanceId: ProviderInstanceId;
     readonly seq: number;
   } | null>(null);
+  const [managedBusyInstanceId, setManagedBusyInstanceId] = useState<ProviderInstanceId | null>(
+    null,
+  );
+  const selectInstance = useStableCallback((instanceId: ProviderInstanceId) => {
+    setSelectedInstanceId(instanceId);
+    setManagedQuickAuth((previous) => (previous?.instanceId === instanceId ? previous : null));
+  });
   const requestManagedQuickAuth = useStableCallback((instanceId: ProviderInstanceId) => {
     setSelectedInstanceId(instanceId);
     setManagedQuickAuth((previous) => ({ instanceId, seq: (previous?.seq ?? 0) + 1 }));
   });
+  const consumeManagedQuickAuth = useStableCallback((instanceId: ProviderInstanceId) => {
+    setManagedQuickAuth((previous) => (previous?.instanceId === instanceId ? null : previous));
+  });
+  const setManagedInstanceBusy = useStableCallback(
+    (instanceId: ProviderInstanceId, busy: boolean) => {
+      setManagedBusyInstanceId((previous) =>
+        busy ? instanceId : previous === instanceId ? null : previous,
+      );
+    },
+  );
   const actions: ProviderInstanceRowActions = {
     acceptUrlAuthentication,
     runProviderUpdate,
@@ -984,8 +1001,10 @@ export function EnvironmentProviderSettings({
     writeProjectOverride,
     updateModelPreferences: stableUpdateModelPreferences,
     toggleModelFavorite: stableToggleModelFavorite,
-    selectInstance: setSelectedInstanceId,
+    selectInstance,
     requestManagedQuickAuth,
+    consumeManagedQuickAuth,
+    setManagedInstanceBusy,
   };
   // resolveModelPreferences falls back to a fresh `[]`; keep it stable for the rows.
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
@@ -1032,6 +1051,7 @@ export function EnvironmentProviderSettings({
         managedQuickAuthSeq={
           managedQuickAuth?.instanceId === row.instanceId ? managedQuickAuth.seq : 0
         }
+        isManagedBusy={managedBusyInstanceId === row.instanceId}
         actions={actions}
       />
     );
@@ -1300,6 +1320,8 @@ interface ProviderInstanceRowActions {
   readonly toggleModelFavorite: ReturnType<typeof useToggleEnvironmentModelFavorite>;
   readonly selectInstance: (instanceId: ProviderInstanceId) => void;
   readonly requestManagedQuickAuth: (instanceId: ProviderInstanceId) => void;
+  readonly consumeManagedQuickAuth: (instanceId: ProviderInstanceId) => void;
+  readonly setManagedInstanceBusy: (instanceId: ProviderInstanceId, busy: boolean) => void;
 }
 
 const NO_MODELS: ReadonlyArray<string> = [];
@@ -1325,6 +1347,7 @@ function ProviderInstanceRow({
   modelPreferences,
   favorites,
   managedQuickAuthSeq,
+  isManagedBusy,
   actions,
 }: {
   readonly environmentId: EnvironmentId;
@@ -1348,6 +1371,7 @@ function ProviderInstanceRow({
     | undefined;
   readonly favorites: UnifiedSettings["favorites"];
   readonly managedQuickAuthSeq: number;
+  readonly isManagedBusy: boolean;
   readonly actions: ProviderInstanceRowActions;
 }) {
   const gt = useGT();
@@ -1394,9 +1418,21 @@ function ProviderInstanceRow({
       : null,
     m,
   );
+  const installStateQuery = useEnvironmentQuery(
+    canQuickAuthenticate && codexSetupMode === "managed"
+      ? serverEnvironment.providerInstallState({ environmentId, input: { instanceId } })
+      : null,
+    m,
+  );
   const authFlowPhase = authStateQuery.data?.phase;
+  const installPhase = installStateQuery.data?.phase;
   const isAuthFlowActive =
-    authFlowPhase === "starting" || authFlowPhase === "waiting" || authFlowPhase === "verifying";
+    authFlowPhase === "starting" ||
+    authFlowPhase === "waiting" ||
+    authFlowPhase === "verifying" ||
+    installPhase === "downloading" ||
+    installPhase === "extracting" ||
+    installPhase === "verifying";
   const scrollAuthSectionIntoView = () => {
     requestAnimationFrame(() => {
       document
@@ -1405,7 +1441,7 @@ function ProviderInstanceRow({
     });
   };
   const handleQuickAuthenticate = useStableCallback(() => {
-    if (!canQuickAuthenticate || isQuickAuthenticating || isAuthFlowActive) return;
+    if (!canQuickAuthenticate || isQuickAuthenticating || isAuthFlowActive || isManagedBusy) return;
     const begin = () => {
       if (codexSetupMode === "managed") {
         actions.requestManagedQuickAuth(instanceId);
@@ -1436,9 +1472,12 @@ function ProviderInstanceRow({
         });
     };
     const reauthRequired = isProviderReauthRequired(liveProvider);
+    const mayInterruptExistingSession =
+      liveProvider.auth.status === "authenticated" ||
+      reauthRequired ||
+      Boolean(liveProvider.auth.email?.trim());
     if (
-      !reauthRequired &&
-      liveProvider.auth.status === "authenticated" &&
+      mayInterruptExistingSession &&
       (liveProvider.driver === "codex" || liveProvider.driver === "claudeAgent")
     ) {
       const confirmMessage =
@@ -1481,7 +1520,7 @@ function ProviderInstanceRow({
         readOnly ? undefined : (action) => actions.acceptUrlAuthentication(instanceId, action)
       }
       onQuickAuthenticate={canQuickAuthenticate ? handleQuickAuthenticate : undefined}
-      isQuickAuthenticating={isQuickAuthenticating || isAuthFlowActive}
+      isQuickAuthenticating={isQuickAuthenticating || isAuthFlowActive || isManagedBusy}
       instanceId={instanceId}
       instance={instance}
       driverOption={driverOption}
@@ -1522,6 +1561,8 @@ function ProviderInstanceRow({
             enabled={resolveProviderInstanceEnabled(instance)}
             readOnly={readOnly}
             quickAuthRequest={managedQuickAuthSeq}
+            onQuickAuthConsumed={() => actions.consumeManagedQuickAuth(instanceId)}
+            onBusyChange={(busy) => actions.setManagedInstanceBusy(instanceId, busy)}
             onModeChange={(setupMode) =>
               actions.enableInstance(instanceId, {
                 ...instance,

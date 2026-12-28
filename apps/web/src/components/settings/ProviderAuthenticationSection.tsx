@@ -336,9 +336,10 @@ export function ProviderAuthenticationSection({
                           },
                         }),
                       );
+                    const mayInterruptExistingSession =
+                      signedIn || reauthRequired || Boolean(provider.auth.email?.trim());
                     if (
-                      signedIn &&
-                      !reauthRequired &&
+                      mayInterruptExistingSession &&
                       (provider.driver === "codex" || provider.driver === "claudeAgent")
                     ) {
                       const confirmMessage =

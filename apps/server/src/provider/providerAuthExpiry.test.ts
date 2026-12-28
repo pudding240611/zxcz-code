@@ -36,7 +36,7 @@ describe("isProviderAuthExpiredMessage", () => {
 });
 
 describe("isProviderAuthExpiredError", () => {
-  it("extracts nested auth expiration signals before RPC normalization", () => {
+  it("extracts nested auth expiration signals and prioritizes explicit inner 403/429/5xx status codes", () => {
     expect(
       isProviderAuthExpiredError({
         code: -32603,
@@ -47,5 +47,14 @@ describe("isProviderAuthExpiredError", () => {
     expect(isProviderAuthExpiredError({ status: 401, message: "Request failed" })).toBe(true);
     expect(isProviderAuthExpiredError({ status: 403, message: "unauthorized" })).toBe(false);
     expect(isProviderAuthExpiredError({ status: 503, message: "invalid_grant" })).toBe(false);
+    expect(isProviderAuthExpiredError({ message: "Unauthorized", data: { status: 403 } })).toBe(
+      false,
+    );
+    expect(isProviderAuthExpiredError({ message: "Unauthorized", response: { status: 503 } })).toBe(
+      false,
+    );
+    expect(isProviderAuthExpiredError({ message: "Unauthorized", data: { status: 429 } })).toBe(
+      false,
+    );
   });
 });

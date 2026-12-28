@@ -107,6 +107,8 @@ interface CodexSetupSectionProps {
   readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
   readonly quickAuthRequest?: number | undefined;
+  readonly onQuickAuthConsumed?: (() => void) | undefined;
+  readonly onBusyChange?: ((busy: boolean) => void) | undefined;
   readonly onSignInCancelled?: (() => void) | undefined;
 }
 
@@ -281,6 +283,8 @@ function ManagedCodexSetup({
   presentation,
   displayName,
   quickAuthRequest = 0,
+  onQuickAuthConsumed,
+  onBusyChange,
   onSignInCancelled,
 }: CodexSetupSectionProps & {
   readonly autoStart: boolean;
@@ -741,7 +745,16 @@ function ManagedCodexSetup({
     </Button>
   );
   const lastQuickAuthRequestRef = useRef(0);
+  const reportBusy = useEffectEvent((nextBusy: boolean) => {
+    onBusyChange?.(nextBusy);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- shares ManagedCodexSetup local busy/install state with parent list card and status row buttons
+  useEffect(() => {
+    reportBusy(busy);
+    return () => reportBusy(false);
+  }, [busy]);
   const triggerQuickAuth = useEffectEvent(() => {
+    onQuickAuthConsumed?.();
     if (unavailable || busy) return;
     if (authenticated) {
       void setup("chatgpt-change-account");

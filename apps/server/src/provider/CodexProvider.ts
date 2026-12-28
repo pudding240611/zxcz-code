@@ -1092,6 +1092,14 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
               message: rateLimits.failure,
             }),
             ...(baseAuth ? { auth: baseAuth } : {}),
+            ...(rateLimits.authExpired
+              ? {
+                  authExpired: {
+                    message:
+                      "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                  },
+                }
+              : {}),
           };
         }
         const workspaceId = rateLimits.accountId?.trim() || undefined;
@@ -1122,15 +1130,24 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
           }),
         ),
       ),
-      Effect.catch((error) =>
-        Effect.succeed(
-          makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            message: codexRateLimitsFailureMessage(error),
-          }),
-        ),
-      ),
+      Effect.catch((error) => {
+        const usageLimits = makeUnavailableUsageLimits({
+          checkedAt,
+          reason: "probeFailed",
+          message: codexRateLimitsFailureMessage(error),
+        });
+        return Effect.succeed(
+          isProviderAuthExpiredError(error)
+            ? {
+                usageLimits,
+                authExpired: {
+                  message:
+                    "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                },
+              }
+            : usageLimits,
+        );
+      }),
     );
 });
 
