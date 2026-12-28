@@ -2337,6 +2337,8 @@
   "1395af685dd98577": "{count, plural, one {Neuester Commit wird angezeigt} other {Die neuesten {count} Commits werden angezeigt}}",
   "2ce4093145c9d1f6": "Repository: {name}",
   "92a158ea21dc6f4a": "Vergleich von {head} mit {base}",
+  "635dbcb9b3b3fedb": "Base branch selection requires a newer remote runner. Currently {base}",
+  "8285384ad86bbb30": "Base branch selection requires a newer remote runner.",
   "6efc34b886beecce": "Vergleichsziel ändern. Aktuell {base}",
   "9f3c66227b07a020": "Remote-Version von {ref} verwenden",
   "3fcbda886cc99531": "Nur Remote",

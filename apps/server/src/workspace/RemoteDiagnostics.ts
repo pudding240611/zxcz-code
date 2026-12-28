@@ -37,6 +37,7 @@ export type RemoteDiagPhase =
   | "operation_slot_reject"
   | "git_rpc"
   | "read_local_status"
+  | "read_list_refs"
   | "read_branch_commits"
   | "read_diff_preview"
   | "read_file_contents"
@@ -68,6 +69,7 @@ export type RemoteDiagToolName =
   | "read_workspace_changes"
   | "read_git_log"
   | "read_git_blob"
+  | "read_git_refs"
   | "initialize"
   | "tools/list"
   | "unknown_tool";
@@ -222,6 +224,7 @@ const ALLOWED_PHASES = new Set<RemoteDiagPhase>([
   "operation_slot_reject",
   "git_rpc",
   "read_local_status",
+  "read_list_refs",
   "read_branch_commits",
   "read_diff_preview",
   "read_file_contents",
@@ -254,6 +257,7 @@ const ALLOWED_TOOLS = new Set<RemoteDiagToolName>([
   "read_workspace_changes",
   "read_git_log",
   "read_git_blob",
+  "read_git_refs",
   "initialize",
   "tools/list",
   "unknown_tool",

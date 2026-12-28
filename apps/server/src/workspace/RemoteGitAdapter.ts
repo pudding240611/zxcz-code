@@ -19,6 +19,9 @@ import {
   type ReviewDiffPreviewResult,
   type ReviewDiffPreviewSource,
   type VcsBranchStatus,
+  type VcsListRefsInput,
+  type VcsListRefsResult,
+  type VcsRef,
   type VcsStatusLocalResult,
   type VcsSubRepositorySummary,
   VcsUnsupportedOperationError,
@@ -1636,6 +1639,11 @@ function assertSubRepoGitToolSupported(
       "Full-file context expansion is not supported for modified or historical files in remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_blob').",
     );
   }
+  if (toolName === "read_git_refs") {
+    throw makeUserGitError(
+      "Remote branch listing is not supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_refs').",
+    );
+  }
   throw makeUserGitError(
     `Remote runner does not support multi-repository sub_repo targeting for '${toolName}'.`,
   );
@@ -2121,6 +2129,7 @@ async function acquirePooledReadOnlySession(
 type RemoteGitOperationPhase =
   | "git_rpc"
   | "read_local_status"
+  | "read_list_refs"
   | "read_branch_commits"
   | "read_diff_preview"
   | "read_file_contents"
@@ -2295,6 +2304,28 @@ function makeLocalStatusCacheKey(
     binding.remoteProject,
     hashRemoteToken(token),
     encodeCacheOptionalString(subRepo),
+  ]);
+}
+
+function makeListRefsCacheKey(
+  binding: RemoteBinding,
+  token: string,
+  subRepo: string | undefined,
+  refKind: "all" | "local" | "remote",
+  query: string | undefined,
+  cursor: number,
+  limit: number,
+): string {
+  return JSON.stringify([
+    "listRefs",
+    binding.mcpEndpoint,
+    binding.remoteProject,
+    hashRemoteToken(token),
+    encodeCacheOptionalString(subRepo),
+    refKind,
+    encodeCacheOptionalString(query),
+    cursor,
+    limit,
   ]);
 }
 
@@ -2565,6 +2596,10 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   parsed.subRepos.length > 0 &&
                   supportsSubRepoGitTool(client.capabilities, client.rawTools, "review_changes") &&
                   supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_log");
+                const remoteRefsSupported =
+                  ctx.subRepo === undefined && parsed.subRepos.length > 0
+                    ? supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_refs")
+                    : false;
                 return {
                   isRepo: false,
                   hasPrimaryRemote: false,
@@ -2579,8 +2614,13 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                     ? { subReposTruncated: true }
                     : {}),
                   ...(subRepoHistorySupported ? { subRepoHistorySupported: true } : {}),
+                  remoteRefsSupported,
                 } satisfies VcsStatusLocalResult;
               }
+              const remoteRefsSupported =
+                ctx.subRepo !== undefined
+                  ? supportsSubRepoGitTool(client.capabilities, client.rawTools, "read_git_refs")
+                  : client.rawTools.has("read_git_refs");
               return {
                 isRepo: true,
                 hasPrimaryRemote: false,
@@ -2597,6 +2637,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   insertions: parsed.insertions,
                   deletions: parsed.deletions,
                 },
+                remoteRefsSupported,
               } satisfies VcsStatusLocalResult;
             };
 
@@ -2644,6 +2685,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   refName: null,
                   hasWorkingTreeChanges: false,
                   workingTree: { files: [], insertions: 0, deletions: 0 },
+                  remoteRefsSupported: false,
                 } satisfies VcsStatusLocalResult;
               }
               let totalInsertions = 0;
@@ -2670,6 +2712,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
                   insertions: totalInsertions,
                   deletions: totalDeletions,
                 },
+                remoteRefsSupported: client.rawTools.has("read_git_refs"),
               } satisfies VcsStatusLocalResult;
             } catch (err) {
               if (!(err instanceof Error && userDetailByError.has(err))) throw err;
@@ -2695,6 +2738,266 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
     });
   },
 );
+
+const MAX_REMOTE_LIST_REFS_RUNNER_LIMIT = 500;
+const DEFAULT_REMOTE_LIST_REFS_PAGE_LIMIT = 100;
+const MAX_REMOTE_LIST_REFS_PAGE_LIMIT = 200;
+const SYMBOLIC_REF_HEADROOM = 2;
+
+interface ParsedRemoteGitRefs {
+  readonly refs: ReadonlyArray<VcsRef>;
+  readonly commitByName: ReadonlyMap<string, string>;
+  readonly hasPrimaryRemote: boolean;
+  readonly truncated: boolean;
+}
+
+const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+
+function parseReadGitRefsRecord(
+  output: Readonly<Record<string, unknown>>,
+  kind: "local" | "remote",
+  expectedSubRepo?: string | undefined,
+): ParsedRemoteGitRefs {
+  if (output.ref_kind !== undefined && output.ref_kind !== kind) {
+    throw makeUserGitError("Remote tool 'read_git_refs' returned a mismatched ref_kind.");
+  }
+  const returnedSubRepo = output.sub_repo ?? undefined;
+  if (
+    expectedSubRepo !== undefined
+      ? returnedSubRepo !== expectedSubRepo
+      : returnedSubRepo !== undefined
+  ) {
+    throw makeUserGitError("Remote tool 'read_git_refs' returned a mismatched sub_repo.");
+  }
+  if (!Array.isArray(output.refs)) {
+    throw makeUserGitError("Remote tool 'read_git_refs' returned a malformed ref list.");
+  }
+  const expectedPrefix = kind === "local" ? "refs/heads/" : "refs/remotes/";
+  const refs: VcsRef[] = [];
+  const commitByName = new Map<string, string>();
+  const seen = new Set<string>();
+  let hasPrimaryRemote = false;
+
+  for (const rawItem of output.refs) {
+    const rec = asJsonRecord(rawItem);
+    if (!rec) continue;
+    const name = sanitizeRemoteBranch(rec.name);
+    if (name === null) continue;
+    if (typeof rec.full_ref !== "string" || rec.full_ref !== `${expectedPrefix}${name}`) {
+      continue;
+    }
+    const commitSha =
+      typeof rec.commit === "string" && FULL_COMMIT_SHA_PATTERN.test(rec.commit.trim())
+        ? rec.commit.trim().toLowerCase()
+        : undefined;
+
+    if (kind === "remote") {
+      const slashIdx = name.indexOf("/");
+      if (slashIdx <= 0 || slashIdx >= name.length - 1) continue;
+      const remoteName = sanitizeRemoteBranch(name.slice(0, slashIdx));
+      if (remoteName === null) continue;
+      hasPrimaryRemote = true;
+      if (rec.is_symbolic === true) continue;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (commitSha !== undefined) commitByName.set(name, commitSha);
+      refs.push({
+        name,
+        isRemote: true,
+        remoteName,
+        current: false,
+        isDefault: false,
+        worktreePath: null,
+      });
+    } else {
+      if (rec.is_symbolic === true) continue;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (commitSha !== undefined) commitByName.set(name, commitSha);
+      refs.push({
+        name,
+        current: rec.is_head === true,
+        isDefault: name === "main" || name === "master",
+        worktreePath: null,
+      });
+    }
+  }
+
+  return {
+    refs,
+    commitByName,
+    hasPrimaryRemote,
+    truncated: output.truncated === true,
+  };
+}
+
+async function resolveRemoteBaseRefCommit(input: {
+  readonly client: ReadOnlyRemoteGitClient;
+  readonly subRepo?: string | undefined;
+  readonly explicitBaseRef: string;
+}): Promise<string | null> {
+  const canReadRefs =
+    input.subRepo !== undefined
+      ? supportsSubRepoGitTool(input.client.capabilities, input.client.rawTools, "read_git_refs")
+      : input.client.rawTools.has("read_git_refs");
+  if (!canReadRefs) return null;
+  const sanitized = sanitizeRemoteBranch(input.explicitBaseRef);
+  if (sanitized === null || sanitized.startsWith("-")) return null;
+
+  const lookup = async (kind: "local" | "remote"): Promise<string | null> => {
+    try {
+      const output = await input.client.callTool("read_git_refs", {
+        ref_kind: kind,
+        prefix: sanitized,
+        limit: 10,
+        ...(input.subRepo !== undefined ? { sub_repo: input.subRepo } : {}),
+      });
+      const parsed = parseReadGitRefsRecord(output, kind, input.subRepo);
+      return parsed.commitByName.get(sanitized) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (sanitized.includes("/")) {
+    const [localSha, remoteSha] = await Promise.all([lookup("local"), lookup("remote")]);
+    return localSha ?? remoteSha;
+  }
+  return lookup("local");
+}
+
+export const readRemoteListRefsIfRemote = Effect.fn("RemoteGitAdapter.readListRefs")(function* (
+  input: VcsListRefsInput,
+  options?: RemoteGitTransportOptions,
+): Effect.fn.Return<VcsListRefsResult | null, GitCommandError> {
+  const ctx = yield* resolveRemoteContext(
+    "RemoteGitAdapter.readListRefs",
+    "remote read_git_refs",
+    input.cwd,
+    "read_list_refs",
+    options?.capturedServices,
+    options?.diag,
+    { allowSubRepo: true },
+  );
+  if (!ctx) return null;
+
+  const requestedKind = input.refKind ?? "all";
+  const cursor = Math.max(0, Math.floor(input.cursor ?? 0));
+  const pageLimit = Math.min(
+    MAX_REMOTE_LIST_REFS_PAGE_LIMIT,
+    Math.max(1, Math.floor(input.limit ?? DEFAULT_REMOTE_LIST_REFS_PAGE_LIMIT)),
+  );
+  const trimmedQuery = input.query?.trim();
+  const normalizedQuery =
+    trimmedQuery !== undefined && trimmedQuery.length > 0 ? trimmedQuery : undefined;
+  const runnerLimit = Math.min(
+    MAX_REMOTE_LIST_REFS_RUNNER_LIMIT,
+    Math.max(1, cursor + pageLimit + 1 + SYMBOLIC_REF_HEADROOM),
+  );
+  const cacheKey = makeListRefsCacheKey(
+    ctx.binding,
+    ctx.token,
+    ctx.subRepo,
+    requestedKind,
+    normalizedQuery,
+    cursor,
+    pageLimit,
+  );
+
+  const runFetch = async (client: ReadOnlyRemoteGitClient): Promise<VcsListRefsResult> => {
+    if (ctx.subRepo !== undefined) {
+      assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_git_refs");
+    } else if (!client.rawTools.has("read_git_refs")) {
+      throw makeUserGitError(
+        "Remote branch listing is not supported by this remote runner (missing 'read_git_refs').",
+      );
+    }
+
+    const callKind = async (kind: "local" | "remote"): Promise<ParsedRemoteGitRefs> => {
+      const output = await client.callTool("read_git_refs", {
+        ref_kind: kind,
+        limit: runnerLimit,
+        ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
+        ...(normalizedQuery !== undefined ? { query: normalizedQuery } : {}),
+      });
+      return parseReadGitRefsRecord(output, kind, ctx.subRepo);
+    };
+
+    let allRefs: ReadonlyArray<VcsRef>;
+    let hasPrimaryRemote = false;
+    let runnerTruncated = false;
+
+    if (requestedKind === "local") {
+      const local = await callKind("local");
+      allRefs = local.refs;
+      runnerTruncated = local.truncated;
+    } else if (requestedKind === "remote") {
+      const remote = await callKind("remote");
+      allRefs = remote.refs;
+      hasPrimaryRemote = remote.hasPrimaryRemote;
+      runnerTruncated = remote.truncated;
+    } else {
+      const [local, remote] = await Promise.all([callKind("local"), callKind("remote")]);
+      allRefs = [...local.refs, ...remote.refs];
+      hasPrimaryRemote = remote.hasPrimaryRemote;
+      runnerTruncated = local.truncated || remote.truncated;
+    }
+
+    const pageRefs = allRefs.slice(cursor, cursor + pageLimit);
+    const maxCursorCap =
+      requestedKind === "all"
+        ? MAX_REMOTE_LIST_REFS_RUNNER_LIMIT * 2
+        : MAX_REMOTE_LIST_REFS_RUNNER_LIMIT;
+    const hasMoreWithinFetched = cursor + pageLimit < allRefs.length;
+    const canFetchMoreAfterFilter =
+      runnerTruncated && runnerLimit < MAX_REMOTE_LIST_REFS_RUNNER_LIMIT;
+    const nextCursor =
+      cursor + pageLimit < maxCursorCap && (hasMoreWithinFetched || canFetchMoreAfterFilter)
+        ? cursor + pageLimit
+        : null;
+
+    return {
+      isAtRepositoryRoot: true,
+      refs: pageRefs,
+      isRepo: true,
+      hasPrimaryRemote,
+      nextCursor,
+      totalCount: allRefs.length,
+    } satisfies VcsListRefsResult;
+  };
+
+  return yield* Effect.tryPromise({
+    try: (signal) =>
+      input.refresh === true
+        ? withReadOnlyMcpClient(
+            ctx,
+            options?.transport,
+            signal,
+            runFetch,
+            options?.enableSessionPool,
+            { phase: "read_list_refs", fileCount: (res) => res.refs.length },
+          )
+        : runWithOptionalRemoteReadCache({
+            ctx,
+            options,
+            signal,
+            cacheKey,
+            fn: runFetch,
+            opDiag: {
+              phase: "read_list_refs",
+              fileCount: (res) => res.refs.length,
+            },
+          }),
+    catch: (cause) =>
+      makeGitCommandError(
+        "RemoteGitAdapter.readListRefs",
+        "remote read_git_refs",
+        input.cwd,
+        resolveGitErrorDetail(cause, "Failed to list remote workspace Git refs."),
+        cause,
+      ),
+  });
+});
 
 const MAX_BRANCH_LOG_COMMITS = 100;
 
@@ -3628,6 +3931,17 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 resolvedBaseLabel = scan.resolvedBaseLabel;
                 logTruncatedWithoutBase = scan.logTruncatedWithoutBase;
                 if (scan.resultIncomplete) resultIncomplete = true;
+              }
+
+              if (explicitBaseRef && !baseCommit) {
+                baseCommit = await resolveRemoteBaseRefCommit({
+                  client,
+                  ...(ctx.subRepo !== undefined ? { subRepo: ctx.subRepo } : {}),
+                  explicitBaseRef,
+                });
+                if (baseCommit) {
+                  resolvedBaseLabel = explicitBaseRef;
+                }
               }
 
               if (explicitBaseRef && !baseCommit) {

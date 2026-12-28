@@ -39,6 +39,11 @@ const state = vi.hoisted(() => ({
     readonly cwd: string;
     readonly sourceKind?: string;
     readonly commitSha?: string;
+    readonly baseRef?: string;
+  }>,
+  listRefsCalls: [] as Array<{
+    readonly cwd: string;
+    readonly refKind?: string;
   }>,
   previewAtom: null as unknown as ResultAtom<ReviewDiffPreviewResult>,
   patch: null as unknown as ResultAtom<ReviewDiffPreviewSource>,
@@ -55,12 +60,13 @@ vi.mock("~/state/review", () => ({
     diffPreview: ({
       input,
     }: {
-      input: { cwd: string; sourceKind?: string; commitSha?: string };
+      input: { cwd: string; sourceKind?: string; commitSha?: string; baseRef?: string };
     }) => {
       state.previewCalls.push({
         cwd: input.cwd,
         ...(input.sourceKind !== undefined ? { sourceKind: input.sourceKind } : {}),
         ...(input.commitSha !== undefined ? { commitSha: input.commitSha } : {}),
+        ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
       });
       return state.previewAtom;
     },
@@ -76,8 +82,10 @@ vi.mock("~/state/review", () => ({
 vi.mock("~/state/vcs", () => ({
   vcsEnvironment: {
     status: ({ input }: { input: { cwd: string } }) => state.statusByCwd.get(input.cwd)!,
-    listRefs: ({ input }: { input: { refKind: "local" | "remote" } }) =>
-      input.refKind === "local" ? state.localRefs : state.remoteRefs,
+    listRefs: ({ input }: { input: { cwd: string; refKind: "local" | "remote" } }) => {
+      state.listRefsCalls.push({ cwd: input.cwd, refKind: input.refKind });
+      return input.refKind === "local" ? state.localRefs : state.remoteRefs;
+    },
   },
 }));
 vi.mock("~/state/entities", () => ({
@@ -118,10 +126,17 @@ vi.mock("./DiffFilePathCopyButton", () => ({ DiffFilePathCopyButton: () => null 
 import DiffPanel from "./DiffPanel";
 import { useDiffPanelStore } from "~/diffPanelStore";
 
-function setupUmbrellaHarness(subRepoHistorySupported: boolean) {
+function setupUmbrellaHarness(
+  subRepoHistorySupported: boolean,
+  remoteRefsSupported: boolean = subRepoHistorySupported,
+) {
   const thread = makeThreadFixture({
     id: ThreadId.make(
-      subRepoHistorySupported ? "thread-subrepo-full-history" : "thread-subrepo-legacy",
+      subRepoHistorySupported
+        ? remoteRefsSupported
+          ? "thread-subrepo-full-history"
+          : "thread-subrepo-legacy-refs"
+        : "thread-subrepo-legacy",
     ),
     projectId: ProjectId.make("umbrella-ui"),
     worktreePath: null,
@@ -133,23 +148,36 @@ function setupUmbrellaHarness(subRepoHistorySupported: boolean) {
   state.thread = thread;
   state.threadRef = threadRef;
   state.previewCalls = [];
+  state.listRefsCalls = [];
   state.config = Atom.make(null);
   state.localRefs = Atom.make(
     AsyncResult.success<VcsListRefsResult, Error>({
       isRepo: true,
-      hasPrimaryRemote: false,
+      hasPrimaryRemote: true,
       nextCursor: null,
-      totalCount: 1,
-      refs: [{ name: "main", isDefault: true, current: false, worktreePath: null }],
+      totalCount: 2,
+      refs: [
+        { name: "main", isDefault: true, current: false, worktreePath: null },
+        { name: "release/1.0", isDefault: false, current: false, worktreePath: null },
+      ],
     }),
   );
   state.remoteRefs = Atom.make(
     AsyncResult.success<VcsListRefsResult, Error>({
       isRepo: true,
-      hasPrimaryRemote: false,
+      hasPrimaryRemote: true,
       nextCursor: null,
-      totalCount: 0,
-      refs: [],
+      totalCount: 1,
+      refs: [
+        {
+          name: "origin/develop",
+          isRemote: true,
+          remoteName: "origin",
+          isDefault: false,
+          current: false,
+          worktreePath: null,
+        },
+      ],
     }),
   );
   state.statusByCwd = new Map<string, ResultAtom<VcsStatusResult>>([
@@ -169,6 +197,7 @@ function setupUmbrellaHarness(subRepoHistorySupported: boolean) {
           ],
           subReposTruncated: false,
           ...(subRepoHistorySupported ? { subRepoHistorySupported: true } : {}),
+          remoteRefsSupported,
           hasUpstream: false,
           aheadCount: 0,
           behindCount: 0,
@@ -341,4 +370,65 @@ it("keeps branch scope disabled and routes remote sub-repo to Uncommitted on leg
   const changesItem = page.getByRole("menuitemradio", { name: "Changes" });
   await expect.element(changesItem).toBeVisible();
   await expect.element(changesItem).toHaveAttribute("aria-disabled", "true");
+});
+
+it("allows picking a non-default base branch on remote sub-repos when remoteRefsSupported is true", async () => {
+  using ctx = setupUmbrellaHarness(true, true);
+  await using _screen = await render(
+    <RegistryContext.Provider value={ctx.registry}>
+      <DiffPanel composerDraftTarget={ctx.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext.Provider>,
+  );
+
+  expect(state.listRefsCalls).toEqual(
+    expect.arrayContaining([
+      { cwd: FE_CWD, refKind: "local" },
+      { cwd: FE_CWD, refKind: "remote" },
+    ]),
+  );
+
+  const baseTrigger = page.getByRole("combobox", { name: /Change comparison target/i });
+  await expect.element(baseTrigger).toBeVisible();
+  await expect.element(baseTrigger).toBeEnabled();
+  await userEvent.click(baseTrigger);
+
+  const releaseOption = page.getByRole("option", { name: "release/1.0" });
+  await expect.element(releaseOption).toBeVisible();
+  await userEvent.click(releaseOption);
+
+  expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ctx.threadRef)]).toMatchObject({
+    kind: "branch",
+    baseRef: "release/1.0",
+  });
+  expect(state.previewCalls.some((c) => c.cwd === FE_CWD && c.baseRef === "release/1.0")).toBe(
+    true,
+  );
+});
+
+it("disables base-branch picker and skips vcs.listRefs when remoteRefsSupported is false", async () => {
+  using ctx = setupUmbrellaHarness(true, false);
+  await using _screen = await render(
+    <RegistryContext.Provider value={ctx.registry}>
+      <DiffPanel composerDraftTarget={ctx.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext.Provider>,
+  );
+
+  expect(state.listRefsCalls).toHaveLength(0);
+  const disabledTrigger = page.getByRole("button", {
+    name: /Base branch selection requires a newer remote runner/i,
+  });
+  await expect.element(disabledTrigger).toBeVisible();
+  await expect.element(disabledTrigger).toBeDisabled();
+});
+
+it("waits for git status capabilities before firing vcs.listRefs while status is pending", async () => {
+  using ctx = setupUmbrellaHarness(true, false);
+  state.statusByCwd.set(UMBRELLA_CWD, Atom.make(AsyncResult.initial<VcsStatusResult, Error>(true)));
+  await using _screen = await render(
+    <RegistryContext.Provider value={ctx.registry}>
+      <DiffPanel composerDraftTarget={ctx.threadRef} workspaceMutationId={null} visible />
+    </RegistryContext.Provider>,
+  );
+
+  expect(state.listRefsCalls).toHaveLength(0);
 });

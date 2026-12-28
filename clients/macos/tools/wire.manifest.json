@@ -256,7 +256,7 @@
       "stream": true,
       "paramsHash": "43ebb04d47f106b3",
       "resultHash": "98001f6127416f77",
-      "streamHash": "6e2718e6ea0fe2b2",
+      "streamHash": "c941f90f91269233",
       "errorsHash": "74234e98afe7498f"
     },
     {
@@ -311,7 +311,7 @@
       "name": "vcs.refreshStatus",
       "stream": false,
       "paramsHash": "3b7b218b76f3dd11",
-      "resultHash": "e6f0b6748e51d805",
+      "resultHash": "fe26493f56f6ea58",
       "streamHash": null,
       "errorsHash": "74234e98afe7498f"
     },

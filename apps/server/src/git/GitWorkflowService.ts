@@ -46,6 +46,7 @@ import {
 import {
   invalidateRemoteGitCacheForCwd,
   readRemoteBranchStatusIfRemote,
+  readRemoteListRefsIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "../workspace/RemoteGitAdapter.ts";
 
@@ -620,12 +621,18 @@ export const make = Effect.gen(function* () {
         );
       },
     ),
-    listRefs: Effect.fn("GitWorkflowService.listRefs")(function (input) {
-      return detectGitRepositoryForCommand("GitWorkflowService.listRefs", input.cwd).pipe(
-        Effect.flatMap((isGitRepository) =>
-          isGitRepository ? git.listRefs(input) : Effect.succeed(nonRepositoryListRefs()),
-        ),
+    listRefs: Effect.fn("GitWorkflowService.listRefs")(function* (input) {
+      const remoteResult = yield* readRemoteListRefsIfRemote(input, {
+        capturedServices: capturedRemoteServices,
+      });
+      if (remoteResult !== null) {
+        return remoteResult;
+      }
+      const isGitRepository = yield* detectGitRepositoryForCommand(
+        "GitWorkflowService.listRefs",
+        input.cwd,
       );
+      return isGitRepository ? yield* git.listRefs(input) : nonRepositoryListRefs();
     }),
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function* (input, options) {
       const destinationPath =

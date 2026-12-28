@@ -2338,6 +2338,8 @@
   "1395af685dd98577": "{count, plural, one {Показан последний {count} коммит} few {Показаны последние {count} коммита} many {Показаны последние {count} коммитов} other {Показаны последние {count} коммита}}",
   "2ce4093145c9d1f6": "Репозиторий: {name}",
   "92a158ea21dc6f4a": "Сравнение {head} с {base}",
+  "635dbcb9b3b3fedb": "Base branch selection requires a newer remote runner. Currently {base}",
+  "8285384ad86bbb30": "Base branch selection requires a newer remote runner.",
   "6efc34b886beecce": "Изменить цель сравнения. Сейчас {base}",
   "9f3c66227b07a020": "Использовать удалённую версию {ref}",
   "3fcbda886cc99531": "Только удалённая",
