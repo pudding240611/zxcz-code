@@ -2691,6 +2691,47 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   }) as string;
   expect(redactedMixedDiffHunk).toBe(mixedDiffHunk);
 
+  // Leading newline before a numeric runnerId must terminate without looping.
+  expect(
+    numericRunnerPolicy.redact("\n9007199254740993\ntrailing", {
+      reversible: false,
+      mode: "source",
+    }),
+  ).toBe("\n9007199254740993\ntrailing");
+
+  // JSON object keys carrying endpoints, runnerId, or host paths are redacted in both strict and reversible modes.
+  const sensitiveKeysJson = `{"${binding.mcpEndpoint}":"failed","9007199254740993":"err","/Users/fixture-user/app":1}`;
+  const strictRedactedKeys = numericRunnerPolicy.redactMetadata(sensitiveKeysJson) as string;
+  expect(strictRedactedKeys).not.toContain(binding.mcpEndpoint);
+  expect(strictRedactedKeys).not.toContain("9007199254740993");
+  expect(strictRedactedKeys).not.toContain("/Users/fixture-user/app");
+  expect(() => JSON.parse(strictRedactedKeys)).not.toThrow();
+
+  const reversibleRedactedKeys = numericRunnerPolicy.redact(sensitiveKeysJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleRedactedKeys).not.toContain(binding.mcpEndpoint);
+  expect(reversibleRedactedKeys).not.toContain("9007199254740993");
+  expect(reversibleRedactedKeys).not.toContain("/Users/fixture-user/app");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "keys.json",
+          edits: [{ old_text: reversibleRedactedKeys, new_text: reversibleRedactedKeys }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "keys.json",
+        edits: [{ old_text: sensitiveKeysJson, new_text: sensitiveKeysJson }],
+      },
+    ],
+  });
+
   const reversibleNumericJson = numericRunnerPolicy.redact(numericJson, {
     reversible: true,
     mode: "source",
@@ -2790,6 +2831,33 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     }),
   ).toMatchObject({
     changes: [{ path: "tz.json", edits: [{ old_text: tzJsonSource, new_text: tzJsonSource }] }],
+  });
+
+  // Unicode-escaped placeholder lookalike inside a JSON string cannot collide with the per-call CSPRNG sentinel.
+  const escapedLookalikeJson =
+    '{"note":"\\u005f\\u005fWS_000000000000000000000000000000000000__ /Users/fixture-user/app"}';
+  const maskedLookalikeJson = numericRunnerPolicy.redact(escapedLookalikeJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLookalikeJson).not.toContain("/Users/fixture-user/app");
+  expect(maskedLookalikeJson).toContain("\\u005f\\u005fWS_000000000000000000000000000000000000__");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "lookalike.json",
+          edits: [{ old_text: maskedLookalikeJson, new_text: maskedLookalikeJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "lookalike.json",
+        edits: [{ old_text: escapedLookalikeJson, new_text: escapedLookalikeJson }],
+      },
+    ],
   });
 
   // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)

@@ -4049,7 +4049,7 @@ effectIt.effect(
               getGitStatusCalled = true;
               return {
                 output: {
-                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} Authorization: Bearer secret-token-123`,
+                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} Authorization: Bearer short123 header Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Bearer proxy456`,
                 },
               };
             }
@@ -4069,7 +4069,9 @@ effectIt.effect(
         expect(innerErr.detail).not.toContain("git@runner.example");
         expect(innerErr.detail).not.toContain(binding.mcpEndpoint);
         expect(innerErr.detail).not.toContain("10.24.0.9");
-        expect(innerErr.detail).not.toContain("secret-token-123");
+        expect(innerErr.detail).not.toContain("short123");
+        expect(innerErr.detail).not.toContain("dXNlcjpwYXNz");
+        expect(innerErr.detail).not.toContain("proxy456");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {

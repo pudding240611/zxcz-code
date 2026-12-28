@@ -77,6 +77,17 @@ import {
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
+const INLINE_AUTH_HEADER_PATTERN =
+  /\b((?:Proxy-)?Authorization)\s*[:=]\s*(?:(?:Bearer|Basic|Digest|Token|Negotiate)\s+[^\s"',;}\]]+|[^\s"',;}\]]+)/gi;
+
+function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {
+  const scrubInlineAuth = (text: string) =>
+    text.replace(
+      INLINE_AUTH_HEADER_PATTERN,
+      (_match, header: string) => `${header}: ${REDACTED_SECRET}`,
+    );
+  return scrubInlineAuth(scrubSecrets(redact(scrubInlineAuth(value))));
+}
 const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
   "merge_commit_parent_policy_required",
   "not_a_git_repo",
@@ -2026,7 +2037,7 @@ function makeReadOnlyGitClient(
       emitRpc(tool, startedAt, wire, "error", "tool_error");
       throw makeUserGitError(
         extractGatewayErrorDetail(sc.output, (value) =>
-          scrubSecrets(redactDisplayText(value, "strict")),
+          scrubGatewayErrorText(value, (text) => redactDisplayText(text, "strict")),
         ),
       );
     }

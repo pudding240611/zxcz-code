@@ -482,7 +482,6 @@ const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
 const QUOTED_STRING_SPAN = /"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'/g;
-const RAW_SPAN_SENTINEL = /__WS_00000000000000000000000000000000([0-9a-f]{4})__/g;
 
 interface DecodedJsonStringWithOffsets {
   readonly decoded: string;
@@ -561,15 +560,18 @@ function redactJsonRawTokenReversibly(
   runWithSentinel: (sentinelReplacer: (raw: string) => string) => string,
   maskReversible: (raw: string) => string,
 ): string {
+  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const sentinelRegex = new RegExp(`__WS_${nonceHex}([0-9a-f]{4})__`, "g");
   const originals: Array<string> = [];
   const expandSentinels = (value: string): string =>
-    value.replace(RAW_SPAN_SENTINEL, (_, hex: string) =>
-      expandSentinels(originals[Number.parseInt(hex, 16)]!),
-    );
+    value.replace(sentinelRegex, (full, hex: string) => {
+      const entry = originals[Number.parseInt(hex, 16)];
+      return entry === undefined ? full : expandSentinels(entry);
+    });
   const sentinelReplacer = (raw: string) => {
     const id = originals.length;
     originals.push(expandSentinels(raw));
-    return `__WS_00000000000000000000000000000000${id.toString(16).padStart(4, "0")}__`;
+    return `__WS_${nonceHex}${id.toString(16).padStart(4, "0")}__`;
   };
   const redactedDecoded = runWithSentinel(sentinelReplacer);
   if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
@@ -577,14 +579,15 @@ function redactJsonRawTokenReversibly(
   let out = rawToken.slice(0, offsets[0]!);
   let dPos = 0;
   let lastIndex = 0;
-  for (const match of redactedDecoded.matchAll(RAW_SPAN_SENTINEL)) {
+  for (const match of redactedDecoded.matchAll(sentinelRegex)) {
+    const id = Number.parseInt(match[1]!, 16);
+    const orig = originals[id];
+    if (orig === undefined) continue;
     const mIdx = match.index;
     const literalLen = mIdx - lastIndex;
     const literalEndDPos = dPos + literalLen;
     out += rawToken.slice(offsets[dPos]!, offsets[literalEndDPos]!);
     dPos = literalEndDPos;
-    const id = Number.parseInt(match[1]!, 16);
-    const orig = originals[id]!;
     const spanEndDPos = dPos + orig.length;
     const rawSlice = rawToken.slice(offsets[dPos]!, offsets[spanEndDPos]!);
     out += maskReversible(rawSlice);
@@ -608,7 +611,7 @@ function previousNonWhitespaceCharSkippingDiffMarkers(
   }
   let cursor = lineStart - 1;
   while (cursor >= 0) {
-    const prevStart = source.lastIndexOf("\n", cursor - 1) + 1;
+    const prevStart = cursor === 0 ? 0 : source.lastIndexOf("\n", cursor - 1) + 1;
     const rawLine = source.slice(prevStart, cursor).replace(/\r$/, "");
     cursor = prevStart - 1;
     if (rawLine.startsWith("@@ ")) {
@@ -720,7 +723,13 @@ function redactJsonStringTokensInPlace(
     const { decoded, offsets } = decodedWithOffsets;
     if (isObjectKey) {
       top.key = decoded;
-      return rawToken;
+      if (transformRawReversible) {
+        return transformRawReversible(rawToken, decoded, offsets, mode, sharedUsers);
+      }
+      const redactedKey = transformLeaf
+        ? transformLeaf(decoded, mode, sharedUsers)
+        : applyPlainHostFingerprintRedaction(decoded, mode, replacer, sharedUsers);
+      return redactedKey === decoded ? rawToken : JSON.stringify(redactedKey);
     }
     const key =
       top?.kind === "object"
