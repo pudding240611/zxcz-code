@@ -85,7 +85,7 @@ const URL_CREDENTIAL_IDENTITY = new RegExp(
   "gi",
 );
 const SCP_IDENTITY_LITERAL = new RegExp(
-  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+)*)):([A-Za-z0-9._~/-][^\\s"'<>\\\\]*)`,
+  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+)*)):((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._~/-])[^\\s"'<>\\\\]*)`,
   "g",
 );
 const USER_ENV_ASSIGNMENT = new RegExp(

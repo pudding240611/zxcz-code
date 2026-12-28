@@ -4130,6 +4130,30 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(manyAuthErr.detail).not.toContain("dXNlcjpw=");
 
+        // Leading Authorization headers followed by U+2028/U+2029 must scrub credentials without swallowing subsequent diagnostics.
+        const unicodeBreakTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      "Authorization: Basic Zml4OnB3\u2028fatal: repository not found\n" +
+                      "Proxy-Authorization: Bearer tok123\u2029remote: access denied",
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const unicodeBreakErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: unicodeBreakTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(unicodeBreakErr.detail).not.toContain("Zml4OnB3");
+        expect(unicodeBreakErr.detail).not.toContain("tok123");
+        expect(unicodeBreakErr.detail).toContain("\u2028fatal: repository not found");
+        expect(unicodeBreakErr.detail).toContain("\u2029remote: access denied");
+
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
             id?: number;

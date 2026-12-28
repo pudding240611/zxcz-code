@@ -3042,6 +3042,8 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   // with zero leftover suffixes in strict, plain reversible, and JSON reversible modes.
   const compositeSamples = [
     "fixture-alice@my-proj-east:org/repo.git",
+    "fixture-alice@east.example:my-proj/repo.git",
+    "fixture-alice@my-proj-east:my-proj/repo.git",
     "my-proj-alice@east.internal:org/repo.git",
     "ssh://fixture-alice@my-proj-east:2222/org/repo.git",
     "HOSTNAME=my-proj-east",
@@ -3052,18 +3054,24 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   ];
   const compositeBlock = compositeSamples.join("\n");
   const strictComposite = projBindingPolicy.redactMetadata(compositeBlock) as string;
-  expect(strictComposite).not.toMatch(/fixture-alice|my-proj|-east|-alice|east\.internal/);
+  expect(strictComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
   const plainRevComposite = projBindingPolicy.redact(compositeBlock, {
     reversible: true,
     mode: "strict",
   }) as string;
-  expect(plainRevComposite).not.toMatch(/fixture-alice|my-proj|-east|-alice|east\.internal/);
+  expect(plainRevComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
   const jsonComposite = JSON.stringify({ message: compositeBlock });
   const jsonRevComposite = projBindingPolicy.redact(jsonComposite, {
     reversible: true,
     mode: "source",
   }) as string;
-  expect(jsonRevComposite).not.toMatch(/fixture-alice|my-proj|-east|-alice|east\.internal/);
+  expect(jsonRevComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
   expect(
     projBindingPolicy.args("edit_project_files", {
       changes: [

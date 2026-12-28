@@ -198,8 +198,20 @@ function scrubInlineAuthHeaders(text: string): string {
   return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+function scrubSecretsPreservingUnicodeLineBreaks(text: string): string {
+  if (!text.includes("\u2028") && !text.includes("\u2029")) {
+    return scrubSecrets(text);
+  }
+  return text
+    .split(/([\u2028\u2029])/)
+    .map((part, idx) => (idx % 2 === 1 ? part : scrubSecrets(part)))
+    .join("");
+}
+
 function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {
-  return scrubInlineAuthHeaders(scrubSecrets(redact(scrubInlineAuthHeaders(value))));
+  return scrubInlineAuthHeaders(
+    scrubSecretsPreservingUnicodeLineBreaks(redact(scrubInlineAuthHeaders(value))),
+  );
 }
 const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
   "merge_commit_parent_policy_required",
