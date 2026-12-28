@@ -472,7 +472,7 @@ it.effect("a Linux editor opened from the systemd service starts in its own scop
       PATH: binDir,
       DISPLAY: ":0",
       XDG_RUNTIME_DIR: "/run/user/1000",
-      T3_BOOT_SERVICE_UNIT: "t3code.service",
+      ZXCZ_BOOT_SERVICE_UNIT: "zxcz.service",
     };
 
     const spawned: string[] = [];
