@@ -840,4 +840,207 @@ describe("QuotaFailoverWorker reactive flow", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "switches 429 failures to another healthy same-model account, skips shared single-account identity, and stops at MAX_HOT_FAILOVER_HOPS",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const codex1 = ProviderInstanceId.make("codex");
+        const codex1Alias = ProviderInstanceId.make("codex-alias");
+        const codex2 = ProviderInstanceId.make("codex-2");
+        const codex3 = ProviderInstanceId.make("codex-3");
+        const model = "gpt-6.2-sol";
+        const options = [{ id: "reasoningEffort", value: "high" }] as const;
+        const makeCodexProvider = (instanceId: ProviderInstanceId, email: string): ServerProvider =>
+          ({
+            instanceId,
+            displayName: instanceId,
+            driver: codexDriver,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            auth: { status: "authenticated", email },
+            models: [
+              {
+                slug: model,
+                name: "Sol",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "reasoningEffort",
+                      label: "Effort",
+                      type: "select",
+                      options: [{ id: "high", label: "High" }],
+                    },
+                  ],
+                },
+              },
+            ],
+            usageLimits: {
+              checkedAt: "2026-12-24T11:59:00.000Z",
+              windows: [
+                {
+                  id: "five_hour",
+                  kind: "session",
+                  label: "5h",
+                  usedPercent: 20,
+                  resetsAt: "2026-12-24T16:00:00.000Z",
+                },
+              ],
+            },
+          }) as unknown as ServerProvider;
+
+        const baseDeps = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              makeCodexProvider(codex1, "same-owner@example.com"),
+              makeCodexProvider(codex1Alias, "same-owner@example.com"),
+              makeCodexProvider(codex2, "other-owner@example.com"),
+              makeCodexProvider(codex3, "third-owner@example.com"),
+            ]),
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          ServerSettings.layerTest({
+            providerInstances: {
+              [codex1]: { driver: codexDriver, enabled: true },
+              [codex1Alias]: { driver: codexDriver, enabled: true },
+              [codex2]: { driver: codexDriver, enabled: true },
+              [codex3]: { driver: codexDriver, enabled: true },
+            },
+            modelOrchestration: {
+              enabled: true,
+              autoAdaptEffort: false,
+              primaryOrchestrator: { instanceId: codex1, model },
+              roleBindings: {},
+            },
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([codex1, codex1Alias, codex2, codex3]),
+          }),
+        );
+
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatchedSelections = yield* Ref.make<Array<OrchestrationV2Run["modelSelection"]>>(
+          [],
+        );
+        const firstSwitchDone = yield* Deferred.make<void>();
+        const hopCapHandled = yield* Deferred.make<void>();
+        const failedRun1 = makeRun({
+          id: rootRunId,
+          providerInstanceId: codex1,
+          ordinal: 1,
+          modelSelection: { instanceId: codex1, model, options },
+        });
+        const hop2Id = RunId.make("run:hop2");
+        const hop3Run = makeRun({
+          id: RunId.make("run:hop3"),
+          providerInstanceId: codex2,
+          ordinal: 4,
+          quotaFailoverOfRunId: hop2Id,
+          modelSelection: { instanceId: codex2, model, options },
+        });
+        const hopChainRuns = [
+          failedRun1,
+          makeRun({
+            id: hop1RunId,
+            providerInstanceId: codex1Alias,
+            ordinal: 2,
+            quotaFailoverOfRunId: rootRunId,
+            modelSelection: { instanceId: codex1Alias, model, options },
+          }),
+          makeRun({
+            id: hop2Id,
+            providerInstanceId: codex2,
+            ordinal: 3,
+            quotaFailoverOfRunId: hop1RunId,
+            modelSelection: { instanceId: codex2, model, options },
+          }),
+          hop3Run,
+        ];
+        const activeStateRef = yield* Ref.make<{
+          readonly runs: ReadonlyArray<OrchestrationV2Run>;
+          readonly errRun: OrchestrationV2Run;
+        }>({ runs: [failedRun1], errRun: failedRun1 });
+
+        const sentinelThreadId = ThreadId.make("thread:sentinel");
+        const sentinelRun = makeRun({ id: RunId.make("run:sentinel"), threadId: sentinelThreadId });
+
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Effect.gen(function* () {
+                    if (command.type === "message.dispatch" && command.modelSelection) {
+                      yield* Ref.update(dispatchedSelections, (list) => [
+                        ...list,
+                        command.modelSelection!,
+                      ]);
+                      yield* Deferred.succeed(firstSwitchDone, undefined);
+                    }
+                    return {} as never;
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: (reqThreadId) =>
+                  Effect.gen(function* () {
+                    if (reqThreadId === sentinelThreadId) {
+                      yield* Deferred.succeed(hopCapHandled, undefined);
+                      return yield* Effect.fail(new Error("sentinel") as never);
+                    }
+                    const { runs, errRun } = yield* Ref.get(activeStateRef);
+                    return {
+                      thread: makeThread({
+                        providerInstanceId: errRun.providerInstanceId,
+                        modelSelection: errRun.modelSelection,
+                      }),
+                      runs,
+                      runtimeRequests: [],
+                      providerThreads: [],
+                      turnItems: [
+                        {
+                          type: "error",
+                          status: "failed",
+                          runId: errRun.id,
+                          nodeId: errRun.rootNodeId,
+                          ordinal: 1,
+                          updatedAt: now,
+                          id: `item:err-${errRun.id}`,
+                          failure: usageLimitFailure,
+                        },
+                      ],
+                    } as never;
+                  }),
+              }),
+              QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+              baseDeps,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // 1. 429 on codex1 skips codex1Alias (same email identity) and dispatches a healthy other-owner account with same model & options.
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun1 });
+          yield* Deferred.await(firstSwitchDone);
+          const firstPick = (yield* Ref.get(dispatchedSelections))[0];
+          assert.isTrue(firstPick?.instanceId === codex2 || firstPick?.instanceId === codex3);
+          assert.equal(firstPick?.model, model);
+          assert.deepEqual(firstPick?.options, options);
+
+          // 2. Once MAX_HOT_FAILOVER_HOPS (3) is reached, wait for sequential sentinel event after hop3Run finishes and verify no failover dispatch occurred even with untried healthy codex3.
+          yield* Ref.set(activeStateRef, { runs: hopChainRuns, errRun: hop3Run });
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: hop3Run });
+          yield* Queue.offer(events, {
+            type: "run.updated",
+            threadId: sentinelThreadId,
+            payload: sentinelRun,
+          });
+          yield* Deferred.await(hopCapHandled);
+          assert.equal((yield* Ref.get(dispatchedSelections)).length, 1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

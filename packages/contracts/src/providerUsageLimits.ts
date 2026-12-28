@@ -5,9 +5,15 @@ import {
   ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import {
+  ProviderBillingKind,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderRoutingPriority,
+} from "./providerInstance.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 
 export const QuotaDiagnostics = Schema.Struct({
@@ -245,3 +251,53 @@ export const UsageLimitsReport = Schema.Struct({
   notices: Schema.Array(Schema.String),
 });
 export type UsageLimitsReport = typeof UsageLimitsReport.Type;
+
+export const QuotaRoutingAccountState = Schema.Literals([
+  "ready",
+  "cooling_down",
+  "disabled",
+  "unavailable",
+]);
+export type QuotaRoutingAccountState = typeof QuotaRoutingAccountState.Type;
+
+export const QuotaRoutingCooldownScope = Schema.Literals([
+  "account",
+  "default",
+  "gemini",
+  "third_party",
+  "model_scoped",
+]);
+export type QuotaRoutingCooldownScope = typeof QuotaRoutingCooldownScope.Type;
+
+export const QuotaRoutingCooldownEntry = Schema.Struct({
+  scopeKind: Schema.Literals(["account_wide", "model_scoped"]),
+  scope: QuotaRoutingCooldownScope,
+  remainingMs: NonNegativeInt,
+  until: IsoDateTime,
+  consecutiveFailures: PositiveInt,
+});
+export type QuotaRoutingCooldownEntry = typeof QuotaRoutingCooldownEntry.Type;
+
+export const QuotaRoutingAccountSnapshot = Schema.Struct({
+  slotId: TrimmedNonEmptyString,
+  accountLabel: TrimmedNonEmptyString,
+  driverKind: ProviderDriverKind,
+  billingKind: ProviderBillingKind,
+  routingPriority: Schema.NullOr(ProviderRoutingPriority),
+  state: QuotaRoutingAccountState,
+  coolingDownUntil: Schema.NullOr(IsoDateTime),
+  cooldownRemainingMs: NonNegativeInt,
+  activeCooldowns: Schema.Array(QuotaRoutingCooldownEntry),
+  recentAssignments: NonNegativeInt,
+  recentAssignmentSharePct: NonNegativeInt,
+  lastRecentAssignmentAt: Schema.NullOr(IsoDateTime),
+});
+export type QuotaRoutingAccountSnapshot = typeof QuotaRoutingAccountSnapshot.Type;
+
+export const QuotaRoutingObservabilitySnapshot = Schema.Struct({
+  capturedAt: IsoDateTime,
+  recentWindowMs: PositiveInt,
+  totalRecentAssignments: NonNegativeInt,
+  accounts: Schema.Array(QuotaRoutingAccountSnapshot),
+});
+export type QuotaRoutingObservabilitySnapshot = typeof QuotaRoutingObservabilitySnapshot.Type;

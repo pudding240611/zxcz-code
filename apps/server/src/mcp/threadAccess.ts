@@ -199,12 +199,26 @@ export const hasProjectScopedReads = (
 export const subagentThreadReadScope = Effect.fn("mcp.subagentThreadReadScope")(function* (
   scope: McpInvocationContext.McpInvocationScope,
   caller: ThreadReadCaller | undefined,
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds">,
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds"> &
+    Partial<
+      Pick<ThreadManagement.ThreadManagementService["Service"], "listAppOwnedChildThreadIds">
+    >,
 ) {
   if (!hasProjectScopedReads(scope, caller)) return undefined;
-  const descendants = yield* threads
-    .listThreadDescendantIds(caller.id)
-    .pipe(Effect.mapError(unavailable));
+  if (scope.thread?.remoteWorkspace === true) {
+    const childIds = threads.listAppOwnedChildThreadIds
+      ? yield* threads.listAppOwnedChildThreadIds(caller.id)
+      : [];
+    const threadIds = new Set(childIds);
+    const projectId = caller.projectId;
+    return {
+      projectId,
+      threadIds,
+      allows: (thread: { readonly id: ThreadId; readonly projectId: ProjectId }) =>
+        thread.projectId === projectId || threadIds.has(thread.id),
+    };
+  }
+  const descendants = yield* threads.listThreadDescendantIds(caller.id);
   const threadIds = new Set(descendants);
   if (caller.lineage.parentThreadId !== null) threadIds.add(caller.lineage.parentThreadId);
   const projectId = caller.projectId;
@@ -214,25 +228,35 @@ export const subagentThreadReadScope = Effect.fn("mcp.subagentThreadReadScope")(
     allows: (thread: { readonly id: ThreadId; readonly projectId: ProjectId }) =>
       thread.projectId === projectId || threadIds.has(thread.id),
   };
-});
+}, Effect.mapError(unavailable));
 
 export const canSubagentReadThread = Effect.fn("mcp.canSubagentReadThread")(function* (
   scope: McpInvocationContext.McpInvocationScope,
   caller: ThreadReadCaller | undefined,
   target: { readonly id: ThreadId; readonly projectId: ProjectId } | null,
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds">,
+  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "listThreadDescendantIds"> &
+    Partial<
+      Pick<ThreadManagement.ThreadManagementService["Service"], "listAppOwnedChildThreadIds">
+    >,
 ) {
   if (scope.thread?.subagent === true && caller === undefined) return false;
   if (!hasProjectScopedReads(scope, caller)) return true;
   if (target === null) return false;
-  if (target.projectId === caller.projectId || target.id === caller.lineage.parentThreadId) {
+  if (target.projectId === caller.projectId) {
     return true;
   }
-  const descendants = yield* threads
-    .listThreadDescendantIds(caller.id)
-    .pipe(Effect.mapError(unavailable));
+  if (scope.thread?.remoteWorkspace === true) {
+    const childIds = threads.listAppOwnedChildThreadIds
+      ? yield* threads.listAppOwnedChildThreadIds(caller.id)
+      : [];
+    return childIds.includes(target.id);
+  }
+  if (target.id === caller.lineage.parentThreadId) {
+    return true;
+  }
+  const descendants = yield* threads.listThreadDescendantIds(caller.id);
   return descendants.includes(target.id);
-});
+}, Effect.mapError(unavailable));
 
 export const assertTargetWithinLimits = (
   limits: CallerLimits,

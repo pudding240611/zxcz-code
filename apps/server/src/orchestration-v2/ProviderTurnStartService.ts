@@ -1149,13 +1149,17 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const cwd = yield* projects
-        .getById(projectId, { includeDeleted: true })
-        .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot));
+      const projectRecord = Option.getOrUndefined(
+        yield* projects.getById(projectId, { includeDeleted: true }),
+      );
+      const cwd = projectRecord?.workspaceRoot;
+      const isRemoteBound = projection.thread.remoteWorkspaceBound === true;
       const hasParent = lineage.parentThreadId !== null;
       const parentThread =
         hasParent &&
-        (Object.keys(bindings.value).length > 0 || RemoteBinding.isRemotePlaceholderPath(cwd))
+        (isRemoteBound ||
+          Object.keys(bindings.value).length > 0 ||
+          RemoteBinding.isRemotePlaceholderPath(cwd))
           ? yield* projectionStore
               .findThread(lineage.parentThreadId!)
               .pipe(Effect.orElseSucceed(() => null))
@@ -1176,6 +1180,23 @@ export const layer: Layer.Layer<
                 parentThread !== null &&
                 parentThread.projectId === projectId &&
                 projection.thread.delegatedFrom == null,
+              allowCrossProjectDelegate:
+                isRemoteBound &&
+                projection.thread.crossProjectDelegated === true &&
+                projection.thread.remoteDelegateTargetDigest !== undefined &&
+                hasParent &&
+                parentThread !== null &&
+                parentThread.projectId !== projectId &&
+                parentThread.lineage.parentThreadId === null &&
+                parentThread.delegatedFrom == null &&
+                parentThread.linkOrigin == null &&
+                projection.thread.delegatedFrom == null &&
+                projection.thread.linkOrigin == null,
+              activeParentBinding: hasParent
+                ? routes?.activeBinding(lineage.parentThreadId!)
+                : undefined,
+              expectedDelegateTargetDigest: projection.thread.remoteDelegateTargetDigest,
+              requireRemote: isRemoteBound,
             },
           ),
         catch: RemoteBinding.unavailable,
@@ -1184,7 +1205,7 @@ export const layer: Layer.Layer<
       const remote = selected.value;
       if (!remote && routes?.isKnownRemote(threadId)) return yield* failRemote();
       if (remote) {
-        if (!routes || !cwd) return yield* failRemote();
+        if (!routes || !cwd || projectRecord?.deletedAt != null) return yield* failRemote();
         if (isBuiltinMcpDisabledByEnv()) return yield* failRemote("remote_mcp_disabled");
         if (run.outputSchema !== undefined)
           return yield* failRemote("remote_structured_output_unavailable");
@@ -1713,7 +1734,10 @@ export const layer: Layer.Layer<
             lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
               projectId,
               cwd,
-              parentThreadId: lineage.parentThreadId ?? undefined,
+              parentThreadId:
+                parentThread !== null && parentThread.projectId === projectId
+                  ? (lineage.parentThreadId ?? undefined)
+                  : undefined,
             });
           },
           catch: (cause) => ({
