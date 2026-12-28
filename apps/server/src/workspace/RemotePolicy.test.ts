@@ -3332,6 +3332,14 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
             type: "text",
             text: 'Failed payload: {"authorization":"Bearer pre_sec8","cookie":["c_sec9",null,"c_sec10"]}\nCookie: k="line_sec11"',
           },
+          {
+            type: "text",
+            text: '{"token": 987654321, "nested": {"password": 123456}}',
+          },
+          {
+            type: "text",
+            text: 'Failed: {"env":{"CUSTOM_ENV":"env_sub_sec1","PIN":4321,"NODE_ENV":"production"},"token":{"access":"obj_tok_sec2","code":8888},"num_token_err":{"secret":7777}}\ntoken=plain_tok_sec3 password="plain_pw_sec4" secret=plain_sec5 after_observation_token=obs_keep_123',
+          },
         ],
       },
     });
@@ -3358,6 +3366,22 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(mixedErrText).not.toContain("c_sec9");
     expect(mixedErrText).not.toContain("c_sec10");
     expect(mixedErrText).not.toContain("line_sec11");
+    const numericCredText = res.content[3]!.text;
+    expect(JSON.parse(numericCredText)).toEqual({
+      token: "⟦redacted⟧",
+      nested: { password: "⟦redacted⟧" },
+    });
+    const prefixedMixedText = res.content[4]!.text;
+    expect(prefixedMixedText).not.toContain("env_sub_sec1");
+    expect(prefixedMixedText).not.toContain("4321");
+    expect(prefixedMixedText).toContain('"NODE_ENV":"production"');
+    expect(prefixedMixedText).not.toContain("obj_tok_sec2");
+    expect(prefixedMixedText).not.toContain("8888");
+    expect(prefixedMixedText).not.toContain("7777");
+    expect(prefixedMixedText).not.toContain("plain_tok_sec3");
+    expect(prefixedMixedText).not.toContain("plain_pw_sec4");
+    expect(prefixedMixedText).not.toContain("plain_sec5");
+    expect(prefixedMixedText).toContain("after_observation_token=obs_keep_123");
   } finally {
     proxy.close();
   }

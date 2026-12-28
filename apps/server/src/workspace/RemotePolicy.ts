@@ -443,6 +443,13 @@ const AUTH_HEADER_NAME_EXACT =
 const COOKIE_ATTR_NAME_STICKY = /[A-Za-z0-9!#$%&'*+.^_`|~/-]+/y;
 const COOKIE_SEP_STICKY =
   /(?:[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=)|[^\S\r\n\u2028\u2029]+(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=))/y;
+const HTTP_EXPIRES_DATE_STICKY =
+  /(?:[A-Za-z]{3,9},\s+\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})|[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?![A-Za-z0-9])/iy;
+const SHARED_JSON_HEADER_ARRAY_OPENER_RE =
+  /("(?:(?:http\.(?:request|response)\.header\.)?(?:authorization|proxy-authorization|cookie|set-cookie|cf-access-client-secret|cf-access-jwt-assertion|x-api-key|x-auth-token|x-session-token|x-access-token|x-csrf-token|x-xsrf-token))"[ \t]*:[ \t]*\[)/gi;
+const JSON_NUMBER_STICKY = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const INLINE_CREDENTIAL_ASSIGNMENT_PREFIX =
+  /(?<![A-Za-z0-9_./"-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?token|private[_-]?token|csrf[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|_authToken|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|webhook[_-]?secret|signing[_-]?secret|secret|db[_-]?password|database[_-]?password|password|passwd|pwd))([^\S\r\n\u2028\u2029]*[:=](?!=)[^\S\r\n\u2028\u2029]*)/gi;
 const LINE_TERMINATOR_GLOBAL = /[\r\n\u2028\u2029]/g;
 
 function scanQuotedHeaderSpan(text: string, start: number, end: number): number {
@@ -494,13 +501,64 @@ function scanDigestParamBareValue(text: string, start: number, end: number): num
   return i;
 }
 
-function scanInlineCookieValue(text: string, valueStart: number, lineEnd: number): number {
+function isInsideUrlTokenPrefix(text: string, lineStart: number, matchStart: number): boolean {
+  let tokStart = matchStart;
+  while (tokStart > lineStart && !/[\s"'<>()[\]{},;]/.test(text[tokStart - 1]!)) {
+    tokStart -= 1;
+  }
+  if (tokStart === matchStart) return false;
+  const tokPrefix = text.slice(tokStart, matchStart);
+  return (
+    tokPrefix.includes("://") ||
+    tokPrefix.startsWith("/") ||
+    tokPrefix.includes("?") ||
+    tokPrefix.includes("&")
+  );
+}
+
+function findMatchingSingleQuoteBeforeCookieBoundary(
+  text: string,
+  start: number,
+  lineEnd: number,
+): number {
+  let i = start + 1;
+  while (i < lineEnd) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") return i + 1;
+    if (ch === ";" || /[\s}\]]/.test(ch)) return -1;
+    i += 1;
+  }
+  return -1;
+}
+
+function scanInlineCookieValue(
+  text: string,
+  valueStart: number,
+  lineEnd: number,
+  enclosingQuote: '"' | "'" | null,
+): number {
+  const bareStop = enclosingQuote === "'" ? /[\s"'\\;}\]]/ : /[\s"\\;}\]]/;
   let p = valueStart;
   let lastEnd = valueStart;
   if (text.startsWith(REDACTED_SECRET, p)) {
     p += REDACTED_SECRET.length;
     lastEnd = p;
-  } else {
+  } else if (text[p] === "'" && enclosingQuote !== "'") {
+    const sqEnd = findMatchingSingleQuoteBeforeCookieBoundary(text, p, lineEnd);
+    if (sqEnd !== -1) {
+      p = sqEnd;
+      lastEnd = p;
+      let check = p;
+      while (check < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[check]!)) check += 1;
+      if (check >= lineEnd || text[check] !== ";") {
+        return lastEnd;
+      }
+    }
+  } else if (text[p] !== "'") {
     const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
     if (qEnd !== -1) {
       p = qEnd;
@@ -528,18 +586,36 @@ function scanInlineCookieValue(text: string, valueStart: number, lineEnd: number
     p = nameMatch.index + attrName.length;
     if (p < lineEnd && text[p] === "=") {
       p += 1;
-      const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
-      if (qEnd !== -1) {
-        p = qEnd;
-      } else if (attrName.toLowerCase() === "expires") {
-        while (p < lineEnd && !/["'\\;}\]]/.test(text[p]!)) p += 1;
+      if (attrName.toLowerCase() === "expires") {
+        HTTP_EXPIRES_DATE_STICKY.lastIndex = p;
+        const dateMatch = HTTP_EXPIRES_DATE_STICKY.exec(text);
+        if (dateMatch && dateMatch.index + dateMatch[0].length <= lineEnd) {
+          p = dateMatch.index + dateMatch[0].length;
+        } else {
+          while (p < lineEnd && !bareStop.test(text[p]!)) p += 1;
+        }
+      } else if (p < lineEnd && text[p] === "'") {
+        const sqEnd =
+          enclosingQuote !== "'"
+            ? findMatchingSingleQuoteBeforeCookieBoundary(text, p, lineEnd)
+            : -1;
+        if (sqEnd !== -1) {
+          p = sqEnd;
+        } else {
+          while (p < lineEnd && !bareStop.test(text[p]!)) p += 1;
+        }
       } else {
-        while (p < lineEnd && !/[\s"'\\;}\]]/.test(text[p]!)) p += 1;
+        const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
+        if (qEnd !== -1) {
+          p = qEnd;
+        } else {
+          while (p < lineEnd && !bareStop.test(text[p]!)) p += 1;
+        }
       }
       lastEnd = p;
     } else if (p === valueStart + attrName.length) {
       // Bare single-token cookie value without `=`.
-      while (p < lineEnd && !/[\s"'\\;}\]]/.test(text[p]!)) p += 1;
+      while (p < lineEnd && !bareStop.test(text[p]!)) p += 1;
       lastEnd = p;
     } else {
       // Flag attribute (e.g. HttpOnly, Secure) following `;`.
@@ -553,17 +629,45 @@ function scrubInlineSensitiveHeaders(text: string): string {
   let out = "";
   let cursor = 0;
   let cachedLt = -2;
+  let lineStart = 0;
+  let quoteScanPos = 0;
+  let enclosingQuote: '"' | "'" | null = null;
   for (const match of text.matchAll(INLINE_SENSITIVE_HEADER_PREFIX)) {
     const matchStart = match.index;
     if (matchStart < cursor) continue;
     const header = match[1]!;
     const valueStart = matchStart + match[0].length;
     if (cachedLt !== -1 && valueStart > cachedLt) {
-      LINE_TERMINATOR_GLOBAL.lastIndex = valueStart;
-      const ltMatch = LINE_TERMINATOR_GLOBAL.exec(text);
-      cachedLt = ltMatch ? ltMatch.index : -1;
+      let prevLineEnd = cachedLt;
+      while (prevLineEnd !== -1 && matchStart > prevLineEnd) {
+        lineStart = prevLineEnd < 0 ? 0 : prevLineEnd + 1;
+        LINE_TERMINATOR_GLOBAL.lastIndex = lineStart;
+        const nextLt = LINE_TERMINATOR_GLOBAL.exec(text);
+        prevLineEnd = nextLt ? nextLt.index : -1;
+      }
+      cachedLt = prevLineEnd;
     }
     const lineEnd = cachedLt === -1 ? text.length : cachedLt;
+    if (quoteScanPos < lineStart) {
+      quoteScanPos = lineStart;
+      enclosingQuote = null;
+    }
+    while (quoteScanPos < matchStart) {
+      const ch = text[quoteScanPos]!;
+      if (ch === "\\" && enclosingQuote !== null) {
+        quoteScanPos += 2;
+        continue;
+      }
+      if (enclosingQuote === null && (ch === '"' || ch === "'")) {
+        enclosingQuote = ch;
+      } else if (ch === enclosingQuote) {
+        enclosingQuote = null;
+      }
+      quoteScanPos += 1;
+    }
+    if (isInsideUrlTokenPrefix(text, lineStart, matchStart)) {
+      continue;
+    }
     const lowerHeader = header.toLowerCase();
     const isCookie = lowerHeader.endsWith("cookie");
     const isAuth = lowerHeader.endsWith("authorization");
@@ -572,6 +676,7 @@ function scrubInlineSensitiveHeaders(text: string): string {
       if (!isCookie) {
         out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
         cursor = valueStart + REDACTED_SECRET.length;
+        quoteScanPos = Math.max(quoteScanPos, cursor);
         continue;
       }
       let check = valueStart + REDACTED_SECRET.length;
@@ -579,13 +684,14 @@ function scrubInlineSensitiveHeaders(text: string): string {
       if (check >= lineEnd || text[check] !== ";") {
         out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
         cursor = valueStart + REDACTED_SECRET.length;
+        quoteScanPos = Math.max(quoteScanPos, cursor);
         continue;
       }
     }
 
     let valueEnd: number;
     if (isCookie) {
-      valueEnd = scanInlineCookieValue(text, valueStart, lineEnd);
+      valueEnd = scanInlineCookieValue(text, valueStart, lineEnd, enclosingQuote);
     } else if (isAuth) {
       valueEnd = scanQuotedHeaderSpan(text, valueStart, lineEnd);
       if (valueEnd === -1) {
@@ -629,7 +735,73 @@ function scrubInlineSensitiveHeaders(text: string): string {
     if (valueEnd > valueStart) {
       out += text.slice(cursor, matchStart) + `${header}: ${REDACTED_SECRET}`;
       cursor = valueEnd;
+      quoteScanPos = Math.max(quoteScanPos, valueEnd);
     }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function scrubInlineCredentialAssignments(text: string): string {
+  let out = "";
+  let cursor = 0;
+  let cachedLt = -2;
+  let lineStart = 0;
+  for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
+    const matchStart = match.index;
+    if (matchStart < cursor) continue;
+    const key = match[1]!;
+    const sep = match[2]!;
+    const valueStart = matchStart + match[0].length;
+    if (cachedLt !== -1 && valueStart > cachedLt) {
+      let prevLineEnd = cachedLt;
+      while (prevLineEnd !== -1 && matchStart > prevLineEnd) {
+        lineStart = prevLineEnd < 0 ? 0 : prevLineEnd + 1;
+        LINE_TERMINATOR_GLOBAL.lastIndex = lineStart;
+        const nextLt = LINE_TERMINATOR_GLOBAL.exec(text);
+        prevLineEnd = nextLt ? nextLt.index : -1;
+      }
+      cachedLt = prevLineEnd;
+    }
+    const lineEnd = cachedLt === -1 ? text.length : cachedLt;
+    const prevChar = matchStart > 0 ? text[matchStart - 1] : "";
+    if (
+      prevChar !== "?" &&
+      prevChar !== "&" &&
+      isInsideUrlTokenPrefix(text, lineStart, matchStart)
+    ) {
+      continue;
+    }
+    if (
+      text.startsWith(REDACTED_SECRET, valueStart) ||
+      text.startsWith(IRREVERSIBLE_REDACTED, valueStart)
+    ) {
+      continue;
+    }
+    const qEnd = scanQuotedHeaderSpan(text, valueStart, lineEnd);
+    if (qEnd !== -1) {
+      const rawQuoted = text.slice(valueStart, qEnd);
+      const inner =
+        rawQuoted.startsWith('\\"') || rawQuoted.startsWith("\\'")
+          ? rawQuoted.slice(2, -2)
+          : rawQuoted.slice(1, -1);
+      if (isAlreadyScrubbedJsonValue(inner)) {
+        continue;
+      }
+      out += `${text.slice(cursor, matchStart)}${key}${sep}${REDACTED_SECRET}`;
+      cursor = qEnd;
+      continue;
+    }
+    let valEnd = valueStart;
+    while (valEnd < lineEnd && !/[\s"'\\,;&)}\]]/.test(text[valEnd]!)) {
+      valEnd += 1;
+    }
+    if (valEnd <= valueStart) continue;
+    const bareValue = text.slice(valueStart, valEnd);
+    if (bareValue.startsWith("$") || isAlreadyScrubbedJsonValue(bareValue)) {
+      continue;
+    }
+    out += `${text.slice(cursor, matchStart)}${key}${sep}${REDACTED_SECRET}`;
+    cursor = valEnd;
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }
@@ -637,11 +809,16 @@ function scrubInlineSensitiveHeaders(text: string): string {
 function scanJsonStringToken(text: string, start: number): number {
   let i = start + 1;
   while (i < text.length) {
-    if (text[i] === "\\") {
+    const ch = text[i]!;
+    if (ch === "\r" || ch === "\n") return -1;
+    if (ch === "\\") {
+      if (i + 1 < text.length && (text[i + 1] === "\r" || text[i + 1] === "\n")) {
+        return -1;
+      }
       i += 2;
       continue;
     }
-    if (text[i] === '"') return i + 1;
+    if (ch === '"') return i + 1;
     i += 1;
   }
   return -1;
@@ -696,15 +873,34 @@ function isAlreadyScrubbedJsonValue(inner: string): boolean {
   );
 }
 
-function scrubUnescapedJsonStringArray(
+function isSafeEnvStringValue(inner: string): boolean {
+  return SAFE_ENV_LITERAL.test(inner) || SAFE_UTC_TZ_VALUE.test(inner);
+}
+
+function matchJsonNumberAt(text: string, pos: number): number {
+  if (pos >= text.length) return -1;
+  const ch = text[pos]!;
+  if (ch !== "-" && (ch < "0" || ch > "9")) return -1;
+  if (pos > 0 && /[A-Za-z0-9_.]/.test(text[pos - 1]!)) return -1;
+  JSON_NUMBER_STICKY.lastIndex = pos;
+  const match = JSON_NUMBER_STICKY.exec(text);
+  if (!match) return -1;
+  const end = pos + match[0].length;
+  if (end < text.length && /[A-Za-z0-9_.]/.test(text[end]!)) return -1;
+  return end;
+}
+
+function scrubUnescapedJsonContainer(
   text: string,
-  openBracketIdx: number,
+  openIdx: number,
   bracketMarker: string,
+  options: { readonly isEnv: boolean; readonly redactNumbers: boolean },
 ): { readonly end: number; readonly replacement: string } {
-  const closers: Array<"]" | "}"> = ["]"];
-  let i = openBracketIdx + 1;
-  let chunkStart = openBracketIdx + 1;
-  let out = `[${bracketMarker}`;
+  const opener = text[openIdx]!;
+  const closers: Array<"]" | "}"> = [opener === "[" ? "]" : "}"];
+  let i = openIdx + 1;
+  let chunkStart = openIdx + 1;
+  let out = opener === "[" ? `[${bracketMarker}` : "{";
   while (i < text.length && closers.length > 0) {
     const ch = text[i]!;
     if (ch === "," || ch === ":" || /\s/.test(ch)) {
@@ -729,6 +925,8 @@ function scrubUnescapedJsonStringArray(
       } else if (closers.at(-1) === "}" && closers.at(-2) === "]") {
         closers.pop();
         closers.pop();
+      } else {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
       }
       i += 1;
       if (closers.length === 0) {
@@ -740,6 +938,9 @@ function scrubUnescapedJsonStringArray(
       if (closers.at(-1) === "}") {
         closers.pop();
         i += 1;
+        if (closers.length === 0) {
+          return { end: i, replacement: out + text.slice(chunkStart, i) };
+        }
         continue;
       }
       // Outer object closed before the array closed; stop here so the outer loop handles remaining keys.
@@ -756,25 +957,36 @@ function scrubUnescapedJsonStringArray(
         continue;
       }
       const inner = text.slice(i + 1, strEnd - 1);
-      if (!isAlreadyScrubbedJsonValue(inner)) {
+      if (!isAlreadyScrubbedJsonValue(inner) && !(options.isEnv && isSafeEnvStringValue(inner))) {
         out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
         chunkStart = strEnd;
       }
       i = strEnd;
       continue;
     }
+    if (options.redactNumbers) {
+      const numEnd = matchJsonNumberAt(text, i);
+      if (numEnd !== -1) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        chunkStart = numEnd;
+        i = numEnd;
+        continue;
+      }
+    }
     i += 1;
   }
   return { end: i, replacement: out + text.slice(chunkStart, i) };
 }
 
-function scrubEscapedJsonStringArray(
+function scrubEscapedJsonContainer(
   text: string,
-  openBracketIdx: number,
+  openIdx: number,
+  options: { readonly isEnv: boolean; readonly redactNumbers: boolean },
 ): { readonly end: number; readonly replacement: string } {
-  const closers: Array<"]" | "}"> = ["]"];
-  let i = openBracketIdx + 1;
-  let chunkStart = openBracketIdx;
+  const opener = text[openIdx]!;
+  const closers: Array<"]" | "}"> = [opener === "[" ? "]" : "}"];
+  let i = openIdx + 1;
+  let chunkStart = openIdx;
   let out = "";
   while (i < text.length && closers.length > 0) {
     const ch = text[i]!;
@@ -798,6 +1010,8 @@ function scrubEscapedJsonStringArray(
       } else if (closers.at(-1) === "}" && closers.at(-2) === "]") {
         closers.pop();
         closers.pop();
+      } else {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
       }
       i += 1;
       if (closers.length === 0) {
@@ -809,6 +1023,9 @@ function scrubEscapedJsonStringArray(
       if (closers.at(-1) === "}") {
         closers.pop();
         i += 1;
+        if (closers.length === 0) {
+          return { end: i, replacement: out + text.slice(chunkStart, i) };
+        }
         continue;
       }
       return { end: i, replacement: out + text.slice(chunkStart, i) };
@@ -824,16 +1041,54 @@ function scrubEscapedJsonStringArray(
         continue;
       }
       const inner = text.slice(i + 2, strEnd - 2);
-      if (!isAlreadyScrubbedJsonValue(inner)) {
+      if (!isAlreadyScrubbedJsonValue(inner) && !(options.isEnv && isSafeEnvStringValue(inner))) {
         out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
         chunkStart = strEnd;
       }
       i = strEnd;
       continue;
     }
+    if (options.redactNumbers) {
+      const numEnd = matchJsonNumberAt(text, i);
+      if (numEnd !== -1) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        chunkStart = numEnd;
+        i = numEnd;
+        continue;
+      }
+    }
     i += 1;
   }
   return { end: i, replacement: out + text.slice(chunkStart, i) };
+}
+
+function hasPairedEscapedQuoteOnLine(text: string, startAfterEscQuote: number): boolean {
+  let j = startAfterEscQuote;
+  let runBs = 0;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === "\r" || ch === "\n") return true;
+    if (ch === "\\") {
+      runBs += 1;
+    } else {
+      if (ch === '"') {
+        return runBs % 2 === 1;
+      }
+      runBs = 0;
+    }
+    j += 1;
+  }
+  return true;
+}
+
+function previousNonWhitespaceChar(text: string, offset: number): string | null {
+  let k = offset - 1;
+  while (k >= 0) {
+    const ch = text[k]!;
+    if (!/\s/.test(ch)) return ch;
+    k -= 1;
+  }
+  return null;
 }
 
 function scrubUnescapedJsonSensitiveHeaders(
@@ -841,6 +1096,7 @@ function scrubUnescapedJsonSensitiveHeaders(
   depth: number,
   matchKey: (key: string) => boolean,
   bracketMarker: string,
+  redactNumbers: boolean,
 ): string {
   let out = "";
   let cursor = 0;
@@ -848,6 +1104,11 @@ function scrubUnescapedJsonSensitiveHeaders(
   while (i < text.length) {
     const ch = text[i]!;
     if (ch === "\\") {
+      if (i + 1 < text.length && text[i + 1] === '"' && !hasPairedEscapedQuoteOnLine(text, i + 2)) {
+        // Unpaired `\"cookie":` — advance by 1 so the next iteration parses `"cookie":` cleanly.
+        i += 1;
+        continue;
+      }
       i += 2;
       continue;
     }
@@ -856,7 +1117,10 @@ function scrubUnescapedJsonSensitiveHeaders(
       continue;
     }
     const strEnd = scanJsonStringToken(text, i);
-    if (strEnd === -1) break;
+    if (strEnd === -1) {
+      i += 1;
+      continue;
+    }
     let p = strEnd;
     while (p < text.length && /\s/.test(text[p]!)) p += 1;
     if (p < text.length && text[p] === ":") {
@@ -871,6 +1135,7 @@ function scrubUnescapedJsonSensitiveHeaders(
         i = p + 1;
         continue;
       }
+      const isEnv = /^env$/i.test(decodedKey);
       let valPos = p + 1;
       while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
       if (valPos < text.length && text[valPos] === '"') {
@@ -881,40 +1146,70 @@ function scrubUnescapedJsonSensitiveHeaders(
           break;
         }
         const inner = text.slice(valPos + 1, valEnd - 1);
-        if (!isAlreadyScrubbedJsonValue(inner)) {
+        if (!isAlreadyScrubbedJsonValue(inner) && !(isEnv && isSafeEnvStringValue(inner))) {
           out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
           cursor = valEnd;
         }
         i = valEnd;
         continue;
-      } else if (valPos < text.length && text[valPos] === "[") {
-        const arr = scrubUnescapedJsonStringArray(text, valPos, bracketMarker);
-        if (arr.replacement !== text.slice(valPos, arr.end)) {
-          out += text.slice(cursor, valPos) + arr.replacement;
-          cursor = arr.end;
+      } else if (valPos < text.length && (text[valPos] === "[" || text[valPos] === "{")) {
+        const container = scrubUnescapedJsonContainer(text, valPos, bracketMarker, {
+          isEnv,
+          redactNumbers,
+        });
+        if (container.replacement !== text.slice(valPos, container.end)) {
+          out += text.slice(cursor, valPos) + container.replacement;
+          cursor = container.end;
         }
-        i = arr.end;
+        i = container.end;
         continue;
+      } else if (redactNumbers && valPos < text.length) {
+        const numEnd = matchJsonNumberAt(text, valPos);
+        if (numEnd !== -1) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = numEnd;
+          i = numEnd;
+          continue;
+        }
       }
       i = valPos;
       continue;
     }
-    if (depth < 3) {
-      const rawSlice = text.slice(i, strEnd);
-      if (rawSlice.includes(":") && rawSlice.includes('\\"')) {
-        try {
-          const inner = JSON.parse(rawSlice) as unknown;
-          if (typeof inner === "string") {
-            const scrubbedInner = scrubJsonSensitiveHeaders(inner, depth + 1, matchKey, "");
-            if (scrubbedInner !== inner) {
-              out += text.slice(cursor, i) + JSON.stringify(scrubbedInner);
-              cursor = strEnd;
-            }
+    const rawSlice = text.slice(i, strEnd);
+    const hasEmbeddedEscapedJson = rawSlice.includes(":") && rawSlice.includes('\\"');
+    if (depth < 3 && hasEmbeddedEscapedJson) {
+      try {
+        const inner = JSON.parse(rawSlice) as unknown;
+        if (typeof inner === "string") {
+          const scrubbedInner = scrubJsonSensitiveHeaders(
+            inner,
+            depth + 1,
+            matchKey,
+            "",
+            redactNumbers,
+          );
+          if (scrubbedInner !== inner) {
+            out += text.slice(cursor, i) + JSON.stringify(scrubbedInner);
+            cursor = strEnd;
           }
-        } catch {
-          // Not a valid JSON string literal; leave untouched.
+          i = strEnd;
+          continue;
         }
+      } catch {
+        // Fall through to stray-quote check below.
       }
+    }
+    const prevNonWs = previousNonWhitespaceChar(text, i);
+    if (
+      prevNonWs !== "{" &&
+      prevNonWs !== "[" &&
+      prevNonWs !== "," &&
+      prevNonWs !== ":" &&
+      !hasEmbeddedEscapedJson
+    ) {
+      // Stray unmatched quote (e.g. `prefix " {"cookie":[...]}`): step by 1 to recover quote parity.
+      i += 1;
+      continue;
     }
     i = strEnd;
   }
@@ -924,6 +1219,7 @@ function scrubUnescapedJsonSensitiveHeaders(
 function scrubEscapedJsonSensitiveHeaders(
   text: string,
   matchKey: (key: string) => boolean,
+  redactNumbers: boolean,
 ): string {
   if (!text.includes('\\"') || !text.includes(":")) return text;
   let out = "";
@@ -960,6 +1256,7 @@ function scrubEscapedJsonSensitiveHeaders(
         i = p + 1;
         continue;
       }
+      const isEnv = /^env$/i.test(decodedKey);
       let valPos = p + 1;
       while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
       if (valPos + 1 < text.length && text[valPos] === "\\" && text[valPos + 1] === '"') {
@@ -970,20 +1267,28 @@ function scrubEscapedJsonSensitiveHeaders(
           break;
         }
         const inner = text.slice(valPos + 2, valEnd - 2);
-        if (!isAlreadyScrubbedJsonValue(inner)) {
+        if (!isAlreadyScrubbedJsonValue(inner) && !(isEnv && isSafeEnvStringValue(inner))) {
           out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
           cursor = valEnd;
         }
         i = valEnd;
         continue;
-      } else if (valPos < text.length && text[valPos] === "[") {
-        const arr = scrubEscapedJsonStringArray(text, valPos);
-        if (arr.replacement !== text.slice(valPos, arr.end)) {
-          out += text.slice(cursor, valPos) + arr.replacement;
-          cursor = arr.end;
+      } else if (valPos < text.length && (text[valPos] === "[" || text[valPos] === "{")) {
+        const container = scrubEscapedJsonContainer(text, valPos, { isEnv, redactNumbers });
+        if (container.replacement !== text.slice(valPos, container.end)) {
+          out += text.slice(cursor, valPos) + container.replacement;
+          cursor = container.end;
         }
-        i = arr.end;
+        i = container.end;
         continue;
+      } else if (redactNumbers && valPos < text.length) {
+        const numEnd = matchJsonNumberAt(text, valPos);
+        if (numEnd !== -1) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = numEnd;
+          i = numEnd;
+          continue;
+        }
       }
       i = valPos;
       continue;
@@ -999,10 +1304,17 @@ function scrubJsonSensitiveHeaders(
   depth: number,
   matchKey: (key: string) => boolean,
   bracketMarker: string,
+  redactNumbers: boolean,
 ): string {
   if (!text.includes('"') || !text.includes(":")) return text;
-  const pass1 = scrubUnescapedJsonSensitiveHeaders(text, depth, matchKey, bracketMarker);
-  return depth === 0 ? scrubEscapedJsonSensitiveHeaders(pass1, matchKey) : pass1;
+  const pass1 = scrubUnescapedJsonSensitiveHeaders(
+    text,
+    depth,
+    matchKey,
+    bracketMarker,
+    redactNumbers,
+  );
+  return depth === 0 ? scrubEscapedJsonSensitiveHeaders(pass1, matchKey, redactNumbers) : pass1;
 }
 
 export function scrubGatewayCredentialsLinear(
@@ -1010,34 +1322,56 @@ export function scrubGatewayCredentialsLinear(
   options?: { readonly includeCredentialJsonKeys?: boolean | undefined },
 ): string {
   if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text)) return text;
-  const matchKey =
-    options?.includeCredentialJsonKeys === true
-      ? isStrictCredentialJsonKey
-      : isSensitiveHeaderAttribute;
+  const includeCredentialJsonKeys = options?.includeCredentialJsonKeys === true;
+  const matchKey = includeCredentialJsonKeys
+    ? (key: string) => isStrictCredentialJsonKey(key) || /^env$/i.test(key)
+    : isSensitiveHeaderAttribute;
   const inlineScrubbed = scrubInlineSensitiveHeaders(text);
   const needsUnicodeLineMarkers =
     inlineScrubbed.includes("\u2028") || inlineScrubbed.includes("\u2029");
   const needsBracketMarker =
     inlineScrubbed.includes("[") && inlineScrubbed.includes('"') && inlineScrubbed.includes(":");
+  let scrubbed: string;
   if (!needsUnicodeLineMarkers && !needsBracketMarker) {
-    const jsonScrubbed = scrubJsonSensitiveHeaders(inlineScrubbed, 0, matchKey, "");
-    return scrubInlineSensitiveHeaders(scrubSecrets(jsonScrubbed));
+    const jsonScrubbed = scrubJsonSensitiveHeaders(
+      inlineScrubbed,
+      0,
+      matchKey,
+      "",
+      includeCredentialJsonKeys,
+    );
+    scrubbed = scrubSecrets(jsonScrubbed);
+  } else {
+    const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+    // Transient `]` marker bounds shared JSON_HEADER_ARRAY_RE to O(1) even with unpaired or stray quotes.
+    const bracketMarker = needsBracketMarker ? `\u0001RB_${nonceHex}]\u0002` : "";
+    const lsMarker = `\n\u0001LS_${nonceHex}\u0002\n`;
+    const psMarker = `\n\u0001PS_${nonceHex}\u0002\n`;
+    const jsonScrubbed = scrubJsonSensitiveHeaders(
+      inlineScrubbed,
+      0,
+      matchKey,
+      bracketMarker,
+      includeCredentialJsonKeys,
+    );
+    let encoded = needsUnicodeLineMarkers
+      ? jsonScrubbed.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker)
+      : jsonScrubbed;
+    if (bracketMarker) {
+      encoded = encoded.replace(
+        SHARED_JSON_HEADER_ARRAY_OPENER_RE,
+        (match, _g1, offset: number, src: string) =>
+          src.startsWith(bracketMarker, offset + match.length) ? match : match + bracketMarker,
+      );
+    }
+    scrubbed = scrubSecrets(encoded);
+    if (bracketMarker) scrubbed = scrubbed.replaceAll(bracketMarker, "");
+    if (needsUnicodeLineMarkers) {
+      scrubbed = scrubbed.replaceAll(lsMarker, "\u2028").replaceAll(psMarker, "\u2029");
+    }
   }
-  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-  // Transient `]` marker bounds shared JSON_HEADER_ARRAY_RE to O(1) when inputs contain many unclosed `[` arrays.
-  const bracketMarker = needsBracketMarker ? `\u0001RB_${nonceHex}]\u0002` : "";
-  const lsMarker = `\n\u0001LS_${nonceHex}\u0002\n`;
-  const psMarker = `\n\u0001PS_${nonceHex}\u0002\n`;
-  const jsonScrubbed = scrubJsonSensitiveHeaders(inlineScrubbed, 0, matchKey, bracketMarker);
-  const encoded = needsUnicodeLineMarkers
-    ? jsonScrubbed.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker)
-    : jsonScrubbed;
-  let scrubbed = scrubSecrets(encoded);
-  if (bracketMarker) scrubbed = scrubbed.replaceAll(bracketMarker, "");
-  if (needsUnicodeLineMarkers) {
-    scrubbed = scrubbed.replaceAll(lsMarker, "\u2028").replaceAll(psMarker, "\u2029");
-  }
-  return scrubInlineSensitiveHeaders(scrubbed);
+  const afterInline = scrubInlineSensitiveHeaders(scrubbed);
+  return includeCredentialJsonKeys ? scrubInlineCredentialAssignments(afterInline) : afterInline;
 }
 
 function applyPlainHostFingerprintRedaction(
@@ -1536,6 +1870,23 @@ function redactJsonStringTokensInPlace(
       return rawToken;
     }
     if (rawToken[0] !== '"') {
+      const top = stack.at(-1);
+      const numKey =
+        top?.kind === "object"
+          ? (top.key ?? "")
+          : top?.kind === "array"
+            ? (top.inheritedKey ?? "")
+            : "";
+      if (
+        allowMetadataIrreversible &&
+        mode === "strict" &&
+        (isStrictCredentialJsonKey(numKey) ||
+          /^env$/i.test(numKey) ||
+          top?.underStrictCredentialAncestor ||
+          top?.underStrictEnvAncestor)
+      ) {
+        return JSON.stringify(IRREVERSIBLE_REDACTED);
+      }
       return mode === "strict" && redactStrictNumber ? redactStrictNumber(rawToken) : rawToken;
     }
 

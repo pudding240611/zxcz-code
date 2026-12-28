@@ -4255,8 +4255,14 @@ effectIt.effect(
                       '{"cookie":["nullpre=sec1", null, 0, true, {}, {"v":"objsec2"}, "nullpost=sec3"]}\n' +
                       '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
                       'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
+                      "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
                       'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
-                      'fatal: Cookie: a="secA"; b="secB" rejected',
+                      "fatal: Set-Cookie: id=exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT rejected by upstream\n" +
+                      "https://example.com/search?q=Cookie:keep_query_val&page=2\n" +
+                      "fatal: 'Cookie: a=encl_sec1; b=encl_sec2' kept_after_quote\n" +
+                      'fatal: Cookie: a="secA"; b="secB" rejected\n' +
+                      '\\"cookie":["unpaired_esc_sec"]\n' +
+                      'prefix " {"cookie":["stray_quote_sec"]}',
                   },
                 }
               : { output: {} },
@@ -4274,12 +4280,28 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("escnullpre=sec4");
         expect(nullAndCookieErr.detail).not.toContain("escnullpost=sec5");
         expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("after_quote_sec2");
         expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("exp_sec3");
+        expect(nullAndCookieErr.detail).toContain("rejected by upstream");
+        expect(nullAndCookieErr.detail).toContain(
+          "https://example.com/search?q=Cookie:keep_query_val&page=2",
+        );
+        expect(nullAndCookieErr.detail).not.toContain("encl_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("encl_sec2");
+        expect(nullAndCookieErr.detail).toContain("' kept_after_quote");
         expect(nullAndCookieErr.detail).not.toContain("secA");
         expect(nullAndCookieErr.detail).not.toContain("secB");
         expect(nullAndCookieErr.detail).toContain("rejected");
+        expect(nullAndCookieErr.detail).not.toContain("unpaired_esc_sec");
+        expect(nullAndCookieErr.detail).not.toContain("stray_quote_sec");
 
-        const zeroClosingBracketPayload = '{"cookie":['.repeat(4_000);
+        const zeroClosingBracketPayload = [
+          '{"cookie":['.repeat(4_000),
+          '\\"cookie":['.repeat(4_000),
+          `prefix " ${'{"cookie":['.repeat(4_000)}`,
+        ].join("\n");
         const zeroBracketTransport = makeMcpFetch(
           (name) =>
             name === "get_git_status"
