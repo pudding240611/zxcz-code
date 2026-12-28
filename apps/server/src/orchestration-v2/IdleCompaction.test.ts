@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadProjection,
   NodeId,
   ProjectId,
@@ -10,6 +12,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -22,12 +25,22 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
-import { idleCompactionWindow, type IdleCompactionRecords } from "./IdleCompaction.ts";
+import {
+  idleCompactionWindow,
+  isPromptCacheWarm,
+  isStaleReturnCompaction,
+  type IdleCompactionRecords,
+} from "./IdleCompaction.ts";
 
 const NOW_MS = Date.parse("2026-10-19T12:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -443,6 +456,288 @@ describe("IdleCompactionService", () => {
         yield* TestClock.adjust(9 * MINUTE_MS);
       }).pipe(Effect.provide(dependencies));
       expect(dispatched).toEqual(["server:idle-compact:idle-thread:run-2"]);
+    }),
+  );
+
+  it("reports whether the prompt cache is still warm", () => {
+    const warm = records({ cacheExpiresInMs: 5 * MINUTE_MS });
+    expect(isPromptCacheWarm(warm.providerTurns, providerThreadId, NOW_MS)).toBe(true);
+    expect(isPromptCacheWarm(warm.providerTurns, providerThreadId, NOW_MS + 5 * MINUTE_MS)).toBe(
+      false,
+    );
+    const unknown = records();
+    const turnsWithoutExpiry = [
+      {
+        ...unknown.providerTurns[0]!,
+        tokenUsage: { usedTokens: 250_000, updatedAt: DateTime.formatIso(at()) },
+      },
+    ];
+    expect(isPromptCacheWarm(turnsWithoutExpiry, providerThreadId, NOW_MS)).toBe(false);
+  });
+
+  // The client offers this /compact from its own copy of the thread, which is behind while it
+  // syncs. A /compact that failed reports no usage, so the conversation is still large and cold.
+  it.effect.each([
+    { label: "another device kept the cache warm", usage: {}, compacts: false },
+    { label: "a run is under way", usage: { idleMs: 80 * MINUTE_MS }, busy: true, compacts: false },
+    {
+      label: "another device already compacted",
+      usage: { idleMs: 80 * MINUTE_MS, usedTokens: 40_000 },
+      text: "/compact",
+      compacts: false,
+    },
+    {
+      label: "the last /compact failed",
+      usage: { idleMs: 80 * MINUTE_MS },
+      text: "/compact",
+      compacts: true,
+    },
+    { label: "the cache expired", usage: { idleMs: 80 * MINUTE_MS }, compacts: true },
+    { label: "the last run reported no usage", usage: null, compacts: true },
+  ] as const)("on return, when $label, compacting is $compacts", (test) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const settings = { idleCompaction: "onReturn" } as const;
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("no provider session expected"),
+      };
+      const databaseLayer = SqlitePersistence.layerMemory;
+      const runtimeLayer = Layer.mergeAll(
+        databaseLayer,
+        ProjectionStore.layer.pipe(Layer.provide(databaseLayer)),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "return-compaction-stale" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter] as unknown as Parameters<
+            typeof ProviderAdapterRegistry.layerFromAdapters
+          >[0]),
+          { databaseLayer, runEffectWorker: false },
+        ),
+        ServerSettings.layerTest(settings),
+      );
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const data = records();
+        const attemptId = RunAttemptId.make("attempt-1");
+        const idleMs = test.usage?.idleMs ?? MINUTE_MS;
+        const run = {
+          ...data.runs[0]!,
+          activeAttemptId: attemptId,
+          completedAt: "busy" in test ? null : at(-idleMs),
+          status: "busy" in test ? ("running" as const) : ("completed" as const),
+        };
+        const turn = { ...data.providerTurns[0]!, runAttemptId: attemptId };
+        const message = {
+          ...data.messages[0]!,
+          text: "text" in test ? test.text : "Explain",
+        };
+        const providerTurn =
+          test.usage === null
+            ? { ...turn, tokenUsage: undefined }
+            : {
+                ...turn,
+                tokenUsage: {
+                  usedTokens: "usedTokens" in test.usage ? test.usage.usedTokens : 250_000,
+                  updatedAt: DateTime.formatIso(at(-idleMs)),
+                },
+              };
+        const seedEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [
+          {
+            id: EventId.make("return:thread"),
+            type: "thread.created",
+            threadId,
+            occurredAt: at(-idleMs),
+            payload: data.thread,
+          },
+          {
+            id: EventId.make("return:provider-thread"),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: at(-idleMs),
+            payload: data.providerThreads[0]!,
+          },
+          {
+            id: EventId.make("return:run"),
+            type: "run.created",
+            threadId,
+            runId,
+            occurredAt: at(-idleMs),
+            payload: run,
+          },
+          {
+            id: EventId.make("return:message"),
+            type: "message.updated",
+            threadId,
+            runId,
+            occurredAt: at(-idleMs),
+            payload: message,
+          },
+          {
+            id: EventId.make("return:attempt"),
+            type: "run-attempt.created",
+            threadId,
+            runId,
+            occurredAt: at(-idleMs),
+            payload: {
+              id: attemptId,
+              runId,
+              attemptOrdinal: 1,
+              rootNodeId: turn.nodeId,
+              providerInstanceId: instanceId,
+              providerThreadId,
+              providerTurnId: turn.id,
+              reason: "initial",
+              status: "busy" in test ? "running" : "completed",
+              startedAt: at(-idleMs),
+              completedAt: "busy" in test ? null : at(-idleMs),
+            },
+          },
+          {
+            id: EventId.make("return:turn"),
+            type: "provider-turn.updated",
+            threadId,
+            runId,
+            occurredAt: at(-idleMs),
+            payload: providerTurn,
+          },
+        ];
+        yield* sink.write({ events: seedEvents });
+        const stored = yield* projections.getThreadProjection(threadId);
+        expect(isStaleReturnCompaction(stored, NOW_MS)).toBe(!test.compacts);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("return-compact"),
+          messageId: MessageId.make("return-compact"),
+          threadId,
+          text: "/compact",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "mobile",
+          idleCompaction: "onReturn",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const after = yield* projections.getThreadProjection(threadId);
+        expect(after.runs).toHaveLength(test.compacts ? 2 : 1);
+      }).pipe(Effect.provide(runtimeLayer));
+    }),
+  );
+
+  it.effect("does not drop a restarted onReturn /compact when a queued run is waiting", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const settings = { idleCompaction: "onReturn" } as const;
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("no provider session expected"),
+      };
+      const databaseLayer = SqlitePersistence.layerMemory;
+      const runtimeLayer = Layer.mergeAll(
+        databaseLayer,
+        ProjectionStore.layer.pipe(Layer.provide(databaseLayer)),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "return-compaction-restart" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter] as unknown as Parameters<
+            typeof ProviderAdapterRegistry.layerFromAdapters
+          >[0]),
+          { databaseLayer, runEffectWorker: false },
+        ),
+        ServerSettings.layerTest(settings),
+      );
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const data = records();
+        const attemptId = RunAttemptId.make("attempt-compact");
+        const queuedRunId = RunId.make("run-queued");
+        const cancelledCompactRun = {
+          ...data.runs[0]!,
+          activeAttemptId: attemptId,
+          status: "cancelled" as const,
+          completedAt: at(-MINUTE_MS),
+        };
+        const queuedRun = {
+          ...data.runs[0]!,
+          id: queuedRunId,
+          ordinal: 2,
+          userMessageId: MessageId.make("message-queued"),
+          rootNodeId: NodeId.make("node-queued"),
+          activeAttemptId: null,
+          status: "queued" as const,
+          queueHeld: true,
+          startedAt: null,
+          completedAt: null,
+        };
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("restart-return:thread"),
+              type: "thread.created",
+              threadId,
+              occurredAt: at(-MINUTE_MS),
+              payload: data.thread,
+            },
+            {
+              id: EventId.make("restart-return:provider-thread"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: at(-MINUTE_MS),
+              payload: data.providerThreads[0]!,
+            },
+            {
+              id: EventId.make("restart-return:run-compact"),
+              type: "run.created",
+              threadId,
+              runId,
+              occurredAt: at(-MINUTE_MS),
+              payload: cancelledCompactRun,
+            },
+            {
+              id: EventId.make("restart-return:run-queued"),
+              type: "run.created",
+              threadId,
+              runId: queuedRunId,
+              occurredAt: at(-MINUTE_MS),
+              payload: queuedRun,
+            },
+            {
+              id: EventId.make("restart-return:turn"),
+              type: "provider-turn.updated",
+              threadId,
+              runId,
+              occurredAt: at(-MINUTE_MS),
+              payload: {
+                ...data.providerTurns[0]!,
+                runAttemptId: attemptId,
+                status: "cancelled",
+              },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restart-return-compact"),
+          messageId: MessageId.make("restart-return-compact"),
+          threadId,
+          text: "/compact",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "server",
+          idleCompaction: "onReturn",
+          restartContinuationOfRunId: runId,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const after = yield* projections.getThreadProjection(threadId);
+        expect(after.runs).toHaveLength(3);
+      }).pipe(Effect.provide(runtimeLayer));
     }),
   );
 });

@@ -21,6 +21,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as ServerSettings from "../serverSettings.ts";
 import { restartContinuationRun, continueRestartedRun } from "./RestartContinuation.ts";
 import { continuationStartRetryDelayMs } from "./RestartBackgroundNote.ts";
@@ -1515,3 +1516,103 @@ it("does not continue a settled run whose only open subagent is a remote delegat
     assert.isUndefined(restartContinuationRun(projection, now), status);
   }
 });
+
+it.effect(
+  "retries an interrupted /compact after a restart without wrapping it as a notification",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(now));
+      const dispatched: Array<
+        Parameters<ThreadManagementService.ThreadManagementServiceShape["dispatch"]>[0]
+      > = [];
+      const userMessageId = MessageId.make("msg:compact-source");
+      const queuedRunId = RunId.make("run:queued-after-compact");
+      const base = makeProjection();
+      const projection = {
+        ...base,
+        runs: [
+          {
+            ...base.runs[0]!,
+            userMessageId,
+            status: "cancelled" as const,
+            completedAt: now,
+          },
+          {
+            ...base.runs[0]!,
+            id: queuedRunId,
+            ordinal: 2,
+            userMessageId: MessageId.make("msg:queued-first"),
+            status: "queued" as const,
+            queueHeld: true,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        providerTurns: [
+          {
+            ...base.providerTurns[0]!,
+            status: "cancelled" as const,
+            tokenUsage: {
+              usedTokens: 250_000,
+              updatedAt: DateTime.formatIso(now),
+              promptCacheExpiresAt: DateTime.formatIso(DateTime.subtract(now, { minutes: 5 })),
+            },
+          },
+        ],
+        messages: [
+          {
+            id: userMessageId,
+            threadId,
+            runId,
+            nodeId: NodeId.make("node:compact"),
+            role: "user" as const,
+            text: "/compact",
+            attachments: [],
+            streaming: false,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            idleCompaction: "beforeCacheExpires" as const,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        attempts: [],
+        runtimeRequests: [],
+        turnItems: [],
+      };
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: () => Effect.succeed(projection as never),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command);
+              return { sequence: 1, storedEvents: [] };
+            }),
+          recoverDelegatedTask: () => Effect.void,
+        }),
+      );
+
+      // Without waiting runs, an expired beforeCacheExpires /compact is skipped.
+      yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(Effect.provide(layer));
+      assert.isEmpty(dispatched);
+
+      // With a run waiting that only the restart held, the /compact retries directly.
+      yield* continueRestartedRun({
+        threadId,
+        sourceRunId: runId,
+        unheldQueuedRunIds: [queuedRunId],
+      }).pipe(Effect.provide(layer));
+      assert.lengthOf(dispatched, 1);
+      const cmd = dispatched[0]!;
+      assert.equal(cmd.type, "message.dispatch");
+      if (cmd.type === "message.dispatch") {
+        assert.equal(cmd.text, "/compact");
+        assert.isUndefined(cmd.notification);
+        assert.equal(cmd.idleCompaction, "beforeCacheExpires");
+        assert.equal(cmd.createdBy, "user");
+        assert.equal(cmd.creationSource, "server");
+        assert.equal(cmd.restartContinuationOfRunId, runId);
+      }
+    }),
+);

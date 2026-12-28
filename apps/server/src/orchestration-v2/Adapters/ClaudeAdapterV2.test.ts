@@ -6854,22 +6854,25 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
       }
-      // The first move can race task registration.
-      yield* harness.offerAndWait(
-        claudeSdkFrame({
-          type: "system",
-          subtype: "task_started",
-          task_id: "task-unread-steer-bash",
-          tool_use_id: toolUseId,
-          description: "Slow curl",
-          is_backgrounded: false,
-          task_type: "local_bash",
-          uuid: "00000000-0000-4000-8000-000000015702",
-          session_id: WAKE_NATIVE_SESSION,
-        }),
-      );
+      // The first move can race task registration. Listing the task wakes the retry, so the
+      // rows that Stop with a retry still waiting leave it unlisted.
+      if (readBy !== "none") {
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: "task-unread-steer-bash",
+            tool_use_id: toolUseId,
+            description: "Slow curl",
+            is_backgrounded: false,
+            task_type: "local_bash",
+            uuid: "00000000-0000-4000-8000-000000015702",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+      }
       if (readBy === "assistant") {
-        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust(0);
         assert.deepEqual(moves, [toolUseId, toolUseId]);
         yield* harness.offerAndWait(
           claudeSdkFrame({
@@ -11568,6 +11571,102 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("rollback and fork to a finished /compact keep the compaction", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeRollbackHarness;
+      const now = yield* DateTime.now;
+      const compactOutput = "00000000-0000-4000-8000-000000000649";
+      const echo = (output: string, uuid: string, command?: string) =>
+        claudeSdkFrame({
+          type: "user",
+          message: {
+            role: "user",
+            content: `<local-command-stdout>${output}</local-command-stdout>`,
+          },
+          parent_tool_use_id: null,
+          isReplay: true,
+          uuid,
+          session_id: WAKE_NATIVE_SESSION,
+          ...(command === undefined ? {} : { local_command_run: { command, args: "" } }),
+        });
+
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-compact-1"),
+          text: "Plan the work.",
+          attachments: [],
+        }),
+      );
+      yield* Queue.offerAll(harness.sdkMessages, [
+        makeAssistantTextFrame({ uuid: "00000000-0000-4000-8000-000000000647", text: "Planned." }),
+        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000648", result: "Planned." }),
+      ]);
+      yield* Queue.take(harness.terminalReceipts);
+      const planned = lastProviderTurn(harness.events);
+
+      const compactInput = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make("attempt-claude-compact-2"),
+        providerTurnOrdinal: 2,
+        text: "/compact",
+        attachments: [],
+      });
+      yield* harness.runtime.startTurn(compactInput);
+      yield* Queue.offerAll(harness.sdkMessages, [
+        claudeSdkFrame({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "manual", pre_tokens: 1500 },
+          uuid: "00000000-0000-4000-8000-00000000064b",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+        // A model change during the compaction echoes its own output.
+        echo("Set model to Haiku", "00000000-0000-4000-8000-000000000650"),
+        echo("Compacted ", compactOutput, "compact"),
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000651",
+          result: "",
+          numTurns: 0,
+        }),
+      ]);
+      yield* Queue.take(harness.terminalReceipts);
+      const compacted = lastProviderTurn(harness.events);
+      assert.equal(compacted.nativeTurnRef?.nativeId, compactOutput);
+      const turns = [
+        planned,
+        compacted,
+        { ...compacted, id: ProviderTurnId.make("provider-turn-claude-compact-next"), ordinal: 3 },
+      ];
+      const message = { ...compactInput.message, role: "user" as const };
+      const { providerThread } = yield* harness.runtime.rollbackThread({
+        providerThread: harness.providerThread,
+        target: {
+          type: "provider_turn",
+          checkpointId: CheckpointId.make("cp-compact"),
+          appRunOrdinal: 2,
+          providerTurn: compacted,
+          message,
+        },
+        providerThreadTurns: turns,
+      });
+      assert.equal(providerThread.nativeConversationHeadRef?.nativeId, compactOutput);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   // Claude Code <2.1.326 drops a reply holding only thinking when loading a session, so rollback targets the prior tool result.

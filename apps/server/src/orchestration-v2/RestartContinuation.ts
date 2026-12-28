@@ -2,6 +2,8 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  idleCompactionOf,
+  isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   MessageId,
@@ -20,6 +22,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { isPromptCacheWarm } from "./IdleCompaction.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -243,6 +246,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     readonly threadId: ThreadId;
     readonly sourceRunId: RunId;
     readonly processLossCount?: number;
+    readonly unheldQueuedRunIds?: ReadonlyArray<RunId>;
     readonly cause?: BackgroundWorkLossCause;
   }) {
     const settings = yield* ServerSettings.ServerSettingsService;
@@ -267,15 +271,11 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       !(
         isRestartContinuationSource(source, projection.providerTurns) ||
         continuationFailedBeforePrompt(source, projection.providerTurns)
-      ) ||
-      restartContinuationBlocked(
-        projection,
-        source,
-        yield* DateTime.now,
-        isRestartNoteSource(source, projection.providerTurns),
       )
     )
       return;
+    const settled = isRestartNoteSource(source, projection.providerTurns);
+    if (restartContinuationBlocked(projection, source, yield* DateTime.now, settled)) return;
     if (
       projection.runs.some(
         (run) =>
@@ -315,7 +315,23 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
       messageIds: [source.userMessageId],
     })).messages.find((message) => message.id === source.userMessageId);
-    if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage)) return;
+    const compact =
+      sourceMessage && isCompactionCommandMessage(sourceMessage) ? sourceMessage : undefined;
+    if (sourceMessage && isNativeMaintenanceCommand(sourceMessage) && (!compact || settled)) return;
+    // With nothing waiting, this /compact only pays off while the cache it was sent to beat is warm.
+    if (
+      compact &&
+      idleCompactionOf(compact) === "beforeCacheExpires" &&
+      !projection.runs.some(
+        (run) => run.status === "queued" && input.unheldQueuedRunIds?.includes(run.id),
+      ) &&
+      !isPromptCacheWarm(
+        projection.providerTurns,
+        source.providerThreadId,
+        DateTime.toEpochMillis(yield* DateTime.now),
+      )
+    )
+      return;
     const note = restartContinuationNote(
       source,
       projection.runs,
@@ -338,23 +354,31 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         commandId: CommandId.make(`command:restart-continuation:${input.sourceRunId}`),
         threadId: input.threadId,
         messageId,
-        text,
-        notification: {
-          source: { kind: "system" },
-          outcome: "updated",
-          summary:
-            input.cause === "provider_exit"
-              ? "The agent runtime exited and stopped background work"
-              : note.settled
-                ? "zxcz Code restarted and stopped background work"
-                : "zxcz Code restarted and resumed this turn",
-          detail: text,
-        },
+        text: compact?.text ?? text,
+        ...(compact && idleCompactionOf(compact) !== undefined
+          ? { idleCompaction: idleCompactionOf(compact) }
+          : {}),
+        ...(compact
+          ? {}
+          : {
+              notification: {
+                source: { kind: "system" as const },
+                outcome: "updated" as const,
+                summary:
+                  input.cause === "provider_exit"
+                    ? "The agent runtime exited and stopped background work"
+                    : note.settled
+                      ? "zxcz Code restarted and stopped background work"
+                      : "zxcz Code restarted and resumed this turn",
+                detail: text,
+              },
+            }),
         attachments: [],
         modelSelection: source.modelSelection,
         dispatchMode: { type: "start_immediately" },
-        createdBy: "agent",
-        creationSource: "server",
+        createdBy: compact?.createdBy ?? "agent",
+        // A client send would release all holds. An agent's source distinguishes manual and idle compactions.
+        creationSource: compact?.createdBy === "agent" ? compact.creationSource : "server",
         restartContinuationOfRunId: input.sourceRunId,
       })
       .pipe(
