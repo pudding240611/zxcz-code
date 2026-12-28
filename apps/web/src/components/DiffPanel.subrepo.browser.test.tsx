@@ -387,7 +387,7 @@ it("allows picking a non-default base branch on remote sub-repos when remoteRefs
     ]),
   );
 
-  const baseTrigger = page.getByRole("button", { name: /Change comparison target/i });
+  const baseTrigger = page.getByRole("combobox", { name: /Change comparison target/i });
   await expect.element(baseTrigger).toBeVisible();
   await expect.element(baseTrigger).toBeEnabled();
   await userEvent.click(baseTrigger);
