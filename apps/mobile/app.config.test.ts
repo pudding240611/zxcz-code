@@ -61,4 +61,27 @@ it("configures single-App-ID SideStore metadata for iOS Personal Team builds", a
     "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json",
   );
   expect(config.updates?.enabled).toBe(false);
+  expect(
+    config.plugins?.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+    ),
+  ).toBe(false);
+});
+
+it("includes the @clerk/expo config plugin only when EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY is set", async () => {
+  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", "");
+  const withoutClerk = await loadConfig("production");
+  expect(
+    withoutClerk.plugins?.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+    ),
+  ).toBe(false);
+
+  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", "pk_test_example");
+  const withClerk = await loadConfig("production");
+  expect(
+    withClerk.plugins?.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+    ),
+  ).toBe(true);
 });
