@@ -7,7 +7,7 @@ import { msg, useMessages } from "gt-react-native";
 import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
 import type { EnvironmentId, ReviewDiffPreviewSource, ThreadId } from "@t3tools/contracts";
 
-import { useCheckpointDiff } from "../../state/queries";
+import { useBranches, useCheckpointDiff } from "../../state/queries";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { lastReviewGitSectionsAtom, reviewEnvironment } from "../../state/review";
@@ -29,6 +29,7 @@ import {
   type ReviewSectionItem,
 } from "./reviewModel";
 import {
+  setReviewSelectedBaseRef,
   setReviewSelectedSectionId,
   setReviewSelectedSubRepoPath,
   type ReviewCacheForThread,
@@ -88,6 +89,29 @@ export function useReviewSections(input: {
   const activeDiffCwd = remoteSubRepoState.activeDiffCwd;
   const suppressBranchRange =
     remoteSubRepoState.isMultiRepo && !remoteSubRepoState.historySupported;
+  const selectedBaseRef =
+    !suppressBranchRange && activeDiffCwd !== null
+      ? (reviewCache.selectedBaseRefByCwd[activeDiffCwd] ?? null)
+      : null;
+  const baseRefsQuery = useBranches({
+    environmentId: canReadFiles && enabled && !suppressBranchRange ? (environmentId ?? null) : null,
+    cwd: canReadFiles && enabled && !suppressBranchRange ? activeDiffCwd : null,
+  });
+  const baseRefOptions = useMemo(() => {
+    const refs = baseRefsQuery.data?.refs ?? [];
+    const seen = new Set<string>();
+    const options: Array<{ readonly name: string; readonly isRemote: boolean }> = [];
+    for (const branch of refs) {
+      if (branch.current || seen.has(branch.name)) continue;
+      seen.add(branch.name);
+      options.push({ name: branch.name, isRemote: branch.isRemote === true });
+      if (options.length >= 25) break;
+    }
+    if (selectedBaseRef !== null && !seen.has(selectedBaseRef)) {
+      options.unshift({ name: selectedBaseRef, isRemote: false });
+    }
+    return options;
+  }, [baseRefsQuery.data?.refs, selectedBaseRef]);
   const diffPreviewQuery = (sourceKind: ReviewGitSectionKind) =>
     canReadFiles &&
     enabled &&
@@ -96,7 +120,13 @@ export function useReviewSections(input: {
     !(suppressBranchRange && sourceKind === "branch-range")
       ? reviewEnvironment.diffPreview({
           environmentId,
-          input: { cwd: activeDiffCwd, sourceKind },
+          input: {
+            cwd: activeDiffCwd,
+            sourceKind,
+            ...(sourceKind === "branch-range" && selectedBaseRef !== null
+              ? { baseRef: selectedBaseRef }
+              : {}),
+          },
         })
       : null;
   const workingTreePreview = useEnvironmentQuery(diffPreviewQuery("working-tree"));
@@ -114,12 +144,13 @@ export function useReviewSections(input: {
           ["working-tree", workingTreePreview],
           ["branch-range", branchPreview],
         ] as const)
-  ).flatMap(([kind, preview]) =>
-    (preview.data?.incomplete
-      ? lastGitSections
-      : (preview.data?.sources ?? lastGitSections)
-    ).filter((source) => source.kind === kind),
-  );
+  ).flatMap(([kind, preview]) => {
+    const fallbackSections =
+      kind === "branch-range" && selectedBaseRef !== null ? [] : lastGitSections;
+    return (
+      preview.data?.incomplete ? fallbackSections : (preview.data?.sources ?? fallbackSections)
+    ).filter((source) => source.kind === kind);
+  });
 
   const lastTurnDiffs = useAtomValue(
     environmentId !== undefined && threadId !== undefined
@@ -279,6 +310,12 @@ export function useReviewSections(input: {
     );
   };
 
+  const selectBaseRef = (baseRef: string | null) => {
+    if (!reviewCache.threadKey || !activeDiffCwd || suppressBranchRange) return;
+    setReviewSelectedBaseRef(reviewCache.threadKey, activeDiffCwd, baseRef);
+    setReviewSelectedSectionId(reviewCache.threadKey, "git:branch-range");
+  };
+
   return {
     error:
       (selectedSection?.kind === "turn"
@@ -292,6 +329,9 @@ export function useReviewSections(input: {
         ? activeTurnDiff.isPending
         : (selectedGitPreview?.isPending ?? false),
     activeDiffCwd,
+    selectedBaseRef,
+    baseRefOptions,
+    selectBaseRef,
     remoteSubRepos: remoteSubRepoState.subRepos,
     selectedRemoteSubRepo: remoteSubRepoState.selectedSubRepo,
     remoteSubReposTruncated: remoteSubRepoState.truncated,

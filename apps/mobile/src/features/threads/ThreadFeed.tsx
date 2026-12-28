@@ -322,6 +322,7 @@ import {
   resolveWorkspaceFilePath,
   resolveWorkspaceRelativeFilePath,
 } from "../files/filePath";
+import { isRemoteWorkspacePlaceholderPath } from "../files/remoteWorkspacePath";
 import { waitForThreadShell } from "./threadForkNavigation";
 import { resolveUserMessageIntentBadge } from "./userMessageIntentBadge";
 import { fileChipClipboardPath, fileChipMenu, resolveFileChipTarget } from "./fileChipMenu";
@@ -3283,6 +3284,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     if (
       !props.workspaceRoot ||
       !relativePath ||
+      isRemoteWorkspacePlaceholderPath(props.workspaceRoot) ||
+      isRemoteWorkspacePlaceholderPath(path) ||
       /[\\/]$/.test(linkPath) ||
       workspaceLinkLookupQuery(linkPath, props.workspaceRoot) === null ||
       !readEnvironmentScope(props.environmentId, AuthFilesystemReadScope)
@@ -3411,12 +3414,17 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       if (target) openThreadLink(target);
       return;
     }
-    const media = resolveMarkdownMediaPreview(href, {
-      environmentId: props.environmentId,
-      threadId: props.threadId,
-      workspaceRoot: props.workspaceRoot,
-      imageEmbed,
-    });
+    const isRemoteWorkspace =
+      isRemoteWorkspacePlaceholderPath(props.workspaceRoot) ||
+      isRemoteWorkspacePlaceholderPath(href);
+    const media = isRemoteWorkspace
+      ? null
+      : resolveMarkdownMediaPreview(href, {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+          workspaceRoot: props.workspaceRoot,
+          imageEmbed,
+        });
     if (media && media.kind !== "file") {
       void Haptics.selectionAsync();
       const scope = markdownLinkScope;

@@ -22,8 +22,10 @@ import { useGT } from "gt-react-native";
 import { useContext, useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 
+import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useNowMinuteMs } from "../../lib/clock";
+import type { ProviderQuotaSummary } from "../usage/providerQuotaSummary";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { environmentThreadDetails } from "../../state/threads";
 
@@ -414,13 +416,67 @@ function MobileThreadTelemetryRowContent(props: {
   readonly threadRef: ScopedThreadRef | null;
   readonly activeModel?: string | null | undefined;
   readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>> | undefined;
+  readonly quotaSummary?: ProviderQuotaSummary | null | undefined;
   readonly onOpenQuotas?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const { telemetry, contextWindow } = useThreadTelemetryState(props);
-  const show = hasTurnTelemetryData(telemetry) || contextWindow !== null;
-  if (!show) return null;
+  const hasTelemetry = hasTurnTelemetryData(telemetry) || contextWindow !== null;
+  const quotaSummary = props.quotaSummary?.hasData ? props.quotaSummary : null;
+  if (!hasTelemetry && !quotaSummary) return null;
+
+  const quotaToneClassName =
+    quotaSummary?.tone === "critical"
+      ? "text-danger-foreground"
+      : quotaSummary?.tone === "warning"
+        ? "text-warning-foreground"
+        : "text-foreground-secondary";
+
+  if (!hasTelemetry && quotaSummary) {
+    return (
+      <View className="px-4 pb-2">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            quotaSummary.headline
+              ? gt("Account quota and failover: {status}", { status: quotaSummary.headline })
+              : gt("View quotas")
+          }
+          disabled={!props.onOpenQuotas}
+          onPress={props.onOpenQuotas}
+          className="flex-row items-center justify-between gap-2 rounded-full border border-border-subtle bg-card px-3 py-1.5 active:opacity-75"
+        >
+          <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <SymbolView
+              name={quotaSummary.balanceText ? "bolt.circle" : "chart.bar.xaxis"}
+              size={12}
+              tintColorClassName="accent-icon-muted"
+              type="monochrome"
+            />
+            {quotaSummary.headline ? (
+              <Text className={`text-xs font-t3-medium ${quotaToneClassName}`} numberOfLines={1}>
+                {quotaSummary.headline}
+              </Text>
+            ) : null}
+            {quotaSummary.failoverText ? (
+              <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+                · {quotaSummary.failoverText}
+              </Text>
+            ) : null}
+          </View>
+          {props.onOpenQuotas ? (
+            <SymbolView
+              name="chevron.up"
+              size={11}
+              tintColorClassName="accent-icon-subtle"
+              type="monochrome"
+            />
+          ) : null}
+        </Pressable>
+      </View>
+    );
+  }
 
   const runningCount = telemetry?.runningCount ?? 0;
   const tpsText =
@@ -460,44 +516,73 @@ function MobileThreadTelemetryRowContent(props: {
 
   return (
     <View className="px-4 pb-2">
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
-        accessibilityLabel={summaryLabel}
-        onPress={() => setExpanded((prev) => !prev)}
-        className="flex-row items-center justify-between gap-2 rounded-full border border-border-subtle bg-card px-3 py-1.5 active:opacity-75"
-      >
-        <View className="flex-row items-center gap-1.5">
-          <View
-            className={
-              runningCount > 0
-                ? "size-2 rounded-full bg-emerald-500"
-                : "size-2 rounded-full bg-foreground-muted"
-            }
-          />
-          <Text className="text-xs text-foreground-muted">
-            {gt("{count} running", { count: runningCount })}
-          </Text>
-        </View>
-        {rowParts.length > 0 ? (
+      <View className="flex-row items-center gap-1.5">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          accessibilityLabel={summaryLabel}
+          onPress={() => setExpanded((prev) => !prev)}
+          className="min-w-0 flex-1 flex-row items-center justify-between gap-2 rounded-full border border-border-subtle bg-card px-3 py-1.5 active:opacity-75"
+        >
           <View className="flex-row items-center gap-1.5">
-            {rowParts.map((part, index) => (
-              <View key={part.key} className="flex-row items-center gap-1.5">
-                {index > 0 ? <Text className="text-xs text-foreground-muted">|</Text> : null}
-                <Text
-                  className={
-                    part.highlight
-                      ? "text-xs font-t3-medium text-emerald-500"
-                      : "text-xs text-foreground"
-                  }
-                >
-                  {part.text}
-                </Text>
-              </View>
-            ))}
+            <View
+              className={
+                runningCount > 0
+                  ? "size-2 rounded-full bg-emerald-500"
+                  : "size-2 rounded-full bg-foreground-muted"
+              }
+            />
+            <Text className="text-xs text-foreground-muted">
+              {gt("{count} running", { count: runningCount })}
+            </Text>
           </View>
+          {rowParts.length > 0 ? (
+            <View className="flex-row items-center gap-1.5">
+              {rowParts.map((part, index) => (
+                <View key={part.key} className="flex-row items-center gap-1.5">
+                  {index > 0 ? <Text className="text-xs text-foreground-muted">|</Text> : null}
+                  <Text
+                    className={
+                      part.highlight
+                        ? "text-xs font-t3-medium text-emerald-500"
+                        : "text-xs text-foreground"
+                    }
+                  >
+                    {part.text}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+        </Pressable>
+        {quotaSummary?.headline ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Account quota and failover: {status}", {
+              status: quotaSummary.headline,
+            })}
+            disabled={!props.onOpenQuotas}
+            onPress={props.onOpenQuotas}
+            className="shrink-0 flex-row items-center gap-1 rounded-full border border-border-subtle bg-card px-2.5 py-1.5 active:opacity-75"
+          >
+            <SymbolView
+              name={
+                quotaSummary.failoverText
+                  ? "arrow.triangle.branch"
+                  : quotaSummary.balanceText
+                    ? "bolt.circle"
+                    : "chart.bar.xaxis"
+              }
+              size={11}
+              tintColorClassName="accent-icon-muted"
+              type="monochrome"
+            />
+            <Text className={`text-xs font-t3-medium ${quotaToneClassName}`} numberOfLines={1}>
+              {quotaSummary.headline}
+            </Text>
+          </Pressable>
         ) : null}
-      </Pressable>
+      </View>
       {expanded ? (
         <View className="mt-2">
           <ThreadTelemetryCard
@@ -515,6 +600,7 @@ export function MobileThreadTelemetryRow(props: {
   readonly threadRef: ScopedThreadRef | null;
   readonly activeModel?: string | null | undefined;
   readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>> | undefined;
+  readonly quotaSummary?: ProviderQuotaSummary | null | undefined;
   readonly onOpenQuotas?: (() => void) | undefined;
 }) {
   const preferences = useAtomValue(mobilePreferencesAtom);

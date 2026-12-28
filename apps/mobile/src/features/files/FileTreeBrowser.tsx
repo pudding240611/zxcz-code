@@ -1,5 +1,6 @@
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { Button } from "../../components/ui/Button";
+import { ContentBand } from "../../components/ui/ContentBand";
 import { LegendList } from "@legendapp/list/react-native";
 import type { ProjectEntry } from "@t3tools/contracts";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
@@ -110,6 +111,7 @@ export function FileTreeBrowser(props: {
   ) => void;
   readonly entries: ReadonlyArray<ProjectEntry>;
   readonly error: string | null;
+  readonly wanBackoffSeconds?: number;
   readonly isPending: boolean;
   readonly isRefreshing: boolean;
   readonly searchQuery: string;
@@ -120,6 +122,7 @@ export function FileTreeBrowser(props: {
   readonly onLoadDirectory: (path: string, retry?: boolean) => void;
   readonly onPreviewFile?: (path: string) => void;
   readonly onRefresh: () => void;
+  readonly onReconnect?: (() => void) | undefined;
   readonly onSelectFile: (path: string) => void;
 }) {
   const { expandedPaths, setExpandedPaths } = props;
@@ -244,9 +247,41 @@ export function FileTreeBrowser(props: {
       ListHeaderComponent={
         <>
           {props.error && props.entries.length > 0 ? (
-            <Text accessibilityRole="alert" className="mx-4 my-2 text-xs text-foreground-muted">
-              {props.error}
-            </Text>
+            <View className="mx-3 my-2">
+              <ContentBand tone={props.wanBackoffSeconds ? "warning" : undefined}>
+                <Text
+                  accessibilityRole="alert"
+                  className="text-xs leading-normal text-foreground-muted"
+                >
+                  {props.error}
+                </Text>
+                {props.wanBackoffSeconds ? (
+                  <Text className="mt-1 text-xs leading-normal text-foreground-muted">
+                    {gt(
+                      "Remote workspace read paused for {seconds}s to avoid retrying over a weak link.",
+                      { seconds: props.wanBackoffSeconds },
+                    )}
+                  </Text>
+                ) : null}
+                <View className="mt-2 flex-row flex-wrap gap-2">
+                  <Button
+                    size="compact"
+                    tone="secondary"
+                    label={gt("Try again")}
+                    disabled={props.isPending}
+                    onPress={props.onRefresh}
+                  />
+                  {props.onReconnect ? (
+                    <Button
+                      size="compact"
+                      tone="secondary"
+                      label={gt("Reconnect")}
+                      onPress={props.onReconnect}
+                    />
+                  ) : null}
+                </View>
+              </ContentBand>
+            </View>
           ) : null}
           {props.searchTruncated ? (
             <Text className="mx-4 my-2 text-xs text-foreground-muted">
@@ -268,13 +303,24 @@ export function FileTreeBrowser(props: {
               >
                 {props.error}
               </Text>
-              <View className="mt-3">
+              {props.wanBackoffSeconds ? (
+                <Text className="mt-1 text-xs leading-normal text-foreground-muted">
+                  {gt(
+                    "Remote workspace read paused for {seconds}s to avoid retrying over a weak link.",
+                    { seconds: props.wanBackoffSeconds },
+                  )}
+                </Text>
+              ) : null}
+              <View className="mt-3 flex-row flex-wrap gap-2">
                 <Button
                   label={gt("Try again")}
                   tone="secondary"
                   onPress={props.onRefresh}
                   disabled={props.isPending}
                 />
+                {props.onReconnect ? (
+                  <Button label={gt("Reconnect")} tone="secondary" onPress={props.onReconnect} />
+                ) : null}
               </View>
             </>
           ) : props.isPending ? (

@@ -42,6 +42,8 @@ import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { useThreadSelection } from "../../state/use-thread-selection";
 import { useThreadDraftForThread } from "../../state/use-thread-composer-state";
 import { makeQueuedMessageMetadata } from "../../lib/commandMetadata";
+import { isRemoteWorkspacePlaceholderPath } from "../files/remoteWorkspacePath";
+import { useWanReadBackoff } from "../remote/wanReadBackoff";
 import { EnvironmentConnectionNotice } from "../connection/EnvironmentConnectionNotice";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -83,6 +85,9 @@ function ReviewHeader(
     readonly showSectionToolbar: boolean;
     readonly showChangedFilesToggle: boolean;
     readonly selectedRepositoryKey: string | null;
+    readonly selectedBaseRef: string | null;
+    readonly baseRefOptions: ReadonlyArray<{ readonly name: string; readonly isRemote: boolean }>;
+    readonly onSelectBaseRef: (baseRef: string | null) => void;
     readonly remoteSubRepos: ReadonlyArray<MobileRemoteSubRepo>;
     readonly selectedRemoteSubRepo: MobileRemoteSubRepo | null;
     readonly remoteSubReposTruncated: boolean;
@@ -291,6 +296,31 @@ function ReviewHeader(
                             selected: section.id === props.selectedSection?.id,
                             onPress: () => props.onSelectSection(section.id),
                           })),
+                        },
+                      ]
+                    : []),
+                  ...(props.baseRefOptions.length > 0
+                    ? [
+                        {
+                          id: "base-ref",
+                          title: props.selectedBaseRef
+                            ? gt("Compare to {branch}", { branch: props.selectedBaseRef })
+                            : gt("Base branch"),
+                          items: [
+                            {
+                              id: "base-ref:default",
+                              title: gt("Default base branch"),
+                              selected: props.selectedBaseRef === null,
+                              onPress: () => props.onSelectBaseRef(null),
+                            },
+                            ...props.baseRefOptions.map((ref) => ({
+                              id: `base-ref:${ref.name}`,
+                              title: ref.name,
+                              subtitle: ref.isRemote ? gt("Remote") : undefined,
+                              selected: props.selectedBaseRef === ref.name,
+                              onPress: () => props.onSelectBaseRef(ref.name),
+                            })),
+                          ],
                         },
                       ]
                     : []),
@@ -553,6 +583,9 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const {
     error,
     activeDiffCwd,
+    selectedBaseRef,
+    baseRefOptions,
+    selectBaseRef,
     remoteSubRepos,
     selectedRemoteSubRepo,
     remoteSubReposTruncated,
@@ -618,8 +651,16 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const NativeReviewDiffView = resolveNativeReviewDiffView();
   const nativeReviewDiffViewRef = useRef<NativeReviewDiffViewHandle>(null);
   const showcasedReviewDrawRef = useRef<string | null>(null);
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(activeDiffCwd ?? selectedThreadCwd);
+  const wanBackoff = useWanReadBackoff({
+    enabled: isRemoteWorkspace,
+    error,
+    isPending: isSelectedSectionPending,
+    scopeKey: `${environmentId}:${activeDiffCwd ?? ""}:${selectedSection?.id ?? ""}`,
+  });
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const handlePullToRefresh = async () => {
+    wanBackoff.clearBackoff();
     setIsPullRefreshing(true);
     await refreshSelectedSection();
     setIsPullRefreshing(false);
@@ -658,7 +699,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     nativeReviewDiffData,
   });
   const reviewContentKey = selectedSection
-    ? `${selectedSection.id}:${selectedRemoteSubRepo?.path ?? ""}:${selectedRepository?.key ?? ""}`
+    ? `${selectedSection.id}:${selectedRemoteSubRepo?.path ?? ""}:${selectedRepository?.key ?? ""}:${selectedBaseRef ?? ""}`
     : null;
   const nativeBridge = useNativeReviewDiffBridge({
     threadKey: reviewCache.threadKey,
@@ -792,11 +833,36 @@ export function ReviewSheet(props: ReviewSheetProps) {
 
     if (error) {
       children.push(
-        <ContentBand key="review-error">
+        <ContentBand key="review-error" tone={wanBackoff.isTransientError ? "warning" : undefined}>
           <Text className="text-sm font-t3-bold text-foreground">
             <T>Review unavailable</T>
           </Text>
           <Text className="text-xs leading-normal text-foreground-muted">{error}</Text>
+          {wanBackoff.isBackoffActive ? (
+            <Text className="mt-1 text-xs leading-normal text-foreground-muted">
+              {gt(
+                "Remote workspace read paused for {seconds}s to avoid retrying over a weak link.",
+                { seconds: wanBackoff.backoffDelaySeconds },
+              )}
+            </Text>
+          ) : null}
+          <View className="mt-2.5 flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Try again")}
+              disabled={isRefreshing}
+              onPress={() => void handlePullToRefresh()}
+            />
+            {wanBackoff.isTransientError || !isEnvironmentReady ? (
+              <Button
+                size="compact"
+                tone="secondary"
+                label={gt("Reconnect")}
+                onPress={handleRetryEnvironment}
+              />
+            ) : null}
+          </View>
         </ContentBand>,
       );
     }
@@ -873,6 +939,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
         showSectionToolbar={showSectionToolbar}
         showChangedFilesToggle={showChangedFilesToggle}
         selectedRepositoryKey={selectedRepository?.key ?? null}
+        selectedBaseRef={selectedBaseRef}
+        baseRefOptions={baseRefOptions}
+        onSelectBaseRef={(baseRef) => {
+          commentSelection.clearSelection();
+          selectBaseRef(baseRef);
+        }}
         remoteSubRepos={remoteSubRepos}
         selectedRemoteSubRepo={selectedRemoteSubRepo}
         remoteSubReposTruncated={remoteSubReposTruncated}

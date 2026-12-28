@@ -13,6 +13,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { AccountLimits, ResetCredits } from "../usage/UsageLimitsSection";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
+import type { ProviderQuotaSummary } from "../usage/providerQuotaSummary";
 import { MobileThreadTelemetryFromThread } from "./ThreadTelemetryCard";
 
 export function ComposerUsageLimits({
@@ -21,6 +22,7 @@ export function ComposerUsageLimits({
   threadRef = null,
   activeModel = null,
   priceOverrides,
+  quotaSummary = null,
   maxHeight,
   onClose,
 }: {
@@ -29,6 +31,7 @@ export function ComposerUsageLimits({
   readonly threadRef?: ScopedThreadRef | null;
   readonly activeModel?: string | null;
   readonly priceOverrides?: Readonly<Record<string, UsageModelPriceOverride>>;
+  readonly quotaSummary?: ProviderQuotaSummary | null;
   readonly maxHeight: number;
   readonly onClose: () => void;
 }) {
@@ -108,6 +111,29 @@ export function ComposerUsageLimits({
         {report.usageEstimate ? (
           <View className="px-4 pt-2 pb-3">
             <LocalUsageEstimate estimate={report.usageEstimate} now={now} showTitle={false} />
+          </View>
+        ) : null}
+        {quotaSummary &&
+        (quotaSummary.balanceText !== null ||
+          quotaSummary.failoverText !== null ||
+          quotaSummary.autoRedeemEnabled) ? (
+          <View className="gap-1 border-t border-border-subtle px-4 py-2.5">
+            {quotaSummary.balanceText !== null ? (
+              <View className="flex-row items-center justify-between gap-2">
+                <Text className="text-xs text-foreground-muted">{quotaSummary.billingLabel}</Text>
+                <Text className="text-xs font-t3-medium text-foreground">
+                  {quotaSummary.balanceText}
+                </Text>
+              </View>
+            ) : null}
+            {quotaSummary.failoverText !== null ? (
+              <Text className="text-xs text-foreground-muted">{quotaSummary.failoverText}</Text>
+            ) : null}
+            {quotaSummary.autoRedeemEnabled ? (
+              <Text className="text-xs text-foreground-muted">
+                <T>Automatic reset-credit redemption enabled</T>
+              </Text>
+            ) : null}
           </View>
         ) : null}
         {report.linkIssue ? (
