@@ -854,7 +854,7 @@ describe("checkpoint ref cleanup", () => {
         const child = yield* addThread("child", { archived: true, source: "intermediate" });
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([...root, ...intermediate, ...child].sort());
-        // A damaged fork row no longer names its source, but its transfer does.
+        // A damaged or stripped fork row no longer names its source, but its transfer does.
         yield* sql`INSERT INTO orchestration_v2_projection_context_transfers ${sql.insert({
           context_transfer_id: "transfer:intermediate",
           source_thread_id: "root",
@@ -864,12 +864,27 @@ describe("checkpoint ref cleanup", () => {
           updated_at: DateTime.formatIso(at(0)),
           payload_json: "{}",
         })}`;
+        const intermediateRows = yield* sql<{
+          readonly payload_json: string;
+        }>`SELECT payload_json FROM orchestration_v2_projection_threads
+          WHERE thread_id = 'intermediate'`;
+        const savedIntermediate = intermediateRows[0]!.payload_json;
+        for (const replacement of [`!${savedIntermediate}`, "{}"]) {
+          yield* sql`UPDATE orchestration_v2_projection_threads
+            SET payload_json = ${replacement} WHERE thread_id = 'intermediate'`;
+          yield* service.runNow;
+          expect(yield* listRefs()).toEqual([...root, ...intermediate, ...child].sort());
+        }
+        // Without a fork transfer record, an unreadable retained ancestor cannot prove
+        // which deleted threads are safe to prune, so the sweep keeps them conservatively.
+        yield* sql`DELETE FROM orchestration_v2_projection_context_transfers
+          WHERE context_transfer_id = 'transfer:intermediate'`;
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = '!' || payload_json WHERE thread_id = 'intermediate'`;
+          SET payload_json = ${`!${savedIntermediate}`} WHERE thread_id = 'intermediate'`;
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([...root, ...intermediate, ...child].sort());
         yield* sql`UPDATE orchestration_v2_projection_threads
-          SET payload_json = substr(payload_json, 2) WHERE thread_id = 'intermediate'`;
+          SET payload_json = ${savedIntermediate} WHERE thread_id = 'intermediate'`;
         yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = 'deleted' WHERE thread_id = 'child'`;
         yield* service.runNow;
         expect(yield* listRefs()).toEqual([]);

@@ -2631,15 +2631,18 @@ const make = Effect.gen(function* () {
       WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
         SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
         UNION
-        SELECT CASE WHEN json_valid(t.payload_json)
-          THEN CASE WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
-            THEN json_extract(t.payload_json, '$.forkedFrom.threadId') END
-          -- A damaged fork row no longer names its source, but the transfer that made the fork does.
-          ELSE (
+        SELECT COALESCE(
+          CASE WHEN json_valid(t.payload_json)
+            AND json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+            THEN json_extract(t.payload_json, '$.forkedFrom.threadId') END,
+          -- A damaged or stripped fork row no longer names its source, but the transfer that made the fork does.
+          (
             SELECT transfer.source_thread_id
             FROM orchestration_v2_projection_context_transfers AS transfer
             WHERE transfer.type = 'fork' AND transfer.target_thread_id = t.thread_id
-          ) END
+            LIMIT 1
+          )
+        )
         FROM orchestration_v2_projection_threads t
         JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
       )
@@ -2657,6 +2660,19 @@ const make = Effect.gen(function* () {
         -- One unreadable row must not fail the sweep for every other deleted thread.
         AND json_valid(t.payload_json)
         AND NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = t.thread_id)
+        -- If any retained thread or ancestor has unreadable JSON and no fork transfer record,
+        -- its ancestry is unknown; skip deleting refs this sweep rather than pruning a live fork's ancestor.
+        AND NOT EXISTS (
+          SELECT 1
+          FROM retained_checkpoint_threads retained
+          JOIN orchestration_v2_projection_threads rt ON rt.thread_id = retained.thread_id
+          WHERE NOT json_valid(rt.payload_json)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_context_transfers AS transfer
+              WHERE transfer.type = 'fork' AND transfer.target_thread_id = rt.thread_id
+            )
+        )
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox e
           WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')

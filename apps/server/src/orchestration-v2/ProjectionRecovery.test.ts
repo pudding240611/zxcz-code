@@ -1905,3 +1905,124 @@ it.effect.each([
       assert.equal((yield* projections.getThreadProjection(readable)).runs[0]?.status, "cancelled");
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
+
+it.effect(
+  "subagent-results recovery still returns healthy child threads when another child has damaged run and subagent JSON",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const parentId = yield* createThread("parent-subagent-results");
+      const createChild = (name: string) =>
+        Effect.gen(function* () {
+          const childId = ThreadId.make(`thread:${name}`);
+          const taskId = NodeId.make(`task:${name}`);
+          const runId = RunId.make(`run:${name}`);
+          yield* projections.apply({
+            id: EventId.make(`event:${name}:thread`),
+            type: "thread.created",
+            threadId: childId,
+            occurredAt: now,
+            payload: {
+              id: childId,
+              projectId: ProjectId.make("project:recovery"),
+              title: name,
+              createdBy: "agent",
+              creationSource: "mcp",
+              providerInstanceId,
+              modelSelection: { instanceId: providerInstanceId, model: "gpt-5.1-codex" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: parentId,
+                parentThreadId: parentId,
+                relationshipToParent: "subagent",
+              },
+              forkedFrom: { type: "node", nodeId: taskId },
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              deletedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              lastVisitedAt: null,
+            },
+          });
+          yield* projections.apply({
+            id: EventId.make(`event:${name}:subagent`),
+            type: "subagent.updated",
+            threadId: parentId,
+            occurredAt: now,
+            payload: {
+              id: taskId,
+              threadId: parentId,
+              runId: null,
+              parentNodeId: NodeId.make(`node:${parentId}:root`),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: null,
+              nativeTaskRef: null,
+              childThreadId: childId,
+              title: name,
+              prompt: "work",
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          });
+          yield* projections.apply({
+            id: EventId.make(`event:${name}:run`),
+            type: "run.created",
+            threadId: childId,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId: childId,
+              ordinal: 1,
+              userMessageId: MessageId.make(`message:${name}`),
+              rootNodeId: NodeId.make(`node:${name}:root`),
+              providerInstanceId,
+              providerThreadId: null,
+              modelSelection: { instanceId: providerInstanceId, model: "gpt-5.1-codex" },
+              status: "completed",
+              activeAttemptId: null,
+              delegatedTaskId: taskId,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          return { childId, taskId, runId };
+        });
+
+      const damaged = yield* createChild("a-damaged-child");
+      const healthy = yield* createChild("b-healthy-child");
+      yield* sql`
+        UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{"delegatedTaskId'
+        WHERE run_id = ${damaged.runId}
+      `;
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = '{"origin'
+        WHERE subagent_id = ${damaged.taskId}
+      `;
+
+      const candidates = yield* projections.getRecoveryThreadIds("subagent-results");
+      assert.include(candidates, healthy.childId);
+    }).pipe(Effect.provide(layerRecoveryTest)),
+);
