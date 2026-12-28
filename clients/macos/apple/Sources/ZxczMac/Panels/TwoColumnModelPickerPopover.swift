@@ -294,7 +294,7 @@ struct TwoColumnModelPickerPopover: View {
                     if let provider = activeProvider, let minLeft = lowestRemainingPercent(for: provider) {
                         Text("\(minLeft)% left")
                             .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(QuotaWindowFormatter.leftTextColor(for: minLeft, muted: false))
+                            .foregroundStyle(QuotaWindowFormatter.leftTextColor(for: minLeft, muted: false, scheme: colorScheme))
                     }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))

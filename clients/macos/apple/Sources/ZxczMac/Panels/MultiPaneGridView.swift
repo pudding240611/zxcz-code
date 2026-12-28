@@ -238,24 +238,24 @@ struct MultiPaneGridView: View {
 
             if liveCount > 0 {
                 Label("\(liveCount) running", systemImage: "bolt.fill")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(theme.doneGreen)
+                    .font(AppTypography.captionMedium.monospacedDigit())
+                    .foregroundStyle(theme.statusRunningText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(theme.doneGreen.opacity(0.13), in: Capsule())
+                    .background(theme.statusRunning.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
             }
             if pendingCount > 0 {
                 Label("\(pendingCount) needs attention", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.orange)
+                    .font(AppTypography.captionMedium.monospacedDigit())
+                    .foregroundStyle(theme.statusWarningText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.13), in: Capsule())
+                    .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.18 : 0.14), in: Capsule())
             }
             if activeSubagentCount > 0 {
                 Label("\(activeSubagentCount) subagents", systemImage: "person.2.fill")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(theme.folderBlue)
+                    .font(AppTypography.captionMedium.monospacedDigit())
+                    .foregroundStyle(theme.statusInfoText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(theme.folderBlue.opacity(0.13), in: Capsule())
@@ -686,12 +686,12 @@ private struct GridThreadCard: View {
                 emptySlotBody
             }
         }
-        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: hasAttention ? 1.25 : 0.75)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
     }
 
     private var hasAttention: Bool {
@@ -699,9 +699,9 @@ private struct GridThreadCard: View {
     }
 
     private var borderColor: Color {
-        if hasAttention { return Color.orange.opacity(0.6) }
-        if thread?.isLiveRun == true { return theme.doneGreen.opacity(0.32) }
-        return theme.borderSubtle
+        if hasAttention { return theme.statusWarning.opacity(0.55) }
+        if thread?.isLiveRun == true { return theme.statusRunning.opacity(0.35) }
+        return theme.subtleBorder
     }
 
     // MARK: - Header
@@ -728,10 +728,14 @@ private struct GridThreadCard: View {
                 HStack(spacing: 5) {
                     Text("P\(slot + 1)")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
 
                     Text(thread.title)
                         .font(.system(size: 12.5, weight: .semibold))

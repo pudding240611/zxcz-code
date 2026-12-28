@@ -129,9 +129,11 @@ struct WorkspaceFileBrowserView: View {
                     Button {
                         loadDirectory(currentDir)
                     } label: {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(QuietIconButtonStyle(size: 24, cornerRadius: AppRadius.sm))
                     .help("Refresh folder")
                 }
             }
@@ -139,7 +141,7 @@ struct WorkspaceFileBrowserView: View {
             .padding(.vertical, 8)
             .background(theme.bgHeader)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             if leftMode == .browse {
                 breadcrumbBar
@@ -184,7 +186,7 @@ struct WorkspaceFileBrowserView: View {
                                 }
                                 Text(entry.name)
                                     .font(.system(size: 12, weight: selectedFilePath == entry.path ? .semibold : .regular, design: .monospaced))
-                                    .foregroundStyle(selectedFilePath == entry.path ? theme.accent : .primary)
+                                    .foregroundStyle(selectedFilePath == entry.path ? theme.accentText : theme.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 if entry.isDirectory {
@@ -238,8 +240,8 @@ struct WorkspaceFileBrowserView: View {
                                         .lineLimit(1)
                                         .truncationMode(.head)
                                     Text(":\(hit.line)")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(theme.accent)
+                                        .font(AppTypography.monoCaption)
+                                        .foregroundStyle(theme.accentText)
                                 }
                                 Text(hit.preview)
                                     .font(.system(size: 10.5, design: .monospaced))

@@ -172,15 +172,25 @@ enum QuotaWindowFormatter {
         }
     }
 
-    static func leftTextColor(for remainingPercent: Int, muted: Bool) -> Color {
+    static func leftTextColor(for remainingPercent: Int, muted: Bool, scheme: ColorScheme? = nil) -> Color {
         if muted {
-            return Color.secondary.opacity(0.65)
+            return Color.secondary.opacity(0.72)
+        }
+        if let scheme {
+            let theme = AppTheme(scheme: scheme)
+            if remainingPercent == 0 {
+                return theme.statusDangerText
+            }
+            if remainingPercent <= 15 {
+                return theme.statusWarningText
+            }
+            return theme.textSecondary
         }
         if remainingPercent == 0 {
-            return Color(red: 0.96, green: 0.72, blue: 0.25)
+            return Color(hex: 0xB91C1C)
         }
         if remainingPercent <= 15 {
-            return Color(red: 0.96, green: 0.62, blue: 0.26)
+            return Color(hex: 0x92400E)
         }
         return .secondary
     }
@@ -190,6 +200,7 @@ enum QuotaWindowFormatter {
 /// bold group header -> `Weekly limit` / `5h limit` + `Resets in ...` on the left,
 /// `XX% left` + circular progress ring on the right.
 struct QuotaAccountRingsView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let account: FfiQuotaAccount
     var showAccountHeader: Bool = true
     var compact: Bool = false
@@ -312,7 +323,8 @@ struct QuotaAccountRingsView: View {
                             .foregroundStyle(
                                 QuotaWindowFormatter.leftTextColor(
                                     for: row.remainingPercent,
-                                    muted: row.isMutedUnusedWindow
+                                    muted: row.isMutedUnusedWindow,
+                                    scheme: colorScheme
                                 )
                             )
                         if !row.isMutedUnusedWindow {

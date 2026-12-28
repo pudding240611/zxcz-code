@@ -169,22 +169,22 @@ struct InlineThreadChanges: View {
         VStack(spacing: 0) {
             header
             if let bannerMessage = activeNotice.bannerMessage, !activeLoading {
-                Divider().opacity(0.45)
-                HStack(spacing: 8) {
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                HStack(spacing: AppSpacing.sm) {
                     Image(systemName: activeNotice.hasWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                        .foregroundStyle(activeNotice.hasWarning ? theme.statusWarning : theme.textSecondary)
                     Text(bannerMessage)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(activeNotice.hasWarning ? Color.orange : Color.secondary)
+                        .font(AppTypography.caption)
+                        .foregroundStyle(activeNotice.hasWarning ? theme.statusWarningText : theme.textSecondary)
                         .lineLimit(2)
                     Spacer(minLength: 4)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, AppSpacing.md)
                 .padding(.vertical, 6)
-                .background(activeNotice.hasWarning ? Color.orange.opacity(0.08) : theme.bgSubtle)
+                .background(activeNotice.hasWarning ? theme.statusWarning.opacity(colorScheme == .dark ? 0.14 : 0.10) : theme.surface)
             }
-            Divider().opacity(0.6)
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
             if activeLoading {
                 ProgressView("Loading changes…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1116,6 +1116,7 @@ private extension FfiDiffLine {
 }
 
 private struct FileDiffView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let incomingFile: FfiDiffFile
     let viewStyle: DiffViewStyle
     let hideWhitespace: Bool
@@ -1126,6 +1127,8 @@ private struct FileDiffView: View {
     @State private var activeCommentHunkIndex: Int?
     @State private var commentDraft = ""
     @AccessibilityFocusState(for: .voiceOver) private var focusedHeading: DiffHunkLocation?
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     init(
         file: FfiDiffFile,
@@ -1176,11 +1179,12 @@ private struct FileDiffView: View {
                     }
                     .disabled(navigation.next == nil)
                 }
-                .font(.caption)
+                .font(AppTypography.caption)
                 .controlSize(.small)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                Divider()
+                .padding(.horizontal, AppSpacing.md)
+                .padding(.vertical, 7)
+                .background(theme.bgHeader)
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
                 ScrollView(viewStyle == .split ? [.vertical] : [.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -1193,10 +1197,10 @@ private struct FileDiffView: View {
                             ForEach(Array(file.hunks.enumerated()), id: \.offset) { index, hunk in
                                 let location = DiffHunkLocation(file: file, index: index)
                                 let hunkComments = comments.filter { $0.hunkHeader == hunk.header }
-                                HStack(spacing: 8) {
+                                HStack(spacing: AppSpacing.sm) {
                                     Text(hunk.header)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .font(AppTypography.monoCaption)
+                                        .foregroundStyle(navigation.current == location ? theme.accentText : theme.textSecondary)
                                     Spacer(minLength: 8)
                                     if onAddComment != nil {
                                         Button {
@@ -1209,16 +1213,22 @@ private struct FileDiffView: View {
                                             }
                                         } label: {
                                             Label("Comment", systemImage: "plus.bubble")
-                                                .font(.system(size: 11, weight: .medium))
+                                                .font(AppTypography.captionMedium)
                                         }
                                         .buttonStyle(.borderless)
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(theme.accentText)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 4)
-                                .background(navigation.current == location ? Color.accentColor.opacity(0.16) : Color.blue.opacity(0.08))
+                                .padding(.horizontal, AppSpacing.md)
+                                .padding(.vertical, 5)
+                                .background(navigation.current == location ? theme.accentSoft : theme.surface)
+                                .overlay(alignment: .top) {
+                                    Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                                }
+                                .overlay(alignment: .bottom) {
+                                    Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                                }
                                 .accessibilityLabel(Text(verbatim: location.heading(total: file.hunks.count, header: hunk.header)))
                                 .accessibilityAddTraits(.isHeader)
                                 .accessibilityFocused($focusedHeading, equals: location)
@@ -1478,25 +1488,27 @@ private struct SplitDiffHunkLinesView: View {
 
     @ViewBuilder
     private func splitCellView(_ cell: DiffSplitCell, sidePrefix: String) -> some View {
+        let theme = AppTheme(scheme: colorScheme)
         let bg: Color = {
             switch cell.kind {
-            case .added: return .green.opacity(0.12)
-            case .removed: return .red.opacity(0.12)
-            case .empty: return .secondary.opacity(0.04)
+            case .added: return theme.statusSuccess.opacity(colorScheme == .dark ? 0.13 : 0.10)
+            case .removed: return theme.statusDanger.opacity(colorScheme == .dark ? 0.13 : 0.10)
+            case .empty: return theme.surface.opacity(0.6)
             case .context, .whitespaceMuted: return .clear
             }
         }()
         let prefixColor: Color = {
             switch cell.kind {
-            case .added: return .green
-            case .removed: return .red
-            case .context, .whitespaceMuted, .empty: return .secondary
+            case .added: return theme.statusSuccessText
+            case .removed: return theme.statusDangerText
+            case .context, .whitespaceMuted, .empty: return theme.textSecondary
             }
         }()
         HStack(alignment: .top, spacing: 6) {
             Text(cell.lineNumber.map(String.init) ?? "")
                 .frame(width: 36, alignment: .trailing)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(theme.textTertiary)
+                .monospacedDigit()
                 .accessibilityHidden(true)
             Text(sidePrefix)
                 .foregroundStyle(prefixColor)
@@ -1514,25 +1526,30 @@ private struct SplitDiffHunkLinesView: View {
         }
         .font(.system(size: 11.5, design: .monospaced))
         .padding(.horizontal, 8)
-        .padding(.vertical, 1.5)
+        .padding(.vertical, 2)
         .background(bg)
     }
 }
 
 private struct DiffLineRowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let line: FfiDiffLine
     let highlightedText: AttributedString?
     var isWhitespaceMuted: Bool = false
+
+    private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
     var body: some View {
         HStack(spacing: 8) {
             Text(line.oldLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(theme.textTertiary)
+                .monospacedDigit()
                 .accessibilityHidden(true)
             Text(line.newLine.map(String.init) ?? "")
                 .frame(width: 40, alignment: .trailing)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(theme.textTertiary)
+                .monospacedDigit()
                 .accessibilityHidden(true)
             Text(prefix)
                 .foregroundStyle(prefixColor)
@@ -1550,7 +1567,7 @@ private struct DiffLineRowView: View {
         }
         .font(.system(size: 12, design: .monospaced))
         .padding(.horizontal, 10)
-        .padding(.vertical, 1.5)
+        .padding(.vertical, 2)
         .background(background)
     }
 
@@ -1564,19 +1581,19 @@ private struct DiffLineRowView: View {
     }
 
     private var prefixColor: Color {
-        if isWhitespaceMuted { return .secondary }
+        if isWhitespaceMuted { return theme.textSecondary }
         switch line.kind {
-        case .added: return .green
-        case .removed: return .red
-        case .context: return .secondary
+        case .added: return theme.statusSuccessText
+        case .removed: return theme.statusDangerText
+        case .context: return theme.textSecondary
         }
     }
 
     private var background: Color {
         if isWhitespaceMuted { return .clear }
         switch line.kind {
-        case .added: return .green.opacity(0.12)
-        case .removed: return .red.opacity(0.12)
+        case .added: return theme.statusSuccess.opacity(colorScheme == .dark ? 0.13 : 0.10)
+        case .removed: return theme.statusDanger.opacity(colorScheme == .dark ? 0.13 : 0.10)
         case .context: return .clear
         }
     }
