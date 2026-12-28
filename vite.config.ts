@@ -13,10 +13,10 @@ import { detectHostResourceBudget } from "./scripts/lib/host-resource-budget.ts"
 import { NON_ISOLATED_TEST_PACKAGES, selectVitestProjects } from "./scripts/lib/vitest-projects.ts";
 
 const hostBudget = detectHostResourceBudget();
-const typecheckCacheFlag = vitePlusCacheFlag(process.env.T3CODE_VP_CACHE);
+const typecheckCacheFlag = vitePlusCacheFlag(process.env.ZXCZ_VP_CACHE);
 const STAGED_KNIP_PATTERN = /(?:^|[/\\])(?:package\.json|knip\.jsonc)$|\.[cm]?[jt]sx?$/i;
-const runFullSuite = process.env.CI === "true" || process.env.T3CODE_FULL_TESTS === "1";
-const runPrecommitKnip = process.env.CI === "true" || process.env.T3CODE_PRECOMMIT_KNIP === "1";
+const runFullSuite = process.env.CI === "true" || process.env.ZXCZ_FULL_TESTS === "1";
+const runPrecommitKnip = process.env.CI === "true" || process.env.ZXCZ_PRECOMMIT_KNIP === "1";
 
 const CORE_WORKSPACE_FILTERS = [
   "t3",
@@ -178,7 +178,7 @@ export default defineConfig({
         cache: false,
       },
       "test:core:all": {
-        // Fast local test sweep across actively used packages (set T3CODE_FULL_TESTS=1 for all packages).
+        // Fast local test sweep across actively used packages (set ZXCZ_FULL_TESTS=1 for all packages).
         command: `vp run ${CORE_WORKSPACE_FILTERS} --concurrency-limit ${hostBudget.typecheckConcurrency} test`,
         cache: false,
       },
@@ -254,7 +254,7 @@ export default defineConfig({
   },
   staged: hostBudget.stagedSerial
     ? {
-        // Run fmt -> lint sequentially; skip full-repo knip on local commits unless T3CODE_PRECOMMIT_KNIP=1 or CI=true.
+        // Run fmt -> lint sequentially; skip full-repo knip on local commits unless ZXCZ_PRECOMMIT_KNIP=1 or CI=true.
         "*": [
           "vp fmt --no-error-on-unmatched-pattern",
           "vp lint --no-error-on-unmatched-pattern",
@@ -269,7 +269,7 @@ export default defineConfig({
     : {
         // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
         "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
-        // Full-repo knip stays opt-in for local commits (T3CODE_PRECOMMIT_KNIP=1) and always runs in CI.
+        // Full-repo knip stays opt-in for local commits (ZXCZ_PRECOMMIT_KNIP=1) and always runs in CI.
         ...(runPrecommitKnip
           ? {
               "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () =>
