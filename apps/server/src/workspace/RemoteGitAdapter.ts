@@ -78,7 +78,7 @@ const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
 const INLINE_AUTH_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:=]\s*(?:(?:Bearer|Basic|Digest|Token|Negotiate)\s+[^\s"',;}\]]+|[^\s"',;}\]]+)/gi;
+  /\b((?:Proxy-)?Authorization)\s*[:=]\s*(?:(\\"|\\'|["'])(?:(?:Bearer|Basic|Digest|Token|Negotiate)\s+)?(?:(?!\2)[^\r\n])+?\2|(?:Bearer|Basic|Digest|Token|Negotiate)\s+(?:(\\"|\\'|["'])(?:(?!\3)[^\r\n])+?\3|[^\s"',;}\]]+)|[^\s"',;}\]]+)/gi;
 
 function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {
   const scrubInlineAuth = (text: string) =>

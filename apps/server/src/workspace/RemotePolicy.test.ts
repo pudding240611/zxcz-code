@@ -2706,6 +2706,15 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(strictRedactedKeys).not.toContain("9007199254740993");
   expect(strictRedactedKeys).not.toContain("/Users/fixture-user/app");
   expect(() => JSON.parse(strictRedactedKeys)).not.toThrow();
+  expect(Object.keys(JSON.parse(strictRedactedKeys) as Record<string, unknown>)).toHaveLength(3);
+
+  // Irreversible redaction deduplicates colliding sensitive keys so JSON.parse keeps every member.
+  const multiPrivateIpKeys = '{"10.0.0.1":"a","10.0.0.2":"b","10.0.0.3":"c"}';
+  const redactedMultiKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(multiPrivateIpKeys) as string,
+  ) as Record<string, string>;
+  expect(Object.values(redactedMultiKeys)).toEqual(["a", "b", "c"]);
+  expect(Object.keys(redactedMultiKeys)).toEqual(["⟦redacted⟧", "⟦redacted#2⟧", "⟦redacted#3⟧"]);
 
   const reversibleRedactedKeys = numericRunnerPolicy.redact(sensitiveKeysJson, {
     reversible: true,
@@ -2856,6 +2865,32 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
       {
         path: "lookalike.json",
         edits: [{ old_text: escapedLookalikeJson, new_text: escapedLookalikeJson }],
+      },
+    ],
+  });
+
+  // 8-hex sentinel indices handle >65,536 (>0xffff) matches inside a single JSON string without overflow.
+  const largeTokenCount = 65_537;
+  const largeRepeatJson = `{"ips":"${Array.from({ length: largeTokenCount }, () => "10.1.2.3").join(" ")}"}`;
+  const maskedLargeJson = numericRunnerPolicy.redact(largeRepeatJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLargeJson).not.toContain("10.1.2.3");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "large.json",
+          edits: [{ old_text: maskedLargeJson, new_text: maskedLargeJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "large.json",
+        edits: [{ old_text: largeRepeatJson, new_text: largeRepeatJson }],
       },
     ],
   });

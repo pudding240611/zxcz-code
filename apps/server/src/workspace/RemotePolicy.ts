@@ -367,8 +367,14 @@ export function resolveRemoteToolRedactionMode(
   return "strict";
 }
 
+const INTERNAL_SENTINEL_TEST = /__WS_[0-9a-f]{40}__/;
+
 function isAlreadyRedactedToken(value: string): boolean {
-  return PLACEHOLDER_TEST.test(value) || IRREVERSIBLE_TEST.test(value);
+  return (
+    PLACEHOLDER_TEST.test(value) ||
+    IRREVERSIBLE_TEST.test(value) ||
+    INTERNAL_SENTINEL_TEST.test(value)
+  );
 }
 
 const HOST_USERNAME_EXTRACT =
@@ -561,7 +567,7 @@ function redactJsonRawTokenReversibly(
   maskReversible: (raw: string) => string,
 ): string {
   const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
-  const sentinelRegex = new RegExp(`__WS_${nonceHex}([0-9a-f]{4})__`, "g");
+  const sentinelRegex = new RegExp(`__WS_${nonceHex}([0-9a-f]{8})__`, "g");
   const originals: Array<string> = [];
   const expandSentinels = (value: string): string =>
     value.replace(sentinelRegex, (full, hex: string) => {
@@ -570,8 +576,11 @@ function redactJsonRawTokenReversibly(
     });
   const sentinelReplacer = (raw: string) => {
     const id = originals.length;
+    if (id > 0xffffffff) {
+      throw new Error("JSON redaction sentinel index overflow");
+    }
     originals.push(expandSentinels(raw));
-    return `__WS_${nonceHex}${id.toString(16).padStart(4, "0")}__`;
+    return `__WS_${nonceHex}${id.toString(16).padStart(8, "0")}__`;
   };
   const redactedDecoded = runWithSentinel(sentinelReplacer);
   if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
@@ -632,7 +641,7 @@ function previousNonWhitespaceCharSkippingDiffMarkers(
 }
 
 type JsonContainerFrame =
-  | { readonly kind: "object"; key: string | null }
+  | { readonly kind: "object"; key: string | null; readonly usedKeys: Set<string> }
   | { readonly kind: "array"; readonly inheritedKey: string | null };
 
 interface JsonTokenRedactionOptions {
@@ -689,7 +698,7 @@ function redactJsonStringTokensInPlace(
   const stack: Array<JsonContainerFrame> = [];
   return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
     if (rawToken === "{") {
-      stack.push({ kind: "object", key: null });
+      stack.push({ kind: "object", key: null, usedKeys: new Set<string>() });
       return rawToken;
     }
     if (rawToken === "[") {
@@ -729,7 +738,23 @@ function redactJsonStringTokensInPlace(
       const redactedKey = transformLeaf
         ? transformLeaf(decoded, mode, sharedUsers)
         : applyPlainHostFingerprintRedaction(decoded, mode, replacer, sharedUsers);
-      return redactedKey === decoded ? rawToken : JSON.stringify(redactedKey);
+      if (redactedKey === decoded) {
+        top.usedKeys.add(decoded);
+        return rawToken;
+      }
+      let uniqueKey = redactedKey;
+      if (top.usedKeys.has(uniqueKey)) {
+        let suffix = 2;
+        do {
+          uniqueKey =
+            redactedKey === IRREVERSIBLE_REDACTED
+              ? `⟦redacted#${suffix}⟧`
+              : `${redactedKey}#${suffix}`;
+          suffix += 1;
+        } while (top.usedKeys.has(uniqueKey));
+      }
+      top.usedKeys.add(uniqueKey);
+      return JSON.stringify(uniqueKey);
     }
     const key =
       top?.kind === "object"
