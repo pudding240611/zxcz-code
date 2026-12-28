@@ -13,7 +13,10 @@ import {
 import {
   buildZxczMcpHeaders,
   connectWorkspace,
+  isPrivateOrCgnatIpv4,
   parseZxczV1InitCapabilities,
+  redactHostFingerprintText,
+  resolveRemoteToolRedactionMode,
   workspacePolicy,
   ZXCZ_MCP_HEADERS,
 } from "./RemotePolicy.ts";
@@ -2527,4 +2530,236 @@ it("builds canonical X-Zxcz-MCP-* headers only and never emits X-WebCodex-MCP-* 
     }),
   );
   expect(keys.every((key) => key.startsWith("X-Zxcz-MCP-"))).toBe(true);
+});
+
+it("classifies private/CGNAT IPv4 ranges and resolves per-tool redaction modes", () => {
+  for (const ip of [
+    "10.0.0.1",
+    "10.255.255.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.0.1",
+    "192.168.100.42",
+    "100.64.0.1",
+    "100.99.0.1",
+    "100.127.255.254",
+    "169.254.169.254",
+    "198.18.0.1",
+    "198.19.255.254",
+  ]) {
+    expect(isPrivateOrCgnatIpv4(ip)).toBe(true);
+  }
+  for (const ip of [
+    "127.0.0.1",
+    "0.0.0.0",
+    "172.15.255.255",
+    "172.32.0.1",
+    "100.63.255.255",
+    "100.128.0.1",
+    "192.0.2.10",
+    "198.51.100.42",
+    "203.0.113.7",
+  ]) {
+    expect(isPrivateOrCgnatIpv4(ip)).toBe(false);
+  }
+
+  expect(resolveRemoteToolRedactionMode("read_files")).toBe("source");
+  expect(resolveRemoteToolRedactionMode("search_project_texts")).toBe("search");
+  expect(resolveRemoteToolRedactionMode("run_shell")).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("run_process")).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("read_files", { isError: true })).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("search_project_texts", { isError: true })).toBe("strict");
+});
+
+it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, and probe headers without false positives", () => {
+  const probeOutput = [
+    "Linux fixture-runner-host 6.8.0-45-generic #45-Ubuntu SMP x86_64 GNU/Linux",
+    "Static hostname: fixture-runner-host",
+    "LocalHostName: fixture-mac-box",
+    "ComputerName: Fixture Laptop",
+    "Machine ID: 4c6e3b1f2a904f7da81c923e01f2b3c4",
+    "Hardware UUID: 11223344-5566-7788-99aa-bbccddeeff00",
+    "tailscale0 inet 100.88.12.34/32 eth0 10.24.0.9 172.20.4.18 192.168.50.7",
+    "server=10.1.2.3:443 ssh: connect to host 10.1.2.4-prod port 22",
+    "fatal: ssh://fixture-user@10.1.2.5:22/repo.git git@runner.example:org/repo.git",
+    "mac_colon=52:54:00:ab:cd:ef link/ether:52:54:00:12:34:56 link/ether:52-54-00-AB-CD-EF",
+    'TZ=Asia/Shanghai TZ=:America/Los_Angeles TZ=PST8PDT TZ="CST-8" offset=UTC+8 gmt=GMT-07:00',
+    "safe: 127.0.0.1 0.0.0.0 ::1 255.255.255.255 00:00:00:00:00:00 ff-ff-ff-ff-ff-ff",
+    "safe_tz: TZ=UTC TZ=Etc/UTC TZ=GMT TZ=Z UTC+0 GMT-00:00",
+    'safe_ver: v1.2.3.4 1.2.3.4-beta.1 "version": "10.16.0.1" build SDK 10.16.0.1',
+  ].join("\n");
+
+  const strictRedacted = redactHostFingerprintText(probeOutput, { mode: "strict" });
+  expect(strictRedacted).not.toMatch(
+    /fixture-runner-host|fixture-mac-box|Fixture Laptop|4c6e3b1f2a904f7da81c923e01f2b3c4|11223344-5566-7788-99aa-bbccddeeff00/,
+  );
+  expect(strictRedacted).not.toMatch(
+    /100\.88\.12\.34|10\.24\.0\.9|172\.20\.4\.18|192\.168\.50\.7|10\.1\.2\.3|10\.1\.2\.4|10\.1\.2\.5/,
+  );
+  expect(strictRedacted).not.toMatch(/fixture-user@|git@runner\.example/);
+  expect(strictRedacted).not.toMatch(/52:54:00:ab:cd:ef|52:54:00:12:34:56|52-54-00-AB-CD-EF/);
+  expect(strictRedacted).not.toMatch(
+    /Asia\/Shanghai|America\/Los_Angeles|PST8PDT|CST-8|UTC\+8|GMT-07:00/,
+  );
+  expect(strictRedacted).toContain("127.0.0.1");
+  expect(strictRedacted).toContain("0.0.0.0");
+  expect(strictRedacted).toContain("::1");
+  expect(strictRedacted).toContain("255.255.255.255");
+  expect(strictRedacted).toContain("00:00:00:00:00:00");
+  expect(strictRedacted).toContain("ff-ff-ff-ff-ff-ff");
+  expect(strictRedacted).toContain("TZ=UTC TZ=Etc/UTC TZ=GMT TZ=Z UTC+0 GMT-00:00");
+  expect(strictRedacted).toContain(
+    'v1.2.3.4 1.2.3.4-beta.1 "version": "10.16.0.1" build SDK 10.16.0.1',
+  );
+
+  // Serialized JSON text blocks stay valid JSON and preserve lines after TZ=:/etc/localtime and TZ="PST8PDT".
+  const jsonText = JSON.stringify({
+    stdout: 'TZ=:/etc/localtime\nTZ="PST8PDT"\nPASS\nPASS',
+    timezone: "PST8PDT",
+    safe_tz: "UTC",
+    version: "10.16.0.1",
+  });
+  const redactedJsonText = redactHostFingerprintText(jsonText, { mode: "strict" });
+  const parsedRedactedJson = JSON.parse(redactedJsonText) as {
+    stdout: string;
+    timezone: string;
+    safe_tz: string;
+    version: string;
+  };
+  expect(parsedRedactedJson.stdout).toContain("\nPASS\nPASS");
+  expect(parsedRedactedJson.stdout).not.toMatch(/localtime|PST8PDT/);
+  expect(parsedRedactedJson.timezone).toBe("⟦redacted⟧");
+  expect(parsedRedactedJson.safe_tz).toBe("UTC");
+  expect(parsedRedactedJson.version).toBe("10.16.0.1");
+
+  const codeSnippet = [
+    'const listen = "127.0.0.1:5173";',
+    'const bindAll = "0.0.0.0";',
+    'const ipv6Loop = "::1";',
+    'const pkgVersion = "1.2.3.4";',
+    'const sdkVersion = { version: "10.16.0.1" };',
+    'const tag = "v1.2.3.4";',
+    'const defaultZone = "Asia/Shanghai";',
+    'const leakedEnv = "TZ=Asia/Shanghai";',
+    'const leakedApiCidr = "api=10.16.0.1/24";',
+    'const leakedBench = "nameserver 198.18.0.1";',
+    'const leakedUrl = "http://10.20.30.40:8080/api";',
+    'const leakedLan = "100.99.88.77";',
+    'const leakedMac = "aa-bb-cc-dd-ee-ff";',
+  ].join("\n");
+
+  const searchRedacted = redactHostFingerprintText(codeSnippet, { mode: "search" });
+  expect(searchRedacted).toContain('const listen = "127.0.0.1:5173";');
+  expect(searchRedacted).toContain('const bindAll = "0.0.0.0";');
+  expect(searchRedacted).toContain('const ipv6Loop = "::1";');
+  expect(searchRedacted).toContain('const pkgVersion = "1.2.3.4";');
+  expect(searchRedacted).toContain('const sdkVersion = { version: "10.16.0.1" };');
+  expect(searchRedacted).toContain('const tag = "v1.2.3.4";');
+  expect(searchRedacted).toContain('const defaultZone = "Asia/Shanghai";');
+  expect(searchRedacted).not.toContain("TZ=Asia/Shanghai");
+  expect(searchRedacted).not.toContain("10.16.0.1/24");
+  expect(searchRedacted).not.toContain("198.18.0.1");
+  expect(searchRedacted).not.toContain("10.20.30.40");
+  expect(searchRedacted).not.toContain("100.99.88.77");
+  expect(searchRedacted).not.toContain("aa-bb-cc-dd-ee-ff");
+});
+
+it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades structuredContent.success=false to strict end-to-end", async () => {
+  const policy = workspacePolicy(binding);
+  const tzSource = "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080';";
+  const masked = policy.redact(tzSource, { reversible: true, mode: "source" }) as string;
+  expect(masked).not.toContain("/etc/localtime");
+  expect(masked).not.toContain("10.20.30.40");
+  expect(masked).toMatch(
+    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080';$/,
+  );
+  expect(
+    policy.args("edit_project_files", {
+      changes: [{ path: "tz.ts", edits: [{ old_text: masked, new_text: masked }] }],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "tz.ts", edits: [{ old_text: tzSource, new_text: tzSource }] }],
+  });
+
+  let gitStatusCalls = 0;
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string };
+    };
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
+      });
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "get_git_status",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "list_jobs",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+          ],
+        },
+      });
+    }
+    gitStatusCalls += 1;
+    if (gitStatusCalls === 1) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    }
+    // Structured failure with object error and no top-level isError must still upgrade to strict redaction.
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        structuredContent: {
+          success: false,
+          output: {},
+          error: { code: "E_GIT", message: "git status failed" },
+        },
+        content: [
+          {
+            type: "text",
+            text: "Static hostname: fixture-box\nMachine ID: 4c6e3b1f2a904f7da81c923e01f2b3c4",
+          },
+        ],
+      },
+    });
+  });
+
+  try {
+    const res = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(res.content[0]!.text).not.toContain("fixture-box");
+    expect(res.content[0]!.text).not.toContain("4c6e3b1f2a904f7da81c923e01f2b3c4");
+  } finally {
+    proxy.close();
+  }
 });

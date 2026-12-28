@@ -4035,3 +4035,102 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "scrubs inner output.error credentials/endpoints and rejects unknown error_kind codes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        let getGitStatusCalled = false;
+        const innerErrorTransport = makeMcpFetch(
+          (name) => {
+            if (name === "get_git_status") {
+              getGitStatusCalled = true;
+              return {
+                output: {
+                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint}`,
+                },
+              };
+            }
+            return { output: {} };
+          },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+
+        const innerErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: innerErrorTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(getGitStatusCalled).toBe(true);
+        expect(innerErr.detail).toContain("fatal:");
+        expect(innerErr.detail).not.toContain("fixture-user@");
+        expect(innerErr.detail).not.toContain("git@runner.example");
+        expect(innerErr.detail).not.toContain(binding.mcpEndpoint);
+        expect(innerErr.detail).not.toContain("10.24.0.9");
+
+        const unknownCodeTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: { surface: "zxcz-v1", current_admission_seq: 1, git_snapshot: true },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "sess-unknown-code" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: [
+                  {
+                    name: "get_git_status",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: false,
+                output: { error_kind: "fixture_host_10_1_2_3" },
+                error: "failed",
+              },
+              content: [{ type: "text", text: "failed" }],
+            },
+          });
+        };
+
+        const unknownCodeErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: unknownCodeTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(unknownCodeErr.detail).not.toContain("fixture_host_10_1_2_3");
+        expect(unknownCodeErr.detail).toContain("returned an error");
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

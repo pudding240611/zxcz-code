@@ -67,6 +67,7 @@ import {
   extractZxczStructuredContent,
   isSafeRelativePath,
   parseZxczV1InitCapabilities,
+  redactHostFingerprintText,
   scrubBranding,
   workspacePolicy,
   type ZxczV1InitCapabilities,
@@ -75,7 +76,33 @@ import {
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
-const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9_:-]{1,64}$/;
+const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
+  "merge_commit_parent_policy_required",
+  "not_a_git_repo",
+  "not_a_git_repository",
+  "read_file_failed",
+  "outside_project",
+  "path_outside_project",
+  "range_too_large",
+  "invalid_utf8",
+  "not_found",
+  "invalid_argument",
+  "invalid_revision",
+  "invalid_ref",
+  "invalid_path",
+  "ambiguous_ref",
+  "binary_file",
+  "file_too_large",
+  "output_too_large",
+  "timeout",
+  "cancelled",
+  "permission_denied",
+  "conflict",
+  "unsupported",
+  "rate_limited",
+  "busy",
+  "internal_error",
+]);
 const EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const STAT_SENTINEL_PATH = "__zxcz_stat_only__";
@@ -177,14 +204,17 @@ function parseDiffFilesArray(rawFiles: unknown): ReadonlyArray<ParsedReviewDiffF
   return diffFiles;
 }
 
-function parseGitSnapshotRecord(record: Readonly<Record<string, unknown>>): {
+function parseGitSnapshotRecord(
+  record: Readonly<Record<string, unknown>>,
+  redact?: (text: string) => string,
+): {
   readonly isRepo: boolean;
   readonly refName: string | null;
   readonly subRepos: ReadonlyArray<VcsSubRepositorySummary>;
   readonly subReposTruncated: boolean;
 } {
   if (hasGatewayErrorRecord(record)) {
-    throw makeUserGitError(extractGatewayErrorDetail(record));
+    throw makeUserGitError(extractGatewayErrorDetail(record, redact));
   }
   if (typeof record.is_git_repo !== "boolean") {
     throw new Error("Unrecognized remote git snapshot response.");
@@ -354,15 +384,21 @@ function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boole
   return false;
 }
 
-function extractGatewayErrorDetail(record: Readonly<Record<string, unknown>>): string {
+function extractGatewayErrorDetail(
+  record: Readonly<Record<string, unknown>>,
+  redact?: (text: string) => string,
+): string {
   const detail =
     typeof record.error === "string"
       ? record.error
       : (asJsonRecord(record.error)?.message ??
         (typeof record.output === "string" ? record.output : undefined));
-  return typeof detail === "string" && detail.trim()
-    ? detail
-    : "Remote workspace tool returned an error.";
+  if (typeof detail !== "string" || !detail.trim()) {
+    return "Remote workspace tool returned an error.";
+  }
+  return redact
+    ? redact(detail)
+    : redactHostFingerprintText(scrubBranding(detail), { mode: "strict" });
 }
 
 function unwrapStructuredJson(text: string): Record<string, unknown> {
@@ -1898,13 +1934,11 @@ function makeReadOnlyGitClient(
   const diag = rpcDiag.diag;
   const redactDisplayText = (text: string): string => {
     if (text.length === 0) return "";
-    const neutralized = scrubBranding(text).replace(
-      /__WS_[0-9a-f-]{36}__/gi,
-      "\u27e6redacted\u27e7",
-    );
+    const neutralized = text.replace(/__WS_[0-9a-f-]{36}__/gi, "\u27e6redacted\u27e7");
     try {
+      // Redact binding endpoints/identities before branding scrubs so endpoints containing brand tokens still match.
       const redacted = policy.redactMetadata(neutralized);
-      return typeof redacted === "string" ? redacted : "\u27e6redacted\u27e7";
+      return typeof redacted === "string" ? scrubBranding(redacted) : "\u27e6redacted\u27e7";
     } catch {
       return "\u27e6redacted\u27e7";
     }
@@ -1980,12 +2014,16 @@ function makeReadOnlyGitClient(
           : typeof sc?.output.reason_code === "string"
             ? sc.output.reason_code
             : undefined;
-      const safeCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
+      const safeCode = rawCode && ALLOWED_REMOTE_GIT_ERROR_CODES.has(rawCode) ? rawCode : undefined;
       throw makeUserGitError(
         safeCode
           ? `Remote tool '${tool}' failed (${safeCode}).`
           : `Remote tool '${tool}' returned an error.`,
       );
+    }
+    if (hasGatewayErrorRecord(sc.output)) {
+      emitRpc(tool, startedAt, wire, "error", "tool_error");
+      throw makeUserGitError(extractGatewayErrorDetail(sc.output, redactDisplayText));
     }
     emitRpc(tool, startedAt, wire, "ok", undefined, extractGitOutputFileCount(tool, sc.output));
     return sc.output;
