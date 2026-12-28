@@ -41,6 +41,7 @@ import { useProjects } from "../../state/entities";
 import { issueEnvironment, useIssueList } from "../../state/issues";
 import { useDebouncedValue } from "../../state/queries";
 import { environmentServerConfigsAtom } from "../../state/server";
+import { appReturningAtom } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceState } from "../../state/workspace";
 import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
@@ -156,6 +157,8 @@ export function IssuesScreen(
     .map((environment) => ({ environmentId: environment.environmentId, input: listInput }))
     .sort((left, right) => left.environmentId.localeCompare(right.environmentId));
   const list = useIssueList(targets);
+  const reconnecting =
+    useAtomValue(appReturningAtom) && capable.length > 0 && connected.length === 0;
 
   const [pages, setPages] = useState<ReadonlyMap<EnvironmentId, HeldIssuePage>>(new Map());
   const held = holdIssuePages(list.answers, pages);
@@ -485,7 +488,7 @@ export function IssuesScreen(
           ) : undefined
         }
         ListEmptyComponent={
-          list.isPending && list.answers.length === 0 ? (
+          reconnecting || (list.isPending && list.answers.length === 0) ? (
             <View className="items-center py-12">
               <AppActivityIndicator colorClassName="accent-icon" />
             </View>

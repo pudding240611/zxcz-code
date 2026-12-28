@@ -25,6 +25,7 @@ import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics
 import { useWorkspaceState } from "../../state/workspace";
 import { useProjects } from "../../state/entities";
 import { environmentServerConfigsAtom } from "../../state/server";
+import { appReturningAtom } from "../../state/threads";
 import { PullRequestListRow } from "./PullRequestListRow";
 import {
   PullRequestListFilters,
@@ -175,6 +176,8 @@ export function PullRequestsScreen(
         environment.connectionState === "connected",
     ),
   );
+  const reconnecting =
+    useAtomValue(appReturningAtom) && targets.length > 0 && connectedTargets.length === 0;
   const { actions, select, busyKey } = usePullRequestListActions(
     connectedTargets.map((target) => target.environmentId),
     result.updateEntry,
@@ -399,7 +402,7 @@ export function PullRequestsScreen(
           ) : undefined
         }
         ListEmptyComponent={
-          result.isPending && connectedTargets.length > 0 ? (
+          reconnecting || (result.isPending && connectedTargets.length > 0) ? (
             <View className="items-center py-12">
               <AppActivityIndicator colorClassName="accent-icon" />
             </View>

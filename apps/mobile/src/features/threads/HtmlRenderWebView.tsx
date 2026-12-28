@@ -15,6 +15,7 @@ import { Platform, Pressable, View, type ColorValue } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
+import { useUnadjustedBottomInset } from "../../components/ui/useBarInset";
 import { AppText as Text } from "../../components/ui/AppText";
 import { mobileHtmlRenderTheme } from "../../lib/htmlRenderTheme";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
@@ -83,6 +84,7 @@ export function HtmlRenderWebView(props: {
   readonly onLoadError?: () => void;
 }) {
   const theme = useHtmlRenderTheme();
+  const bottomInset = useUnadjustedBottomInset();
   const openLink = useOpenPullRequest();
   const [initialTheme] = useState(theme);
   const [generation, setGeneration] = useState(0);
@@ -118,6 +120,7 @@ export function HtmlRenderWebView(props: {
           : {
               flex: 1,
               paddingHorizontal: FULL_SCREEN_GUTTER,
+              paddingBottom: bottomInset,
               backgroundColor: theme.variables["--background"],
             }
       }

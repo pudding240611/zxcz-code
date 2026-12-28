@@ -77,6 +77,8 @@ export interface RpcSessionOptions {
   readonly providerCatalogDigests?: boolean;
   readonly providerStatusDeltas?: boolean;
   readonly pingInterval?: Duration.Input;
+  /** Silence that drops the socket once a ping went unanswered. Defaults to `PING_TIMEOUT`. */
+  readonly pingTimeout?: Duration.Input;
 }
 
 export class RpcSessionFactory extends Context.Service<
@@ -140,7 +142,6 @@ function serverConfigReplayEvents(
 }
 
 const isSocketErrorReason = Schema.is(Socket.SocketErrorReason);
-const PING_TIMEOUT_SECONDS = Duration.toSeconds(PING_TIMEOUT);
 
 function mapSessionRpcError(
   error: InitialConfigError | ProbeError | ServerConfigSubscriptionError | ConnectionAttemptError,
@@ -209,6 +210,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
+    const pingTimeout = Duration.fromInputUnsafe(options.pingTimeout ?? PING_TIMEOUT);
+    const pingTimeoutSeconds = Math.round(Duration.toSeconds(pingTimeout));
     let pingTimedOut = false;
     const socketFailure = () =>
       new ConnectionTransientErrorClass({
@@ -227,7 +230,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             ? translatableDetail(
                 msg("{host} stopped responding for {seconds}s.", {
                   host: connection.label,
-                  seconds: String(PING_TIMEOUT_SECONDS),
+                  seconds: String(pingTimeoutSeconds),
                 }),
                 UNRESPONSIVE_HOST_HINT,
               )
@@ -278,7 +281,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       RpcClient.Protocol,
       RpcClient.makeProtocolSocket({
         pingInterval: options.pingInterval,
-        pingTimeout: PING_TIMEOUT,
+        pingTimeout,
         retryTransientErrors: false,
         retryPolicy: Schedule.recurs(0),
         // RpcClient runs this before it fails the open requests.

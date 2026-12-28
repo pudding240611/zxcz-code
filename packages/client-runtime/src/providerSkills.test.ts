@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
+  getProviderSlashCommandsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
   isProviderWorkspaceSnapshotScanning,
   resolveProviderSkillsForCwd,
@@ -82,6 +83,12 @@ describe("getProviderSkillsForSlashMenu", () => {
     ];
 
     expect(getProviderSkillsForSlashMenu(skills, true)).toEqual([enabledSkill]);
+  });
+
+  it("keeps the first of two slash commands with the same name", () => {
+    const first = { name: "review", description: "first command" };
+    const second = { name: "review", description: "duplicate command" };
+    expect(getProviderSlashCommandsForSlashMenu([first, second], [])).toEqual([first]);
   });
 });
 

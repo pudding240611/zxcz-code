@@ -8,8 +8,13 @@ consume the runtime. Keeping retry and session ownership here prevents competing
 
 - The [supervisor](../../packages/client-runtime/src/connection/supervisor.ts) is the sole owner of
   transport retries. Endpoint resolution and opening an RPC session are single attempts. Transient
-  failures use jittered, capped exponential backoff that resets only after a connection stays up;
+  failures use jittered, capped exponential backoff that a short-lived connection does not reset;
   offline and auth failures wait for an explicit wakeup.
+- On phones, reconnects stop soon after the app goes to the background and resume when it is
+  opened. The system can cut a closed app's sockets whenever it suspends it, and reconnecting then
+  only costs battery and data. Work that goes on in the background and needs an environment, such as
+  an unsent message or attachment upload, names it with
+  [`setBackgroundUse`](../../packages/client-runtime/src/connection/backgroundUse.ts).
 - Foregrounding, network changes, explicit retries, offline reports, and a request the socket
   leaves unanswered probe the established session rather than blindly reconnecting (OS offline
   reports are often wrong, especially for loopback). Only a failed probe replaces the socket.

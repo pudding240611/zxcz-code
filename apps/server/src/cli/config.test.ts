@@ -35,7 +35,7 @@ import {
 import { deriveServerPaths } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
-import { resolveServerConfig } from "./config.ts";
+import { resolveServerConfig, TtlFromString } from "./config.ts";
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
@@ -1228,5 +1228,18 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
           }),
         ).toEqual(expectedLegacy);
       }),
+  );
+
+  it.effect("rejects non-positive, sub-millisecond, and overflowing token TTLs", () =>
+    Effect.gen(function* () {
+      const decodeTtl = Schema.decodeUnknownEffect(TtlFromString);
+      expect(Result.isSuccess(yield* Effect.result(decodeTtl("5m")))).toBe(true);
+      expect(Result.isSuccess(yield* Effect.result(decodeTtl("1ms")))).toBe(true);
+      expect(Result.isFailure(yield* Effect.result(decodeTtl("0s")))).toBe(true);
+      expect(Result.isFailure(yield* Effect.result(decodeTtl("-5 minutes")))).toBe(true);
+      expect(Result.isFailure(yield* Effect.result(decodeTtl("0.0001 millis")))).toBe(true);
+      expect(Result.isFailure(yield* Effect.result(decodeTtl("Infinity")))).toBe(true);
+      expect(Result.isFailure(yield* Effect.result(decodeTtl("100000000000d")))).toBe(true);
+    }),
   );
 });

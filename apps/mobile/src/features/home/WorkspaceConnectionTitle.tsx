@@ -6,6 +6,7 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
+import { useAppForeground } from "../../lib/appState";
 import { useDeadlinePassed } from "../../lib/clock";
 import { useWorkspaceState } from "../../state/workspace";
 import {
@@ -33,8 +34,9 @@ export function WorkspaceConnectionStatusProvider(props: { readonly children: Re
   const { state } = useWorkspaceState();
   const m = useMessages();
   const presentation = workspaceConnectionStatusPresentation(state, m);
-  const hasStatus = presentation !== null;
-  // When the current status run began; a gap in the status restarts the delay.
+  const hasStatus = useAppForeground() && presentation !== null;
+  // When the current status run began; a gap in the status restarts the delay, and so does
+  // opening the app, whose connections may have been down since it was closed.
   const [statusSince, setStatusSince] = useState(() => (hasStatus ? Date.now() : null));
   if (hasStatus !== (statusSince !== null)) {
     // oxlint-disable-next-line react/purity -- Reads the clock only in the render-phase adjustment that runs when the status appears.

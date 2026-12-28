@@ -1,3 +1,4 @@
+export * from "./backgroundUse.ts";
 export * from "./catalog.ts";
 export * from "./cloudflareAccess.ts";
 export * from "./diagnosis.ts";
