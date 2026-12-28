@@ -264,12 +264,11 @@ private struct QuickPromptPanelView: View {
                 }
             }
             do {
-                let targetTitle = String(trimmed.prefix(52))
                 let newTid = try await store.runTypedCore(environmentId: env, on: generation) { core, activeEnv in
                     try core.launchThreadWithStrategy(
                         environmentId: activeEnv,
                         projectId: projectId,
-                        title: targetTitle,
+                        title: "New thread",
                         providerInstanceId: choice.instanceId,
                         driver: choice.driver,
                         model: choice.slug,

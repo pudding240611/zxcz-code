@@ -39,17 +39,18 @@ use t3_sync::{
     PendingRequestCard, QueuedRunSummary, ResolvedKeybindingRuleView, SessionCredentials,
     ShellPendingRequest, SidebarProjectRow, SidebarThreadRow, SidebarViewModel, SubagentSummary,
     SupervisorEvent, SupervisorHandle, SyncError, SyncStatus, ThreadDelta, ThreadDetailViewModel,
-    ThreadMetadata, ThreadModelSelection, ThreadVisit, TranscriptRow, TranscriptRowTextAppend,
-    spawn_supervisor,
+    ThreadMetadata, ThreadModelSelection, ThreadStore, ThreadVisit, TranscriptRow,
+    TranscriptRowTextAppend, spawn_supervisor,
 };
 use t3_wire::methods;
 use t3_wire::{
-    DismissUserInputCommand, DispatchMessageCommand, DispatchMode, RespondRuntimeRequestCommand,
-    ReviewDiffPreviewInput, ReviewDiffPreviewResult,
-    get_full_thread_diff_payload_with_options, get_turn_diff_payload, launch_thread_payload,
-    optimization_proposals_list_payload, optimization_proposals_triage_payload,
-    queue_resume_command, queued_message_promote_to_steer_command, queued_run_cancel_command,
-    queued_run_edit_command, queued_run_reorder_command, queued_run_start_command,
+    DismissUserInputCommand, DispatchMessageCommand, DispatchMode, InterruptRunCommand,
+    RespondRuntimeRequestCommand, ReviewDiffPreviewInput, ReviewDiffPreviewResult,
+    SubscribeThreadInput, ThreadStreamItem, get_full_thread_diff_payload_with_options,
+    get_turn_diff_payload, launch_thread_payload, optimization_proposals_list_payload,
+    optimization_proposals_triage_payload, queue_resume_command,
+    queued_message_promote_to_steer_command, queued_run_cancel_command, queued_run_edit_command,
+    queued_run_reorder_command, queued_run_start_command, thread_regenerate_title_command,
     thread_simple_command, thread_snooze_command, thread_unsnooze_command,
 };
 use thiserror::Error;
@@ -340,6 +341,16 @@ pub struct FfiThreadRow {
     pub updated_at: Option<String>,
     #[uniffi(default = None)]
     pub remote_stop_status: Option<FfiRemoteStopStatus>,
+    #[uniffi(default = None)]
+    pub model_label: Option<String>,
+    #[uniffi(default = None)]
+    pub active_run_id: Option<String>,
+    #[uniffi(default = None)]
+    pub parent_thread_id: Option<String>,
+    #[uniffi(default = None)]
+    pub relationship_to_parent: Option<String>,
+    #[uniffi(default = false)]
+    pub is_regenerating_title: bool,
 }
 
 impl From<SidebarThreadRow> for FfiThreadRow {
@@ -364,6 +375,11 @@ impl From<SidebarThreadRow> for FfiThreadRow {
             visible_item_count: t.visible_item_count,
             updated_at: t.updated_at,
             remote_stop_status: t.remote_stop_status.map(Into::into),
+            model_label: t.model_label,
+            active_run_id: t.active_run_id,
+            parent_thread_id: t.parent_thread_id,
+            relationship_to_parent: t.relationship_to_parent,
+            is_regenerating_title: t.is_regenerating_title,
         }
     }
 }
@@ -832,6 +848,10 @@ pub struct FfiThreadDetailViewModel {
     pub history_cursor: Option<String>,
     #[uniffi(default = None)]
     pub remote_stop_status: Option<FfiRemoteStopStatus>,
+    #[uniffi(default = None)]
+    pub parent_thread_id: Option<String>,
+    #[uniffi(default = None)]
+    pub relationship_to_parent: Option<String>,
 }
 
 impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
@@ -858,6 +878,8 @@ impl From<ThreadDetailViewModel> for FfiThreadDetailViewModel {
             subagents: vm.subagents.into_iter().map(Into::into).collect(),
             queued_runs: vm.queued_runs.into_iter().map(Into::into).collect(),
             remote_stop_status: vm.remote_stop_status.map(Into::into),
+            parent_thread_id: vm.parent_thread_id,
+            relationship_to_parent: vm.relationship_to_parent,
             has_more_history: vm.has_more_history,
             history_cursor: vm.history_cursor,
         }
@@ -887,6 +909,10 @@ pub struct FfiThreadMetadata {
     pub history_cursor: Option<String>,
     #[uniffi(default = None)]
     pub remote_stop_status: Option<FfiRemoteStopStatus>,
+    #[uniffi(default = None)]
+    pub parent_thread_id: Option<String>,
+    #[uniffi(default = None)]
+    pub relationship_to_parent: Option<String>,
 }
 
 impl From<ThreadMetadata> for FfiThreadMetadata {
@@ -910,6 +936,8 @@ impl From<ThreadMetadata> for FfiThreadMetadata {
             subagents: meta.subagents.into_iter().map(Into::into).collect(),
             queued_runs: meta.queued_runs.into_iter().map(Into::into).collect(),
             remote_stop_status: meta.remote_stop_status.map(Into::into),
+            parent_thread_id: meta.parent_thread_id,
+            relationship_to_parent: meta.relationship_to_parent,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -1146,6 +1174,12 @@ pub struct PreparedProposalRead(BoundOperation<Value>);
 #[uniffi::export(callback_interface)]
 pub trait StreamEventCallback: Send + Sync {
     fn on_event_json(&self, event_json: String);
+    fn on_closed(&self, reason: Option<String>);
+}
+
+#[uniffi::export(callback_interface)]
+pub trait MonitorThreadCallback: Send + Sync {
+    fn on_snapshot(&self, detail: FfiThreadDetailViewModel);
     fn on_closed(&self, reason: Option<String>);
 }
 
@@ -1972,6 +2006,42 @@ impl T3ClientCore {
         Ok(())
     }
 
+    pub fn regenerate_thread_title(
+        &self,
+        environment_id: String,
+        thread_id: String,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = thread_regenerate_title_command(&thread_id);
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, cmd))?;
+        Ok(())
+    }
+
+    pub fn interrupt_thread_run(
+        &self,
+        environment_id: String,
+        thread_id: String,
+        run_id: String,
+    ) -> Result<(), CoreError> {
+        let (active_env, handle) = self.active_env_and_handle()?;
+        if active_env != environment_id {
+            return Err(CoreError::NotConnected);
+        }
+        let cmd = InterruptRunCommand::new(thread_id, run_id);
+        let payload = serde_json::to_value(cmd).map_err(|e| CoreError::Internal {
+            message: e.to_string(),
+        })?;
+        let _ = self
+            .runtime
+            .block_on(handle.call_rpc(methods::DISPATCH_COMMAND, payload))?;
+        Ok(())
+    }
+
     pub fn delete_thread(
         &self,
         environment_id: String,
@@ -2188,6 +2258,175 @@ impl T3ClientCore {
         let stream_id = self.reserve_stream_id()?;
         self.open_stream_with_id_json(stream_id, environment_id, method, payload_json, callback)?;
         Ok(stream_id)
+    }
+
+    /// Subscribes a Multi-Pane Monitor slot to a live `orchestration.subscribeThread` stream,
+    /// reducing frames through `ThreadStore` and delivering trimmed snapshots via `callback`.
+    pub fn subscribe_monitor_thread_with_id(
+        &self,
+        stream_id: u64,
+        environment_id: String,
+        thread_id: String,
+        max_rows: u32,
+        callback: Box<dyn MonitorThreadCallback>,
+    ) -> Result<(), CoreError> {
+        {
+            let guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {}
+                Some(StreamSlot::Cancelled) | None => {
+                    drop(guard);
+                    if let Ok(mut g) = self.streams.lock() {
+                        g.remove(&stream_id);
+                    }
+                    return Ok(());
+                }
+                Some(StreamSlot::Active(_)) => {
+                    return Err(CoreError::InvalidArgument {
+                        message: "Stream ID is already active".to_string(),
+                    });
+                }
+            }
+        }
+        let (active_env, handle) = match self.active_env_and_handle() {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err);
+            }
+        };
+        if active_env != environment_id {
+            if let Ok(mut g) = self.streams.lock() {
+                g.remove(&stream_id);
+            }
+            return Err(CoreError::NotConnected);
+        }
+        let payload = serde_json::to_value(SubscribeThreadInput {
+            thread_id: thread_id.clone(),
+            after_sequence: None,
+            request_completion_marker: Some(true),
+            accept_bounded_snapshot: Some(true),
+            accept_deferred_work: Some(true),
+            accept_compact_turn_items: Some(true),
+            accept_deduped_bodies: Some(true),
+        })
+        .map_err(|e| {
+            if let Ok(mut g) = self.streams.lock() {
+                g.remove(&stream_id);
+            }
+            CoreError::Internal {
+                message: e.to_string(),
+            }
+        })?;
+        let mut stream = match self
+            .runtime
+            .block_on(handle.open_stream(methods::SUBSCRIBE_THREAD, payload))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(mut g) = self.streams.lock() {
+                    g.remove(&stream_id);
+                }
+                return Err(err.into());
+            }
+        };
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancelled_during_open = {
+            let mut guard = self.streams.lock().map_err(lock_err)?;
+            match guard.get(&stream_id) {
+                Some(StreamSlot::Pending) => {
+                    guard.insert(stream_id, StreamSlot::Active(cancel_tx));
+                    false
+                }
+                _ => {
+                    guard.remove(&stream_id);
+                    true
+                }
+            }
+        };
+        if cancelled_during_open {
+            self.runtime.block_on(stream.interrupt());
+            return Ok(());
+        }
+        let streams = Arc::clone(&self.streams);
+        let row_limit = (max_rows as usize).clamp(8, 120);
+        self.runtime.spawn(async move {
+            let mut store = ThreadStore::new(&thread_id);
+            store.mark_synchronizing();
+            let mut dirty = false;
+            let mut flush_tick =
+                tokio::time::interval(std::time::Duration::from_millis(80));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let emit = |store: &ThreadStore| {
+                let mut vm = store.view_model();
+                if vm.rows.len() > row_limit {
+                    let drop_count = vm.rows.len() - row_limit;
+                    vm.rows.drain(..drop_count);
+                }
+                callback.on_snapshot(vm.into());
+            };
+
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        stream.interrupt().await;
+                        break None;
+                    }
+                    _ = flush_tick.tick(), if dirty => {
+                        dirty = false;
+                        emit(&store);
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(Ok(raw)) => {
+                                match ThreadStreamItem::from_raw(raw) {
+                                    Ok(stream_item) => {
+                                        let is_snapshot = matches!(
+                                            stream_item,
+                                            ThreadStreamItem::Snapshot { .. } | ThreadStreamItem::Synchronized
+                                        );
+                                        match store.apply_stream_item(stream_item) {
+                                            Ok(outcome) => {
+                                                if outcome.became_live || (is_snapshot && outcome.changed) {
+                                                    dirty = false;
+                                                    emit(&store);
+                                                } else if outcome.changed {
+                                                    dirty = true;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                break Some(format!("thread stream decode error: {err}"));
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        break Some(format!("thread stream envelope error: {err}"));
+                                    }
+                                }
+                            }
+                            Some(Err(err)) => {
+                                break Some(err.to_string());
+                            }
+                            None => {
+                                if dirty {
+                                    emit(&store);
+                                }
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            if let Ok(mut guard) = streams.lock() {
+                guard.remove(&stream_id);
+            }
+            callback.on_closed(reason);
+        });
+        Ok(())
     }
 
     pub fn close_stream(&self, stream_id: u64) {
@@ -3052,7 +3291,8 @@ mod tests {
             runtime_mode: None, interaction_mode: None, branch: None, worktree_path: None,
             latest_run_output_chars: 0, telemetry: t3_sync::TurnTelemetry::default(),
             rows: vec![], pending_requests: vec![], subagents: vec![], queued_runs: vec![],
-            remote_stop_status: None, has_more_history: false, history_cursor: None,
+            remote_stop_status: None, parent_thread_id: None, relationship_to_parent: None,
+            has_more_history: false, history_cursor: None,
         };
         ev_tx.blocking_send(SupervisorEvent::ConnectionChanged(ConnectionState::Live {
             environment_id: "env-1".into(), server_version: "1.2.3".into(),
@@ -3222,7 +3462,8 @@ mod tests {
                 branch: Some("main".into()), worktree_path: None, latest_run_output_chars: 11,
                 telemetry: t3_sync::TurnTelemetry::default(),
                 pending_requests: Vec::new(), subagents: Vec::new(), queued_runs: Vec::new(),
-                remote_stop_status: None, has_more_history: false, history_cursor: None,
+                remote_stop_status: None, parent_thread_id: None, relationship_to_parent: None,
+                has_more_history: false, history_cursor: None,
             }),
             removed_item_ids: vec!["old-row".into()],
             upserts: vec![TranscriptRow {

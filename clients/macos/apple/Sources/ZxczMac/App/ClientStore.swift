@@ -2656,6 +2656,8 @@ final class ClientStore {
             || previous.subagents != next.subagents
             || previous.queuedRuns != next.queuedRuns
             || previous.remoteStopStatus != next.remoteStopStatus
+            || previous.parentThreadId != next.parentThreadId
+            || previous.relationshipToParent != next.relationshipToParent
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2679,6 +2681,8 @@ final class ClientStore {
         thread.subagents = meta.subagents
         thread.queuedRuns = meta.queuedRuns
         thread.remoteStopStatus = meta.remoteStopStatus
+        thread.parentThreadId = meta.parentThreadId
+        thread.relationshipToParent = meta.relationshipToParent
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }

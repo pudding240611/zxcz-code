@@ -74,6 +74,16 @@ pub struct SidebarThreadRow {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub remote_stop_status: Option<RemoteStopStatus>,
+    #[serde(default)]
+    pub model_label: Option<String>,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub relationship_to_parent: Option<String>,
+    #[serde(default)]
+    pub is_regenerating_title: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +527,19 @@ impl ShellStore {
                 visible_item_count: t.visible_item_count,
                 updated_at: t.updated_at.clone(),
                 remote_stop_status: t.remote_stop_status.clone(),
+                model_label: t
+                    .model_selection
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string),
+                active_run_id: t.active_run_id.clone(),
+                parent_thread_id: t.lineage.parent_thread_id.clone(),
+                relationship_to_parent: t.lineage.relationship_to_parent.clone(),
+                is_regenerating_title: t
+                    .title_regeneration
+                    .as_ref()
+                    .is_some_and(|v| !v.is_null()),
             });
         }
 
@@ -691,6 +714,7 @@ mod tests {
             deleted_at: None,
             last_error: None,
             remote_stop_status: None,
+            title_regeneration: None,
             tags: Vec::new(),
             extra: BTreeMap::new(),
         }

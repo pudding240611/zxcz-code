@@ -628,12 +628,21 @@ impl T3ClientCore {
                 attachments: Vec::new(),
             })
         });
+        let generate_title = title == "New thread";
+        let effective_title = if generate_title {
+            initial
+                .as_ref()
+                .and_then(|m| t3_wire::derive_thread_title_seed(&m.text, &[]))
+                .unwrap_or(title)
+        } else {
+            title
+        };
         let input = LaunchThreadInputWire {
             command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
             creation_source: "web".into(),
             project_id,
-            title,
-            generate_title: true,
+            title: effective_title,
+            generate_title,
             model_selection: LaunchThreadModelSelectionWire {
                 provider: driver,
                 instance_id: provider_instance_id,
@@ -737,6 +746,7 @@ impl T3ClientCore {
             }
             _ => DispatchMode::StartImmediately,
         };
+        let title_seed = t3_wire::derive_thread_title_seed(&text, &[]);
         let cmd = CustomDispatchMessageCommand {
             command_type: "message.dispatch".into(),
             created_by: "user".into(),
@@ -748,6 +758,7 @@ impl T3ClientCore {
             attachments: Vec::new(),
             dispatch_mode: mode,
             fresh_context: fresh_context.then_some(true),
+            title_seed,
         };
         let _: serde_json::Value =
             self.call_typed_rpc(&environment_id, methods::DISPATCH_COMMAND, &cmd)?;

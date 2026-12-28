@@ -291,6 +291,18 @@ extension ClientStore {
         }.value
     }
 
+    func regenerateThreadTitle(_ threadId: String) async throws {
+        try await runTypedCore { core, env in
+            try core.regenerateThreadTitle(environmentId: env, threadId: threadId)
+        }
+    }
+
+    func interruptThreadRun(threadId: String, runId: String) async throws {
+        try await runTypedCore { core, env in
+            try core.interruptThreadRun(environmentId: env, threadId: threadId, runId: runId)
+        }
+    }
+
     func deleteThread(_ threadId: String) async throws {
         guard let env = activeProfile?.environmentId else { return }
         let generation = connectionGeneration
@@ -441,6 +453,54 @@ extension ClientStore {
                 }
             } catch {
                 showPaneError(error.localizedDescription, secondary: secondary)
+            }
+        }
+    }
+
+    /// Opens a child/subagent thread in the right-hand split pane so the parent/main thread
+    /// remains visible on the left without navigating away.
+    func openChildThread(_ childThreadId: String) {
+        showGridMonitor = false
+        mainDestination = .chat
+        guard let primaryId = selectedThreadId ?? displayedSelectedThreadId else {
+            _ = selectThread(childThreadId)
+            return
+        }
+        if primaryId == childThreadId || secondaryThreadId == childThreadId {
+            return
+        }
+        if selectSecondaryThread(childThreadId, allowUnlisted: true) == nil,
+           secondaryThreadId != childThreadId {
+            if secondaryError == nil || secondaryError?.isEmpty == true {
+                showPaneError("Unable to open subagent in right pane while disconnected or saving draft.", secondary: true)
+            }
+        }
+    }
+
+    /// Returns the primary (left) pane to a parent thread, optionally keeping the child thread
+    /// visible side-by-side in the right-hand split pane.
+    func returnToParentThread(
+        parentThreadId: String,
+        currentChildId: String? = nil,
+        keepChildOnRight: Bool = false
+    ) {
+        showGridMonitor = false
+        mainDestination = .chat
+        let generation = connectionGeneration
+        let env = activeProfile?.environmentId
+        let needsCloseSecondaryFirst = (secondaryThreadId == parentThreadId)
+        Task { @MainActor in
+            if needsCloseSecondaryFirst {
+                await selectSecondaryThread(nil)?.value
+            }
+            guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
+            await selectThread(parentThreadId)?.value
+            guard connectionGeneration == generation, activeProfile?.environmentId == env else { return }
+            if keepChildOnRight,
+               let childId = currentChildId,
+               childId != parentThreadId,
+               selectedThreadId == parentThreadId {
+                _ = selectSecondaryThread(childId, allowUnlisted: true)
             }
         }
     }

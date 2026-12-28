@@ -85,16 +85,31 @@ struct ThreadFamilySheet: View {
                         }
                         Spacer()
                         if !node.isCurrent {
-                            Button("Open") {
-                                store.openRelatedThread(node.id, secondary: isSecondary)
-                                dismiss()
+                            let isParentNode = node.relationship?.lowercased() == "parent"
+                            if isParentNode {
+                                Button("Back to Main") {
+                                    store.returnToParentThread(
+                                        parentThreadId: node.id,
+                                        currentChildId: threadId,
+                                        keepChildOnRight: true
+                                    )
+                                    dismiss()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else {
+                                Button("Right Pane") {
+                                    store.openChildThread(node.id)
+                                    dismiss()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button("Main") {
+                                    store.openRelatedThread(node.id, secondary: false)
+                                    dismiss()
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
-                            Button(isSecondary ? "Primary" : "Split") {
-                                store.openRelatedThread(node.id, secondary: !isSecondary)
-                                dismiss()
-                            }
-                            .controlSize(.small)
                         }
                     }
                     .padding(.vertical, 3)

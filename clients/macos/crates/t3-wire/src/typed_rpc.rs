@@ -471,6 +471,8 @@ pub struct CustomDispatchMessageCommand {
     pub dispatch_mode: crate::DispatchMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_context: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_seed: Option<String>,
 }
 
 #[cfg(test)]
