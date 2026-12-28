@@ -872,8 +872,11 @@ function ManagedCodexSetup({
     void ensureLocalApi()
       .dialogs.confirm(
         gt(
-          "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
-          { environment: environmentLabel ?? displayName ?? "Codex" },
+          "Start a new {provider} sign-in on {environment}? Running threads sharing this login may be interrupted.",
+          {
+            provider: displayName ?? provider?.displayName ?? "Codex",
+            environment: environmentLabel ?? displayName ?? "Codex",
+          },
         ),
       )
       .then((confirmed) => {
@@ -977,7 +980,7 @@ function ManagedCodexSetup({
                 }
                 onClick={() => {
                   if (hasSavedAccount) setAccountPickerOpen(true);
-                  else void setup();
+                  else confirmAndSetup();
                 }}
               >
                 {installActive || pending
@@ -1131,7 +1134,7 @@ function ManagedCodexSetup({
                   }
                   onClick={() => {
                     if (hasSavedAccount) setAccountPickerOpen(true);
-                    else void setup();
+                    else confirmAndSetup();
                   }}
                 >
                   {pending
@@ -1145,7 +1148,7 @@ function ManagedCodexSetup({
                     size="sm"
                     variant="ghost"
                     disabled={unavailable || busy}
-                    onClick={() => void setup("chatgpt-change-account")}
+                    onClick={() => confirmAndSetup("chatgpt-change-account")}
                   >
                     <T>Use a different account</T>
                   </Button>

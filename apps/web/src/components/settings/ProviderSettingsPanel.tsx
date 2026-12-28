@@ -1485,7 +1485,7 @@ function ProviderInstanceRow({
       (liveProvider.driver === "codex" || liveProvider.driver === "claudeAgent")
     ) {
       const confirmMessage =
-        liveProvider.driver === "codex"
+        liveProvider.driver === "codex" && codexSetupMode !== "managed"
           ? gt(
               "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
               { environment: environmentLabel },
