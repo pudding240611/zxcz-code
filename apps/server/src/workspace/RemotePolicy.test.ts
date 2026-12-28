@@ -3424,6 +3424,8 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               "password=O'Reilly_ap_sec3 note='keep_diag_note' msg=couldn't\n" +
               "password=O'Reilly_ap_sec4 'keep_trailing_quoted'\n" +
               "password=O'Reilly_ap_sec5 couldn't connect\n" +
+              "password=barepre'mid space=fixture_eq_sec1'baresuf\n" +
+              "password=barepre'mid space=fixture_eq_sec2'baresuf msg=\"O'Reilly\" note='keep_after_eq_quote'\n" +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
               "token='$API_TOKEN!",
@@ -3503,6 +3505,9 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).toContain("'keep_trailing_quoted'");
     expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec5");
     expect(prefixedMixedText).toContain("couldn't connect");
+    expect(prefixedMixedText).not.toContain("fixture_eq_sec1");
+    expect(prefixedMixedText).not.toContain("fixture_eq_sec2");
+    expect(prefixedMixedText).toContain("msg=\"O'Reilly\" note='keep_after_eq_quote'");
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
     expect(prefixedMixedText).not.toContain('"$VAR!');
     expect(prefixedMixedText).not.toContain('"$VAR\\"');
@@ -3593,4 +3598,19 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     mode: "source",
   }) as string;
   expect(arrayOut).toBe(singleLineArray);
+
+  // 10,000 consecutive escaped quotes with no closing unescaped quote must remain strictly O(N).
+  const escapedQuotesPayload = `${'\\"'.repeat(10_000)} ${numericId}`;
+  for (const mode of ["source", "search"] as const) {
+    const out = numericPolicy.redact(escapedQuotesPayload, { reversible: false, mode }) as string;
+    expect(out).toBe(`${'\\"'.repeat(10_000)} ⟦redacted⟧`);
+  }
+
+  // CR-only line endings must match LF/CRLF numeric slot preservation and quoted string redaction.
+  const crOnlyJsonLike = `{\r  "id": ${numericId}\r  "name": "${numericId}"\r}`;
+  const crOut = numericPolicy.redact(crOnlyJsonLike, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(crOut).toBe(`{\r  "id": ${numericId}\r  "name": "⟦redacted⟧"\r}`);
 });
