@@ -222,6 +222,55 @@ it("explains ACP sign-in and MCP startup failures without exposing agent details
   );
 });
 
+it("explains a session an ACP agent refuses because it was sent MCP servers", () => {
+  const messageFor = (error: { code: number; errorMessage: string; data?: unknown }) =>
+    makeProviderFailure({
+      cause: new ProviderAdapter.ProviderAdapterOpenSessionError({
+        driver: ProviderDriverKind.make("acpRegistry"),
+        providerSessionId: ProviderSessionId.make("provider-session:mcp-refused"),
+        cause: { _tag: "AcpRequestError", method: "session/new", ...error },
+      }),
+    }).message;
+
+  for (const refusal of [
+    {
+      code: -32602,
+      errorMessage: "Invalid params: session-level mcpServers declarations are not supported",
+    },
+    {
+      code: -32603,
+      errorMessage: "Internal error",
+      data: { details: "ACP bridge mode does not support per-session MCP servers. Private hint." },
+    },
+  ]) {
+    const message = messageFor(refusal);
+    assert.match(message, /does not accept the MCP servers/u);
+    assert.notMatch(message, /session-level|Private hint/u);
+  }
+  for (const nonRefusal of [
+    { code: -32602, errorMessage: "Invalid params: cwd is not supported" },
+    {
+      code: -32602,
+      errorMessage: "This profile does not support HTTP MCP servers. Use stdio.",
+    },
+    {
+      code: -32603,
+      errorMessage: "Internal error",
+      data: { details: "SSE MCP servers are not supported by this agent" },
+    },
+    {
+      code: -32602,
+      errorMessage: "Agent does not support remote MCP servers",
+    },
+    {
+      code: -32602,
+      errorMessage: "mcpServers over HTTP are not supported",
+    },
+  ]) {
+    assert.notMatch(messageFor(nonRefusal), /does not accept the MCP servers/u);
+  }
+});
+
 it("keeps unrecognized reasons and provider text out of category messages", () => {
   for (const cause of [
     "Private launch command",
