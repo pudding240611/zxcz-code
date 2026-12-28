@@ -4204,6 +4204,46 @@ effectIt.effect(
         }).pipe(Effect.flip);
         expect(largeJsonArrayErr.detail).not.toContain("tailsecret=[abc]");
 
+        // Quoted outer string containing raw newline + escaped cookie array, truncated cookie array,
+        // and adversarial nested unclosed arrays must all scrub linearly without leaks.
+        const rawNlEscapedAndTruncTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      'fatal: response="{\\"cookie\\":[\\"rawnlsid=[abc]\\",\n\\"rawnltok=def\\"]}"\n' +
+                      '{"cookie":["truncsid=[xyz]","trunctok=half_cut',
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const rawNlEscapedAndTruncErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: rawNlEscapedAndTruncTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("rawnlsid=[abc]");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("rawnltok=def");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("truncsid=[xyz]");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("trunctok=half_cut");
+
+        const adversarialNestedPayload = `${'{"cookie":['.repeat(10_000)}"deepsecret=[abc]"`;
+        const adversarialNestedTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${adversarialNestedPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const adversarialNestedErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: adversarialNestedTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(adversarialNestedErr.detail).not.toContain("deepsecret=[abc]");
+
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
             id?: number;

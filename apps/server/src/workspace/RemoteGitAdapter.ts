@@ -267,15 +267,26 @@ function isAlreadyScrubbedJsonValue(inner: string): boolean {
 function scrubUnescapedJsonStringArray(
   text: string,
   openBracketIdx: number,
-): { readonly end: number; readonly replacement: string } | undefined {
-  let depth = 1;
+): { readonly end: number; readonly replacement: string } {
   let i = openBracketIdx + 1;
   let chunkStart = openBracketIdx;
   let out = "";
-  while (i < text.length && depth > 0) {
+  while (i < text.length) {
+    while (i < text.length && (text[i] === "," || /\s/.test(text[i]!))) {
+      i += 1;
+    }
+    if (i >= text.length) {
+      return { end: text.length, replacement: out + text.slice(chunkStart, text.length) };
+    }
+    if (text[i] === "]") {
+      return { end: i + 1, replacement: out + text.slice(chunkStart, i + 1) };
+    }
     if (text[i] === '"') {
       const strEnd = scanJsonStringToken(text, i);
-      if (strEnd === -1) return undefined;
+      if (strEnd === -1) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        return { end: text.length, replacement: out };
+      }
       const inner = text.slice(i + 1, strEnd - 1);
       if (!isAlreadyScrubbedJsonValue(inner)) {
         out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
@@ -284,29 +295,34 @@ function scrubUnescapedJsonStringArray(
       i = strEnd;
       continue;
     }
-    if (text[i] === "[") {
-      depth += 1;
-    } else if (text[i] === "]") {
-      depth -= 1;
-    }
-    i += 1;
+    return { end: i, replacement: out + text.slice(chunkStart, i) };
   }
-  if (depth !== 0) return undefined;
-  return { end: i, replacement: out + text.slice(chunkStart, i) };
+  return { end: text.length, replacement: out + text.slice(chunkStart, text.length) };
 }
 
 function scrubEscapedJsonStringArray(
   text: string,
   openBracketIdx: number,
-): { readonly end: number; readonly replacement: string } | undefined {
-  let depth = 1;
+): { readonly end: number; readonly replacement: string } {
   let i = openBracketIdx + 1;
   let chunkStart = openBracketIdx;
   let out = "";
-  while (i < text.length && depth > 0) {
+  while (i < text.length) {
+    while (i < text.length && (text[i] === "," || /\s/.test(text[i]!))) {
+      i += 1;
+    }
+    if (i >= text.length) {
+      return { end: text.length, replacement: out + text.slice(chunkStart, text.length) };
+    }
+    if (text[i] === "]") {
+      return { end: i + 1, replacement: out + text.slice(chunkStart, i + 1) };
+    }
     if (text[i] === "\\" && i + 1 < text.length && text[i + 1] === '"') {
       const strEnd = scanOneLevelEscapedJsonString(text, i);
-      if (strEnd === -1) return undefined;
+      if (strEnd === -1) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        return { end: text.length, replacement: out };
+      }
       const inner = text.slice(i + 2, strEnd - 2);
       if (!isAlreadyScrubbedJsonValue(inner)) {
         out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
@@ -315,15 +331,9 @@ function scrubEscapedJsonStringArray(
       i = strEnd;
       continue;
     }
-    if (text[i] === "[") {
-      depth += 1;
-    } else if (text[i] === "]") {
-      depth -= 1;
-    }
-    i += 1;
+    return { end: i, replacement: out + text.slice(chunkStart, i) };
   }
-  if (depth !== 0) return undefined;
-  return { end: i, replacement: out + text.slice(chunkStart, i) };
+  return { end: text.length, replacement: out + text.slice(chunkStart, text.length) };
 }
 
 function scrubUnescapedJsonSensitiveHeaders(text: string, depth: number): string {
@@ -360,23 +370,26 @@ function scrubUnescapedJsonSensitiveHeaders(text: string, depth: number): string
       while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
       if (valPos < text.length && text[valPos] === '"') {
         const valEnd = scanJsonStringToken(text, valPos);
-        if (valEnd !== -1) {
-          const inner = text.slice(valPos + 1, valEnd - 1);
-          if (!isAlreadyScrubbedJsonValue(inner)) {
-            out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
-            cursor = valEnd;
-          }
-          i = valEnd;
-          continue;
+        if (valEnd === -1) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = text.length;
+          break;
         }
+        const inner = text.slice(valPos + 1, valEnd - 1);
+        if (!isAlreadyScrubbedJsonValue(inner)) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
       } else if (valPos < text.length && text[valPos] === "[") {
         const arr = scrubUnescapedJsonStringArray(text, valPos);
-        if (arr) {
+        if (arr.replacement !== text.slice(valPos, arr.end)) {
           out += text.slice(cursor, valPos) + arr.replacement;
           cursor = arr.end;
-          i = arr.end;
-          continue;
         }
+        i = arr.end;
+        continue;
       }
       i = valPos;
       continue;
@@ -421,19 +434,12 @@ function scrubEscapedJsonSensitiveHeaders(text: string): string {
       i += 1;
       continue;
     }
-    if (outerBs === 0) {
-      const end = scanJsonStringToken(text, i);
-      if (end === -1) break;
-      i = end;
-      continue;
-    }
     if (outerBs === 1) {
       outerBs = 0;
       const tokStart = i - 1;
       const tokEnd = scanOneLevelEscapedJsonString(text, tokStart);
       if (tokEnd === -1) {
-        i += 1;
-        continue;
+        break;
       }
       let p = tokEnd;
       while (p < text.length && /\s/.test(text[p]!)) p += 1;
@@ -450,23 +456,26 @@ function scrubEscapedJsonSensitiveHeaders(text: string): string {
       while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
       if (valPos + 1 < text.length && text[valPos] === "\\" && text[valPos + 1] === '"') {
         const valEnd = scanOneLevelEscapedJsonString(text, valPos);
-        if (valEnd !== -1) {
-          const inner = text.slice(valPos + 2, valEnd - 2);
-          if (!isAlreadyScrubbedJsonValue(inner)) {
-            out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
-            cursor = valEnd;
-          }
-          i = valEnd;
-          continue;
+        if (valEnd === -1) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = text.length;
+          break;
         }
+        const inner = text.slice(valPos + 2, valEnd - 2);
+        if (!isAlreadyScrubbedJsonValue(inner)) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
       } else if (valPos < text.length && text[valPos] === "[") {
         const arr = scrubEscapedJsonStringArray(text, valPos);
-        if (arr) {
+        if (arr.replacement !== text.slice(valPos, arr.end)) {
           out += text.slice(cursor, valPos) + arr.replacement;
           cursor = arr.end;
-          i = arr.end;
-          continue;
         }
+        i = arr.end;
+        continue;
       }
       i = valPos;
       continue;
