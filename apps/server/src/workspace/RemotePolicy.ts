@@ -2077,7 +2077,12 @@ const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const RESTRICTED_ASI_KEYWORDS = new Set(["return", "throw", "break", "continue", "yield"]);
 const BINARY_CONTINUATION_KEYWORDS = new Set(["in", "instanceof", "as", "satisfies"]);
 const UNIFIED_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: |$)/;
-const GIT_DIFF_HEADER_RE = /^diff --git a\/\S+ b\/\S+$/;
+const GIT_DIFF_AB_HEADER_RE =
+  /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+) (?:"b\/(?:[^"\\]|\\.)+"|b\/.+)$/;
+const GIT_DIFF_NEXT_HEADER_RE =
+  /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |Binary files |GIT binary patch|@@ -\d)/;
+const GIT_DIFF_PREAMBLE_LINE_RE =
+  /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |\+\+\+ |Binary files |GIT binary patch)/;
 const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
 const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
@@ -2102,6 +2107,7 @@ interface BraceEntry {
 
 interface LexStreamState {
   inBlockComment: boolean;
+  sawStrayBlockCommentClose: boolean;
   newlineAfterToken: boolean;
   regexAllowed: boolean;
   stmtStart: boolean;
@@ -2121,6 +2127,7 @@ interface LexStreamState {
 function createLexStreamState(): LexStreamState {
   return {
     inBlockComment: false,
+    sawStrayBlockCommentClose: false,
     newlineAfterToken: false,
     regexAllowed: true,
     stmtStart: true,
@@ -2140,6 +2147,7 @@ function createLexStreamState(): LexStreamState {
 
 function resetLexStreamState(state: LexStreamState): void {
   state.inBlockComment = false;
+  state.sawStrayBlockCommentClose = false;
   state.newlineAfterToken = false;
   state.regexAllowed = true;
   state.stmtStart = true;
@@ -2173,39 +2181,69 @@ function readLineRange(
   return { end, nextStart };
 }
 
-function startsAsUnifiedDiff(text: string): boolean {
-  if (text.length === 0) return false;
-  const first = readLineRange(text, 0);
-  const firstLine = text.slice(0, first.end);
-  if (
-    GIT_DIFF_HEADER_RE.test(firstLine) ||
-    UNIFIED_HUNK_HEADER_RE.test(firstLine) ||
-    text.startsWith("index ", 0)
-  ) {
-    return true;
-  }
-  if (
-    text.startsWith("--- ", 0) &&
-    first.nextStart < text.length &&
-    text.startsWith("+++ ", first.nextStart)
-  ) {
-    const second = readLineRange(text, first.nextStart);
-    if (second.nextStart < text.length && text.startsWith("@@ ", second.nextStart)) {
-      const third = readLineRange(text, second.nextStart);
-      return UNIFIED_HUNK_HEADER_RE.test(text.slice(second.nextStart, third.end));
-    }
+function isGitDiffHeaderLine(
+  text: string,
+  pos: number,
+  lineEnd: number,
+  nextLineStart: number,
+): boolean {
+  if (!text.startsWith("diff --git ", pos)) return false;
+  if (GIT_DIFF_AB_HEADER_RE.test(text.slice(pos, lineEnd))) return true;
+  if (nextLineStart < text.length) {
+    const nextLine = readLineRange(text, nextLineStart);
+    return GIT_DIFF_NEXT_HEADER_RE.test(text.slice(nextLineStart, nextLine.end));
   }
   return false;
 }
 
-function isUnifiedDiffHeaderLine(text: string, pos: number, lineEnd: number): boolean {
+function startsAsUnifiedDiff(text: string): boolean {
+  if (text.length === 0) return false;
+  let pos = 0;
+  for (let lineNum = 0; lineNum < 16 && pos < text.length; lineNum += 1) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    const line = text.slice(pos, lineEnd);
+    if (
+      isGitDiffHeaderLine(text, pos, lineEnd, nextLineStart) ||
+      UNIFIED_HUNK_HEADER_RE.test(line)
+    ) {
+      return true;
+    }
+    if (!GIT_DIFF_PREAMBLE_LINE_RE.test(line)) {
+      return false;
+    }
+    pos = nextLineStart;
+  }
+  return false;
+}
+
+function isUnifiedDiffHeaderLine(
+  text: string,
+  pos: number,
+  lineEnd: number,
+  nextLineStart: number,
+): boolean {
   if (text.startsWith("@@ ", pos)) {
     return UNIFIED_HUNK_HEADER_RE.test(text.slice(pos, lineEnd));
   }
-  if (text.startsWith("diff --git ", pos)) {
-    return GIT_DIFF_HEADER_RE.test(text.slice(pos, lineEnd));
+  return isGitDiffHeaderLine(text, pos, lineEnd, nextLineStart);
+}
+
+function isCandidateHeaderlessDiff(text: string): boolean {
+  let pos = 0;
+  let hasSignLine = false;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    if (lineEnd > pos) {
+      const ch = text[pos]!;
+      if (ch === "+" || ch === "-") {
+        hasSignLine = true;
+      } else if (ch !== " " && ch !== "\\") {
+        return false;
+      }
+    }
+    pos = nextLineStart;
   }
-  return false;
+  return hasSignLine;
 }
 
 function appendMergedLineSpans(
@@ -2858,6 +2896,20 @@ function scanLexLineSegment(
       i += 2;
       continue;
     }
+    if (ch === "*" && i + 1 < lineEnd && text[i + 1] === "/") {
+      state.sawStrayBlockCommentClose = true;
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "/";
+      i += 2;
+      continue;
+    }
     if (
       ch === "*" &&
       (state.fnHeaderState === "decl_wait_name" ||
@@ -2937,20 +2989,45 @@ function scanLexLineSegment(
   finishLine();
 }
 
-function collectQuotedStringSpansLinear(text: string): Array<readonly [number, number]> {
+function scanPlainSourceSpans(text: string): {
+  readonly spans: Array<readonly [number, number]>;
+  readonly isDiff: false;
+} {
   const spans: Array<readonly [number, number]> = [];
-  const plusState = createLexStreamState();
-  const minusState = createLexStreamState();
-  const startedAsUnifiedDiff = startsAsUnifiedDiff(text);
+  const state = createLexStreamState();
   let pos = 0;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
-    const inPlainSourceBlockComment =
-      !startedAsUnifiedDiff && plusState.inBlockComment && minusState.inBlockComment;
-    if (!inPlainSourceBlockComment && isUnifiedDiffHeaderLine(text, pos, lineEnd)) {
+    scanLexLineSegment(text, pos, lineEnd, state, spans);
+    pos = nextLineStart;
+  }
+  return { spans, isDiff: false };
+}
+
+function collectQuotedStringSpansLinear(text: string): {
+  readonly spans: Array<readonly [number, number]>;
+  readonly isDiff: boolean;
+} {
+  const startedAsUnifiedDiff = startsAsUnifiedDiff(text);
+  if (!startedAsUnifiedDiff && !isCandidateHeaderlessDiff(text)) {
+    return scanPlainSourceSpans(text);
+  }
+  const spans: Array<readonly [number, number]> = [];
+  const plusState = createLexStreamState();
+  const minusState = createLexStreamState();
+  let pos = 0;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    if (startedAsUnifiedDiff && isUnifiedDiffHeaderLine(text, pos, lineEnd, nextLineStart)) {
       resetLexStreamState(plusState);
       resetLexStreamState(minusState);
-    } else if (pos < lineEnd && text[pos] === "+") {
+      pos = nextLineStart;
+      continue;
+    }
+    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+    plusState.sawStrayBlockCommentClose = false;
+    minusState.sawStrayBlockCommentClose = false;
+    if (pos < lineEnd && text[pos] === "+") {
       scanLexLineSegment(text, pos + 1, lineEnd, plusState, spans);
     } else if (pos < lineEnd && text[pos] === "-") {
       scanLexLineSegment(text, pos + 1, lineEnd, minusState, spans);
@@ -2961,9 +3038,16 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
       scanLexLineSegment(text, pos, lineEnd, minusState, minusSpans);
       appendMergedLineSpans(spans, plusSpans, minusSpans);
     }
+    if (
+      !startedAsUnifiedDiff &&
+      wasDivergentBlockComment &&
+      (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose)
+    ) {
+      return scanPlainSourceSpans(text);
+    }
     pos = nextLineStart;
   }
-  return spans;
+  return { spans, isDiff: true };
 }
 
 interface DecodedJsonStringWithOffsets {
@@ -3121,11 +3205,11 @@ function redactPlainTextReversibly(
   });
 }
 
-function createMonotonicPrevNonWsTracker(source: string) {
+function createMonotonicPrevNonWsTracker(source: string, isDiff = true) {
   let scanIdx = 0;
   let curLineStart = 0;
   let curLinePrefix: "+" | "-" | null =
-    source.length > 0 && (source[0] === "+" || source[0] === "-") ? source[0] : null;
+    isDiff && source.length > 0 && (source[0] === "+" || source[0] === "-") ? source[0] : null;
   let curLineLastNonWs: string | null = null;
   let lastAnyNonWs: string | null = null;
   let lastPlusNonWs: string | null = null;
@@ -3136,7 +3220,7 @@ function createMonotonicPrevNonWsTracker(source: string) {
       const ch = source[scanIdx]!;
       const isLineBreak = ch === "\n" || (ch === "\r" && source[scanIdx + 1] !== "\n");
       if (isLineBreak) {
-        if (source.startsWith("@@ ", curLineStart)) {
+        if (isDiff && source.startsWith("@@ ", curLineStart)) {
           lastAnyNonWs = null;
           lastPlusNonWs = null;
           lastMinusNonWs = null;
@@ -3153,12 +3237,16 @@ function createMonotonicPrevNonWsTracker(source: string) {
         }
         curLineStart = scanIdx + 1;
         curLinePrefix =
+          isDiff &&
           curLineStart < source.length &&
           (source[curLineStart] === "+" || source[curLineStart] === "-")
             ? (source[curLineStart] as "+" | "-")
             : null;
         curLineLastNonWs = null;
-      } else if (!(scanIdx === curLineStart && (ch === "+" || ch === "-")) && !/\s/.test(ch)) {
+      } else if (
+        !(isDiff && scanIdx === curLineStart && (ch === "+" || ch === "-")) &&
+        !/\s/.test(ch)
+      ) {
         curLineLastNonWs = ch;
       }
       scanIdx += 1;
@@ -3518,9 +3606,9 @@ export function workspacePolicy(binding: RemoteBinding) {
     if (!isNumericRunnerId || leafMode === "strict" || insideJsonString) {
       return text.replace(runnerRegex, replacer);
     }
-    const quotedSpans = collectQuotedStringSpansLinear(text);
+    const { spans: quotedSpans, isDiff } = collectQuotedStringSpansLinear(text);
     let spanIdx = 0;
-    const prevNonWsAt = createMonotonicPrevNonWsTracker(text);
+    const prevNonWsAt = createMonotonicPrevNonWsTracker(text, isDiff);
     return text.replace(runnerRegex, (match, offset: number, source: string) => {
       const endOffset = offset + match.length;
       while (spanIdx < quotedSpans.length && quotedSpans[spanIdx]![1] <= offset) {

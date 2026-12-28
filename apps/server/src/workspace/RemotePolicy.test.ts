@@ -3693,6 +3693,8 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `class\nFoo {} /'/.test(s); const ids = [1, ${numericId}];`,
     `function f<T>() {} /'/.test(s); const ids = [1, ${numericId}];`,
     `const gf = function <T>() {} / [1, ${numericId}][0] / 2`,
+    `diff --git a/dir with space/f.ts b/dir with space/f.ts\n@@ -1,2 +1,2 @@\n   /*\n-  old\n+  new\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `diff --git "a/dir with \\"quote\\"/f.ts" "b/dir with \\"quote\\"/f.ts"\nindex 1234567..89abcde 100644\n--- "a/dir with \\"quote\\"/f.ts"\n+++ "b/dir with \\"quote\\"/f.ts"\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
@@ -3728,12 +3730,44 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
       `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/\nconst ids = [1, ${numericId}];`,
       `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ⟦redacted⟧]\n*/\nconst ids = [1, ${numericId}];`,
     ],
+    [
+      `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/ b;\nconst ids = [1, ${numericId}];`,
+      `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ⟦redacted⟧]\n*/ b;\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ${numericId}]\n  */ b;\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ⟦redacted⟧]\n  */ b;\n  const ids = [1, ${numericId}];`,
+    ],
   ];
   for (const [sample, expected] of blockCommentRedactionCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
     }
   }
+  const revPlainExprComment = `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/ b;\nconst ids = [1, ${numericId}];`;
+  const revPlainMasked = numericPolicy.redact(revPlainExprComment, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(revPlainMasked).toMatch(/\[1, __WS_[0-9a-f]{36}__\]/);
+  expect(revPlainMasked).toContain(`const ids = [1, ${numericId}];`);
+  expect(
+    numericPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "expr.ts",
+          edits: [{ old_text: revPlainMasked, new_text: revPlainMasked }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "expr.ts",
+        edits: [{ old_text: revPlainExprComment, new_text: revPlainExprComment }],
+      },
+    ],
+  });
   const divisionCases = [
     `const x = (a + b) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
     `const x = obj.if(a) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
