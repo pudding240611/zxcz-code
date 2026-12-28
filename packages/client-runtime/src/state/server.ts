@@ -1647,6 +1647,11 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:trace-diagnostics",
       tag: WS_METHODS.serverGetTraceDiagnostics,
     }),
+    quotaRoutingStatus: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:quota-routing-status",
+      tag: WS_METHODS.serverGetQuotaRoutingStatus,
+      staleTimeMs: 10_000,
+    }),
     npmRelease: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:npm-release",
       tag: WS_METHODS.serverGetNpmRelease,

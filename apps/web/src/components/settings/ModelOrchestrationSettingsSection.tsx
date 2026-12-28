@@ -1,20 +1,27 @@
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
+  AuthDiagnosticsReadScope,
+  type EnvironmentId,
   type ModelOrchestrationRoleBinding,
   type ModelOrchestrationSettingsPatch,
   type ModelOrchestrationTaskRole,
   type ModelSelection,
+  type QuotaRoutingAccountState,
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
+import { AsyncResult } from "effect/reactivity";
 import { msg, useGT, useMessages } from "gt-react";
-import { XIcon } from "lucide-react";
+import { RefreshCwIcon, XIcon } from "lucide-react";
 
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import {
   providerInstanceEntriesFor,
   resolveProjectDefaultProviderModelSelection,
 } from "../../providerInstances";
 import { useEnvironmentProviders, useEnvironments } from "../../state/environments";
-import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
 import { Button } from "../ui/button";
@@ -77,6 +84,141 @@ const ORCHESTRATION_ROLES: ReadonlyArray<RoleDescriptor> = [
     description: msg("Fallback model for delegated tasks whose role has no dedicated binding."),
   },
 ];
+
+function formatCooldownDuration(remainingMs: number): string {
+  if (remainingMs <= 0) return "0s";
+  const totalSeconds = Math.ceil(remainingMs / 1_000);
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+function QuotaRoutingObservabilityCard({
+  environmentId,
+}: {
+  readonly environmentId: EnvironmentId;
+}) {
+  const canReadDiagnostics = useEnvironmentScope(environmentId, AuthDiagnosticsReadScope);
+  if (!canReadDiagnostics) return null;
+  return <QuotaRoutingObservabilityCardBody environmentId={environmentId} />;
+}
+
+function QuotaRoutingObservabilityCardBody({
+  environmentId,
+}: {
+  readonly environmentId: EnvironmentId;
+}) {
+  const gt = useGT();
+  const nowMs = Date.parse(useNowMinute());
+  const queryAtom = serverEnvironment.quotaRoutingStatus({ environmentId, input: {} });
+  const result = useAtomValue(queryAtom);
+  const refresh = useAtomRefresh(queryAtom);
+
+  const snapshot = AsyncResult.getOrElse(result, () => null);
+  const failed = result._tag === "Failure";
+  const stateLabel = (state: QuotaRoutingAccountState) => {
+    switch (state) {
+      case "ready":
+        return gt("Ready");
+      case "cooling_down":
+        return gt("Cooling down");
+      case "unavailable":
+        return gt("Unavailable");
+      case "disabled":
+        return gt("Disabled");
+    }
+  };
+  const stateTone = (state: QuotaRoutingAccountState) => {
+    switch (state) {
+      case "ready":
+        return "text-success";
+      case "cooling_down":
+        return "text-warning";
+      case "unavailable":
+      case "disabled":
+        return "text-muted-foreground";
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-lg border border-border/70 bg-muted/20 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-sm font-medium">{gt("Account routing status")}</div>
+          <div className="text-xs text-muted-foreground">
+            {failed
+              ? gt("Unavailable")
+              : snapshot
+                ? gt(
+                    "{count, plural, one {{count} recent assignment in the last 5 minutes.} other {{count} recent assignments in the last 5 minutes.}}",
+                    { count: snapshot.totalRecentAssignments },
+                  )
+                : gt("Sanitized cooldown and recent load distribution across provider accounts.")}
+          </div>
+        </div>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={result.waiting}
+          onClick={() => refresh()}
+        >
+          <RefreshCwIcon className="size-3" />
+          {gt("Refresh")}
+        </Button>
+      </div>
+      {snapshot && snapshot.accounts.length > 0 ? (
+        <div className="mt-2.5 divide-y divide-border/50">
+          {snapshot.accounts.map((account) => {
+            const liveCooldowns = account.activeCooldowns.map((cd) => ({
+              scope: cd.scope,
+              remainingMs: Math.max(
+                0,
+                Math.min(
+                  cd.remainingMs,
+                  Number.isFinite(nowMs) ? Date.parse(cd.until) - nowMs : cd.remainingMs,
+                ),
+              ),
+            }));
+            return (
+              <div
+                key={account.slotId}
+                className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs first:pt-0 last:pb-0"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-medium text-foreground">
+                    {account.accountLabel}
+                  </span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
+                    {account.driverKind}
+                  </span>
+                  <span className={stateTone(account.state)}>{stateLabel(account.state)}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                  {liveCooldowns.length > 0 ? (
+                    <span className="font-mono text-warning">
+                      {liveCooldowns
+                        .map((cd) => `${cd.scope}: ${formatCooldownDuration(cd.remainingMs)}`)
+                        .join(" · ")}
+                    </span>
+                  ) : null}
+                  <span className="tabular-nums">
+                    {account.recentAssignments > 0
+                      ? `${account.recentAssignments} (${account.recentAssignmentSharePct}%)`
+                      : "0"}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function ModelOrchestrationSettingsSection() {
   const setting = useSearchableSetting();
@@ -868,6 +1010,9 @@ export function ModelOrchestrationSettingsSection() {
             )
           }
         />
+      ) : null}
+      {singleEnvironmentScope && representative ? (
+        <QuotaRoutingObservabilityCard environmentId={representative.environmentId} />
       ) : null}
     </SettingsSection>
   );
