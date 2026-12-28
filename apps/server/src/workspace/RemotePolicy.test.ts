@@ -10,7 +10,14 @@ import {
   RemoteRoutes,
   type RemoteBinding,
 } from "./RemoteBinding.ts";
-import { connectWorkspace, parseZxczV1InitCapabilities, workspacePolicy } from "./RemotePolicy.ts";
+import {
+  buildZxczMcpHeaders,
+  connectWorkspace,
+  createMcpHttpClient,
+  parseZxczV1InitCapabilities,
+  workspacePolicy,
+  ZXCZ_MCP_HEADERS,
+} from "./RemotePolicy.ts";
 import { runCachedRemoteGitRead } from "./RemoteGitCache.ts";
 import { parseWorkspaceJson } from "./RemoteRevision.ts";
 
@@ -184,6 +191,8 @@ it("uses direct CLI headers, restricts discovery and prevents concurrent writers
   const proxy = await connectWorkspace(binding, "test", async (url, init) => {
     expect(url).toBe(binding.mcpEndpoint);
     expect(init?.headers).toMatchObject({
+      "X-Zxcz-MCP-Surface": "zxcz-v1",
+      "X-Zxcz-MCP-Profile": "direct",
       "X-WebCodex-MCP-Surface": "zxcz-v1",
       "X-WebCodex-MCP-Profile": "direct",
       Authorization: "Bearer test",
@@ -2192,7 +2201,8 @@ it("parses bounded zxcz-v1.1 capabilities, ignores invalid optional fields, and 
     };
     const headers = new Headers(init?.headers);
     if (req.method === "initialize") {
-      initHeaders.push(headers.get("x-webcodex-mcp-project"));
+      expect(headers.get("x-zxcz-mcp-project")).toBe(headers.get("x-webcodex-mcp-project"));
+      initHeaders.push(headers.get("x-zxcz-mcp-project"));
       return Response.json({
         jsonrpc: "2.0",
         id: req.id,
@@ -2467,4 +2477,354 @@ it("parses zxcz-v1 sub_repo_file_tools capability strictly and fails closed when
   ]).toEqual([]);
   const oversized = Array.from({ length: 129 }, (_, idx) => `tool_${idx}`);
   expect([...(wrap({ sub_repo_file_tools: oversized })?.subRepoFileTools ?? [])]).toEqual([]);
+});
+
+it("builds dual zxcz/webcodex headers and pure zxcz-only headers cleanly", () => {
+  expect(
+    buildZxczMcpHeaders({
+      mode: "dual",
+      includeProject: true,
+      remoteProject: "agent:seattle:repo-a",
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+    [ZXCZ_MCP_HEADERS.project]: "agent:seattle:repo-a",
+    [ZXCZ_MCP_HEADERS.legacySurface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.legacyProfile]: "direct",
+    [ZXCZ_MCP_HEADERS.legacyProject]: "agent:seattle:repo-a",
+  });
+
+  expect(
+    buildZxczMcpHeaders({
+      mode: "dual",
+      includeProject: false,
+      remoteProject: "agent:seattle:repo-a",
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+    [ZXCZ_MCP_HEADERS.legacySurface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.legacyProfile]: "direct",
+  });
+
+  expect(
+    buildZxczMcpHeaders({
+      mode: "zxcz-only",
+      includeProject: true,
+      remoteProject: "agent:seattle:repo-a",
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+    [ZXCZ_MCP_HEADERS.project]: "agent:seattle:repo-a",
+  });
+
+  expect(
+    buildZxczMcpHeaders({
+      mode: "zxcz-only",
+      includeProject: true,
+      remoteProject: "",
+    }),
+  ).toEqual({
+    [ZXCZ_MCP_HEADERS.surface]: "zxcz-v1",
+    [ZXCZ_MCP_HEADERS.profile]: "direct",
+  });
+});
+
+it("parses zxcz-v1 mcp header protocol capability and defaults safely on legacy or unknown values", () => {
+  const wrap = (extra: Record<string, unknown>) =>
+    parseZxczV1InitCapabilities({
+      capabilities: {
+        experimental: {
+          zxcz: {
+            surface: "zxcz-v1",
+            current_admission_seq: 1,
+            ...extra,
+          },
+        },
+      },
+    });
+
+  expect(wrap({})?.headerProtocol).toBeUndefined();
+  expect(wrap({ mcp_header_protocol: "zxcz-only" })?.headerProtocol).toBe("zxcz-only");
+  expect(wrap({ mcp_header_protocol: "dual" })?.headerProtocol).toBe("dual");
+  expect(wrap({ header_protocol: "zxcz-only" })?.headerProtocol).toBe("zxcz-only");
+  expect(wrap({ zxcz_headers_only: true })?.headerProtocol).toBe("zxcz-only");
+  expect(wrap({ zxcz_headers_only: false })?.headerProtocol).toBeUndefined();
+  expect(wrap({ mcp_header_protocol: "unknown-mode" })?.headerProtocol).toBeUndefined();
+});
+
+it("stays compatible with both legacy v0.6.3 runners (WebCodex headers only) and new zxcz runners (Zxcz headers only)", async () => {
+  const runAgainstRunner = async (mode: "legacy-v063" | "new-zxcz-only-reader") => {
+    const seenHeaders: Array<{ readonly method: string; readonly headers: Headers }> = [];
+    const proxy = await connectWorkspace(binding, "test-token", async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      const req = JSON.parse(String(init?.body)) as { id?: number; method: string };
+      seenHeaders.push({ method: req.method, headers });
+
+      const surface =
+        mode === "legacy-v063"
+          ? headers.get("x-webcodex-mcp-surface")
+          : headers.get("x-zxcz-mcp-surface");
+      const profile =
+        mode === "legacy-v063"
+          ? headers.get("x-webcodex-mcp-profile")
+          : headers.get("x-zxcz-mcp-profile");
+      if (surface !== "zxcz-v1" || profile !== "direct") {
+        return new Response("surface mismatch", { status: 400 });
+      }
+      if (req.method === "initialize") {
+        const projectHeader =
+          mode === "legacy-v063"
+            ? headers.get("x-webcodex-mcp-project")
+            : headers.get("x-zxcz-mcp-project");
+        expect(projectHeader).toBe(binding.remoteProject);
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                tools: {},
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 4,
+                  },
+                },
+              },
+            },
+          },
+          { headers: { "mcp-session-id": `sess-${mode}` } },
+        );
+      }
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            tools: ["get_git_status", "list_jobs", "fence_execution_requests"].map((name) => ({
+              name,
+              inputSchema: {
+                type: "object",
+                properties: { project: { type: "string" } },
+                required: ["project"],
+              },
+            })),
+          },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    });
+
+    try {
+      const res = await proxy.handle({
+        method: "tools/call",
+        params: { name: "get_git_status", arguments: {} },
+      });
+      expect(res).toEqual({ content: [{ type: "text", text: "ok" }] });
+      // Both legacy and transitional runners receive dual headers across initialize and calls.
+      for (const entry of seenHeaders) {
+        expect(entry.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+        expect(entry.headers.get("x-zxcz-mcp-profile")).toBe("direct");
+        expect(entry.headers.get("x-webcodex-mcp-surface")).toBe("zxcz-v1");
+        expect(entry.headers.get("x-webcodex-mcp-profile")).toBe("direct");
+      }
+    } finally {
+      proxy.close();
+    }
+  };
+
+  await runAgainstRunner("legacy-v063");
+  await runAgainstRunner("new-zxcz-only-reader");
+});
+
+it("switches to pure X-Zxcz-MCP-* headers after zxcz-only handshake (JSON and SSE) and resets to dual on re-initialize", async () => {
+  const seen: Array<{ readonly method: string; readonly headers: Headers }> = [];
+  let initCount = 0;
+  const client = createMcpHttpClient({
+    mcpEndpoint: binding.mcpEndpoint,
+    token: "tok",
+    remoteProject: binding.remoteProject,
+    transport: async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      const req = JSON.parse(String(init?.body)) as { id?: number; method: string };
+      seen.push({ method: req.method, headers });
+      if (req.method === "initialize") {
+        initCount += 1;
+        const payload = {
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: {
+              tools: {},
+              experimental: {
+                zxcz: {
+                  surface: "zxcz-v1",
+                  current_admission_seq: initCount,
+                  mcp_header_protocol: initCount === 1 ? "zxcz-only" : "dual",
+                },
+              },
+            },
+          },
+        };
+        if (initCount === 1) {
+          // Verify SSE initialize path also negotiates header protocol.
+          return new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, {
+            status: 200,
+            headers: {
+              "content-type": "text/event-stream",
+              "mcp-session-id": "sess-1",
+            },
+          });
+        }
+        return Response.json(payload, { headers: { "mcp-session-id": "sess-2" } });
+      }
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      return Response.json({ jsonrpc: "2.0", id: req.id, result: { ok: true } });
+    },
+  });
+
+  const signal = new AbortController().signal;
+  await client("initialize", {}, false, signal);
+  await client("notifications/initialized", {}, true, signal);
+  await client("tools/call", { name: "get_git_status", arguments: {} }, false, signal);
+
+  // First initialize sent dual headers (including both project headers).
+  expect(seen[0]?.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+  expect(seen[0]?.headers.get("x-webcodex-mcp-surface")).toBe("zxcz-v1");
+  expect(seen[0]?.headers.get("x-zxcz-mcp-project")).toBe(binding.remoteProject);
+  expect(seen[0]?.headers.get("x-webcodex-mcp-project")).toBe(binding.remoteProject);
+
+  // Post-handshake calls switched to pure X-Zxcz-MCP-* headers.
+  for (const post of seen.slice(1, 3)) {
+    expect(post.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+    expect(post.headers.get("x-zxcz-mcp-profile")).toBe("direct");
+    expect(post.headers.get("x-webcodex-mcp-surface")).toBeNull();
+    expect(post.headers.get("x-webcodex-mcp-profile")).toBeNull();
+    expect(post.headers.get("x-zxcz-mcp-project")).toBeNull();
+    expect(post.headers.get("x-webcodex-mcp-project")).toBeNull();
+  }
+
+  // Re-initialize safely resets to dual headers so runner rollback/downgrade never breaks handshake.
+  await client("initialize", {}, false, signal);
+  await client("tools/call", { name: "get_git_status", arguments: {} }, false, signal);
+  expect(seen[3]?.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+  expect(seen[3]?.headers.get("x-webcodex-mcp-surface")).toBe("zxcz-v1");
+  // Second initialize negotiated "dual", so subsequent calls keep dual headers.
+  expect(seen[4]?.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+  expect(seen[4]?.headers.get("x-webcodex-mcp-surface")).toBe("zxcz-v1");
+});
+
+it("atomically commits session and header protocol only for the latest initialize when handshakes interleave", async () => {
+  let releaseFirstInit!: () => void;
+  const firstInitGate = new Promise<void>((resolve) => {
+    releaseFirstInit = resolve;
+  });
+  let initCalls = 0;
+  const postInitSeen: Array<{
+    readonly session: string | null;
+    readonly zxczSurface: string | null;
+    readonly legacySurface: string | null;
+  }> = [];
+
+  const client = createMcpHttpClient({
+    mcpEndpoint: binding.mcpEndpoint,
+    token: "tok",
+    remoteProject: binding.remoteProject,
+    transport: async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      const req = JSON.parse(String(init?.body)) as { id?: number; method: string };
+      if (req.method === "initialize") {
+        const call = ++initCalls;
+        if (call === 1) {
+          // Handshake A returns zxcz-only on a slow SSE stream that finishes AFTER Handshake B.
+          const payload = {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                tools: {},
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 1,
+                    mcp_header_protocol: "zxcz-only",
+                  },
+                },
+              },
+            },
+          };
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await firstInitGate;
+              controller.enqueue(
+                new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(payload)}\n\n`),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "mcp-session-id": "sess-stale-a" },
+          });
+        }
+        // Handshake B finishes first with dual headers and sess-fresh-b.
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                tools: {},
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 2,
+                    mcp_header_protocol: "dual",
+                  },
+                },
+              },
+            },
+          },
+          { headers: { "mcp-session-id": "sess-fresh-b" } },
+        );
+      }
+      postInitSeen.push({
+        session: headers.get("mcp-session-id"),
+        zxczSurface: headers.get("x-zxcz-mcp-surface"),
+        legacySurface: headers.get("x-webcodex-mcp-surface"),
+      });
+      return Response.json({ jsonrpc: "2.0", id: req.id, result: { ok: true } });
+    },
+  });
+
+  const signal = new AbortController().signal;
+  const firstInit = client("initialize", {}, false, signal);
+  await client("initialize", {}, false, signal);
+  releaseFirstInit();
+  await firstInit;
+
+  await client("tools/call", { name: "get_git_status", arguments: {} }, false, signal);
+  expect(postInitSeen).toEqual([
+    {
+      session: "sess-fresh-b",
+      zxczSurface: "zxcz-v1",
+      legacySurface: "zxcz-v1",
+    },
+  ]);
 });

@@ -144,6 +144,8 @@ function makeMcpFetch(
       params?: { name?: string; arguments?: Record<string, unknown> };
     };
     expect(init?.headers).toMatchObject({
+      "X-Zxcz-MCP-Surface": "zxcz-v1",
+      "X-Zxcz-MCP-Profile": "direct",
       "X-WebCodex-MCP-Surface": "zxcz-v1",
       "X-WebCodex-MCP-Profile": "direct",
     });
@@ -2216,9 +2218,10 @@ effectIt.effect(
             readonly params?: { readonly name?: string };
           };
           const headers = new Headers(init?.headers);
+          expect(headers.get("x-zxcz-mcp-project")).toBe(headers.get("x-webcodex-mcp-project"));
           fastMethods.push({
             method: req.method,
-            projectHeader: headers.get("x-webcodex-mcp-project"),
+            projectHeader: headers.get("x-zxcz-mcp-project"),
           });
           if (req.method === "notifications/initialized") {
             return new Response(null, { status: 202 });
@@ -4027,6 +4030,83 @@ effectIt.effect(
           sub_repo: "sub-a",
           items: [{ path: "src/app.ts" }],
         });
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "switches RemoteGitAdapter post-handshake requests to pure X-Zxcz-MCP-* headers when runner declares zxcz-only",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        const seen: Array<{ readonly method: string; readonly headers: Headers }> = [];
+        const transport: typeof fetch = async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          const req = JSON.parse(String(init?.body)) as {
+            readonly id?: number;
+            readonly method: string;
+          };
+          seen.push({ method: req.method, headers });
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: {
+                        surface: "zxcz-v1",
+                        current_admission_seq: 3,
+                        mcp_header_protocol: "zxcz-only",
+                        supported_tools: ["read_workspace_changes", "review_changes"],
+                        git_snapshot: false,
+                        multi_repo: false,
+                      },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "zxcz-only-git-sess" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                ok: true,
+                output: {
+                  branch: "main",
+                  clean: true,
+                  changed_files: [],
+                  untracked_files: [],
+                },
+              },
+            },
+          });
+        };
+
+        const caps = yield* readRemoteCapabilitiesIfRemote(fixture.placeholder, { transport });
+        expect(caps?.capabilities.headerProtocol).toBe("zxcz-only");
+        expect(seen.map((entry) => entry.method)).toEqual([
+          "initialize",
+          "notifications/initialized",
+        ]);
+        expect(seen[0]?.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+        expect(seen[0]?.headers.get("x-webcodex-mcp-surface")).toBe("zxcz-v1");
+        expect(seen[0]?.headers.get("x-zxcz-mcp-project")).toBe(binding.remoteProject);
+        expect(seen[0]?.headers.get("x-webcodex-mcp-project")).toBe(binding.remoteProject);
+        expect(seen[1]?.headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+        expect(seen[1]?.headers.get("x-zxcz-mcp-profile")).toBe("direct");
+        expect(seen[1]?.headers.get("x-webcodex-mcp-surface")).toBeNull();
+        expect(seen[1]?.headers.get("x-webcodex-mcp-profile")).toBeNull();
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

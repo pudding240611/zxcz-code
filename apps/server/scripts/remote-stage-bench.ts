@@ -19,6 +19,11 @@ import {
   readRemoteDiffPreviewIfRemote,
   readRemoteLocalStatusIfRemote,
 } from "../src/workspace/RemoteGitAdapter.ts";
+import {
+  buildZxczMcpHeaders,
+  parseZxczV1InitCapabilities,
+  type ZxczMcpHeaderProtocol,
+} from "../src/workspace/RemotePolicy.ts";
 
 const DEFAULT_ENDPOINT = "http://127.0.0.1:18481/mcp";
 const PROTECTED_PROD_PORTS = new Set([18480, 3773]);
@@ -287,6 +292,7 @@ async function createSession(
   const transportFn = options.transport ?? fetch;
   let reqId = 0;
   let sessionId: string | undefined;
+  let headerProtocol: ZxczMcpHeaderProtocol = "dual";
 
   const post = async (
     method: string,
@@ -296,19 +302,18 @@ async function createSession(
   ): Promise<McpWireResponse> => {
     const id = ++reqId;
     const t0 = performance.now();
-    const projectHeader =
-      method === "initialize" && options.remoteProject
-        ? { "X-WebCodex-MCP-Project": options.remoteProject }
-        : {};
+    const mcpHeaders = buildZxczMcpHeaders({
+      mode: method === "initialize" ? "dual" : headerProtocol,
+      includeProject: method === "initialize",
+      remoteProject: options.remoteProject,
+    });
     const res = await transportFn(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
-        "X-WebCodex-MCP-Surface": "zxcz-v1",
-        "X-WebCodex-MCP-Profile": "direct",
-        ...projectHeader,
+        ...mcpHeaders,
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
         ...options.overrideHeaders,
         ...customHeaders,
@@ -321,9 +326,7 @@ async function createSession(
     if (!res.ok) {
       return { status: res.status, ms, bytes, error: true };
     }
-    if (method === "initialize") {
-      sessionId = res.headers.get("mcp-session-id") ?? undefined;
-    }
+    const nextSessionId = res.headers.get("mcp-session-id") ?? undefined;
     if (notify) {
       return { status: res.status, ms, bytes, error: false };
     }
@@ -345,6 +348,12 @@ async function createSession(
       }
     } else {
       payload = asRecord(JSON.parse(text));
+    }
+    if (method === "initialize" && !payload?.error) {
+      sessionId = nextSessionId;
+      const result = asRecord(payload?.result);
+      headerProtocol =
+        (result ? parseZxczV1InitCapabilities(result)?.headerProtocol : undefined) ?? "dual";
     }
     return { status: res.status, ms, bytes, error: Boolean(payload?.error), payload };
   };

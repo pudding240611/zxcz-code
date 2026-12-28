@@ -493,10 +493,56 @@ export interface ConnectWorkspaceOptions {
   readonly diag?: RemoteDiagSink | undefined;
 }
 
+export const ZXCZ_MCP_HEADERS = {
+  surface: "X-Zxcz-MCP-Surface",
+  profile: "X-Zxcz-MCP-Profile",
+  project: "X-Zxcz-MCP-Project",
+  legacySurface: "X-WebCodex-MCP-Surface",
+  legacyProfile: "X-WebCodex-MCP-Profile",
+  legacyProject: "X-WebCodex-MCP-Project",
+  surfaceValue: "zxcz-v1",
+  profileValue: "direct",
+} as const;
+
+export type ZxczMcpHeaderProtocol = "dual" | "zxcz-only";
+
+/**
+ * Builds zxcz-v1 runner MCP headers.
+ * Always sends primary `X-Zxcz-MCP-*` headers; includes transitional `X-WebCodex-MCP-*` headers
+ * in `"dual"` mode so legacy v0.6.3 runners never degrade off `zxcz-v1`.
+ */
+export function buildZxczMcpHeaders(input: {
+  readonly mode: ZxczMcpHeaderProtocol;
+  readonly includeProject?: boolean | undefined;
+  readonly remoteProject?: string | undefined;
+}): Record<string, string> {
+  const project =
+    input.includeProject === true &&
+    typeof input.remoteProject === "string" &&
+    input.remoteProject.length > 0
+      ? input.remoteProject
+      : undefined;
+  const primary: Record<string, string> = {
+    [ZXCZ_MCP_HEADERS.surface]: ZXCZ_MCP_HEADERS.surfaceValue,
+    [ZXCZ_MCP_HEADERS.profile]: ZXCZ_MCP_HEADERS.profileValue,
+    ...(project !== undefined ? { [ZXCZ_MCP_HEADERS.project]: project } : {}),
+  };
+  if (input.mode === "zxcz-only") {
+    return primary;
+  }
+  return {
+    ...primary,
+    [ZXCZ_MCP_HEADERS.legacySurface]: ZXCZ_MCP_HEADERS.surfaceValue,
+    [ZXCZ_MCP_HEADERS.legacyProfile]: ZXCZ_MCP_HEADERS.profileValue,
+    ...(project !== undefined ? { [ZXCZ_MCP_HEADERS.legacyProject]: project } : {}),
+  };
+}
+
 export interface ZxczV1InitCapabilities {
   readonly surface: "zxcz-v1";
   readonly currentAdmissionSeq: number;
   readonly protocolVersion?: string | undefined;
+  readonly headerProtocol?: ZxczMcpHeaderProtocol | undefined;
   readonly metadataSource?: "runner" | "server" | undefined;
   readonly os?: string | undefined;
   readonly arch?: string | undefined;
@@ -648,6 +694,19 @@ function parseSubRepoGitToolsCapability(value: unknown): ReadonlySet<string> | u
   return parsed;
 }
 
+function parseHeaderProtocolCapability(
+  zxcz: Readonly<Record<string, unknown>>,
+): ZxczMcpHeaderProtocol | undefined {
+  const raw = zxcz.mcp_header_protocol ?? zxcz.header_protocol;
+  if (raw === "zxcz-only" || raw === "dual") {
+    return raw;
+  }
+  if (zxcz.zxcz_headers_only === true) {
+    return "zxcz-only";
+  }
+  return undefined;
+}
+
 export function parseZxczV1InitCapabilities(
   initRes: Readonly<Record<string, unknown>>,
 ): ZxczV1InitCapabilities | undefined {
@@ -664,6 +723,7 @@ export function parseZxczV1InitCapabilities(
     return undefined;
   }
   const protocolVersion = parseBoundedCapabilityLabel(zxcz.protocol_version);
+  const headerProtocol = parseHeaderProtocolCapability(zxcz);
   const metadataSource =
     zxcz.metadata_source === "runner" || zxcz.metadata_source === "server"
       ? zxcz.metadata_source
@@ -684,6 +744,7 @@ export function parseZxczV1InitCapabilities(
     surface: "zxcz-v1",
     currentAdmissionSeq: zxcz.current_admission_seq,
     ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(headerProtocol !== undefined ? { headerProtocol } : {}),
     ...(metadataSource !== undefined ? { metadataSource } : {}),
     ...(os !== undefined ? { os } : {}),
     ...(arch !== undefined ? { arch } : {}),
@@ -755,6 +816,8 @@ export function createMcpHttpClient(clientInput: {
   const transportFn = clientInput.transport ?? fetch;
   const maxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let session: string | undefined;
+  let headerProtocol: ZxczMcpHeaderProtocol = "dual";
+  let initGeneration = 0;
   let id = 0;
   return async (
     method: string,
@@ -787,6 +850,9 @@ export function createMcpHttpClient(clientInput: {
       return denyDefinitive();
     }
     const requestSession = method === "initialize" ? undefined : session;
+    const requestInitGeneration = method === "initialize" ? ++initGeneration : undefined;
+    const requestHeaderProtocol: ZxczMcpHeaderProtocol =
+      method === "initialize" ? "dual" : headerProtocol;
     body = JSON.stringify({
       jsonrpc: "2.0",
       ...(notify ? {} : { id: requestId }),
@@ -796,12 +862,11 @@ export function createMcpHttpClient(clientInput: {
     if (onWireMetrics) {
       requestBytes = Buffer.byteLength(body, "utf8");
     }
-    const projectHeader =
-      method === "initialize" &&
-      typeof clientInput.remoteProject === "string" &&
-      clientInput.remoteProject.length > 0
-        ? { "X-WebCodex-MCP-Project": clientInput.remoteProject }
-        : {};
+    const mcpHeaders = buildZxczMcpHeaders({
+      mode: requestHeaderProtocol,
+      includeProject: method === "initialize",
+      remoteProject: clientInput.remoteProject,
+    });
     let response: Response;
     try {
       response = await transportFn(clientInput.mcpEndpoint, {
@@ -812,9 +877,7 @@ export function createMcpHttpClient(clientInput: {
           "Content-Type": "application/json",
           Accept: "application/json, text/event-stream",
           Authorization: "Bearer " + clientInput.token,
-          "X-WebCodex-MCP-Surface": "zxcz-v1",
-          "X-WebCodex-MCP-Profile": "direct",
-          ...projectHeader,
+          ...mcpHeaders,
           ...(requestSession ? { "Mcp-Session-Id": requestSession } : {}),
         },
         body,
@@ -858,10 +921,13 @@ export function createMcpHttpClient(clientInput: {
           ? denyTransient()
           : deny();
     }
-    if (method === "initialize") {
-      const nextSession = response.headers.get("mcp-session-id")?.trim();
-      session = nextSession && nextSession.length > 0 ? nextSession : undefined;
-    }
+    const pendingNextSession =
+      method === "initialize"
+        ? (() => {
+            const next = response.headers.get("mcp-session-id")?.trim();
+            return next && next.length > 0 ? next : undefined;
+          })()
+        : undefined;
     if (notify) {
       await response.body?.cancel().catch(() => {});
       responseBytes = 0;
@@ -894,6 +960,22 @@ export function createMcpHttpClient(clientInput: {
         throw err;
       }
     };
+    const finalizeMatchedResponse = (matched: Record<string, unknown>) => {
+      // Atomically commit session and header protocol only for the latest successful initialize.
+      if (
+        method === "initialize" &&
+        requestInitGeneration === initGeneration &&
+        !isMcpResultErrorEnvelope(matched)
+      ) {
+        const initCapabilities = parseZxczV1InitCapabilities(matched);
+        if (initCapabilities) {
+          session = pendingNextSession;
+          headerProtocol = initCapabilities.headerProtocol ?? "dual";
+        }
+      }
+      emitMetrics(true);
+      return matched;
+    };
     try {
       if (!sse) {
         let text = "";
@@ -915,8 +997,7 @@ export function createMcpHttpClient(clientInput: {
           emitMetrics(false, "protocol_error");
           return deny();
         }
-        emitMetrics(true);
-        return matched;
+        return finalizeMatchedResponse(matched);
       }
       let buffer = "";
       let pendingCarriageReturn = false;
@@ -948,8 +1029,7 @@ export function createMcpHttpClient(clientInput: {
           if (payload !== undefined) {
             const matched = matchWithMetrics(payload);
             if (matched !== undefined) {
-              emitMetrics(true);
-              return matched;
+              return finalizeMatchedResponse(matched);
             }
           }
           separator = buffer.indexOf("\n\n");
@@ -960,8 +1040,7 @@ export function createMcpHttpClient(clientInput: {
             if (payload !== undefined) {
               const matched = matchWithMetrics(payload);
               if (matched !== undefined) {
-                emitMetrics(true);
-                return matched;
+                return finalizeMatchedResponse(matched);
               }
             }
           }

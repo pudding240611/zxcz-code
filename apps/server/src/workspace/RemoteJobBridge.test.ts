@@ -1058,6 +1058,152 @@ it("rebuilds expired MCP control sessions on 404 with bounded budget and zxcz-v1
   proxy.close();
 });
 
+it("resets to dual headers on 404 session rebuild after a zxcz-only session expires against a legacy runner", async () => {
+  let sessionSeq = 0;
+  let failNextStopWith404 = true;
+  const seenRebuildHeaders: Array<{
+    readonly method: string;
+    readonly session: string | null;
+    readonly zxczSurface: string | null;
+    readonly legacySurface: string | null;
+    readonly zxczProject: string | null;
+    readonly legacyProject: string | null;
+  }> = [];
+
+  const proxy = await connectWorkspace(
+    binding,
+    "tok",
+    async (_url, init) => {
+      const req = parseReq(init);
+      const headers = new Headers(init?.headers);
+      const sentSession = headers.get("mcp-session-id");
+      if (req.method === "initialize") {
+        const nextSeq = ++sessionSeq;
+        if (nextSeq > 1) {
+          // Simulated rollback/legacy v0.6.3 runner: ONLY accepts X-WebCodex-MCP-* headers.
+          if (
+            headers.get("x-webcodex-mcp-surface") !== "zxcz-v1" ||
+            headers.get("x-webcodex-mcp-profile") !== "direct"
+          ) {
+            return new Response("legacy surface required", { status: 400 });
+          }
+          seenRebuildHeaders.push({
+            method: req.method,
+            session: sentSession,
+            zxczSurface: headers.get("x-zxcz-mcp-surface"),
+            legacySurface: headers.get("x-webcodex-mcp-surface"),
+            zxczProject: headers.get("x-zxcz-mcp-project"),
+            legacyProject: headers.get("x-webcodex-mcp-project"),
+          });
+        }
+        const capabilities =
+          nextSeq === 1
+            ? {
+                ...initResult(11).capabilities,
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 11,
+                    mcp_header_protocol: "zxcz-only",
+                  },
+                },
+              }
+            : initResult(12).capabilities;
+        return Response.json(
+          { jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26", capabilities } },
+          { headers: { "mcp-session-id": `sess-${nextSeq}` } },
+        );
+      }
+      if (sessionSeq > 1 && sentSession === "sess-2") {
+        if (
+          headers.get("x-webcodex-mcp-surface") !== "zxcz-v1" ||
+          headers.get("x-webcodex-mcp-profile") !== "direct"
+        ) {
+          return new Response("legacy surface required", { status: 400 });
+        }
+        seenRebuildHeaders.push({
+          method: req.params?.name ?? req.method,
+          session: sentSession,
+          zxczSurface: headers.get("x-zxcz-mcp-surface"),
+          legacySurface: headers.get("x-webcodex-mcp-surface"),
+          zxczProject: headers.get("x-zxcz-mcp-project"),
+          legacyProject: headers.get("x-webcodex-mcp-project"),
+        });
+      }
+      if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (req.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: ALL_TOOLS } });
+      }
+      if (req.params?.name === "run_shell") {
+        // Session 1 negotiated zxcz-only, so pre-404 calls omit legacy headers.
+        expect(headers.get("x-zxcz-mcp-surface")).toBe("zxcz-v1");
+        expect(headers.get("x-webcodex-mcp-surface")).toBeNull();
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: scResult({
+            promoted_to_job: true,
+            job_id: "wc_job_hdr_rebuild",
+            lifecycle: "running",
+            terminal: false,
+            server_recovery_state: "none",
+            current_admission_seq: 12,
+          }),
+        });
+      }
+      if (req.params?.name === "stop_job") {
+        if (failNextStopWith404 && sentSession === "sess-1") {
+          failNextStopWith404 = false;
+          return new Response("expired", { status: 404 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: stopResultPayload("wc_job_hdr_rebuild", "stopped"),
+        });
+      }
+      if (req.params?.name === "observe_jobs") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: obsResult([{ job_id: "wc_job_hdr_rebuild", lifecycle: "stopped" }]),
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id: req.id, result: scResult({ files: [] }) });
+    },
+    { stopTimeoutMs: 2_000 },
+  );
+
+  await proxy.handle({
+    method: "tools/call",
+    params: { name: "run_shell", arguments: { command: "sleep 10" } },
+  });
+  const res = await proxy.stopJobs();
+  expect(res).toEqual({
+    attempted: true,
+    confirmed: true,
+    stoppedJobIds: ["wc_job_hdr_rebuild"],
+  });
+  expect(seenRebuildHeaders[0]).toEqual({
+    method: "initialize",
+    session: null,
+    zxczSurface: "zxcz-v1",
+    legacySurface: "zxcz-v1",
+    zxczProject: binding.remoteProject,
+    legacyProject: binding.remoteProject,
+  });
+  expect(
+    seenRebuildHeaders.some(
+      (entry) =>
+        entry.method === "stop_job" &&
+        entry.session === "sess-2" &&
+        entry.zxczSurface === "zxcz-v1" &&
+        entry.legacySurface === "zxcz-v1",
+    ),
+  ).toBe(true);
+  proxy.close();
+});
+
 it("treats synchronous terminal run_shell/run_process responses as clean and allows immediate Write-Lease Handoff", async () => {
   const proxy = await connectWorkspace(binding, "tok", async (_url, init) => {
     const req = parseReq(init);
