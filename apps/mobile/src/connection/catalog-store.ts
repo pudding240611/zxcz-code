@@ -15,6 +15,7 @@ import { m } from "../i18n/messages";
 import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 
 export const CONNECTION_CATALOG_KEY = "zxcz.connection-catalog.v1";
+export const LEGACY_CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1";
 
 const CATALOG_ERROR_MESSAGES = {
   decode: msg("Could not decode the local connection catalog: {cause}"),
@@ -67,22 +68,51 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
   const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
 
+  const loadLegacyCatalog = Effect.fn("mobile.connectionStorage.loadLegacyCatalog")(function* () {
+    const legacyRaw = yield* getItem(LEGACY_CONNECTION_CATALOG_KEY);
+    if (legacyRaw === null || legacyRaw.trim() === "") {
+      return EMPTY_CONNECTION_CATALOG_DOCUMENT;
+    }
+    const decoded = yield* decodeCatalog(legacyRaw).pipe(
+      Effect.asSome,
+      Effect.catch((error) =>
+        Effect.logWarning("Discarding corrupt legacy mobile connection catalog", error).pipe(
+          Effect.andThen(deleteItem(LEGACY_CONNECTION_CATALOG_KEY)),
+          Effect.as(Option.none<ConnectionCatalogDocumentType>()),
+        ),
+      ),
+    );
+    if (Option.isNone(decoded)) {
+      return EMPTY_CONNECTION_CATALOG_DOCUMENT;
+    }
+    const encoded = yield* encodeCatalog(decoded.value);
+    yield* setItem(CONNECTION_CATALOG_KEY, encoded);
+    yield* deleteItem(LEGACY_CONNECTION_CATALOG_KEY).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not remove migrated legacy mobile connection catalog", error),
+      ),
+    );
+    return decoded.value;
+  });
+
   const loadUnlocked = Effect.fn("mobile.connectionStorage.loadCatalog")(function* () {
     const cached = yield* Ref.get(state);
     if (Option.isSome(cached)) {
       return cached.value;
     }
     const raw = yield* getItem(CONNECTION_CATALOG_KEY);
-    let catalog: ConnectionCatalogDocumentType = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+    let catalog: ConnectionCatalogDocumentType;
     if (raw !== null && raw.trim() !== "") {
       catalog = yield* decodeCatalog(raw).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
             Effect.andThen(deleteItem(CONNECTION_CATALOG_KEY)),
-            Effect.as(EMPTY_CONNECTION_CATALOG_DOCUMENT),
+            Effect.andThen(loadLegacyCatalog()),
           ),
         ),
       );
+    } else {
+      catalog = yield* loadLegacyCatalog();
     }
     yield* Ref.set(state, Option.some(catalog));
     return catalog;

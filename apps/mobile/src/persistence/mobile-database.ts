@@ -7,7 +7,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { SQLiteDatabase } from "expo-sqlite";
 
-const DATABASE_NAME = "t3code-client.db";
+export const DATABASE_NAME = "zxcz-client.db";
+export const LEGACY_DATABASE_NAME = "t3code-client.db";
 const DATABASE_SCHEMA_VERSION = 1;
 
 export const ClientCacheKind = Schema.Literals([
@@ -119,13 +120,76 @@ export class MobileDatabase extends Context.Service<
   }
 >()("@t3tools/mobile/persistence/mobile-database/MobileDatabase") {}
 
+async function legacyDatabaseExists(SQLite: typeof import("expo-sqlite")): Promise<boolean> {
+  try {
+    const directory = SQLite.defaultDatabaseDirectory;
+    if (!directory) return false;
+    const { File } = await import("expo-file-system");
+    return new File(directory, LEGACY_DATABASE_NAME).exists;
+  } catch {
+    return false;
+  }
+}
+
+async function migrateLegacyDatabase(
+  SQLite: typeof import("expo-sqlite"),
+  database: SQLiteDatabase,
+): Promise<void> {
+  if (!(await legacyDatabaseExists(SQLite))) return;
+  let legacyDb: SQLiteDatabase | null = null;
+  let migratedPreferences: StoredPreferencesJson | null = null;
+  try {
+    legacyDb = await SQLite.openDatabaseAsync(LEGACY_DATABASE_NAME);
+    const hasPreferencesTable = await legacyDb.getFirstAsync<{ readonly name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'client_preferences'",
+    );
+    if (hasPreferencesTable) {
+      migratedPreferences = await legacyDb.getFirstAsync<StoredPreferencesJson>(
+        `SELECT payload, updated_at AS updatedAt
+         FROM client_preferences
+         WHERE singleton = 1`,
+      );
+    }
+  } catch {
+    return;
+  } finally {
+    await legacyDb?.closeAsync().catch(() => {});
+  }
+
+  if (migratedPreferences !== null) {
+    const existing = await database.getFirstAsync<StoredPreferencesJson>(
+      `SELECT payload, updated_at AS updatedAt
+       FROM client_preferences
+       WHERE singleton = 1`,
+    );
+    if (!existing || migratedPreferences.updatedAt > existing.updatedAt) {
+      await database.withExclusiveTransactionAsync(async (transaction) => {
+        await transaction.runAsync(
+          `INSERT INTO client_preferences (singleton, payload, updated_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT (singleton) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = excluded.updated_at`,
+          migratedPreferences.payload,
+          migratedPreferences.updatedAt,
+        );
+      });
+    }
+  }
+
+  if (typeof SQLite.deleteDatabaseAsync === "function") {
+    await SQLite.deleteDatabaseAsync(LEGACY_DATABASE_NAME).catch(() => {});
+  }
+}
+
 const makeAvailable = Effect.gen(function* () {
+  const SQLite = yield* Effect.tryPromise({
+    try: () => import("expo-sqlite"),
+    catch: databaseError("open"),
+  });
   const database = yield* Effect.acquireRelease(
     Effect.tryPromise({
-      try: async () => {
-        const SQLite = await import("expo-sqlite");
-        return SQLite.openDatabaseAsync(DATABASE_NAME);
-      },
+      try: () => SQLite.openDatabaseAsync(DATABASE_NAME),
       catch: databaseError("open"),
     }),
     (openDatabase) =>
@@ -166,6 +230,7 @@ const makeAvailable = Effect.gen(function* () {
       if ((schema?.user_version ?? 0) < DATABASE_SCHEMA_VERSION) {
         await database.execAsync(`PRAGMA user_version = ${DATABASE_SCHEMA_VERSION};`);
       }
+      await migrateLegacyDatabase(SQLite, database);
     },
     catch: databaseError("migrate"),
   });

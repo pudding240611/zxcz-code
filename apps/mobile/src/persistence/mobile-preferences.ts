@@ -30,7 +30,9 @@ import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
 
 const PREFERENCES_KEY = "zxcz.preferences";
+const LEGACY_PREFERENCES_KEY = "t3code.preferences";
 const PREFERENCES_FALLBACK_KEY = "zxcz.preferences.fallback";
+const LEGACY_PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
 const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 export const PullRequestListControls = Schema.Struct({
@@ -535,6 +537,13 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
     return [next, next] as const;
   });
 
+  const removeKeyBestEffort = (key: string, warning: string) =>
+    secureStorage
+      .removeItem(key)
+      .pipe(
+        Effect.catch((error) => Effect.logWarning(warning).pipe(Effect.annotateLogs({ error }))),
+      );
+
   const saveJson = Effect.fn("MobilePreferencesStore.saveJson")(function* (
     payload: string,
     updatedAt?: number,
@@ -548,17 +557,20 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       );
       const fallback = yield* encode(PREFERENCES_FALLBACK_KEY, { payload, updatedAt: timestamp });
       yield* secureStorage.setItem(PREFERENCES_FALLBACK_KEY, fallback);
+      yield* removeKeyBestEffort(
+        LEGACY_PREFERENCES_FALLBACK_KEY,
+        "Could not remove the legacy mobile preferences fallback.",
+      );
       return;
     }
-    yield* secureStorage
-      .removeItem(PREFERENCES_FALLBACK_KEY)
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Could not remove the mobile preferences fallback.").pipe(
-            Effect.annotateLogs({ error }),
-          ),
-        ),
-      );
+    yield* removeKeyBestEffort(
+      PREFERENCES_FALLBACK_KEY,
+      "Could not remove the mobile preferences fallback.",
+    );
+    yield* removeKeyBestEffort(
+      LEGACY_PREFERENCES_FALLBACK_KEY,
+      "Could not remove the legacy mobile preferences fallback.",
+    );
   });
 
   const loadUnlocked = Effect.gen(function* () {
@@ -573,19 +585,31 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       );
     }
 
-    const fallbackResult = yield* Effect.result(secureStorage.getItem(PREFERENCES_FALLBACK_KEY));
-    let fallbackJson: string | null = null;
-    if (fallbackResult._tag === "Success") {
-      fallbackJson = fallbackResult.success;
-    } else if (Option.isNone(storedJson)) {
-      return yield* fallbackResult.failure;
-    } else {
+    const readFallbackKey = Effect.fn("MobilePreferencesStore.readFallbackKey")(function* (
+      key: string,
+    ) {
+      const result = yield* Effect.result(secureStorage.getItem(key));
+      if (result._tag === "Success") return result.success;
+      if (Option.isNone(storedJson)) return yield* result.failure;
       yield* Effect.logWarning("Could not inspect the mobile preferences fallback.").pipe(
-        Effect.annotateLogs({ error: fallbackResult.failure }),
+        Effect.annotateLogs({ key, error: result.failure }),
       );
-    }
+      return null;
+    });
 
-    const fallback = parseFallback(fallbackJson);
+    const primaryFallbackJson = yield* readFallbackKey(PREFERENCES_FALLBACK_KEY);
+    const primaryFallback = parseFallback(primaryFallbackJson);
+    const legacyFallbackJson =
+      primaryFallback === null ? yield* readFallbackKey(LEGACY_PREFERENCES_FALLBACK_KEY) : null;
+    const legacyFallback = primaryFallback === null ? parseFallback(legacyFallbackJson) : null;
+    const fallback = primaryFallback ?? legacyFallback;
+    const fallbackSourceKey =
+      primaryFallback !== null
+        ? PREFERENCES_FALLBACK_KEY
+        : legacyFallback !== null
+          ? LEGACY_PREFERENCES_FALLBACK_KEY
+          : null;
+
     const storedPreferences = Option.isSome(storedJson)
       ? parsePayload(storedJson.value.payload)
       : null;
@@ -598,38 +622,57 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
     if (fallbackIsNewer) {
       parsed = fallback.preferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, fallback.updatedAt));
-      if (databaseAvailable) yield* saveJson(fallback.payload, fallback.updatedAt);
+      if (databaseAvailable) {
+        yield* saveJson(fallback.payload, fallback.updatedAt);
+      } else if (fallbackSourceKey === LEGACY_PREFERENCES_FALLBACK_KEY && legacyFallbackJson) {
+        yield* secureStorage.setItem(PREFERENCES_FALLBACK_KEY, legacyFallbackJson);
+        yield* removeKeyBestEffort(
+          LEGACY_PREFERENCES_FALLBACK_KEY,
+          "Could not remove migrated legacy mobile preferences fallback.",
+        );
+      }
     } else if (storedPreferences !== null && Option.isSome(storedJson)) {
       parsed = storedPreferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, storedJson.value.updatedAt));
-      if (fallbackJson !== null) {
-        yield* secureStorage
-          .removeItem(PREFERENCES_FALLBACK_KEY)
-          .pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not remove a stale mobile preferences fallback.").pipe(
-                Effect.annotateLogs({ error }),
-              ),
-            ),
-          );
+      if (primaryFallbackJson !== null) {
+        yield* removeKeyBestEffort(
+          PREFERENCES_FALLBACK_KEY,
+          "Could not remove a stale mobile preferences fallback.",
+        );
+      }
+      if (legacyFallbackJson !== null) {
+        yield* removeKeyBestEffort(
+          LEGACY_PREFERENCES_FALLBACK_KEY,
+          "Could not remove a stale legacy mobile preferences fallback.",
+        );
       }
     }
 
     if (parsed === null) {
-      const legacyJson = yield* secureStorage.getItem(PREFERENCES_KEY);
-      const legacyPreferences = parsePayload(legacyJson);
-      parsed = legacyPreferences;
-      if (legacyJson !== null && legacyPreferences !== null && databaseAvailable) {
-        yield* saveJson(legacyJson);
-        yield* secureStorage
-          .removeItem(PREFERENCES_KEY)
-          .pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not remove migrated mobile preferences.").pipe(
-                Effect.annotateLogs({ error }),
-              ),
-            ),
+      const currentRaw = yield* secureStorage.getItem(PREFERENCES_KEY);
+      const currentPreferences = parsePayload(currentRaw);
+      const legacyRaw =
+        currentPreferences === null ? yield* secureStorage.getItem(LEGACY_PREFERENCES_KEY) : null;
+      const legacyPreferences = currentPreferences === null ? parsePayload(legacyRaw) : null;
+      const sourceRaw = currentPreferences !== null ? currentRaw : legacyRaw;
+      const sourceKey =
+        currentPreferences !== null
+          ? PREFERENCES_KEY
+          : legacyPreferences !== null
+            ? LEGACY_PREFERENCES_KEY
+            : null;
+      parsed = currentPreferences ?? legacyPreferences;
+      if (sourceRaw !== null && parsed !== null && sourceKey !== null) {
+        if (databaseAvailable) {
+          yield* saveJson(sourceRaw);
+          yield* removeKeyBestEffort(sourceKey, "Could not remove migrated mobile preferences.");
+        } else if (sourceKey === LEGACY_PREFERENCES_KEY) {
+          yield* secureStorage.setItem(PREFERENCES_KEY, sourceRaw);
+          yield* removeKeyBestEffort(
+            LEGACY_PREFERENCES_KEY,
+            "Could not remove migrated legacy mobile preferences.",
           );
+        }
       }
     }
 
