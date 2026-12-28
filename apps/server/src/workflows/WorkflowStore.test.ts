@@ -653,6 +653,8 @@ it.effect.each([999, 1000])("buffered mail with a 1s TTL claimed after %i ms", (
       const selected = yield* store.mailNext([address]);
       assert.equal(selected?.signalId, "first");
       yield* TestClock.adjust(elapsed);
+      // A signal passed over by this wait may have expired since the last lookup.
+      assert.equal((yield* store.mailNext([address], new Set(["first"])))?.signalId, "second");
       const live = elapsed < 1000;
       assert.deepStrictEqual(
         {
@@ -961,6 +963,7 @@ it.effect("reads that run on every change or sweep do not read every run", () =>
         listOfWorkflow: store.runsWhere({ workflow: "intake" }),
         listOfWorkflowStatus: store.runsWhere({ workflow: "intake", status: "completed" }),
         listOfKeys: store.runsWhere({ workflow: "intake", keyPrefix: "hook:" }),
+        listOfQuestionKind: store.runsWhere({ kind: "review" }),
         counts: store.counts,
         unfinished: store.unfinished,
         untold: store.untold,

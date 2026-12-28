@@ -2631,10 +2631,20 @@ const make = Effect.gen(function* () {
       WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
         SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
         UNION
-        SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
+        SELECT COALESCE(
+          CASE WHEN json_valid(t.payload_json)
+            AND json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+            THEN json_extract(t.payload_json, '$.forkedFrom.threadId') END,
+          -- A damaged or stripped fork row no longer names its source, but the transfer that made the fork does.
+          (
+            SELECT transfer.source_thread_id
+            FROM orchestration_v2_projection_context_transfers AS transfer
+            WHERE transfer.type = 'fork' AND transfer.target_thread_id = t.thread_id
+            LIMIT 1
+          )
+        )
         FROM orchestration_v2_projection_threads t
         JOIN retained_checkpoint_threads retained ON retained.thread_id = t.thread_id
-        WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
       )
       SELECT t.thread_id AS "threadId", t.deleted_at AS "deletedAt",
         json_extract(t.payload_json, '$.lineage.parentThreadId') AS "parentThreadId",
@@ -2644,9 +2654,25 @@ const make = Effect.gen(function* () {
       FROM orchestration_v2_projection_threads t
         INDEXED BY orchestration_v2_projection_threads_deleted_idx
       LEFT JOIN projection_projects p ON p.project_id = t.project_id
-      LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
+      LEFT JOIN orchestration_v2_projection_checkpoint_scopes s
+        ON s.thread_id = t.thread_id AND json_valid(s.payload_json)
       WHERE t.deleted_at IS NOT NULL
+        -- One unreadable row must not fail the sweep for every other deleted thread.
+        AND json_valid(t.payload_json)
         AND NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = t.thread_id)
+        -- If any retained thread or ancestor has unreadable JSON and no fork transfer record,
+        -- its ancestry is unknown; skip deleting refs this sweep rather than pruning a live fork's ancestor.
+        AND NOT EXISTS (
+          SELECT 1
+          FROM retained_checkpoint_threads retained
+          JOIN orchestration_v2_projection_threads rt ON rt.thread_id = retained.thread_id
+          WHERE NOT json_valid(rt.payload_json)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_context_transfers AS transfer
+              WHERE transfer.type = 'fork' AND transfer.target_thread_id = rt.thread_id
+            )
+        )
         AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox e
           WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')

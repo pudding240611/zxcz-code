@@ -920,6 +920,7 @@ it.effect("a worktree launch that omits startFromOrigin follows the new-worktree
 it.effect("a launch that omits its workspace follows the new-threads-in-a-worktree default", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
+    const branch = "topic\u00a0";
     for (const source of ["setting", "t3.json"] as const) {
       const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-env-mode-" });
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
@@ -931,7 +932,7 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
       });
       const git = yield* GitVcsDriver.GitVcsDriver.pipe(Effect.provide(dependencies));
       for (const args of [
-        ["init", "-b", "main"],
+        ["init", "-b", branch],
         ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
       ]) {
         yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
@@ -959,9 +960,9 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
       }
 
       expect(
-        launched.map((launch) => launch.workspaceStrategy.type),
+        launched.map((launch) => launch.workspaceStrategy),
         source,
-      ).toEqual(["worktree", "root"]);
+      ).toMatchObject([{ type: "worktree", baseRef: branch }, { type: "root" }]);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -1027,6 +1028,45 @@ it.effect("a defaulted worktree launch stays shared only when Git says HEAD has 
         ).toEqual([expected]);
       }
     }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a defaulted worktree launch forces English Git diagnostics outside a repository", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const folder = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-launch-locale-" });
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const seenEnvs: Array<Readonly<Record<string, string | undefined>> | undefined> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+      workspaceRoot: folder,
+      defaultThreadEnvMode: "worktree",
+    });
+    const intercepted = Layer.mergeAll(
+      dependencies,
+      Layer.succeed(GitVcsDriver.GitVcsDriver, {
+        execute: (input: { readonly env?: Readonly<Record<string, string | undefined>> }) => {
+          seenEnvs.push(input.env);
+          return Effect.succeed({
+            exitCode: 128,
+            stdout: "",
+            stderr: "fatal: not a git repository (or any of the parent directories): .git\n",
+          });
+        },
+      } as unknown as GitVcsDriver.GitVcsDriver["Service"]),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(intercepted)),
+      ),
+    );
+    yield* toolkit
+      .handle("thread_launch", { title: "Fix", projectId })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(intercepted));
+
+    expect(seenEnvs[0]).toMatchObject({ LANGUAGE: "C" });
+    expect(launched.map((launch) => launch.workspaceStrategy.type)).toEqual(["root"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
