@@ -346,6 +346,8 @@ pub struct ThreadShell {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_stop_status: Option<RemoteStopStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_regeneration: Option<Value>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(flatten)]
@@ -726,6 +728,48 @@ pub enum DispatchMode {
     },
 }
 
+/// Mirrors `deriveThreadTitleSeed` from `@t3tools/client-runtime/operations/threadTitle.ts`:
+/// collapses whitespace, truncates to 50 chars with `"..."`, and falls back to attachment labels.
+pub fn derive_thread_title_seed(text: &str, attachments: &[Value]) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !collapsed.is_empty() {
+        return Some(truncate_title_seed(&collapsed, 50));
+    }
+
+    let image_count = attachments
+        .iter()
+        .filter(|a| a.get("type").and_then(Value::as_str) == Some("image"))
+        .count();
+    if image_count == 1 {
+        return Some("Attached image".to_string());
+    }
+    if image_count > 1 {
+        return Some("Attached images".to_string());
+    }
+
+    if let Some(name) = attachments
+        .first()
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+    {
+        let normalized = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() {
+            return Some(truncate_title_seed(&format!("File: {normalized}"), 50));
+        }
+    }
+
+    None
+}
+
+fn truncate_title_seed(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}...", prefix.trim_end())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchMessageCommand {
@@ -739,6 +783,8 @@ pub struct DispatchMessageCommand {
     pub dispatch_mode: DispatchMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fresh_context: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_seed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -771,15 +817,18 @@ impl DispatchMessageCommand {
         attachments: Vec<Value>,
         dispatch_mode: DispatchMode,
     ) -> Self {
+        let text = text.into();
+        let title_seed = derive_thread_title_seed(&text, &attachments);
         Self {
             command_type: "message.dispatch",
             command_id: format!("cmd:{}", uuid::Uuid::new_v4()),
             thread_id: thread_id.into(),
             message_id: message_id.into(),
-            text: text.into(),
+            text,
             attachments,
             dispatch_mode,
             fresh_context: None,
+            title_seed,
             created_by: Some("user"),
             creation_source: Some("web"),
         }
@@ -1116,6 +1165,15 @@ pub fn thread_rename_command(thread_id: &str, title: &str) -> Value {
     })
 }
 
+pub fn thread_regenerate_title_command(thread_id: &str) -> Value {
+    serde_json::json!({
+        "type": "thread.metadata.update",
+        "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
+        "threadId": thread_id,
+        "regenerateTitle": true,
+    })
+}
+
 pub fn thread_delete_command(thread_id: &str) -> Value {
     serde_json::json!({
         "type": "thread.delete",
@@ -1153,12 +1211,20 @@ pub fn launch_thread_payload(
     interaction_mode: &str,
     initial_message: Option<&str>,
 ) -> Value {
+    let generate_title = title == "New thread";
+    let effective_title = if generate_title {
+        initial_message
+            .and_then(|msg| derive_thread_title_seed(msg, &[]))
+            .unwrap_or_else(|| title.to_string())
+    } else {
+        title.to_string()
+    };
     let mut obj = serde_json::json!({
         "commandId": format!("cmd:{}", uuid::Uuid::new_v4()),
         "creationSource": "web",
         "projectId": project_id,
-        "title": title,
-        "generateTitle": title == "New thread",
+        "title": effective_title,
+        "generateTitle": generate_title,
         "modelSelection": {
             "provider": driver,
             "instanceId": provider_instance_id,
@@ -1817,5 +1883,72 @@ mod tests {
         .unwrap();
         assert_eq!(minimal.incomplete, None);
         assert!(minimal.sources.is_empty());
+    }
+
+    #[test]
+    fn title_seed_and_regeneration_commands_match_web_behavior() {
+        assert_eq!(
+            derive_thread_title_seed("  fix   multi-pane\nlayout  ", &[]),
+            Some("fix multi-pane layout".to_string())
+        );
+        let long = "a".repeat(60);
+        assert_eq!(
+            derive_thread_title_seed(&long, &[]),
+            Some(format!("{}...", "a".repeat(50)))
+        );
+        let one_img = vec![serde_json::json!({"type": "image", "name": "a.png"})];
+        assert_eq!(
+            derive_thread_title_seed("   ", &one_img),
+            Some("Attached image".to_string())
+        );
+        let two_imgs = vec![
+            serde_json::json!({"type": "image", "name": "a.png"}),
+            serde_json::json!({"type": "image", "name": "b.png"}),
+        ];
+        assert_eq!(
+            derive_thread_title_seed("", &two_imgs),
+            Some("Attached images".to_string())
+        );
+        let file = vec![serde_json::json!({"type": "file", "name": "report.pdf"})];
+        assert_eq!(
+            derive_thread_title_seed("", &file),
+            Some("File: report.pdf".to_string())
+        );
+        assert_eq!(derive_thread_title_seed("   ", &[]), None);
+
+        let cmd = DispatchMessageCommand::new("thread-1", "Refactor multi-pane monitor");
+        let val = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(val["titleSeed"], "Refactor multi-pane monitor");
+
+        let launched = launch_thread_payload(
+            "proj-1",
+            "New thread",
+            "inst-1",
+            "claudeAgent",
+            "claude-opus",
+            "approval-required",
+            "default",
+            Some("Inspect why multi-pane shows empty"),
+        );
+        assert_eq!(launched["title"], "Inspect why multi-pane shows empty");
+        assert_eq!(launched["generateTitle"], true);
+
+        let custom = launch_thread_payload(
+            "proj-1",
+            "PR #42: Fix login",
+            "inst-1",
+            "claudeAgent",
+            "claude-opus",
+            "approval-required",
+            "default",
+            Some("Please review"),
+        );
+        assert_eq!(custom["title"], "PR #42: Fix login");
+        assert_eq!(custom["generateTitle"], false);
+
+        let regen = thread_regenerate_title_command("thread-9");
+        assert_eq!(regen["type"], "thread.metadata.update");
+        assert_eq!(regen["threadId"], "thread-9");
+        assert_eq!(regen["regenerateTitle"], true);
     }
 }

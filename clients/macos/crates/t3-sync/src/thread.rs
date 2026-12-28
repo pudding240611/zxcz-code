@@ -138,6 +138,10 @@ pub struct ThreadMetadata {
     pub queued_runs: Vec<QueuedRunSummary>,
     #[serde(default)]
     pub remote_stop_status: Option<RemoteStopStatus>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub relationship_to_parent: Option<String>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -217,6 +221,10 @@ pub struct ThreadDetailViewModel {
     pub queued_runs: Vec<QueuedRunSummary>,
     #[serde(default)]
     pub remote_stop_status: Option<RemoteStopStatus>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub relationship_to_parent: Option<String>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -242,6 +250,8 @@ impl ThreadDetailViewModel {
             subagents: self.subagents.clone(),
             queued_runs: self.queued_runs.clone(),
             remote_stop_status: self.remote_stop_status.clone(),
+            parent_thread_id: self.parent_thread_id.clone(),
+            relationship_to_parent: self.relationship_to_parent.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -272,6 +282,8 @@ impl ThreadDetailViewModel {
             self.subagents = meta.subagents.clone();
             self.queued_runs = meta.queued_runs.clone();
             self.remote_stop_status = meta.remote_stop_status.clone();
+            self.parent_thread_id = meta.parent_thread_id.clone();
+            self.relationship_to_parent = meta.relationship_to_parent.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
         }
@@ -1209,6 +1221,8 @@ impl ThreadStore {
                 subagents: Vec::new(),
                 queued_runs: Vec::new(),
                 remote_stop_status: None,
+                parent_thread_id: None,
+                relationship_to_parent: None,
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
             };
@@ -1411,6 +1425,27 @@ impl ThreadStore {
             .get("remoteStopStatus")
             .filter(|v| !v.is_null())
             .and_then(|v| serde_json::from_value::<RemoteStopStatus>(v.clone()).ok());
+        let parent_thread_id = proj
+            .thread
+            .get("lineage")
+            .and_then(|l| str_field(l, "parentThreadId"))
+            .or_else(|| {
+                proj.thread
+                    .get("delegatedFrom")
+                    .and_then(|d| str_field(d, "threadId"))
+            })
+            .map(ToString::to_string);
+        let relationship_to_parent = proj
+            .thread
+            .get("lineage")
+            .and_then(|l| str_field(l, "relationshipToParent"))
+            .map(ToString::to_string)
+            .or_else(|| {
+                proj.thread
+                    .get("delegatedFrom")
+                    .filter(|v| !v.is_null())
+                    .map(|_| "subagent".to_string())
+            });
 
         ThreadMetadata {
             title,
@@ -1431,6 +1466,8 @@ impl ThreadStore {
             subagents,
             queued_runs,
             remote_stop_status,
+            parent_thread_id,
+            relationship_to_parent,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -1472,6 +1509,8 @@ impl ThreadStore {
             subagents: meta.subagents,
             queued_runs: meta.queued_runs,
             remote_stop_status: meta.remote_stop_status,
+            parent_thread_id: meta.parent_thread_id,
+            relationship_to_parent: meta.relationship_to_parent,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }

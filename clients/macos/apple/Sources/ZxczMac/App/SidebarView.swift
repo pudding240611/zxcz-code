@@ -684,6 +684,16 @@ struct SidebarView: View {
             Button("Rename…") {
                 renameTarget = .thread(id: thread.id, title: thread.title)
             }
+            Button(thread.isRegeneratingTitle ? "Summarizing Title…" : "Regenerate Title") {
+                Task {
+                    do {
+                        try await store.regenerateThreadTitle(thread.id)
+                    } catch {
+                        store.errorBanner = error.localizedDescription
+                    }
+                }
+            }
+            .disabled(thread.isRegeneratingTitle || thread.visibleItemCount == 0)
             Button(thread.pinned ? "Unpin" : "Pin") {
                 guard store.connectionGeneration == generation else { return }
                 store.setThreadPinned(thread.id, pinned: !thread.pinned)
@@ -957,6 +967,13 @@ private struct ThreadSidebarRowView: View {
                         .font(.system(size: 12.5, weight: (isSelected || thread.isUnread || thread.isLiveRun) ? .medium : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(thread.isUnread || thread.isLiveRun ? 0.94 : 0.76))
                         .lineLimit(1)
+
+                    if thread.isRegeneratingTitle {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9))
+                            .foregroundStyle(accent.opacity(0.85))
+                            .help("Summarizing title…")
+                    }
 
                     Spacer(minLength: 4)
 

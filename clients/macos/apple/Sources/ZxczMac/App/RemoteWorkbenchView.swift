@@ -60,10 +60,11 @@ struct RemoteWorkbenchView: View {
                 if store.secondaryThreadId == nil {
                     pane(.primary)
                 } else if geometry.size.width >= 840 {
-                    HStack(spacing: 0) {
+                    HSplitView {
                         pane(.primary)
-                        Divider()
+                            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                         pane(.secondary)
+                            .frame(minWidth: 340, idealWidth: max(380, geometry.size.width * 0.44), maxWidth: .infinity, maxHeight: .infinity)
                     }
                 } else {
                     VStack(spacing: 0) {
@@ -137,6 +138,7 @@ struct RemoteWorkbenchView: View {
 private struct WorkspaceSessionPane: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
@@ -384,6 +386,35 @@ private struct WorkspaceSessionPane: View {
             }
 
             HStack(spacing: 8) {
+                let parentId = thread?.parentThreadId ?? threadId.flatMap { store.threadsById[$0]?.parentThreadId }
+                let parentRel = thread?.relationshipToParent ?? threadId.flatMap { store.threadsById[$0]?.relationshipToParent }
+
+                if isPrimary, let parentId, !parentId.isEmpty {
+                    let parentTitle = store.threadsById[parentId]?.title
+                    Button {
+                        store.returnToParentThread(
+                            parentThreadId: parentId,
+                            currentChildId: threadId,
+                            keepChildOnRight: true
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(parentTitle.map { "Main: \($0)" } ?? "Back to Main")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: 150, alignment: .leading)
+                        }
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(theme.accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Return to parent thread on the left and keep this subagent open on the right")
+                }
+
                 Circle()
                     .trim(from: 0, to: thread?.activeRunId != nil ? 0.72 : 1.0)
                     .stroke(
@@ -393,12 +424,23 @@ private struct WorkspaceSessionPane: View {
                     .frame(width: 11, height: 11)
 
                 if let title = thread?.title, !title.isEmpty {
-                    Text(verbatim: title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.95))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .accessibilityAddTraits(.isHeader)
+                    let isSummarizing = threadId.flatMap { store.threadsById[$0]?.isRegeneratingTitle } == true
+                    HStack(spacing: 5) {
+                        Text(verbatim: title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.95))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .accessibilityAddTraits(.isHeader)
+                        if isSummarizing {
+                            Label("Summarizing…", systemImage: "sparkles")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(theme.accent.opacity(0.12), in: Capsule())
+                        }
+                    }
                 } else {
                     Text("Conversation")
                         .font(.system(size: 13.5, weight: .semibold))
@@ -407,12 +449,37 @@ private struct WorkspaceSessionPane: View {
                 }
 
                 if !isPrimary {
-                    Text(lane.label)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(theme.bgSubtle, in: Capsule())
+                    if let parentId, !parentId.isEmpty {
+                        let badgeLabel = (parentRel == "fork") ? "Fork" : "Subagent"
+                        Text(badgeLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.folderBlue)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(theme.folderBlue.opacity(0.13), in: Capsule())
+
+                        if store.selectedThreadId != parentId {
+                            Button {
+                                store.returnToParentThread(parentThreadId: parentId)
+                            } label: {
+                                Label("Main", systemImage: "arrow.left")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(theme.bgSubtle, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Focus parent thread in the left pane")
+                        }
+                    } else {
+                        Text(lane.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(theme.bgSubtle, in: Capsule())
+                    }
                 }
 
                 TelemetryHudPillView(
@@ -472,6 +539,26 @@ private struct WorkspaceSessionPane: View {
                         )
                     } label: {
                         Label("Share…", systemImage: "square.and.arrow.up")
+                    }
+
+                    if let tid = threadId {
+                        let row = store.threadsById[tid]
+                        Divider()
+                        Button {
+                            Task {
+                                do {
+                                    try await store.regenerateThreadTitle(tid)
+                                } catch {
+                                    store.errorBanner = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Label(
+                                row?.isRegeneratingTitle == true ? "Summarizing Title…" : "Regenerate Title",
+                                systemImage: "sparkles"
+                            )
+                        }
+                        .disabled(row?.isRegeneratingTitle == true || (row?.visibleItemCount ?? 0) == 0)
                     }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
@@ -547,6 +634,28 @@ private struct WorkspaceSessionPane: View {
             if !isPrimary {
                 let generation = store.connectionGeneration
                 let expectedThreadId = threadId
+                if let expectedThreadId, let title = thread?.title {
+                    Button {
+                        openWindow(
+                            id: "thread-window",
+                            value: ThreadWindowRef(
+                                threadId: expectedThreadId,
+                                title: title,
+                                environmentId: store.activeProfile?.environmentId
+                            )
+                        )
+                    } label: {
+                        Image(systemName: "macwindow.badge.plus")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Pop Out into Separate Window")
+                }
+
                 Button {
                     guard store.connectionGeneration == generation,
                           store.secondaryThreadId == expectedThreadId else { return }
@@ -560,7 +669,7 @@ private struct WorkspaceSessionPane: View {
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
-                .help("Close Second Session")
+                .help("Close Right Pane")
             }
         }
         .padding(.horizontal, 18)
@@ -826,7 +935,7 @@ private struct WorkspaceSessionPane: View {
                         store.forkThreadFromResponse(content, runId: runId, secondary: !isPrimary)
                     },
                     onOpenChildThread: { childThreadId in
-                        store.openRelatedThread(childThreadId, secondary: !isPrimary)
+                        store.openChildThread(childThreadId)
                     },
                     onFetchStepDetail: { itemId in
                         await store.fetchTurnItemDetail(threadId: thread.threadId, itemId: itemId)
@@ -927,7 +1036,7 @@ private struct WorkspaceSessionPane: View {
                 LiveSubagentStripView(
                     subagents: thread.subagents,
                     onOpenChildThread: { childId in
-                        store.openRelatedThread(childId, secondary: !isPrimary)
+                        store.openChildThread(childId)
                     },
                     onOpenFamilySheet: {
                         showThreadFamilySheet = true
@@ -2217,7 +2326,7 @@ private struct TelemetryHudPillView: View {
                     compact: false,
                     onOpenChildThread: { childId in
                         showTelemetryPopover = false
-                        store.openRelatedThread(childId, secondary: !isPrimary)
+                        store.openChildThread(childId)
                     },
                     onOpenFamilySheet: {
                         showTelemetryPopover = false

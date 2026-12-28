@@ -1278,8 +1278,8 @@ final class TranscriptSubagentCellView: TranscriptBaseCellView {
 
         openThreadButton.bezelStyle = .rounded
         openThreadButton.controlSize = .small
-        openThreadButton.title = "Open Subagent Thread"
-        openThreadButton.image = NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: nil)?
+        openThreadButton.title = "Open in Right Pane"
+        openThreadButton.image = NSImage(systemSymbolName: "rectangle.righthalf.inset.filled", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         openThreadButton.imagePosition = .imageLeading
         openThreadButton.font = .systemFont(ofSize: 11.5, weight: .medium)

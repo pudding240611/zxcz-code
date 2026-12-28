@@ -331,7 +331,7 @@ struct LineageSubagentsPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(agent.childThreadId != nil ? "Click to open subagent thread" : agent.title)
+        .help(agent.childThreadId != nil ? "Open subagent in right pane" : agent.title)
     }
 }
 

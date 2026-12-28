@@ -123,6 +123,9 @@ jobs:
           swiftc -swift-version 5 Sources/ZxczMac/Panels/Settings/ProfileRoamingHelpers.swift \
             Tests/ProfileRoamingHelpers/main.swift -o "$RUNNER_TEMP/profile-roaming-helpers-check"
           "$RUNNER_TEMP/profile-roaming-helpers-check"
+          swiftc -swift-version 5 Sources/ZxczMac/Panels/MultiPaneMonitorLogic.swift \
+            Tests/MultiPaneMonitorLogic/main.swift -o "$RUNNER_TEMP/multi-pane-monitor-logic-check"
+          "$RUNNER_TEMP/multi-pane-monitor-logic-check"
 
       - name: Test AppKit command palette keyboard handling
         working-directory: clients/macos/apple
