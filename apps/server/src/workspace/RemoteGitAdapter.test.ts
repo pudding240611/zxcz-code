@@ -4259,7 +4259,10 @@ effectIt.effect(
                       "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
                       "fatal: couldn't authenticate, Cookie: owner=O'Reilly_sec3; sid=apostrophe_sec4\n" +
                       "fatal: 'Cookie: owner=O'Reilly_sec5; sid=wrapped_sec6' retry=true\n" +
+                      "fatal: 'couldn't send Cookie: owner=O'Reilly_sec7; sid=inner_ap_sec8' retry=true\n" +
                       'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
+                      'Set-Cookie: first="fold_q_sec1"; Path=/, second=fold_q_sec2; HttpOnly\n' +
+                      'Set-Cookie: a=fold_exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT, expires="fold_exp_sec4"\n' +
                       "fatal: Set-Cookie: id=exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT rejected by upstream\n" +
                       "fatal: Set-Cookie: id=gmt_sec7; Expires=Wed, 21 Oct 2026 07:28:00 GMT retry=true\n" +
                       "https://example.com/search?q=Cookie:keep_query_val&page=2\n" +
@@ -4292,8 +4295,17 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("apostrophe_sec4");
         expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec5");
         expect(nullAndCookieErr.detail).not.toContain("wrapped_sec6");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec7");
+        expect(nullAndCookieErr.detail).not.toContain("inner_ap_sec8");
+        expect(nullAndCookieErr.detail).toContain(
+          "'couldn't send Cookie: [redacted-secret]' retry=true",
+        );
         expect(nullAndCookieErr.detail).toContain("' retry=true");
         expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("fold_q_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("fold_q_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec4");
         expect(nullAndCookieErr.detail).not.toContain("exp_sec3");
         expect(nullAndCookieErr.detail).toContain("rejected by upstream");
         expect(nullAndCookieErr.detail).not.toContain("gmt_sec7");
@@ -4327,8 +4339,7 @@ effectIt.effect(
           transport: longUrlTransport,
           enableReadCache: false,
         }).pipe(Effect.flip);
-        expect(longUrlErr.detail).toContain("k0=Cookie:val0");
-        expect(longUrlErr.detail).toContain("k3999=Cookie:val3999");
+        expect(longUrlErr.detail).toContain(longUrlQuery);
 
         const zeroClosingBracketPayload = [
           '{"cookie":['.repeat(4_000),
