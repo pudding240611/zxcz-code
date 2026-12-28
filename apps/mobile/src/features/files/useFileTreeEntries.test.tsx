@@ -155,11 +155,15 @@ vi.mock("@legendapp/list/react-native", () => ({
   }) => (
     <div>
       {props.ListHeaderComponent}
-      {props.data.length === 0
-        ? props.ListEmptyComponent
-        : props.data.map((item) => (
+      {props.data.length === 0 ? (
+        props.ListEmptyComponent
+      ) : (
+        <div data-tree-rows="">
+          {props.data.map((item) => (
             <div key={props.keyExtractor(item)}>{props.renderItem({ item })}</div>
           ))}
+        </div>
+      )}
     </div>
   ),
 }));
@@ -260,7 +264,7 @@ function setup(withBrowser = false) {
       return current;
     },
     get rows() {
-      return [...container.querySelectorAll("button")].map((button) =>
+      return [...container.querySelectorAll("[data-tree-rows] button")].map((button) =>
         button.getAttribute("aria-label"),
       );
     },
