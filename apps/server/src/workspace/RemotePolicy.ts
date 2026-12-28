@@ -960,14 +960,6 @@ function isEnglishContractionApostrophe(text: string, idx: number, lineStart: nu
   );
 }
 
-function isPrecededByOddBackslashes(text: string, idx: number, minBound: number): boolean {
-  let bs = 0;
-  while (idx - 1 - bs >= minBound && text[idx - 1 - bs] === "\\") {
-    bs += 1;
-  }
-  return bs % 2 === 1;
-}
-
 function findNextUnescapedChar(
   text: string,
   start: number,
@@ -987,75 +979,142 @@ function findNextUnescapedChar(
   return end;
 }
 
+function buildQuoteBalanceCache(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number,
+  enclosingQuote: '"' | "'" | null,
+) {
+  const len = Math.max(0, rangeEnd - rangeStart);
+  const runBs = new Int32Array(len);
+  let bs = 0;
+  for (let rel = 0; rel < len; rel += 1) {
+    runBs[rel] = bs;
+    if (text[rangeStart + rel] === "\\") {
+      bs += 1;
+    } else {
+      bs = 0;
+    }
+  }
+  const nextRawSqAfter = new Int32Array(len);
+  const nextNonContrSqAfter = new Int32Array(len);
+  const nextCloseDqAfter = new Int32Array(len);
+  let nextRawSq = -1;
+  let nextNonContrSq = -1;
+  let nextCloseDq = -1;
+  for (let rel = len - 1; rel >= 0; rel -= 1) {
+    nextRawSqAfter[rel] = nextRawSq;
+    nextNonContrSqAfter[rel] = nextNonContrSq;
+    nextCloseDqAfter[rel] = nextCloseDq;
+    const idx = rangeStart + rel;
+    const ch = text[idx]!;
+    const leadBs = runBs[rel]!;
+    if (ch === "'") {
+      if (enclosingQuote === null || leadBs % 2 === 0) {
+        nextRawSq = idx;
+        if (!isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          nextNonContrSq = idx;
+        }
+      }
+    } else if (ch === '"') {
+      if (enclosingQuote === '"') {
+        if (leadBs % 4 === 1) {
+          nextCloseDq = idx;
+        }
+      } else if (leadBs % 2 === 0) {
+        nextCloseDq = idx;
+      }
+    }
+  }
+  const suffixBalanced = new Uint8Array(len + 1);
+  suffixBalanced[len] = 1;
+  for (let rel = len - 1; rel >= 0; rel -= 1) {
+    const idx = rangeStart + rel;
+    const ch = text[idx]!;
+    if (enclosingQuote === '"') {
+      if (ch === "\\" && idx + 1 < rangeEnd) {
+        if (text[idx + 1] === '"' && runBs[rel + 1]! % 4 === 1) {
+          const cDq = nextCloseDqAfter[rel + 1]!;
+          suffixBalanced[rel] = cDq !== -1 ? suffixBalanced[cDq + 1 - rangeStart]! : 0;
+        } else {
+          suffixBalanced[rel] = suffixBalanced[Math.min(len, rel + 2)]!;
+        }
+      } else if (ch === "'") {
+        if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+        } else {
+          const cSq = nextNonContrSqAfter[rel]!;
+          const paired = cSq !== -1 ? suffixBalanced[cSq + 1 - rangeStart]! : 0;
+          const isMidWord =
+            idx > rangeStart &&
+            /[A-Za-z0-9]/.test(text[idx - 1]!) &&
+            idx + 1 < rangeEnd &&
+            /[A-Za-z0-9]/.test(text[idx + 1]!);
+          suffixBalanced[rel] = isMidWord ? paired || suffixBalanced[rel + 1]! : paired;
+        }
+      } else {
+        suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+      }
+    } else {
+      if (ch === "\\" && idx + 1 < rangeEnd) {
+        suffixBalanced[rel] = suffixBalanced[Math.min(len, rel + 2)]!;
+      } else if (ch === '"') {
+        const cDq = nextCloseDqAfter[rel]!;
+        suffixBalanced[rel] = cDq !== -1 ? suffixBalanced[cDq + 1 - rangeStart]! : 0;
+      } else if (ch === "'") {
+        if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+        } else {
+          const cSq = nextNonContrSqAfter[rel]!;
+          const paired = cSq !== -1 ? suffixBalanced[cSq + 1 - rangeStart]! : 0;
+          const isMidWord =
+            idx > rangeStart &&
+            /[A-Za-z0-9]/.test(text[idx - 1]!) &&
+            idx + 1 < rangeEnd &&
+            /[A-Za-z0-9]/.test(text[idx + 1]!);
+          suffixBalanced[rel] = isMidWord ? paired || suffixBalanced[rel + 1]! : paired;
+        }
+      } else {
+        suffixBalanced[rel] = suffixBalanced[rel + 1]!;
+      }
+    }
+  }
+  return {
+    rangeStart,
+    rangeEnd,
+    enclosingQuote,
+    nextRawSqAfter,
+    nextNonContrSqAfter,
+    suffixBalanced,
+  };
+}
+
 function scrubInlineCredentialAssignments(text: string): string {
-  const matches = Array.from(text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX));
-  if (matches.length === 0) return text;
   let out = "";
   let cursor = 0;
   let cachedLt = -2;
   let lineStart = 0;
   let quoteScanPos = 0;
   let enclosingQuote: '"' | "'" | null = null;
+  let enclosingQuoteStart = 0;
   let cachedEnclosingEnd = -1;
-  let sqCachedLineStart = -1;
-  let lineRawSingleQuotes: number[] = [];
-  let lineNonContrSingleQuotes: number[] = [];
-  let lineTopLevelNonContrSingleQuotes: number[] = [];
-  let rawSqCursor = 0;
-  let nonContrSqStartCursor = 0;
-  let nonContrSqEndCursor = 0;
-  let topLevelNonContrSqStartCursor = 0;
-  let topLevelNonContrSqEndCursor = 0;
+  let quoteBalanceCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
   const isInsideUrl = createMonotonicUrlTokenTracker(text);
 
-  const ensureLineSingleQuotes = (curLineStart: number, curLineEnd: number) => {
-    if (sqCachedLineStart === curLineStart) return;
-    sqCachedLineStart = curLineStart;
-    lineRawSingleQuotes = [];
-    lineNonContrSingleQuotes = [];
-    lineTopLevelNonContrSingleQuotes = [];
-    rawSqCursor = 0;
-    nonContrSqStartCursor = 0;
-    nonContrSqEndCursor = 0;
-    topLevelNonContrSqStartCursor = 0;
-    topLevelNonContrSqEndCursor = 0;
-    let noClosingDqOnLine = false;
-    let skipDqUntil = -1;
-    for (let k = curLineStart; k < curLineEnd; k += 1) {
-      const c = text[k]!;
-      if (k >= skipDqUntil && c === '"' && !noClosingDqOnLine) {
-        let j = k + 1;
-        let closed = false;
-        while (j < curLineEnd) {
-          if (text[j] === "\\") {
-            j += 2;
-            continue;
-          }
-          if (text[j] === '"') {
-            skipDqUntil = j + 1;
-            closed = true;
-            break;
-          }
-          j += 1;
-        }
-        if (!closed) {
-          noClosingDqOnLine = true;
-        }
-      }
-      if (c === "'") {
-        lineRawSingleQuotes.push(k);
-        if (!isEnglishContractionApostrophe(text, k, curLineStart)) {
-          lineNonContrSingleQuotes.push(k);
-          if (k >= skipDqUntil) {
-            lineTopLevelNonContrSingleQuotes.push(k);
-          }
-        }
-      }
+  const ensureQuoteBalance = (rangeStart: number, rangeEnd: number, encQuote: '"' | "'" | null) => {
+    if (
+      quoteBalanceCache &&
+      quoteBalanceCache.rangeStart === rangeStart &&
+      quoteBalanceCache.rangeEnd === rangeEnd &&
+      quoteBalanceCache.enclosingQuote === encQuote
+    ) {
+      return quoteBalanceCache;
     }
+    quoteBalanceCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, encQuote);
+    return quoteBalanceCache;
   };
 
-  for (let matchIdx = 0; matchIdx < matches.length; matchIdx += 1) {
-    const match = matches[matchIdx]!;
+  for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
     const matchStart = match.index;
     if (matchStart < cursor) continue;
     const key = match[1]!;
@@ -1075,6 +1134,7 @@ function scrubInlineCredentialAssignments(text: string): string {
     if (quoteScanPos < lineStart) {
       quoteScanPos = lineStart;
       enclosingQuote = null;
+      enclosingQuoteStart = lineStart;
       cachedEnclosingEnd = -1;
     }
     while (quoteScanPos < matchStart) {
@@ -1089,6 +1149,7 @@ function scrubInlineCredentialAssignments(text: string): string {
           continue;
         }
         enclosingQuote = ch;
+        enclosingQuoteStart = quoteScanPos + 1;
         cachedEnclosingEnd = -1;
       } else if (ch === enclosingQuote) {
         if (
@@ -1102,6 +1163,7 @@ function scrubInlineCredentialAssignments(text: string): string {
           continue;
         }
         enclosingQuote = null;
+        enclosingQuoteStart = lineStart;
         cachedEnclosingEnd = -1;
       }
       quoteScanPos += 1;
@@ -1116,15 +1178,15 @@ function scrubInlineCredentialAssignments(text: string): string {
     ) {
       continue;
     }
+    let rangeStart = lineStart;
     let effectiveEnd = lineEnd;
     if (enclosingQuote !== null) {
+      rangeStart = enclosingQuoteStart;
       if (cachedEnclosingEnd < valueStart) {
         cachedEnclosingEnd = findNextUnescapedChar(text, valueStart, lineEnd, enclosingQuote);
       }
       effectiveEnd = cachedEnclosingEnd;
     }
-    const nextMatchStart = matchIdx + 1 < matches.length ? matches[matchIdx + 1]!.index : lineEnd;
-    const midWordSegmentEnd = Math.min(effectiveEnd, nextMatchStart);
     let p = valueStart;
     let braceDepth = 0;
     let firstQEnd = -1;
@@ -1150,76 +1212,25 @@ function scrubInlineCredentialAssignments(text: string): string {
         }
       }
       if (ch === "'") {
-        ensureLineSingleQuotes(lineStart, lineEnd);
+        const qb = ensureQuoteBalance(rangeStart, effectiveEnd, enclosingQuote);
+        const rel = p - qb.rangeStart;
         const isMidWordAtTopLevel =
           p > valueStart && braceDepth === 0 && /[A-Za-z0-9]/.test(text[p - 1]!);
         if (!isMidWordAtTopLevel) {
-          while (
-            rawSqCursor < lineRawSingleQuotes.length &&
-            lineRawSingleQuotes[rawSqCursor]! <= p
-          ) {
-            rawSqCursor += 1;
-          }
-          let closeIdx = -1;
-          for (let k = rawSqCursor; k < lineRawSingleQuotes.length; k += 1) {
-            const qPos = lineRawSingleQuotes[k]!;
-            if (qPos >= effectiveEnd) break;
-            if (enclosingQuote !== null && isPrecededByOddBackslashes(text, qPos, lineStart)) {
-              continue;
-            }
-            closeIdx = qPos + 1;
-            rawSqCursor = k + 1;
-            break;
-          }
-          if (closeIdx > p) {
-            if (p === valueStart) firstQEnd = closeIdx;
-            p = closeIdx;
+          const cSq = rel >= 0 && rel < qb.nextRawSqAfter.length ? qb.nextRawSqAfter[rel]! : -1;
+          if (cSq !== -1) {
+            if (p === valueStart) firstQEnd = cSq + 1;
+            p = cSq + 1;
             continue;
           }
           p += 1;
           continue;
         }
-        const candidateQuotes =
-          enclosingQuote === null ? lineTopLevelNonContrSingleQuotes : lineNonContrSingleQuotes;
-        let startCur =
-          enclosingQuote === null ? topLevelNonContrSqStartCursor : nonContrSqStartCursor;
-        let endCur = enclosingQuote === null ? topLevelNonContrSqEndCursor : nonContrSqEndCursor;
-        while (startCur < candidateQuotes.length && candidateQuotes[startCur]! < p) {
-          startCur += 1;
-        }
-        if (endCur < startCur) {
-          endCur = startCur;
-        }
-        while (endCur < candidateQuotes.length && candidateQuotes[endCur]! < midWordSegmentEnd) {
-          endCur += 1;
-        }
-        if (enclosingQuote === null) {
-          topLevelNonContrSqStartCursor = startCur;
-          topLevelNonContrSqEndCursor = endCur;
-        } else {
-          nonContrSqStartCursor = startCur;
-          nonContrSqEndCursor = endCur;
-        }
-        const remainingCount = endCur - startCur;
-        if (remainingCount >= 2 && remainingCount % 2 === 0 && candidateQuotes[startCur] === p) {
-          let q2 = -1;
-          for (let k = startCur + 1; k < endCur; k += 1) {
-            const cand = candidateQuotes[k]!;
-            if (enclosingQuote !== null && isPrecededByOddBackslashes(text, cand, lineStart)) {
-              continue;
-            }
-            q2 = cand;
-            break;
-          }
-          const q2LooksLikeOpener =
-            q2 !== -1 &&
-            /[\s=:([{,;]/.test(text[q2 - 1]!) &&
-            q2 + 1 < effectiveEnd &&
-            !/[\s,;)\]}]/.test(text[q2 + 1]!);
-          if (q2 !== -1 && !q2LooksLikeOpener) {
-            p = q2 + 1;
-            continue;
-          }
+        const q2 =
+          rel >= 0 && rel < qb.nextNonContrSqAfter.length ? qb.nextNonContrSqAfter[rel]! : -1;
+        if (q2 !== -1 && qb.suffixBalanced[q2 + 1 - qb.rangeStart] === 1) {
+          p = q2 + 1;
+          continue;
         }
         p += 1;
         continue;
@@ -1960,28 +1971,20 @@ const JSON_NUMERIC_LINE_SUFFIX_STICKY = /[^\S\r\n]*(?:[,}\]\r\n]|$)/y;
 
 function collectQuotedStringSpansLinear(text: string): Array<readonly [number, number]> {
   const spans: Array<readonly [number, number]> = [];
-  let noClosingDoubleUntil = -1;
-  let noClosingSingleUntil = -1;
   let i = 0;
   while (i < text.length) {
     const ch = text[i]!;
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      const isDouble = ch === '"';
-      if (isDouble ? i < noClosingDoubleUntil : i < noClosingSingleUntil) {
-        i += 1;
-        continue;
-      }
       let j = i + 1;
       let closed = false;
       while (j < text.length) {
         const inner = text[j]!;
         if (inner === "\r" || inner === "\n") break;
         if (inner === "\\") {
-          if (j + 1 >= text.length || text[j + 1] === "\r" || text[j + 1] === "\n") break;
+          if (j + 1 >= text.length || text[j + 1] === "\r" || text[j + 1] === "\n") {
+            j += 1;
+            break;
+          }
           j += 2;
           continue;
         }
@@ -1993,9 +1996,11 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
         }
         j += 1;
       }
-      if (closed) continue;
-      if (isDouble) noClosingDoubleUntil = j;
-      else noClosingSingleUntil = j;
+      if (!closed) {
+        spans.push([i, j]);
+        i = j;
+      }
+      continue;
     }
     i += 1;
   }

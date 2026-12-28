@@ -3426,6 +3426,8 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
               "password=O'Reilly_ap_sec5 couldn't connect\n" +
               "password=barepre'mid space=fixture_eq_sec1'baresuf\n" +
               "password=barepre'mid space=fixture_eq_sec2'baresuf msg=\"O'Reilly\" note='keep_after_eq_quote'\n" +
+              'password=barepre\'mid "quote token=inner_sec1\'baresuf_sec2 note="keep_dq_diag"\n' +
+              'Failed: {"log":"password=barepre\'mid \\"quote token=inner_json_sec1\'baresuf_json_sec2 note=\\"keep_json_dq_diag\\""}\n' +
               'password="$VAR!\n' +
               'password="$VAR\\"\n' +
               "token='$API_TOKEN!",
@@ -3508,6 +3510,12 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("fixture_eq_sec1");
     expect(prefixedMixedText).not.toContain("fixture_eq_sec2");
     expect(prefixedMixedText).toContain("msg=\"O'Reilly\" note='keep_after_eq_quote'");
+    expect(prefixedMixedText).not.toContain("inner_sec1");
+    expect(prefixedMixedText).not.toContain("baresuf_sec2");
+    expect(prefixedMixedText).toContain('note="keep_dq_diag"');
+    expect(prefixedMixedText).not.toContain("inner_json_sec1");
+    expect(prefixedMixedText).not.toContain("baresuf_json_sec2");
+    expect(prefixedMixedText).toContain('note=\\"keep_json_dq_diag\\"');
     expect(prefixedMixedText).not.toContain("[redacted-secret]}");
     expect(prefixedMixedText).not.toContain('"$VAR!');
     expect(prefixedMixedText).not.toContain('"$VAR\\"');
@@ -3613,4 +3621,20 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     mode: "source",
   }) as string;
   expect(crOut).toBe(`{\r  "id": ${numericId}\r  "name": "⟦redacted⟧"\r}`);
+
+  // Mixed escaped log and unclosed quotes must redact numeric runnerId while preserving next-line JSON/diff slots.
+  const mixedEscapedLog = `\\"id: ${numericId}, x"`;
+  const unclosedDqPayload = `msg = "id: ${numericId},\n{"ok": ${numericId}}`;
+  const unclosedSqPayload = `msg = 'id: ${numericId},\n+  "it's": ${numericId},`;
+  for (const mode of ["source", "search"] as const) {
+    expect(numericPolicy.redact(mixedEscapedLog, { reversible: false, mode })).toBe(
+      '\\"id: ⟦redacted⟧, x"',
+    );
+    expect(numericPolicy.redact(unclosedDqPayload, { reversible: false, mode })).toBe(
+      `msg = "id: ⟦redacted⟧,\n{"ok": ${numericId}}`,
+    );
+    expect(numericPolicy.redact(unclosedSqPayload, { reversible: false, mode })).toBe(
+      `msg = 'id: ⟦redacted⟧,\n+  "it's": ${numericId},`,
+    );
+  }
 });
