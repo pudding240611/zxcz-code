@@ -3698,12 +3698,17 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `${Array.from({ length: 18 }, (_, idx) => `old mode 100644${idx > 0 ? "" : ""}`).join("\n")}\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
     `diff --git a/x${" b/".repeat(20_000)}\u2028\n@@ -1,1 +1,1 @@\n+  const ids = [1, ${numericId}];`,
     `x*/'/.test(s); const ids = [1, ${numericId}];`,
+    `   const ids = [\n-  /* deleted comment\n+  [1, ${numericId}],\n-  */\n   ];`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
     }
   }
+  const revHeaderlessDeletedCommentDiff = `   const ids = [\n-  /* deleted comment\n+  [1, ${numericId}],\n-  */\n   ];`;
+  expect(
+    numericPolicy.redact(revHeaderlessDeletedCommentDiff, { reversible: true, mode: "source" }),
+  ).toBe(revHeaderlessDeletedCommentDiff);
   const mulRegexPayload = `const r = 2*/${numericId}/; const ids = [1, ${numericId}];`;
   const mulRegexExpected = `const r = 2*/⟦redacted⟧/; const ids = [1, ${numericId}];`;
   for (const mode of ["source", "search"] as const) {
@@ -3752,11 +3757,30 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
       `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`,
       `  const total = a\n+ /*\n- [1, ⟦redacted⟧]\n+*/ b;\n  const ids = [1, ${numericId}];`,
     ],
+    [
+      `  const total = a\n+ /*\n  [1, ${numericId}]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  [1, ⟦redacted⟧]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n  [1, ${numericId}]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  [1, ⟦redacted⟧]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+    ],
   ];
   for (const [sample, expected] of blockCommentRedactionCases) {
     for (const mode of ["source", "search"] as const) {
       expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
     }
+  }
+  for (const strayCloseSample of [
+    `  const total = a\n+ /*\n  [1, ${numericId}]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+    `  const total = a\n+ /*\n  [1, ${numericId}]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+  ]) {
+    const maskedStray = numericPolicy.redact(strayCloseSample, {
+      reversible: true,
+      mode: "source",
+    }) as string;
+    expect(maskedStray).toMatch(/  \[1, __WS_[0-9a-f]{36}__\]/);
+    expect(maskedStray).toContain(`  const ids = [1, ${numericId}];`);
   }
   const revIndentedPlusCloseComment = `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`;
   const revIndentedMasked = numericPolicy.redact(revIndentedPlusCloseComment, {

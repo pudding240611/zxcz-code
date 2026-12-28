@@ -2081,8 +2081,6 @@ const GIT_DIFF_NEXT_HEADER_RE =
   /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |Binary files |GIT binary patch|@@ -\d)/;
 const GIT_DIFF_PREAMBLE_LINE_RE =
   /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |\+\+\+ |Binary files |GIT binary patch)/;
-const JS_STMT_DECL_PREFIX_RE =
-  /^(?:const|let|var|function|async|class|export|import|if|for|while|switch|return|throw|try|type|interface|enum)\b/;
 const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
 const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
@@ -2389,11 +2387,17 @@ function scanLexLineSegment(
       text[i + 1] === "/" &&
       !(i > segStart && text[i - 1] === ":")
     ) {
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
       if (outSpans) outSpans.push([i, lineEnd]);
       finishLine();
       return;
     }
     if (ch === "/" && i + 1 < lineEnd && text[i + 1] === "*") {
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
       let k = i + 2;
       let closeIdx = -1;
       while (k < lineEnd) {
@@ -3048,7 +3052,6 @@ function collectQuotedStringSpansLinear(text: string): {
   const plusState = createLexStreamState();
   const minusState = createLexStreamState();
   let pos = 0;
-  let sawIndentedContextLine = false;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
     if (startedAsUnifiedDiff && isUnifiedDiffHeaderLine(text, pos, lineEnd, nextLineStart)) {
@@ -3057,17 +3060,14 @@ function collectQuotedStringSpansLinear(text: string): {
       pos = nextLineStart;
       continue;
     }
-    if (!startedAsUnifiedDiff && pos < lineEnd) {
-      if (text[pos] === " ") {
-        sawIndentedContextLine = true;
-      } else if (plusState.inBlockComment && !minusState.inBlockComment && text[pos] === "-") {
-        return scanPlainSourceSpans(text);
-      } else if (minusState.inBlockComment && !plusState.inBlockComment && text[pos] === "+") {
-        const plusBody = text.slice(pos + 1, lineEnd).trimStart();
-        if (sawIndentedContextLine || !JS_STMT_DECL_PREFIX_RE.test(plusBody)) {
-          return scanPlainSourceSpans(text);
-        }
-      }
+    if (
+      !startedAsUnifiedDiff &&
+      pos < lineEnd &&
+      plusState.inBlockComment &&
+      !minusState.inBlockComment &&
+      text[pos] === "-"
+    ) {
+      return scanPlainSourceSpans(text);
     }
     const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
     plusState.sawStrayBlockCommentClose = false;
