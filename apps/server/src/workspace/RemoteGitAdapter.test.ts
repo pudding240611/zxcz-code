@@ -4049,7 +4049,7 @@ effectIt.effect(
               getGitStatusCalled = true;
               return {
                 output: {
-                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint}`,
+                  error: `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} Authorization: Bearer secret-token-123`,
                 },
               };
             }
@@ -4069,6 +4069,7 @@ effectIt.effect(
         expect(innerErr.detail).not.toContain("git@runner.example");
         expect(innerErr.detail).not.toContain(binding.mcpEndpoint);
         expect(innerErr.detail).not.toContain("10.24.0.9");
+        expect(innerErr.detail).not.toContain("secret-token-123");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {
@@ -4206,6 +4207,88 @@ effectIt.effect(
           expect(brandedErr.detail).not.toContain("agent:workspace:repo-a");
           expect(brandedErr.detail).not.toContain("18480");
         }).pipe(Effect.provide(brandedFixture.layer));
+
+        // Remote JSON file preview uses source mode: preserves unquoted numeric runnerId while redacting quoted strings.
+        const numericBinding: RemoteBinding = {
+          ...binding,
+          runnerId: "9007199254740993",
+          remoteProject: "agent:9007199254740993:repo-a",
+        };
+        const numericFixture = yield* makeRemoteFixture({
+          bindingsOverride: { [ProjectId.make("proj-remote-1")]: numericBinding },
+        });
+        yield* Effect.gen(function* () {
+          const previewTransport: typeof fetch = async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+            };
+            if (req.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      tools: {},
+                      experimental: {
+                        zxcz: { surface: "zxcz-v1", current_admission_seq: 1 },
+                      },
+                    },
+                  },
+                },
+                { headers: { "mcp-session-id": "sess-numeric-preview" } },
+              );
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "read_files",
+                      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    items: [
+                      {
+                        path: "data.json",
+                        success: true,
+                        output: {
+                          text: '{\n  "id": 9007199254740993,\n  "runner": "9007199254740993"\n}',
+                          has_more: false,
+                        },
+                      },
+                    ],
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          };
+          const preview = yield* readRemoteFilePreviewIfRemote(
+            { cwd: numericFixture.placeholder, relativePath: "data.json" },
+            { transport: previewTransport },
+          );
+          expect(preview?.contents).toContain('"id": 9007199254740993,');
+          expect(preview?.contents).toContain('"runner": "⟦redacted⟧"');
+        }).pipe(Effect.provide(numericFixture.layer));
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

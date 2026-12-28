@@ -482,7 +482,7 @@ const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
 const QUOTED_STRING_SPAN = /"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'/g;
-const RAW_SPAN_SENTINEL = /__WS_0000000000000000000000000000([0-9a-f]{4})__/g;
+const RAW_SPAN_SENTINEL = /__WS_00000000000000000000000000000000([0-9a-f]{4})__/g;
 
 interface DecodedJsonStringWithOffsets {
   readonly decoded: string;
@@ -562,10 +562,14 @@ function redactJsonRawTokenReversibly(
   maskReversible: (raw: string) => string,
 ): string {
   const originals: Array<string> = [];
+  const expandSentinels = (value: string): string =>
+    value.replace(RAW_SPAN_SENTINEL, (_, hex: string) =>
+      expandSentinels(originals[Number.parseInt(hex, 16)]!),
+    );
   const sentinelReplacer = (raw: string) => {
     const id = originals.length;
-    originals.push(raw);
-    return `__WS_0000000000000000000000000000${id.toString(16).padStart(4, "0")}__`;
+    originals.push(expandSentinels(raw));
+    return `__WS_00000000000000000000000000000000${id.toString(16).padStart(4, "0")}__`;
   };
   const redactedDecoded = runWithSentinel(sentinelReplacer);
   if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
@@ -595,18 +599,31 @@ function previousNonWhitespaceCharSkippingDiffMarkers(
   source: string,
   offset: number,
 ): string | null {
-  let idx = offset - 1;
-  while (idx >= 0) {
-    const ch = source[idx]!;
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      idx -= 1;
+  const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
+  const targetPrefix =
+    source[lineStart] === "+" || source[lineStart] === "-" ? source[lineStart] : null;
+  const sameLinePrefix = source.slice(lineStart, offset).replace(/^[+-]/, "").trimEnd();
+  if (sameLinePrefix.length > 0) {
+    return sameLinePrefix[sameLinePrefix.length - 1]!;
+  }
+  let cursor = lineStart - 1;
+  while (cursor >= 0) {
+    const prevStart = source.lastIndexOf("\n", cursor - 1) + 1;
+    const rawLine = source.slice(prevStart, cursor).replace(/\r$/, "");
+    cursor = prevStart - 1;
+    if (rawLine.startsWith("@@ ")) {
+      return null;
+    }
+    if (targetPrefix === "+" && rawLine.startsWith("-")) {
       continue;
     }
-    if ((ch === "+" || ch === "-") && (idx === 0 || source[idx - 1] === "\n")) {
-      idx -= 1;
+    if (targetPrefix === "-" && rawLine.startsWith("+")) {
       continue;
     }
-    return ch;
+    const stripped = rawLine.replace(/^[+-]/, "").trimEnd();
+    if (stripped.length > 0) {
+      return stripped[stripped.length - 1]!;
+    }
   }
   return null;
 }

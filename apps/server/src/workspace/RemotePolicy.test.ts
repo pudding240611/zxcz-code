@@ -2674,6 +2674,23 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
   expect(redactedDiffHunk).toContain('+  "runner": "⟦redacted⟧",');
   expect(redactedDiffHunk).toContain("+  9007199254740993");
 
+  // Mixed +/- unified diff hunks ignore opposite-side lines when checking the preceding JSON punctuation.
+  const mixedDiffHunk = [
+    "@@ -1,4 +1,4 @@",
+    '  "id":',
+    "-  1",
+    "+  9007199254740993",
+    '  "items": [',
+    "-  1",
+    "+  9007199254740993",
+    "  ]",
+  ].join("\n");
+  const redactedMixedDiffHunk = numericRunnerPolicy.redact(mixedDiffHunk, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(redactedMixedDiffHunk).toBe(mixedDiffHunk);
+
   const reversibleNumericJson = numericRunnerPolicy.redact(numericJson, {
     reversible: true,
     mode: "source",
@@ -2748,6 +2765,31 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     changes: [
       { path: "msg.json", edits: [{ old_text: strictFieldJson, new_text: strictFieldJson }] },
     ],
+  });
+
+  // Reversible JSON with TZ=:/etc/localtime (and escaped slashes) never double-redacts the sentinel
+  // and round-trips byte-for-byte through edit_project_files.
+  const tzJsonSource = '{"env":"TZ=:/etc/localtime","escaped":"TZ=:\\/etc\\/localtime"}';
+  const maskedTzJson = numericRunnerPolicy.redact(tzJsonSource, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedTzJson).not.toContain("/etc/localtime");
+  expect(maskedTzJson).not.toContain("\\/etc\\/localtime");
+  expect(maskedTzJson).toMatch(
+    /^\{"env":"TZ=:__WS_[0-9a-f]{36}__","escaped":"TZ=:__WS_[0-9a-f]{36}__"\}$/,
+  );
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "tz.json",
+          edits: [{ old_text: maskedTzJson, new_text: maskedTzJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "tz.json", edits: [{ old_text: tzJsonSource, new_text: tzJsonSource }] }],
   });
 
   // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)

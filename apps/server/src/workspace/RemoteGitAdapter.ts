@@ -2024,7 +2024,11 @@ function makeReadOnlyGitClient(
     }
     if (hasGatewayErrorRecord(sc.output)) {
       emitRpc(tool, startedAt, wire, "error", "tool_error");
-      throw makeUserGitError(extractGatewayErrorDetail(sc.output, redactDisplayText));
+      throw makeUserGitError(
+        extractGatewayErrorDetail(sc.output, (value) =>
+          scrubSecrets(redactDisplayText(value, "strict")),
+        ),
+      );
     }
     emitRpc(tool, startedAt, wire, "ok", undefined, extractGitOutputFileCount(tool, sc.output));
     return sc.output;
@@ -5132,7 +5136,7 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
             const redacted = redactSensitiveRemotePreviewContent(
               itemOut.text,
               relativePath,
-              client.redactDisplayText,
+              (value) => client.redactDisplayText(value, "source"),
             );
             const final = truncateUtf8ToMaxBytes(redacted, requestedMaxBytes);
             const finalBytes = Buffer.byteLength(final.text, "utf8");
