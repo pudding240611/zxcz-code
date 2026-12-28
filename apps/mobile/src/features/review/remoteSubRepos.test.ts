@@ -65,6 +65,7 @@ describe("resolveMobileRemoteSubRepos", () => {
     });
     expect(initial.isMultiRepo).toBe(true);
     expect(initial.truncated).toBe(true);
+    expect(initial.historySupported).toBe(false);
     expect(initial.selectedSubRepo).toEqual({
       path: "frontend",
       cwd: "/home/dev/.zxcz-remote/proj-1/frontend",
@@ -116,6 +117,7 @@ describe("resolveMobileRemoteSubRepos", () => {
       selectedSubRepo: null,
       activeDiffCwd: "/home/dev/.zxcz-remote/proj-1",
       truncated: false,
+      historySupported: false,
     });
     expect(formatRemoteSubRepoLabel({ path: "nested", branch: null })).toBe("nested");
   });
@@ -236,5 +238,50 @@ describe("resolveMobileRemoteSubRepos", () => {
     expect(longA.length).toBeLessThanOrEqual(255);
     expect(longB.length).toBeLessThanOrEqual(255);
     expect(longA).not.toBe(longB);
+  });
+
+  it("surfaces subRepoHistorySupported only for multi-repo workspaces and scopes git:branch-range comments", () => {
+    const subRepos = [{ path: "frontend", branch: "feat/web", clean: false, dirtyCount: 1 }];
+    expect(
+      resolveMobileRemoteSubRepos({
+        threadCwd: "/home/dev/.zxcz-remote/proj-1",
+        vcsStatus: makeStatus({ isRepo: false, subRepos, subRepoHistorySupported: true }),
+        selectedSubRepoPath: null,
+      }).historySupported,
+    ).toBe(true);
+    expect(
+      resolveMobileRemoteSubRepos({
+        threadCwd: "/home/dev/.zxcz-remote/proj-1",
+        vcsStatus: makeStatus({ isRepo: false, subRepos, subRepoHistorySupported: false }),
+        selectedSubRepoPath: null,
+      }).historySupported,
+    ).toBe(false);
+    expect(
+      resolveMobileRemoteSubRepos({
+        threadCwd: "/home/dev/.zxcz-remote/proj-1",
+        vcsStatus: makeStatus({
+          isRepo: true,
+          refName: "main",
+          subRepos,
+          subRepoHistorySupported: true,
+        }),
+        selectedSubRepoPath: null,
+      }).historySupported,
+    ).toBe(false);
+
+    const branchRange = {
+      id: "git:branch-range",
+      kind: "branch-range" as const,
+      title: "Branch",
+    };
+    expect(
+      resolveRemoteSubRepoScopedSectionId({ section: branchRange, remoteSubRepoPath: "frontend" }),
+    ).toBe("git:branch-range:sub-repo:frontend");
+    expect(
+      resolveRemoteSubRepoScopedSectionTitle({
+        section: branchRange,
+        remoteSubRepoPath: "frontend",
+      }),
+    ).toBe("Branch · frontend");
   });
 });

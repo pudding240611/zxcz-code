@@ -282,6 +282,8 @@ pub struct VcsStatusLocalWireResult {
     pub sub_repos: Vec<VcsSubRepositorySummaryWire>,
     #[serde(default)]
     pub sub_repos_truncated: bool,
+    #[serde(default)]
+    pub sub_repo_history_supported: bool,
 }
 
 // MARK: - Orchestration (search, family, launch with workspace strategy, fork, custom dispatch)
@@ -643,6 +645,7 @@ mod tests {
         assert_eq!(legacy.ref_name.as_deref(), Some("main"));
         assert!(legacy.sub_repos.is_empty());
         assert!(!legacy.sub_repos_truncated);
+        assert!(!legacy.sub_repo_history_supported);
 
         let multi: VcsStatusLocalWireResult = serde_json::from_value(serde_json::json!({
             "isRepo": false,
@@ -651,7 +654,8 @@ mod tests {
                 { "path": "frontend", "branch": "main", "clean": false, "dirtyCount": 2 },
                 { "path": "services/api", "branch": null, "clean": true, "dirtyCount": 0 }
             ],
-            "subReposTruncated": true
+            "subReposTruncated": true,
+            "subRepoHistorySupported": true
         }))
         .unwrap();
         assert!(!multi.is_repo);
@@ -661,5 +665,6 @@ mod tests {
         assert_eq!(multi.sub_repos[0].dirty_count, 2);
         assert_eq!(multi.sub_repos[1].branch, None);
         assert!(multi.sub_repos_truncated);
+        assert!(multi.sub_repo_history_supported);
     }
 }

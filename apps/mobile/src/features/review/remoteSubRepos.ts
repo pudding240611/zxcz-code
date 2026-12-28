@@ -21,6 +21,7 @@ export interface MobileRemoteSubRepoState {
   readonly selectedSubRepo: MobileRemoteSubRepo | null;
   readonly activeDiffCwd: string | null;
   readonly truncated: boolean;
+  readonly historySupported: boolean;
 }
 
 export function resolveMobileRemoteSubRepos(input: {
@@ -36,6 +37,7 @@ export function resolveMobileRemoteSubRepos(input: {
       selectedSubRepo: null,
       activeDiffCwd: threadCwd,
       truncated: false,
+      historySupported: false,
     };
   }
 
@@ -74,6 +76,7 @@ export function resolveMobileRemoteSubRepos(input: {
       selectedSubRepo: null,
       activeDiffCwd: threadCwd,
       truncated: false,
+      historySupported: false,
     };
   }
 
@@ -88,6 +91,7 @@ export function resolveMobileRemoteSubRepos(input: {
     selectedSubRepo,
     activeDiffCwd: selectedSubRepo.cwd,
     truncated: vcsStatus.subReposTruncated === true,
+    historySupported: vcsStatus.subRepoHistorySupported === true,
   };
 }
 
