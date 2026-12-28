@@ -84,12 +84,17 @@ struct AppTheme {
 
     /// Subtle interactive hover fill.
     var hover: Color {
-        scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.045)
+        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
     }
 
     /// Active selection pill fill for sidebar rows and list items.
     var selected: Color {
-        scheme == .dark ? Color.white.opacity(0.095) : Color.black.opacity(0.075)
+        scheme == .dark ? Color.white.opacity(0.115) : Color.black.opacity(0.095)
+    }
+
+    /// Crisp border around selected pills to separate them clearly from hover fills.
+    var selectedBorder: Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
     }
 
     /// Stronger selection fill for prominent active controls.
@@ -200,6 +205,34 @@ struct AppTheme {
         scheme == .dark ? Color(hex: 0x38BDF8) : Color(hex: 0x0284C7)
     }
 
+    // High-contrast (>= 4.5:1 WCAG AA) foreground colors for small status text and tinted pills.
+    var statusRunningText: Color {
+        scheme == .dark ? Color(hex: 0x6EE7B7) : Color(hex: 0x166534)
+    }
+
+    var statusSuccessText: Color { statusRunningText }
+
+    var statusWarningText: Color {
+        scheme == .dark ? Color(hex: 0xFCD34D) : Color(hex: 0x92400E)
+    }
+
+    var statusDangerText: Color {
+        scheme == .dark ? Color(hex: 0xFCA5A5) : Color(hex: 0x991B1B)
+    }
+
+    var statusInfoText: Color {
+        scheme == .dark ? Color(hex: 0x7DD3FC) : Color(hex: 0x075985)
+    }
+
+    /// High-contrast (>= 5.1:1 with white text) solid attention badge fill for counts.
+    var attentionBadgeBg: Color {
+        Color(hex: 0xC2410C)
+    }
+
+    var attentionBadgeFg: Color {
+        Color.white
+    }
+
     // MARK: Inline Code & Bubbles
 
     var codeInlineFg: Color {
@@ -308,7 +341,7 @@ struct InteractiveRowBackground: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        isSelected ? theme.hairlineBorder : Color.clear,
+                        isSelected ? theme.selectedBorder : Color.clear,
                         lineWidth: 0.75
                     )
             )

@@ -278,14 +278,17 @@ private struct WorkspaceSessionPane: View {
                         .controlSize(.regular)
                         .disabled(store.activeProfile == nil)
 
+                        let paletteShortcut = store.resolvedMenuBindingsById["view.commandPalette"]?.displayShortcut
                         Button {
                             store.showCommandPalette = true
                         } label: {
                             HStack(spacing: 5) {
                                 Text("Command Palette")
-                                Text("⌘K")
-                                    .font(AppTypography.monoCaption)
-                                    .foregroundStyle(theme.textTertiary)
+                                if let paletteShortcut, !paletteShortcut.isEmpty {
+                                    Text(paletteShortcut)
+                                        .font(AppTypography.monoCaption)
+                                        .foregroundStyle(theme.textSecondary)
+                                }
                             }
                         }
                         .buttonStyle(.bordered)
@@ -698,41 +701,43 @@ private struct WorkspaceSessionPane: View {
                     .menuStyle(.borderlessButton)
                     .fixedSize()
                     .help("Export or Share Thread as Markdown")
+                }
+            }
 
-                    if !isPrimary {
-                        let generation = store.connectionGeneration
-                        let expectedThreadId = threadId
-                        if let expectedThreadId, let title = thread?.title {
-                            Button {
-                                openWindow(
-                                    id: "thread-window",
-                                    value: ThreadWindowRef(
-                                        threadId: expectedThreadId,
-                                        title: title,
-                                        environmentId: store.activeProfile?.environmentId
-                                    )
-                                )
-                            } label: {
-                                Image(systemName: "macwindow.badge.plus")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(theme.textSecondary)
-                            }
-                            .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
-                            .help("Pop Out into Separate Window")
-                        }
-
+            if !isPrimary {
+                let generation = store.connectionGeneration
+                let expectedThreadId = threadId
+                HStack(spacing: AppSpacing.xxs) {
+                    if let expectedThreadId, let title = thread?.title {
                         Button {
-                            guard store.connectionGeneration == generation,
-                                  store.secondaryThreadId == expectedThreadId else { return }
-                            store.selectSecondaryThread(nil)
+                            openWindow(
+                                id: "thread-window",
+                                value: ThreadWindowRef(
+                                    threadId: expectedThreadId,
+                                    title: title,
+                                    environmentId: store.activeProfile?.environmentId
+                                )
+                            )
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .semibold))
+                            Image(systemName: "macwindow.badge.plus")
+                                .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(theme.textSecondary)
                         }
                         .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
-                        .help("Close Right Pane")
+                        .help("Pop Out into Separate Window")
                     }
+
+                    Button {
+                        guard store.connectionGeneration == generation,
+                              store.secondaryThreadId == expectedThreadId else { return }
+                        store.selectSecondaryThread(nil)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(QuietIconButtonStyle(size: 26, cornerRadius: AppRadius.sm))
+                    .help("Close Right Pane")
                 }
             }
         }

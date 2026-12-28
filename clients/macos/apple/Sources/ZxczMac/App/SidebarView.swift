@@ -122,7 +122,10 @@ struct SidebarView: View {
 
             // 2. Primary action + clean navigation rail
             VStack(spacing: AppSpacing.sm) {
-                NewThreadSidebarButton(theme: theme) {
+                NewThreadSidebarButton(
+                    theme: theme,
+                    shortcutHint: store.resolvedMenuBindingsById["file.newThread"]?.displayShortcut
+                ) {
                     store.quickCreateThread()
                 }
 
@@ -570,10 +573,10 @@ struct SidebarView: View {
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.attentionBadgeFg)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(theme.statusWarning, in: Capsule())
+                        .background(theme.attentionBadgeBg, in: Capsule())
                 } else if let trailingText, !trailingText.isEmpty {
                     Text(trailingText)
                         .font(AppTypography.micro.monospacedDigit())
@@ -760,7 +763,7 @@ struct SidebarView: View {
             if let detail = connectionDiagnosticDetail {
                 Text(detail)
                     .font(AppTypography.monoCaption)
-                    .foregroundStyle(theme.statusWarning)
+                    .foregroundStyle(theme.statusWarningText)
                     .lineLimit(4)
                     .textSelection(.enabled)
                     .padding(AppSpacing.sm)
@@ -906,20 +909,21 @@ struct SidebarView: View {
 }
 
 private enum SidebarEnvironmentKind {
-    case local
+    case loopback
     case remote
     case none
 
+    /// Classifies only the observable transport endpoint (exact loopback vs remote host)
+    /// without assuming mDNS `.local` hosts or tunneled endpoints run on this Mac.
     static func classify(urlString: String?) -> SidebarEnvironmentKind {
-        guard let urlString, !urlString.isEmpty else { return .none }
-        let host = URL(string: urlString)?.host?.lowercased() ?? urlString.lowercased()
-        if host == "localhost"
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host == "0.0.0.0"
-            || host.hasSuffix(".local")
-        {
-            return .local
+        guard let urlString, !urlString.isEmpty,
+              let rawHost = URL(string: urlString)?.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return .none
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+            return .loopback
         }
         return .remote
     }
@@ -931,20 +935,20 @@ private struct EnvironmentKindBadge: View {
 
     var body: some View {
         switch kind {
-        case .local:
-            Text("Local")
+        case .loopback:
+            Text("Loopback")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(theme.statusSuccess)
+                .foregroundStyle(theme.statusSuccessText)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(theme.statusSuccess.opacity(0.14), in: Capsule())
+                .background(theme.statusSuccess.opacity(theme.scheme == .dark ? 0.16 : 0.12), in: Capsule())
         case .remote:
             Text("Remote")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(theme.statusInfo)
+                .foregroundStyle(theme.statusInfoText)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
-                .background(theme.statusInfo.opacity(0.14), in: Capsule())
+                .background(theme.statusInfo.opacity(theme.scheme == .dark ? 0.16 : 0.12), in: Capsule())
         case .none:
             EmptyView()
         }
@@ -953,6 +957,7 @@ private struct EnvironmentKindBadge: View {
 
 private struct NewThreadSidebarButton: View {
     let theme: AppTheme
+    var shortcutHint: String? = nil
     let action: () -> Void
     @State private var isHovered = false
 
@@ -966,12 +971,14 @@ private struct NewThreadSidebarButton: View {
                     .font(AppTypography.rowTitleActive)
                     .foregroundStyle(theme.textPrimary)
                 Spacer(minLength: 4)
-                Text("⌘N")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(theme.textTertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                if let shortcutHint, !shortcutHint.isEmpty {
+                    Text(shortcutHint)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 6.5)
@@ -1006,7 +1013,7 @@ private struct ProjectSectionHeaderRow: View {
                 HStack(spacing: 5.5) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(theme.textQuaternary)
+                        .foregroundStyle(theme.textTertiary)
                         .frame(width: 9)
                     Image(systemName: isScratch ? "tray" : (isCollapsed ? "folder" : "folder.fill"))
                         .font(.system(size: 11))
@@ -1019,7 +1026,7 @@ private struct ProjectSectionHeaderRow: View {
                     if threadCount > 0 {
                         Text("\(threadCount)")
                             .font(AppTypography.micro.monospacedDigit())
-                            .foregroundStyle(theme.textQuaternary)
+                            .foregroundStyle(theme.textTertiary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -1029,10 +1036,10 @@ private struct ProjectSectionHeaderRow: View {
             Button(action: onQuickNewThread) {
                 Image(systemName: "plus")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isHovered ? theme.textPrimary : theme.textTertiary)
+                    .foregroundStyle(isHovered ? theme.textPrimary : theme.textSecondary)
             }
             .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
-            .opacity(isHovered ? 1.0 : 0.45)
+            .opacity(isHovered ? 1.0 : 0.75)
             .help("New thread in \(title) (instant)")
         }
         .padding(.horizontal, 7)
@@ -1161,7 +1168,7 @@ private struct ThreadSidebarRowView: View {
                     if let rel = relativeTime {
                         Text(rel)
                             .font(AppTypography.micro.monospacedDigit())
-                            .foregroundStyle(thread.isLiveRun ? theme.statusRunning : theme.textQuaternary)
+                            .foregroundStyle(thread.isLiveRun ? theme.statusRunningText : theme.textTertiary)
                             .fixedSize()
                     }
                 }
@@ -1171,22 +1178,28 @@ private struct ThreadSidebarRowView: View {
                         if hasUnconfirmedRemoteStop {
                             Text("Stop unconfirmed")
                                 .font(AppTypography.microSemibold)
-                                .foregroundStyle(theme.statusDanger)
+                                .foregroundStyle(theme.statusDangerText)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 0.5)
-                                .background(theme.statusDanger.opacity(0.14), in: Capsule())
+                                .background(
+                                    theme.statusDanger.opacity(theme.scheme == .dark ? 0.18 : 0.12),
+                                    in: Capsule()
+                                )
                         } else if thread.pendingRequestId != nil {
                             let isInput = ["user_input", "user-input", "question"].contains(thread.pendingRequestKind ?? "")
                             Text(isInput ? "Input" : "Approval")
                                 .font(AppTypography.microSemibold)
-                                .foregroundStyle(theme.statusWarning)
+                                .foregroundStyle(theme.statusWarningText)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 0.5)
-                                .background(theme.statusWarning.opacity(0.15), in: Capsule())
+                                .background(
+                                    theme.statusWarning.opacity(theme.scheme == .dark ? 0.18 : 0.14),
+                                    in: Capsule()
+                                )
                         } else if thread.isLiveRun {
                             Text("Running")
                                 .font(AppTypography.microSemibold)
-                                .foregroundStyle(theme.statusRunning)
+                                .foregroundStyle(theme.statusRunningText)
                         }
 
                         if let branch = thread.branch, !branch.isEmpty {
