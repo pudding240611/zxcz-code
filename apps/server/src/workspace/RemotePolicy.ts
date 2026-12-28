@@ -2173,37 +2173,37 @@ function readLineRange(
   return { end, nextStart };
 }
 
-function isUnifiedDiffHeaderLine(
-  text: string,
-  pos: number,
-  lineEnd: number,
-  nextLineStart: number,
-): boolean {
+function startsAsUnifiedDiff(text: string): boolean {
+  if (text.length === 0) return false;
+  const first = readLineRange(text, 0);
+  const firstLine = text.slice(0, first.end);
+  if (
+    GIT_DIFF_HEADER_RE.test(firstLine) ||
+    UNIFIED_HUNK_HEADER_RE.test(firstLine) ||
+    text.startsWith("index ", 0)
+  ) {
+    return true;
+  }
+  if (
+    text.startsWith("--- ", 0) &&
+    first.nextStart < text.length &&
+    text.startsWith("+++ ", first.nextStart)
+  ) {
+    const second = readLineRange(text, first.nextStart);
+    if (second.nextStart < text.length && text.startsWith("@@ ", second.nextStart)) {
+      const third = readLineRange(text, second.nextStart);
+      return UNIFIED_HUNK_HEADER_RE.test(text.slice(second.nextStart, third.end));
+    }
+  }
+  return false;
+}
+
+function isUnifiedDiffHeaderLine(text: string, pos: number, lineEnd: number): boolean {
   if (text.startsWith("@@ ", pos)) {
     return UNIFIED_HUNK_HEADER_RE.test(text.slice(pos, lineEnd));
   }
   if (text.startsWith("diff --git ", pos)) {
     return GIT_DIFF_HEADER_RE.test(text.slice(pos, lineEnd));
-  }
-  if (
-    text.startsWith("--- ", pos) &&
-    nextLineStart < text.length &&
-    text.startsWith("+++ ", nextLineStart)
-  ) {
-    const plusLine = readLineRange(text, nextLineStart);
-    if (plusLine.nextStart < text.length && text.startsWith("@@ ", plusLine.nextStart)) {
-      const hunkLine = readLineRange(text, plusLine.nextStart);
-      return UNIFIED_HUNK_HEADER_RE.test(text.slice(plusLine.nextStart, hunkLine.end));
-    }
-    return false;
-  }
-  if (
-    text.startsWith("+++ ", pos) &&
-    nextLineStart < text.length &&
-    text.startsWith("@@ ", nextLineStart)
-  ) {
-    const hunkLine = readLineRange(text, nextLineStart);
-    return UNIFIED_HUNK_HEADER_RE.test(text.slice(nextLineStart, hunkLine.end));
   }
   return false;
 }
@@ -2345,13 +2345,18 @@ function scanLexLineSegment(
           : topBrace.insideIsStatements && state.parenStack.length === topBrace.parenDepth;
       if (inStmtContext) {
         const isRestrictedAsi = RESTRICTED_ASI_KEYWORDS.has(state.prevWord);
+        const inPendingHeader =
+          state.fnHeaderState !== "none" ||
+          state.prevWord === "export" ||
+          state.pendingExportDefault ||
+          (state.nextBraceOverride !== null && !state.inTsReturnType) ||
+          (state.nextBraceOverride !== null && state.inTsReturnType && ch === "{");
         let triggersExprEndAsi = false;
-        if (!state.regexAllowed && !state.stmtStart) {
+        if (!inPendingHeader && !state.regexAllowed && !state.stmtStart) {
           if (
             ch === "{" ||
             ch === '"' ||
             ch === "'" ||
-            ch === "`" ||
             ch === "!" ||
             ch === "~" ||
             /[0-9]/.test(ch) ||
@@ -2741,7 +2746,9 @@ function scanLexLineSegment(
         state.regexAllowed = false;
         state.stmtStart = false;
       } else if (state.fnHeaderState === "decl_wait_name") {
-        state.fnHeaderState = "decl_has_name";
+        if (state.prevWord === "function" || state.prevSigChar === "*") {
+          state.fnHeaderState = "decl_has_name";
+        }
         state.pendingAsyncStmtStart = false;
         state.pendingExportDefault = false;
         state.prevPrevWord = state.prevWord;
@@ -2904,7 +2911,9 @@ function scanLexLineSegment(
     }
     if (ch === "/" || REGEX_OPERATOR_CHARS.includes(ch)) {
       clearPendingNonTsBrace();
-      state.fnHeaderState = "none";
+      if (state.fnHeaderState === "arrow") {
+        state.fnHeaderState = "none";
+      }
       state.pendingAsyncStmtStart = false;
       state.pendingExportDefault = false;
       state.regexAllowed = true;
@@ -2932,10 +2941,13 @@ function collectQuotedStringSpansLinear(text: string): Array<readonly [number, n
   const spans: Array<readonly [number, number]> = [];
   const plusState = createLexStreamState();
   const minusState = createLexStreamState();
+  const startedAsUnifiedDiff = startsAsUnifiedDiff(text);
   let pos = 0;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
-    if (isUnifiedDiffHeaderLine(text, pos, lineEnd, nextLineStart)) {
+    const inPlainSourceBlockComment =
+      !startedAsUnifiedDiff && plusState.inBlockComment && minusState.inBlockComment;
+    if (!inPlainSourceBlockComment && isUnifiedDiffHeaderLine(text, pos, lineEnd)) {
       resetLexStreamState(plusState);
       resetLexStreamState(minusState);
     } else if (pos < lineEnd && text[pos] === "+") {

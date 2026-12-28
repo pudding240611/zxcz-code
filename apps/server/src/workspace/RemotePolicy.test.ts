@@ -3685,6 +3685,14 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     `export default function () {} /'/.test(s); const ids = [1, ${numericId}];`,
     `function () {}\n/ [1, ${numericId}][0] / 2`,
     `const f =\nfunction named() {} / [1, ${numericId}][0] / 2`,
+    `const f = function ()\n{ return 1; } / [1, ${numericId}][0] / 2`,
+    `const f2 = function (): number\n{ return 1; } / [1, ${numericId}][0] / 2`,
+    `const C = class\n{} / [1, ${numericId}][0] / 2`,
+    `const G = () =>\n{} / [1, ${numericId}][0] / 2`,
+    `function\nf() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `class\nFoo {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `function f<T>() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const gf = function <T>() {} / [1, ${numericId}][0] / 2`,
   ];
   for (const sample of lexicalSourceCases) {
     for (const mode of ["source", "search"] as const) {
@@ -3707,6 +3715,18 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
     [
       `-  /*\n   [1, ${numericId}]\n-  */\nconst ids = [1, ${numericId}];`,
       `-  /*\n   [1, ⟦redacted⟧]\n-  */\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `@@ -1,1 +1,3 @@\n+  /*\n+++ [1, ${numericId}]\n@@ -20,1 +22,1 @@\n+  const ids = [1, ${numericId}];`,
+      `@@ -1,1 +1,3 @@\n+  /*\n+++ [1, ⟦redacted⟧]\n@@ -20,1 +22,1 @@\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `@@ -1,3 +1,3 @@\n   /*\n--- [1, ${numericId}]\n+++ [1, ${numericId}]\n@@ -20,1 +20,1 @@\n+  const ids = [1, ${numericId}];`,
+      `@@ -1,3 +1,3 @@\n   /*\n--- [1, ⟦redacted⟧]\n+++ [1, ⟦redacted⟧]\n@@ -20,1 +20,1 @@\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/\nconst ids = [1, ${numericId}];`,
+      `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ⟦redacted⟧]\n*/\nconst ids = [1, ${numericId}];`,
     ],
   ];
   for (const [sample, expected] of blockCommentRedactionCases) {
