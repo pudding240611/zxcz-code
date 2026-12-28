@@ -1,4 +1,5 @@
 import {
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   buildRemoteOpenUrl,
   EDITORS,
@@ -6,10 +7,16 @@ import {
   type EditorId,
   type EnvironmentId,
   type ContextMenuSource,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 
 import { contextMenuSourceOf } from "./contextMenuSource";
 import { resolveDiffPathForWorkspace } from "./diffFileActions";
+import {
+  isRemoteWorkspacePlaceholderPath,
+  resolveRemoteWorkspacePreviewTarget,
+  type RemoteWorkspacePreviewTarget,
+} from "./editorPreferences";
 import {
   revealInFileExplorerLabelForKind,
   revealInFileExplorerLabelForOs,
@@ -21,8 +28,9 @@ import {
   useRemoteCapableEditors,
   useRemoteOpenResolution,
 } from "./remoteOpen";
+import { useRightPanelStore } from "./rightPanelStore";
 import { serverEnvironment } from "./state/server";
-import { useEnvironmentScope } from "./state/session";
+import { readEnvironmentScope, useEnvironmentScope } from "./state/session";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
@@ -46,6 +54,49 @@ export interface FileContextMenuTarget {
   readonly workspaceRoot: string | undefined;
   readonly repositoryRoot?: string | undefined;
   readonly isDirectory?: boolean;
+  readonly threadRef?: ScopedThreadRef | null;
+  /** Thread's workspace root when `workspaceRoot` points to a nested sub-repo directory. */
+  readonly previewWorkspaceRoot?: string | undefined;
+}
+
+function isRemotePlaceholderTarget(
+  target: FileContextMenuTarget,
+  absolutePath: string | null,
+): boolean {
+  return (
+    isRemoteWorkspacePlaceholderPath(absolutePath) ||
+    isRemoteWorkspacePlaceholderPath(target.workspaceRoot) ||
+    isRemoteWorkspacePlaceholderPath(target.previewWorkspaceRoot) ||
+    isRemoteWorkspacePlaceholderPath(target.filePath)
+  );
+}
+
+function resolveRemoteContextMenuPreview(
+  environmentId: EnvironmentId | null,
+  target: FileContextMenuTarget,
+): RemoteWorkspacePreviewTarget | null {
+  if (
+    environmentId === null ||
+    (target.environmentId !== null && target.environmentId !== environmentId) ||
+    !target.threadRef ||
+    target.threadRef.environmentId !== environmentId ||
+    target.isDirectory === true
+  ) {
+    return null;
+  }
+  const rawFilePath = target.filePath.trim();
+  if (!rawFilePath || /[\\/]$/.test(rawFilePath)) return null;
+  const previewRoot = target.previewWorkspaceRoot ?? target.workspaceRoot;
+  if (
+    /^file:\/\//iu.test(rawFilePath) ||
+    rawFilePath.startsWith("/") ||
+    /^[a-zA-Z]:/.test(rawFilePath)
+  ) {
+    return resolveRemoteWorkspacePreviewTarget(rawFilePath, previewRoot);
+  }
+  const absolutePath = resolveFileContextMenuAbsolutePath(target);
+  if (absolutePath === null) return null;
+  return resolveRemoteWorkspacePreviewTarget(absolutePath, previewRoot);
 }
 
 export function resolveFileContextMenuAbsolutePath(target: FileContextMenuTarget): string | null {
@@ -72,12 +123,26 @@ export interface FileContextMenuCapabilities {
 }
 
 function buildFileContextMenuItems(input: {
-  readonly hasAbsolutePath: boolean;
+  readonly environmentId: EnvironmentId | null;
+  readonly target: FileContextMenuTarget;
+  readonly absolutePath: string | null;
+  readonly canReadFiles: boolean;
   readonly capabilities: FileContextMenuCapabilities;
   readonly editorIcons: ReadonlyMap<EditorId, string>;
   readonly resolve: MessageResolver;
 }): readonly ContextMenuItem<FileContextMenuAction>[] {
-  if (!input.hasAbsolutePath) return [];
+  if (isRemotePlaceholderTarget(input.target, input.absolutePath)) {
+    if (!input.canReadFiles) return [];
+    const previewTarget = resolveRemoteContextMenuPreview(input.environmentId, input.target);
+    if (previewTarget === null) return [];
+    return [
+      {
+        id: "open",
+        label: input.resolve(msg("Open read-only preview")),
+      },
+    ];
+  }
+  if (input.absolutePath === null) return [];
   const items: ContextMenuItem<FileContextMenuAction>[] = [];
   if (input.capabilities.canOpenDefault) {
     items.push({
@@ -121,6 +186,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
   const mode = environmentId !== null && remoteOpen.isResolved ? remoteOpen.state.mode : null;
   // Shell actions run on the server host, which is the viewer's machine only in local-exec.
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const isLocalExec = mode === "local-exec" && canOperateHost;
   const remoteHost = remoteOpen.state.mode === "remote-links" ? remoteOpen.state.host : null;
 
@@ -156,6 +222,27 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     target: FileContextMenuTarget,
   ): Promise<void> => {
     const absolutePath = resolveFileContextMenuAbsolutePath(target);
+    // Evaluate remote placeholder routing ahead of both remote-links (SSH URL) and local-exec
+    // host editor branches so `.zxcz-remote` paths never leak to external launchers.
+    if (isRemotePlaceholderTarget(target, absolutePath)) {
+      if (action !== "open" || environmentId === null) return;
+      if (target.environmentId !== null && target.environmentId !== environmentId) return;
+      if (!readEnvironmentScope(environmentId, AuthFilesystemReadScope)) {
+        toastManager.add({
+          type: "error",
+          title: resolve(msg("Could not open file")),
+          description: resolve(msg("This connection cannot read files on this environment.")),
+        });
+        return;
+      }
+      const previewTarget = resolveRemoteContextMenuPreview(environmentId, target);
+      if (previewTarget === null || !target.threadRef) return;
+      useRightPanelStore
+        .getState()
+        .openFile(target.threadRef, previewTarget.relativePath, previewTarget.line);
+      return;
+    }
+
     if (absolutePath === null || environmentId === null) return;
 
     const reveal = action === "reveal-in-folder";
@@ -207,7 +294,10 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
   ): Promise<void> => {
     const api = readLocalApi();
     const items = buildFileContextMenuItems({
-      hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
+      environmentId,
+      target,
+      absolutePath: resolveFileContextMenuAbsolutePath(target),
+      canReadFiles,
       capabilities,
       editorIcons,
       resolve,
@@ -221,7 +311,10 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
   return {
     buildItems: (target: FileContextMenuTarget) =>
       buildFileContextMenuItems({
-        hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
+        environmentId,
+        target,
+        absolutePath: resolveFileContextMenuAbsolutePath(target),
+        canReadFiles,
         capabilities,
         editorIcons,
         resolve,

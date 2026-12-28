@@ -1,19 +1,27 @@
 import {
+  AuthFilesystemReadScope,
   buildRemoteOpenUrl,
   type EditorId,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { msg } from "gt-react";
 import { useEffect } from "react";
 
-import { usePreferredEditor } from "../../editorPreferences";
+import {
+  isRemoteWorkspacePlaceholderPath,
+  resolveRemoteWorkspacePreviewTarget,
+  usePreferredEditor,
+} from "../../editorPreferences";
 import { editorLabelForPlatform } from "../../editorLabels";
 import { isOpenFavoriteEditorShortcut } from "../../keybindings";
 import { m } from "../../i18n/messages";
 import { announce } from "../../lib/announce";
 import { openRemoteEditorUrl, useRemoteCapableEditors, useRemoteOpenState } from "../../remoteOpen";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { registerCommands } from "../../shortcuts/dispatcher";
+import { readEnvironmentScope } from "../../state/session";
 import { shellEnvironment } from "../../state/shell";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -48,16 +56,24 @@ export function useOpenFavoriteEditorShortcut({
   keybindings,
   availableEditors,
   openInCwd,
+  openInCwdIsFile = false,
+  workspaceRoot,
+  threadRef,
 }: {
   enabled: boolean;
   environmentId: EnvironmentId;
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
   openInCwd: string | null;
+  openInCwdIsFile?: boolean;
+  workspaceRoot?: string | null;
+  threadRef?: ScopedThreadRef | null;
 }) {
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
   const remote = useRemoteOpenState(environmentId);
   const remoteCapableEditors = useRemoteCapableEditors();
+  const isRemotePlaceholder =
+    isRemoteWorkspacePlaceholderPath(openInCwd) || isRemoteWorkspacePlaceholderPath(workspaceRoot);
   // Matches the picker: remote editors run on the viewing machine.
   const [preferredEditor] = usePreferredEditor(
     remote.mode === "local-exec" ? availableEditors : remoteCapableEditors,
@@ -65,7 +81,8 @@ export function useOpenFavoriteEditorShortcut({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes a window keydown listener for the open-in-editor shortcut while enabled
   useEffect(() => {
-    if (!enabled || remote.mode === "remote-unavailable") return;
+    if (!enabled) return;
+    if (!isRemotePlaceholder && remote.mode === "remote-unavailable") return;
     const handler = (event: globalThis.KeyboardEvent) => {
       if (
         event.repeat ||
@@ -73,7 +90,19 @@ export function useOpenFavoriteEditorShortcut({
         !isOpenFavoriteEditorShortcut(event, keybindings)
       )
         return;
-      if (!openInCwd || !preferredEditor) return;
+      if (!openInCwd) return;
+      if (isRemotePlaceholder) {
+        event.preventDefault();
+        if (!openInCwdIsFile || !threadRef || threadRef.environmentId !== environmentId) return;
+        if (!readEnvironmentScope(environmentId, AuthFilesystemReadScope)) return;
+        const previewTarget = resolveRemoteWorkspacePreviewTarget(openInCwd, workspaceRoot);
+        if (previewTarget === null) return;
+        useRightPanelStore
+          .getState()
+          .openFile(threadRef, previewTarget.relativePath, previewTarget.line);
+        return;
+      }
+      if (!preferredEditor) return;
 
       event.preventDefault();
       const label = editorLabelForPlatform(preferredEditor, navigator.platform);
@@ -104,10 +133,14 @@ export function useOpenFavoriteEditorShortcut({
   }, [
     enabled,
     environmentId,
+    isRemotePlaceholder,
     keybindings,
     openInCwd,
+    openInCwdIsFile,
     openInEditorMutation,
     preferredEditor,
     remote,
+    threadRef,
+    workspaceRoot,
   ]);
 }

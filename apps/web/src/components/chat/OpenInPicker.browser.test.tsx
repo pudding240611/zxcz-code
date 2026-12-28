@@ -1,4 +1,11 @@
-import { AuthOrchestrationOperateScope, EnvironmentId, type EditorId } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  ThreadId,
+  type EditorId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { Cause } from "effect";
 import { AsyncResult } from "effect/reactivity";
@@ -9,10 +16,12 @@ import type { RemoteOpenState } from "../../remoteOpen";
 
 const state = vi.hoisted(() => ({
   allowed: new Set<string>(),
+  readAllowed: new Set<string>(),
   remote: { mode: "local-exec" } as RemoteOpenState,
   clientEditors: ["vscode"] as readonly EditorId[],
   run: vi.fn(),
   openUrl: vi.fn(),
+  openFile: vi.fn(),
   setPreferred: vi.fn(),
   markHintSeen: vi.fn(),
   listeners: new Set<() => void>(),
@@ -21,7 +30,11 @@ const state = vi.hoisted(() => ({
 vi.mock(import("../../state/session"), async (importOriginal) => {
   const { useSyncExternalStore } = await import("react");
   const readEnvironmentScope = (environmentId: string, scope: string) =>
-    scope === AuthOrchestrationOperateScope && state.allowed.has(environmentId);
+    scope === AuthOrchestrationOperateScope
+      ? state.allowed.has(environmentId)
+      : scope === AuthFilesystemReadScope
+        ? state.readAllowed.has(environmentId)
+        : false;
   return {
     ...(await importOriginal()),
     readEnvironmentScope: readEnvironmentScope as never,
@@ -35,6 +48,11 @@ vi.mock(import("../../state/session"), async (importOriginal) => {
       )) as never,
   };
 });
+vi.mock("../../rightPanelStore", () => ({
+  useRightPanelStore: {
+    getState: () => ({ openFile: state.openFile }),
+  },
+}));
 vi.mock(import("../../state/use-atom-command"), async (importOriginal) => ({
   ...(await importOriginal()),
   useAtomCommand: (() => state.run) as never,
@@ -78,10 +96,12 @@ const editors: readonly EditorId[] = ["vscode"];
 
 async function setup() {
   state.allowed.clear();
+  state.readAllowed.clear();
   state.remote = { mode: "local-exec" };
   state.clientEditors = editors;
   state.run.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.openUrl.mockReset().mockResolvedValue(true);
+  state.openFile.mockReset();
   state.setPreferred.mockReset();
   state.markHintSeen.mockReset();
   state.listeners.clear();
@@ -282,5 +302,88 @@ describe("open in editor announcement", () => {
     expect(await spoken()).toBe("");
     await pressOpenFavorite();
     expect(await spoken()).toBe("Opened in VS Code");
+  });
+});
+
+describe("remote workspace placeholder guards", () => {
+  const remoteRoot = "/srv/.zxcz-remote/umbrella-ui";
+  const remoteThreadRef: ScopedThreadRef = {
+    environmentId: selected,
+    threadId: ThreadId.make("remote-thread"),
+  };
+
+  it.each<RemoteOpenState>([
+    { mode: "local-exec" },
+    { mode: "remote-links", host: { kind: "ssh-alias", host: "sol" } },
+  ])("disables external editors for .zxcz-remote paths under %o", async (remoteState) => {
+    await using fixture = await setup();
+    const { renderPicker, byLabel, primaryButton, menuItems, click, pressOpenFavorite } = fixture;
+    state.allowed.add(selected);
+    state.remote = remoteState;
+    await renderPicker(editors, false, { openInCwd: `${remoteRoot}/src/index.ts` });
+
+    expect(primaryButton().disabled).toBe(true);
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(false);
+    await click(byLabel("Choose editor"));
+    await vi.waitFor(() =>
+      expect(menuItems().map((item) => item.textContent)).toEqual([
+        "External editors are unavailable for remote workspaces",
+      ]),
+    );
+    expect(menuItems()[0]!.getAttribute("aria-disabled")).toBe("true");
+    expect(state.run).not.toHaveBeenCalled();
+    expect(state.openUrl).not.toHaveBeenCalled();
+  });
+
+  it("routes file shortcuts on .zxcz-remote to read-only preview and fails closed for directories or denied scope", async () => {
+    await using fixture = await setup();
+    const { screen, pressOpenFavorite } = fixture;
+    state.allowed.add(selected);
+    state.remote = { mode: "remote-links", host: { kind: "ssh-alias", host: "sol" } };
+
+    function RemoteShortcutHarness({
+      openInCwd,
+      openInCwdIsFile = false,
+    }: {
+      openInCwd: string;
+      openInCwdIsFile?: boolean;
+    }) {
+      useOpenFavoriteEditorShortcut({
+        enabled: true,
+        environmentId: selected,
+        keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+        availableEditors: editors,
+        openInCwd,
+        openInCwdIsFile,
+        workspaceRoot: remoteRoot,
+        threadRef: remoteThreadRef,
+      });
+      return null;
+    }
+
+    await act(async () => screen.rerender(<RemoteShortcutHarness openInCwd={remoteRoot} />));
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(true);
+    expect(state.openFile).not.toHaveBeenCalled();
+
+    await act(async () =>
+      screen.rerender(
+        <RemoteShortcutHarness
+          openInCwd={`${remoteRoot}/frontend/src/App.tsx:14`}
+          openInCwdIsFile
+        />,
+      ),
+    );
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(true);
+    expect(state.openFile).not.toHaveBeenCalled();
+
+    state.readAllowed.add(selected);
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(true);
+    expect(state.openFile).toHaveBeenCalledExactlyOnceWith(
+      remoteThreadRef,
+      "frontend/src/App.tsx",
+      14,
+    );
+    expect(state.openUrl).not.toHaveBeenCalled();
+    expect(state.run).not.toHaveBeenCalled();
   });
 });
