@@ -225,7 +225,13 @@ export function useReviewDiffData(input: {
                   input: {
                     cacheKey: scope,
                     // Newer preview revisions refresh patches read under an older one.
-                    preview: { cwd, sourceKind: lazySource.kind },
+                    preview: {
+                      cwd,
+                      sourceKind: lazySource.kind,
+                      ...(lazySource.kind === "branch-range" && lazySource.baseRef
+                        ? { baseRef: lazySource.baseRef }
+                        : {}),
+                    },
                     request: {
                       cwd,
                       ...(lazySource.baseRef ? { baseRef: lazySource.baseRef } : {}),

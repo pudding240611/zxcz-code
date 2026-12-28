@@ -75,7 +75,7 @@ const DEFAULT_BUNDLE_ID = "de.zxcz.code";
 const DEFAULT_DEVELOPER_NAME = "zxcz";
 const DEFAULT_WEBSITE = "https://zxcz.de/";
 const DEFAULT_BRANCH = "sidestore";
-const DEFAULT_MIN_OS_VERSION = "26.0";
+const DEFAULT_MIN_OS_VERSION = "18.0";
 const DEFAULT_MAX_VERSIONS = 20;
 
 const DEFAULT_ENTITLEMENTS: ReadonlyArray<string> = ["keychain-access-groups"];

@@ -83,6 +83,9 @@ function ReviewHeader(
     readonly showSectionToolbar: boolean;
     readonly showChangedFilesToggle: boolean;
     readonly selectedRepositoryKey: string | null;
+    readonly selectedBaseRef: string | null;
+    readonly baseRefOptions: ReadonlyArray<{ readonly name: string; readonly isRemote: boolean }>;
+    readonly onSelectBaseRef: (baseRef: string | null) => void;
     readonly remoteSubRepos: ReadonlyArray<MobileRemoteSubRepo>;
     readonly selectedRemoteSubRepo: MobileRemoteSubRepo | null;
     readonly remoteSubReposTruncated: boolean;
@@ -291,6 +294,31 @@ function ReviewHeader(
                             selected: section.id === props.selectedSection?.id,
                             onPress: () => props.onSelectSection(section.id),
                           })),
+                        },
+                      ]
+                    : []),
+                  ...(props.baseRefOptions.length > 0
+                    ? [
+                        {
+                          id: "base-ref",
+                          title: props.selectedBaseRef
+                            ? gt("Compare to {branch}", { branch: props.selectedBaseRef })
+                            : gt("Base branch"),
+                          items: [
+                            {
+                              id: "base-ref:default",
+                              title: gt("Default base branch"),
+                              selected: props.selectedBaseRef === null,
+                              onPress: () => props.onSelectBaseRef(null),
+                            },
+                            ...props.baseRefOptions.map((ref) => ({
+                              id: `base-ref:${ref.name}`,
+                              title: ref.name,
+                              subtitle: ref.isRemote ? gt("Remote") : undefined,
+                              selected: props.selectedBaseRef === ref.name,
+                              onPress: () => props.onSelectBaseRef(ref.name),
+                            })),
+                          ],
                         },
                       ]
                     : []),
@@ -553,6 +581,9 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const {
     error,
     activeDiffCwd,
+    selectedBaseRef,
+    baseRefOptions,
+    selectBaseRef,
     remoteSubRepos,
     selectedRemoteSubRepo,
     remoteSubReposTruncated,
@@ -658,7 +689,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     nativeReviewDiffData,
   });
   const reviewContentKey = selectedSection
-    ? `${selectedSection.id}:${selectedRemoteSubRepo?.path ?? ""}:${selectedRepository?.key ?? ""}`
+    ? `${selectedSection.id}:${selectedRemoteSubRepo?.path ?? ""}:${selectedRepository?.key ?? ""}:${selectedBaseRef ?? ""}`
     : null;
   const nativeBridge = useNativeReviewDiffBridge({
     threadKey: reviewCache.threadKey,
@@ -873,6 +904,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
         showSectionToolbar={showSectionToolbar}
         showChangedFilesToggle={showChangedFilesToggle}
         selectedRepositoryKey={selectedRepository?.key ?? null}
+        selectedBaseRef={selectedBaseRef}
+        baseRefOptions={baseRefOptions}
+        onSelectBaseRef={(baseRef) => {
+          commentSelection.clearSelection();
+          selectBaseRef(baseRef);
+        }}
         remoteSubRepos={remoteSubRepos}
         selectedRemoteSubRepo={selectedRemoteSubRepo}
         remoteSubReposTruncated={remoteSubReposTruncated}

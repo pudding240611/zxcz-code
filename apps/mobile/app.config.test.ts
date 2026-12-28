@@ -46,3 +46,19 @@ it("uses only the configured fork project for over-the-air updates", async () =>
   expect(config.updates?.url).toBe(`https://u.expo.dev/${projectId}`);
   expect(config.extra?.eas.projectId).toBe(projectId);
 });
+
+it("configures single-App-ID SideStore metadata for iOS Personal Team builds", async () => {
+  vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM", "1");
+  vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID", "de.zxcz.code");
+  vi.stubEnv("ZXCZ_MOBILE_UPDATES_ENABLED", "0");
+  const config = await loadConfig("production");
+  expect(config.ios?.bundleIdentifier).toBe("de.zxcz.code");
+  expect(config.ios?.infoPlist?.NSFaceIDUsageDescription).toBe(
+    "Allow zxcz Code to access your Face ID biometric data.",
+  );
+  expect(config.extra?.iosPersonalTeamBuild).toBe(true);
+  expect(config.extra?.sidestore?.sourceUrl).toBe(
+    "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json",
+  );
+  expect(config.updates?.enabled).toBe(false);
+});

@@ -42,6 +42,7 @@ import {
   type NativeMarkdownTextStyle,
 } from "../../native/SelectableMarkdownText";
 import { fileRoutePathSegments, resolveWorkspaceFilePath } from "./filePath";
+import { isRemoteWorkspacePlaceholderPath } from "./remoteWorkspacePath";
 import { SourceFileSurface } from "./SourceFileSurface";
 
 interface MarkdownPreviewStyles {
@@ -113,19 +114,22 @@ export function FileMarkdownPreview(props: {
   const markdownDirectory = getBrowseDirectoryPath(
     resolveWorkspaceFilePath(props.cwd, props.relativePath),
   );
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(props.cwd);
   const renderImage: MarkdownImageRenderer = (image) => {
     const media = resolveMobileMarkdownMediaSource(image.href, {
       threadId: props.threadId ?? undefined,
       workspaceRoot: markdownDirectory,
       imageEmbed: true,
     });
-    const preview = resolveMarkdownMediaPreview(image.href, {
-      environmentId: props.environmentId,
-      threadId: props.threadId ?? undefined,
-      workspaceRoot: markdownDirectory,
-      captured: props.captured,
-      imageEmbed: true,
-    });
+    const preview = isRemoteWorkspace
+      ? null
+      : resolveMarkdownMediaPreview(image.href, {
+          environmentId: props.environmentId,
+          threadId: props.threadId ?? undefined,
+          workspaceRoot: markdownDirectory,
+          captured: props.captured,
+          imageEmbed: true,
+        });
     const fileLink = resolveMarkdownLinkPresentation(image.href);
     if (
       (preview && preview.kind !== "image" && preview.kind !== "video") ||
@@ -171,7 +175,7 @@ export function FileMarkdownPreview(props: {
         />
       );
     }
-    if (props.captured || media === null || media.access === "unavailable") {
+    if (props.captured || media === null || media.access === "unavailable" || isRemoteWorkspace) {
       return <ThreadMarkdownImageUnavailable alt={image.alt} />;
     }
     if (media.kind === "video") {
@@ -200,13 +204,15 @@ export function FileMarkdownPreview(props: {
     captured: props.captured,
   });
   const openMedia = (href: string, imageEmbed = false) => {
-    const media = resolveMarkdownMediaPreview(href, {
-      environmentId: props.environmentId,
-      threadId: props.threadId ?? undefined,
-      workspaceRoot: markdownDirectory,
-      captured: props.captured,
-      imageEmbed,
-    });
+    const media = isRemoteWorkspace
+      ? null
+      : resolveMarkdownMediaPreview(href, {
+          environmentId: props.environmentId,
+          threadId: props.threadId ?? undefined,
+          workspaceRoot: markdownDirectory,
+          captured: props.captured,
+          imageEmbed,
+        });
     if (!media || media.kind === "file") {
       const fileLink = resolveMarkdownLinkPresentation(href);
       if (props.captured || fileLink.kind !== "file") return false;

@@ -86,6 +86,7 @@ import {
   isVideoPreviewFile,
   needsWorkspaceFileContents,
 } from "./filePath";
+import { isRemoteWorkspacePlaceholderPath } from "./remoteWorkspacePath";
 import { useWorkspaceFileAssetUrlState } from "./workspaceFileAssetUrl";
 import { MOBILE_FULL_FILE_MAX_BYTES, useFullFileText } from "./useFullFileText";
 
@@ -281,7 +282,7 @@ function FileContent(props: {
   const reservedHeaderInset = props.truncated ? barOverlap : 0;
   const isMarkdown = isMarkdownPreviewFile(props.relativePath);
   const delimiter = filePreviewDelimiter({ name: props.relativePath });
-  const isRemoteWorkspace = props.cwd.split(/[\\/]/).includes(".zxcz-remote");
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(props.cwd);
   const isBrowserFile = isWorkspaceBrowserPreviewPath(props.relativePath);
   const isImageFile = isWorkspaceImagePreviewPath(props.relativePath);
   const isVideoFile = isVideoPreviewFile(props.relativePath);
@@ -740,7 +741,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       : targetLine !== null && filePreviewDelimiter({ name: relativePath ?? "" }) !== null
         ? "source"
         : defaultViewMode(relativePath);
-  const isRemoteWorkspace = cwd !== null && cwd.split(/[\\/]/).includes(".zxcz-remote");
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(cwd);
   const resolvedActiveMode = isRemoteWorkspace
     ? isBrowserFile
       ? "source"

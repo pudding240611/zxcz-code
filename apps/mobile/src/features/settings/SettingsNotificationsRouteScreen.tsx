@@ -13,6 +13,7 @@ import { serverEnvironment } from "../../state/server";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useAuth } from "@clerk/expo";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import { useNavigation } from "@react-navigation/native";
 import * as Cause from "effect/Cause";
@@ -229,6 +230,8 @@ function NotificationPrivacySetting({ disabled = false }: { readonly disabled?: 
 
 export function SettingsNotificationsRouteScreen() {
   const gt = useGT();
+  const isIosPersonalTeamBuild =
+    Platform.OS === "ios" && Constants.expoConfig?.extra?.iosPersonalTeamBuild === true;
   if (!hasCloudPublicConfig()) {
     return (
       <SettingsScreen title={gt("Notifications")}>
@@ -237,7 +240,11 @@ export function SettingsNotificationsRouteScreen() {
           contentContainerClassName="gap-6 px-5 pt-4"
         >
           <Text className="text-base text-foreground-muted">
-            {gt("Notifications require {product} in this app build.", { product: "T3 Connect" })}
+            {isIosPersonalTeamBuild
+              ? gt(
+                  "Remote push notifications and Live Activities are unavailable in SideStore builds signed with a free Apple ID.",
+                )
+              : gt("Push notifications are not configured in this self-hosted build.")}
           </Text>
           <SettingsSection title={gt("Agent activity")}>
             <NotificationPrivacySetting />
