@@ -55,9 +55,36 @@ describe("floating-working-status", () => {
 
     if (status?.kind === "connection") {
       status.action?.onPress();
-      status.onPress();
+      status.onPress?.();
     }
     expect(onReconnect).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides the reconnecting pill while awaiting device approval and disables retry during cooldown", () => {
+    const onReconnect = vi.fn();
+    expect(
+      connectionFloatingStatus({
+        connectionError: "Awaiting approval",
+        connectionState: "reconnecting",
+        connectionAwaitingApproval: true,
+        environmentLabel: "VPS",
+        onReconnect,
+      }),
+    ).toBeNull();
+
+    const cooledDown = connectionFloatingStatus({
+      connectionError: "Timed out",
+      connectionState: "reconnecting",
+      retryDisabled: true,
+      environmentLabel: "VPS",
+      onReconnect,
+    });
+    expect(cooledDown).toMatchObject({
+      kind: "connection",
+      reconnecting: true,
+      action: { disabled: true },
+    });
+    expect(cooledDown?.kind === "connection" ? cooledDown.onPress : null).toBeUndefined();
   });
 
   it("formats hard disconnect states as tappable connection statuses", () => {

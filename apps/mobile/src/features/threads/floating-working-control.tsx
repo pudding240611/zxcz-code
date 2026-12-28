@@ -167,7 +167,7 @@ export function FloatingWorkingControl(props: {
     hasQueue ||
     (props.devicePreview !== null && props.browserPreview !== null);
   const statusInteractive =
-    props.status?.kind === "connection" ||
+    (props.status?.kind === "connection" && props.status.onPress !== undefined) ||
     props.status?.kind === "extension" ||
     props.status?.kind === "child-input";
   const capsuleInteractive =
@@ -431,7 +431,7 @@ function FloatingStatusLabel(props: {
       <StatusLabelRow
         key="connection"
         accessibilityLabel={props.status.label}
-        accessibilityRole="button"
+        accessibilityRole={props.status.onPress ? "button" : undefined}
         className="gap-2"
         onLayout={props.onLayout}
         onPress={props.status.onPress}

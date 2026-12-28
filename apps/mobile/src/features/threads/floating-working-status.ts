@@ -36,7 +36,7 @@ export type FloatingWorkingStatus =
       readonly label: string;
       readonly reconnecting?: boolean;
       readonly action?: FloatingStatusAction | null;
-      readonly onPress: () => void;
+      readonly onPress?: () => void;
     };
 
 /** A connection still retrying on its own; short enough for the thread header subtitle. */
@@ -63,6 +63,8 @@ export function connectionFloatingStatus(
   input: {
     readonly connectionError: string | null;
     readonly connectionState: EnvironmentConnectionPhase;
+    readonly connectionAwaitingApproval?: boolean;
+    readonly retryDisabled?: boolean;
     readonly environmentLabel: string | null;
     readonly onReconnect: () => void;
   },
@@ -93,21 +95,24 @@ export function connectionFloatingStatus(
       );
     case "available":
       return unavailable(resolve(msg("{environmentLabel} is not connected", { environmentLabel })));
-    case "reconnecting":
-      return input.connectionError === null
-        ? null
-        : {
-            kind: "connection",
-            reconnecting: true,
-            label: resolve(msg("Reconnecting…")),
-            action: {
-              label: resolve(msg("Retry now")),
-              accessibilityLabel: resolve(msg("Reconnect environment")),
-              disabled: false,
-              onPress: input.onReconnect,
-            },
-            onPress: input.onReconnect,
-          };
+    case "reconnecting": {
+      if (input.connectionAwaitingApproval === true || input.connectionError === null) {
+        return null;
+      }
+      const retryDisabled = input.retryDisabled === true;
+      return {
+        kind: "connection",
+        reconnecting: true,
+        label: resolve(msg("Reconnecting…")),
+        action: {
+          label: resolve(msg("Retry now")),
+          accessibilityLabel: resolve(msg("Reconnect environment")),
+          disabled: retryDisabled,
+          onPress: input.onReconnect,
+        },
+        ...(retryDisabled ? {} : { onPress: input.onReconnect }),
+      };
+    }
     case "connecting":
     case "connected":
       return null;

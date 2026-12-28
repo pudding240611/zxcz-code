@@ -34,6 +34,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { useDeadlinePassed } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useAssetUrl } from "../../state/assets";
 import { useQuietThreadShell } from "../../state/entities";
@@ -56,6 +57,22 @@ import {
 
 const REMOVE_ACTION_WIDTH = 76;
 const THUMBNAIL_LIMIT = 3;
+const QUEUE_ACTION_TIMEOUT_MS = 15_000;
+const RETRY_COOLDOWN_MS = 3_000;
+
+async function withQueueTimeout<T>(promise: Promise<T>): Promise<T | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), QUEUE_ACTION_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
 const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
   Atom.withLabel("mobile-thread-queue-count:empty"),
 );
@@ -142,7 +159,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
   const environmentRuntime = useRemoteEnvironmentRuntime(target.environmentId);
-  const connectionState = environmentRuntime?.connectionState ?? "connected";
+  const connectionState = environmentRuntime?.connectionState ?? "available";
+  const awaitingApproval = environmentRuntime?.connectionAwaitingApproval === true;
   const disconnected = connectionState !== "connected";
   const retryEnvironment = useRetryEnvironment();
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
@@ -166,9 +184,49 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   });
   const [resuming, setResuming] = useState(false);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [retryCooldownUntil, setRetryCooldownUntil] = useState<number | null>(null);
+  const retryCooldownExpired = useDeadlinePassed(retryCooldownUntil);
+  const retryCooldown =
+    retryCooldownUntil !== null && !retryCooldownExpired && connectionState !== "connected";
+  const activeBusyRunId = disconnected ? null : busyRunId;
+  const activeResuming = disconnected ? false : resuming;
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeRequestIdRef = useRef(0);
   const queuedRuns = workflow?.queuedRuns ?? [];
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and invalidates in-flight callbacks on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeRequestIdRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases in-flight ref locks immediately when the environment leaves connected state
+  useEffect(() => {
+    if (disconnected) {
+      activeRequestIdRef.current += 1;
+      busyRef.current = false;
+    }
+  }, [disconnected]);
+
+  const handleRetryConnection = () => {
+    if (
+      retryCooldown ||
+      connectionState === "connecting" ||
+      connectionState === "offline" ||
+      connectionState === "unsupported" ||
+      awaitingApproval
+    ) {
+      return;
+    }
+    setRetryCooldownUntil(Date.now() + RETRY_COOLDOWN_MS);
+    void retryEnvironment(target.environmentId);
+  };
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -215,16 +273,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       return;
     }
     if (action !== "steer" && action !== "remove") return;
+    if (disconnected) return;
+    const requestId = ++activeRequestIdRef.current;
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
-    const result =
+    const pending =
       action === "remove"
-        ? await cancel(buildCancelQueuedRunCommand({ ...target, runId }))
+        ? cancel(buildCancelQueuedRunCommand({ ...target, runId }))
         : workflow?.canSendNow
-          ? await resume({ ...target, input: { threadId: target.threadId, runId } })
+          ? resume({ ...target, input: { threadId: target.threadId, runId } })
           : workflow?.activeRun && workflow.canPromoteToSteer
-            ? await promote({
+            ? promote({
                 ...target,
                 input: {
                   threadId: target.threadId,
@@ -233,15 +293,30 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                 },
               })
             : null;
-    busyRef.current = false;
-    setBusyRunId(null);
+    const result = pending !== null ? await withQueueTimeout(pending) : null;
+    if (activeRequestIdRef.current === requestId) {
+      busyRef.current = false;
+      if (mountedRef.current) setBusyRunId(null);
+    }
+    if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
+    if (result === "timeout") {
+      Dialog.alert(
+        action === "remove"
+          ? m(msg("Could not remove queued message"))
+          : m(msg("Could not send queued message")),
+        m(msg("Try again.")),
+      );
+      return;
+    }
     if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       Dialog.alert(
         action === "remove"
           ? m(msg("Could not remove queued message"))
           : m(msg("Could not send queued message")),
-        errorDisplayMessage(error, m) ?? m(msg("Try again.")),
+        action === "remove"
+          ? m(msg("Try again."))
+          : (errorDisplayMessage(error, m) ?? m(msg("Try again."))),
       );
     }
   };
@@ -258,7 +333,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       {disconnected && queuedRuns.length > 0 ? (
         <View className="mt-3 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-subtle px-3.5 py-2.5">
           <View className="min-w-0 flex-1 flex-row items-center gap-2.5">
-            {connectionState === "connecting" || connectionState === "reconnecting" ? (
+            {!awaitingApproval &&
+            (connectionState === "connecting" || connectionState === "reconnecting") ? (
               <AppActivityIndicator size="small" colorClassName="accent-icon-muted" />
             ) : (
               <SymbolView
@@ -269,19 +345,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               />
             )}
             <Text className="min-w-0 flex-1 text-sm text-foreground-muted" numberOfLines={2}>
-              {connectionTone(
-                connectionState,
-                environmentRuntime?.connectionAwaitingApproval === true,
-                m,
-              )?.label ?? gt("Reconnecting…")}
+              {connectionTone(connectionState, awaitingApproval, m)?.label ?? gt("Reconnecting…")}
             </Text>
           </View>
-          {connectionState !== "offline" && connectionState !== "unsupported" ? (
+          {!awaitingApproval &&
+          connectionState !== "offline" &&
+          connectionState !== "unsupported" ? (
             <Button
               size="compact"
               tone="secondary"
               label={gt("Retry now")}
-              onPress={() => void retryEnvironment(target.environmentId)}
+              disabled={connectionState === "connecting" || retryCooldown}
+              onPress={handleRetryConnection}
             />
           ) : null}
         </View>
@@ -293,19 +368,29 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           </Text>
           <Button
             label={gt("Resume queue")}
-            disabled={disconnected || resuming || busyRunId !== null}
+            disabled={disconnected || activeResuming || activeBusyRunId !== null}
             onPress={async () => {
-              if (busyRef.current) return;
+              if (disconnected || busyRef.current) return;
+              const requestId = ++activeRequestIdRef.current;
               busyRef.current = true;
               setResuming(true);
-              const result = await resumeHeldQueue({
-                ...target,
-                input: { threadId: target.threadId },
-              });
-              busyRef.current = false;
-              setResuming(false);
+              const result = await withQueueTimeout(
+                resumeHeldQueue({
+                  ...target,
+                  input: { threadId: target.threadId },
+                }),
+              );
+              if (activeRequestIdRef.current === requestId) {
+                busyRef.current = false;
+                if (mountedRef.current) setResuming(false);
+              }
+              if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
+              if (result === "timeout") {
+                Dialog.alert(gt("Could not resume queue"), gt("Try again."));
+                return;
+              }
               // A usage limit holds the queue until the composer's Resume thread continues the run.
-              if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+              if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                 const error = squashAtomCommandFailure(result);
                 Dialog.alert(
                   gt("Could not resume queue"),
@@ -326,7 +411,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const controls = resolveThreadQueueRowControls({
-          busy: busyRunId !== null,
+          busy: activeBusyRunId !== null,
           disconnected,
           // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
           canPromoteToSteer:
@@ -344,7 +429,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         return (
           <View key={run.id} className="flex-row items-center border-b border-border bg-sheet">
             <QueueRowSwipeable
-              enabled={busyRunId === null && controls.canDismiss}
+              enabled={activeBusyRunId === null && controls.canDismiss}
               background={theme["--color-sheet"]}
               onRemove={() => void act(run.id, "remove")}
             >
@@ -440,7 +525,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"
                   >
                     <View className="min-h-9 flex-row items-center gap-1.5 rounded-full bg-primary px-4">
-                      {busyRunId === run.id ? (
+                      {activeBusyRunId === run.id ? (
                         <AppActivityIndicator
                           size="small"
                           colorClassName="accent-primary-foreground"

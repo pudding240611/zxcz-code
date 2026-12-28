@@ -257,6 +257,7 @@ export interface ThreadDetailScreenProps {
   readonly contentPresentation: ThreadContentPresentation;
   readonly screenTone: StatusTone;
   readonly connectionError: string | null;
+  readonly connectionAwaitingApproval?: boolean;
   readonly environmentLabel: string | null;
   readonly feedbackSubmissions: ReadonlyArray<CodexFeedbackSubmission>;
   readonly onDismissFeedback: (id: MessageId) => void;
@@ -865,13 +866,26 @@ function ThreadDetailBody(
     };
   })();
   const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
+  const [reconnectCooldownUntil, setReconnectCooldownUntil] = useState<number | null>(null);
+  const reconnectCooldownExpired = useDeadlinePassed(reconnectCooldownUntil);
+  const reconnectCooldown =
+    reconnectCooldownUntil !== null &&
+    !reconnectCooldownExpired &&
+    props.connectionStateLabel !== "connected";
+  const handleFloatingReconnect = () => {
+    if (reconnectCooldown || props.connectionStateLabel === "connecting") return;
+    setReconnectCooldownUntil(Date.now() + 3000);
+    props.onReconnectEnvironment();
+  };
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus(
       {
         connectionError: props.connectionError,
         connectionState: props.connectionStateLabel,
+        connectionAwaitingApproval: props.connectionAwaitingApproval === true,
+        retryDisabled: reconnectCooldown,
         environmentLabel: props.environmentLabel,
-        onReconnect: props.onReconnectEnvironment,
+        onReconnect: handleFloatingReconnect,
       },
       messages,
     );
