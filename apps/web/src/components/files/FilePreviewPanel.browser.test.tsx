@@ -1042,4 +1042,21 @@ describe("rendered Markdown footnotes across chunks", () => {
       expect(scroller.scrollTop).toBeLessThan(200);
     });
   });
+
+  it("keeps readOnly previews non-editable and skips asset streaming when truncated", async () => {
+    using _settings = setup();
+    state.file = {
+      relativePath: "remote.ts",
+      contents: "export const value = 1;\n",
+      byteLength: 512 * 1024,
+      truncated: true,
+      readOnly: true,
+    };
+    await using screen = await render(filePreview("remote.ts"));
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-file-content-focus]")).toBeNull();
+    });
+    expect(state.assetResources).toEqual([]);
+    expect(state.writeFile).not.toHaveBeenCalled();
+  });
 });

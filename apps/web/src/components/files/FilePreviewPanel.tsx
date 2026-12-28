@@ -1315,12 +1315,14 @@ export default function FilePreviewPanel({
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
+  const isRemoteWorkspace = cwd.split(/[\\/]/).includes(".zxcz-remote");
   const isVideo = relativePath !== null && isWorkspaceVideoPreviewPath(relativePath);
   const isAudio = relativePath !== null && !isVideo && isWorkspaceAudioPreviewPath(relativePath);
   const isImage = relativePath !== null && !isVideo && isWorkspaceImagePreviewPath(relativePath);
-  const isMedia = isImage || isVideo || isAudio;
+  const isMedia = !isRemoteWorkspace && (isImage || isVideo || isAudio);
   const isPdf = relativePath !== null && isPdfPreviewFile(relativePath);
   const isDocument =
+    !isRemoteWorkspace &&
     relativePath !== null &&
     (binaryPreviewKind({ name: relativePath }) !== null ||
       officePreviewKind({ name: relativePath }) !== null ||
@@ -1405,7 +1407,8 @@ export default function FilePreviewPanel({
   const markdownRenderable = isMarkdown && (file.data?.byteLength ?? 0) <= FULL_TEXT_MAX_BYTES;
   const renderMarkdown = markdownRenderable && renderMarkdownPreferred && revealHandled;
   const renderMermaid = isMermaid && renderMermaidPreferred && revealHandled;
-  const renderBrowserFile = isPdf || (isHtml && renderBrowserFilePreferred && revealHandled);
+  const renderBrowserFile =
+    !isRemoteWorkspace && (isPdf || (isHtml && renderBrowserFilePreferred && revealHandled));
   const renderTable = tableDelimiter !== null && renderTablePreferred && revealHandled;
   const renderedMode = isMermaid
     ? ("mermaid" as const)
@@ -1413,7 +1416,7 @@ export default function FilePreviewPanel({
       ? ("markdown" as const)
       : tableDelimiter
         ? ("table" as const)
-        : isHtml
+        : isHtml && !isRemoteWorkspace
           ? ("html" as const)
           : null;
   const canToggleRendered =
@@ -1429,9 +1432,11 @@ export default function FilePreviewPanel({
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
     !isDocument;
+  const isReadOnlyFile = isRemoteWorkspace || file.data?.readOnly === true;
   const mayOpenEditor =
     previewPath !== null &&
     !isHostFile &&
+    !isReadOnlyFile &&
     canWriteFiles &&
     file.error === null &&
     !file.data?.truncated &&
@@ -1454,6 +1459,7 @@ export default function FilePreviewPanel({
   const showsLargeText =
     previewPath !== null &&
     attachment === undefined &&
+    !isReadOnlyFile &&
     !isMedia &&
     !renderBrowserFile &&
     !isDocument &&
@@ -1522,6 +1528,7 @@ export default function FilePreviewPanel({
         : setRenderBrowserFilePreferred;
   const canOpenInBrowser =
     canOperatePreview &&
+    !isRemoteWorkspace &&
     previewPath !== null &&
     attachment === undefined &&
     !isVideo &&
@@ -1781,7 +1788,7 @@ export default function FilePreviewPanel({
               htmlRender={attachment.htmlRender === true}
               threadRef={threadRef}
             />
-          ) : relativePath && isVideo && absolutePath ? (
+          ) : relativePath && isVideo && !isRemoteWorkspace && absolutePath ? (
             <WorkspaceVideoPreview
               key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
               environmentId={environmentId}
@@ -1792,7 +1799,7 @@ export default function FilePreviewPanel({
               name={relativePath}
               workspaceMutationId={workspaceMutationId}
             />
-          ) : relativePath && isAudio && absolutePath ? (
+          ) : relativePath && isAudio && !isRemoteWorkspace && absolutePath ? (
             <WorkspaceAudioPreview
               key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
               environmentId={environmentId}
@@ -1803,7 +1810,7 @@ export default function FilePreviewPanel({
               name={relativePath}
               workspaceMutationId={workspaceMutationId}
             />
-          ) : relativePath && isImage && absolutePath ? (
+          ) : relativePath && isImage && !isRemoteWorkspace && absolutePath ? (
             <WorkspaceImagePreview
               key={absolutePath}
               environmentId={environmentId}
@@ -1846,6 +1853,7 @@ export default function FilePreviewPanel({
             />
           ) : relativePath &&
             absolutePath &&
+            !isRemoteWorkspace &&
             (isDocument || file.readError?.failure === "binary_file") ? (
             <WorkspaceDocumentPreview
               key={`${environmentId}:${absolutePath}`}
@@ -1909,7 +1917,7 @@ export default function FilePreviewPanel({
                 threadRef={threadRef}
                 contents={file.data.contents}
                 workspaceMutationId={workspaceMutationId}
-                readOnly={file.data.truncated || isHostFile || !canWriteFiles}
+                readOnly={isReadOnlyFile || file.data.truncated || isHostFile || !canWriteFiles}
                 onPendingChange={onPendingChange}
               />
             ) : tableDelimiter && renderTable ? (
@@ -1919,7 +1927,7 @@ export default function FilePreviewPanel({
                 text={file.data.contents}
                 delimiter={tableDelimiter}
               />
-            ) : file.data.truncated || isHostFile || !canWriteFiles ? (
+            ) : isReadOnlyFile || file.data.truncated || isHostFile || !canWriteFiles ? (
               <SourceFilePreview
                 name={relativePath}
                 text={file.data.contents}

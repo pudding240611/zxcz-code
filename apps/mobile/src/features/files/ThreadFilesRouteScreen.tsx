@@ -281,16 +281,18 @@ function FileContent(props: {
   const reservedHeaderInset = props.truncated ? barOverlap : 0;
   const isMarkdown = isMarkdownPreviewFile(props.relativePath);
   const delimiter = filePreviewDelimiter({ name: props.relativePath });
+  const isRemoteWorkspace = props.cwd.split(/[\\/]/).includes(".zxcz-remote");
   const isBrowserFile = isWorkspaceBrowserPreviewPath(props.relativePath);
   const isImageFile = isWorkspaceImagePreviewPath(props.relativePath);
   const isVideoFile = isVideoPreviewFile(props.relativePath);
   const isAudioFile = isAudioPreviewFile(props.relativePath);
   const isEpubFile = filePreviewKind({ name: props.relativePath }) === "epub";
   const needsAssetUrl =
-    isVideoFile ||
-    isAudioFile ||
-    isEpubFile ||
-    (props.activeMode === "preview" && (isImageFile || isBrowserFile));
+    !isRemoteWorkspace &&
+    (isVideoFile ||
+      isAudioFile ||
+      isEpubFile ||
+      (props.activeMode === "preview" && (isImageFile || isBrowserFile)));
 
   if (needsAssetUrl && props.previewFailure !== null) {
     return (
@@ -302,7 +304,7 @@ function FileContent(props: {
     );
   }
 
-  if (isVideoFile) {
+  if (!isRemoteWorkspace && isVideoFile) {
     return (
       <WorkspaceFileVideoPreview
         name={basename(props.relativePath)}
@@ -315,7 +317,7 @@ function FileContent(props: {
     );
   }
 
-  if (isAudioFile) {
+  if (!isRemoteWorkspace && isAudioFile) {
     return props.previewUri === null ? (
       <FilePreviewLoading message={gt("Loading file...")} />
     ) : (
@@ -327,7 +329,7 @@ function FileContent(props: {
     );
   }
 
-  if (isEpubFile)
+  if (!isRemoteWorkspace && isEpubFile)
     return (
       <EpubFilePreview
         uri={props.previewUri}
@@ -336,7 +338,7 @@ function FileContent(props: {
       />
     );
 
-  if (props.activeMode === "preview" && isImageFile) {
+  if (!isRemoteWorkspace && props.activeMode === "preview" && isImageFile) {
     if (isSvgImagePreviewFile(props.relativePath)) {
       return <WorkspaceFileWebPreview uri={props.previewUri} environmentId={props.environmentId} />;
     }
@@ -350,7 +352,7 @@ function FileContent(props: {
     );
   }
 
-  if (props.activeMode === "preview" && isBrowserFile) {
+  if (!isRemoteWorkspace && props.activeMode === "preview" && isBrowserFile) {
     return <WorkspaceFileWebPreview uri={props.previewUri} environmentId={props.environmentId} />;
   }
 
@@ -738,14 +740,26 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       : targetLine !== null && filePreviewDelimiter({ name: relativePath ?? "" }) !== null
         ? "source"
         : defaultViewMode(relativePath);
-  const resolvedActiveMode =
-    isVideoFile || isAudioFile || isEpubFile ? "preview" : canPreview ? activeMode : "source";
+  const isRemoteWorkspace = cwd !== null && cwd.split(/[\\/]/).includes(".zxcz-remote");
+  const resolvedActiveMode = isRemoteWorkspace
+    ? isBrowserFile
+      ? "source"
+      : canPreview && !isVideoFile && !isAudioFile && !isEpubFile
+        ? activeMode
+        : "source"
+    : isVideoFile || isAudioFile || isEpubFile
+      ? "preview"
+      : canPreview
+        ? activeMode
+        : "source";
   // Metadata is needed only to distinguish directories; file contents can load concurrently.
-  const needsFileContents = needsWorkspaceFileContents({
-    relativePath,
-    metadataKind: metadata.data?.kind,
-    activeMode: resolvedActiveMode,
-  });
+  const needsFileContents = isRemoteWorkspace
+    ? relativePath !== null && directoryPath === null
+    : needsWorkspaceFileContents({
+        relativePath,
+        metadataKind: metadata.data?.kind,
+        activeMode: resolvedActiveMode,
+      });
   const fileQuery = useEnvironmentQuery(
     canReadFiles &&
       environmentId !== null &&
@@ -764,12 +778,16 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     environmentId,
     threadId,
     absolutePath:
-      fileData?.truncated === true && fileData.byteLength <= MOBILE_FULL_FILE_MAX_BYTES
+      !isRemoteWorkspace &&
+      fileData?.truncated === true &&
+      fileData.readOnly !== true &&
+      fileData.byteLength <= MOBILE_FULL_FILE_MAX_BYTES
         ? targetPath
         : null,
     revision: `${fileData?.byteLength ?? 0}:${fileRefreshCount}`,
   });
   const assetPreviewPath =
+    !isRemoteWorkspace &&
     !metadataPending &&
     directoryPath === null &&
     (isBrowserFile || isImageFile || isVideoFile || isAudioFile || isEpubFile)
@@ -786,7 +804,9 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   // The server reads only UTF-8. Like web, a file it rejects is decoded from its downloaded bytes,
   // which covers GBK/GB18030; mobile never saves, so the decoded text cannot rewrite the file.
   const needsDecodedText =
-    isProjectReadFileError(fileQuery.failure) && fileQuery.failure.failure === "binary_file";
+    !isRemoteWorkspace &&
+    isProjectReadFileError(fileQuery.failure) &&
+    fileQuery.failure.failure === "binary_file";
   const decodedTextResource = useMemo<AssetResource | null>(() => {
     if (!needsDecodedText || targetPath === null || relativePath === null) return null;
     if (threadId !== null) {
