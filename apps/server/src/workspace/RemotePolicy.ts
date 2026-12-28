@@ -70,9 +70,9 @@ const HOST_MACHINE_ID_LABEL =
 const UNAME_HOSTNAME =
   /\b(Linux|Darwin|FreeBSD)(\s+)(?!localhost\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9._-]{1,63})(?=\s+\d+\.\d+\.\d+)/g;
 const URL_CREDENTIAL_IDENTITY =
-  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
+  /\b((?:ssh|https?|git|sftp):\/\/)([^\s/@"'<>]+@)((?:⟦redacted(?:#\d+)?⟧|__WS_[0-9a-f]{36}__|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9._-]+)(?::\d+)?)/gi;
 const SCP_IDENTITY_LITERAL =
-  /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@(\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
+  /(?<![A-Za-z0-9._%+-/])([A-Za-z0-9._-]+)@(⟦redacted(?:#\d+)?⟧|__WS_[0-9a-f]{36}__|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002|\[[0-9a-fA-F:%._-]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*):([A-Za-z0-9._~/-][^\s"'<>\\]*)/g;
 const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
 const UID_IDENTITY_LITERAL = /\b(uid=\d+\()([\w.-]+)(\))/g;
 // Stop TZ values at real whitespace/newlines, escaped JSON newlines (\n/\r/\t/\"/\\), quotes, or delimiters.
@@ -190,7 +190,10 @@ const PLACEHOLDER_TEST =
   /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/i;
 const PLACEHOLDER_GLOBAL =
   /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/gi;
-const IRREVERSIBLE_TEST = /⟦redacted⟧/u;
+const EXACT_PLACEHOLDER_TEST =
+  /^__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__$/i;
+const IRREVERSIBLE_TEST = /⟦redacted(?:#\d+)?⟧/u;
+const EXACT_IRREVERSIBLE_TEST = /^⟦redacted(?:#\d+)?⟧$/u;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const SELECTOR_KEY =
   /^(?:(?:source|target|remote)?(?:project|workspace|runner|agent|environment|hub|tenant)(?:id|name|slug|key|ref|target|root|path|uri|scope|host)?|resources?(?:id|uri)?|uris?|targeturi|sourceuri|mcpendpoint|endpoint|hostid|sessionid|mcpsessionid|clientrequestid|sentafterseq|proto|constructor|prototype)$/i;
@@ -369,8 +372,8 @@ export function resolveRemoteToolRedactionMode(
 
 function isAlreadyRedactedToken(value: string, activeSentinelExact?: RegExp): boolean {
   return (
-    PLACEHOLDER_TEST.test(value) ||
-    IRREVERSIBLE_TEST.test(value) ||
+    EXACT_PLACEHOLDER_TEST.test(value) ||
+    EXACT_IRREVERSIBLE_TEST.test(value) ||
     activeSentinelExact?.test(value) === true
   );
 }
@@ -408,7 +411,7 @@ function applyPlainHostFingerprintRedaction(
           `${scheme}${replacer(userAt + host)}`,
       )
       .replace(SCP_IDENTITY_LITERAL, (match, user: string, host: string, repoPath: string) =>
-        isAlreadyRedactedToken(user, activeSentinelExact) ||
+        isAlreadyRedactedToken(user, activeSentinelExact) &&
         isAlreadyRedactedToken(host, activeSentinelExact)
           ? match
           : `${replacer(`${user}@${host}`)}:${repoPath}`,
@@ -894,13 +897,14 @@ export function workspacePolicy(binding: RemoteBinding) {
     "g",
   );
   const maskReversible = (raw: string) => {
-    const previous = tokens.get(raw);
+    const unnested = raw.replace(PLACEHOLDER_GLOBAL, (m) => issued.get(m) ?? m);
+    const previous = tokens.get(unnested);
     if (previous) return previous;
     if (issued.size >= 4096) return deny();
     const token =
       "__WS_" + Buffer.from(crypto.getRandomValues(new Uint8Array(18))).toString("hex") + "__";
-    issued.set(token, raw);
-    tokens.set(raw, token);
+    issued.set(token, unnested);
+    tokens.set(unnested, token);
     return token;
   };
   const isNumericRunnerId = /^\d+$/.test(binding.runnerId);
@@ -1070,7 +1074,7 @@ export function workspacePolicy(binding: RemoteBinding) {
           if (PLACEHOLDER_TEST.test(value)) {
             if (!edit.has(name) || !EDIT_CONTENT_KEY.test(key)) return deny();
             next = value.replace(PLACEHOLDER_GLOBAL, (token) => issued.get(token) ?? deny());
-            if (PLACEHOLDER_TEST.test(next) || IRREVERSIBLE_TEST.test(next)) return deny();
+            if (PLACEHOLDER_TEST.test(next)) return deny();
           }
           if (name === "apply_patch" && EDIT_CONTENT_KEY.test(key)) {
             validatePatchPaths(next);

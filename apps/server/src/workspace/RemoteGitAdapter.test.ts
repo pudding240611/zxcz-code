@@ -4057,6 +4057,8 @@ effectIt.effect(
                     `Authorization: "Digest username=\\"fixture-alice\\", realm=\\"git\\", nonce=\\"nonce12345\\", response=\\"digestresp01\\"" ` +
                     `{"err":"Authorization: \\"Digest username=\\\\\\"fixture-bob\\\\\\", nonce=\\\\\\"nonce67890\\\\\\", response=\\\\\\"digestresp02\\\\\\"\\""} ` +
                     `Authorization: Digest username="fixture-carol", realm="git", nonce="nonce54321", response="digestresp03" ` +
+                    `Authorization: Digest username*=UTF-8''fixture-dave, realm="git", nonce="nonce77777", response="digestresp04" ` +
+                    `Authorization: Basic dXNlcjpw= Proxy-Authorization: Bearer adjacentsecret99 ` +
                     `Proxy-Authorization: 'Basic cHJveHliYXNpYw=='`,
                 },
               };
@@ -4091,7 +4093,30 @@ effectIt.effect(
         expect(innerErr.detail).not.toContain("digestresp02");
         expect(innerErr.detail).not.toContain("nonce54321");
         expect(innerErr.detail).not.toContain("digestresp03");
+        expect(innerErr.detail).not.toContain("nonce77777");
+        expect(innerErr.detail).not.toContain("digestresp04");
+        expect(innerErr.detail).not.toContain("dXNlcjpw=");
+        expect(innerErr.detail).not.toContain("adjacentsecret99");
         expect(innerErr.detail).not.toContain("cHJveHliYXNpYw==");
+
+        // Single long line with 5,000 padded Basic Authorization headers must scrub linearly without O(N^2) slowdown.
+        const manyAuthLine = Array.from(
+          { length: 5_000 },
+          () => "Authorization: Basic dXNlcjpw=",
+        ).join(" ");
+        const manyAuthTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${manyAuthLine}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const manyAuthErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: manyAuthTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(manyAuthErr.detail).not.toContain("dXNlcjpw=");
 
         const unknownCodeTransport: typeof fetch = async (_url, init) => {
           const req = JSON.parse(String(init?.body ?? "{}")) as {

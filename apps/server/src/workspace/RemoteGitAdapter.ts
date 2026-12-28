@@ -78,9 +78,10 @@ const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
 const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization)\s*[:=]\s*/gi;
-const AUTH_SCHEME_PREFIX_PATTERN = /^(Bearer|Basic|Digest|Token|Negotiate)\s+/i;
-const AUTH_PARAM_KEY_PATTERN = /^[A-Za-z0-9_-]+\s*=\s*/;
-const AUTH_PARAM_SEP_PATTERN = /^[\s,]+/;
+const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[ \t]+/iy;
+const DIGEST_PARAM_KEY_STICKY = /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[ \t]*=[ \t]*/y;
+const AUTH_PARAM_SEP_STICKY = /(?:[ \t]*,[ \t]*|[ \t]+)/y;
+const AUTH_HEADER_NAME_EXACT = /^(?:Proxy-)?Authorization$/i;
 
 function scanQuotedAuthSpan(text: string, start: number, end: number): number {
   if (start >= end) return -1;
@@ -123,39 +124,58 @@ function scanBareAuthToken(text: string, start: number, end: number): number {
   return i;
 }
 
+function scanDigestParamBareValue(text: string, start: number, end: number): number {
+  let i = start;
+  while (i < end && !/[\s",;}\]]/.test(text[i]!)) {
+    i += 1;
+  }
+  return i;
+}
+
 function scrubInlineAuthHeaders(text: string): string {
   let out = "";
   let cursor = 0;
+  let cachedNl = -2;
   for (const match of text.matchAll(AUTH_HEADER_PREFIX_PATTERN)) {
     const matchStart = match.index;
     if (matchStart < cursor) continue;
     const header = match[1]!;
     const valueStart = matchStart + match[0].length;
-    const nl = text.indexOf("\n", valueStart);
-    let lineEnd = nl === -1 ? text.length : nl;
+    if (cachedNl !== -1 && valueStart > cachedNl) {
+      cachedNl = text.indexOf("\n", valueStart);
+    }
+    let lineEnd = cachedNl === -1 ? text.length : cachedNl;
     if (lineEnd > valueStart && text[lineEnd - 1] === "\r") {
       lineEnd -= 1;
     }
+    if (text.startsWith(REDACTED_SECRET, valueStart)) {
+      out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
+      cursor = valueStart + REDACTED_SECRET.length;
+      continue;
+    }
     let valueEnd = scanQuotedAuthSpan(text, valueStart, lineEnd);
     if (valueEnd === -1) {
-      const rest = text.slice(valueStart, lineEnd);
-      const schemeMatch = AUTH_SCHEME_PREFIX_PATTERN.exec(rest);
-      if (schemeMatch) {
-        const afterScheme = valueStart + schemeMatch[0].length;
+      AUTH_SCHEME_STICKY.lastIndex = valueStart;
+      const schemeMatch = AUTH_SCHEME_STICKY.exec(text);
+      if (schemeMatch && schemeMatch.index + schemeMatch[0].length <= lineEnd) {
+        const afterScheme = schemeMatch.index + schemeMatch[0].length;
         const scheme = schemeMatch[1]!.toLowerCase();
-        if (scheme === "digest" || AUTH_PARAM_KEY_PATTERN.test(text.slice(afterScheme, lineEnd))) {
+        if (scheme === "digest") {
           let p = afterScheme;
           let lastEnd = afterScheme;
           while (p < lineEnd) {
-            const paramMatch = AUTH_PARAM_KEY_PATTERN.exec(text.slice(p, lineEnd));
-            if (!paramMatch) break;
-            p += paramMatch[0].length;
+            DIGEST_PARAM_KEY_STICKY.lastIndex = p;
+            const paramMatch = DIGEST_PARAM_KEY_STICKY.exec(text);
+            if (!paramMatch || paramMatch.index + paramMatch[0].length > lineEnd) break;
+            if (AUTH_HEADER_NAME_EXACT.test(paramMatch[1]!)) break;
+            p = paramMatch.index + paramMatch[0].length;
             const qEnd = scanQuotedAuthSpan(text, p, lineEnd);
-            p = qEnd !== -1 ? qEnd : scanBareAuthToken(text, p, lineEnd);
+            p = qEnd !== -1 ? qEnd : scanDigestParamBareValue(text, p, lineEnd);
             lastEnd = p;
-            const sepMatch = AUTH_PARAM_SEP_PATTERN.exec(text.slice(p, lineEnd));
-            if (!sepMatch) break;
-            p += sepMatch[0].length;
+            AUTH_PARAM_SEP_STICKY.lastIndex = p;
+            const sepMatch = AUTH_PARAM_SEP_STICKY.exec(text);
+            if (!sepMatch || sepMatch.index + sepMatch[0].length > lineEnd) break;
+            p = sepMatch.index + sepMatch[0].length;
           }
           valueEnd =
             lastEnd > afterScheme ? lastEnd : scanBareAuthToken(text, afterScheme, lineEnd);

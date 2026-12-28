@@ -2967,6 +2967,77 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     ],
   });
 
+  // Literal "⟦redacted⟧" inside a host path must never bypass host path redaction (irreversible or reversible).
+  const literalRedactedPath = "/Users/fixture-user/⟦redacted⟧/secret.txt";
+  expect(numericRunnerPolicy.redactMetadata(literalRedactedPath)).not.toContain(
+    "/Users/fixture-user",
+  );
+  const maskedLiteralRedactedPath = numericRunnerPolicy.redact(literalRedactedPath, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLiteralRedactedPath).not.toContain("/Users/fixture-user");
+  expect(maskedLiteralRedactedPath).not.toContain("secret.txt");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "lit.txt",
+          edits: [{ old_text: maskedLiteralRedactedPath, new_text: maskedLiteralRedactedPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "lit.txt",
+        edits: [{ old_text: literalRedactedPath, new_text: literalRedactedPath }],
+      },
+    ],
+  });
+
+  // Binding remoteProject embedded in a host path or SCP host must never leave host path/user unredacted,
+  // and reversible plain-text + JSON modes must round-trip cleanly in a single unmask pass.
+  const projBindingPolicy = workspacePolicy({ ...binding, remoteProject: "my-proj" });
+  const projPathText = "/Users/fixture-user/my-proj/secret.txt";
+  const projScpText = "fixture-alice@my-proj:org/repo.git";
+  expect(projBindingPolicy.redactMetadata(projPathText)).not.toContain("/Users/fixture-user");
+  expect(projBindingPolicy.redactMetadata(projScpText)).not.toContain("fixture-alice@");
+  const maskedProjPath = projBindingPolicy.redact(projPathText, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedProjPath).not.toContain("/Users/fixture-user");
+  expect(maskedProjPath).not.toContain("secret.txt");
+  const maskedProjScp = projBindingPolicy.redact(projScpText, {
+    reversible: true,
+    mode: "strict",
+  }) as string;
+  expect(maskedProjScp).not.toContain("fixture-alice@");
+  expect(
+    projBindingPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "proj.txt",
+          edits: [
+            { old_text: maskedProjPath, new_text: maskedProjPath },
+            { old_text: maskedProjScp, new_text: maskedProjScp },
+          ],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "proj.txt",
+        edits: [
+          { old_text: projPathText, new_text: projPathText },
+          { old_text: projScpText, new_text: projScpText },
+        ],
+      },
+    ],
+  });
+
   // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)
   // round-trips byte-for-byte through reversible read_files -> edit_project_files.
   const winJsonSource = [
