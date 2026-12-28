@@ -315,7 +315,7 @@ it("enables branch & commit scopes on remote sub-repos when subRepoHistorySuppor
   const repoTrigger = page.getByRole("button", { name: /^Repository: frontend$/ });
   await expect.element(repoTrigger).toBeVisible();
   await userEvent.click(repoTrigger);
-  const backendItem = page.getByRole("menuitemradio", { name: /^backend$/ });
+  const backendItem = page.getByRole("menuitemradio", { name: /^backend\b/ });
   await expect.element(backendItem).toBeVisible();
   await userEvent.click(backendItem);
   await expect.element(page.getByRole("button", { name: /^Repository: backend$/ })).toBeVisible();
