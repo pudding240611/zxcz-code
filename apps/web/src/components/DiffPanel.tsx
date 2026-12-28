@@ -433,6 +433,8 @@ export default function DiffPanel({
     gitRepositories.find((repository) => repository.repositoryPath === gitRepositoryPath) ??
     (threadFolderIsRepo ? null : (gitRepositories[0] ?? null));
   const isRemoteSubRepo = gitRepository?.remoteSubRepo === true;
+  const remoteSubRepoHistoryLimited =
+    isRemoteSubRepo && gitStatusQuery.data?.subRepoHistorySupported !== true;
   const remoteSubReposTruncated =
     !threadFolderIsRepo && gitStatusQuery.data?.subReposTruncated === true;
   const gitCwd = gitRepository?.cwd ?? activeCwd;
@@ -458,9 +460,10 @@ export default function DiffPanel({
     storedDiffSelection.kind !== "tool-call"
       ? { kind: "turn", turnId: latestTurn.runId, filePath: null, revealRequestId: 0 }
       : storedDiffSelection;
-  // Remote sub-repositories only support working-tree diffs; route any branch/commit selection to unstaged.
+  // Legacy remote sub-repositories without sub_repo_git_tools only support working-tree diffs.
   const diffSelection: DiffPanelSelection =
-    isRemoteSubRepo && (baseDiffSelection.kind === "branch" || baseDiffSelection.kind === "commit")
+    remoteSubRepoHistoryLimited &&
+    (baseDiffSelection.kind === "branch" || baseDiffSelection.kind === "commit")
       ? { kind: "unstaged" }
       : baseDiffSelection;
   const rememberedBaseRef = useDiffPanelStore((state) =>
@@ -585,7 +588,7 @@ export default function DiffPanel({
   const branchDiffPreview = useEnvironmentQuery(branchDiffPreviewAtom, messages);
   const branchDiffPreviewIsPending = useEnvironmentQueryRefresh(branchDiffPreviewAtom).isPending;
   const branchCommitsQuery = useEnvironmentQuery(
-    visible && isGitRepo && !isRemoteSubRepo && canReadFiles && activeThread && gitCwd
+    visible && isGitRepo && !remoteSubRepoHistoryLimited && canReadFiles && activeThread && gitCwd
       ? reviewEnvironment.branchCommits({
           environmentId: activeThread.environmentId,
           input: {
@@ -816,7 +819,10 @@ export default function DiffPanel({
     return currentLoadDiffFiles(fileDiff);
   });
   const canSelectBranchBase =
-    canReadFiles && canRefreshGitDiff && !isRemoteSubRepo && selectedGitScope === "branch";
+    canReadFiles &&
+    canRefreshGitDiff &&
+    !remoteSubRepoHistoryLimited &&
+    selectedGitScope === "branch";
   const branchRefsCwd = branchDiffPreview.data?.cwd ?? gitCwd;
   const localBranchRefs = useEnvironmentQuery(
     canSelectBranchBase && activeThread && branchRefsCwd
@@ -1099,7 +1105,7 @@ export default function DiffPanel({
     if (nextPath === (gitRepository?.repositoryPath ?? null)) return;
     setGitRepositoryPath(nextPath);
     const nextRepo = gitRepositories.find((repository) => repository.repositoryPath === nextPath);
-    if (nextRepo?.remoteSubRepo) {
+    if (nextRepo?.remoteSubRepo && gitStatusQuery.data?.subRepoHistorySupported !== true) {
       selectBranchBaseRef(null);
       selectGitScope("unstaged");
       return;
@@ -1192,7 +1198,11 @@ export default function DiffPanel({
             <DropdownMenuRadioGroup value={selectedScopeValue} onValueChange={selectScopeValue}>
               {turnDiffsOnly ? null : (
                 <>
-                  <DropdownMenuRadioItem value="branch" closeOnClick disabled={isRemoteSubRepo}>
+                  <DropdownMenuRadioItem
+                    value="branch"
+                    closeOnClick
+                    disabled={remoteSubRepoHistoryLimited}
+                  >
                     <span>
                       <T>Changes</T>
                     </span>
@@ -1243,7 +1253,7 @@ export default function DiffPanel({
             {turnDiffsOnly ? null : (
               <DropdownMenuSub
                 onOpenChange={(open) => {
-                  if (isRemoteSubRepo) {
+                  if (remoteSubRepoHistoryLimited) {
                     setOpenCommitMenu(null);
                     return;
                   }
@@ -1257,7 +1267,7 @@ export default function DiffPanel({
                   <T>Commits</T>
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent className="max-h-80 max-w-96">
-                  {isRemoteSubRepo ? (
+                  {remoteSubRepoHistoryLimited ? (
                     <DropdownMenuItem disabled>
                       <T>Only uncommitted changes are supported for remote sub-repositories.</T>
                     </DropdownMenuItem>

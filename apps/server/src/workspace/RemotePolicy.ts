@@ -502,6 +502,7 @@ export interface ZxczV1InitCapabilities {
   readonly arch?: string | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly supportedTools?: ReadonlySet<string> | undefined;
+  readonly subRepoGitTools?: ReadonlySet<string> | undefined;
   readonly gitSnapshot: boolean;
   readonly multiRepo: boolean;
 }
@@ -629,6 +630,23 @@ function parseSupportedToolsCapability(value: unknown): ReadonlySet<string> | un
   return parsed.size > 0 ? parsed : undefined;
 }
 
+function parseSubRepoGitToolsCapability(value: unknown): ReadonlySet<string> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length > MAX_CAPABILITY_TOOLS) {
+    return new Set<string>();
+  }
+  const parsed = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || !SAFE_TOOL_NAME.test(item)) {
+      return new Set<string>();
+    }
+    parsed.add(item);
+  }
+  return parsed;
+}
+
 export function parseZxczV1InitCapabilities(
   initRes: Readonly<Record<string, unknown>>,
 ): ZxczV1InitCapabilities | undefined {
@@ -659,6 +677,7 @@ export function parseZxczV1InitCapabilities(
       ? zxcz.max_output_bytes
       : undefined;
   const supportedTools = parseSupportedToolsCapability(zxcz.supported_tools);
+  const subRepoGitTools = parseSubRepoGitToolsCapability(zxcz.sub_repo_git_tools);
   return {
     surface: "zxcz-v1",
     currentAdmissionSeq: zxcz.current_admission_seq,
@@ -668,6 +687,7 @@ export function parseZxczV1InitCapabilities(
     ...(arch !== undefined ? { arch } : {}),
     ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
     ...(supportedTools !== undefined ? { supportedTools } : {}),
+    ...(subRepoGitTools !== undefined ? { subRepoGitTools } : {}),
     gitSnapshot: zxcz.git_snapshot === true,
     multiRepo: zxcz.multi_repo === true,
   };
