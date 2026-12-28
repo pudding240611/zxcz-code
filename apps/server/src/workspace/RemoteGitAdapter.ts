@@ -77,11 +77,15 @@ import {
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
-const AUTH_HEADER_PREFIX_PATTERN = /\b((?:Proxy-)?Authorization)\s*[:=]\s*/gi;
-const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n]+/iy;
-const DIGEST_PARAM_KEY_STICKY = /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[^\S\r\n]*=[^\S\r\n]*/y;
-const AUTH_PARAM_SEP_STICKY = /(?:[^\S\r\n]*,[^\S\r\n]*|[^\S\r\n]+)/y;
+const AUTH_HEADER_PREFIX_PATTERN =
+  /\b((?:Proxy-)?Authorization)[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*/gi;
+const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n\u2028\u2029]+/iy;
+const DIGEST_PARAM_KEY_STICKY =
+  /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[^\S\r\n\u2028\u2029]*=[^\S\r\n\u2028\u2029]*/y;
+const AUTH_PARAM_SEP_STICKY =
+  /(?:[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+)/y;
 const AUTH_HEADER_NAME_EXACT = /^(?:Proxy-)?Authorization$/i;
+const LINE_TERMINATOR_GLOBAL = /[\r\n\u2028\u2029]/g;
 
 function scanQuotedAuthSpan(text: string, start: number, end: number): number {
   if (start >= end) return -1;
@@ -135,19 +139,18 @@ function scanDigestParamBareValue(text: string, start: number, end: number): num
 function scrubInlineAuthHeaders(text: string): string {
   let out = "";
   let cursor = 0;
-  let cachedNl = -2;
+  let cachedLt = -2;
   for (const match of text.matchAll(AUTH_HEADER_PREFIX_PATTERN)) {
     const matchStart = match.index;
     if (matchStart < cursor) continue;
     const header = match[1]!;
     const valueStart = matchStart + match[0].length;
-    if (cachedNl !== -1 && valueStart > cachedNl) {
-      cachedNl = text.indexOf("\n", valueStart);
+    if (cachedLt !== -1 && valueStart > cachedLt) {
+      LINE_TERMINATOR_GLOBAL.lastIndex = valueStart;
+      const ltMatch = LINE_TERMINATOR_GLOBAL.exec(text);
+      cachedLt = ltMatch ? ltMatch.index : -1;
     }
-    let lineEnd = cachedNl === -1 ? text.length : cachedNl;
-    if (lineEnd > valueStart && text[lineEnd - 1] === "\r") {
-      lineEnd -= 1;
-    }
+    const lineEnd = cachedLt === -1 ? text.length : cachedLt;
     if (text.startsWith(REDACTED_SECRET, valueStart)) {
       out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
       cursor = valueStart + REDACTED_SECRET.length;

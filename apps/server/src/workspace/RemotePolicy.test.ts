@@ -3084,6 +3084,41 @@ it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, 
     ],
   });
 
+  // Plain-text reversible mode uses transient non-word sentinels so long composite hostnames
+  // (up to 64 chars) never overflow or split __WS_...__ mid-placeholder, and composite FQDNs redact whole.
+  const longUname = `Linux east-my-proj-${"a".repeat(39)} 6.1.0`;
+  const longComputerName = `ComputerName: ${"a".repeat(50)}-my-proj`;
+  const over64ComputerName = `ComputerName: ${"b".repeat(60)}-my-proj-tail`;
+  const compositeFqdn = "east-my-proj.ts.net";
+  const longCompositeText = [longUname, longComputerName, over64ComputerName, compositeFqdn].join(
+    "\n",
+  );
+  const strictLongComposite = projBindingPolicy.redactMetadata(longCompositeText) as string;
+  expect(strictLongComposite).not.toContain("my-proj");
+  expect(strictLongComposite).not.toContain("east-");
+  expect(strictLongComposite).not.toContain(".ts.net");
+  const maskedLongComposite = projBindingPolicy.redact(longCompositeText, {
+    reversible: true,
+    mode: "strict",
+  }) as string;
+  expect(maskedLongComposite).not.toContain("my-proj");
+  expect(maskedLongComposite).not.toContain("east-");
+  expect(maskedLongComposite).not.toContain(".ts.net");
+  expect(
+    projBindingPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "long.txt",
+          edits: [{ old_text: maskedLongComposite, new_text: maskedLongComposite }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      { path: "long.txt", edits: [{ old_text: longCompositeText, new_text: longCompositeText }] },
+    ],
+  });
+
   // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)
   // round-trips byte-for-byte through reversible read_files -> edit_project_files.
   const winJsonSource = [

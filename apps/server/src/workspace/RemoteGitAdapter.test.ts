@@ -4061,6 +4061,9 @@ effectIt.effect(
                     `Authorization: Basic dXNlcjpw= Proxy-Authorization: Bearer adjacentsecret99 ` +
                     `Proxy-Authorization=Basic\u00A0Zml4OnB3 Authorization: Bearer\u00A0nbspbearertok ` +
                     `Authorization: Digest\u00A0username="fixture-eve",\u00A0nonce="nbspnonce88",\u00A0response="nbspresp99" ` +
+                    `Authorization: Basic\u2028Authorization: Bearer lssecret123\u2029` +
+                    `Authorization: Basic\u2029Proxy-Authorization: Token pstok456\r` +
+                    `Authorization: Basic\rAuthorization: Bearer crsecret789 ` +
                     `Proxy-Authorization: 'Basic cHJveHliYXNpYw=='`,
                 },
               };
@@ -4103,6 +4106,9 @@ effectIt.effect(
         expect(innerErr.detail).not.toContain("nbspbearertok");
         expect(innerErr.detail).not.toContain("nbspnonce88");
         expect(innerErr.detail).not.toContain("nbspresp99");
+        expect(innerErr.detail).not.toContain("lssecret123");
+        expect(innerErr.detail).not.toContain("pstok456");
+        expect(innerErr.detail).not.toContain("crsecret789");
         expect(innerErr.detail).not.toContain("cHJveHliYXNpYw==");
 
         // Single long line with 5,000 padded Basic Authorization headers must scrub linearly without O(N^2) slowdown.

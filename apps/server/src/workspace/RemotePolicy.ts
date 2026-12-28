@@ -57,13 +57,14 @@ const IPV6_LITERAL = new RegExp(
   "gi",
 );
 const SAFE_IPV6_LITERAL = /^2001:0?db8(?::|$)/i;
-// Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
-const PRIVATE_FQDN_LITERAL =
-  /(?<![A-Za-z0-9_.-])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
-// Disjoint placeholder atoms so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
+// Disjoint placeholder atom so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
 const REDACTED_NONWORD_ATOM = "(?:⟦redacted(?:#\\d+)?⟧|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
-const REDACTED_INLINE_ATOM =
-  "(?:⟦redacted(?:#\\d+)?⟧|__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
+const FQDN_LABEL = `(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9])(?:(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9-]){0,61}(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9]))?`;
+// Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
+const PRIVATE_FQDN_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9_.-])${FQDN_LABEL}(?:\\.${FQDN_LABEL})*\\.(?:ts\\.net|local|internal|lan|home\\.arpa|corp)\\b`,
+  "gi",
+);
 // Only match single `=` assignments (never `==` / `===` or `echo "=== HOSTNAME ==="`).
 const HOSTNAME_ASSIGNMENT = new RegExp(
   `\\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\\b|127\\.0\\.0\\.1\\b|\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+`,
@@ -84,7 +85,7 @@ const URL_CREDENTIAL_IDENTITY = new RegExp(
   "gi",
 );
 const SCP_IDENTITY_LITERAL = new RegExp(
-  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_INLINE_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_INLINE_ATOM}|[A-Za-z0-9-])+)*)):([A-Za-z0-9._~/-][^\\s"'<>\\\\]*)`,
+  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+)*)):([A-Za-z0-9._~/-][^\\s"'<>\\\\]*)`,
   "g",
 );
 const USER_ENV_ASSIGNMENT = new RegExp(
@@ -639,6 +640,39 @@ function redactJsonRawTokenReversibly(
   return out;
 }
 
+function redactPlainTextReversibly(
+  text: string,
+  runWithSentinel: (
+    sentinelReplacer: (raw: string) => string,
+    activeSentinelExact: RegExp,
+  ) => string,
+  maskReversible: (raw: string) => string,
+): string {
+  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const sentinelRegex = new RegExp(`\\u0001WS_${nonceHex}_([0-9a-f]{8})\\u0002`, "g");
+  const activeSentinelExact = new RegExp(`^\\u0001WS_${nonceHex}_[0-9a-f]{8}\\u0002$`);
+  const originals: Array<string> = [];
+  const expandSentinels = (value: string): string =>
+    value.replace(sentinelRegex, (full, hex: string) => {
+      const entry = originals[Number.parseInt(hex, 16)];
+      return entry === undefined ? full : expandSentinels(entry);
+    });
+  const sentinelReplacer = (raw: string) => {
+    const id = originals.length;
+    if (id > 0xffffffff) {
+      throw new Error("Plain text redaction sentinel index overflow");
+    }
+    originals.push(expandSentinels(raw));
+    return `\u0001WS_${nonceHex}_${id.toString(16).padStart(8, "0")}\u0002`;
+  };
+  const redacted = runWithSentinel(sentinelReplacer, activeSentinelExact);
+  if (originals.length === 0 || redacted === text) return text;
+  return redacted.replace(sentinelRegex, (full, hex: string) => {
+    const entry = originals[Number.parseInt(hex, 16)];
+    return entry === undefined ? full : maskReversible(entry);
+  });
+}
+
 function previousNonWhitespaceCharSkippingDiffMarkers(
   source: string,
   offset: number,
@@ -1034,6 +1068,14 @@ export function workspacePolicy(binding: RemoteBinding) {
       },
     );
     if (inPlaceJson !== undefined) return inPlaceJson;
+    if (reversible) {
+      return redactPlainTextReversibly(
+        text,
+        (sentinelReplacer, activeSentinelExact) =>
+          redactLeaf(text, mode, false, undefined, sentinelReplacer, activeSentinelExact),
+        maskReversible,
+      );
+    }
     return redactLeaf(text, mode, false);
   };
   const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
