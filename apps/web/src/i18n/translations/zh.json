@@ -2336,6 +2336,8 @@
   "1395af685dd98577": "{count, plural, other {显示最近 {count} 个提交}}",
   "2ce4093145c9d1f6": "仓库：{name}",
   "92a158ea21dc6f4a": "比较 {head} 与 {base}",
+  "635dbcb9b3b3fedb": "选择基线分支需要更新版本的远端 Runner。当前为 {base}",
+  "8285384ad86bbb30": "选择基线分支需要更新版本的远端 Runner。",
   "6efc34b886beecce": "更改比较目标。当前为 {base}",
   "9f3c66227b07a020": "使用 {ref} 的远端版本",
   "3fcbda886cc99531": "仅远端",

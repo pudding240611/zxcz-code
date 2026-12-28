@@ -508,6 +508,7 @@ effectIt.effect(
             insertions: 1,
             deletions: 0,
           },
+          remoteRefsSupported: false,
         });
 
         const commits = yield* readRemoteBranchCommitsIfRemote(
@@ -1383,6 +1384,7 @@ effectIt.effect(
           refName: null,
           hasWorkingTreeChanges: false,
           workingTree: { files: [], insertions: 0, deletions: 0 },
+          remoteRefsSupported: false,
         });
         const nonGitCommits = yield* readRemoteBranchCommitsIfRemote(
           { cwd: baseFixture.placeholder },
@@ -3248,6 +3250,7 @@ effectIt.effect(
             insertions: 5,
             deletions: 1,
           },
+          remoteRefsSupported: false,
         });
         expect(subStatus?.subRepos).toBeUndefined();
 

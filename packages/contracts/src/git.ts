@@ -268,6 +268,9 @@ const VcsStatusLocalShape = {
   subReposTruncated: Schema.optional(Schema.Boolean),
   // True when the remote runner advertises sub_repo support for review_changes and read_git_log.
   subRepoHistorySupported: Schema.optional(Schema.Boolean),
+  // Set on remote workspaces to indicate whether the runner supports read_git_refs for this target;
+  // omitted on native workspaces.
+  remoteRefsSupported: Schema.optional(Schema.Boolean),
 };
 
 const VcsStatusRemoteShape = {

@@ -2334,6 +2334,8 @@
   "1395af685dd98577": "{count, plural, other {최근 커밋 {count}개 표시}}",
   "2ce4093145c9d1f6": "저장소: {name}",
   "92a158ea21dc6f4a": "{head}을(를) {base}와(과) 비교",
+  "635dbcb9b3b3fedb": "Base branch selection requires a newer remote runner. Currently {base}",
+  "8285384ad86bbb30": "Base branch selection requires a newer remote runner.",
   "6efc34b886beecce": "비교 대상 변경. 현재 {base}",
   "9f3c66227b07a020": "{ref}의 원격 버전 사용",
   "3fcbda886cc99531": "원격만",
