@@ -289,10 +289,17 @@ export const writesThreads = <P, A, E, R>(
               caller.scope.thread?.remoteWorkspace === true &&
               (caller.caller === undefined || target.projectId !== caller.caller.projectId)
             ) {
-              return yield* new OrchestratorMcpFailure({
-                code: "thread_not_found",
-                message: "The thread is not available to this remote workspace thread.",
-              });
+              const allowedCrossProjectChild =
+                caller.caller !== undefined &&
+                (yield* caller.threads
+                  .listAppOwnedChildThreadIds(caller.caller.id)
+                  .pipe(Effect.mapError(unavailable))).includes(target.id);
+              if (!allowedCrossProjectChild) {
+                return yield* new OrchestratorMcpFailure({
+                  code: "thread_not_found",
+                  message: "The thread is not available to this remote workspace thread.",
+                });
+              }
             }
             yield* assertTargetWithinLimits(caller.limits, target);
             yield* assertSameLink(caller, target);
