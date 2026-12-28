@@ -69,25 +69,13 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 
 ## Pull requests
 
-- Never make a PR unless the developer explicitly asks you to do so. Exception: the maintainer's [continuous contributor](#continuous-contributor) has standing permission.
+- Never make a PR unless the developer explicitly asks you to do so.
 - `origin` is not always GitHub. Check `git remote get-url origin` before your first forge command and use that forge's CLI and skill. See [Forge mirror](docs/operations/00_development.md#forge-mirror-optional).
 - Conventional commit titles, plain language: `fix(web): new threads no longer spike CPU`.
 - Body: the problem in a sentence or two, then how you fixed it. End with the model and harness that did the work.
 - UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
 - One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
 - When babysitting: call `watch_pull_request` and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
-
-### Continuous contributor
-
-The maintainer runs one autonomous contributor (currently OpenAI Dot) that keeps opening PRs without being asked; the maintainer reviews them in batches. Only that agent uses this section.
-
-- Work on `dot/<topic>` branches cut from the latest `main`, one problem per PR, opened as a Draft. Never stack branches or push to `main`.
-- Pick work in this order: red CI on `main`, then open issues labeled [`dot`](https://github.com/pudding240611/zxcz-code/issues?q=is%3Aissue+is%3Aopen+label%3Adot) (lowest number first, comment to claim one, `Closes #N` in the PR), then a missing regression test for a bug in scope. Upstream ports (`upstream(...)` issues) follow the porting notes in the issue. Do not start features, settings, or surfaces that need a product decision.
-- In scope: A+ remote workspaces, orchestration and delegation, the Codex, Claude and agy adapters, the web, iOS and macOS clients, server updates and service management, CI and test health, and zxcz renames that follow the rename rule above. Out of scope unless a `dot` issue asks for it: hidden providers (Cursor, Grok, Fx, Kiro, Muse, OpenCode, Pi, ACP Registry), non-GitHub source control, file-format previews and terminal-link patterns, and upstream ports outside the [Long-term fork](#north-star) policy.
-- Keep a PR under about 800 changed lines. Larger work needs a `dot` issue with a design first, then a series of PRs.
-- Do not wait for review or green CI before starting the next item. If CI fails on one of your PRs, fix it on the same branch, then continue.
-- Pause when 5 of your PRs are open, and resume once the maintainer closes or merges some. An independent reviewer agent reviews each PR before the maintainer merges; address its findings on the same branch.
-- Before starting, check open issues and the last 30 PRs so you do not duplicate work.
 
 ## Documentation
 
