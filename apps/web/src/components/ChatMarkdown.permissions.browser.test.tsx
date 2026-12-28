@@ -364,12 +364,23 @@ it("hides host reveal and routes remote .zxcz-remote file links to read-only pre
   );
   expect(state.openEditor).not.toHaveBeenCalled();
 
-  // Revoking filesystem read scope removes the preview action cleanly.
+  // Revoking filesystem read scope degrades the chip to a file-options button without preview.
   await act(async () => {
     state.readAllowed = false;
     for (const listener of state.listeners) listener();
   });
-  await screen.openContextMenu();
+  expect(screen.container.querySelector("a")).toBeNull();
+  const optionsButton = screen.container.querySelector("button")!;
+  await act(async () => {
+    optionsButton.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 10,
+        clientY: 10,
+      }),
+    );
+  });
   expect(offeredActions()).toEqual(["copy-relative", "copy-full"]);
   expect(state.openEditor).not.toHaveBeenCalled();
 });
