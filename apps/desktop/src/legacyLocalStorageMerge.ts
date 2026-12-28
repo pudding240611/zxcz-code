@@ -6,11 +6,16 @@ interface MergeStorage {
 
 const PROMPT_STASH_KEY = "zxcz:prompt-stash:v2";
 const COMPOSER_DRAFTS_KEY = "zxcz:composer-drafts:v1";
+const LEGACY_T3CODE_KEY_PREFIXES = ["t3code:", "t3code."] as const;
 const NOT_IMPORTED_KEYS = new Set([
   // Identifies one running install to the server; two apps must not share it.
   "t3.backgroundActivity.clientId",
+  "zxcz:analytics-device-id",
   "zxcz:snap-shot-setup-resume:v1",
 ]);
+
+const isLegacyT3CodeKey = (key: string): boolean =>
+  LEGACY_T3CODE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
 /** Matches MAX_STASH_ENTRIES in apps/web/src/promptStashStore.ts. */
 const MAX_STASH_ENTRIES = 20;
 const DRAFT_RECORD_FIELDS = [
@@ -84,7 +89,7 @@ export function mergeLegacyLocalStorage(
   let complete = true;
   // Stash and drafts first, so a full quota costs layout state rather than prompts.
   const entries = Object.entries(legacyItems)
-    .filter(([key]) => !NOT_IMPORTED_KEYS.has(key))
+    .filter(([key]) => !NOT_IMPORTED_KEYS.has(key) && !isLegacyT3CodeKey(key))
     .sort(([left], [right]) => Number(isMergedKey(right)) - Number(isMergedKey(left)));
   for (const [key, importedValue] of entries) {
     const current = storage.getItem(key);

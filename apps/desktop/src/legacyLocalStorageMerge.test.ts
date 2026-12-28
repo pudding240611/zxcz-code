@@ -29,18 +29,28 @@ const drafts = (version: number, threadKey: string, prompt: string) =>
   });
 
 describe("mergeLegacyLocalStorage", () => {
-  it("copies keys into an empty profile, except per-install and resume keys", () => {
+  it("copies keys into an empty profile, except per-install, resume, and legacy t3code keys", () => {
     const storage = memoryStorage();
     mergeLegacyLocalStorage(storage, {
       "zxcz:theme": "dark",
       "zxcz:prompt-stash:v2": stash("a"),
+      "zxcz:composer-drafts:v1": drafts(9, "env:draft", "saved draft"),
       "t3.backgroundActivity.clientId": "v1-client",
+      "zxcz:analytics-device-id": "device-1",
       "zxcz:snap-shot-setup-resume:v1": "skip-me",
+      "t3code:theme": "light",
+      "t3code:snap-shot-setup-resume:v1": "legacy-resume",
+      "t3code.fileExplorerWidth": "300",
     });
     assert.equal(storage.getItem("zxcz:theme"), "dark");
     assert.equal(storage.getItem("zxcz:prompt-stash:v2"), stash("a"));
+    assert.equal(storage.getItem("zxcz:composer-drafts:v1"), drafts(9, "env:draft", "saved draft"));
     assert.equal(storage.getItem("t3.backgroundActivity.clientId"), null);
+    assert.equal(storage.getItem("zxcz:analytics-device-id"), null);
     assert.equal(storage.getItem("zxcz:snap-shot-setup-resume:v1"), null);
+    assert.equal(storage.getItem("t3code:theme"), null);
+    assert.equal(storage.getItem("t3code:snap-shot-setup-resume:v1"), null);
+    assert.equal(storage.getItem("t3code.fileExplorerWidth"), null);
   });
 
   it("keeps existing values for plain keys", () => {
