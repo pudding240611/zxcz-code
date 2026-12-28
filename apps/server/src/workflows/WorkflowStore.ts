@@ -1617,17 +1617,23 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.orDie);
     }),
     mailNext: Effect.fn("WorkflowStore.mailNext")(function* (addresses, passed = new Set()) {
+      if (addresses.length === 0) return undefined;
       const at = yield* now;
+      const exclude =
+        passed.size === 0
+          ? sql``
+          : sql`AND signal_id NOT IN (SELECT value FROM json_each(${jsonText([...passed])}))`;
       for (const address of addresses) {
-        const rows = yield* sql<{
+        const [mail] = yield* sql<{
           signal_id: string;
           value_json: string;
           sender_json: string | null;
         }>`
           SELECT signal_id, value_json, sender_json FROM workflow_mail
-          WHERE address = ${mailAddress(address)} AND expires_at > ${at} ORDER BY rowid
+          WHERE address = ${mailAddress(address)} AND expires_at > ${at}
+          ${exclude}
+          ORDER BY rowid LIMIT 1
         `.pipe(Effect.orDie);
-        const mail = rows.find((row) => !passed.has(row.signal_id));
         if (mail !== undefined) {
           return {
             signalId: mail.signal_id,
@@ -1670,6 +1676,18 @@ export const make = Effect.gen(function* () {
     }),
     runsWhere: Effect.fn("WorkflowStore.runsWhere")(function* (filter) {
       const prefix = filter.keyPrefix ?? null;
+      const open = (kind: string) =>
+        sql`w.signalled_at IS NULL AND w.request_json IS NOT NULL AND json_extract(w.request_json, '$.kind') = ${kind}`;
+      // Start from the open questions unless another filter narrows the runs first.
+      const openQuestionOf = (kind: string) =>
+        filter.workflow === undefined &&
+        filter.status === undefined &&
+        filter.subject === undefined &&
+        filter.keyPrefix === undefined &&
+        filter.skippedTopLevel === undefined &&
+        filter.tag === undefined
+          ? sql`r.run_id IN (SELECT w.run_id FROM workflow_waits w WHERE ${open(kind)})`
+          : sql`EXISTS (SELECT 1 FROM workflow_waits w WHERE w.run_id = r.run_id AND ${open(kind)})`;
       // Only the filters given, so SQLite can use an index for them.
       const where = sql.and([
         ...(filter.workflow === undefined ? [] : [sql`workflow = ${filter.workflow}`]),
@@ -1693,15 +1711,7 @@ export const make = Effect.gen(function* () {
           : typeof filter.subject === "string"
             ? [sql`(subject_url = ${filter.subject} OR subject_key = ${filter.subject})`]
             : [sql`subject_kind = ${filter.subject.kind} AND subject_key = ${filter.subject.key}`]),
-        ...(filter.kind === undefined
-          ? []
-          : [
-              sql`EXISTS (
-                SELECT 1 FROM workflow_waits w
-                WHERE w.run_id = r.run_id AND w.signalled_at IS NULL AND w.request_json IS NOT NULL
-                  AND json_extract(w.request_json, '$.kind') = ${filter.kind}
-              )`,
-            ]),
+        ...(filter.kind === undefined ? [] : [openQuestionOf(filter.kind)]),
       ]);
       return yield* sql<RunSummaryRow>`
         SELECT ${summaryColumns}, ${quotaSummary} FROM workflow_runs r

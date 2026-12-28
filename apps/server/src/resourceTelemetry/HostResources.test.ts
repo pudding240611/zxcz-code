@@ -6,6 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -221,6 +222,60 @@ describe("HostResources.layer", () => {
           [`${cgroup}/cpu.max`]: ["200000 100000\n"],
           [`${cgroup}/cpu.stat`]: [""],
         }),
+      ),
+    ),
+  );
+
+  it.effect("counts free, purgeable, and file-backed pages as available on macOS", () =>
+    Effect.gen(function* () {
+      setup();
+      const snapshot = yield* read;
+
+      // (1000 free + 500 purgeable + 2500 file-backed) * 16384 = 65,536,000 bytes;
+      // inactive anonymous pages (9000) and speculative pages (300) are not added.
+      assert.strictEqual(snapshot.availableMemoryBytes, (1000 + 500 + 2500) * 16384);
+    }).pipe(
+      Effect.provide(
+        HostResources.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({}),
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make(() =>
+                  Effect.succeed(
+                    ChildProcessSpawner.makeHandle({
+                      pid: ChildProcessSpawner.ProcessId(1),
+                      exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                      isRunning: Effect.succeed(false),
+                      kill: () => Effect.void,
+                      unref: Effect.succeed(Effect.void),
+                      stdin: {} as never,
+                      stdout: Stream.succeed(
+                        new TextEncoder().encode(
+                          [
+                            "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+                            "Pages free:                               1000.",
+                            "Pages active:                             5000.",
+                            "Pages inactive:                           9000.",
+                            "Pages speculative:                         300.",
+                            "Pages purgeable:                           500.",
+                            "File-backed pages:                        2500.",
+                          ].join("\n"),
+                        ),
+                      ),
+                      stderr: Stream.empty,
+                      all: Stream.empty,
+                      getInputFd: () => ({}) as never,
+                      getOutputFd: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     ),
   );
