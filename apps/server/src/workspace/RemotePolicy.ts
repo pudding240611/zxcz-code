@@ -64,9 +64,9 @@ const PRIVATE_FQDN_LITERAL =
 const HOSTNAME_ASSIGNMENT =
   /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
 const HOST_PROBE_LABEL =
-  /\b((?:Static|Transient|Pretty)\s+hostname|LocalHostName|ComputerName|HostName)\s*:\s*(?!localhost\b|127\.0\.0\.1\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9 ._-]{0,62}[A-Za-z0-9._-])/g;
+  /\b((?:Static|Transient|Pretty)\s+hostname|LocalHostName|ComputerName|HostName)(\s*:\s*)(?!localhost\b|127\.0\.0\.1\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9 ._-]{0,62}[A-Za-z0-9._-])/g;
 const HOST_MACHINE_ID_LABEL =
-  /\b(Machine\s+ID|Boot\s+ID|Hardware\s+UUID)\s*:\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})\b/gi;
+  /\b(Machine\s+ID|Boot\s+ID|Hardware\s+UUID)(\s*:\s*)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})\b/gi;
 const UNAME_HOSTNAME =
   /\b(Linux|Darwin|FreeBSD)(\s+)(?!localhost\b|sandbox\b)([A-Za-z0-9][A-Za-z0-9._-]{1,63})(?=\s+\d+\.\d+\.\d+)/g;
 const URL_CREDENTIAL_IDENTITY =
@@ -448,11 +448,11 @@ function applyPlainHostFingerprintRedaction(
     .replace(IPV6_LITERAL, (match) => (SAFE_IPV6_LITERAL.test(match) ? match : replacer(match)));
   if (mode === "strict") {
     result = result
-      .replace(HOST_PROBE_LABEL, (match, label: string, host: string) =>
-        isAlreadyRedactedToken(host) ? match : `${label}: ${replacer(host)}`,
+      .replace(HOST_PROBE_LABEL, (match, label: string, sep: string, host: string) =>
+        isAlreadyRedactedToken(host) ? match : `${label}${sep}${replacer(host)}`,
       )
-      .replace(HOST_MACHINE_ID_LABEL, (match, label: string, id: string) =>
-        isAlreadyRedactedToken(id) ? match : `${label}: ${replacer(id)}`,
+      .replace(HOST_MACHINE_ID_LABEL, (match, label: string, sep: string, id: string) =>
+        isAlreadyRedactedToken(id) ? match : `${label}${sep}${replacer(id)}`,
       )
       .replace(UNAME_HOSTNAME, (match, kernel: string, ws: string, host: string) =>
         isAlreadyRedactedToken(host) ? match : `${kernel}${ws}${replacer(host)}`,
@@ -478,11 +478,138 @@ function applyPlainHostFingerprintRedaction(
 const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
 const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
 const JSON_STRING_TOKEN = /"(?:[^"\\]|\\.)*"/g;
-const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|[{}[\],:]/g;
+const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
 const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-const JSON_PROP_NUMERIC_PREFIX = /"(?:[^"\\]|\\.)*"\s*:\s*$/;
-const JSON_ARRAY_NUMERIC_PREFIX = /[[,]\s*$/;
 const JSON_NUMERIC_SUFFIX = /^\s*(?:[,}\]\r\n]|$)/;
+const QUOTED_STRING_SPAN = /"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'/g;
+const RAW_SPAN_SENTINEL = /__WS_0000000000000000000000000000([0-9a-f]{4})__/g;
+
+interface DecodedJsonStringWithOffsets {
+  readonly decoded: string;
+  readonly offsets: ReadonlyArray<number>;
+}
+
+function decodeJsonStringWithOffsets(rawToken: string): DecodedJsonStringWithOffsets | undefined {
+  if (rawToken.length < 2 || rawToken[0] !== '"' || rawToken[rawToken.length - 1] !== '"') {
+    return undefined;
+  }
+  let decoded = "";
+  const offsets: Array<number> = [];
+  let i = 1;
+  const end = rawToken.length - 1;
+  while (i < end) {
+    const ch = rawToken[i]!;
+    if (ch !== "\\") {
+      offsets.push(i);
+      decoded += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= end) return undefined;
+    const esc = rawToken[i + 1]!;
+    if (esc === "u") {
+      if (i + 6 > end) return undefined;
+      const hex = rawToken.slice(i + 2, i + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined;
+      offsets.push(i);
+      decoded += String.fromCharCode(Number.parseInt(hex, 16));
+      i += 6;
+      continue;
+    }
+    let chDecoded: string;
+    switch (esc) {
+      case '"':
+        chDecoded = '"';
+        break;
+      case "\\":
+        chDecoded = "\\";
+        break;
+      case "/":
+        chDecoded = "/";
+        break;
+      case "b":
+        chDecoded = "\b";
+        break;
+      case "f":
+        chDecoded = "\f";
+        break;
+      case "n":
+        chDecoded = "\n";
+        break;
+      case "r":
+        chDecoded = "\r";
+        break;
+      case "t":
+        chDecoded = "\t";
+        break;
+      default:
+        return undefined;
+    }
+    offsets.push(i);
+    decoded += chDecoded;
+    i += 2;
+  }
+  offsets.push(end);
+  return { decoded, offsets };
+}
+
+// Projects decoded-string redactions back onto exact rawToken slices so any escape sequence round-trips byte-for-byte.
+function redactJsonRawTokenReversibly(
+  rawToken: string,
+  decoded: string,
+  offsets: ReadonlyArray<number>,
+  runWithSentinel: (sentinelReplacer: (raw: string) => string) => string,
+  maskReversible: (raw: string) => string,
+): string {
+  const originals: Array<string> = [];
+  const sentinelReplacer = (raw: string) => {
+    const id = originals.length;
+    originals.push(raw);
+    return `__WS_0000000000000000000000000000${id.toString(16).padStart(4, "0")}__`;
+  };
+  const redactedDecoded = runWithSentinel(sentinelReplacer);
+  if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
+
+  let out = rawToken.slice(0, offsets[0]!);
+  let dPos = 0;
+  let lastIndex = 0;
+  for (const match of redactedDecoded.matchAll(RAW_SPAN_SENTINEL)) {
+    const mIdx = match.index;
+    const literalLen = mIdx - lastIndex;
+    const literalEndDPos = dPos + literalLen;
+    out += rawToken.slice(offsets[dPos]!, offsets[literalEndDPos]!);
+    dPos = literalEndDPos;
+    const id = Number.parseInt(match[1]!, 16);
+    const orig = originals[id]!;
+    const spanEndDPos = dPos + orig.length;
+    const rawSlice = rawToken.slice(offsets[dPos]!, offsets[spanEndDPos]!);
+    out += maskReversible(rawSlice);
+    dPos = spanEndDPos;
+    lastIndex = mIdx + match[0].length;
+  }
+  out += rawToken.slice(offsets[dPos]!);
+  return out;
+}
+
+function previousNonWhitespaceCharSkippingDiffMarkers(
+  source: string,
+  offset: number,
+): string | null {
+  let idx = offset - 1;
+  while (idx >= 0) {
+    const ch = source[idx]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      idx -= 1;
+      continue;
+    }
+    if ((ch === "+" || ch === "-") && (idx === 0 || source[idx - 1] === "\n")) {
+      idx -= 1;
+      continue;
+    }
+    return ch;
+  }
+  return null;
+}
 
 type JsonContainerFrame =
   | { readonly kind: "object"; key: string | null }
@@ -491,6 +618,14 @@ type JsonContainerFrame =
 interface JsonTokenRedactionOptions {
   readonly allowMetadataIrreversible?: boolean | undefined;
   readonly hasBindingMatch?: ((decoded: string) => boolean) | undefined;
+  readonly redactStrictNumber?: ((rawNumber: string) => string) | undefined;
+  readonly transformRawReversible?: (
+    rawToken: string,
+    decoded: string,
+    offsets: ReadonlyArray<number>,
+    fieldMode: RemoteRedactionMode,
+    sharedUsers: ReadonlySet<string>,
+  ) => string;
 }
 
 // Redacts JSON string value tokens in place so indentation, newlines, and >53-bit integers stay byte-for-byte intact.
@@ -529,6 +664,8 @@ function redactJsonStringTokensInPlace(
   }
   const allowMetadataIrreversible = options?.allowMetadataIrreversible ?? true;
   const hasBindingMatch = options?.hasBindingMatch;
+  const redactStrictNumber = options?.redactStrictNumber;
+  const transformRawReversible = options?.transformRawReversible;
   const stack: Array<JsonContainerFrame> = [];
   return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
     if (rawToken === "{") {
@@ -554,16 +691,16 @@ function redactJsonStringTokensInPlace(
     if (rawToken === ":") {
       return rawToken;
     }
+    if (rawToken[0] !== '"') {
+      return mode === "strict" && redactStrictNumber ? redactStrictNumber(rawToken) : rawToken;
+    }
 
     const top = stack.at(-1);
     const after = source.slice(offset + rawToken.length);
     const isObjectKey = top?.kind === "object" && top.key === null && /^\s*:/.test(after);
-    let decoded: string;
-    try {
-      decoded = JSON.parse(rawToken) as string;
-    } catch {
-      return rawToken;
-    }
+    const decodedWithOffsets = decodeJsonStringWithOffsets(rawToken);
+    if (!decodedWithOffsets) return rawToken;
+    const { decoded, offsets } = decodedWithOffsets;
     if (isObjectKey) {
       top.key = decoded;
       return rawToken;
@@ -586,6 +723,9 @@ function redactJsonStringTokensInPlace(
     }
     const fieldMode: RemoteRedactionMode =
       key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
+    if (transformRawReversible) {
+      return transformRawReversible(rawToken, decoded, offsets, fieldMode, sharedUsers);
+    }
     const redacted = transformLeaf
       ? transformLeaf(decoded, fieldMode, sharedUsers)
       : applyPlainHostFingerprintRedaction(decoded, fieldMode, replacer, sharedUsers);
@@ -656,25 +796,28 @@ export function workspacePolicy(binding: RemoteBinding) {
     if (!isNumericRunnerId || leafMode === "strict" || insideJsonString) {
       return text.replace(runnerRegex, replacer);
     }
+    const quotedSpans: Array<readonly [number, number]> = [];
+    for (const m of text.matchAll(QUOTED_STRING_SPAN)) {
+      quotedSpans.push([m.index, m.index + m[0].length]);
+    }
     return text.replace(runnerRegex, (match, offset: number, source: string) => {
+      const endOffset = offset + match.length;
+      if (quotedSpans.some(([start, end]) => offset >= start && endOffset <= end)) {
+        return replacer(match);
+      }
       const beforeChar = offset > 0 ? source[offset - 1] : "";
-      const afterChar = source[offset + match.length] ?? "";
+      const afterChar = source[endOffset] ?? "";
       if (beforeChar === '"' || beforeChar === "'" || afterChar === '"' || afterChar === "'") {
         return replacer(match);
       }
-      const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
-      const lineEndIdx = source.indexOf("\n", offset + match.length);
+      const lineEndIdx = source.indexOf("\n", endOffset);
       const lineEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
-      const lineSuffix = source.slice(offset + match.length, lineEnd);
+      const lineSuffix = source.slice(endOffset, lineEnd);
       if (!JSON_NUMERIC_SUFFIX.test(lineSuffix)) {
         return replacer(match);
       }
-      const trimmedPrefix = source.slice(lineStart, offset).replace(/^[+-]/, "").trim();
-      if (
-        trimmedPrefix === "" ||
-        JSON_PROP_NUMERIC_PREFIX.test(trimmedPrefix) ||
-        JSON_ARRAY_NUMERIC_PREFIX.test(trimmedPrefix)
-      ) {
+      const prevChar = previousNonWhitespaceCharSkippingDiffMarkers(source, offset);
+      if (prevChar === null || prevChar === ":" || prevChar === "[" || prevChar === ",") {
         return match;
       }
       return replacer(match);
@@ -691,29 +834,47 @@ export function workspacePolicy(binding: RemoteBinding) {
       leafMode: RemoteRedactionMode,
       insideJsonString: boolean,
       extraUsers?: ReadonlySet<string>,
+      leafReplacer: (raw: string) => string = replacer,
     ) => {
       const bound = leaf
-        .replaceAll(binding.mcpEndpoint, replacer)
-        .replaceAll(binding.remoteProject, replacer);
+        .replaceAll(binding.mcpEndpoint, leafReplacer)
+        .replaceAll(binding.remoteProject, leafReplacer);
       // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
       const fingerprinted = applyPlainHostFingerprintRedaction(
         bound,
         leafMode,
-        replacer,
+        leafReplacer,
         extraUsers,
       );
-      return replaceRunnerId(fingerprinted, leafMode, replacer, insideJsonString);
+      return replaceRunnerId(fingerprinted, leafMode, leafReplacer, insideJsonString);
     };
-    if (!reversible) {
-      const inPlaceJson = redactJsonStringTokensInPlace(
-        text,
-        mode,
-        replacer,
-        (decoded, fieldMode, sharedUsers) => redactLeaf(decoded, fieldMode, true, sharedUsers),
-        { allowMetadataIrreversible: true, hasBindingMatch },
-      );
-      if (inPlaceJson !== undefined) return inPlaceJson;
-    }
+    const inPlaceJson = redactJsonStringTokensInPlace(
+      text,
+      mode,
+      replacer,
+      (decoded, fieldMode, sharedUsers) => redactLeaf(decoded, fieldMode, true, sharedUsers),
+      {
+        allowMetadataIrreversible: !reversible,
+        hasBindingMatch,
+        redactStrictNumber: isNumericRunnerId
+          ? (raw) => (raw === binding.runnerId ? JSON.stringify(replacer(raw)) : raw)
+          : undefined,
+        ...(reversible
+          ? {
+              transformRawReversible: (rawToken, decoded, offsets, fieldMode, sharedUsers) =>
+                redactJsonRawTokenReversibly(
+                  rawToken,
+                  decoded,
+                  offsets,
+                  (sentinelReplacer) =>
+                    redactLeaf(decoded, fieldMode, true, sharedUsers, sentinelReplacer),
+                  maskReversible,
+                ),
+            }
+          : {}),
+      },
+    );
+    if (inPlaceJson !== undefined) return inPlaceJson;
     return redactLeaf(text, mode, false);
   };
   const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
