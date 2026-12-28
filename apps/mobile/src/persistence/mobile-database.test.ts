@@ -316,4 +316,100 @@ describe("offline pull request cache", () => {
         mocks.directoryListThrows = false;
       }),
   );
+
+  it.effect(
+    "backfills legacy preference fields without overwriting new preferences after a failed first launch",
+    () =>
+      Effect.gen(function* () {
+        const nextDb = yield* Effect.promise(createSqliteWrapper);
+        const legacyDb = yield* Effect.promise(createSqliteWrapper);
+        legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+        legacyDb.sqlite
+          .prepare(
+            "INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)",
+          )
+          .run(JSON.stringify({ baseFontSize: 18, themeMode: "light" }), 50);
+
+        mocks.defaultDatabaseDirectory = "/mock/sqlite";
+        mocks.legacyFileExists = true;
+        mocks.directoryListThrows = false;
+        mocks.deleteDatabaseAsync.mockClear();
+
+        // Step 1: First launch cannot read legacy DB; legacy DB must remain intact.
+        mocks.openDatabaseAsync.mockImplementation(async (name: string) => {
+          if (name === MobileDatabase.LEGACY_DATABASE_NAME) {
+            throw new Error("temporary I/O error");
+          }
+          return nextDb.database;
+        });
+        const firstLaunchDb = yield* MobileDatabase.make;
+        expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+
+        // Step 2: User modifies a single preference in the new DB during this session.
+        yield* firstLaunchDb.savePreferencesJson(JSON.stringify({ themeMode: "dark" }), 10);
+
+        // Step 3: Next launch recovers legacy DB readability; fields merge with new DB winning.
+        mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+          name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+        );
+        const secondLaunchDb = yield* MobileDatabase.make;
+        const merged = yield* secondLaunchDb.loadPreferencesJson;
+        expect(Option.isSome(merged)).toBe(true);
+        if (Option.isSome(merged)) {
+          expect(JSON.parse(merged.value.payload)).toEqual({
+            baseFontSize: 18,
+            themeMode: "dark",
+          });
+        }
+        expect(mocks.deleteDatabaseAsync).toHaveBeenCalledWith(MobileDatabase.LEGACY_DATABASE_NAME);
+      }),
+  );
+
+  it.effect("preserves legacy database when preference JSON cannot be merged cleanly", () =>
+    Effect.gen(function* () {
+      const nextDb = yield* Effect.promise(createSqliteWrapper);
+      nextDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+      nextDb.sqlite
+        .prepare("INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)")
+        .run(JSON.stringify({ themeMode: "dark" }), 10);
+
+      const legacyDb = yield* Effect.promise(createSqliteWrapper);
+      legacyDb.sqlite.exec(`
+          CREATE TABLE client_preferences (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+      legacyDb.sqlite
+        .prepare("INSERT INTO client_preferences (singleton, payload, updated_at) VALUES (1, ?, ?)")
+        .run("{corrupt-json", 50);
+
+      mocks.defaultDatabaseDirectory = "/mock/sqlite";
+      mocks.legacyFileExists = true;
+      mocks.directoryListThrows = false;
+      mocks.deleteDatabaseAsync.mockClear();
+      mocks.openDatabaseAsync.mockImplementation(async (name: string) =>
+        name === MobileDatabase.LEGACY_DATABASE_NAME ? legacyDb.database : nextDb.database,
+      );
+
+      const database = yield* MobileDatabase.make;
+      expect(yield* database.loadPreferencesJson).toEqual(
+        Option.some({ payload: JSON.stringify({ themeMode: "dark" }), updatedAt: 10 }),
+      );
+      expect(mocks.deleteDatabaseAsync).not.toHaveBeenCalled();
+    }),
+  );
 });

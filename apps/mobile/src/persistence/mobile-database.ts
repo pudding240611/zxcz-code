@@ -140,13 +140,27 @@ async function probeLegacyDatabase(
     const normalizedDirectory = normalizeDirectoryUri(directory);
     if (typeof fileSystem.Directory === "function") {
       const entries = new fileSystem.Directory(normalizedDirectory).list();
-      return entries.some((entry) => entry.name === LEGACY_DATABASE_NAME) ? "exists" : "missing";
+      if (entries.some((entry) => entry.name === LEGACY_DATABASE_NAME)) {
+        return "exists";
+      }
     }
+    // Android Directory.list() returns [] when listFiles() returns null; fall back to direct File check.
     return new fileSystem.File(normalizedDirectory, LEGACY_DATABASE_NAME).exists
       ? "exists"
       : "missing";
   } catch {
     return "error";
+  }
+}
+
+function parsePlainJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
   }
 }
 
@@ -196,16 +210,38 @@ async function migrateLegacyDatabase(
     return;
   }
 
+  let migrationCompletedCleanly = true;
   if (migratedPreferences !== null || migratedCacheRows.length > 0) {
     await database.withExclusiveTransactionAsync(async (transaction) => {
       if (migratedPreferences !== null) {
-        await transaction.runAsync(
-          `INSERT INTO client_preferences (singleton, payload, updated_at)
-           VALUES (1, ?, ?)
-           ON CONFLICT (singleton) DO NOTHING`,
-          migratedPreferences.payload,
-          migratedPreferences.updatedAt,
+        const existing = await transaction.getFirstAsync<StoredPreferencesJson>(
+          `SELECT payload, updated_at AS updatedAt
+           FROM client_preferences
+           WHERE singleton = 1`,
         );
+        if (!existing) {
+          await transaction.runAsync(
+            `INSERT INTO client_preferences (singleton, payload, updated_at)
+             VALUES (1, ?, ?)`,
+            migratedPreferences.payload,
+            migratedPreferences.updatedAt,
+          );
+        } else {
+          const legacyObject = parsePlainJsonObject(migratedPreferences.payload);
+          const existingObject = parsePlainJsonObject(existing.payload);
+          if (legacyObject !== null && existingObject !== null) {
+            const mergedPayload = JSON.stringify({ ...legacyObject, ...existingObject });
+            await transaction.runAsync(
+              `UPDATE client_preferences
+               SET payload = ?
+               WHERE singleton = 1`,
+              mergedPayload,
+            );
+          } else {
+            // Preserve the legacy database when either preferences JSON cannot be merged cleanly.
+            migrationCompletedCleanly = false;
+          }
+        }
       }
       for (const row of migratedCacheRows) {
         await transaction.runAsync(
@@ -224,7 +260,11 @@ async function migrateLegacyDatabase(
     });
   }
 
-  if (closedLegacy && typeof SQLite.deleteDatabaseAsync === "function") {
+  if (
+    closedLegacy &&
+    migrationCompletedCleanly &&
+    typeof SQLite.deleteDatabaseAsync === "function"
+  ) {
     await SQLite.deleteDatabaseAsync(LEGACY_DATABASE_NAME).catch(() => {});
   }
 }
