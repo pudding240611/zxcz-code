@@ -3848,7 +3848,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     completed: OrchestrationV2Run,
   ) {
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
-    if (held.length === 0) return;
+    if (held.length === 0) return false;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "turnItems"],
@@ -3865,7 +3865,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
-      return;
+      return false;
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -3880,7 +3880,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const released = held.filter(
       (run) => unattended.has(run.userMessageId) || heldByRestart.includes(run.id),
     );
-    if (released.length === 0) return;
+    if (released.length === 0) return false;
     yield* writeSystemEvents(
       released.map((run) => ({
         type: "run.updated" as const,
@@ -3891,7 +3891,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: false },
       })),
     );
+    return true;
   });
+
+  const releasePendingCompletedRunHolds = Effect.fn("Orchestrator.releasePendingCompletedRunHolds")(
+    function* (threadId: ThreadId) {
+      const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+      if (held.length === 0) return false;
+      return yield* threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+          const latest = latestExecutedRun(runs);
+          if (latest?.status !== "completed" || (yield* awaitsCheckpointCapture(latest))) {
+            return false;
+          }
+          return yield* releaseCompletedRunHolds(threadId, latest);
+        }),
+      );
+    },
+  );
 
   // A steer still pending after its run ended was never read: the provider marks one it read
   // completed, and one Stop dropped cancelled. It runs next, in its place among waiting messages.
@@ -4070,6 +4089,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let resumed = 0;
     for (const threadId of threadIds) {
       const resumedThread = yield* Effect.gen(function* () {
+        yield* releasePendingCompletedRunHolds(threadId);
         if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
         yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
         return true;
@@ -20035,6 +20055,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catchCause((cause) =>
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
+      ),
+    );
+    // A crash between a completed run's commit (e.g. a retried /compact) and its async
+    // handleRunUpdate reaction can leave restart-held or unattended queued runs paused.
+    yield* projectionStore.getRecoveryThreadIds("queued-runs").pipe(
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            releasePendingCompletedRunHolds(threadId).pipe(
+              Effect.flatMap((released) =>
+                released
+                  ? threadDispatch
+                      .withLock(threadId, startNextQueuedRun(threadId))
+                      .pipe(Effect.asVoid)
+                  : Effect.void,
+              ),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to release completed-run holds during recovery", {
+                  threadId,
+                  cause,
+                }),
+              ),
+            ),
+          { discard: true },
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to inspect held queued runs during recovery", { cause }),
       ),
     );
   });

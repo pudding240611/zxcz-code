@@ -28,6 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdleCompactionService from "./IdleCompactionService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -739,5 +740,244 @@ describe("IdleCompactionService", () => {
         expect(after.runs).toHaveLength(3);
       }).pipe(Effect.provide(runtimeLayer));
     }),
+  );
+
+  it.effect(
+    "releases restart-held queued runs on startup recovery if a retried /compact completed before a crash",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const adapter = {
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("no provider session expected"),
+        };
+        const databaseLayer = SqlitePersistence.layerMemory;
+        const runtimeLayer = Layer.mergeAll(
+          databaseLayer,
+          ProjectionStore.layer.pipe(Layer.provide(databaseLayer)),
+          EffectOutbox.layer.pipe(Layer.provide(databaseLayer)),
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "return-compaction-crash-recovery" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter] as unknown as Parameters<
+              typeof ProviderAdapterRegistry.layerFromAdapters
+            >[0]),
+            { databaseLayer, runEffectWorker: false },
+          ),
+          ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const data = records();
+          const originalCompactRunId = RunId.make("run-compact-original");
+          const retriedCompactRunId = RunId.make("run-compact-retried");
+          const restartHeldRunId = RunId.make("run-queued-restart-held");
+          const userPausedRunId = RunId.make("run-queued-user-paused");
+          const retriedCompactMessageId = MessageId.make("msg-compact-retried");
+          const restartHeldMessageId = MessageId.make("msg-queued-restart-held");
+          const userPausedMessageId = MessageId.make("msg-queued-user-paused");
+
+          // Seed persisted state as if the retried /compact committed `completed`, then the server
+          // crashed before the async handleRunUpdate stream released `restartHeldRunId`.
+          yield* outbox.enqueue([
+            {
+              id: `effect:restart-continuation:${originalCompactRunId}`,
+              commandId: CommandId.make(`command:restart-prepare:${originalCompactRunId}`),
+              threadId,
+              request: {
+                type: "provider-runtime.continue",
+                sourceRunId: originalCompactRunId,
+                unheldQueuedRunIds: [restartHeldRunId],
+              },
+            },
+          ]);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("crash-rec:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: data.thread,
+              },
+              {
+                id: EventId.make("crash-rec:provider-thread"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: data.providerThreads[0]!,
+              },
+              {
+                id: EventId.make("crash-rec:run-original"),
+                type: "run.created",
+                threadId,
+                runId: originalCompactRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  ...data.runs[0]!,
+                  id: originalCompactRunId,
+                  ordinal: 1,
+                  status: "cancelled",
+                  completedAt: at(-2 * MINUTE_MS),
+                },
+              },
+              {
+                id: EventId.make("crash-rec:run-retried"),
+                type: "run.created",
+                threadId,
+                runId: retriedCompactRunId,
+                occurredAt: at(-MINUTE_MS),
+                payload: {
+                  ...data.runs[0]!,
+                  id: retriedCompactRunId,
+                  ordinal: 2,
+                  userMessageId: retriedCompactMessageId,
+                  restartContinuationOfRunId: originalCompactRunId,
+                  status: "completed",
+                  completedAt: at(-MINUTE_MS),
+                },
+              },
+              {
+                id: EventId.make("crash-rec:msg-retried"),
+                type: "message.updated",
+                threadId,
+                runId: retriedCompactRunId,
+                occurredAt: at(-MINUTE_MS),
+                payload: {
+                  ...data.messages[0]!,
+                  id: retriedCompactMessageId,
+                  runId: retriedCompactRunId,
+                  text: "/compact",
+                },
+              },
+              {
+                id: EventId.make("crash-rec:run-restart-held"),
+                type: "run.created",
+                threadId,
+                runId: restartHeldRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  ...data.runs[0]!,
+                  id: restartHeldRunId,
+                  ordinal: 3,
+                  userMessageId: restartHeldMessageId,
+                  rootNodeId: NodeId.make("node-restart-held"),
+                  activeAttemptId: RunAttemptId.make("attempt-restart-held"),
+                  status: "queued",
+                  queueHeld: true,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("crash-rec:node-restart-held"),
+                type: "node.updated",
+                threadId,
+                runId: restartHeldRunId,
+                nodeId: NodeId.make("node-restart-held"),
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  id: NodeId.make("node-restart-held"),
+                  threadId,
+                  runId: restartHeldRunId,
+                  parentNodeId: null,
+                  rootNodeId: NodeId.make("node-restart-held"),
+                  kind: "root_turn",
+                  status: "pending",
+                  countsForRun: true,
+                  providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("crash-rec:attempt-restart-held"),
+                type: "run-attempt.created",
+                threadId,
+                runId: restartHeldRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  id: RunAttemptId.make("attempt-restart-held"),
+                  runId: restartHeldRunId,
+                  attemptOrdinal: 1,
+                  rootNodeId: NodeId.make("node-restart-held"),
+                  providerInstanceId: instanceId,
+                  providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "pending",
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("crash-rec:msg-restart-held"),
+                type: "message.updated",
+                threadId,
+                runId: restartHeldRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  ...data.messages[0]!,
+                  id: restartHeldMessageId,
+                  runId: restartHeldRunId,
+                  text: "Continue after compact",
+                },
+              },
+              {
+                id: EventId.make("crash-rec:run-user-paused"),
+                type: "run.created",
+                threadId,
+                runId: userPausedRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  ...data.runs[0]!,
+                  id: userPausedRunId,
+                  ordinal: 4,
+                  userMessageId: userPausedMessageId,
+                  rootNodeId: NodeId.make("node-user-paused"),
+                  activeAttemptId: null,
+                  status: "queued",
+                  queueHeld: true,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("crash-rec:msg-user-paused"),
+                type: "message.updated",
+                threadId,
+                runId: userPausedRunId,
+                occurredAt: at(-2 * MINUTE_MS),
+                payload: {
+                  ...data.messages[0]!,
+                  id: userPausedMessageId,
+                  runId: userPausedRunId,
+                  text: "Keep me paused",
+                },
+              },
+            ],
+          });
+
+          // Simulate next server startup running recovery after historical terminal events were skipped.
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const after = yield* projections.getThreadProjection(threadId);
+          const restartHeld = after.runs.find((run) => run.id === restartHeldRunId);
+          const userPaused = after.runs.find((run) => run.id === userPausedRunId);
+          expect(restartHeld?.queueHeld).toBe(false);
+          expect(restartHeld?.status).toBe("starting");
+          expect(userPaused?.queueHeld).toBe(true);
+          expect(userPaused?.status).toBe("queued");
+        }).pipe(Effect.provide(runtimeLayer));
+      }),
   );
 });

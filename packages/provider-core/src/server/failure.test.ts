@@ -247,10 +247,28 @@ it("explains a session an ACP agent refuses because it was sent MCP servers", ()
     assert.match(message, /does not accept the MCP servers/u);
     assert.notMatch(message, /session-level|Private hint/u);
   }
-  assert.notMatch(
-    messageFor({ code: -32602, errorMessage: "Invalid params: cwd is not supported" }),
-    /MCP/u,
-  );
+  for (const nonRefusal of [
+    { code: -32602, errorMessage: "Invalid params: cwd is not supported" },
+    {
+      code: -32602,
+      errorMessage: "This profile does not support HTTP MCP servers. Use stdio.",
+    },
+    {
+      code: -32603,
+      errorMessage: "Internal error",
+      data: { details: "SSE MCP servers are not supported by this agent" },
+    },
+    {
+      code: -32602,
+      errorMessage: "Agent does not support remote MCP servers",
+    },
+    {
+      code: -32602,
+      errorMessage: "mcpServers over HTTP are not supported",
+    },
+  ]) {
+    assert.notMatch(messageFor(nonRefusal), /does not accept the MCP servers/u);
+  }
 });
 
 it("keeps unrecognized reasons and provider text out of category messages", () => {
