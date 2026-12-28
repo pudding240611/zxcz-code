@@ -99,7 +99,7 @@ export default mergeConfig(
         },
         // A local tsbuildinfo is leftover build state, not a typecheck input.
         typecheck: {
-          command: "node scripts/typecheck.ts",
+          command: "node ../../scripts/with-heavy-check-lock.ts node scripts/typecheck.ts",
           cache: { input: [{ auto: true }, "!*.tsbuildinfo"] },
         },
       },
