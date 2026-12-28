@@ -3338,7 +3338,11 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
           },
           {
             type: "text",
-            text: 'Failed: {"env":{"CUSTOM_ENV":"env_sub_sec1","PIN":4321,"NODE_ENV":"production"},"token":{"access":"obj_tok_sec2","code":8888},"num_token_err":{"secret":7777}}\ntoken=plain_tok_sec3 password="plain_pw_sec4" secret=plain_sec5 after_observation_token=obs_keep_123',
+            text:
+              'Failed: {"env":{"CUSTOM_ENV":"env_sub_sec1","PIN":4321,"NODE_ENV":"production"},"token":{"access":"obj_tok_sec2","code":8888},"num_token_err":{"secret":7777}}\n' +
+              'token=plain_tok_sec3 password="plain_pw_sec4" secret=plain_sec5 after_observation_token=obs_keep_123\n' +
+              'password="$VAR" token="${API_TOKEN}" secret=\'$MY_SEC\' password=$BARE_VAR ' +
+              'password="$2b$12$bcrypthashsecret123456" secret="${DB_PASS:-fallback_inline_sec}"',
           },
         ],
       },
@@ -3382,6 +3386,12 @@ it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades st
     expect(prefixedMixedText).not.toContain("plain_pw_sec4");
     expect(prefixedMixedText).not.toContain("plain_sec5");
     expect(prefixedMixedText).toContain("after_observation_token=obs_keep_123");
+    expect(prefixedMixedText).toContain('password="$VAR"');
+    expect(prefixedMixedText).toContain('token="${API_TOKEN}"');
+    expect(prefixedMixedText).toContain("secret='$MY_SEC'");
+    expect(prefixedMixedText).toContain("password=$BARE_VAR");
+    expect(prefixedMixedText).not.toContain("bcrypthashsecret123456");
+    expect(prefixedMixedText).not.toContain("fallback_inline_sec");
   } finally {
     proxy.close();
   }

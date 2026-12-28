@@ -4255,9 +4255,13 @@ effectIt.effect(
                       '{"cookie":["nullpre=sec1", null, 0, true, {}, {"v":"objsec2"}, "nullpost=sec3"]}\n' +
                       '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
                       'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
+                      'Cookie: expires="cookie_exp_sec1"; sid=cookie_exp_sec2\n' +
                       "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
+                      "fatal: couldn't authenticate, Cookie: owner=O'Reilly_sec3; sid=apostrophe_sec4\n" +
+                      "fatal: 'Cookie: owner=O'Reilly_sec5; sid=wrapped_sec6' retry=true\n" +
                       'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
                       "fatal: Set-Cookie: id=exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT rejected by upstream\n" +
+                      "fatal: Set-Cookie: id=gmt_sec7; Expires=Wed, 21 Oct 2026 07:28:00 GMT retry=true\n" +
                       "https://example.com/search?q=Cookie:keep_query_val&page=2\n" +
                       "fatal: 'Cookie: a=encl_sec1; b=encl_sec2' kept_after_quote\n" +
                       'fatal: Cookie: a="secA"; b="secB" rejected\n' +
@@ -4280,11 +4284,20 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).not.toContain("escnullpre=sec4");
         expect(nullAndCookieErr.detail).not.toContain("escnullpost=sec5");
         expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec2");
         expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec1");
         expect(nullAndCookieErr.detail).not.toContain("after_quote_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("apostrophe_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("wrapped_sec6");
+        expect(nullAndCookieErr.detail).toContain("' retry=true");
         expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
         expect(nullAndCookieErr.detail).not.toContain("exp_sec3");
         expect(nullAndCookieErr.detail).toContain("rejected by upstream");
+        expect(nullAndCookieErr.detail).not.toContain("gmt_sec7");
+        expect(nullAndCookieErr.detail).toContain("Cookie: [redacted-secret] retry=true");
         expect(nullAndCookieErr.detail).toContain(
           "https://example.com/search?q=Cookie:keep_query_val&page=2",
         );
@@ -4296,6 +4309,26 @@ effectIt.effect(
         expect(nullAndCookieErr.detail).toContain("rejected");
         expect(nullAndCookieErr.detail).not.toContain("unpaired_esc_sec");
         expect(nullAndCookieErr.detail).not.toContain("stray_quote_sec");
+
+        // Single long URL containing 4,000 query values with `Cookie:` must pass through untouched in O(N) time.
+        const longUrlQuery = `https://example.com/search?${Array.from(
+          { length: 4_000 },
+          (_, k) => `k${k}=Cookie:val${k}`,
+        ).join("&")}`;
+        const longUrlTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${longUrlQuery}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const longUrlErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: longUrlTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(longUrlErr.detail).toContain("k0=Cookie:val0");
+        expect(longUrlErr.detail).toContain("k3999=Cookie:val3999");
 
         const zeroClosingBracketPayload = [
           '{"cookie":['.repeat(4_000),
