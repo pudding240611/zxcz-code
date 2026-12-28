@@ -80,6 +80,7 @@ import {
   withRememberedModelOptions,
 } from "../../state/use-model-option-memory";
 import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
+import { resolveProviderQuotaSummary, type ProviderQuotaTone } from "../usage/providerQuotaSummary";
 import { environmentCatalog } from "../../connection/catalog";
 import { useEnvironmentQuery } from "../../state/query";
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -157,12 +158,19 @@ function ProviderHeader(props: {
   readonly nested?: boolean;
   /** Why the section has no usable models, such as a signed-out backend. */
   readonly detail?: string | undefined;
+  readonly statusBadge?: { readonly text: string; readonly tone: ProviderQuotaTone } | undefined;
   readonly collapsible: boolean;
   readonly collapsed: boolean;
   readonly modelCount: number;
   readonly onToggle: () => void;
 }) {
   const gt = useGT();
+  const statusBadgeClassName =
+    props.statusBadge?.tone === "critical"
+      ? "text-danger-foreground"
+      : props.statusBadge?.tone === "warning"
+        ? "text-warning-foreground"
+        : "text-foreground-muted";
   const content = (
     <>
       {props.nested ? null : (
@@ -174,11 +182,18 @@ function ProviderHeader(props: {
           <Text className="text-xs text-foreground-muted">{props.detail}</Text>
         </View>
       ) : (
-        <Text className="text-sm font-t3-medium text-foreground-muted">{props.label}</Text>
+        <Text className="text-sm font-t3-medium text-foreground-muted" numberOfLines={1}>
+          {props.label}
+        </Text>
       )}
       {props.collapsible ? (
         <>
           <View className="flex-1" />
+          {props.statusBadge ? (
+            <Text className={`text-2xs font-t3-medium ${statusBadgeClassName}`} numberOfLines={1}>
+              {props.statusBadge.text}
+            </Text>
+          ) : null}
           {props.collapsed ? (
             <Text className="text-2xs font-t3-medium text-foreground-muted">
               {props.modelCount}
@@ -190,6 +205,13 @@ function ProviderHeader(props: {
             tintColorClassName="accent-icon-subtle"
             type="monochrome"
           />
+        </>
+      ) : props.statusBadge ? (
+        <>
+          <View className="flex-1" />
+          <Text className={`text-2xs font-t3-medium ${statusBadgeClassName}`} numberOfLines={1}>
+            {props.statusBadge.text}
+          </Text>
         </>
       ) : null}
     </>
@@ -726,6 +748,7 @@ type ThreadSettingsProviderCatalog = {
   readonly driver: string | undefined;
   readonly iconUrl: string | undefined;
   readonly label: string;
+  readonly statusBadge: { readonly text: string; readonly tone: ProviderQuotaTone } | undefined;
   readonly collapsible: boolean;
   readonly collapsed: boolean;
   readonly modelCount: number;
@@ -809,6 +832,7 @@ function ThreadSettingsProviderListHeader(props: {
       driver={props.provider.driver}
       iconUrl={props.provider.iconUrl}
       label={props.provider.label}
+      statusBadge={props.provider.statusBadge}
       modelCount={props.provider.modelCount}
       onToggle={onToggle}
     />
@@ -899,6 +923,7 @@ function subProviderCatalogItems(
 
 function buildThreadSettingsCatalogItems(
   session: ThreadSettingsSessionValue,
+  serverConfig: ReturnType<typeof serverConfigForCwd>,
   resolve: MessageResolver,
   locale: string,
 ): ReadonlyArray<ThreadSettingsCatalogItem> {
@@ -907,6 +932,18 @@ function buildThreadSettingsCatalogItems(
       return [];
     }
     const driver = group.models[0]?.providerDriver ?? group.providerKey;
+    const providerEntry =
+      serverConfig?.providers.find((entry) => String(entry.instanceId) === group.providerKey) ??
+      null;
+    const quotaSummary = resolveProviderQuotaSummary({
+      provider: providerEntry,
+      serverConfig,
+      locale,
+      resolve,
+    });
+    const statusBadge = quotaSummary?.headline
+      ? { text: quotaSummary.headline, tone: quotaSummary.tone }
+      : undefined;
     const visibleModels = visibleCatalogModels({
       models: group.models,
       providerLabel: group.providerLabel,
@@ -945,6 +982,7 @@ function buildThreadSettingsCatalogItems(
       driver,
       iconUrl: group.models[0]?.providerIconUrl,
       label: group.providerLabel,
+      statusBadge,
       collapsible,
       collapsed,
       modelCount: visibleModels.length,
@@ -978,18 +1016,53 @@ function ThreadSettingsOptionsItem(props: {
 }) {
   const insets = useSafeAreaInsets();
   const gt = useGT();
+  const locale = useLocale();
   const m = useMessages();
   const session = useThreadSettingsSession();
   const configs = useAtomValue(environmentServerConfigsAtom);
-  const selectedProvider = session.environmentId
-    ? (configs
-        .get(session.environmentId)
-        ?.providers.find((provider) => provider.instanceId === session.providerInstanceId) ?? null)
-    : null;
+  const serverConfig = session.environmentId ? (configs.get(session.environmentId) ?? null) : null;
+  const selectedProvider =
+    serverConfig?.providers.find(
+      (provider) => provider.instanceId === session.providerInstanceId,
+    ) ?? null;
+  const quotaSummary = resolveProviderQuotaSummary({
+    provider: selectedProvider,
+    serverConfig,
+    locale,
+    resolve: m,
+  });
+  const quotaToneClassName =
+    quotaSummary?.tone === "critical"
+      ? "text-danger-foreground"
+      : quotaSummary?.tone === "warning"
+        ? "text-warning-foreground"
+        : "text-foreground";
 
   return (
     <View style={{ paddingBottom: insets.bottom + props.bottomInset + 12 }}>
       <ChatGptSharingStatus provider={selectedProvider} />
+      {quotaSummary?.hasData ? (
+        <View className="mx-4 mb-2 mt-1 gap-1 rounded-2xl bg-grouped-card px-4 py-3">
+          <View className="flex-row items-center justify-between gap-2">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              {quotaSummary.billingLabel}
+            </Text>
+            {quotaSummary.headline ? (
+              <Text className={`text-xs font-t3-medium ${quotaToneClassName}`} numberOfLines={1}>
+                {quotaSummary.headline}
+              </Text>
+            ) : null}
+          </View>
+          {quotaSummary.failoverText ? (
+            <Text className="text-xs text-foreground-muted">{quotaSummary.failoverText}</Text>
+          ) : null}
+          {quotaSummary.autoRedeemEnabled ? (
+            <Text className="text-xs text-foreground-muted">
+              <T>Automatic reset-credit redemption enabled</T>
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
       <Text className="px-5 pb-2 pt-2 text-sm font-t3-medium text-foreground-muted">
         <T>Options</T>
       </Text>
@@ -1124,7 +1197,9 @@ function ThreadSettingsMainContent(props: {
   const reducedMotion = useReducedMotion();
   const reduceMotionEnabled = useReduceMotionEnabled();
   const animationsReady = listLoaded && !reducedMotion && !reduceMotionEnabled;
-  const catalogItems = buildThreadSettingsCatalogItems(session, m, locale);
+  const configs = useAtomValue(environmentServerConfigsAtom);
+  const serverConfig = session.environmentId ? (configs.get(session.environmentId) ?? null) : null;
+  const catalogItems = buildThreadSettingsCatalogItems(session, serverConfig, m, locale);
   const hasActiveCatalogFilter =
     session.favoritesOnly ||
     session.providerFilter !== null ||

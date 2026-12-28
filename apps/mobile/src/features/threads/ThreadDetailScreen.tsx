@@ -99,7 +99,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useGT, useMessages } from "gt-react-native";
+import { useGT, useLocale, useMessages } from "gt-react-native";
 import { m } from "../../i18n/messages";
 import {
   AppState,
@@ -138,6 +138,7 @@ import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspace
 import { useDeviceType, useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
+import { resolveProviderQuotaSummary } from "../usage/providerQuotaSummary";
 import type { ComposerEditorHandle } from "../../components/ComposerEditor";
 import type { StatusTone } from "../../components/StatusPill";
 import {
@@ -439,6 +440,7 @@ function ThreadDetailBody(
   },
 ) {
   const gt = useGT();
+  const locale = useLocale();
   const messages = useMessages();
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
@@ -1062,6 +1064,15 @@ function ThreadDetailBody(
   if (usageLimitsPanel !== null && usageLimitsPanel.key !== usageLimitsKey) {
     setUsageLimitsPanel(null);
   }
+  const activeProviderQuotaSummary = resolveProviderQuotaSummary({
+    provider:
+      props.serverConfig?.providers.find(
+        (provider) => provider.instanceId === props.selectedThread.modelSelection.instanceId,
+      ) ?? null,
+    serverConfig: props.serverConfig,
+    locale,
+    resolve: messages,
+  });
   const usageLimitsReport =
     usageLimitsPanel !== null && usageLimitsPanel.key === usageLimitsKey
       ? collectProviderUsageLimits(
@@ -1850,6 +1861,7 @@ function ThreadDetailBody(
                         threadRef={props.selectedThreadDetailRef}
                         activeModel={props.selectedThread.modelSelection.model}
                         priceOverrides={props.serverConfig?.settings.usagePriceOverrides}
+                        quotaSummary={activeProviderQuotaSummary}
                         onOpenQuotas={
                           usageLimitsReport === null
                             ? () =>
@@ -1880,6 +1892,7 @@ function ThreadDetailBody(
                           threadRef={props.selectedThreadDetailRef}
                           activeModel={props.selectedThread.modelSelection.model}
                           priceOverrides={props.serverConfig?.settings.usagePriceOverrides}
+                          quotaSummary={activeProviderQuotaSummary}
                           maxHeight={usageLimitsMaxHeight}
                           onClose={dismissUsageLimits}
                         />

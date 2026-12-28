@@ -36,6 +36,7 @@ import { filePreviewDelimiter, parseDelimitedPreview } from "@t3tools/shared/del
 import { DelimitedFilePreview } from "./DelimitedFilePreview";
 import { AudioFilePreview } from "./AudioFilePreview";
 import { EpubFilePreview } from "./EpubFilePreview";
+import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
 import { LoadingScreen } from "../../components/LoadingScreen";
@@ -87,6 +88,8 @@ import {
   needsWorkspaceFileContents,
 } from "./filePath";
 import { isRemoteWorkspacePlaceholderPath } from "./remoteWorkspacePath";
+import { useRetryEnvironment } from "../connection/useRetryEnvironment";
+import { useWanReadBackoff } from "../remote/wanReadBackoff";
 import { useWorkspaceFileAssetUrlState } from "./workspaceFileAssetUrl";
 import { MOBILE_FULL_FILE_MAX_BYTES, useFullFileText } from "./useFullFileText";
 
@@ -273,6 +276,8 @@ function FileContent(props: {
   readonly truncated: boolean;
   /** Renders Markdown in lazily parsed chunks; set for files past the 1 MB preview. */
   readonly selectable: boolean;
+  readonly wanBackoffSeconds?: number;
+  readonly onReconnect?: (() => void) | undefined;
   readonly onRefresh?: () => Promise<void> | void;
 }) {
   const gt = useGT();
@@ -358,9 +363,34 @@ function FileContent(props: {
   }
 
   if (props.fileError && props.fileContents === null) {
+    const detail = props.wanBackoffSeconds
+      ? gt(
+          "{error}\n\nRemote workspace read paused for {seconds}s to avoid retrying over a weak link.",
+          { error: props.fileError, seconds: props.wanBackoffSeconds },
+        )
+      : props.fileError;
     return (
       <View className="flex-1 items-center justify-center bg-sheet px-6">
-        <EmptyState title={gt("File unavailable")} detail={props.fileError} />
+        <EmptyState
+          title={gt("File unavailable")}
+          detail={detail}
+          action={
+            props.onRefresh || props.onReconnect ? (
+              <View className="flex-row flex-wrap justify-center gap-2">
+                {props.onRefresh ? (
+                  <Button
+                    label={gt("Try again")}
+                    tone="secondary"
+                    onPress={() => void props.onRefresh?.()}
+                  />
+                ) : null}
+                {props.onReconnect ? (
+                  <Button label={gt("Reconnect")} tone="secondary" onPress={props.onReconnect} />
+                ) : null}
+              </View>
+            ) : undefined
+          }
+        />
       </View>
     );
   }
@@ -539,6 +569,22 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
     cwd: canReadFiles && !hasFileInspector ? cwd : null,
     searchQuery,
   });
+  const retryEnvironment = useRetryEnvironment();
+  const isRemoteWorkspace = isRemoteWorkspacePlaceholderPath(cwd);
+  const wanBackoff = useWanReadBackoff({
+    enabled: isRemoteWorkspace,
+    error: entriesQuery.error,
+    isPending: entriesQuery.isPending,
+    scopeKey: `${environmentId ?? ""}:${cwd ?? ""}`,
+  });
+  const handleRefreshEntries = () => {
+    wanBackoff.clearBackoff();
+    entriesQuery.refresh();
+  };
+  const handleReconnect =
+    environmentId !== null && (wanBackoff.isTransientError || isRemoteWorkspace)
+      ? () => void retryEnvironment(environmentId)
+      : undefined;
   const handleReturnToThread = () => {
     if (navigation.canGoBack()) {
       navigation.goBack();
@@ -640,7 +686,7 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
         projectName={projectName}
         searchQuery={searchQuery}
         onSearchQueryChange={setSearchQuery}
-        onRefresh={entriesQuery.refresh}
+        onRefresh={handleRefreshEntries}
         onBack={handleReturnToThread}
       />
       <ScreenContent>
@@ -653,6 +699,7 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
           loadingDirectories={entriesQuery.loadingDirectories}
           onLoadDirectory={entriesQuery.loadDirectory}
           error={entriesQuery.error}
+          wanBackoffSeconds={wanBackoff.backoffDelaySeconds}
           isPending={entriesQuery.isPending}
           isRefreshing={entriesQuery.isRefreshing}
           searchQuery={searchQuery}
@@ -660,7 +707,8 @@ export function ThreadFilesTreeScreen(props: ThreadFilesRouteScreenProps) {
           searchTruncated={entriesQuery.searchTruncated}
           selectedPath={entriesQuery.selectedPath}
           onPreviewFile={handlePreviewFile}
-          onRefresh={entriesQuery.refresh}
+          onRefresh={handleRefreshEntries}
+          onReconnect={handleReconnect}
           onSelectFile={(path) => {
             entriesQuery.selectPath(path);
             handleSelectFile(path);
@@ -840,6 +888,17 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     decodedText === null &&
     !AsyncResult.isFailure(decodedTextResult) &&
     !AsyncResult.isFailure(decodedTextUrlResult);
+  const retryEnvironment = useRetryEnvironment();
+  const fileWanBackoff = useWanReadBackoff({
+    enabled: isRemoteWorkspace,
+    error: decodedTextPending ? null : fileQuery.error,
+    isPending: fileQuery.isPending,
+    scopeKey: `${environmentId ?? ""}:${cwd ?? ""}:${relativePath ?? ""}`,
+  });
+  const handleReconnectFileEnv =
+    environmentId !== null && (fileWanBackoff.isTransientError || isRemoteWorkspace)
+      ? () => void retryEnvironment(environmentId)
+      : undefined;
   // Until the full text arrives, the 1 MB preview shows with its partial-file notice.
   const fileContents = fullText ?? fileData?.contents ?? decodedText?.text ?? null;
   const fileTruncated =
@@ -1197,12 +1256,15 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           resolveVideoUri={assetPreview.refresh}
           fileContents={fileContents}
           fileError={decodedTextPending ? null : fileQuery.error}
+          wanBackoffSeconds={fileWanBackoff.backoffDelaySeconds}
           initialLine={targetLine}
           relativePath={relativePath}
           threadId={threadId}
           truncated={fileTruncated}
           selectable={selectingText}
+          onReconnect={handleReconnectFileEnv}
           onRefresh={() => {
+            fileWanBackoff.clearBackoff();
             setFileRefreshCount((count) => count + 1);
             return fileQuery.refresh();
           }}
