@@ -81,7 +81,6 @@ import {
   selectPendingAcknowledgedMessages,
 } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
-import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
@@ -257,6 +256,11 @@ export function useThreadComposerState(input: {
   });
   const [isSavingQueuedEdit, setIsSavingQueuedEdit] = useState(false);
   const savingQueuedEditRef = useRef(false);
+  const latestConnectedRef = useRef(selectedEnvironmentRuntime?.connectionState === "connected");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks live connection state across async attachment preparation before editQueuedRun
+  useEffect(() => {
+    latestConnectedRef.current = selectedEnvironmentRuntime?.connectionState === "connected";
+  }, [selectedEnvironmentRuntime?.connectionState]);
   const startingSideChatRef = useRef(false);
 
   const selectedThreadKey = selectedThreadShell
@@ -584,8 +588,7 @@ export function useThreadComposerState(input: {
       finishSave(false);
       return;
     }
-    const liveConnection = appAtomRegistry.get(environmentCatalog.stateAtom(thread.environmentId));
-    if (liveConnection._tag !== "Success" || liveConnection.value.phase !== "connected") {
+    if (!latestConnectedRef.current) {
       savingQueuedEditRef.current = false;
       setIsSavingQueuedEdit(false);
       finishSave(false);
