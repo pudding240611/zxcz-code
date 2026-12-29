@@ -348,13 +348,19 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
           expect(pruned).toEqual({ deletedCount: 2, keptCount: 1 });
 
           const preparedWt = yield* prepareRemoteManagedWorktreeIfRemote(
-            { cwd: fixture.placeholder, sourcePath: "/srv/demo" },
+            { cwd: fixture.placeholder },
             { transport: capableTransport, enableSessionPool: false },
           );
           expect(preparedWt).toEqual({
             remoteProjectId: "agent:seattle:wt-child-1",
             path: "/srv/worktrees/wt-child-1",
           });
+          const prepareCall = seenCalls.find((c) => c.method === "zxcz/prepare_managed_worktree");
+          expect(prepareCall?.params).toEqual({
+            client_id: "seattle",
+            project: REMOTE_PROJECT,
+          });
+          expect(Object.hasOwn(prepareCall?.params ?? {}, "path")).toBe(false);
 
           const removedWt = yield* removeRemoteManagedWorktreeIfRemote(
             { cwd: fixture.placeholder, worktreeProjectId: "agent:seattle:wt-child-1" },

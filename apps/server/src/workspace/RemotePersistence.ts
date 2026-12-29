@@ -471,8 +471,17 @@ async function removePersistedManagedWorktree(input: {
     project: targetProject,
   });
   if (res?.success === true) return;
-  const errorKind = typeof res?.output?.error_kind === "string" ? res.output.error_kind : undefined;
-  if (errorKind === "project_resolution_failed" || errorKind === "not_found") {
+  const errorKind =
+    typeof res?.output?.error_kind === "string"
+      ? res.output.error_kind
+      : typeof res?.output?.error_code === "string"
+        ? res.output.error_code
+        : undefined;
+  if (
+    errorKind === "project_resolution_failed" ||
+    errorKind === "not_found" ||
+    errorKind === "not_managed_worktree"
+  ) {
     return;
   }
   throw new Error(res?.error ?? "Managed worktree removal failed.");

@@ -5285,7 +5285,8 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
           }
           const output = await client.callHubInternalRpc("zxcz/prepare_managed_worktree", {
             client_id: ctx.binding.runnerId,
-            path: input.sourcePath ?? ctx.binding.remoteProject,
+            project: ctx.binding.remoteProject,
+            ...(input.sourcePath !== undefined ? { path: input.sourcePath } : {}),
             ...(input.baseRef !== undefined ? { base_ref: input.baseRef } : {}),
             ...(input.operationId !== undefined ? { operation_id: input.operationId } : {}),
             ...(input.resumeProjectId !== undefined
@@ -5300,7 +5301,8 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
               : {}),
           });
           const remoteProjectId = normalizeManagedWorktreeProjectId(
-            output.id,
+            output.id ??
+              (typeof output.agent_project_id === "string" ? output.agent_project_id : undefined),
             ctx.binding.runnerId,
           );
           if (remoteProjectId === null) {
