@@ -3960,28 +3960,57 @@ const make = Effect.gen(function* () {
         };
       });
 
-      const overrideProjectEntries = Object.entries(settings.projectSettingsOverrides);
-      const accounts: Array<QuotaRoutingAccountSnapshot> = evaluated.map((item) => {
-        // Match rankQuotaCandidates + QuotaFailoverWorker hard admission rules, including
-        // auto-failover enablement and project-level disabledProviderInstanceIds scopes.
-        const enabledOverrideProjects: Array<ProjectId> = [];
-        const referencingProjects: Array<ProjectId> = [];
-        for (const [rawPid, override] of overrideProjectEntries) {
-          const pid = rawPid as ProjectId;
-          if (!resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId)) {
-            continue;
-          }
-          enabledOverrideProjects.push(pid);
-          if (override?.defaultModelSelection?.instanceId === item.provider.instanceId) {
-            referencingProjects.push(pid);
+      const liveProjectIds: ReadonlyArray<ProjectId> = Option.isSome(sqlOption)
+        ? yield* sqlOption.value<{ readonly project_id: string }>`
+            SELECT project_id FROM projection_projects WHERE deleted_at IS NULL
+          `.pipe(
+            Effect.map((rows) => rows.map((row) => row.project_id as ProjectId)),
+            Effect.orElseSucceed(() => [] as ReadonlyArray<ProjectId>),
+          )
+        : [];
+      const globallyReferencedInstances = new Set<ProviderInstanceId>();
+      if (settings.defaultModelSelection !== null) {
+        globallyReferencedInstances.add(settings.defaultModelSelection.instanceId);
+      }
+      if (settings.modelOrchestration.enabled) {
+        if (settings.modelOrchestration.primaryOrchestrator !== null) {
+          globallyReferencedInstances.add(
+            settings.modelOrchestration.primaryOrchestrator.instanceId,
+          );
+        }
+        for (const binding of Object.values(settings.modelOrchestration.roleBindings)) {
+          if (binding === undefined) continue;
+          globallyReferencedInstances.add(binding.primary.instanceId);
+          for (const fallback of binding.fallbacks ?? []) {
+            globallyReferencedInstances.add(fallback.instanceId);
           }
         }
-        const evalProjectIds: ReadonlyArray<ProjectId | null> =
-          referencingProjects.length > 0
-            ? referencingProjects
-            : overrideProjectEntries.length > 0
-              ? enabledOverrideProjects
-              : [null];
+      }
+      const overrideProjectEntries = Object.entries(settings.projectSettingsOverrides);
+      const accounts: Array<QuotaRoutingAccountSnapshot> = evaluated.map((item) => {
+        // Match rankQuotaCandidates + QuotaFailoverWorker hard admission rules across all
+        // eligible live projects (or override projects + global scope when no project table).
+        const evalProjectIds: Array<ProjectId | null> = [];
+        if (liveProjectIds.length > 0) {
+          for (const pid of liveProjectIds) {
+            if (resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId)) {
+              evalProjectIds.push(pid);
+            }
+          }
+        } else {
+          for (const [rawPid] of overrideProjectEntries) {
+            const pid = rawPid as ProjectId;
+            if (resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId)) {
+              evalProjectIds.push(pid);
+            }
+          }
+          if (
+            overrideProjectEntries.length === 0 ||
+            globallyReferencedInstances.has(item.provider.instanceId)
+          ) {
+            evalProjectIds.push(null);
+          }
+        }
 
         const hasHandoffTarget =
           orchestrationCapableInstanceIds.has(item.provider.instanceId) &&

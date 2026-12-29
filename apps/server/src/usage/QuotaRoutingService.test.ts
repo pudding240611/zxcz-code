@@ -3963,8 +3963,9 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
         }).pipe(Effect.provide(disabledFailoverLayer));
 
-        // 2. Project override disabling the sole peer suppresses soft_threshold_handoff,
-        // and a project defaultModelSelection using reviewModel prevents false review_isolated.
+        // 2. When all configured projects disable the sole peer (and global orchestration does not
+        // reference the source), soft_threshold_handoff is suppressed; a project defaultModelSelection
+        // using reviewModel prevents false review_isolated.
         const projectId = ProjectId.make("proj-scoped-obs");
         const projectScopedLayer = QuotaRoutingService.layer.pipe(
           Layer.provide(
@@ -3977,7 +3978,7 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
                 autoResumeLimitedThreads: true,
                 modelOrchestration: {
                   enabled: true,
-                  primaryOrchestrator: { instanceId: softAccount.instanceId, model: model.slug },
+                  primaryOrchestrator: { instanceId: healthyPeer.instanceId, model: model.slug },
                   roleBindings: {
                     review: {
                       primary: { instanceId: reviewAccount.instanceId, model: reviewModel.slug },
@@ -4017,6 +4018,9 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
                       instanceId: reviewAccount.instanceId,
                       model: reviewModel.slug,
                     },
+                    providerInstances: {
+                      [softAccount.instanceId]: { enabled: false },
+                    },
                   },
                 },
               }),
@@ -4032,6 +4036,60 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
           assert.notInclude([...(reviewObs?.skipReasons ?? [])], "review_isolated");
         }).pipe(Effect.provide(projectScopedLayer));
+
+        // 3. Multi-project: P1 disables healthyPeer, but P2 enables both softAccount and healthyPeer,
+        // so softAccount must still report soft_threshold_handoff (P1 must not shadow P2).
+        const multiProjectLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([softAccount, healthyPeer]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
+                modelOrchestration: {
+                  enabled: false,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                },
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    defaultModelSelection: {
+                      instanceId: softAccount.instanceId,
+                      model: model.slug,
+                    },
+                    providerInstances: {
+                      [healthyPeer.instanceId]: { enabled: false },
+                    },
+                  },
+                  [ProjectId.make("proj-enables-both")]: {
+                    autoResumeLimitedThreads: "enabled",
+                  },
+                },
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          assert.includeMembers([...(softObs?.skipReasons ?? [])], ["soft_threshold_handoff"]);
+        }).pipe(Effect.provide(multiProjectLayer));
       }),
   );
 });
