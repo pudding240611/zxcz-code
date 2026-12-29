@@ -747,4 +747,79 @@ describe("LiveRunWatchdogService", () => {
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "treats half_open probe lease as WL4 degraded and skips Tier 2 when onAborted fires",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse(BASE_TIME_ISO);
+        yield* TestClock.setTime(nowMs);
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`
+          INSERT INTO quota_account_health (
+            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
+            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+            circuit_state, circuit_failure_count, circuit_opened_at_ms, circuit_half_open_until_ms, updated_at_ms
+          ) VALUES (
+            'acct-ho:account', '*', 'codex', 'acct-ho', 'oauth', NULL,
+            ${nowMs - 60_000}, ${nowMs - 1_000}, 2, 'quota',
+            'half_open', 2, ${nowMs - 60_000}, ${nowMs + 30_000}, ${nowMs}
+          )
+        `;
+
+        const halfOpenHealth = yield* Effect.gen(function* () {
+          const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
+          return yield* probe.getPoolHealth({
+            threadId: ThreadId.make("thread-ho"),
+            runId: RunId.make("run-ho"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          });
+        }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
+        assert.strictEqual(halfOpenHealth, "degraded_wl4");
+
+        // Verify Tier 2 onAborted skips hard stop and does not advance to Tier 3.
+        const threadId = ThreadId.make("thread-wd-tier2-abort");
+        const runId = RunId.make("run-wd-tier2-abort");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-tier2-abort"),
+          providerSessionId: ProviderSessionId.make("ps-wd-tier2-abort"),
+          providerThreadId: ProviderThreadId.make("pt-wd-tier2-abort"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-tier2-abort"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: (input) =>
+                Effect.sync(() => {
+                  input.onAborted?.();
+                }),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.hardStopsSent, 0);
+          yield* TestClock.adjust("15 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.stalledTerminalized, 0);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });

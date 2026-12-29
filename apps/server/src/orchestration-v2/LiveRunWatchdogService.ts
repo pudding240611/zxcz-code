@@ -290,6 +290,11 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
                         )
                       )
                     )
+                    OR (
+                      circuit_state = 'half_open'
+                      AND circuit_half_open_until_ms IS NOT NULL
+                      AND circuit_half_open_until_ms > ${nowMs}
+                    )
                   )
                   THEN 1
                   ELSE 0
@@ -609,6 +614,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
 
     const turnControl = turnControlOpt.value;
     const shouldAbortStop = hasPendingHumanWaitForRun(current);
+    let abortedByGuard = false;
     let remoteStopConfirmed: boolean | null = null;
 
     if (
@@ -626,6 +632,9 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           interruptedAttemptId: current.activeAttemptId,
           routeOwnerRunId: current.runId,
           shouldAbort: shouldAbortStop,
+          onAborted: () => {
+            abortedByGuard = true;
+          },
         })
         .pipe(
           Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
@@ -641,7 +650,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           ),
           Effect.orElseSucceed(() => false),
         );
-      if (yield* shouldAbortStop) {
+      if (abortedByGuard || (yield* shouldAbortStop)) {
         return false;
       }
       remoteStopConfirmed = confirmed;
@@ -663,6 +672,9 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             warnRunId: current.runId,
             strictOwnerMatch: true,
             shouldAbort: shouldAbortStop,
+            onAborted: () => {
+              abortedByGuard = true;
+            },
             onOutcome: (outcome) => {
               matchedOwner = outcome.matchedOwner;
             },
@@ -681,7 +693,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             ),
             Effect.orElseSucceed(() => false),
           );
-        if (yield* shouldAbortStop) {
+        if (abortedByGuard || (yield* shouldAbortStop)) {
           return false;
         }
         // Only record remoteStopConfirmed = true when the route owner actually matched.
@@ -695,7 +707,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     }
 
     // If the run responded to Tier 2 interrupt and reached a terminal status, record the episode
-    // so 3-strike loop protection still counts it accurately.
+    // using the run's actual completion timestamp so 3-strike loop protection stays accurate.
     const postStopRun = yield* projections
       .getRun(current.threadId, current.runId)
       .pipe(Effect.orElseSucceed(() => undefined));
@@ -716,7 +728,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         remoteStopConfirmed,
         loopCircuitTripped,
         detail: stallReasonLabel(stallReason),
-        now,
+        now: postStopRun.completedAt ?? now,
       });
     }
 
@@ -961,19 +973,21 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   );
 
   // Reconcile any watchdog-terminalized failed run whose StallEpisode row was lost to a crash
-  // between EventSink commit and recordStallEpisode.
+  // between EventSink commit and recordStallEpisode, preserving the original terminal timestamp.
   const reconcileMissingStallEpisodes = Effect.fn(
     "LiveRunWatchdogService.reconcileMissingStallEpisodes",
   )(function* (now: DateTime.Utc) {
-    const nowMs = DateTime.toEpochMillis(now);
-    const createdAt = DateTime.formatIso(now);
+    const fallbackNowMs = DateTime.toEpochMillis(now);
+    const fallbackCreatedAt = DateTime.formatIso(now);
     const missing = yield* sql<{
       readonly thread_id: string;
       readonly run_id: string;
       readonly detail: string | null;
+      readonly terminal_at: string | null;
     }>`
       SELECT ti.thread_id, ti.run_id,
-        json_extract(ti.payload_json, '$.failure.message') AS detail
+        json_extract(ti.payload_json, '$.failure.message') AS detail,
+        COALESCE(r.completed_at, ti.updated_at) AS terminal_at
       FROM orchestration_v2_projection_turn_items ti
       INNER JOIN orchestration_v2_projection_runs r
         ON r.run_id = ti.run_id AND r.status = 'failed'
@@ -992,13 +1006,19 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             readonly thread_id: string;
             readonly run_id: string;
             readonly detail: string | null;
+            readonly terminal_at: string | null;
           }>,
       ),
     );
     for (const row of missing) {
       const threadId = ThreadId.make(row.thread_id);
       const runId = RunId.make(row.run_id);
-      const recent = yield* countRecentStallEpisodes(threadId, nowMs).pipe(
+      const parsedTerminalMs = row.terminal_at === null ? Number.NaN : Date.parse(row.terminal_at);
+      const detectedAtMs = Number.isFinite(parsedTerminalMs) ? parsedTerminalMs : fallbackNowMs;
+      const createdAt = Number.isFinite(parsedTerminalMs)
+        ? DateTime.formatIso(DateTime.makeUnsafe(detectedAtMs))
+        : fallbackCreatedAt;
+      const recent = yield* countRecentStallEpisodes(threadId, detectedAtMs).pipe(
         Effect.orElseSucceed(() => 0),
       );
       yield* sql`
@@ -1008,7 +1028,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         ) VALUES (
           ${`stall:${runId}`}, ${threadId}, ${runId}, 'idle_timeout', 'stalled_terminal',
           NULL, ${recent + 1 >= thresholds.maxConsecutiveStallEpisodes ? 1 : 0},
-          ${row.detail ?? "Run stalled (reconciled)."}, ${nowMs}, ${createdAt}, NULL
+          ${row.detail ?? "Run stalled (reconciled)."}, ${detectedAtMs}, ${createdAt}, NULL
         )
       `.pipe(Effect.orElseSucceed(() => undefined));
     }
