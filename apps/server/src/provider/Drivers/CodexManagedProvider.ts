@@ -75,11 +75,26 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     ),
   );
   const expiredProfileKeyRef = yield* Ref.make<string | null>(null);
+  type PendingCheckCommit =
+    | { readonly kind: "disabled" }
+    | { readonly kind: "uninstalled" }
+    | {
+        readonly kind: "unauthenticated";
+        readonly expectedProfileKey: string | null;
+      }
+    | {
+        readonly kind: "profile_result";
+        readonly expectedProfileKey: string;
+        readonly nextExpiredProfileKey: string | null;
+      };
+  const pendingCheckCommitRef = yield* Ref.make<PendingCheckCommit>({ kind: "disabled" });
   const check = Effect.gen(function* () {
+    yield* Ref.set(pendingCheckCommitRef, { kind: "disabled" });
     const base = yield* pending;
     if (!enabled) return base;
     const executable = yield* runtime.installation.resolve().pipe(Effect.option);
-    if (Option.isNone(executable))
+    if (Option.isNone(executable)) {
+      yield* Ref.set(pendingCheckCommitRef, { kind: "uninstalled" });
       return {
         ...base,
         installed: false,
@@ -87,8 +102,14 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         message: "Set up Codex to get started.",
         auth: { status: "unauthenticated" as const },
       };
+    }
     const saved = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct"))
+    if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct")) {
+      const savedKey = yield* runtime.auth.profileKey(saved.value);
+      yield* Ref.set(pendingCheckCommitRef, {
+        kind: "unauthenticated",
+        expectedProfileKey: savedKey,
+      });
       return {
         ...base,
         installed: true,
@@ -102,7 +123,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           ...(saved.value.email?.trim() ? { email: saved.value.email.trim() } : {}),
         },
       };
-    if (Option.isNone(saved))
+    }
+    if (Option.isNone(saved)) {
+      yield* Ref.set(pendingCheckCommitRef, {
+        kind: "unauthenticated",
+        expectedProfileKey: null,
+      });
       return {
         ...base,
         installed: true,
@@ -111,6 +137,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         message: "Sign in with ChatGPT to use Codex.",
         auth: { status: "unauthenticated" as const },
       };
+    }
     const usageLimits = {
       checkedAt: base.checkedAt,
       windows: [],
@@ -155,26 +182,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
           Effect.provideService(HttpClient.HttpClient, http),
         );
-        // Re-verify saved credentials after the HTTP call so a concurrent switch/logout cannot
-        // have its state overwritten by a stale 200 response from the previous profile.
-        const latestSaved = yield* runtime.auth.read;
-        if (
-          Option.isNone(latestSaved) ||
-          !latestSaved.value.scopes.includes("chatgpt.tokens.use.direct") ||
-          (yield* runtime.auth.profileKey(latestSaved.value)) !== requestProfileKey
-        ) {
-          return yield* new ProviderSetupError({
-            instanceId,
-            operation: "models",
-            detail: "The ChatGPT connection changed while checking Codex. Retry.",
-          });
-        }
         const authExpired = draft.auth.status === "unauthenticated";
-        if (authExpired) {
-          yield* Ref.set(expiredProfileKeyRef, requestProfileKey);
-        } else {
-          yield* Ref.set(expiredProfileKeyRef, null);
-        }
+        yield* Ref.set(pendingCheckCommitRef, {
+          kind: "profile_result",
+          expectedProfileKey: requestProfileKey,
+          nextExpiredProfileKey: authExpired ? requestProfileKey : null,
+        });
         return { ...draft, models };
       }),
     ).pipe(
@@ -217,22 +230,25 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                 ? yield* runtime.auth.profileKey(current.value)
                 : null;
               const sameProfile = currentKey !== null && currentKey === requestProfileKey;
-              if (directAuthExpired && sameProfile) {
-                yield* Ref.set(expiredProfileKeyRef, requestProfileKey);
-              }
               const rememberedExpiredKey = yield* Ref.get(expiredProfileKeyRef);
-              if (
-                currentKey === null ||
-                (rememberedExpiredKey !== null && rememberedExpiredKey !== currentKey)
-              ) {
-                yield* Ref.set(expiredProfileKeyRef, null);
-              }
+              const nextExpiredProfileKey =
+                directAuthExpired && sameProfile
+                  ? requestProfileKey
+                  : currentKey === null ||
+                      (rememberedExpiredKey !== null && rememberedExpiredKey !== currentKey)
+                    ? null
+                    : rememberedExpiredKey;
               const authExpired =
                 (directAuthExpired && sameProfile) ||
-                (currentKey !== null && rememberedExpiredKey === currentKey);
+                (currentKey !== null && nextExpiredProfileKey === currentKey);
               const hasDirectSharing =
                 Option.isSome(current) &&
                 current.value.scopes.includes("chatgpt.tokens.use.direct");
+              yield* Ref.set(pendingCheckCommitRef, {
+                kind: "profile_result",
+                expectedProfileKey: requestProfileKey,
+                nextExpiredProfileKey: sameProfile ? nextExpiredProfileKey : null,
+              });
               return {
                 ...base,
                 installed: true,
@@ -268,6 +284,50 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),
   );
+  const commitCheckedSnapshot = Effect.fn("CodexManagedProvider.commitCheckedSnapshot")(function* <
+    A,
+    E,
+  >(_probed: unknown, commit: Effect.Effect<A, E>) {
+    const pendingCommit = yield* Ref.getAndSet(pendingCheckCommitRef, {
+      kind: "disabled",
+    });
+    if (pendingCommit.kind === "disabled") {
+      return { _tag: "committed" as const, value: yield* commit };
+    }
+    return yield* runtime.auth.controller.withAccess!(
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (pendingCommit.kind === "uninstalled") {
+            return { _tag: "committed" as const, value: yield* commit };
+          }
+          const latestSaved = yield* runtime.auth.read.pipe(
+            Effect.orElseSucceed(() => Option.none()),
+          );
+          const latestHasDirectSharing =
+            Option.isSome(latestSaved) &&
+            latestSaved.value.scopes.includes("chatgpt.tokens.use.direct");
+          const latestKey = Option.isSome(latestSaved)
+            ? yield* runtime.auth.profileKey(latestSaved.value)
+            : null;
+          if (pendingCommit.kind === "unauthenticated") {
+            if (latestHasDirectSharing || latestKey !== pendingCommit.expectedProfileKey) {
+              return { _tag: "retry" as const };
+            }
+            yield* Ref.set(expiredProfileKeyRef, null);
+            return { _tag: "committed" as const, value: yield* commit };
+          }
+          if (!latestHasDirectSharing || latestKey !== pendingCommit.expectedProfileKey) {
+            return { _tag: "retry" as const };
+          }
+          yield* Ref.set(expiredProfileKeyRef, pendingCommit.nextExpiredProfileKey);
+          return { _tag: "committed" as const, value: yield* commit };
+        }),
+      ),
+    ).pipe(
+      Effect.scoped,
+      Effect.orElseSucceed(() => ({ _tag: "discarded" as const })),
+    );
+  });
   const snapshot = yield* makeManagedServerProvider({
     resolveMaintenance: () =>
       runtime.installation.state.pipe(
@@ -300,6 +360,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    // Verify saved credentials and commit/publish the snapshot inside the same auth-access boundary
+    // so a concurrent logout or account switch cannot interleave between check and publication.
+    commitCheckedSnapshot,
     ...(input.quotaAllowed === undefined ? {} : { quotaAllowed: input.quotaAllowed }),
   }).pipe(
     Effect.mapError(

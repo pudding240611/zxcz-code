@@ -30,6 +30,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProvider } from "@t3tools/contracts";
 import {
+  AntigravityProbeIncompatibility,
   buildAntigravityModelsFromSession,
   makeAntigravityProvider,
 } from "./AntigravityProvider.ts";
@@ -133,7 +134,7 @@ const makeLayerTest = (runBackgroundWork: boolean) =>
   );
 const layerTest = makeLayerTest(false);
 
-type ProbeError = EffectAcpErrors.AcpError | ProviderSetupError;
+type ProbeError = EffectAcpErrors.AcpError | ProviderSetupError | AntigravityProbeIncompatibility;
 
 const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
   options: {
@@ -1223,6 +1224,68 @@ it.layer(layerTest)("Antigravity usage auth-expiry closed loop", (it) => {
         expect(reinstalled.status).toBe("warning");
         expect(reinstalled.auth.status).toBe("unauthenticated");
         expect(reinstalled.message).toBe("Sign in with Google to use Antigravity.");
+      }),
+  );
+
+  it.effect(
+    "blocks refreshUsage and ignores late auth-expired usage events while runtime is incompatible",
+    () =>
+      Effect.gen(function* () {
+        const usageRef = yield* SubscriptionRef.make<
+          Pick<ServerProvider, "usageLimits" | "quotaDiagnostics"> | undefined
+        >(undefined);
+        const refreshCalls = yield* Ref.make(0);
+        const usage = {
+          get: SubscriptionRef.get(usageRef),
+          changes: SubscriptionRef.changes(usageRef),
+          refresh: () => Ref.update(refreshCalls, (n) => n + 1),
+          clear: SubscriptionRef.set(usageRef, undefined),
+        };
+        const harness = yield* makeHarness({
+          auth: { type: "oauth-personal", label: "Google account" },
+          usage,
+        });
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+
+        yield* Ref.set(
+          harness.probe,
+          Effect.fail(
+            new AntigravityProbeIncompatibility({
+              version: "1.0.0",
+              detail: "Update Antigravity to 1.5.22 or newer.",
+            }),
+          ),
+        );
+        const incompatible = yield* harness.provider.snapshot.refresh;
+        expect(incompatible.installed).toBe(true);
+        expect(incompatible.status).toBe("error");
+        expect(incompatible.message).toBe("Update Antigravity to 1.5.22 or newer.");
+        expect(yield* usage.get).toBeUndefined();
+
+        const callsBefore = yield* Ref.get(refreshCalls);
+        yield* harness.provider.snapshot.refreshUsage ?? Effect.void;
+        expect(yield* Ref.get(refreshCalls)).toBe(callsBefore);
+
+        // Even if a late auth-expired usage reading lands while incompatible, it must neither
+        // overwrite the incompatible error nor attach expired usageLimits to the snapshot.
+        yield* SubscriptionRef.set(usageRef, {
+          usageLimits: {
+            checkedAt: "2026-12-28T00:08:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message:
+                "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+            },
+          },
+        });
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        const stillIncompatible = yield* harness.provider.snapshot.getSnapshot;
+        expect(stillIncompatible.status).toBe("error");
+        expect(stillIncompatible.message).toBe("Update Antigravity to 1.5.22 or newer.");
+        expect(stillIncompatible.usageLimits).toBeUndefined();
       }),
   );
 });

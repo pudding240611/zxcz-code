@@ -215,6 +215,9 @@ export const layer = Layer.effectDiscard(
       const failedAtMs = failedRun.completedAt
         ? DateTime.toEpochMillis(failedRun.completedAt)
         : nowMs;
+      const startedAtMs = failedRun.startedAt
+        ? DateTime.toEpochMillis(failedRun.startedAt)
+        : DateTime.toEpochMillis(failedRun.requestedAt);
 
       // Always cool down the exhausted source so new launches and delegations skip it.
       yield* quotaRouting.recordFailure({
@@ -222,6 +225,7 @@ export const layer = Layer.effectDiscard(
         model: failedRun.modelSelection.model,
         resetAt: failure.class === "usage_limit" ? (failure.resetAt ?? null) : null,
         failedAtMs,
+        startedAtMs,
         accountWide: relayExhausted && failure.class !== "usage_limit",
       });
 

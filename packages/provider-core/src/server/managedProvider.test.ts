@@ -1373,4 +1373,88 @@ describe("makeManagedServerProvider", () => {
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "commitCheckedSnapshot can discard or retry stale probes without publishing stale credentials",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let probes = 0;
+          const allowProbes = yield* Deferred.make<void>();
+          const published = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Deferred.await(allowProbes).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  probes += 1;
+                  if (probes === 1) {
+                    return {
+                      ...refreshedSnapshot,
+                      auth: { status: "authenticated" as const, email: "stale@example.com" },
+                    };
+                  }
+                  if (probes === 2) {
+                    return {
+                      ...refreshedSnapshot,
+                      auth: { status: "unauthenticated" as const },
+                      status: "warning" as const,
+                    };
+                  }
+                  return {
+                    ...refreshedSnapshot,
+                    auth: {
+                      status: "authenticated" as const,
+                      email: "stale-discard@example.com",
+                    },
+                  };
+                }),
+              ),
+            ),
+            commitCheckedSnapshot: (probed, commit) => {
+              if (probed.auth.email === "stale@example.com") {
+                return Effect.succeed({ _tag: "retry" as const });
+              }
+              if (probed.auth.email === "stale-discard@example.com") {
+                return Effect.succeed({ _tag: "discarded" as const });
+              }
+              return commit.pipe(Effect.map((value) => ({ _tag: "committed" as const, value })));
+            },
+            refreshOnInterval: false,
+          });
+          const firstPublished = yield* Deferred.make<ServerProvider>();
+          yield* provider.streamChanges.pipe(
+            Stream.runForEach((snap) =>
+              Ref.update(published, (all) => [...all, snap]).pipe(
+                Effect.andThen(Deferred.succeed(firstPublished, snap)),
+                Effect.asVoid,
+              ),
+            ),
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(allowProbes, undefined);
+          const first = yield* Deferred.await(firstPublished);
+          assert.strictEqual(first.auth.status, "unauthenticated");
+          assert.strictEqual(probes, 2);
+
+          // A discarded probe must not overwrite or publish over the current unauthenticated snapshot.
+          const afterDiscard = yield* provider.refresh;
+          assert.strictEqual(afterDiscard.auth.status, "unauthenticated");
+          assert.strictEqual(probes, 3);
+          const allPublished = yield* Ref.get(published);
+          assert.isFalse(
+            allPublished.some(
+              (snap) =>
+                snap.auth.email === "stale@example.com" ||
+                snap.auth.email === "stale-discard@example.com",
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

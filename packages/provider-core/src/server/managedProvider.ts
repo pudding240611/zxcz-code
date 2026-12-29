@@ -113,6 +113,15 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly commitCheckedSnapshot?: <A, E>(
+    probed: ServerProvider,
+    commit: Effect.Effect<A, E>,
+  ) => Effect.Effect<
+    | { readonly _tag: "committed"; readonly value: A }
+    | { readonly _tag: "discarded" }
+    | { readonly _tag: "retry" },
+    E
+  >;
   readonly checkUsageLimits?: Effect.Effect<UsageLimitsProbeResult>;
   readonly quotaAllowed?: Effect.Effect<boolean>;
   /** While usage reads probeFailed, the interval reruns only `checkUsageLimits`, not the full check. */
@@ -241,96 +250,114 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       return state.snapshot;
     }
 
-    // A probe without usage must not erase a report published while its I/O was in flight.
-    const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
-    const checkedSnapshot = yield* input.checkProvider.pipe(
-      Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
-    );
-    const probedSnapshot = (yield* input.quotaAllowed ?? Effect.succeed(true))
-      ? checkedSnapshot
-      : withUsageLimits(checkedSnapshot, undefined);
-    // One failed periodic check over a ready provider is often transient; recheck before showing it.
-    if (
-      options?.deferFailure === true &&
-      probedSnapshot.status === "error" &&
-      probedSnapshot.auth.status !== "unauthenticated"
-    ) {
-      const { snapshot } = yield* Ref.get(snapshotStateRef);
-      if (snapshot.enabled && snapshot.status === "ready") {
-        yield* Ref.set(recheckPendingRef, true);
-        return snapshot;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // A probe without usage must not erase a report published while its I/O was in flight.
+      const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
+      const checkedSnapshot = yield* input.checkProvider.pipe(
+        Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
+      );
+      const probedSnapshot = (yield* input.quotaAllowed ?? Effect.succeed(true))
+        ? checkedSnapshot
+        : withUsageLimits(checkedSnapshot, undefined);
+      // One failed periodic check over a ready provider is often transient; recheck before showing it.
+      if (
+        options?.deferFailure === true &&
+        probedSnapshot.status === "error" &&
+        probedSnapshot.auth.status !== "unauthenticated"
+      ) {
+        const { snapshot } = yield* Ref.get(snapshotStateRef);
+        if (snapshot.enabled && snapshot.status === "ready") {
+          yield* Ref.set(recheckPendingRef, true);
+          return snapshot;
+        }
+      }
+      const commitSnapshot = Effect.gen(function* () {
+        const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
+          snapshotStateRef,
+          (state) => {
+            const generation = input.enrichSnapshot
+              ? state.enrichmentGeneration + 1
+              : state.enrichmentGeneration;
+            // Failed reads retain limits only for the same account and original workspace.
+            const previous = state.snapshot.auth;
+            const differs = (a: string | undefined, b: string | undefined) =>
+              a !== undefined && b !== undefined && a !== b;
+            const switchedAccount =
+              differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
+              (state.checked && probedSnapshot.auth.endpoint !== previous.endpoint) ||
+              (probedSnapshot.auth.workspaceId !== undefined &&
+                probedSnapshot.auth.workspaceId !== previous.workspaceId);
+            // Re-authentication after expiry/logout must not retain stale usage failures from the expired session.
+            const reauthenticated =
+              previous.status === "unauthenticated" &&
+              probedSnapshot.auth.status === "authenticated";
+            const resetUsageHistory = switchedAccount || reauthenticated;
+            const usageLimits = resetUsageHistory
+              ? probedSnapshot.usageLimits
+              : probedSnapshot.usageLimits === undefined &&
+                  state.snapshot.usageLimits !== usageBeforeProbe
+                ? state.snapshot.usageLimits
+                : resolveUsageLimitsAfterProbe({
+                    published: state.snapshot.usageLimits,
+                    probed: probedSnapshot.usageLimits,
+                  });
+            const workspaceId =
+              usageLimits === probedSnapshot.usageLimits
+                ? undefined
+                : state.snapshot.auth.workspaceId;
+            const usageAuthLabel =
+              !resetUsageHistory && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
+                ? state.usageAuthLabel
+                : undefined;
+            const labeledProbe =
+              usageAuthLabel === undefined
+                ? probedSnapshot
+                : {
+                    ...probedSnapshot,
+                    auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
+                  };
+            const usageSnapshot = withQuotaDiagnostics(
+              withUsageLimits(
+                workspaceId && !probedSnapshot.auth.workspaceId
+                  ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
+                  : labeledProbe,
+                usageLimits,
+              ),
+              resetUsageHistory ? undefined : state.snapshot.quotaDiagnostics,
+              probedSnapshot.usageLimits,
+            );
+            const snapshot = input.enrichSnapshot
+              ? keepKnownLatestVersion(state.snapshot, usageSnapshot)
+              : usageSnapshot;
+            return [
+              { snapshot, generation },
+              {
+                snapshot,
+                enrichmentGeneration: generation,
+                refreshGeneration: state.refreshGeneration + 1,
+                usageAuthLabel,
+                checked: true,
+              },
+            ] as const;
+          },
+        );
+        yield* Ref.set(settingsRef, nextSettings);
+        yield* PubSub.publish(changesPubSub, nextSnapshot);
+        yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
+        return nextSnapshot;
+      });
+      if (!input.commitCheckedSnapshot) {
+        return yield* commitSnapshot;
+      }
+      const outcome = yield* input.commitCheckedSnapshot(probedSnapshot, commitSnapshot);
+      if (outcome._tag === "committed") {
+        return outcome.value;
+      }
+      if (outcome._tag === "discarded") {
+        return yield* Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
       }
     }
-    const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
-      snapshotStateRef,
-      (state) => {
-        const generation = input.enrichSnapshot
-          ? state.enrichmentGeneration + 1
-          : state.enrichmentGeneration;
-        // Failed reads retain limits only for the same account and original workspace.
-        const previous = state.snapshot.auth;
-        const differs = (a: string | undefined, b: string | undefined) =>
-          a !== undefined && b !== undefined && a !== b;
-        const switchedAccount =
-          differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
-          (state.checked && probedSnapshot.auth.endpoint !== previous.endpoint) ||
-          (probedSnapshot.auth.workspaceId !== undefined &&
-            probedSnapshot.auth.workspaceId !== previous.workspaceId);
-        // Re-authentication after expiry/logout must not retain stale usage failures from the expired session.
-        const reauthenticated =
-          previous.status === "unauthenticated" && probedSnapshot.auth.status === "authenticated";
-        const resetUsageHistory = switchedAccount || reauthenticated;
-        const usageLimits = resetUsageHistory
-          ? probedSnapshot.usageLimits
-          : probedSnapshot.usageLimits === undefined &&
-              state.snapshot.usageLimits !== usageBeforeProbe
-            ? state.snapshot.usageLimits
-            : resolveUsageLimitsAfterProbe({
-                published: state.snapshot.usageLimits,
-                probed: probedSnapshot.usageLimits,
-              });
-        const workspaceId =
-          usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
-        const usageAuthLabel =
-          !resetUsageHistory && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
-            ? state.usageAuthLabel
-            : undefined;
-        const labeledProbe =
-          usageAuthLabel === undefined
-            ? probedSnapshot
-            : {
-                ...probedSnapshot,
-                auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
-              };
-        const usageSnapshot = withQuotaDiagnostics(
-          withUsageLimits(
-            workspaceId && !probedSnapshot.auth.workspaceId
-              ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
-              : labeledProbe,
-            usageLimits,
-          ),
-          resetUsageHistory ? undefined : state.snapshot.quotaDiagnostics,
-          probedSnapshot.usageLimits,
-        );
-        const snapshot = input.enrichSnapshot
-          ? keepKnownLatestVersion(state.snapshot, usageSnapshot)
-          : usageSnapshot;
-        return [
-          { snapshot, generation },
-          {
-            snapshot,
-            enrichmentGeneration: generation,
-            refreshGeneration: state.refreshGeneration + 1,
-            usageAuthLabel,
-            checked: true,
-          },
-        ] as const;
-      },
-    );
-    yield* Ref.set(settingsRef, nextSettings);
-    yield* PubSub.publish(changesPubSub, nextSnapshot);
-    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
-    return nextSnapshot;
+    return yield* Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
   });
   const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
     refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));

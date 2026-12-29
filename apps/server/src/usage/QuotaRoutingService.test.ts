@@ -2459,4 +2459,357 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "isolates distinct workspaces for the same email, shares Antigravity fingerprint cooldowns across instances, and rejects pre-switch started runs",
+    () =>
+      Effect.gen(function* () {
+        const codexModel = {
+          slug: "gpt-6.2-sol",
+          name: "Sol",
+          isCustom: false,
+          capabilities: null,
+        };
+        const agyOpusModel = {
+          slug: "claude-opus-5-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: null,
+        };
+        const makeCodex = (id: string, email: string, workspaceId?: string) =>
+          makeProvider({
+            id,
+            driver: codexDriver,
+            models: [codexModel],
+            windows: [],
+            email,
+            ...(workspaceId ? { workspaceId } : {}),
+            quotaMode: "off",
+          });
+        const makeAgy = (id: string, profileId: string, fingerprint?: string) =>
+          makeProvider({
+            id,
+            driver: agyDriver,
+            models: [agyOpusModel],
+            windows: [],
+            profileId,
+            ...(fingerprint ? { fingerprint } : {}),
+            quotaMode: "off",
+          });
+
+        const codexA = makeCodex("codex_ws_a_origin", "multiws@example.com");
+        const codexB = makeCodex("codex_ws_a_sibling", "multiws@example.com", "ws-alpha");
+        const codexC = makeCodex("codex_ws_b_other", "multiws@example.com", "ws-beta");
+        const agy1 = makeAgy("agy_shared_1", `agy-${NOW - 10_000}-1`, "fp-google-shared");
+        const agy2 = makeAgy("agy_shared_2", `agy-${NOW - 5_000}-2`, "fp-google-shared");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          codexA,
+          codexB,
+          codexC,
+          agy1,
+          agy2,
+        ]);
+        const settings = {
+          providerInstances: {
+            [codexA.instanceId]: { driver: codexDriver, enabled: true },
+            [codexB.instanceId]: { driver: codexDriver, enabled: true },
+            [codexC.instanceId]: { driver: codexDriver, enabled: true },
+            [agy1.instanceId]: { driver: agyDriver, enabled: true },
+            [agy2.instanceId]: { driver: agyDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([
+                    codexA.instanceId,
+                    codexB.instanceId,
+                    codexC.instanceId,
+                    agy1.instanceId,
+                    agy2.instanceId,
+                  ]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+
+          // 1. Un-enriched codexA hits 429 while both ws-alpha and ws-beta exist for the same email.
+          //    ws-beta must NOT hit codexA's cooldown and clearing ws-beta must NOT wipe codexA's cooldown.
+          yield* router.recordFailure({
+            instanceId: codexA.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexA.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_000,
+            }),
+          );
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexC.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_000,
+            }),
+          );
+          yield* router.clearCooldown({ instanceId: codexC.instanceId });
+
+          // 2. Once codexA enriches to ws-alpha, its cooldown upgrades in-place to ws-alpha:
+          //    codexA and ws-alpha sibling codexB BOTH hit it, while ws-beta (codexC) stays healthy
+          //    and clearing ws-beta still leaves ws-alpha cooled down.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_ws_a_origin", "multiws@example.com", "ws-alpha"),
+            codexB,
+            codexC,
+            agy1,
+            agy2,
+          ]);
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexA.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexC.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          yield* router.clearCooldown({ instanceId: codexC.instanceId });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_500,
+            }),
+          );
+
+          // 3. Two Antigravity instances with distinct login profileIds but the same verified
+          //    credentialFingerprint share 429 cooldowns.
+          yield* router.recordFailure({
+            instanceId: agy1.instanceId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW + 3_000,
+            startedAtMs: NOW + 2_800,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy1.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 3_500,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy2.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 3_500,
+            }),
+          );
+
+          // 4. Switching agy1 to a different Google account (rotated profileId, cleared usage before
+          //    new fingerprint loads) immediately unblocks agy1 while agy2 stays cooled down.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_ws_a_origin", "multiws@example.com", "ws-alpha"),
+            codexB,
+            codexC,
+            makeAgy("agy_shared_1", `agy-${NOW + 5_000}-3`),
+            agy2,
+          ]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy1.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 5_100,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy2.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 5_100,
+            }),
+          );
+
+          // 5. An in-flight run started BEFORE the account switch (startedAtMs < mintedAtMs) that
+          //    completes AFTER the switch (failedAtMs > mintedAtMs) must NOT cool down the new account.
+          yield* router.recordFailure({
+            instanceId: agy1.instanceId,
+            model: "claude-opus-5-5",
+            startedAtMs: NOW + 4_000,
+            failedAtMs: NOW + 6_000,
+          });
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy1.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 6_500,
+            }),
+          );
+
+          // 6. Conversely, a valid 429 started right after the account switch (startedAtMs >= mintedAtMs)
+          //    must NOT be discarded even when a later routing query observes the switch at a later time.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_ws_a_origin", "multiws@example.com", "ws-alpha"),
+            codexB,
+            codexC,
+            makeAgy("agy_shared_1", `agy-${NOW + 7_000}-4`, "fp-google-new"),
+            agy2,
+          ]);
+          // Unrelated routing query observes the switch at NOW + 7_400 (after the new run started at NOW + 7_200).
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy1.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 7_400,
+            }),
+          );
+          yield* router.recordFailure({
+            instanceId: agy1.instanceId,
+            model: "claude-opus-5-5",
+            startedAtMs: NOW + 7_200,
+            failedAtMs: NOW + 7_500,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agy1.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 7_600,
+            }),
+          );
+        }).pipe(Effect.provide(layer));
+
+        // 7. Two un-enriched instances on the same multi-workspace email must not cross-block,
+        //    cross-clear, or overwrite each other before enriching to their respective workspaces.
+        const unenrichedA = makeCodex("codex_unenriched_a", "dual@example.com");
+        const unenrichedB = makeCodex("codex_unenriched_b", "dual@example.com");
+        const proofAlpha = makeCodex("codex_proof_alpha", "dual@example.com", "ws-alpha");
+        const proofBeta = makeCodex("codex_proof_beta", "dual@example.com", "ws-beta");
+        const dualProvidersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          unenrichedA,
+          unenrichedB,
+          proofAlpha,
+          proofBeta,
+        ]);
+        const dualLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(dualProvidersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [unenrichedA.instanceId]: { driver: codexDriver, enabled: true },
+                  [unenrichedB.instanceId]: { driver: codexDriver, enabled: true },
+                  [proofAlpha.instanceId]: { driver: codexDriver, enabled: true },
+                  [proofBeta.instanceId]: { driver: codexDriver, enabled: true },
+                },
+                projectSettingsOverrides: {},
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([
+                    unenrichedA.instanceId,
+                    unenrichedB.instanceId,
+                    proofAlpha.instanceId,
+                    proofBeta.instanceId,
+                  ]),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          yield* router.recordFailure({
+            instanceId: unenrichedA.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          // unenrichedB must NOT be blocked by unenrichedA when multiple workspaces exist,
+          // and clearing unenrichedB must NOT delete unenrichedA's cooldown.
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: unenrichedB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_000,
+            }),
+          );
+          yield* router.clearCooldown({ instanceId: unenrichedB.instanceId });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: unenrichedA.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_200,
+            }),
+          );
+          // Both unenrichedA and unenrichedB failing must stay isolated so each upgrades to its own workspace.
+          yield* router.recordFailure({
+            instanceId: unenrichedB.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW + 1_500,
+          });
+          yield* Ref.set(dualProvidersRef, [
+            makeCodex("codex_unenriched_a", "dual@example.com", "ws-alpha"),
+            makeCodex("codex_unenriched_b", "dual@example.com", "ws-beta"),
+            proofAlpha,
+            proofBeta,
+          ]);
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: proofAlpha.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: proofBeta.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+        }).pipe(Effect.provide(dualLayer));
+      }),
+  );
 });

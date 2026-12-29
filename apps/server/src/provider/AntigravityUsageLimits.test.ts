@@ -501,4 +501,82 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         expect(result?.usageLimits?.windows).toHaveLength(3);
       }),
   );
+
+  it.effect(
+    "treats exit-0 SUCCESS JSON with empty groups as unavailable without scanning stderr for auth expiry",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            command: { name: "usage", data: { groups: [] } },
+          }),
+          stderr: "INFO: OAuth access token expired; refreshed automatically.",
+        });
+        const usage = yield* fixture.create;
+        yield* usage.refresh(false);
+        const result = yield* usage.get;
+        expect(result?.usageLimits?.windows).toEqual([]);
+        expect(result?.usageLimits?.unavailable).toMatchObject({
+          reason: "probeFailed",
+          diagnosticCode: "antigravity_usage_failed",
+        });
+      }),
+  );
+
+  it.effect(
+    "derives a stable shared credentialFingerprint from id_token sub across separate logins of the same account",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const makeJwt = (payload: Record<string, unknown>) =>
+          `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(
+            JSON.stringify(payload),
+          ).toString("base64url")}.sig`;
+
+        const fixtureA = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureA.tokenPath,
+          JSON.stringify({
+            access_token: "access-token-instance-a",
+            refresh_token: "refresh-token-instance-a",
+            id_token: makeJwt({ sub: "google-sub-shared-1", email: "alice@example.com" }),
+          }),
+        );
+        const usageA = yield* fixtureA.create;
+        yield* usageA.refresh(false);
+        const fpA = (yield* usageA.get)?.usageLimits?.credentialFingerprint;
+
+        const fixtureB = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureB.tokenPath,
+          JSON.stringify({
+            access_token: "access-token-instance-b",
+            refresh_token: "refresh-token-instance-b",
+            id_token: makeJwt({ sub: "google-sub-shared-1", email: "alice@example.com" }),
+          }),
+        );
+        const usageB = yield* fixtureB.create;
+        yield* usageB.refresh(false);
+        const fpB = (yield* usageB.get)?.usageLimits?.credentialFingerprint;
+
+        const fixtureOther = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureOther.tokenPath,
+          JSON.stringify({
+            access_token: "access-token-other",
+            id_token: makeJwt({ sub: "google-sub-other-2", email: "bob@example.com" }),
+          }),
+        );
+        const usageOther = yield* fixtureOther.create;
+        yield* usageOther.refresh(false);
+        const fpOther = (yield* usageOther.get)?.usageLimits?.credentialFingerprint;
+
+        expect(fpA).toBeTruthy();
+        expect(fpA).toBe(fpB);
+        expect(fpOther).toBeTruthy();
+        expect(fpOther).not.toBe(fpA);
+      }),
+  );
 });

@@ -12,7 +12,10 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Hex from "effect/encoding/Hex";
 import * as Clock from "effect/Clock";
+import * as Result from "effect/Result";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -118,10 +121,79 @@ const WINDOWS = new Map<
   ["weekly", { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 }],
 ]);
 
-function usageOutputToLimits(stdout: string, checkedAt: string): ServerProviderUsageLimits {
-  const decoded = decodeUsageOutput(stdout);
+function extractJwtAccountClaim(token: string): string | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  const decoded = Base64Url.decodeString(parts[1]);
+  if (!Result.isSuccess(decoded)) return undefined;
+  try {
+    const payload: unknown = JSON.parse(decoded.success);
+    if (typeof payload !== "object" || payload === null) return undefined;
+    const record = payload as Record<string, unknown>;
+    if (typeof record.sub === "string" && record.sub.trim().length > 0) {
+      return `sub:${record.sub.trim()}`;
+    }
+    if (typeof record.email === "string" && record.email.trim().length > 0) {
+      return `email:${record.email.trim().toLowerCase()}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractStableAccountIdentifier(rawToken: string): string | undefined {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+      const record = parsed as Record<string, unknown>;
+      for (const jwtKey of ["id_token", "idToken"]) {
+        if (typeof record[jwtKey] === "string") {
+          const claim = extractJwtAccountClaim(record[jwtKey]);
+          if (claim !== undefined) return claim;
+        }
+      }
+      if (typeof record.sub === "string" && record.sub.trim().length > 0) {
+        return `sub:${record.sub.trim()}`;
+      }
+      if (typeof record.email === "string" && record.email.trim().length > 0) {
+        return `email:${record.email.trim().toLowerCase()}`;
+      }
+      for (const idKey of ["account_id", "accountId", "user_id", "userId"]) {
+        if (typeof record[idKey] === "string" && record[idKey].trim().length > 0) {
+          return `acct:${record[idKey].trim()}`;
+        }
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return extractJwtAccountClaim(trimmed);
+}
+
+async function computeAntigravityAccountFingerprint(rawToken: string): Promise<string | undefined> {
+  const stableId = extractStableAccountIdentifier(rawToken);
+  if (stableId === undefined) return undefined;
+  const bytes = new Uint8Array(
+    await globalThis.crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`antigravity-account\0${stableId}`),
+    ),
+  );
+  return Hex.encode(bytes);
+}
+
+function usageOutputToLimits(
+  decoded: typeof UsageOutput.Type,
+  checkedAt: string,
+  credentialFingerprint?: string,
+): ServerProviderUsageLimits {
   const windows = new Map<string, ServerProviderUsageWindow>();
-  for (const group of Option.getOrUndefined(decoded)?.command.data.groups ?? []) {
+  for (const group of decoded.command.data.groups) {
     for (const bucket of group.buckets ?? []) {
       const id = bucket.id.trim();
       const fraction = bucket.remaining_fraction;
@@ -145,9 +217,16 @@ function usageOutputToLimits(stdout: string, checkedAt: string): ServerProviderU
       });
     }
   }
-  return windows.size > 0
-    ? makeUsageLimits({ checkedAt, windows: windows.values() })
-    : unavailableLimits(checkedAt, "antigravity_usage_failed");
+  if (windows.size > 0) {
+    return {
+      ...makeUsageLimits({ checkedAt, windows: windows.values() }),
+      ...(credentialFingerprint === undefined ? {} : { credentialFingerprint }),
+    };
+  }
+  return {
+    ...unavailableLimits(checkedAt, "antigravity_usage_failed"),
+    ...(credentialFingerprint === undefined ? {} : { credentialFingerprint }),
+  };
 }
 
 const removeAntigravityUsageCredentials = Effect.fn("AntigravityUsageLimits.removeCredentials")(
@@ -357,6 +436,11 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
           ],
           { concurrency: "unbounded" },
         );
+        // Derive the fingerprint from the isolated token copy the child process actually used.
+        const credentialFingerprint = yield* fs.readFileString(tokenPath).pipe(
+          Effect.flatMap((raw) => Effect.promise(() => computeAntigravityAccountFingerprint(raw))),
+          Effect.orElseSucceed(() => undefined),
+        );
         const latest = yield* managedCredential;
         if (latest === undefined || credentialIdentity(latest) !== identity) {
           yield* SubscriptionRef.set(snapshot, undefined);
@@ -364,9 +448,9 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         }
         const checkedAt = DateTime.formatIso(yield* DateTime.now);
         if (Number(exitCode) === 0 && !stdout.truncated && !stdout.invalidUtf8) {
-          const parsed = usageOutputToLimits(stdout.text, checkedAt);
-          if (parsed.unavailable === undefined) {
-            return parsed;
+          const decoded = decodeUsageOutput(stdout.text);
+          if (Option.isSome(decoded)) {
+            return usageOutputToLimits(decoded.value, checkedAt, credentialFingerprint);
           }
         }
         if (isProviderAuthExpiredMessage(stderr.text)) {
