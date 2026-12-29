@@ -15,6 +15,8 @@ import { createThreadListEnvironmentsAtom } from "../../state/thread-list-enviro
 
 import {
   createThreadRowProviderInstanceResolver,
+  resolveThreadEffectiveProvider,
+  resolveThreadEffectiveProviderInstanceId,
   resolveThreadProviderInstance,
 } from "./thread-provider-instance";
 
@@ -114,6 +116,23 @@ describe("resolveThreadProviderInstance", () => {
       displayName: "Codex Work",
       showBadge: true,
     });
+    expect(resolveThreadEffectiveProviderInstanceId(thread)).toBe(
+      ProviderInstanceId.make("codex_work"),
+    );
+    expect(
+      resolveThreadEffectiveProvider(serverConfigs.get(environmentId)?.providers, thread)
+        ?.instanceId,
+    ).toBe(ProviderInstanceId.make("codex_work"));
+
+    // Without a runtime owner, falls back to modelSelection.instanceId.
+    const withoutRuntime = makeThread(environmentId, "claudeAgent");
+    expect(resolveThreadEffectiveProviderInstanceId(withoutRuntime)).toBe(
+      ProviderInstanceId.make("claudeAgent"),
+    );
+    expect(
+      resolveThreadEffectiveProvider(serverConfigs.get(environmentId)?.providers, withoutRuntime)
+        ?.instanceId,
+    ).toBe(ProviderInstanceId.make("claudeAgent"));
   });
 });
 

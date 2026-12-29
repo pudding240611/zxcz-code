@@ -13,6 +13,7 @@ export function Notice(props: {
   readonly icon?: AppSymbolName;
   readonly iconTone?: "default" | "danger";
   readonly floating?: boolean;
+  readonly action?: { readonly label: string; readonly onPress: () => void };
   readonly onDismiss?: () => void;
   readonly dismissLabel?: string;
 }) {
@@ -39,18 +40,33 @@ export function Notice(props: {
           />
         </View>
       ) : null}
-      <AppText
-        selectable
-        textRole="footnote"
-        accessibilityLiveRegion="polite"
-        className={cn(
-          "min-w-0 flex-1",
-          danger ? "text-danger-foreground" : "text-foreground",
-          !props.floating && "font-t3-medium",
-        )}
-      >
-        {props.message}
-      </AppText>
+      <View className="min-w-0 flex-1 gap-1">
+        <AppText
+          selectable
+          textRole="footnote"
+          accessibilityLiveRegion="polite"
+          className={cn(
+            danger ? "text-danger-foreground" : "text-foreground",
+            !props.floating && "font-t3-medium",
+          )}
+        >
+          {props.message}
+        </AppText>
+        {props.action ? (
+          <View className="-mb-3 -mt-2 flex-row flex-wrap gap-x-4">
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={{ left: 8, right: 8 }}
+              onPress={props.action.onPress}
+              className="min-h-11 justify-center active:opacity-70"
+            >
+              <AppText className="text-sm font-t3-medium text-primary">
+                {props.action.label}
+              </AppText>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
       {props.onDismiss ? (
         <Pressable
           accessibilityRole="button"

@@ -1,7 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 
-import { environmentCatalog, retryBackoffNow } from "../../connection/catalog";
+import {
+  environmentCatalog,
+  retryBackoffNow,
+  retryProviderDeepLinkNow,
+} from "../../connection/catalog";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 export function useRetryEnvironment() {
@@ -26,4 +30,16 @@ export function useGuardedRetryEnvironment() {
     catalog.entries.get(environmentId)?.enabled === false
       ? setEnabled({ environmentId, enabled: true })
       : retryBackoff(environmentId);
+}
+
+/** Reconnects a deep-linked provider environment while re-checking live supervisor state at command execution time. */
+export function useProviderDeepLinkRetryEnvironment() {
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const retryDeepLink = useAtomCommand(retryProviderDeepLinkNow, "environment retry");
+  const setEnabled = useAtomCommand(environmentCatalog.setEnabled, "environment toggle");
+
+  return (environmentId: EnvironmentId) =>
+    catalog.entries.get(environmentId)?.enabled === false
+      ? setEnabled({ environmentId, enabled: true })
+      : retryDeepLink(environmentId);
 }

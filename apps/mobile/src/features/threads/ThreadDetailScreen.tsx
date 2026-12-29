@@ -20,6 +20,8 @@ import {
   useThreadReportedModelSelection,
   useThreadShell,
 } from "../../state/entities";
+import { ProviderAuthExpiryCard } from "./ProviderAuthExpiryCard";
+import { resolveThreadEffectiveProvider } from "./thread-provider-instance";
 import { RemoteStopNoticeCard } from "./RemoteStopNoticeCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
@@ -86,7 +88,11 @@ import {
   type ProviderSubagentStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
-import { AuthOrchestrationOperateScope, isProviderNativeSubagentThread } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthProvidersManageScope,
+  isProviderNativeSubagentThread,
+} from "@t3tools/contracts";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -181,7 +187,12 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
-import { useEnvironmentScopeDenied } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+import {
+  nextProviderFocusNonce,
+  resolveComposerAuthExpiryRecoveryKind,
+} from "../settings/providerAuthExpiry";
+import { openSettings } from "../settings/settings-navigation";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import type {
@@ -458,6 +469,22 @@ function ThreadDetailBody(
   const [composerOwnsKeyboard, setComposerOwnsKeyboard] = useState(false);
   if (sidebarSearchActive && composerOwnsKeyboard) setComposerOwnsKeyboard(false);
   const navigation = useNavigation();
+  const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
+  const selectedProvider = props.serverConfig?.providers.find(
+    (provider) => provider.instanceId === props.selectedThread.modelSelection.instanceId,
+  );
+  const effectiveAuthProvider = resolveThreadEffectiveProvider(
+    props.serverConfig?.providers,
+    props.selectedThread,
+  );
+  const openEffectiveProviderSettings = () => {
+    Keyboard.dismiss();
+    openSettings(navigation, "SettingsProviderAccounts", {
+      environmentId: props.environmentId,
+      ...(effectiveAuthProvider ? { instanceId: effectiveAuthProvider.instanceId } : {}),
+      focusNonce: nextProviderFocusNonce(),
+    });
+  };
   const openLinkedThread = useOpenLinkedThread();
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
@@ -540,6 +567,22 @@ function ThreadDetailBody(
     threadId: props.selectedThread.id,
   });
   const composerError = useAtomValue(threadComposerErrorsAtom)[selectedThreadKey]?.message ?? null;
+  const composerErrorRecoveryKind = resolveComposerAuthExpiryRecoveryKind({
+    composerError,
+    provider: effectiveAuthProvider,
+    managedPolicy: props.serverConfig?.managedPolicy,
+    canManageProviders,
+  });
+  const composerErrorRecoveryAction =
+    composerErrorRecoveryKind === null
+      ? undefined
+      : {
+          label:
+            composerErrorRecoveryKind === "reauthenticate"
+              ? gt("Re-authenticate")
+              : gt("Open provider settings"),
+          onPress: openEffectiveProviderSettings,
+        };
   const preferences = useAtomValue(mobilePreferencesAtom);
   const toolCallVisibility = AsyncResult.isSuccess(preferences)
     ? (preferences.value.toolCallVisibility ?? "showAll")
@@ -1841,6 +1884,14 @@ function ThreadDetailBody(
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
                     />
+                    <ProviderAuthExpiryCard
+                      environmentId={props.environmentId}
+                      threadId={props.selectedThread.id}
+                      provider={effectiveAuthProvider}
+                      managedPolicy={props.serverConfig?.managedPolicy}
+                      canManageProviders={canManageProviders}
+                      onOpenProviders={openEffectiveProviderSettings}
+                    />
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}
                       maxHeight={pendingUserInputMaxHeight}
@@ -1869,13 +1920,7 @@ function ThreadDetailBody(
                       <ManagedRuntimeModeNotice
                         threadKey={selectedThreadKey}
                         threadRuntimeMode={props.selectedThread.runtimeMode}
-                        supportedRuntimeModes={
-                          props.serverConfig?.providers.find(
-                            (provider) =>
-                              provider.instanceId ===
-                              props.selectedThread.modelSelection.instanceId,
-                          )?.supportedRuntimeModes
-                        }
+                        supportedRuntimeModes={selectedProvider?.supportedRuntimeModes}
                         policy={props.serverConfig?.managedPolicy}
                       />
                     ) : null}
@@ -1887,6 +1932,9 @@ function ThreadDetailBody(
                       >
                         <ComposerErrorNotice
                           message={composerError}
+                          {...(composerErrorRecoveryAction
+                            ? { action: composerErrorRecoveryAction }
+                            : {})}
                           onDismiss={() => clearThreadComposerError(selectedThreadKey)}
                         />
                       </Animated.View>

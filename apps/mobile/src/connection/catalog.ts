@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import { canManualRetrySupervisorState } from "../features/threads/floating-working-status";
+import { canTriggerProviderDeepLinkReconnect } from "./retryGuard";
 import { connectionAtomRuntime } from "./runtime";
 
 export const environmentCatalog = createEnvironmentCatalogAtoms(connectionAtomRuntime);
@@ -24,6 +25,23 @@ export const retryBackoffNow = createRuntimeCommand(connectionAtomRuntime, {
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const liveState = yield* Effect.option(registry.state(environmentId));
     if (Option.isNone(liveState) || !canManualRetrySupervisorState(liveState.value)) {
+      return;
+    }
+    yield* registry.retryNow(environmentId);
+  }),
+});
+
+/** Re-checks live supervisor state inside the command body so queued deep-link reconnects never interrupt an active handshake. */
+export const retryProviderDeepLinkNow = createRuntimeCommand(connectionAtomRuntime, {
+  label: "mobile-connection:retry-provider-deep-link-now",
+  scheduler: guardedRetryScheduler,
+  concurrency: { mode: "serial", key: (environmentId: EnvironmentId) => environmentId },
+  execute: Effect.fn("mobileConnection.retryProviderDeepLinkNow")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    const liveState = yield* Effect.option(registry.state(environmentId));
+    if (Option.isNone(liveState) || !canTriggerProviderDeepLinkReconnect(liveState.value)) {
       return;
     }
     yield* registry.retryNow(environmentId);

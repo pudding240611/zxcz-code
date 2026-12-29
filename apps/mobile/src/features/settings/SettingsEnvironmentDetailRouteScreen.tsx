@@ -45,6 +45,14 @@ import {
   supportsEnvironmentUpdate,
 } from "./environment-maintenance";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
+import {
+  canAuthenticateProviderInMobileApp,
+  hasMobileProviderRecoveryAction,
+  isProviderReauthRequired,
+  nextProviderFocusNonce,
+  providerAuthExpiryDetail,
+} from "./providerAuthExpiry";
+import { openSettings } from "./settings-navigation";
 
 export function SettingsEnvironmentDetailRouteScreen({
   route,
@@ -371,80 +379,118 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                   />
                   {config.providers
                     .filter((provider) => provider.enabled)
-                    .map((provider) => (
-                      <View key={provider.instanceId}>
-                        <View className="gap-1 p-4">
-                          <View className="flex-row items-center gap-2">
-                            <ProviderIcon
-                              provider={provider.driver}
-                              iconUrl={provider.iconUrl}
-                              size={18}
-                            />
-                            <Text className="min-w-0 flex-1 text-base font-t3-medium text-foreground">
-                              {provider.displayName ?? provider.driver}
-                            </Text>
-                          </View>
-                          <Text className="text-sm text-foreground-muted">
-                            {provider.versionAdvisory?.latestVersion
-                              ? gt("{version} · Latest {latest}", {
-                                  version: provider.installed
-                                    ? (provider.version ?? gt("Version unknown"))
-                                    : gt("Not installed"),
-                                  latest: provider.versionAdvisory.latestVersion,
-                                })
-                              : provider.installed
-                                ? (provider.version ?? gt("Version unknown"))
-                                : gt("Not installed")}
-                          </Text>
-                          {provider.updateState && provider.updateState.status !== "idle" ? (
-                            <Text
-                              selectable
-                              className={
-                                provider.updateState.status === "failed"
-                                  ? "text-sm text-danger-foreground"
-                                  : "text-sm text-foreground-muted"
-                              }
-                            >
-                              {provider.updateState.message ??
-                                {
-                                  queued: gt("Update queued"),
-                                  running: gt("Update running"),
-                                  succeeded: gt("Update succeeded"),
-                                  failed: gt("Update failed"),
-                                  unchanged: gt("Update unchanged"),
-                                }[provider.updateState.status]}
-                            </Text>
-                          ) : null}
-                          {provider.compatibilityAdvisory?.message ? (
-                            <Text selectable className="text-sm text-foreground-muted">
-                              {provider.compatibilityAdvisory.message}
-                            </Text>
-                          ) : null}
-                          {provider.unavailableReason || provider.message ? (
-                            <Text selectable className="text-sm text-foreground-muted">
-                              {provider.unavailableReason ?? provider.message}
-                            </Text>
-                          ) : null}
-                          {provider.versionAdvisory?.status === "behind_latest" &&
-                          !provider.versionAdvisory.canUpdate ? (
+                    .map((provider) => {
+                      const reauthRequired = isProviderReauthRequired(provider);
+                      const expiryDetail = providerAuthExpiryDetail(provider);
+                      const canOpenAccountRow =
+                        reauthRequired &&
+                        canManageProviders &&
+                        hasMobileProviderRecoveryAction(provider, managedPolicy);
+                      const canInAppReauth = canAuthenticateProviderInMobileApp(provider);
+                      return (
+                        <View key={provider.instanceId}>
+                          <View className="gap-1 p-4">
+                            <View className="flex-row items-center gap-2">
+                              <ProviderIcon
+                                provider={provider.driver}
+                                iconUrl={provider.iconUrl}
+                                size={18}
+                              />
+                              <Text className="min-w-0 flex-1 text-base font-t3-medium text-foreground">
+                                {provider.displayName ?? provider.driver}
+                              </Text>
+                            </View>
                             <Text className="text-sm text-foreground-muted">
-                              <T>Update this provider on the environment's machine.</T>
+                              {provider.versionAdvisory?.latestVersion
+                                ? gt("{version} · Latest {latest}", {
+                                    version: provider.installed
+                                      ? (provider.version ?? gt("Version unknown"))
+                                      : gt("Not installed"),
+                                    latest: provider.versionAdvisory.latestVersion,
+                                  })
+                                : provider.installed
+                                  ? (provider.version ?? gt("Version unknown"))
+                                  : gt("Not installed")}
                             </Text>
+                            {reauthRequired ? (
+                              <>
+                                <Text className="text-sm font-t3-medium text-danger-foreground">
+                                  <T>Re-authentication required</T>
+                                </Text>
+                                <Text selectable className="text-sm text-foreground-muted">
+                                  {expiryDetail ?? gt("Session expired or revoked. Sign in again.")}
+                                </Text>
+                              </>
+                            ) : null}
+                            {provider.updateState && provider.updateState.status !== "idle" ? (
+                              <Text
+                                selectable
+                                className={
+                                  provider.updateState.status === "failed"
+                                    ? "text-sm text-danger-foreground"
+                                    : "text-sm text-foreground-muted"
+                                }
+                              >
+                                {provider.updateState.message ??
+                                  {
+                                    queued: gt("Update queued"),
+                                    running: gt("Update running"),
+                                    succeeded: gt("Update succeeded"),
+                                    failed: gt("Update failed"),
+                                    unchanged: gt("Update unchanged"),
+                                  }[provider.updateState.status]}
+                              </Text>
+                            ) : null}
+                            {provider.compatibilityAdvisory?.message ? (
+                              <Text selectable className="text-sm text-foreground-muted">
+                                {provider.compatibilityAdvisory.message}
+                              </Text>
+                            ) : null}
+                            {!reauthRequired && (provider.unavailableReason || provider.message) ? (
+                              <Text selectable className="text-sm text-foreground-muted">
+                                {provider.unavailableReason ?? provider.message}
+                              </Text>
+                            ) : null}
+                            {provider.versionAdvisory?.status === "behind_latest" &&
+                            !provider.versionAdvisory.canUpdate ? (
+                              <Text className="text-sm text-foreground-muted">
+                                <T>Update this provider on the environment's machine.</T>
+                              </Text>
+                            ) : null}
+                          </View>
+                          {canOpenAccountRow ? (
+                            <SettingsActionRow
+                              icon="person.crop.circle"
+                              label={
+                                canInAppReauth
+                                  ? gt("Re-authenticate {provider}", {
+                                      provider: provider.displayName ?? provider.driver,
+                                    })
+                                  : gt("Open provider settings")
+                              }
+                              onPress={() =>
+                                openSettings(navigation, "SettingsProviderAccounts", {
+                                  environmentId,
+                                  instanceId: provider.instanceId,
+                                  focusNonce: nextProviderFocusNonce(),
+                                })
+                              }
+                            />
+                          ) : null}
+                          {canUpdateEnvironmentProvider(provider) ? (
+                            <SettingsActionRow
+                              icon="arrow.up.circle"
+                              label={gt("Update {provider}", {
+                                provider: provider.displayName ?? provider.driver,
+                              })}
+                              disabled={busy || !canManageProviders}
+                              loading={pending === provider.instanceId}
+                              onPress={() => requestProviderUpdate(provider)}
+                            />
                           ) : null}
                         </View>
-                        {canUpdateEnvironmentProvider(provider) ? (
-                          <SettingsActionRow
-                            icon="arrow.up.circle"
-                            label={gt("Update {provider}", {
-                              provider: provider.displayName ?? provider.driver,
-                            })}
-                            disabled={busy || !canManageProviders}
-                            loading={pending === provider.instanceId}
-                            onPress={() => requestProviderUpdate(provider)}
-                          />
-                        ) : null}
-                      </View>
-                    ))}
+                      );
+                    })}
                 </SettingsSection>
               </>
             ) : null}

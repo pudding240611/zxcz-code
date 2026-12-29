@@ -270,4 +270,34 @@ describe("Settings links", () => {
     const state = { routes: [{ name: "Home" }, { name: "SettingsAuth" }] };
     expect(restoreSettingsLinkState(state, "SettingsAppearance")).toBe(state);
   });
+
+  it("assigns a fresh focusNonce each time the same provider-accounts deep link opens", () => {
+    const screens = {
+      Home: "",
+      Settings: "settings",
+      SettingsProviderAccounts: "settings/provider-accounts",
+    };
+    const router = StackRouter({});
+    const options = { routeNames: Object.keys(screens), routeParamList: {}, routeGetIdList: {} };
+    let state = router.getRehydratedState({ index: 0, routes: [{ name: "Home" }] }, options);
+
+    const openLink = () => {
+      const link = getStateFromPath(
+        "settings/provider-accounts?environmentId=env-a&instanceId=codex",
+        { initialRouteName: "Home", screens },
+      )!;
+      const action = settingsLinkAction(link, state)!;
+      const next = router.getStateForAction(state, action, options)!;
+      state = next.stale === false ? next : router.getRehydratedState(next, options);
+      return state.routes.at(-1)!;
+    };
+
+    const first = openLink();
+    const second = openLink();
+    expect(first.params).toMatchObject({ environmentId: "env-a", instanceId: "codex" });
+    expect(second.params).toMatchObject({ environmentId: "env-a", instanceId: "codex" });
+    expect((second.params as { focusNonce?: number }).focusNonce).toBeGreaterThan(
+      (first.params as { focusNonce?: number }).focusNonce ?? 0,
+    );
+  });
 });

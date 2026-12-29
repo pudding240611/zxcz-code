@@ -68,8 +68,10 @@ function settingsProjectGroups(
 
 interface SettingsEnvironmentSelection {
   readonly selectedIds: ReadonlySet<EnvironmentId> | null;
+  readonly filterChangeVersion: number;
   readonly selectedProjectKey: string | null;
   readonly setSelectedIds: Dispatch<SetStateAction<ReadonlySet<EnvironmentId> | null>>;
+  readonly bumpFilterChangeVersion: () => void;
   readonly selectProject: (projectKey: string | null) => void;
   /** The selection as of now, for async work that outlives the render it started in. */
   readonly getSelectedProjectKey: () => string | null;
@@ -90,6 +92,7 @@ export function SettingsEnvironmentFilterProvider(props: {
   readonly children: ReactNode;
 }) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<EnvironmentId> | null>(null);
+  const [filterChangeVersion, setFilterChangeVersion] = useState(0);
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   // Written only by selectProject, so it can keep a key that the close reset below cleared.
   // Its one reader, a project removal that finishes after Settings closed, then clears an
@@ -99,6 +102,7 @@ export function SettingsEnvironmentFilterProvider(props: {
     setSelectedIds(null);
     setSelectedProjectKey(null);
   }
+  const bumpFilterChangeVersion = () => setFilterChangeVersion((version) => version + 1);
   const selectProject = (projectKey: string | null) => {
     currentProjectKey.current = projectKey;
     setSelectedProjectKey(projectKey);
@@ -106,8 +110,10 @@ export function SettingsEnvironmentFilterProvider(props: {
   const getSelectedProjectKey = () => currentProjectKey.current;
   const value = {
     selectedIds,
+    filterChangeVersion,
     selectedProjectKey,
     setSelectedIds,
+    bumpFilterChangeVersion,
     selectProject,
     getSelectedProjectKey,
   };
@@ -121,8 +127,15 @@ export function SettingsEnvironmentFilterProvider(props: {
 export function useSettingsEnvironmentFilter() {
   const selection = useContext(SettingsEnvironmentSelectionContext);
   if (selection === null) throw new Error("Settings environment filter provider is missing.");
-  const { selectedIds, selectedProjectKey, setSelectedIds, selectProject, getSelectedProjectKey } =
-    selection;
+  const {
+    selectedIds,
+    filterChangeVersion,
+    selectedProjectKey,
+    setSelectedIds,
+    bumpFilterChangeVersion,
+    selectProject,
+    getSelectedProjectKey,
+  } = selection;
   const { environments } = useEnvironments();
   const projects = useProjects();
   const groupingSettings = useMobileProjectGroupingSettings();
@@ -152,28 +165,36 @@ export function useSettingsEnvironmentFilter() {
       availableTargets,
       selectedTargets,
       selectedIds,
+      filterChangeVersion,
       projectGroups,
       selectableProjectGroups,
       selectedProjectKey,
       selectProject,
       getSelectedProjectKey,
-      selectAll: () => setSelectedIds(null),
-      toggleEnvironment: (environmentId: EnvironmentId) =>
+      selectAll: () => {
+        bumpFilterChangeVersion();
+        setSelectedIds(null);
+      },
+      toggleEnvironment: (environmentId: EnvironmentId) => {
+        bumpFilterChangeVersion();
         setSelectedIds((current) =>
           toggleSettingsEnvironment(current, availableTargets, environmentId, environments),
-        ),
+        );
+      },
     }),
     [
       environments,
       availableTargets,
       selectedTargets,
       selectedIds,
+      filterChangeVersion,
       projectGroups,
       selectableProjectGroups,
       selectedProjectKey,
-      setSelectedIds,
       selectProject,
       getSelectedProjectKey,
+      setSelectedIds,
+      bumpFilterChangeVersion,
     ],
   );
 }
