@@ -25,6 +25,7 @@ struct RemoteWorkbenchView: View {
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    var isDedicatedWindow: Bool = false
     @SceneStorage("zxcz.lastPrimarySurface") private var savedPrimarySurfaceRaw: String = SessionSurface.conversation.rawValue
     @SceneStorage("zxcz.lastSecondarySurface") private var savedSecondarySurfaceRaw: String = SessionSurface.conversation.rawValue
     @State private var primarySurface: SessionSurface = .conversation
@@ -32,6 +33,7 @@ struct RemoteWorkbenchView: View {
     @State private var didRestoreSurfaces = false
     @State private var primaryFileID: DiffFileID?
     @State private var secondaryFileID: DiffFileID?
+    @State private var activePane: WorkbenchSession = .primary
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -114,6 +116,7 @@ struct RemoteWorkbenchView: View {
             primaryFileID = nil
             store.diffError = nil
             compactSession = .primary
+            activePane = .primary
         }
         .onChange(of: store.secondaryThreadId) { oldValue, value in
             if oldValue != nil && oldValue != value {
@@ -122,6 +125,10 @@ struct RemoteWorkbenchView: View {
             secondaryFileID = nil
             store.secondaryDiffError = nil
             compactSession = value == nil ? .primary : .secondary
+            activePane = value == nil ? .primary : .secondary
+        }
+        .onChange(of: compactSession) { _, value in
+            activePane = value
         }
         .onChange(of: commandBridge?.surfaceRequestSignal ?? 0) { _, _ in
             guard let raw = commandBridge?.requestedSurface,
@@ -139,10 +146,19 @@ struct RemoteWorkbenchView: View {
             selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID,
             showSidebarToggle: lane == .primary && showSidebarToggle,
             onExpandSidebar: lane == .primary ? onExpandSidebar : nil,
-            commandBridge: lane == .primary ? commandBridge : nil
+            commandBridge: lane == .primary ? commandBridge : nil,
+            isDedicatedWindow: isDedicatedWindow,
+            isActivePane: store.secondaryThreadId == nil || activePane == lane
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    if activePane != lane {
+                        activePane = lane
+                    }
+                }
+            )
     }
 }
 
@@ -157,6 +173,8 @@ private struct WorkspaceSessionPane: View {
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    var isDedicatedWindow: Bool = false
+    var isActivePane: Bool = true
     private struct ActiveProviderAuthSheet: Identifiable {
         let provider: FfiProviderEntry
         let autoStartAuth: Bool
@@ -181,6 +199,7 @@ private struct WorkspaceSessionPane: View {
     @State private var showThreadFamilySheet: Bool = false
     @State private var showModelPopover: Bool = false
     @State private var activeProviderAuthSheet: ActiveProviderAuthSheet? = nil
+    @State private var showDedicatedProvidersSettingsSheet: Bool = false
     @State private var dismissedProviderNotices: [String: String] = [:]
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
@@ -211,9 +230,14 @@ private struct WorkspaceSessionPane: View {
                     .frame(height: 0.75)
             }
             let paneError = isPrimary ? store.primaryError : store.secondaryError
-            if let error = paneError {
+            let threadProvider = store.provider(forThread: thread)
+            let threadNotice = threadProvider?.threadAuthNotice
+            let suppressDuplicateAuthError = ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+                paneError: paneError,
+                threadProviderNotice: threadNotice
+            )
+            if let error = paneError, !suppressDuplicateAuthError {
                 let errorMatchesAuthExpiry = ProviderAuthHealth.isAuthExpiredMessage(error)
-                let threadProvider = store.provider(forThread: thread)
                 let unrecoveredThreadProvider: FfiProviderEntry? = {
                     guard errorMatchesAuthExpiry,
                           let candidate = threadProvider,
@@ -275,8 +299,8 @@ private struct WorkspaceSessionPane: View {
                     Rectangle().fill((unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning).opacity(0.20)).frame(height: 0.75)
                 }
             }
-            if let threadProvider = store.provider(forThread: thread),
-               let notice = threadProvider.threadAuthNotice,
+            if let threadProvider,
+               let notice = threadNotice,
                dismissedProviderNotices[notice.instanceId] != notice.dismissSignature {
                 providerAuthBanner(notice: notice, provider: threadProvider)
             }
@@ -394,6 +418,7 @@ private struct WorkspaceSessionPane: View {
             loadedSlashCommands = false
             dismissedProviderNotices.removeAll()
             activeProviderAuthSheet = nil
+            showDedicatedProvidersSettingsSheet = false
         }
         .onChange(of: store.providers.compactMap { $0.threadAuthNotice?.dismissSignature }) { _, _ in
             let activeSignatures = Dictionary(uniqueKeysWithValues: store.providers.compactMap { provider -> (String, String)? in
@@ -402,6 +427,15 @@ private struct WorkspaceSessionPane: View {
             })
             dismissedProviderNotices = dismissedProviderNotices.filter { key, sig in
                 activeSignatures[key] == sig
+            }
+            let currentError = isPrimary ? store.primaryError : store.secondaryError
+            let boundProvider = store.provider(forThread: thread)
+            if ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+                paneError: currentError,
+                hasBoundThreadProvider: boundProvider != nil,
+                threadProviderNotice: boundProvider?.threadAuthNotice
+            ) {
+                if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
             }
         }
         .onChange(of: canAct) { _, value in
@@ -1226,14 +1260,34 @@ private struct WorkspaceSessionPane: View {
             ProviderAuthSheet(provider: item.provider, autoStartAuth: item.autoStartAuth)
                 .environment(store)
         }
+        .sheet(isPresented: $showDedicatedProvidersSettingsSheet) {
+            SettingsView(initialSection: .serverProviders, showsDoneButton: true)
+                .environment(store)
+        }
     }
 
     private func openProviderSettings(focusInstanceId: String?, autoStartAuth: Bool) {
+        if isDedicatedWindow {
+            // Detached thread windows have their own ClientStore (and potentially a different server
+            // environment) than the global Settings scene, so present provider setup in-window.
+            if let focusInstanceId,
+               let provider = store.providers.first(where: { $0.instanceId == focusInstanceId }) {
+                activeProviderAuthSheet = ActiveProviderAuthSheet(
+                    provider: provider,
+                    autoStartAuth: autoStartAuth
+                )
+            } else {
+                store.requestProviderSettings(focusInstanceId: focusInstanceId, autoStartAuth: autoStartAuth)
+                showDedicatedProvidersSettingsSheet = true
+            }
+            return
+        }
         store.requestProviderSettings(focusInstanceId: focusInstanceId, autoStartAuth: autoStartAuth)
         openSettings()
         NotificationCenter.default.post(
             name: Notification.Name("zxcz.openSettingsSection"),
-            object: SettingsSection.serverProviders.rawValue
+            object: SettingsSection.serverProviders.rawValue,
+            userInfo: store.activeProfile.map { ["environmentId": $0.environmentId] }
         )
     }
 
@@ -1290,6 +1344,13 @@ private struct WorkspaceSessionPane: View {
             .help("Refresh provider status")
             Button {
                 dismissedProviderNotices[notice.instanceId] = notice.dismissSignature
+                let currentError = isPrimary ? store.primaryError : store.secondaryError
+                if ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+                    paneError: currentError,
+                    threadProviderNotice: notice
+                ) {
+                    if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
+                }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .semibold))
@@ -1311,6 +1372,7 @@ private struct WorkspaceSessionPane: View {
         ApprovalBannerView(
             request: request,
             enabled: canAct,
+            isActivePane: isActivePane,
             respondApproval: { decision, feedback in
                 guard owns(visit), canAct, store.connectionGeneration == generation else { return }
                 if isPrimary {

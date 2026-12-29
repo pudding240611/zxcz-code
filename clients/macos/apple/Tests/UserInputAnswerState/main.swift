@@ -170,10 +170,28 @@ precondition(keyForm.resolvePromptKey(key1, isApproval: true, canRespond: true, 
 precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: false, controlsEnabled: true, isEditingText: false) == .none)
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
+// Background/other window, modal sheet occlusion, and inactive split pane must never consume keys.
+let otherWindowKey = PromptKeyInput(
+    keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
+    isHostWindowKey: false, hasAttachedSheet: false, isActivePane: true
+)
+let sheetOccludedEnter = PromptKeyInput(
+    keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r",
+    isHostWindowKey: true, hasAttachedSheet: true, isActivePane: true
+)
+let inactivePaneKey = PromptKeyInput(
+    keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
+    isHostWindowKey: true, hasAttachedSheet: false, isActivePane: false
+)
+precondition(keyForm.resolvePromptKey(otherWindowKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(sheetOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(inactivePaneKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+
 keyForm.toggleOption("us-east-1", for: "region")
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
 precondition(keyForm.resolvePromptKey(numpadEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
 keyForm.selectQuestion(at: 2)
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .submit)
+precondition(keyForm.resolvePromptKey(sheetOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
 print("User input answer state tests passed.")

@@ -5,21 +5,73 @@ private struct UncheckedMonitorToken: @unchecked Sendable {
     let value: Any
 }
 
+private struct ApprovalHostWindowAnchor: NSViewRepresentable {
+    let onWindowChange: (NSWindow?, NSView?) -> Void
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        onWindowChange(nsView.window, nsView)
+    }
+
+    final class AnchorView: NSView {
+        var onWindowChange: ((NSWindow?, NSView?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window, self)
+        }
+    }
+}
+
 @MainActor
 private final class PromptKeyMonitorBox {
     nonisolated(unsafe) private var monitor: Any?
+    weak var hostWindow: NSWindow?
+    weak var hostView: NSView?
+    var isActivePane: Bool = true
     var handler: ((PromptKeyInput) -> Bool)?
 
     func installIfNeeded() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let input = PromptKeyInput(
-                keyCode: event.keyCode,
-                hasModifiers: !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers
-            )
+            // AppKit invokes local keyDown monitors synchronously on the main thread; extract
+            // window/focus/key metadata into a Sendable snapshot before entering @MainActor.
+            let keyCode = event.keyCode
+            let hasModifiers = !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+            let chars = event.charactersIgnoringModifiers
+            let eventWindowId = event.window.map(ObjectIdentifier.init)
             let consumed = MainActor.assumeIsolated {
-                self?.handler?(input) ?? false
+                guard let self else { return false }
+                let resolvedHost = self.hostWindow ?? self.hostView?.window
+                let isVisibleInHierarchy = self.hostView.map { !$0.isHiddenOrHasHiddenAncestor } ?? (resolvedHost != nil)
+                let hostMatchesEvent: Bool = {
+                    guard let resolvedHost, let eventWindowId else { return false }
+                    return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
+                }()
+                let hasSheetOrOverlay: Bool = {
+                    guard let resolvedHost else { return true }
+                    if resolvedHost.attachedSheet != nil { return true }
+                    if let children = resolvedHost.childWindows,
+                       children.contains(where: { $0.isVisible && $0.isKeyWindow && $0 !== resolvedHost }) {
+                        return true
+                    }
+                    return false
+                }()
+                let input = PromptKeyInput(
+                    keyCode: keyCode,
+                    hasModifiers: hasModifiers,
+                    charactersIgnoringModifiers: chars,
+                    isHostWindowKey: hostMatchesEvent && isVisibleInHierarchy,
+                    hasAttachedSheet: hasSheetOrOverlay,
+                    isActivePane: self.isActivePane
+                )
+                return self.handler?(input) ?? false
             }
             return consumed ? nil : event
         }
@@ -52,6 +104,7 @@ struct ApprovalBannerView: View {
 
     let request: FfiPendingRequestCard
     let enabled: Bool
+    var isActivePane: Bool = true
     let respondApproval: (String, String?) -> Void
     let respondUserInput: ([String: UserInputAnswerValue], @escaping () -> Void) -> Void
     let dismissUserInput: (@escaping () -> Void) -> Void
@@ -65,12 +118,14 @@ struct ApprovalBannerView: View {
     init(
         request: FfiPendingRequestCard,
         enabled: Bool,
+        isActivePane: Bool = true,
         respondApproval: @escaping (String, String?) -> Void,
         respondUserInput: @escaping ([String: UserInputAnswerValue], @escaping () -> Void) -> Void,
         dismissUserInput: @escaping (@escaping () -> Void) -> Void
     ) {
         self.request = request
         self.enabled = enabled
+        self.isActivePane = isActivePane
         self.respondApproval = respondApproval
         self.respondUserInput = respondUserInput
         self.dismissUserInput = dismissUserInput
@@ -178,6 +233,14 @@ struct ApprovalBannerView: View {
             color: theme.cardShadow,
             radius: 14,
             y: 5
+        )
+        .background(
+            ApprovalHostWindowAnchor { window, view in
+                keyMonitor.hostWindow = window
+                keyMonitor.hostView = view
+            }
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
         )
         .onAppear {
             syncKeyMonitorLifecycle()
@@ -595,8 +658,22 @@ struct ApprovalBannerView: View {
     }
 
     private func updateKeyMonitorHandler() {
+        keyMonitor.isActivePane = isActivePane
         keyMonitor.handler = { input in
-            let isEditingText = (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable == true
+            let firstResponder = keyMonitor.hostWindow?.firstResponder ?? NSApp.keyWindow?.firstResponder
+            let isEditingText: Bool = {
+                if let textView = firstResponder as? NSTextView, textView.isEditable {
+                    return true
+                }
+                if firstResponder is NSTextField
+                    || firstResponder is NSSearchField
+                    || firstResponder is NSButton
+                    || firstResponder is NSTableView
+                    || firstResponder is NSOutlineView {
+                    return true
+                }
+                return false
+            }()
             let action = form.resolvePromptKey(
                 input,
                 isApproval: isApproval,

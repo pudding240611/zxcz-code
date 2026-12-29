@@ -330,6 +330,25 @@ struct PromptKeyInput: Equatable, Sendable {
     let keyCode: UInt16
     let hasModifiers: Bool
     let charactersIgnoringModifiers: String?
+    let isHostWindowKey: Bool
+    let hasAttachedSheet: Bool
+    let isActivePane: Bool
+
+    init(
+        keyCode: UInt16,
+        hasModifiers: Bool,
+        charactersIgnoringModifiers: String?,
+        isHostWindowKey: Bool = true,
+        hasAttachedSheet: Bool = false,
+        isActivePane: Bool = true
+    ) {
+        self.keyCode = keyCode
+        self.hasModifiers = hasModifiers
+        self.charactersIgnoringModifiers = charactersIgnoringModifiers
+        self.isHostWindowKey = isHostWindowKey
+        self.hasAttachedSheet = hasAttachedSheet
+        self.isActivePane = isActivePane
+    }
 }
 
 enum PromptKeyAction: Equatable, Sendable {
@@ -347,7 +366,14 @@ extension UserInputFormState {
         controlsEnabled: Bool,
         isEditingText: Bool
     ) -> PromptKeyAction {
-        guard !isApproval, canRespond, controlsEnabled, !input.hasModifiers, !isEditingText else {
+        guard !isApproval,
+              canRespond,
+              controlsEnabled,
+              input.isHostWindowKey,
+              !input.hasAttachedSheet,
+              input.isActivePane,
+              !input.hasModifiers,
+              !isEditingText else {
             return .none
         }
 

@@ -186,4 +186,51 @@ expect(
     "custom non-default instance must remain visible"
 )
 
-print("ProviderSetup slug validation, mutation payloads, auth/install decoding, and visibility checks passed.")
+// 7. Managed Codex auto-start method resolution & Codex/Claude confirmation policy (#468 parity)
+let managedCodexMethods = [
+    ProviderAuthMethodModel(id: "chatgpt", name: "ChatGPT", description: nil, accountEmail: "dev@example.com", type: "agent", canRemove: false),
+    ProviderAuthMethodModel(id: "chatgpt-change-account", name: "Use a different account", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+]
+let managedAuto = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "", credentialOwner: "server"
+)
+expect(managedAuto.shouldStart && managedAuto.methodId == "chatgpt", "managed Codex quick re-auth must default to 'chatgpt' even with multiple methods")
+
+let multiNonCodex = [
+    ProviderAuthMethodModel(id: "oauth", name: "OAuth", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+    ProviderAuthMethodModel(id: "apikey", name: "API Key", description: nil, accountEmail: nil, type: "agent", canRemove: false),
+]
+let multiAuto = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+    driver: "claudeAgent", methods: multiNonCodex, selectedMethodId: "", credentialOwner: "provider"
+)
+expect(!multiAuto.shouldStart && multiAuto.methodId == nil, "non-Codex multi-method provider must wait for explicit user method selection")
+
+let managedCodexConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "codex", displayName: "Codex", instanceId: "codex",
+    isSignedIn: false, reauthRequired: true, authStatus: "unauthenticated", authEmail: nil,
+    methods: managedCodexMethods, credentialOwner: "server"
+)
+expect(managedCodexConfirm != nil && managedCodexConfirm!.message.contains("Running threads sharing this login"), "managed Codex re-auth must show shared-session interruption warning instead of local CLI clear copy")
+
+let cliCodexConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "codex", displayName: "Codex", instanceId: "codex_cli",
+    isSignedIn: false, reauthRequired: true, authStatus: "unauthenticated", authEmail: nil,
+    methods: [], credentialOwner: "provider"
+)
+expect(cliCodexConfirm != nil && cliCodexConfirm!.message.contains("clears the current login"), "CLI Codex re-auth must warn about clearing current login")
+
+let claudeEmailConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "claudeAgent", displayName: "Claude", instanceId: "claudeAgent",
+    isSignedIn: false, reauthRequired: false, authStatus: "unauthenticated", authEmail: "dev@example.com",
+    methods: [], credentialOwner: "provider"
+)
+expect(claudeEmailConfirm != nil && claudeEmailConfirm!.message.contains("Running threads sharing this login"), "Claude with non-empty authEmail must require interruption confirmation")
+
+let freshClaudeConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
+    driver: "claudeAgent", displayName: "Claude", instanceId: "claudeAgent",
+    isSignedIn: false, reauthRequired: false, authStatus: "unauthenticated", authEmail: nil,
+    methods: [], credentialOwner: "provider"
+)
+expect(freshClaudeConfirm == nil, "fresh unauthenticated Claude without email needs no interruption confirmation")
+
+print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, and re-auth confirmation checks passed.")

@@ -359,3 +359,73 @@ enum ProviderSettingsVisibility {
         return false
     }
 }
+
+// MARK: - Re-authentication Confirmation & Auto-Start Policy (#468 parity)
+
+struct ProviderAuthConfirmationPrompt: Equatable, Sendable {
+    let title: String
+    let message: String
+}
+
+enum ProviderAuthReauthPolicy {
+    static func isManagedCodex(driver: String, methods: [ProviderAuthMethodModel], credentialOwner: String?) -> Bool {
+        guard driver == "codex" else { return false }
+        if credentialOwner == "server" { return true }
+        return methods.contains(where: { $0.id == "chatgpt" || $0.id == "chatgpt-change-account" })
+    }
+
+    /// Resolves which method ID a quick/auto-start re-auth flow should launch automatically, if any.
+    /// Managed Codex always returns multiple methods (`chatgpt`, `chatgpt-change-account`, saved profiles),
+    /// so quick re-auth targets `"chatgpt"` by default while still letting users switch accounts manually.
+    static func resolveAutoStartMethodId(
+        driver: String,
+        methods: [ProviderAuthMethodModel],
+        selectedMethodId: String,
+        credentialOwner: String?
+    ) -> (shouldStart: Bool, methodId: String?) {
+        if isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner),
+           methods.contains(where: { $0.id == "chatgpt" }) {
+            return (true, "chatgpt")
+        }
+        guard methods.count <= 1 else {
+            return (false, nil)
+        }
+        if !selectedMethodId.isEmpty, methods.contains(where: { $0.id == selectedMethodId }) {
+            return (true, selectedMethodId)
+        }
+        return (true, methods.first?.id)
+    }
+
+    /// Matches PR #468 (`ProviderAuthenticationSection.tsx` & `CodexSetupSection.tsx`):
+    /// confirm before replacing credentials or interrupting shared sessions for Codex and Claude
+    /// whenever the provider is signed in, expired, or still carries an account email.
+    static func confirmationPrompt(
+        driver: String,
+        displayName: String,
+        instanceId: String,
+        isSignedIn: Bool,
+        reauthRequired: Bool,
+        authStatus: String,
+        authEmail: String?,
+        methods: [ProviderAuthMethodModel],
+        credentialOwner: String?
+    ) -> ProviderAuthConfirmationPrompt? {
+        guard driver == "codex" || driver == "claudeAgent" else { return nil }
+        let hasEmail = !(authEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let mayInterruptExistingSession = isSignedIn || reauthRequired || authStatus == "authenticated" || hasEmail
+        guard mayInterruptExistingSession else { return nil }
+
+        if driver == "codex" && !isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner) {
+            return ProviderAuthConfirmationPrompt(
+                title: "Start a new Codex sign-in?",
+                message: "Starting Codex CLI sign-in clears the current login for \(instanceId) even if you cancel."
+            )
+        }
+
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? driver : displayName
+        return ProviderAuthConfirmationPrompt(
+            title: "Start a new \(label) sign-in?",
+            message: "Running threads sharing this login on the server may be interrupted."
+        )
+    }
+}

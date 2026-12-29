@@ -527,4 +527,42 @@ enum ProviderAuthHealth {
         }
         return nil
     }
+
+    /// Suppresses duplicate pane-level auth-expiry error banners whenever the thread's bound
+    /// provider already surfaces an auth notice (whether visible or explicitly dismissed for the same state).
+    static func shouldDeduplicateAuthExpiryPaneError(
+        paneError: String?,
+        threadProviderNotice: ThreadProviderAuthNotice?
+    ) -> Bool {
+        guard threadProviderNotice != nil, isAuthExpiredMessage(paneError) else { return false }
+        return true
+    }
+
+    /// Automatically clears stale auth-expiry pane errors once the thread's bound provider
+    /// has recovered to a healthy state (no auth notice).
+    static func shouldAutoClearPaneErrorOnRecovery(
+        paneError: String?,
+        hasBoundThreadProvider: Bool,
+        threadProviderNotice: ThreadProviderAuthNotice?
+    ) -> Bool {
+        guard hasBoundThreadProvider, threadProviderNotice == nil, isAuthExpiredMessage(paneError) else {
+            return false
+        }
+        return true
+    }
+
+    /// Matches provider displayName, instanceId, or driver in model-picker search so expired or
+    /// model-less providers remain discoverable with their re-authentication action.
+    static func providerMatchesSearchQuery(
+        query: String,
+        displayName: String,
+        instanceId: String,
+        driver: String
+    ) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return false }
+        return displayName.lowercased().contains(q)
+            || instanceId.lowercased().contains(q)
+            || driver.lowercased().contains(q)
+    }
 }

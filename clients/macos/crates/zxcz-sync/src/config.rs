@@ -161,11 +161,26 @@ impl ServerConfigStore {
                         && let Some(prev) = prev_by_id.get(id)
                         && let Some(obj) = next.as_object_mut()
                     {
-                        for keep_key in ["models", "slashCommands", "skills", "usageLimits", "auth", "setup", "quotaMode"] {
+                        for keep_key in ["models", "slashCommands", "skills", "auth", "setup", "quotaMode"] {
                             if !obj.contains_key(keep_key)
                                 && let Some(prev_val) = prev.get(keep_key)
                             {
                                 obj.insert(keep_key.to_string(), prev_val.clone());
+                            }
+                        }
+                        // Preserve previously reported quota windows if a partial delta omits `usageLimits`,
+                        // but never inherit stale `unavailable` diagnostics (e.g. an earlier 401 expiry).
+                        if !obj.contains_key("usageLimits")
+                            && let Some(prev_usage) = prev.get("usageLimits").and_then(Value::as_object)
+                        {
+                            let mut sanitized = prev_usage.clone();
+                            sanitized.remove("unavailable");
+                            let has_windows = sanitized
+                                .get("windows")
+                                .and_then(Value::as_array)
+                                .is_some_and(|w| !w.is_empty());
+                            if has_windows {
+                                obj.insert("usageLimits".to_string(), Value::Object(sanitized));
                             }
                         }
                     }
@@ -1180,6 +1195,75 @@ mod tests {
         assert_eq!(after[0].status, "ready");
         assert_eq!(after[0].auth_status, "authenticated");
         assert_eq!(after[0].message, None);
+        assert_eq!(after[0].usage_unavailable_message, None);
+    }
+
+    #[test]
+    fn provider_status_delta_omitting_usage_limits_clears_stale_unavailable_diagnostic() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.25"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "error",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": { "status": "unauthenticated", "type": "chatgpt" },
+                            "usageLimits": {
+                                "unavailable": {
+                                    "message": "HTTP 401 unauthorized"
+                                }
+                            },
+                            "models": []
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        assert_eq!(
+            store.providers()[0].usage_unavailable_message.as_deref(),
+            Some("HTTP 401 unauthorized")
+        );
+
+        // Delta omits `usageLimits` completely while provider stays `unauthenticated` (e.g. clean logout).
+        // Stale 401 unavailable diagnostic must be cleared rather than inherited from the previous snapshot.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [
+                    {
+                        "instanceId": "codex",
+                        "driver": "codex",
+                        "displayName": "Codex",
+                        "enabled": true,
+                        "installed": true,
+                        "status": "warning",
+                        "auth": { "status": "unauthenticated", "type": "chatgpt" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(delta_raw).unwrap()));
+        let after = store.providers();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].auth_status, "unauthenticated");
         assert_eq!(after[0].usage_unavailable_message, None);
     }
 

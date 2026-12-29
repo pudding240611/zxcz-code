@@ -226,4 +226,56 @@ let clearedNotice = ProviderAuthHealth.threadAuthNotice(
 )
 precondition(clearedNotice == nil)
 
+// Deduplication of pane-level auth error vs thread provider notice, plus recovery auto-clear.
+precondition(
+    ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "HTTP 401 unauthorized: session expired",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "Network timeout while sending message",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        hasBoundThreadProvider: true,
+        threadProviderNotice: nil
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        hasBoundThreadProvider: false,
+        threadProviderNotice: nil
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "Disk quota exceeded",
+        hasBoundThreadProvider: true,
+        threadProviderNotice: nil
+    )
+)
+
+// Model picker search matches providers by display name, instanceId, or driver.
+precondition(
+    ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "anti", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+precondition(
+    ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "ultra", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+precondition(
+    !ProviderAuthHealth.providerMatchesSearchQuery(
+        query: "claude", displayName: "A_ultra", instanceId: "antigravity_a2", driver: "antigravity"
+    )
+)
+
 print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline, provider auth health) passed.")

@@ -42,7 +42,8 @@ struct CommandPaletteView: View {
                     openSettings()
                     NotificationCenter.default.post(
                         name: Notification.Name("zxcz.openSettingsSection"),
-                        object: SettingsSection.serverProviders.rawValue
+                        object: SettingsSection.serverProviders.rawValue,
+                        userInfo: store.activeProfile.map { ["environmentId": $0.environmentId] }
                     )
                 }
             )

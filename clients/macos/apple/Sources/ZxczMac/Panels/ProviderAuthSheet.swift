@@ -21,7 +21,7 @@ struct ProviderAuthSheet: View {
     @State private var isBusy = false
     @State private var actionError: String?
     @State private var confirmLogout = false
-    @State private var confirmCodexReconnect = false
+    @State private var pendingConfirmation: ProviderAuthConfirmationPrompt? = nil
     @State private var confirmUninstall = false
     @State private var didConsumeAutoStart = false
     @State private var boundEnvironmentId: String? = nil
@@ -157,23 +157,41 @@ struct ProviderAuthSheet: View {
                   boundEnvironmentId == store.activeProfile?.environmentId else { return }
             if live { startStreams() }
         }
+        .onChange(of: store.canOperateServerProviders) { _, canOperate in
+            guard boundConnectionGeneration == store.connectionGeneration,
+                  boundEnvironmentId == store.activeProfile?.environmentId else { return }
+            if canOperate {
+                startStreams()
+            } else {
+                installStream.stop()
+                authStream.stop()
+            }
+        }
         .alert("Sign out of \(liveProvider.displayName)?", isPresented: $confirmLogout) {
             Button("Cancel", role: .cancel) {}
             Button("Sign Out", role: .destructive) { performLogout() }
         } message: {
             Text("Stored provider credentials for \(liveProvider.instanceId) will be cleared on the server.")
         }
-        .alert("Start a new Codex sign-in?", isPresented: $confirmCodexReconnect) {
+        .alert(
+            pendingConfirmation?.title ?? "Start a new sign-in?",
+            isPresented: Binding(
+                get: { pendingConfirmation != nil },
+                set: { if !$0 { pendingConfirmation = nil; pendingConfirmedMethodId = nil } }
+            )
+        ) {
             Button("Cancel", role: .cancel) {
+                pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
             }
             Button("Continue", role: .destructive) {
                 let method = pendingConfirmedMethodId
+                pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
                 startAuth(methodId: method)
             }
         } message: {
-            Text("Starting Codex CLI sign-in clears the current login for \(liveProvider.instanceId) even if you cancel.")
+            Text(pendingConfirmation?.message ?? "Running threads sharing this login on the server may be interrupted.")
         }
         .alert("Uninstall \(liveProvider.displayName) CLI?", isPresented: $confirmUninstall) {
             Button("Cancel", role: .cancel) {}
@@ -262,7 +280,7 @@ struct ProviderAuthSheet: View {
                     Button("Cancel") { cancelInstall() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                 } else {
                     if installState?.canRemove == true {
                         Button("Uninstall", role: .destructive) { confirmUninstall = true }
@@ -346,7 +364,7 @@ struct ProviderAuthSheet: View {
                     Button("Cancel") { cancelAuth() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                 } else {
                     if isSignedIn && liveProvider.canLogout {
                         Button("Sign Out", role: .destructive) { confirmLogout = true }
@@ -506,13 +524,13 @@ struct ProviderAuthSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                         Button("Decline", role: .destructive) {
                             respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "browser", "action": "decline"])
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                     }
                 }
                 if acceptsCallback {
@@ -534,12 +552,13 @@ struct ProviderAuthSheet: View {
                             )
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
+                                .disabled(!store.canOperateServerProviders)
                             Button("Complete") {
                                 completeAuth(flowId: flowId, callbackUrl: callbackUrlInput)
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(isBusy || callbackUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(isBusy || !store.canOperateServerProviders || callbackUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 }
@@ -593,7 +612,7 @@ struct ProviderAuthSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isBusy)
+                    .disabled(isBusy || !store.canOperateServerProviders)
                 }
             }
 
@@ -614,11 +633,15 @@ struct ProviderAuthSheet: View {
                     TextField("Send input to CLI…", text: $terminalInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
-                        .onSubmit { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
+                        .disabled(!store.canOperateServerProviders)
+                        .onSubmit {
+                            guard store.canOperateServerProviders && !isBusy else { return }
+                            sendTerminalInput(flowId: flowId, interactionId: interactionId)
+                        }
                     Button("Send") { sendTerminalInput(flowId: flowId, interactionId: interactionId) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !store.canOperateServerProviders)
                 }
             }
         }
@@ -637,10 +660,20 @@ struct ProviderAuthSheet: View {
     }
 
     private func requestStartAuth(methodId: String?) {
-        // Codex CLI sign-in clears stored login state even if canceled; always confirm before replacing credentials.
-        if liveProvider.driver == "codex" && (isSignedIn || reauthRequired || liveProvider.authStatus == "authenticated") {
+        guard store.canOperateServerProviders else { return }
+        if let prompt = ProviderAuthReauthPolicy.confirmationPrompt(
+            driver: liveProvider.driver,
+            displayName: liveProvider.displayName,
+            instanceId: liveProvider.instanceId,
+            isSignedIn: isSignedIn,
+            reauthRequired: reauthRequired,
+            authStatus: liveProvider.authStatus,
+            authEmail: liveProvider.authEmail,
+            methods: authState?.methods ?? [],
+            credentialOwner: authState?.credentialOwner
+        ) {
             pendingConfirmedMethodId = methodId
-            confirmCodexReconnect = true
+            pendingConfirmation = prompt
             return
         }
         startAuth(methodId: methodId)
@@ -649,6 +682,11 @@ struct ProviderAuthSheet: View {
     private func startStreams() {
         guard boundConnectionGeneration == nil || boundConnectionGeneration == store.connectionGeneration,
               boundEnvironmentId == store.activeProfile?.environmentId else {
+            return
+        }
+        guard store.canOperateServerProviders else {
+            installStream.stop()
+            authStream.stop()
             return
         }
         let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
@@ -699,9 +737,19 @@ struct ProviderAuthSheet: View {
                         if !next.isActive,
                            !isSignedIn,
                            liveProvider.canAuthenticate,
-                           store.canOperateServerProviders,
-                           next.methods.count <= 1 {
-                            requestStartAuth(methodId: selectedMethodId.isEmpty ? next.methods.first?.id : selectedMethodId)
+                           store.canOperateServerProviders {
+                            let resolution = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
+                                driver: liveProvider.driver,
+                                methods: next.methods,
+                                selectedMethodId: selectedMethodId,
+                                credentialOwner: next.credentialOwner
+                            )
+                            if resolution.shouldStart {
+                                if let resolvedId = resolution.methodId {
+                                    selectedMethodId = resolvedId
+                                }
+                                requestStartAuth(methodId: resolution.methodId)
+                            }
                         }
                     }
                 }
@@ -829,6 +877,10 @@ struct ProviderAuthSheet: View {
         let gen = boundConnectionGeneration ?? store.connectionGeneration
         guard store.connectionGeneration == gen, store.activeProfile?.environmentId == targetEnv else {
             dismiss()
+            return
+        }
+        guard store.canOperateServerProviders else {
+            actionError = store.providerOperateDisabledReason ?? "Missing providers:manage permission."
             return
         }
         isBusy = true

@@ -97,8 +97,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    var initialSection: SettingsSection? = nil
+    var showsDoneButton: Bool = false
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @State private var selection: SettingsSection = .macAppearance
     @State private var prefs = MacPreferences.shared
 
@@ -154,16 +157,40 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle().fill(theme.hairlineBorder).frame(width: 0.75)
-            detail
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                sidebar
+                Rectangle().fill(theme.hairlineBorder).frame(width: 0.75)
+                detail
+            }
+            if showsDoneButton {
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                HStack {
+                    if let profile = store.activeProfile {
+                        Text("\(profile.label) · \(profile.url)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .controlSize(.regular)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(theme.bgSidebar)
+            }
         }
         .frame(minWidth: 780, minHeight: 560)
         .background(theme.bgApp)
         .tint(theme.accent)
         .preferredColorScheme(prefs.appearanceMode.colorScheme)
         .onAppear {
+            if let initialSection {
+                selection = initialSection
+            }
             if let pending = store.pendingSettingsSection,
                let sec = SettingsSection(rawValue: pending) {
                 selection = sec
@@ -174,6 +201,12 @@ struct SettingsView: View {
             seedServerDraftsIfNeeded(force: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("zxcz.openSettingsSection"))) { note in
+            if let targetEnv = note.userInfo?["environmentId"] as? String,
+               !targetEnv.isEmpty,
+               let currentEnv = store.activeProfile?.environmentId,
+               currentEnv != targetEnv {
+                return
+            }
             if let raw = note.object as? String, let sec = SettingsSection(rawValue: raw) {
                 selection = sec
                 store.pendingSettingsSection = nil
