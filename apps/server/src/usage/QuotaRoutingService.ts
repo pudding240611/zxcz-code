@@ -449,6 +449,13 @@ export function resolveProviderAccountIdentity(
       kind: "single",
     };
   }
+  const profileId = provider.auth.profileId?.trim();
+  if (profileId) {
+    return {
+      key: `${provider.driver}:profile:${profileId}`,
+      kind: "single",
+    };
+  }
   if (provider.runtimePaths) {
     return {
       key: `${provider.driver}:home:${provider.runtimePaths.shadowHomePath ?? provider.runtimePaths.homePath}`,
@@ -1033,6 +1040,7 @@ type ParsedSingleAccountIdentity =
       readonly workspaceId: string;
     }
   | { readonly kind: "fp"; readonly driver: string; readonly fingerprint: string }
+  | { readonly kind: "profile"; readonly driver: string; readonly profileId: string }
   | { readonly kind: "fallback" };
 
 function parseSingleAccountIdentityKey(key: string): ParsedSingleAccountIdentity {
@@ -1060,7 +1068,33 @@ function parseSingleAccountIdentityKey(key: string): ParsedSingleAccountIdentity
       fingerprint: rest.slice("fp:".length),
     };
   }
+  if (rest.startsWith("profile:")) {
+    return {
+      kind: "profile",
+      driver,
+      profileId: rest.slice("profile:".length),
+    };
+  }
   return { kind: "fallback" };
+}
+
+function accountCooldownKeysForIdentity(identity: ProviderAccountIdentity): ReadonlyArray<string> {
+  if (identity.kind !== "single") return [identity.key];
+  const parsed = parseSingleAccountIdentityKey(identity.key);
+  if (parsed.kind === "email" && parsed.workspaceId !== "") {
+    return [identity.key, `${parsed.driver}:email:${parsed.email}:`];
+  }
+  return [identity.key];
+}
+
+function parseAntigravityProfileMintedAtMs(identity: ProviderAccountIdentity): number | undefined {
+  if (identity.kind !== "single") return undefined;
+  const parsed = parseSingleAccountIdentityKey(identity.key);
+  if (parsed.kind !== "profile" || parsed.driver !== "antigravity") return undefined;
+  const match = /^agy-(\d+)-/.exec(parsed.profileId);
+  if (!match) return undefined;
+  const ms = Number(match[1]);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 function isConfirmedAccountSwitch(
@@ -1079,6 +1113,9 @@ function isConfirmedAccountSwitch(
   }
   if (prev.kind === "fp" && curr.kind === "fp") {
     return prev.driver !== curr.driver || prev.fingerprint !== curr.fingerprint;
+  }
+  if (prev.kind === "profile" && curr.kind === "profile") {
+    return prev.driver !== curr.driver || prev.profileId !== curr.profileId;
   }
   return false;
 }
@@ -1106,11 +1143,14 @@ function activeCooldownFor(
 ): CooldownEntry | undefined {
   const scope = modelCooldownScope(provider.driver, canonicalModelId(provider.driver, model));
   const instancePrefix = `instance:${provider.instanceId}\0`;
+  const accountKeys = accountCooldownKeysForIdentity(identity);
   const lookupKeys = [
     cooldownKey(`instance:${provider.instanceId}`, "*"),
     cooldownKey(`instance:${provider.instanceId}`, scope),
-    cooldownKey(identity.key, "*"),
-    cooldownKey(identity.key, scope),
+    ...accountKeys.flatMap((accountKey) => [
+      cooldownKey(accountKey, "*"),
+      cooldownKey(accountKey, scope),
+    ]),
   ];
   let latest: CooldownEntry | undefined;
   for (const key of lookupKeys) {
@@ -1828,6 +1868,17 @@ const make = Effect.gen(function* () {
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${input.instanceId}`, kind: "single" as const };
     const failedAtMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const mintedAtMs = parseAntigravityProfileMintedAtMs(identity);
+    if (mintedAtMs !== undefined && failedAtMs < mintedAtMs) {
+      yield* Effect.logInfo("Ignoring stale quota failure predating current account session").pipe(
+        Effect.annotateLogs({
+          instanceId: input.instanceId,
+          failedAtMs,
+          mintedAtMs,
+        }),
+      );
+      return;
+    }
     const canonicalFailedModel =
       input.model !== undefined
         ? provider
@@ -1861,6 +1912,7 @@ const make = Effect.gen(function* () {
       }
       // Deduplicate when identity falls back to `instance:<id>` so a single 429 never increments twice.
       const instancePrefix = `instance:${input.instanceId}\0`;
+      const accountKeys = accountCooldownKeysForIdentity(identity);
       const keys = [
         ...new Set([
           cooldownKey(`instance:${input.instanceId}`, scope),
@@ -1868,7 +1920,20 @@ const make = Effect.gen(function* () {
         ]),
       ];
       for (const key of keys) {
-        const rawPrevious = next.get(key);
+        let rawPrevious = next.get(key);
+        if (
+          rawPrevious === undefined &&
+          !key.startsWith(instancePrefix) &&
+          accountKeys.length > 1
+        ) {
+          for (const aliasAccountKey of accountKeys.slice(1)) {
+            const aliasEntry = next.get(cooldownKey(aliasAccountKey, scope));
+            if (aliasEntry !== undefined) {
+              rawPrevious = aliasEntry;
+              break;
+            }
+          }
+        }
         const previous =
           rawPrevious !== undefined &&
           isStaleInstanceCooldownForIdentity(key, instancePrefix, rawPrevious, identity)
@@ -1964,6 +2029,10 @@ const make = Effect.gen(function* () {
     const resolvedIdentity = yield* currentInstanceIdentity;
     const instancePrefix =
       input.instanceId !== undefined ? `instance:${input.instanceId}\0` : undefined;
+    const resolvedIdentityPrefixes =
+      resolvedIdentity !== undefined
+        ? accountCooldownKeysForIdentity(resolvedIdentity).map((accountKey) => `${accountKey}\0`)
+        : [];
     const removedCount = yield* Ref.modify(cooldownsRef, (current) => {
       if (current.size === 0) return [0, current] as const;
       const next = new Map(current);
@@ -1971,10 +2040,11 @@ const make = Effect.gen(function* () {
       for (const [key, entry] of next) {
         const matchesInstance =
           input.instanceId !== undefined &&
-          entry.instanceId === input.instanceId &&
-          (key.startsWith(instancePrefix!) ||
-            resolvedIdentity === undefined ||
-            !isConfirmedAccountSwitch(entry.accountIdentity, resolvedIdentity));
+          ((entry.instanceId === input.instanceId &&
+            (key.startsWith(instancePrefix!) ||
+              resolvedIdentity === undefined ||
+              !isConfirmedAccountSwitch(entry.accountIdentity, resolvedIdentity))) ||
+            resolvedIdentityPrefixes.some((prefix) => key.startsWith(prefix)));
         const matchesSource =
           input.sourceId !== undefined &&
           (entry.sourceId === input.sourceId ||
@@ -1983,7 +2053,12 @@ const make = Effect.gen(function* () {
               (entry.sourceEndpoint === targetEndpoint ||
                 entry.accountIdentity.key === `cpa-pool:${targetEndpoint}`)));
         const matchesAccount =
-          input.accountKey !== undefined && entry.accountIdentity.key === input.accountKey;
+          input.accountKey !== undefined &&
+          (entry.accountIdentity.key === input.accountKey ||
+            accountCooldownKeysForIdentity({
+              key: input.accountKey,
+              kind: input.accountKey.startsWith("cpa-pool:") ? "pool" : "single",
+            }).some((accountKey) => key.startsWith(`${accountKey}\0`)));
         if (matchesInstance || matchesSource || matchesAccount) {
           next.delete(key);
           removed += 1;
@@ -2015,29 +2090,43 @@ const make = Effect.gen(function* () {
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${instanceId}`, kind: "single" as const };
     const instancePrefix = `instance:${instanceId}\0`;
-    const identityPrefix = `${identity.key}\0`;
+    const identityPrefixes = accountCooldownKeysForIdentity(identity).map(
+      (accountKey) => `${accountKey}\0`,
+    );
 
     // Match the exact key prefixes activeCooldownFor consults, and prune probe-confirmed recoveries.
     const active = yield* Ref.modify(cooldownsRef, (current) => {
       const activeMap = new Map<string, number>();
       let next: Map<string, CooldownEntry> | null = null;
       for (const [key, entry] of current) {
-        if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
-        if (entry.cooldownUntilMs <= nowMs) continue;
         if (
-          isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity) ||
-          (provider !== undefined &&
-            cooldownClearedByFreshProbeForScope(
-              entry,
-              provider,
-              sources,
-              settings,
-              nowMs,
-              DEFAULT_MAX_AGE_MS,
-            ))
+          !key.startsWith(instancePrefix) &&
+          !identityPrefixes.some((prefix) => key.startsWith(prefix))
         ) {
+          continue;
+        }
+        if (entry.cooldownUntilMs <= nowMs) continue;
+        const isAliasKey = !key.startsWith(instancePrefix) && !key.startsWith(`${identity.key}\0`);
+        if (isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity)) {
           next ??= new Map(current);
           next.delete(key);
+          continue;
+        }
+        if (
+          provider !== undefined &&
+          cooldownClearedByFreshProbeForScope(
+            entry,
+            provider,
+            sources,
+            settings,
+            nowMs,
+            DEFAULT_MAX_AGE_MS,
+          )
+        ) {
+          if (!isAliasKey) {
+            next ??= new Map(current);
+            next.delete(key);
+          }
           continue;
         }
         activeMap.set(
@@ -2135,7 +2224,9 @@ const make = Effect.gen(function* () {
         const routingPriority = instanceConfig?.routingPriority ?? null;
         const identity = resolveProviderAccountIdentity(provider, sources);
         const instancePrefix = `instance:${provider.instanceId}\0`;
-        const identityPrefix = `${identity.key}\0`;
+        const identityPrefixes = accountCooldownKeysForIdentity(identity).map(
+          (accountKey) => `${accountKey}\0`,
+        );
 
         const scopeMap = new Map<
           QuotaRoutingCooldownScope,
@@ -2146,7 +2237,12 @@ const make = Effect.gen(function* () {
           }
         >();
         for (const [key, entry] of cooldowns) {
-          if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
+          if (
+            !key.startsWith(instancePrefix) &&
+            !identityPrefixes.some((prefix) => key.startsWith(prefix))
+          ) {
+            continue;
+          }
           if (entry.cooldownUntilMs <= nowMs) continue;
           if (
             isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity) ||

@@ -362,8 +362,15 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
           yield* SubscriptionRef.set(snapshot, undefined);
           return undefined;
         }
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        if (Number(exitCode) === 0 && !stdout.truncated && !stdout.invalidUtf8) {
+          const parsed = usageOutputToLimits(stdout.text, checkedAt);
+          if (parsed.unavailable === undefined) {
+            return parsed;
+          }
+        }
         if (isProviderAuthExpiredMessage(stderr.text)) {
-          return authExpiredLimits(DateTime.formatIso(yield* DateTime.now));
+          return authExpiredLimits(checkedAt);
         }
         if (/please sign in|not authenticated/i.test(stderr.text)) {
           return yield* unavailable("antigravity_sign_in_required");
@@ -375,10 +382,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         ) {
           return yield* unavailable("antigravity_cli_unsupported");
         }
-        if (Number(exitCode) !== 0 || stdout.truncated || stdout.invalidUtf8) {
-          return yield* unavailable("antigravity_usage_failed");
-        }
-        return usageOutputToLimits(stdout.text, DateTime.formatIso(yield* DateTime.now));
+        return yield* unavailable("antigravity_usage_failed");
       },
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),

@@ -690,8 +690,9 @@ export const AntigravityDriver: ProviderDriver<
         AcpSessionRuntime.AcpSessionRuntime["Service"],
         "getEvents" | "drainEvents" | "setModel"
       >,
+      options?: { readonly reauthenticated?: boolean },
     ) {
-      yield* provider.onSessionStarted(started);
+      yield* provider.onSessionStarted(started, undefined, options);
       yield* authFlow.onSignedInElsewhere;
       yield* Stream.runForEach(runtime.getEvents(), (event) => {
         if (event._tag === "EventStreamBarrier") {
@@ -727,7 +728,9 @@ export const AntigravityDriver: ProviderDriver<
         Effect.andThen(Effect.suspend(() => usage?.clear ?? Effect.void)),
       ),
       onAuthenticated: (started, runtime) =>
-        resetAccount.pipe(Effect.andThen(publishCatalog(started, runtime))),
+        resetAccount.pipe(
+          Effect.andThen(publishCatalog(started, runtime, { reauthenticated: true })),
+        ),
       onAuthenticationFinished: Effect.suspend(() => usage?.refresh(true) ?? Effect.void),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),

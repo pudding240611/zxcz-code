@@ -1174,6 +1174,55 @@ it.layer(layerTest)("Antigravity usage auth-expiry closed loop", (it) => {
         expect(recovered.auth.status).toBe("authenticated");
         expect(recovered.message).toBeUndefined();
         expect(yield* usage.get).toBeUndefined();
+        const firstProfileId = recovered.auth.profileId;
+        expect(firstProfileId).toBeTruthy();
+
+        // Normal session start on the same signed-in account preserves profileId; explicit re-auth rotates it.
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.profileId).toBe(firstProfileId);
+        yield* harness.provider.onSessionStarted(started, undefined, { reauthenticated: true });
+        const rotatedProfileId = (yield* harness.provider.snapshot.getSnapshot).auth.profileId;
+        expect(rotatedProfileId).toBeTruthy();
+        expect(rotatedProfileId).not.toBe(firstProfileId);
+
+        // If the CLI becomes missing/uninstalled after expiry, both authExpiredMessage and cached
+        // expired usage must be cleared so a later reinstall does not resurrect stale expiry errors.
+        const waitExpiredAgain = yield* harness.nextPublish(
+          (snapshot) => snapshot.status === "error" && snapshot.auth.status === "unauthenticated",
+        );
+        yield* SubscriptionRef.set(usageRef, {
+          usageLimits: {
+            checkedAt: "2026-12-28T00:07:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message:
+                "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+            },
+          },
+        });
+        yield* waitExpiredAgain;
+        yield* Ref.set(
+          harness.probe,
+          Effect.fail(
+            new ProviderSetupError({
+              instanceId,
+              operation: "resolve",
+              detail: "Antigravity CLI is not installed.",
+            }),
+          ),
+        );
+        const uninstalled = yield* harness.provider.snapshot.refresh;
+        expect(uninstalled.installed).toBe(false);
+        expect(uninstalled.status).toBe("error");
+        expect(yield* usage.get).toBeUndefined();
+
+        yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
+        const reinstalled = yield* harness.provider.snapshot.refresh;
+        expect(reinstalled.installed).toBe(true);
+        expect(reinstalled.status).toBe("warning");
+        expect(reinstalled.auth.status).toBe("unauthenticated");
+        expect(reinstalled.message).toBe("Sign in with Google to use Antigravity.");
       }),
   );
 });

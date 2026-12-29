@@ -68,6 +68,7 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
     readonly missing?: boolean;
     readonly stdout?: string;
     readonly stderr?: string;
+    readonly exitCode?: number;
     readonly blocked?: boolean;
   } = {},
 ) {
@@ -116,7 +117,11 @@ const makeFixture = Effect.fn("AntigravityUsageLimitsTest.makeFixture")(function
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         exitCode: (options.blocked ? Deferred.await(waitForExit) : Effect.void).pipe(
-          Effect.as(ChildProcessSpawner.ExitCode(options.stderr === undefined ? 0 : 1)),
+          Effect.as(
+            ChildProcessSpawner.ExitCode(
+              options.exitCode ?? (options.stderr === undefined ? 0 : 1),
+            ),
+          ),
         ),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
@@ -477,6 +482,23 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
           message: expect.stringContaining("authentication expired or was revoked"),
         });
         expect(expired?.usageLimits?.unavailable?.diagnosticCode).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "accepts exit-0 SUCCESS usage JSON even when stderr logs benign token-expired refresh chatter",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({
+          exitCode: 0,
+          stdout: USAGE_OUTPUT,
+          stderr: "INFO: OAuth access token expired; refreshed automatically.",
+        });
+        const usage = yield* fixture.create;
+        yield* usage.refresh(false);
+        const result = yield* usage.get;
+        expect(result?.usageLimits?.unavailable).toBeUndefined();
+        expect(result?.usageLimits?.windows).toHaveLength(3);
       }),
   );
 });

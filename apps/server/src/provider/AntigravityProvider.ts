@@ -51,6 +51,7 @@ const AUTH_EXPIRED_MESSAGE =
   "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.";
 const AUTH_UNCHECKED_MESSAGE =
   "Antigravity is installed. Google account access is not checked yet.";
+let nextAntigravityProfileNonce = 0;
 
 function isAntigravityUsageAuthExpired(
   quota: Pick<ServerProvider, "usageLimits" | "quotaDiagnostics"> | undefined,
@@ -370,19 +371,20 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const previousVersion =
         initialized?.invalidatedVersion === draft.version ? null : draft.version;
       const authenticated = draft.auth.status === "authenticated";
-      const authExpiredMessage = authenticated ? null : state.authExpiredMessage;
+      const unavailableRuntime = missingInstallation || incompatible !== undefined;
+      const authExpiredMessage =
+        authenticated || unavailableRuntime ? null : state.authExpiredMessage;
       const authExpired = authExpiredMessage !== null;
-      const message =
-        missingInstallation || incompatible !== undefined
-          ? errorMessage
-          : authExpired
-            ? authExpiredMessage
-            : (errorMessage ??
-              (authenticated
-                ? undefined
-                : draft.auth.status === "unauthenticated"
-                  ? signInMessage
-                  : authUncheckedMessage));
+      const message = unavailableRuntime
+        ? errorMessage
+        : authExpired
+          ? authExpiredMessage
+          : (errorMessage ??
+            (authenticated
+              ? undefined
+              : draft.auth.status === "unauthenticated"
+                ? signInMessage
+                : authUncheckedMessage));
       return {
         ...state,
         authExpiredMessage,
@@ -414,14 +416,27 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     };
     // This state is published as it changes, so a failure the managed provider discards stays out.
     const deferFailure = errorMessage !== undefined && (yield* DeferringFailedCheck);
-    const next = yield* SubscriptionRef.modifySome(metadata, (state) => {
-      const checked = applyCheck(state);
-      const stored = deferFailure && state.draft.status === "ready" ? state : checked;
-      return [checked, stored === state ? Option.none() : Option.some(stored)];
-    });
-    if (usage !== undefined && next.draft.auth.status !== "unauthenticated") {
-      if (missingInstallation && before.draft.installed) yield* usage.clear;
-      yield* usage.refresh(true);
+    const { checked: next, clearedRuntime } = yield* SubscriptionRef.modifySome(
+      metadata,
+      (state) => {
+        const checked = applyCheck(state);
+        const stored = deferFailure && state.draft.status === "ready" ? state : checked;
+        const cleared =
+          state.authRevision === before.authRevision &&
+          stored === checked &&
+          (missingInstallation || incompatible !== undefined);
+        return [
+          { checked, clearedRuntime: cleared },
+          stored === state ? Option.none() : Option.some(stored),
+        ];
+      },
+    );
+    if (usage !== undefined) {
+      if (clearedRuntime) {
+        yield* usage.clear;
+      } else if (next.draft.auth.status !== "unauthenticated") {
+        yield* usage.refresh(true);
+      }
     }
     return yield* options.stampIdentity(next.draft);
   });
@@ -450,7 +465,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd?: string,
-    session?: { readonly resumed?: boolean },
+    session?: { readonly resumed?: boolean; readonly reauthenticated?: boolean },
   ) {
     if (!settings.enabled) return;
     if (usage !== undefined && isAntigravityUsageAuthExpired(yield* usage.get)) {
@@ -464,8 +479,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     observeThinkingLevels(started.sessionSetupResult.configOptions, authoritative);
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
-    const updatedAt = DateTime.formatIso(yield* DateTime.now);
+    const now = yield* DateTime.now;
+    const updatedAt = DateTime.formatIso(now);
     const supportedRuntimeModes = antigravityRuntimeModes(started.sessionSetupResult);
+    const nextProfileId = `agy-${DateTime.toEpochMillis(now)}-${++nextAntigravityProfileNonce}`;
     const previousModes = yield* SubscriptionRef.modify(metadata, (state) => {
       if (
         state.authRevision !== before.authRevision &&
@@ -477,6 +494,11 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
       const skills = cwd ? discoveredSkills.get(cwd) : undefined;
+      const keepProfileId =
+        session?.reauthenticated !== true &&
+        draft.auth.status === "authenticated" &&
+        typeof draft.auth.profileId === "string" &&
+        draft.auth.profileId.length > 0;
       const next = {
         authRevision: state.authRevision + 1,
         authExpiredMessage: null,
@@ -489,6 +511,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             status: "authenticated",
             type: options.auth?.type ?? "oauth-personal",
             label: options.auth?.label ?? "Google account",
+            profileId: keepProfileId ? draft.auth.profileId! : nextProfileId,
           },
           checkedAt: updatedAt,
           models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {

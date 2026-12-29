@@ -37,6 +37,7 @@ function makeProvider(input: {
   readonly resetCredits?: NonNullable<ServerProvider["usageLimits"]>["resetCredits"];
   readonly checkedAtOffsetHours?: number;
   readonly email?: string;
+  readonly profileId?: string;
   readonly workspaceId?: string;
   readonly fingerprint?: string;
   readonly quotaMode?: ServerProvider["quotaMode"];
@@ -54,6 +55,7 @@ function makeProvider(input: {
     auth: {
       status: "authenticated",
       ...(input.email === undefined ? {} : { email: input.email }),
+      ...(input.profileId === undefined ? {} : { profileId: input.profileId }),
       ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
       ...(input.endpoint === undefined ? {} : { endpoint: input.endpoint }),
     },
@@ -2272,6 +2274,189 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             assert.equal(pick.value.modelSelection.instanceId, targetId);
           }
         }).pipe(Effect.provide(nineLayer));
+      }),
+  );
+
+  it.effect(
+    "keeps shared 429 cooldown across sibling workspaceId enrichment and isolates Antigravity profileId switches",
+    () =>
+      Effect.gen(function* () {
+        const codexModel = {
+          slug: "gpt-6.2-sol",
+          name: "Sol",
+          isCustom: false,
+          capabilities: null,
+        };
+        const agyOpusModel = {
+          slug: "claude-opus-5-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: null,
+        };
+        const codexA = makeProvider({
+          id: "codex_sibling_a",
+          driver: codexDriver,
+          models: [codexModel],
+          windows: [],
+          email: "shared@example.com",
+          quotaMode: "off",
+        });
+        const codexB = makeProvider({
+          id: "codex_sibling_b",
+          driver: codexDriver,
+          models: [codexModel],
+          windows: [],
+          email: "shared@example.com",
+          workspaceId: "ws-shared-1",
+          quotaMode: "off",
+        });
+        const agyOne = makeProvider({
+          id: "agy_switch_1",
+          driver: agyDriver,
+          models: [agyOpusModel],
+          windows: [],
+          profileId: "agy-profile-a",
+          quotaMode: "off",
+        });
+        const agyTwo = makeProvider({
+          id: "agy_switch_2",
+          driver: agyDriver,
+          models: [agyOpusModel],
+          windows: [],
+          profileId: "agy-profile-b",
+          quotaMode: "off",
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          codexA,
+          codexB,
+          agyOne,
+          agyTwo,
+        ]);
+        const settings = {
+          providerInstances: {
+            [codexA.instanceId]: { driver: codexDriver, enabled: true },
+            [codexB.instanceId]: { driver: codexDriver, enabled: true },
+            [agyOne.instanceId]: { driver: agyDriver, enabled: true },
+            [agyTwo.instanceId]: { driver: agyDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([
+                    codexA.instanceId,
+                    codexB.instanceId,
+                    agyOne.instanceId,
+                    agyTwo.instanceId,
+                  ]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+
+          // Instance A (missing workspaceId) triggers 429; sibling B (enriched with workspaceId) must still hit shared cooldown.
+          yield* router.recordFailure({
+            instanceId: codexA.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_000,
+            }),
+          );
+          const bStatus = yield* router.getCooldownStatus(codexB.instanceId, NOW + 1_000);
+          assert.equal(bStatus.scopedCooldowns.length, 1);
+          const obsBeforeClear = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const bObs = obsBeforeClear.accounts.find((account) => account.slotId === "codex#2");
+          assert.equal(bObs?.state, "cooling_down");
+
+          // Clearing cooldown via sibling B clears the shared alias entry.
+          yield* router.clearCooldown({ instanceId: codexB.instanceId });
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: codexB.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+
+          // Antigravity instance hitting 429 keeps cooldown while on same profileId, isolates sibling,
+          // and clears stale instance cooldown immediately when profileId rotates on account switch.
+          yield* router.recordFailure({
+            instanceId: agyOne.instanceId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW + 3_000,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agyOne.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 4_000,
+            }),
+          );
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agyTwo.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 4_000,
+            }),
+          );
+
+          yield* Ref.set(providersRef, [
+            codexA,
+            codexB,
+            makeProvider({
+              id: "agy_switch_1",
+              driver: agyDriver,
+              models: [agyOpusModel],
+              windows: [],
+              profileId: `agy-${NOW + 5_000}-fresh`,
+              quotaMode: "off",
+            }),
+            agyTwo,
+          ]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agyOne.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 5_000,
+            }),
+          );
+
+          // A late async 429 from the old account (failedAtMs < new profileId mintedAtMs) must not poison the new account.
+          yield* router.recordFailure({
+            instanceId: agyOne.instanceId,
+            model: "claude-opus-5-5",
+            failedAtMs: NOW + 4_500,
+          });
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: agyOne.instanceId,
+              model: "claude-opus-5-5",
+              projectId,
+              nowMs: NOW + 6_000,
+            }),
+          );
+        }).pipe(Effect.provide(layer));
       }),
   );
 });

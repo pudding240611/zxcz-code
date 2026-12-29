@@ -130,74 +130,83 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       ...(saved.value.email?.trim() ? { email: saved.value.email.trim() } : {}),
     };
     let requestProfileKey = yield* runtime.auth.profileKey(saved.value);
-    return yield* runtime.auth.controller.withAccess!(runtime.resolve).pipe(
-      Effect.flatMap((effective) =>
-        Effect.gen(function* () {
-          requestProfileKey = effective.revision;
-          const draft = yield* checkCodexProviderStatus(
-            effective.config,
-            undefined,
-            effective.environment,
-            managedAuth,
-          );
-          const credentials = yield* runtime.auth.access;
-          // Another server can replace the saved profile while the native probe runs.
-          // Never send that account's token with the launch profile's catalog labels.
-          if (
-            (yield* runtime.auth.profileKey(credentials)) !== effective.revision ||
-            (yield* runtime.auth.profileKey(saved.value)) !== effective.revision
-          )
-            return yield* new ProviderSetupError({
-              instanceId,
-              operation: "models",
-              detail: "The ChatGPT connection changed while checking Codex. Retry.",
-            });
-          const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
-            Effect.provideService(HttpClient.HttpClient, http),
-          );
-          return { ...draft, models };
-        }),
-      ),
-      Effect.flatMap((draft) =>
-        Effect.gen(function* () {
-          const authExpired = draft.auth.status === "unauthenticated";
-          if (authExpired) {
-            yield* Ref.set(expiredProfileKeyRef, requestProfileKey);
-          } else {
-            yield* Ref.set(expiredProfileKeyRef, null);
-          }
-          return stamp({
-            ...draft,
-            auth: authExpired
-              ? { ...managedAuth, status: "unauthenticated" as const }
-              : managedAuth,
-            version: draft.version ?? executable.value.version,
-            ...(authExpired ? {} : { usageLimits }),
-            models: draft.models.map((model) => ({
-              ...model,
-              ...(model.capabilities
-                ? {
-                    capabilities: {
-                      ...model.capabilities,
-                      optionDescriptors: (model.capabilities.optionDescriptors ?? []).filter(
-                        (option) => option.id !== "serviceTier",
-                      ),
-                    },
-                  }
-                : {}),
-            })),
-            setup,
-            runtimePaths,
-            ...(draft.slashCommands
+    return yield* runtime.auth.controller.withAccess!(
+      Effect.gen(function* () {
+        const effective = yield* runtime.resolve;
+        requestProfileKey = effective.revision;
+        const draft = yield* checkCodexProviderStatus(
+          effective.config,
+          undefined,
+          effective.environment,
+          managedAuth,
+        );
+        const credentials = yield* runtime.auth.access;
+        // Another server can replace the saved profile while the native probe runs.
+        // Never send that account's token with the launch profile's catalog labels.
+        if (
+          (yield* runtime.auth.profileKey(credentials)) !== effective.revision ||
+          (yield* runtime.auth.profileKey(saved.value)) !== effective.revision
+        )
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "models",
+            detail: "The ChatGPT connection changed while checking Codex. Retry.",
+          });
+        const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
+          Effect.provideService(HttpClient.HttpClient, http),
+        );
+        // Re-verify saved credentials after the HTTP call so a concurrent switch/logout cannot
+        // have its state overwritten by a stale 200 response from the previous profile.
+        const latestSaved = yield* runtime.auth.read;
+        if (
+          Option.isNone(latestSaved) ||
+          !latestSaved.value.scopes.includes("chatgpt.tokens.use.direct") ||
+          (yield* runtime.auth.profileKey(latestSaved.value)) !== requestProfileKey
+        ) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "models",
+            detail: "The ChatGPT connection changed while checking Codex. Retry.",
+          });
+        }
+        const authExpired = draft.auth.status === "unauthenticated";
+        if (authExpired) {
+          yield* Ref.set(expiredProfileKeyRef, requestProfileKey);
+        } else {
+          yield* Ref.set(expiredProfileKeyRef, null);
+        }
+        return { ...draft, models };
+      }),
+    ).pipe(
+      Effect.map((draft) => {
+        const authExpired = draft.auth.status === "unauthenticated";
+        return stamp({
+          ...draft,
+          auth: authExpired ? { ...managedAuth, status: "unauthenticated" as const } : managedAuth,
+          version: draft.version ?? executable.value.version,
+          ...(authExpired ? {} : { usageLimits }),
+          models: draft.models.map((model) => ({
+            ...model,
+            ...(model.capabilities
               ? {
-                  slashCommands: draft.slashCommands.filter(
-                    (command) => command.name !== "feedback",
-                  ),
+                  capabilities: {
+                    ...model.capabilities,
+                    optionDescriptors: (model.capabilities.optionDescriptors ?? []).filter(
+                      (option) => option.id !== "serviceTier",
+                    ),
+                  },
                 }
               : {}),
-          });
-        }),
-      ),
+          })),
+          setup,
+          runtimePaths,
+          ...(draft.slashCommands
+            ? {
+                slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
+              }
+            : {}),
+        });
+      }),
       Effect.catch((error) => {
         const directAuthExpired = isProviderAuthExpiredError(error);
         return runtime.auth.read.pipe(

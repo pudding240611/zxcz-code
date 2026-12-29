@@ -73,7 +73,18 @@ export function ProviderAuthenticationSection({
       (provider.auth.status === "unknown" && auth?.phase === "succeeded"));
   const active =
     auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
-  const errorResetKey = `${auth?.flowId ?? ""}:${auth?.phase ?? ""}:${signedIn ? "1" : "0"}:${reauthRequired ? "1" : "0"}`;
+  const errorResetKey = [
+    environmentId,
+    instanceId,
+    provider.auth.email?.trim() ?? "",
+    provider.auth.profileId?.trim() ?? "",
+    provider.auth.workspaceId?.trim() ?? "",
+    provider.auth.label?.trim() ?? "",
+    auth?.flowId ?? "",
+    auth?.phase ?? "",
+    signedIn ? "1" : "0",
+    reauthRequired ? "1" : "0",
+  ].join("\0");
   const [errorEpoch, setErrorEpoch] = useState({ key: errorResetKey, version: 0 });
   const currentErrorVersion =
     errorEpoch.key === errorResetKey ? errorEpoch.version : errorEpoch.version + 1;
