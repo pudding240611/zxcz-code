@@ -6,9 +6,24 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import type * as Socket from "effect/socket/Socket";
 
-// 300ms timeout + 100ms sweep interval guarantees worst-case leader takeover <= 400ms (<500ms).
-export const LEADER_HEARTBEAT_INTERVAL_MS = 100;
-export const LEADER_TAKEOVER_TIMEOUT_MS = 300;
+// Worker-driven ping/pong is not throttled by background tab timers;
+// tab close also sends immediate `detach` via `pagehide`/`beforeunload` (<50ms).
+export const LEADER_HEARTBEAT_INTERVAL_MS = 150;
+export const LEADER_TAKEOVER_TIMEOUT_MS = 350;
+const ATTACH_ACK_TIMEOUT_MS = 1_500;
+const PART_PREFIX = "\u001e";
+const PART_RECEIVED_FRAME = '{"_tag":"Pong"}';
+
+const NON_SHAREABLE_QUERY_PARAMS = new Set([
+  "ticket",
+  "token",
+  "auth",
+  "code",
+  "grant",
+  "dpop",
+  "session",
+  "signature",
+]);
 
 export type SharedSocketTransportMode = "shared-worker" | "direct";
 
@@ -28,7 +43,7 @@ export interface SharedSocketPortLike {
 
 export interface UpstreamWebSocketLike {
   readonly readyState: number;
-  readonly send: (data: string | ArrayBufferLike | Blob | ArrayBufferView) => void;
+  readonly send: (data: string | Blob | BufferSource) => void;
   readonly close: (code?: number, reason?: string) => void;
   readonly addEventListener: (type: string, listener: (event: unknown) => void) => void;
   readonly removeEventListener: (type: string, listener: (event: unknown) => void) => void;
@@ -37,53 +52,67 @@ export interface UpstreamWebSocketLike {
 export type SharedSocketClientMessage =
   | {
       readonly type: "attach";
+      readonly clientToken: string;
       readonly channelKey: string;
       readonly url: string;
-      readonly portId: string;
     }
   | {
       readonly type: "detach";
-      readonly channelKey: string;
-      readonly portId: string;
+      readonly connectionId: string;
     }
   | {
       readonly type: "send";
-      readonly channelKey: string;
-      readonly portId: string;
-      readonly data: string | ArrayBufferLike | Blob | ArrayBufferView;
+      readonly connectionId: string;
+      readonly data: string | Blob | BufferSource;
     }
   | {
-      readonly type: "heartbeat";
-      readonly channelKey: string;
-      readonly portId: string;
+      readonly type: "pong";
+      readonly connectionId: string;
     };
 
 export type SharedSocketHubMessage =
   | {
-      readonly type: "open";
+      readonly type: "attached";
+      readonly clientToken: string;
+      readonly connectionId: string;
       readonly channelKey: string;
-      readonly leaderPortId: string;
+      readonly leaderConnectionId: string;
+      readonly opened: boolean;
+    }
+  | {
+      readonly type: "open";
+      readonly connectionId: string;
+      readonly channelKey: string;
+      readonly leaderConnectionId: string;
     }
   | {
       readonly type: "message";
+      readonly connectionId: string;
       readonly channelKey: string;
       readonly data: unknown;
     }
   | {
       readonly type: "close";
+      readonly connectionId: string;
       readonly channelKey: string;
       readonly code: number;
       readonly reason: string;
     }
   | {
       readonly type: "error";
+      readonly connectionId: string;
       readonly channelKey: string;
       readonly code: string;
     }
   | {
       readonly type: "leader-changed";
+      readonly connectionId: string;
       readonly channelKey: string;
-      readonly leaderPortId: string;
+      readonly leaderConnectionId: string;
+    }
+  | {
+      readonly type: "ping";
+      readonly connectionId: string;
     };
 
 export function isSharedWorkerSupported(
@@ -96,24 +125,70 @@ export function isSharedWorkerSupported(
   }
 }
 
-interface AttachedPort {
-  readonly portId: string;
+/**
+ * Only share upstream WebSockets when the connection has no custom subprotocol
+ * handshakes or one-time auth ticket query parameters.
+ */
+export function isShareableSocketUrl(
+  url: string,
+  options?: Parameters<Socket.WebSocketConstructor["Service"]>[1],
+): boolean {
+  if (options !== undefined) {
+    if (typeof options === "string") {
+      if (options.length > 0) return false;
+    } else if (Array.isArray(options)) {
+      if (options.length > 0) return false;
+    } else if (typeof options === "object" && options !== null) {
+      const opts = options as { readonly protocols?: unknown; readonly headers?: unknown };
+      if (opts.protocols !== undefined || opts.headers !== undefined) return false;
+    }
+  }
+  try {
+    const parsed = new URL(url);
+    for (const key of parsed.searchParams.keys()) {
+      if (NON_SHAREABLE_QUERY_PARAMS.has(key.toLowerCase())) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canonicalChannelKey(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const params = [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const query = params.map(([k, v]) => `${k}=${v}`).join("&");
+    return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}`;
+  } catch {
+    return url;
+  }
+}
+
+interface AttachedConnection {
+  readonly connectionId: string;
+  readonly channelKey: string;
   readonly port: SharedSocketPortLike;
-  lastHeartbeatMs: number;
+  lastPongMs: number;
 }
 
 interface RequestRoute {
-  readonly portId: string;
-  readonly localId: string;
+  readonly connectionId: string;
+  readonly localId: string | number;
 }
 
 interface UpstreamChannel {
   readonly channelKey: string;
   readonly url: string;
   readonly socket: UpstreamWebSocketLike;
-  readonly ports: Map<string, AttachedPort>;
-  readonly requestRoutes: Map<string, RequestRoute>;
-  leaderPortId: string | null;
+  readonly connections: Map<string, AttachedConnection>;
+  readonly requestRoutes: Map<number, RequestRoute>;
+  readonly localToUpstream: Map<string, number>;
+  nextUpstreamRequestId: number;
+  pendingFramePart: string;
+  leaderConnectionId: string | null;
   opened: boolean;
   closed: boolean;
 }
@@ -138,11 +213,17 @@ function tryParseJsonObject(data: unknown): Record<string, unknown> | null {
   }
 }
 
+function isRpcId(value: unknown): value is string | number {
+  return typeof value === "string" || typeof value === "number";
+}
+
+function localRequestKey(connectionId: string, localId: string | number): string {
+  return `${connectionId}\u0000${typeof localId}\u0000${String(localId)}`;
+}
+
 /**
- * SharedWorker-side WebSocket multiplexer hub.
- * Maintains at most 1 upstream WebSocket per channelKey across all connected tabs,
- * isolates per-tab RPC request IDs so concurrent tabs never cross-wire responses,
- * and promotes a standby tab within <500ms if the leader tab disconnects or crashes.
+ * SharedWorker-side WebSocket multiplexer: binds worker-owned connectionIds to real ports,
+ * reassembles socketFrameParts, rewrites numeric/string RPC IDs, and fails over in <500ms.
  */
 export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocketHub")(
   function* (options: {
@@ -151,6 +232,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
   }): Effect.fn.Return<SharedSocketHub, never, Scope.Scope> {
     const takeoverTimeoutMs = options.takeoverTimeoutMs ?? LEADER_TAKEOVER_TIMEOUT_MS;
     const channels = new Map<string, UpstreamChannel>();
+    const connectionIndex = new Map<string, AttachedConnection>();
     const portListeners = new Map<
       string,
       {
@@ -158,6 +240,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         readonly onMessage: (event: { readonly data: unknown }) => void;
       }
     >();
+    let nextConnectionSeq = 0;
 
     const postSafe = (port: SharedSocketPortLike, message: SharedSocketHubMessage): boolean => {
       try {
@@ -169,26 +252,31 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
     };
 
     const electLeader = (channel: UpstreamChannel): void => {
-      if (channel.leaderPortId !== null && channel.ports.has(channel.leaderPortId)) {
+      if (
+        channel.leaderConnectionId !== null &&
+        channel.connections.has(channel.leaderConnectionId)
+      ) {
         return;
       }
-      const next = channel.ports.keys().next().value ?? null;
-      channel.leaderPortId = next;
+      const next = channel.connections.keys().next().value ?? null;
+      channel.leaderConnectionId = next;
       if (next !== null) {
-        for (const attached of channel.ports.values()) {
-          postSafe(attached.port, {
+        for (const conn of channel.connections.values()) {
+          postSafe(conn.port, {
             type: "leader-changed",
+            connectionId: conn.connectionId,
             channelKey: channel.channelKey,
-            leaderPortId: next,
+            leaderConnectionId: next,
           });
         }
       }
     };
 
-    const interruptPortRequests = (channel: UpstreamChannel, portId: string): void => {
+    const interruptConnectionRequests = (channel: UpstreamChannel, connectionId: string): void => {
       for (const [upstreamId, route] of Array.from(channel.requestRoutes.entries())) {
-        if (route.portId !== portId) continue;
+        if (route.connectionId !== connectionId) continue;
         channel.requestRoutes.delete(upstreamId);
+        channel.localToUpstream.delete(localRequestKey(connectionId, route.localId));
         if (!channel.closed && channel.opened) {
           try {
             channel.socket.send(JSON.stringify({ _tag: "Interrupt", requestId: upstreamId }));
@@ -199,24 +287,26 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       }
     };
 
-    const removePortFromChannel = (
+    const removeConnection = (
       channel: UpstreamChannel,
-      portId: string,
+      connectionId: string,
       notifyReason?: string,
     ): void => {
-      const removed = channel.ports.get(portId);
+      const removed = channel.connections.get(connectionId);
       if (removed === undefined) return;
-      channel.ports.delete(portId);
-      interruptPortRequests(channel, portId);
+      channel.connections.delete(connectionId);
+      connectionIndex.delete(connectionId);
+      interruptConnectionRequests(channel, connectionId);
       if (notifyReason !== undefined) {
         postSafe(removed.port, {
           type: "close",
+          connectionId,
           channelKey: channel.channelKey,
           code: 4000,
           reason: notifyReason,
         });
       }
-      if (channel.ports.size === 0) {
+      if (channel.connections.size === 0) {
         if (channels.get(channel.channelKey) === channel) {
           channels.delete(channel.channelKey);
         }
@@ -233,15 +323,82 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       electLeader(channel);
     };
 
-    const unregisterPortIfUnused = (portId: string): void => {
-      for (const channel of channels.values()) {
-        if (channel.ports.has(portId)) return;
+    const broadcastToChannel = (
+      channel: UpstreamChannel,
+      makeMessage: (conn: AttachedConnection) => SharedSocketHubMessage,
+    ): void => {
+      for (const conn of Array.from(channel.connections.values())) {
+        if (!postSafe(conn.port, makeMessage(conn))) {
+          removeConnection(channel, conn.connectionId);
+        }
       }
-      const registered = portListeners.get(portId);
-      if (registered !== undefined) {
-        registered.port.removeEventListener("message", registered.onMessage);
-        portListeners.delete(portId);
+    };
+
+    const routeInboundFrame = (channel: UpstreamChannel, rawData: unknown): void => {
+      let data = rawData;
+      if (typeof data === "string") {
+        if (data.startsWith(PART_PREFIX)) {
+          channel.pendingFramePart += data.slice(PART_PREFIX.length);
+          // Preserve liveness heartbeat while a large frame is arriving across parts.
+          broadcastToChannel(channel, (conn) => ({
+            type: "message",
+            connectionId: conn.connectionId,
+            channelKey: channel.channelKey,
+            data: PART_RECEIVED_FRAME,
+          }));
+          return;
+        }
+        if (channel.pendingFramePart !== "") {
+          data = channel.pendingFramePart + data;
+          channel.pendingFramePart = "";
+        }
       }
+
+      const parsed = tryParseJsonObject(data);
+      if (parsed !== null && Object.hasOwn(parsed, "requestId") && isRpcId(parsed.requestId)) {
+        const upstreamId =
+          typeof parsed.requestId === "number" ? parsed.requestId : Number(parsed.requestId);
+        const route = Number.isInteger(upstreamId)
+          ? channel.requestRoutes.get(upstreamId)
+          : undefined;
+        if (route === undefined) {
+          // Strictly drop unmapped directed frames (e.g. late Chunk/Exit after Interrupt).
+          return;
+        }
+        if (parsed._tag === "Exit") {
+          channel.requestRoutes.delete(upstreamId);
+          channel.localToUpstream.delete(localRequestKey(route.connectionId, route.localId));
+        }
+        const target = channel.connections.get(route.connectionId);
+        if (target !== undefined) {
+          const rewritten = JSON.stringify({ ...parsed, requestId: route.localId });
+          if (
+            !postSafe(target.port, {
+              type: "message",
+              connectionId: target.connectionId,
+              channelKey: channel.channelKey,
+              data: rewritten,
+            })
+          ) {
+            removeConnection(channel, target.connectionId);
+          }
+        }
+        return;
+      }
+
+      // Connection-level Defect clears routing table before broadcasting.
+      if (parsed !== null && parsed._tag === "Defect") {
+        channel.requestRoutes.clear();
+        channel.localToUpstream.clear();
+      }
+
+      // Only connection-level frames without a requestId (e.g. Pong, server.draining) broadcast.
+      broadcastToChannel(channel, (conn) => ({
+        type: "message",
+        connectionId: conn.connectionId,
+        channelKey: channel.channelKey,
+        data,
+      }));
     };
 
     const ensureChannel = (channelKey: string, url: string): UpstreamChannel => {
@@ -254,9 +411,12 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         channelKey,
         url,
         socket,
-        ports: new Map(),
+        connections: new Map(),
         requestRoutes: new Map(),
-        leaderPortId: null,
+        localToUpstream: new Map(),
+        nextUpstreamRequestId: 0,
+        pendingFramePart: "",
+        leaderConnectionId: null,
         opened: socket.readyState === 1,
         closed: false,
       };
@@ -266,69 +426,48 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         if (channel.closed) return;
         channel.opened = true;
         electLeader(channel);
-        const leaderPortId = channel.leaderPortId ?? "";
-        for (const attached of Array.from(channel.ports.values())) {
-          if (!postSafe(attached.port, { type: "open", channelKey, leaderPortId })) {
-            removePortFromChannel(channel, attached.portId);
-          }
-        }
+        const leaderConnectionId = channel.leaderConnectionId ?? "";
+        broadcastToChannel(channel, (conn) => ({
+          type: "open",
+          connectionId: conn.connectionId,
+          channelKey,
+          leaderConnectionId,
+        }));
       });
       socket.addEventListener("message", (event) => {
         if (channel.closed) return;
-        const data = (event as { readonly data?: unknown }).data;
-        const parsed = tryParseJsonObject(data);
-        const upstreamRequestId =
-          parsed !== null && typeof parsed.requestId === "string" ? parsed.requestId : null;
-        if (upstreamRequestId !== null) {
-          const route = channel.requestRoutes.get(upstreamRequestId);
-          if (route !== undefined) {
-            if (parsed!._tag === "Exit") {
-              channel.requestRoutes.delete(upstreamRequestId);
-            }
-            const target = channel.ports.get(route.portId);
-            if (target !== undefined) {
-              const rewritten = JSON.stringify({ ...parsed, requestId: route.localId });
-              if (!postSafe(target.port, { type: "message", channelKey, data: rewritten })) {
-                removePortFromChannel(channel, target.portId);
-              }
-            }
-            return;
-          }
-        }
-        for (const attached of Array.from(channel.ports.values())) {
-          if (!postSafe(attached.port, { type: "message", channelKey, data })) {
-            removePortFromChannel(channel, attached.portId);
-          }
-        }
+        routeInboundFrame(channel, (event as { readonly data?: unknown }).data);
       });
       socket.addEventListener("error", () => {
         if (channel.closed) return;
-        for (const attached of Array.from(channel.ports.values())) {
-          if (
-            !postSafe(attached.port, {
-              type: "error",
-              channelKey,
-              code: "upstream_error",
-            })
-          ) {
-            removePortFromChannel(channel, attached.portId);
-          }
-        }
+        broadcastToChannel(channel, (conn) => ({
+          type: "error",
+          connectionId: conn.connectionId,
+          channelKey,
+          code: "upstream_error",
+        }));
       });
       socket.addEventListener("close", (event) => {
         channel.closed = true;
-        // Guard identity so a late close from a replaced socket never deletes the newer channel.
         if (channels.get(channelKey) === channel) {
           channels.delete(channelKey);
         }
         const closeEvent = event as { readonly code?: number; readonly reason?: string };
         const code = typeof closeEvent.code === "number" ? closeEvent.code : 1006;
         const reason = typeof closeEvent.reason === "string" ? closeEvent.reason : "";
-        for (const attached of Array.from(channel.ports.values())) {
-          postSafe(attached.port, { type: "close", channelKey, code, reason });
+        for (const conn of Array.from(channel.connections.values())) {
+          connectionIndex.delete(conn.connectionId);
+          postSafe(conn.port, {
+            type: "close",
+            connectionId: conn.connectionId,
+            channelKey,
+            code,
+            reason,
+          });
         }
-        channel.ports.clear();
+        channel.connections.clear();
         channel.requestRoutes.clear();
+        channel.localToUpstream.clear();
       });
 
       return channel;
@@ -336,22 +475,23 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
 
     const rewriteOutboundFrame = (
       channel: UpstreamChannel,
-      portId: string,
-      data: string | ArrayBufferLike | Blob | ArrayBufferView,
-    ): string | ArrayBufferLike | Blob | ArrayBufferView => {
+      connectionId: string,
+      data: string | Blob | BufferSource,
+    ): string | Blob | BufferSource => {
       const parsed = tryParseJsonObject(data);
       if (parsed === null) return data;
-      if (parsed._tag === "Request" && typeof parsed.id === "string") {
-        const upstreamId = `${portId}:${parsed.id}`;
-        channel.requestRoutes.set(upstreamId, { portId, localId: parsed.id });
+      if (parsed._tag === "Request" && isRpcId(parsed.id)) {
+        const upstreamId = ++channel.nextUpstreamRequestId;
+        channel.requestRoutes.set(upstreamId, { connectionId, localId: parsed.id });
+        channel.localToUpstream.set(localRequestKey(connectionId, parsed.id), upstreamId);
         return JSON.stringify({ ...parsed, id: upstreamId });
       }
-      if (
-        (parsed._tag === "Interrupt" || parsed._tag === "Ack") &&
-        typeof parsed.requestId === "string"
-      ) {
-        const upstreamId = `${portId}:${parsed.requestId}`;
+      if ((parsed._tag === "Interrupt" || parsed._tag === "Ack") && isRpcId(parsed.requestId)) {
+        const key = localRequestKey(connectionId, parsed.requestId);
+        const upstreamId = channel.localToUpstream.get(key);
+        if (upstreamId === undefined) return data;
         if (parsed._tag === "Interrupt") {
+          channel.localToUpstream.delete(key);
           channel.requestRoutes.delete(upstreamId);
         }
         return JSON.stringify({ ...parsed, requestId: upstreamId });
@@ -362,51 +502,65 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
     const handleClientMessage = (port: SharedSocketPortLike, raw: unknown, nowMs: number): void => {
       if (raw === null || typeof raw !== "object") return;
       const msg = raw as Partial<SharedSocketClientMessage>;
-      if (typeof msg.channelKey !== "string" || typeof msg.portId !== "string") return;
 
       switch (msg.type) {
         case "attach": {
-          if (typeof msg.url !== "string") return;
-          const channel = ensureChannel(msg.channelKey, msg.url);
-          channel.ports.set(msg.portId, {
-            portId: msg.portId,
-            port,
-            lastHeartbeatMs: nowMs,
-          });
-          electLeader(channel);
-          if (channel.opened) {
-            postSafe(port, {
-              type: "open",
-              channelKey: msg.channelKey,
-              leaderPortId: channel.leaderPortId ?? msg.portId,
-            });
+          if (
+            typeof msg.clientToken !== "string" ||
+            typeof msg.channelKey !== "string" ||
+            typeof msg.url !== "string"
+          ) {
+            return;
           }
+          const connectionId = `conn-${++nextConnectionSeq}`;
+          const channel = ensureChannel(msg.channelKey, msg.url);
+          const conn: AttachedConnection = {
+            connectionId,
+            channelKey: msg.channelKey,
+            port,
+            lastPongMs: nowMs,
+          };
+          channel.connections.set(connectionId, conn);
+          connectionIndex.set(connectionId, conn);
+          electLeader(channel);
+          postSafe(port, {
+            type: "attached",
+            clientToken: msg.clientToken,
+            connectionId,
+            channelKey: msg.channelKey,
+            leaderConnectionId: channel.leaderConnectionId ?? connectionId,
+            opened: channel.opened,
+          });
           break;
         }
         case "detach": {
-          const channel = channels.get(msg.channelKey);
+          if (typeof msg.connectionId !== "string") return;
+          const conn = connectionIndex.get(msg.connectionId);
+          // Verify ownership against the real MessagePort that delivered this message.
+          if (conn === undefined || conn.port !== port) return;
+          const channel = channels.get(conn.channelKey);
           if (channel !== undefined) {
-            removePortFromChannel(channel, msg.portId);
-            unregisterPortIfUnused(msg.portId);
+            removeConnection(channel, conn.connectionId);
           }
           break;
         }
-        case "heartbeat": {
-          const channel = channels.get(msg.channelKey);
-          const attached = channel?.ports.get(msg.portId);
-          if (attached !== undefined) {
-            attached.lastHeartbeatMs = nowMs;
+        case "pong": {
+          if (typeof msg.connectionId !== "string") return;
+          const conn = connectionIndex.get(msg.connectionId);
+          if (conn !== undefined && conn.port === port) {
+            conn.lastPongMs = nowMs;
           }
           break;
         }
         case "send": {
-          const channel = channels.get(msg.channelKey);
-          if (channel === undefined || channel.closed || msg.data === undefined) return;
-          const attached = channel.ports.get(msg.portId);
-          if (attached === undefined) return;
-          attached.lastHeartbeatMs = nowMs;
+          if (typeof msg.connectionId !== "string" || msg.data === undefined) return;
+          const conn = connectionIndex.get(msg.connectionId);
+          if (conn === undefined || conn.port !== port) return;
+          const channel = channels.get(conn.channelKey);
+          if (channel === undefined || channel.closed) return;
+          conn.lastPongMs = nowMs;
           try {
-            channel.socket.send(rewriteOutboundFrame(channel, msg.portId, msg.data));
+            channel.socket.send(rewriteOutboundFrame(channel, conn.connectionId, msg.data));
           } catch {
             // Upstream close/error listeners handle transport failure.
           }
@@ -415,15 +569,20 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       }
     };
 
+    // Worker-driven ping + sweep avoids background-tab timer throttling while guaranteeing <500ms failover.
     const sweepStalePorts = Effect.gen(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
       let evicted = 0;
       for (const channel of Array.from(channels.values())) {
-        for (const attached of Array.from(channel.ports.values())) {
-          if (nowMs - attached.lastHeartbeatMs > takeoverTimeoutMs) {
-            removePortFromChannel(channel, attached.portId, "heartbeat_timeout");
-            unregisterPortIfUnused(attached.portId);
+        for (const conn of Array.from(channel.connections.values())) {
+          if (nowMs - conn.lastPongMs > takeoverTimeoutMs) {
+            removeConnection(channel, conn.connectionId, "heartbeat_timeout");
             evicted += 1;
+          } else {
+            if (!postSafe(conn.port, { type: "ping", connectionId: conn.connectionId })) {
+              removeConnection(channel, conn.connectionId);
+              evicted += 1;
+            }
           }
         }
       }
@@ -445,16 +604,18 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
     const detachPort = (portId: string) =>
       Effect.sync(() => {
         const registered = portListeners.get(portId);
-        if (registered !== undefined) {
-          registered.port.removeEventListener("message", registered.onMessage);
-          portListeners.delete(portId);
-        }
+        if (registered === undefined) return;
+        registered.port.removeEventListener("message", registered.onMessage);
+        portListeners.delete(portId);
         for (const channel of Array.from(channels.values())) {
-          removePortFromChannel(channel, portId);
+          for (const conn of Array.from(channel.connections.values())) {
+            if (conn.port === registered.port) {
+              removeConnection(channel, conn.connectionId);
+            }
+          }
         }
       });
 
-    // Periodic sweep guarantees <=400ms (<500ms) leader failover if a tab crashes without detach.
     yield* sweepStalePorts.pipe(
       Effect.delay(Duration.millis(LEADER_HEARTBEAT_INTERVAL_MS)),
       Effect.forever,
@@ -469,8 +630,9 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         }
         for (const channel of Array.from(channels.values())) {
           channel.closed = true;
-          channel.ports.clear();
+          channel.connections.clear();
           channel.requestRoutes.clear();
+          channel.localToUpstream.clear();
           try {
             channel.socket.close(1000, "hub shutdown");
           } catch {
@@ -478,6 +640,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
           }
         }
         channels.clear();
+        connectionIndex.clear();
       }),
     );
 
@@ -487,7 +650,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       sweepStalePorts,
       activeUpstreamCount: Effect.sync(() => channels.size),
       leaderForChannel: (channelKey: string) =>
-        Effect.sync(() => channels.get(channelKey)?.leaderPortId ?? null),
+        Effect.sync(() => channels.get(channelKey)?.leaderConnectionId ?? null),
     };
   },
 );
@@ -496,13 +659,14 @@ export interface SharedWorkerSocketClientOptions {
   readonly fallbackConstructor: Socket.WebSocketConstructor["Service"];
   readonly connectPort?: () => SharedSocketPortLike | null;
   readonly channelKeyForUrl?: (url: string) => string;
-  readonly heartbeatIntervalMs?: number;
+  readonly attachAckTimeoutMs?: number;
 }
 
 /**
- * Tab-side WebSocketConstructor adapter that multiplexes through a SharedWorker
- * MessagePort when available, and transparently falls back to direct WebSockets
- * on iOS Safari, React Native, or test environments without SharedWorker.
+ * Tab-side WebSocketConstructor adapter that multiplexes shareable connections
+ * through a SharedWorker MessagePort, transparently falling back to direct
+ * WebSockets when SharedWorker is unavailable, when a connection carries
+ * one-time auth tickets/protocols, or when the worker fails to acknowledge attach.
  */
 export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocketClientOptions): {
   readonly mode: SharedSocketTransportMode;
@@ -525,15 +689,23 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     };
   }
 
-  let nextPortSeq = 0;
-  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? LEADER_HEARTBEAT_INTERVAL_MS;
+  let nextClientTokenSeq = 0;
+  const attachAckTimeoutMs = options.attachAckTimeoutMs ?? ATTACH_ACK_TIMEOUT_MS;
 
   const webSocketConstructor: Socket.WebSocketConstructor["Service"] = (url, protocols) => {
-    const channelKey = options.channelKeyForUrl ? options.channelKeyForUrl(url) : url;
-    const portId = `tab-${++nextPortSeq}`;
+    if (!isShareableSocketUrl(url, protocols)) {
+      return options.fallbackConstructor(url, protocols);
+    }
+
+    const channelKey = options.channelKeyForUrl
+      ? options.channelKeyForUrl(url)
+      : canonicalChannelKey(url);
+    const clientToken = `tok-${++nextClientTokenSeq}`;
     const listeners = new Map<string, Set<(event: unknown) => void>>();
+    let connectionId: string | null = null;
     let readyState = 0; // CONNECTING
     let closed = false;
+    let fallbackSocket: ReturnType<Socket.WebSocketConstructor["Service"]> | null = null;
 
     const emit = (type: string, event: unknown) => {
       const set = listeners.get(type);
@@ -543,37 +715,84 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
       }
     };
 
-    const sendHeartbeat = () => {
-      if (closed) return;
+    const onPageHide = () => {
+      if (closed || connectionId === null) return;
       try {
         port.postMessage({
-          type: "heartbeat",
-          channelKey,
-          portId,
+          type: "detach",
+          connectionId,
         } satisfies SharedSocketClientMessage);
       } catch {
-        // Port closed; cleanup happens on close.
+        // Ignore teardown errors on page unload.
       }
     };
 
-    const heartbeatFiber = Effect.sync(sendHeartbeat).pipe(
-      Effect.delay(Duration.millis(heartbeatIntervalMs)),
-      Effect.forever,
+    const cleanup = () => {
+      ackTimeoutFiber.interruptUnsafe();
+      port.removeEventListener("message", onPortMessage);
+      if (typeof globalThis.removeEventListener === "function") {
+        globalThis.removeEventListener("pagehide", onPageHide);
+        globalThis.removeEventListener("beforeunload", onPageHide);
+      }
+    };
+
+    const switchToDirectFallback = () => {
+      if (closed || connectionId !== null || fallbackSocket !== null) return;
+      cleanup();
+      const direct = options.fallbackConstructor(url, protocols);
+      fallbackSocket = direct;
+      direct.addEventListener("open", (event) => {
+        readyState = 1;
+        emit("open", event);
+      });
+      direct.addEventListener("message", (event) => emit("message", event));
+      direct.addEventListener("error", (event) => emit("error", event));
+      direct.addEventListener("close", (event) => {
+        closed = true;
+        readyState = 3;
+        emit("close", event);
+      });
+    };
+
+    const ackTimeoutFiber = Effect.sync(switchToDirectFallback).pipe(
+      Effect.delay(Duration.millis(attachAckTimeoutMs)),
       Effect.runFork,
     );
 
-    const cleanup = () => {
-      heartbeatFiber.interruptUnsafe();
-      port.removeEventListener("message", onPortMessage);
-    };
-
     const onPortMessage = (event: { readonly data: unknown }) => {
       const msg = event.data as Partial<SharedSocketHubMessage> | null;
-      if (!msg || msg.channelKey !== channelKey) return;
+      if (!msg) return;
+      if (
+        msg.type === "attached" &&
+        msg.clientToken === clientToken &&
+        typeof msg.connectionId === "string"
+      ) {
+        connectionId = msg.connectionId;
+        ackTimeoutFiber.interruptUnsafe();
+        if (msg.opened === true && readyState === 0) {
+          readyState = 1;
+          emit("open", { type: "open" });
+        }
+        return;
+      }
+      if (connectionId === null || msg.connectionId !== connectionId) return;
       switch (msg.type) {
+        case "ping": {
+          if (!closed) {
+            try {
+              port.postMessage({
+                type: "pong",
+                connectionId,
+              } satisfies SharedSocketClientMessage);
+            } catch {
+              // Ignore pong failure on closing port.
+            }
+          }
+          break;
+        }
         case "open": {
           if (readyState === 0) {
-            readyState = 1; // OPEN
+            readyState = 1;
             emit("open", { type: "open" });
           }
           break;
@@ -591,7 +810,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
         case "close": {
           if (!closed) {
             closed = true;
-            readyState = 3; // CLOSED
+            readyState = 3;
             cleanup();
             emit("close", {
               type: "close",
@@ -609,12 +828,16 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
     port.addEventListener("message", onPortMessage);
     port.start?.();
+    if (typeof globalThis.addEventListener === "function") {
+      globalThis.addEventListener("pagehide", onPageHide);
+      globalThis.addEventListener("beforeunload", onPageHide);
+    }
     try {
       port.postMessage({
         type: "attach",
+        clientToken,
         channelKey,
         url,
-        portId,
       } satisfies SharedSocketClientMessage);
     } catch {
       closed = true;
@@ -624,7 +847,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
     const proxy = {
       get readyState() {
-        return readyState;
+        return fallbackSocket ? fallbackSocket.readyState : readyState;
       },
       binaryType: "arraybuffer",
       bufferedAmount: 0,
@@ -652,28 +875,36 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
         if (!set || typeof listener !== "function") return;
         set.delete(listener as (event: unknown) => void);
       },
-      send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
-        if (readyState !== 1) return;
+      send(data: string | Blob | BufferSource) {
+        if (fallbackSocket) {
+          fallbackSocket.send(data as Parameters<typeof fallbackSocket.send>[0]);
+          return;
+        }
+        if (readyState !== 1 || connectionId === null) return;
         port.postMessage({
           type: "send",
-          channelKey,
-          portId,
+          connectionId,
           data,
         } satisfies SharedSocketClientMessage);
       },
       close(code = 1000, reason = "") {
+        if (fallbackSocket) {
+          fallbackSocket.close(code, reason);
+          return;
+        }
         if (closed) return;
         closed = true;
         readyState = 3;
         cleanup();
-        try {
-          port.postMessage({
-            type: "detach",
-            channelKey,
-            portId,
-          } satisfies SharedSocketClientMessage);
-        } catch {
-          // Ignore port teardown errors.
+        if (connectionId !== null) {
+          try {
+            port.postMessage({
+              type: "detach",
+              connectionId,
+            } satisfies SharedSocketClientMessage);
+          } catch {
+            // Ignore port teardown errors.
+          }
         }
         emit("close", { type: "close", code, reason, wasClean: code === 1000 });
       },

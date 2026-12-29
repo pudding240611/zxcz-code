@@ -26,11 +26,15 @@ export interface HydrationCacheRecord<T = unknown> {
 
 export interface HydrationCacheBackend {
   readonly get: (key: string) => Effect.Effect<unknown>;
-  /** Atomically read-compare-write in a single transaction; resolves true only after commit. */
+  /**
+   * Atomically read-compare-write and enforce maxEntries eviction in a single
+   * transaction; resolves true only after the transaction commits.
+   */
   readonly putIf: (
     key: string,
     value: unknown,
     shouldWrite: (existing: unknown) => boolean,
+    maxEntries?: number,
   ) => Effect.Effect<boolean>;
   /** Atomically delete only if the current stored value still matches the predicate. */
   readonly deleteIf: (
@@ -38,7 +42,6 @@ export interface HydrationCacheBackend {
     shouldDelete: (existing: unknown) => boolean,
   ) => Effect.Effect<boolean>;
   readonly delete: (key: string) => Effect.Effect<void>;
-  readonly keys: Effect.Effect<ReadonlyArray<string>>;
   readonly clear: Effect.Effect<void>;
 }
 
@@ -56,15 +59,32 @@ export function isIndexedDbAvailable(
   }
 }
 
+function readSavedAtMs(raw: unknown): number {
+  return raw !== null &&
+    typeof raw === "object" &&
+    typeof (raw as { readonly savedAtMs?: unknown }).savedAtMs === "number"
+    ? (raw as { readonly savedAtMs: number }).savedAtMs
+    : 0;
+}
+
 /** In-memory backend for environments without IndexedDB (React Native, Node, tests). */
 export function makeMemoryHydrationBackend(): HydrationCacheBackend {
   const store = new Map<string, unknown>();
   return {
     get: (key) => Effect.sync(() => store.get(key)),
-    putIf: (key, value, shouldWrite) =>
+    putIf: (key, value, shouldWrite, maxEntries) =>
       Effect.sync(() => {
         if (!shouldWrite(store.get(key))) return false;
         store.set(key, value);
+        if (maxEntries !== undefined && store.size > maxEntries) {
+          const entries = [...store.entries()]
+            .map(([entryKey, raw]) => ({ key: entryKey, savedAtMs: readSavedAtMs(raw) }))
+            .sort((left, right) => left.savedAtMs - right.savedAtMs);
+          const excess = entries.length - maxEntries;
+          for (let index = 0; index < excess; index += 1) {
+            store.delete(entries[index]!.key);
+          }
+        }
         return true;
       }),
     deleteIf: (key, shouldDelete) =>
@@ -77,7 +97,6 @@ export function makeMemoryHydrationBackend(): HydrationCacheBackend {
       Effect.sync(() => {
         store.delete(key);
       }),
-    keys: Effect.sync(() => Array.from(store.keys())),
     clear: Effect.sync(() => {
       store.clear();
     }),
@@ -85,9 +104,8 @@ export function makeMemoryHydrationBackend(): HydrationCacheBackend {
 }
 
 /**
- * Lightweight IndexedDB backend with atomic readwrite compare-and-put,
- * versionchange handling, and fail-safe error swallowing so private-mode
- * restrictions, quota errors, or corrupted databases never block cold start.
+ * Lightweight IndexedDB backend with single-transaction atomic compare-and-put
+ * + overflow eviction, versionchange handling, and retryable fail-safe open.
  */
 export function makeIndexedDbHydrationBackend(options?: {
   readonly dbName?: string;
@@ -115,7 +133,7 @@ export function makeIndexedDbHydrationBackend(options?: {
   const openDb = (): Promise<IDBDatabase | null> => {
     if (dbPromise !== null) return dbPromise;
     let settled = false;
-    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    const pending = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const request = factory.open(dbName, version);
         request.onupgradeneeded = () => {
@@ -134,29 +152,36 @@ export function makeIndexedDbHydrationBackend(options?: {
           settled = true;
           db.onversionchange = () => {
             db.close();
-            dbPromise = null;
+            if (dbPromise === pending) dbPromise = null;
           };
           resolve(db);
         };
         request.onerror = () => {
           if (settled) return;
           settled = true;
-          dbPromise = null;
+          if (dbPromise === pending) dbPromise = null;
           resolve(null);
         };
         request.onblocked = () => {
           if (settled) return;
           settled = true;
-          dbPromise = null;
+          if (dbPromise === pending) dbPromise = null;
           resolve(null);
         };
       } catch {
         if (!settled) {
           settled = true;
-          dbPromise = null;
+          if (dbPromise === pending) dbPromise = null;
           resolve(null);
         }
       }
+    });
+    // Never cache a failed open permanently so transient failures can recover.
+    dbPromise = pending.then((db) => {
+      if (db === null && dbPromise === pending) {
+        dbPromise = null;
+      }
+      return db;
     });
     return dbPromise;
   };
@@ -206,7 +231,7 @@ export function makeIndexedDbHydrationBackend(options?: {
 
   return {
     get: (key) => runReadTx<unknown>((store) => store.get(key), undefined),
-    putIf: (key, value, shouldWrite) =>
+    putIf: (key, value, shouldWrite, maxEntries) =>
       runWriteTx((store, markResult) => {
         const getReq = store.get(key);
         getReq.onsuccess = () => {
@@ -216,6 +241,25 @@ export function makeIndexedDbHydrationBackend(options?: {
           }
           store.put(value, key);
           markResult(true);
+          if (maxEntries === undefined) return;
+          // Evict oldest records inside the same readwrite transaction so concurrent
+          // writes from other tabs can never be deleted by a stale enumeration.
+          const collected: Array<{ readonly key: IDBValidKey; readonly savedAtMs: number }> = [];
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor !== null) {
+              collected.push({ key: cursor.key, savedAtMs: readSavedAtMs(cursor.value) });
+              cursor.continue();
+              return;
+            }
+            if (collected.length <= maxEntries) return;
+            collected.sort((left, right) => left.savedAtMs - right.savedAtMs);
+            const excess = collected.length - maxEntries;
+            for (let index = 0; index < excess; index += 1) {
+              store.delete(collected[index]!.key);
+            }
+          };
         };
       }),
     deleteIf: (key, shouldDelete) =>
@@ -235,18 +279,6 @@ export function makeIndexedDbHydrationBackend(options?: {
         store.delete(key);
         markResult(true);
       }).pipe(Effect.asVoid),
-    keys: runReadTx<IDBValidKey[], ReadonlyArray<IDBValidKey>>(
-      (store) => store.getAllKeys(),
-      [],
-    ).pipe(
-      Effect.map((keys): ReadonlyArray<string> => {
-        const result: Array<string> = [];
-        for (const key of keys) {
-          if (typeof key === "string") result.push(key);
-        }
-        return result;
-      }),
-    ),
     clear: runWriteTx((store, markResult) => {
       store.clear();
       markResult(true);
@@ -330,7 +362,6 @@ export function makeHydrationCache(options?: {
         !isValidHydrationRecord(raw, key, schemaVersion, nowMs, ttlMs) ||
         (validate !== undefined && !validate(raw.payload))
       ) {
-        // Atomically evict only if the stored value is still invalid (never deleting a newer tab's write).
         yield* backend.deleteIf(
           storageKey,
           (current) =>
@@ -340,27 +371,6 @@ export function makeHydrationCache(options?: {
         return Option.none<HydrationCacheRecord<T>>();
       }
       return Option.some(raw as HydrationCacheRecord<T>);
-    });
-
-    const evictOverflow = Effect.gen(function* () {
-      const keys = yield* backend.keys;
-      if (keys.length <= maxEntries) return;
-      const entries: Array<{ readonly key: string; readonly savedAtMs: number }> = [];
-      for (const key of keys) {
-        const raw = yield* backend.get(key);
-        const savedAtMs =
-          raw !== null &&
-          typeof raw === "object" &&
-          typeof (raw as { readonly savedAtMs?: unknown }).savedAtMs === "number"
-            ? (raw as { readonly savedAtMs: number }).savedAtMs
-            : 0;
-        entries.push({ key, savedAtMs });
-      }
-      entries.sort((left, right) => left.savedAtMs - right.savedAtMs);
-      const excess = entries.length - maxEntries;
-      for (let index = 0; index < excess; index += 1) {
-        yield* backend.delete(entries[index]!.key);
-      }
     });
 
     const write: HydrationCacheShape["write"] = Effect.fn("HydrationCache.write")(function* <T>(
@@ -382,8 +392,7 @@ export function makeHydrationCache(options?: {
         savedAtMs: nowMs,
         payload: input.payload,
       };
-      // Atomic read-compare-put prevents concurrent tabs from regressing snapshotSequence.
-      const committed = yield* backend.putIf(
+      return yield* backend.putIf(
         storageKey,
         record,
         (existing) =>
@@ -391,11 +400,8 @@ export function makeHydrationCache(options?: {
             isValidHydrationRecord(existing, input, schemaVersion, nowMs, ttlMs) &&
             existing.snapshotSequence > input.snapshotSequence
           ),
+        maxEntries,
       );
-      if (committed) {
-        yield* evictOverflow;
-      }
-      return committed;
     });
 
     const invalidate: HydrationCacheShape["invalidate"] = (key) =>

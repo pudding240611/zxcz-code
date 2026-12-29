@@ -3,6 +3,7 @@ import type * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 
+import { HydrationCache, SharedWorkerSocket } from "@t3tools/client-runtime/connection";
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import * as RelayTracing from "@t3tools/shared/relayTracing";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
@@ -34,10 +35,36 @@ const layerRelayTracing = RelayTracing.layer(
   { isEnabled: () => relayTelemetryEnabled() === true },
 ).pipe(Layer.provide(layerHttpClient));
 
+const layerWebSocketConstructor = Layer.sync(Socket.WebSocketConstructor, () => {
+  const direct: Socket.WebSocketConstructor["Service"] = (url, options) => {
+    const protocols =
+      typeof options === "string" || Array.isArray(options) ? options : options?.protocols;
+    return protocols === undefined
+      ? new globalThis.WebSocket(url)
+      : new globalThis.WebSocket(url, protocols as string | string[]);
+  };
+  if (typeof window === "undefined" || !SharedWorkerSocket.isSharedWorkerSupported()) {
+    return direct;
+  }
+  return SharedWorkerSocket.makeSharedWorkerWebSocketConstructor({
+    fallbackConstructor: direct,
+    connectPort: () => {
+      const worker = new SharedWorker(
+        new URL("../workers/sharedSocket.worker.ts", import.meta.url),
+        { type: "module", name: "zxcz-shared-ws" },
+      );
+      return worker.port;
+    },
+  }).webSocketConstructor;
+});
+
+const layerHydrationCache = HydrationCache.layer();
+
 type RuntimeLayerSource =
   | typeof layerHttpClient
   | typeof Dpop.layer
-  | typeof Socket.layerWebSocketConstructorGlobal
+  | typeof layerWebSocketConstructor
+  | typeof layerHydrationCache
   | typeof layerRelayTracing
   | typeof ClientTracer.layer
   | ReturnType<typeof ManagedRelayLayer.layer>;
@@ -66,7 +93,8 @@ export function __setPrimaryHttpRunnerForTests(runner?: PrimaryHttpEffectRunner)
 const layerRuntime = Layer.mergeAll(
   layerHttpClient,
   Dpop.layer,
-  Socket.layerWebSocketConstructorGlobal,
+  layerWebSocketConstructor,
+  layerHydrationCache,
   ClientTracer.layer,
   layerRelayTracing,
   ManagedRelayLayer.layer(configuredRelayUrl()).pipe(
