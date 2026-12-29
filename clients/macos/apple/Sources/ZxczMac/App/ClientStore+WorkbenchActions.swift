@@ -1248,7 +1248,7 @@ extension ClientStore {
             modeName = "start_immediately"
             targetRun = nil
         }
-        let origin = targetEnv.map { ComposerDraftState.Origin(environment: $0, thread: threadId) }
+        let origin = ComposerDraftState.Origin(environment: targetEnv, thread: threadId)
         Task {
             do {
                 try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
@@ -1267,16 +1267,12 @@ extension ClientStore {
                 guard connectionGeneration == generation,
                       activeProfile?.environmentId == targetEnv,
                       !(error is CancellationError) else { return }
-                if let origin {
-                    reportThreadError(
-                        Self.friendlyError(error),
-                        for: origin,
-                        secondary: secondary,
-                        originProviderInstanceId: nil
-                    )
-                } else {
-                    showPaneError(Self.friendlyError(error), secondary: secondary, originProviderInstanceId: nil)
-                }
+                reportThreadError(
+                    Self.friendlyError(error),
+                    for: origin,
+                    secondary: secondary,
+                    originProviderInstanceId: nil
+                )
             }
         }
     }

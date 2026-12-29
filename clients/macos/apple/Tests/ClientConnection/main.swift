@@ -2838,6 +2838,7 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     await drainObserver()
 
     // Direct provider auth operations work on a live connection with `providers:manage` even before Settings JSON loads.
+    await settingsHold.waitUntilStarted()
     precondition(store.canOperateServerProviders && store.providerOperateDisabledReason == nil)
     precondition(!store.canManageServerProviders)
     core.settingsGate = nil
