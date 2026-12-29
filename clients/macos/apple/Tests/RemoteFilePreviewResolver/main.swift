@@ -90,6 +90,25 @@ do {
     precondition(multiByte.truncated)
     precondition(multiByte.visibleSourceLineCount == 0)
     precondition(multiByte.isLineBeyondPreview(1))
+
+    // Server pre-truncated short preview (< maxBytes) preserves truncated flag and exact visible line count.
+    let serverShortNewline = WorkspaceFilePreviewTruncation.truncateUTF8("line1\nline2\n", maxBytes: 120_000, serverTruncated: true)
+    precondition(serverShortNewline.truncated)
+    precondition(serverShortNewline.previewText == "line1\nline2\n" + WorkspaceFilePreviewTruncation.truncationFooter)
+    precondition(serverShortNewline.visibleSourceLineCount == 2, "expected 2 visible lines for server-truncated trailing-newline body, got \(serverShortNewline.visibleSourceLineCount)")
+    precondition(!serverShortNewline.isLineBeyondPreview(2))
+    precondition(serverShortNewline.isLineBeyondPreview(3), "first server-omitted line must report beyond preview")
+
+    let serverShortMidLine = WorkspaceFilePreviewTruncation.truncateUTF8("line1\nline2", maxBytes: 120_000, serverTruncated: true)
+    precondition(serverShortMidLine.truncated)
+    precondition(serverShortMidLine.visibleSourceLineCount == 2)
+    precondition(!serverShortMidLine.isLineBeyondPreview(2))
+    precondition(serverShortMidLine.isLineBeyondPreview(3))
+
+    let serverShortEmpty = WorkspaceFilePreviewTruncation.truncateUTF8("", maxBytes: 120_000, serverTruncated: true)
+    precondition(serverShortEmpty.truncated)
+    precondition(serverShortEmpty.visibleSourceLineCount == 0)
+    precondition(serverShortEmpty.isLineBeyondPreview(1))
 }
 
 print("RemoteFilePreviewResolver tests passed.")

@@ -358,7 +358,7 @@ struct WorkspaceFileBrowserView: View {
                                 beyondPreview ? theme.statusWarning.opacity(0.15) : theme.accentSoft,
                                 in: Capsule()
                             )
-                            .help(beyondPreview ? "Line \(line) is beyond the 120 KB preview limit; scrolled to end of preview." : "Line \(line)")
+                            .help(beyondPreview ? "Line \(line) is beyond the truncated preview; scrolled to end of preview." : "Line \(line)")
                     }
                     if fileByteLength > 0 {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(fileByteLength), countStyle: .file))
@@ -531,8 +531,13 @@ struct WorkspaceFileBrowserView: View {
                 guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 let text = res.contents
                 let byteLen = Int(res.byteLength)
+                let serverTruncated = res.truncated
                 let prepared = await Task.detached(priority: .userInitiated) { () -> (slice: WorkspaceFilePreviewSlice, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
-                    let slice = WorkspaceFilePreviewTruncation.truncateUTF8(text, maxBytes: 120_000)
+                    let slice = WorkspaceFilePreviewTruncation.truncateUTF8(
+                        text,
+                        maxBytes: 120_000,
+                        serverTruncated: serverTruncated
+                    )
                     let preview = slice.previewText
                     var lineStarts: [Int] = [0]
                     lineStarts.reserveCapacity(512)

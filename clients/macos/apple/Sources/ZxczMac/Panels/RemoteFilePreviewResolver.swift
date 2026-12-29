@@ -291,9 +291,10 @@ struct WorkspaceFilePreviewSlice: Equatable, Sendable {
 enum WorkspaceFilePreviewTruncation {
     static let truncationFooter = "\n\n… (truncated preview)"
 
-    static func truncateUTF8(_ text: String, maxBytes: Int) -> WorkspaceFilePreviewSlice {
+    static func truncateUTF8(_ text: String, maxBytes: Int, serverTruncated: Bool = false) -> WorkspaceFilePreviewSlice {
         let utf8 = text.utf8
-        if utf8.count <= maxBytes {
+        let clientTruncated = utf8.count > maxBytes
+        if !clientTruncated && !serverTruncated {
             let lineCount = max(1, countNewlines(in: text) + 1)
             return WorkspaceFilePreviewSlice(
                 previewText: text,
@@ -301,11 +302,16 @@ enum WorkspaceFilePreviewTruncation {
                 visibleSourceLineCount: lineCount
             )
         }
-        var end = utf8.index(utf8.startIndex, offsetBy: max(0, maxBytes))
-        while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
-            end = utf8.index(before: end)
+        let body: String
+        if clientTruncated {
+            var end = utf8.index(utf8.startIndex, offsetBy: max(0, maxBytes))
+            while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
+                end = utf8.index(before: end)
+            }
+            body = String(decoding: utf8[..<end], as: UTF8.self)
+        } else {
+            body = text
         }
-        let body = String(decoding: utf8[..<end], as: UTF8.self)
         let newlines = countNewlines(in: body)
         let visibleLines: Int
         if body.isEmpty {

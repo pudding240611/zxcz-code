@@ -28,6 +28,8 @@ pub struct FfiProjectEntry {
 pub struct FfiProjectFileRead {
     pub contents: String,
     pub byte_length: u64,
+    #[uniffi(default = false)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -381,6 +383,7 @@ impl ZxczClientCore {
         Ok(FfiProjectFileRead {
             contents: res.contents,
             byte_length,
+            truncated: res.truncated,
         })
     }
 
