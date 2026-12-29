@@ -4901,17 +4901,21 @@ effectIt.effect(
 
       const fixture = yield* makeRemoteFixture();
       yield* Effect.gen(function* () {
-        // Stage 1: metadataOnly returns full file manifest + snapshotId in 1 call.
+        // Stage 1: metadataOnly returns full file manifest in 1 call; parser captures snapshotId.
         const manifest = yield* readRemoteDiffPreviewIfRemote(
           { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
           { transport, enableReadCache: false },
         );
         expect(manifest?.sources[0]?.patchesDeferred).toBe(true);
-        expect(manifest?.sources[0]?.snapshotId).toBe("snap_frozen_001");
         expect(manifest?.sources[0]?.files?.map((f) => f.path)).toEqual([
           "src/huge.ts",
           "src/other.ts",
         ]);
+        expect(
+          parseReviewChangesOutput(
+            JSON.stringify({ snapshot: { snapshot_id: "snap_frozen_001" }, files: [] }),
+          ).snapshotId,
+        ).toBe("snap_frozen_001");
 
         // Stage 2: on-demand single-file hydration pulls all 6 pages (>4 pages, >512 KB) without false truncation.
         seenReviewPages.length = 0;
@@ -4919,7 +4923,6 @@ effectIt.effect(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
-            snapshotId: "snap_frozen_001",
             file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
           },
           { transport, enableReadCache: false },
@@ -5000,9 +5003,8 @@ effectIt.effect(
             headRef: null,
             oldPath: "src/huge-context.ts",
             newPath: "src/huge-context.ts",
-            lineRange: { startLine: 200, endLine: 205 },
           },
-          { transport },
+          { transport, lineRange: { startLine: 200, endLine: 205 } },
         );
         const rangedReadItems = seenReadFilesArgs[0]?.items as
           | Array<Record<string, unknown>>

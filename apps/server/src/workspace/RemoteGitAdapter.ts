@@ -3862,9 +3862,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     diffHash,
                     truncated: commitReview.truncated,
                     ...(deferPatches ? { patchesDeferred: true } : {}),
-                    ...(commitReview.summary.snapshotId !== undefined
-                      ? { snapshotId: commitReview.summary.snapshotId }
-                      : {}),
                   } satisfies ReviewDiffPreviewSource,
                 ],
               };
@@ -4027,9 +4024,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 diffHash,
                 truncated: workspaceResult.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
-                ...(workspaceResult.summary.snapshotId !== undefined
-                  ? { snapshotId: workspaceResult.summary.snapshotId }
-                  : {}),
               });
             }
 
@@ -4107,9 +4101,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   diffHash,
                   truncated: workspaceResult.truncated || logTruncatedWithoutBase,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
-                  ...(workspaceResult.summary.snapshotId !== undefined
-                    ? { snapshotId: workspaceResult.summary.snapshotId }
-                    : {}),
                 });
               } else {
                 const workspaceOldPaths =
@@ -4538,11 +4529,6 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     synthesized.truncated ||
                     overlapTruncated,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
-                  ...(branchDiff.summary.snapshotId !== undefined
-                    ? { snapshotId: branchDiff.summary.snapshotId }
-                    : workspaceResult.summary.snapshotId !== undefined
-                      ? { snapshotId: workspaceResult.summary.snapshotId }
-                      : {}),
                 });
               }
             }
@@ -4581,7 +4567,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.getDiffFileContents")(
   function* (
     input: ReviewDiffFileContentsInput,
-    options?: RemoteGitTransportOptions,
+    options?: RemoteGitTransportOptions & {
+      readonly lineRange?: { readonly startLine: number; readonly endLine: number } | undefined;
+    },
   ): Effect.fn.Return<ReviewDiffFileContentsResult | null, GitCommandError> {
     const ctx = yield* resolveRemoteContext(
       "RemoteGitAdapter.getDiffFileContents",
@@ -4619,8 +4607,10 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
             }
             const RUNNER_MAX_BLOB_BYTES = 180 * 1024;
             const requestedLineRange =
-              input.lineRange !== undefined && input.lineRange.endLine >= input.lineRange.startLine
-                ? input.lineRange
+              options?.lineRange !== undefined &&
+              options.lineRange.startLine >= 1 &&
+              options.lineRange.endLine >= options.lineRange.startLine
+                ? options.lineRange
                 : undefined;
 
             const sliceLinesIfRequested = (text: string): string => {
