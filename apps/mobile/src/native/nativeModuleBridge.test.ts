@@ -60,8 +60,32 @@ function extractStringConstants(source: string): Map<string, string> {
   return constants;
 }
 
+function expectedPlatformsForLookup(
+  file: string,
+  source: string,
+  matchIndex: number,
+): "ios" | "android" | "both" {
+  if (/\.ios\.(?:ts|tsx)$/.test(file)) return "ios";
+  if (/\.android\.(?:ts|tsx)$/.test(file)) return "android";
+
+  const contextBefore = source.slice(Math.max(0, matchIndex - 240), matchIndex);
+  if (/Platform\.OS\s*===\s*"android"\s*(?:\?|&&|\)\s*\{)/.test(contextBefore)) {
+    return "android";
+  }
+  if (/Platform\.OS\s*!==\s*"ios"\s*\)\s*return\b/.test(contextBefore)) {
+    return "ios";
+  }
+  if (/Platform\.OS\s*===\s*"ios"\s*(?:\?|&&|\)\s*\{)/.test(contextBefore)) {
+    return "ios";
+  }
+  if (/Platform\.OS\s*!==\s*"android"\s*\)\s*return\b/.test(contextBefore)) {
+    return "android";
+  }
+  return "both";
+}
+
 describe("mobile native module bridge contracts", () => {
-  it("resolves every local Expo module lookup in src/ against the matching platform declarations", () => {
+  it("resolves every local Expo module lookup in src/ against the required platform declarations", () => {
     const declared = discoverDeclaredExpoModuleNames();
     const tsSources = collectFiles(
       srcRoot,
@@ -69,45 +93,54 @@ describe("mobile native module bridge contracts", () => {
     );
     const missing: Array<{
       readonly file: string;
-      readonly platform: "ios" | "android" | "any";
+      readonly platform: "ios" | "android";
       readonly moduleName: string;
     }> = [];
-    const seen = new Set<string>();
+    const dualChecked = new Set<string>();
 
     for (const file of tsSources) {
       const source = NodeFS.readFileSync(file, "utf8");
       const constants = extractStringConstants(source);
-      const isIosOnly = /\.ios\.(?:ts|tsx)$/.test(file);
-      const isAndroidOnly = /\.android\.(?:ts|tsx)$/.test(file);
 
       for (const match of source.matchAll(
         /require(?:Optional)?Native(?:Module|View)(?:<[\s\S]*?>)?\(\s*(?:"([^"]+)"|([A-Za-z_$][A-Za-z0-9_$]*))/g,
       )) {
         const moduleName = match[1] ?? (match[2] ? constants.get(match[2]) : undefined);
         if (!moduleName || EXTERNAL_NATIVE_MODULES.has(moduleName)) continue;
-        seen.add(moduleName);
+        const expected = expectedPlatformsForLookup(file, source, match.index ?? 0);
 
-        if (isIosOnly && !declared.ios.has(moduleName)) {
+        if (expected === "both") {
+          dualChecked.add(moduleName);
+          if (!declared.ios.has(moduleName)) {
+            missing.push({
+              file: NodePath.relative(mobileRoot, file),
+              platform: "ios",
+              moduleName,
+            });
+          }
+          if (!declared.android.has(moduleName)) {
+            missing.push({
+              file: NodePath.relative(mobileRoot, file),
+              platform: "android",
+              moduleName,
+            });
+          }
+        } else if (expected === "ios" && !declared.ios.has(moduleName)) {
           missing.push({ file: NodePath.relative(mobileRoot, file), platform: "ios", moduleName });
-        } else if (isAndroidOnly && !declared.android.has(moduleName)) {
+        } else if (expected === "android" && !declared.android.has(moduleName)) {
           missing.push({
             file: NodePath.relative(mobileRoot, file),
             platform: "android",
             moduleName,
           });
-        } else if (
-          !isIosOnly &&
-          !isAndroidOnly &&
-          !declared.ios.has(moduleName) &&
-          !declared.android.has(moduleName)
-        ) {
-          missing.push({ file: NodePath.relative(mobileRoot, file), platform: "any", moduleName });
         }
       }
     }
 
-    // Ensure constant-bound lookups such as T3ComposerEditor are covered too.
-    expect(seen.has("T3ComposerEditor")).toBe(true);
+    // Verify both constant-bound and dual-platform .native lookups are strictly checked on both OSes.
+    expect(dualChecked.has("T3ComposerEditor")).toBe(true);
+    expect(dualChecked.has("T3KeyboardCommands")).toBe(true);
+    expect(dualChecked.has("T3WebSocket")).toBe(true);
     expect(missing).toEqual([]);
   });
 
@@ -170,7 +203,7 @@ describe("mobile native module bridge contracts", () => {
     }
   });
 
-  it("preserves legacy clipboard, thread-link, and notification-store upgrade compatibility", () => {
+  it("preserves legacy clipboard, thread-link, paste-cache, and notification-store upgrade compatibility", () => {
     const iosClipboard = NodeFS.readFileSync(
       NodePath.join(modulesRoot, "t3-composer-editor/ios/T3ComposerClipboard.swift"),
       "utf8",
@@ -181,6 +214,17 @@ describe("mobile native module bridge contracts", () => {
     expect(iosClipboard).toContain('text.contains("t3-thread://v2/")');
     expect(iosClipboard).toContain('text.contains("zxcz-code://threads/")');
     expect(iosClipboard).toContain('text.contains("https://app.t3.codes/threads/")');
+
+    const iosEditor = NodeFS.readFileSync(
+      NodePath.join(modulesRoot, "t3-composer-editor/ios/T3ComposerEditorView.swift"),
+      "utf8",
+    );
+    expect(iosEditor).toContain(
+      'private static let pastedImageDirectoryName = "zxcz-composer-paste"',
+    );
+    expect(iosEditor).toContain(
+      'private static let legacyPastedImageDirectoryName = "t3-composer-paste"',
+    );
 
     const androidClipboard = NodeFS.readFileSync(
       NodePath.join(

@@ -2,17 +2,31 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   files: new Set<string>(),
+  directories: new Set<string>(["file:///cache/t3-composer-previews"]),
+  deletedDirectories: [] as string[],
   write: vi.fn(async (_content: string, _options: unknown) => undefined),
 }));
 
 vi.mock("expo-file-system", () => ({
   Paths: { cache: "file:///cache" },
   Directory: class {
+    uri: string;
     constructor(
       readonly parent: string,
       readonly name: string,
-    ) {}
-    create() {}
+    ) {
+      this.uri = `${parent}/${name}`;
+    }
+    get exists() {
+      return mocks.directories.has(this.uri);
+    }
+    create() {
+      mocks.directories.add(this.uri);
+    }
+    delete() {
+      mocks.directories.delete(this.uri);
+      mocks.deletedDirectories.push(this.uri);
+    }
   },
   File: class {
     uri: string;
@@ -73,6 +87,8 @@ describe("materializedPreviewAtom", () => {
     expect(AsyncResult.isSuccess(result) && result.value).toBe(
       "file:///cache/zxcz-composer-previews/image-1.png",
     );
+    expect(mocks.deletedDirectories).toEqual(["file:///cache/t3-composer-previews"]);
+    expect(mocks.directories.has("file:///cache/t3-composer-previews")).toBe(false);
     expect(mocks.write).toHaveBeenCalledTimes(1);
     unmount();
   });

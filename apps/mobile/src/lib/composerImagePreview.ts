@@ -7,11 +7,31 @@ import { Atom } from "effect/reactivity";
 import type { DraftComposerImageAttachment } from "./composerImages";
 
 const PREVIEW_CACHE_DIRECTORY = "zxcz-composer-previews";
+const LEGACY_PREVIEW_CACHE_DIRECTORY = "t3-composer-previews";
+
+let legacyPreviewCleanupAttempted = false;
+
+function cleanupLegacyPreviewCacheOnce(
+  DirectoryCtor: typeof import("expo-file-system").Directory,
+  cacheRoot: typeof import("expo-file-system").Paths.cache,
+): void {
+  if (legacyPreviewCleanupAttempted) return;
+  legacyPreviewCleanupAttempted = true;
+  try {
+    const legacyDirectory = new DirectoryCtor(cacheRoot, LEGACY_PREVIEW_CACHE_DIRECTORY);
+    if (legacyDirectory.exists) {
+      legacyDirectory.delete();
+    }
+  } catch {
+    // Best-effort cleanup of orphaned pre-migration cache files.
+  }
+}
 
 async function materializeDataUrlPreview(id: string, dataUrl: string): Promise<string | null> {
   const comma = dataUrl.indexOf(",");
   if (comma < 0) return null;
   const { Directory, File, Paths } = await import("expo-file-system");
+  cleanupLegacyPreviewCacheOnce(Directory, Paths.cache);
   const mimeType = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? "image/jpeg";
   const extension = (mimeType.split("/")[1] ?? "jpg").replace("jpeg", "jpg");
   const directory = new Directory(Paths.cache, PREVIEW_CACHE_DIRECTORY);

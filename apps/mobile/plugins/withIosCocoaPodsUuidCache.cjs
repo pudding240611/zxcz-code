@@ -25,6 +25,9 @@ const UUID_REPAIR = `${MARKER}
     pods_project.generate_available_uuid_list(1_000)
     Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"
 `;
+const LEGACY_UUID_REPAIR_BLOCK = new RegExp(
+  `${LEGACY_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?Pod::UI\\.puts "T3Code: reset CocoaPods UUID allocator[^"\\n]*"\\n?`,
+);
 
 module.exports = function withIosCocoaPodsUuidCache(config) {
   return withDangerousMod(config, [
@@ -33,7 +36,18 @@ module.exports = function withIosCocoaPodsUuidCache(config) {
       const podfilePath = path.join(nextConfig.modRequest.platformProjectRoot, "Podfile");
       const podfile = fs.readFileSync(podfilePath, "utf8");
 
-      if (podfile.includes(MARKER) || podfile.includes(LEGACY_MARKER)) {
+      if (podfile.includes(MARKER)) {
+        return nextConfig;
+      }
+
+      if (podfile.includes(LEGACY_MARKER)) {
+        if (LEGACY_UUID_REPAIR_BLOCK.test(podfile)) {
+          fs.writeFileSync(
+            podfilePath,
+            podfile.replace(LEGACY_UUID_REPAIR_BLOCK, UUID_REPAIR),
+            "utf8",
+          );
+        }
         return nextConfig;
       }
 

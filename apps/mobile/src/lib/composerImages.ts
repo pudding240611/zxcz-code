@@ -140,7 +140,7 @@ export function composerAttachmentInlineUri(
   return attachment.type === "image" ? (attachment.dataUrl ?? attachment.previewUri) : undefined;
 }
 
-const OWNED_PASTED_IMAGE_DIRECTORY = "t3-composer-paste";
+const OWNED_PASTED_IMAGE_DIRECTORIES = new Set(["zxcz-composer-paste", "t3-composer-paste"]);
 const ATTACHMENT_COPY_CHUNK_BYTES = 64 * 1024;
 
 // Android's java.net.URI rejects characters expo-file-system leaves unencoded, such as `[` and `]`.
@@ -683,7 +683,8 @@ function isOwnedPastedImageUri(uri: string): boolean {
       return false;
     }
     const segments = url.pathname.split("/").filter(Boolean);
-    return segments.at(-2) === OWNED_PASTED_IMAGE_DIRECTORY;
+    const parent = segments.at(-2);
+    return parent !== undefined && OWNED_PASTED_IMAGE_DIRECTORIES.has(parent);
   } catch {
     return false;
   }

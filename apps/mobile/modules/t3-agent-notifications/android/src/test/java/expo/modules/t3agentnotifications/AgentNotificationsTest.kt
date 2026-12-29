@@ -879,6 +879,9 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
       .putBoolean("enabled", true)
       .putBoolean("ongoing", true)
       .putBoolean("hideNotificationContent", true)
+      .putLong("lastUpdate", 1234L)
+      .putInt("legacyVersion", 2)
+      .putStringSet("seenAlerts", setOf("prior-alert"))
       .commit()
     manager.notify(
       "t3-agent-activity",
@@ -889,6 +892,8 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
         .build()
     )
 
+    AgentNotifications.receive(context, update("prior-alert", true))
+    assertTrue(manager.activeNotifications.none { it.tag == "zxcz-agent-alert" })
     AgentNotifications.receive(context, update("legacy-upgrade", true))
 
     val alert = manager.activeNotifications.first { it.tag == "zxcz-agent-alert" }.notification
@@ -901,10 +906,89 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
     )
     assertEquals("device", migrated.getString("deviceId", null))
     assertTrue(migrated.getBoolean("hideNotificationContent", false))
+    assertEquals(2, migrated.getInt("legacyVersion", 0))
+    assertTrue(migrated.getLong("lastUpdate", 0L) >= 1234L)
     val legacy = context.getSharedPreferences(
       "t3-agent-notifications",
       android.content.Context.MODE_PRIVATE
     )
     assertTrue(legacy.all.isEmpty())
+  }
+
+  @Test
+  fun preservesRegistrationWhenFirstMigrationCommitFails() {
+    context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
+      .edit().clear().commit()
+    context.getSharedPreferences("t3-agent-notifications", android.content.Context.MODE_PRIVATE)
+      .edit()
+      .putString("deviceId", "old-device")
+      .putString("userId", "old-user")
+      .putString("scheme", "zxcz-code-dev")
+      .putBoolean("enabled", true)
+      .putBoolean("ongoing", true)
+      .commit()
+
+    var failNextCommit = true
+    val wrapped = object : android.content.ContextWrapper(context) {
+      override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences {
+        val delegate = super.getSharedPreferences(name, mode)
+        if (name != "zxcz-agent-notifications") return delegate
+        return object : android.content.SharedPreferences by delegate {
+          override fun edit(): android.content.SharedPreferences.Editor {
+            val editor = delegate.edit()
+            return object : android.content.SharedPreferences.Editor by editor {
+              override fun commit(): Boolean {
+                if (failNextCommit) {
+                  failNextCommit = false
+                  return false
+                }
+                return editor.commit()
+              }
+            }
+          }
+        }
+      }
+    }
+
+    AgentNotifications.configure(wrapped, "device", "user", "zxcz-code-dev", true)
+    AgentNotifications.receive(wrapped, update("after-failed-commit", false))
+
+    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert" })
+    val migrated = context.getSharedPreferences(
+      "zxcz-agent-notifications",
+      android.content.Context.MODE_PRIVATE
+    )
+    assertEquals("device", migrated.getString("deviceId", null))
+    assertEquals("user", migrated.getString("userId", null))
+  }
+
+  @Test
+  fun mergesLegacyAndNewGroupedAlertsIntoSingleSummary() {
+    val group = "environment/thread"
+    manager.notify(
+      "t3-agent-alert",
+      "legacy-alert".hashCode(),
+      NotificationCompat.Builder(context, "agent-alerts")
+        .setSmallIcon(R.drawable.agent_activity_mark)
+        .setContentTitle("Test thread")
+        .setContentText("Done: Legacy run")
+        .setGroup(group)
+        .build()
+    )
+    manager.notify(
+      "t3-agent-alert-summary:$group",
+      0,
+      NotificationCompat.Builder(context, "agent-alerts")
+        .setSmallIcon(R.drawable.agent_activity_mark)
+        .setContentTitle("Test thread")
+        .setGroup(group)
+        .setGroupSummary(true)
+        .build()
+    )
+
+    AgentNotifications.receive(context, update("new-grouped-alert", false))
+
+    assertTrue(manager.activeNotifications.none { it.tag == "t3-agent-alert-summary:$group" })
+    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert-summary:$group" })
   }
 }
