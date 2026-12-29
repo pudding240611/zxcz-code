@@ -557,29 +557,39 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         items: sanitizedItems,
         threadId: input.sourceThreadId ?? input.threadId,
       });
+      const historicalMessages = sanitizedItems.flatMap((item) => {
+        const message = historicalMessage(limitCommandOutput(item));
+        return message === null
+          ? []
+          : [
+              {
+                ...message,
+                ...(item.runId === null ? {} : { runStatus: runStatuses.get(item.runId) }),
+              },
+            ];
+      });
+      const initialSelected = selectHistory({
+        messages: historicalMessages,
+        coverage: baseCoverage,
+        budget: historyBudget,
+      });
+      // Embed the 6-section structured checkpoint in coverage when history is truncated so no
+      // omitted context is lost, while preserving exact chronological ordering for intact replays.
       const checkpoint =
-        input.items.length > 0
+        initialSelected.omittedItems > 0 && input.items.length > 0
           ? buildStructuredHandoffCheckpoint({
               items: input.items,
               maxBytes: 1_500,
             })
           : "";
       const coverage = checkpoint ? `${baseCoverage}\n\n${checkpoint}` : baseCoverage;
-      const selected = selectHistory({
-        messages: sanitizedItems.flatMap((item) => {
-          const message = historicalMessage(limitCommandOutput(item));
-          return message === null
-            ? []
-            : [
-                {
-                  ...message,
-                  ...(item.runId === null ? {} : { runStatus: runStatuses.get(item.runId) }),
-                },
-              ];
-        }),
-        coverage,
-        budget: historyBudget,
-      });
+      const selected = checkpoint
+        ? selectHistory({
+            messages: historicalMessages,
+            coverage,
+            budget: historyBudget,
+          })
+        : initialSelected;
       return {
         id: handoffId,
         transferId: input.transferId,
