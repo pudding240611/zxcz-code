@@ -758,6 +758,59 @@ effectIt.effect(
           }),
         );
         expect(requiredMissingBridge._tag).toBe("Failure");
+
+        // Non-test Linux production env defaults configured egressProxy to fail-closed (required).
+        const prodDefaultEgressFailClosed = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            sandboxTempParent: root,
+            platform: "linux",
+            processEnv: { NODE_ENV: "production" },
+            bwrapPath: fakeBwrap,
+            probeBwrap: () => true,
+            probeBwrapDisableUserns: () => true,
+            resolvConfPath: "",
+            egressProxy: {
+              bridgeBinaryPath: "/nonexistent/socat",
+              probeUnshareNet: () => true,
+            },
+          }),
+        );
+        expect(prodDefaultEgressFailClosed._tag).toBe("Failure");
+
+        // IPv6 loopback MCP endpoint preserves ::1 address family, TCP6 bridge, and [::1]:port NO_PROXY.
+        const ipv6McpPrepared = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: {},
+          sandboxTempParent: root,
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          probeBwrapDisableUserns: () => true,
+          resolvConfPath: "",
+          egressProxy: {
+            bridgeBinaryPath: fakeSocat,
+            probeUnshareNet: () => true,
+            sandboxProxyPort: 18445,
+            allowedMcpEndpoints: ["http://[::1]:43124/mcp"],
+          },
+        });
+        expect(ipv6McpPrepared.egressProxyActive).toBe(true);
+        const ipv6RwBinds = collectArgPairs(ipv6McpPrepared.args, "--bind");
+        expect(ipv6RwBinds.some(([, dst]) => dst === "/run/zxcz/mcp6-43124.sock")).toBe(true);
+        expect(ipv6McpPrepared.env.NO_PROXY).toBe("[::1]:43124,localhost:43124");
+        const ipv6EntryBind = collectArgPairs(ipv6McpPrepared.args, "--ro-bind").find(
+          ([, dst]) => dst === "/run/zxcz/egress-entry.sh",
+        );
+        expect(ipv6EntryBind).toBeDefined();
+        expect(NodeFS.readFileSync(ipv6EntryBind![0], "utf8")).toContain(
+          "TCP6-LISTEN:43124,bind=[::1],ipv6only=1,fork,reuseaddr",
+        );
+        yield* ipv6McpPrepared.cleanup;
       } finally {
         NodeFS.rmSync(root, { recursive: true, force: true });
       }

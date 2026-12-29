@@ -15,6 +15,7 @@ import type * as Scope from "effect/Scope";
 import {
   extractAuthorizedMcpEndpoints,
   startRemoteEgressProxySync,
+  type AuthorizedLoopbackMcpTarget,
   type CredentialRegistration,
   type DnsLookupFn,
   type RemoteEgressProxyHandle,
@@ -128,8 +129,15 @@ function resolveRemoteEgressProxyMode(
   const raw = readZxczEnv(processEnv, "REMOTE_EGRESS_PROXY")?.trim().toLowerCase();
   if (raw === "off" || raw === "disabled" || raw === "0" || raw === "false") return "off";
   if (raw === "required" || raw === "strict") return "required";
-  if (raw === "auto" || raw === "on" || raw === "1" || raw === "true") return "auto";
-  return egressOptions !== undefined ? "auto" : "off";
+  if (raw === "auto") return "auto";
+  if (raw === "on" || raw === "1" || raw === "true") {
+    return isTestRuntimeEnv(processEnv) ? "auto" : "required";
+  }
+  if (egressOptions !== undefined) {
+    // Fail closed on Linux production hosts when egressProxy is configured; keep test suites controllable.
+    return isTestRuntimeEnv(processEnv) ? "auto" : "required";
+  }
+  return "off";
 }
 
 function resolveExecutableOnPath(command: string, pathEnv: string | undefined): string | undefined {
@@ -183,6 +191,12 @@ function resolveTrueBinary(): string {
   return NodeFS.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
 }
 
+function isTransientProbeFailure(result: NodeChildProcess.SpawnSyncReturns<Buffer>): boolean {
+  if (result.signal !== null) return true;
+  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  return errCode === "ETIMEDOUT";
+}
+
 function defaultProbeBwrap(bwrapPath: string): boolean {
   const cached = bwrapProbeCache.get(bwrapPath);
   if (cached !== undefined) return cached;
@@ -204,7 +218,9 @@ function defaultProbeBwrap(bwrapPath: string): boolean {
     { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
   );
   const ok = result.error === undefined && result.status === 0;
-  bwrapProbeCache.set(bwrapPath, ok);
+  if (ok || !isTransientProbeFailure(result)) {
+    bwrapProbeCache.set(bwrapPath, ok);
+  }
   return ok;
 }
 
@@ -234,7 +250,9 @@ export function bwrapCanDisableUserns(bwrapPath?: string): boolean {
     { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
   );
   const ok = result.error === undefined && result.status === 0;
-  bwrapDisableUsernsProbeCache.set(resolved, ok);
+  if (ok || !isTransientProbeFailure(result)) {
+    bwrapDisableUsernsProbeCache.set(resolved, ok);
+  }
   return ok;
 }
 
@@ -260,7 +278,9 @@ function defaultProbeBwrapUnshareNet(bwrapPath: string): boolean {
     { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
   );
   const ok = result.error === undefined && result.status === 0;
-  bwrapUnshareNetProbeCache.set(bwrapPath, ok);
+  if (ok || !isTransientProbeFailure(result)) {
+    bwrapUnshareNetProbeCache.set(bwrapPath, ok);
+  }
   return ok;
 }
 
@@ -674,12 +694,16 @@ function pickSandboxProxyPort(
 
 function createLoopbackUdsForwarder(
   socketPath: string,
-  targetPort: number,
+  target: AuthorizedLoopbackMcpTarget,
 ): { readonly closeSync: () => void } {
   const openSockets = new Set<NodeNet.Socket>();
   const server = NodeNet.createServer((clientSocket) => {
     openSockets.add(clientSocket);
-    const upstream = NodeNet.connect({ host: "127.0.0.1", port: targetPort, family: 4 });
+    const upstream = NodeNet.connect({
+      host: target.host,
+      port: target.port,
+      family: target.family,
+    });
     openSockets.add(upstream);
     const teardown = () => {
       if (!clientSocket.destroyed) clientSocket.destroy();
@@ -733,7 +757,10 @@ function writeSandboxEgressEntryScript(input: {
   readonly filePath: string;
   readonly bridgeBinaryPath: string;
   readonly sandboxProxyPort: number;
-  readonly mcpBridges: ReadonlyArray<{ readonly port: number; readonly sandboxSocketPath: string }>;
+  readonly mcpBridges: ReadonlyArray<{
+    readonly target: AuthorizedLoopbackMcpTarget;
+    readonly sandboxSocketPath: string;
+  }>;
 }): void {
   const quotedBridge = shellSingleQuote(input.bridgeBinaryPath);
   const lines: Array<string> = [
@@ -742,16 +769,21 @@ function writeSandboxEgressEntryScript(input: {
     `${quotedBridge} "TCP-LISTEN:${input.sandboxProxyPort},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${SANDBOX_EGRESS_SOCKET_PATH}" >/dev/null 2>&1 &`,
   ];
   for (const bridge of input.mcpBridges) {
+    const listenSpec =
+      bridge.target.family === 6
+        ? `TCP6-LISTEN:${bridge.target.port},bind=[::1],ipv6only=1,fork,reuseaddr`
+        : `TCP-LISTEN:${bridge.target.port},bind=127.0.0.1,fork,reuseaddr`;
     lines.push(
-      `${quotedBridge} "TCP-LISTEN:${bridge.port},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${bridge.sandboxSocketPath}" >/dev/null 2>&1 &`,
+      `${quotedBridge} "${listenSpec}" "UNIX-CONNECT:${bridge.sandboxSocketPath}" >/dev/null 2>&1 &`,
     );
   }
   lines.push(
     "_wait_listen() {",
     '  _hex="$1"',
+    '  _proc_file="$2"',
     "  _i=0",
     '  while [ "$_i" -lt 200 ]; do',
-    '    if grep -q ":${_hex} 00000000:0000 0A " /proc/net/tcp 2>/dev/null; then',
+    '    if grep -q ":${_hex} 00000000" "$_proc_file" 2>/dev/null && grep -q ":${_hex} .* 0A " "$_proc_file" 2>/dev/null; then',
     "      return 0",
     "    fi",
     "    _i=$((_i + 1))",
@@ -759,10 +791,13 @@ function writeSandboxEgressEntryScript(input: {
     "  done",
     "  return 1",
     "}",
-    `_wait_listen "${input.sandboxProxyPort.toString(16).toUpperCase().padStart(4, "0")}"`,
+    `_wait_listen "${input.sandboxProxyPort.toString(16).toUpperCase().padStart(4, "0")}" /proc/net/tcp`,
   );
   for (const bridge of input.mcpBridges) {
-    lines.push(`_wait_listen "${bridge.port.toString(16).toUpperCase().padStart(4, "0")}"`);
+    const procFile = bridge.target.family === 6 ? "/proc/net/tcp6" : "/proc/net/tcp";
+    lines.push(
+      `_wait_listen "${bridge.target.port.toString(16).toUpperCase().padStart(4, "0")}" ${procFile}`,
+    );
   }
   lines.push('exec "$@"', "");
   NodeFS.writeFileSync(input.filePath, lines.join("\n"), { mode: 0o755 });
@@ -873,15 +908,16 @@ function setupSandboxEgressBridge(input: {
     }
 
     const mcpBridges: Array<{
-      readonly port: number;
+      readonly target: AuthorizedLoopbackMcpTarget;
       readonly hostSocketPath: string;
       readonly sandboxSocketPath: string;
     }> = [];
-    for (const port of mcpExtracted.loopbackPorts) {
-      const hostSocketPath = NodePath.join(udsBaseDir, `mcp-${port}.sock`);
-      const sandboxSocketPath = `/run/zxcz/mcp-${port}.sock`;
-      mcpForwarders.push(createLoopbackUdsForwarder(hostSocketPath, port));
-      mcpBridges.push({ port, hostSocketPath, sandboxSocketPath });
+    for (const target of mcpExtracted.loopbackTargets) {
+      const sockName = target.family === 6 ? `mcp6-${target.port}.sock` : `mcp-${target.port}.sock`;
+      const hostSocketPath = NodePath.join(udsBaseDir, sockName);
+      const sandboxSocketPath = `/run/zxcz/${sockName}`;
+      mcpForwarders.push(createLoopbackUdsForwarder(hostSocketPath, target));
+      mcpBridges.push({ target, hostSocketPath, sandboxSocketPath });
     }
 
     const egressEntryHostPath = NodePath.join(input.metaDir, "egress-entry.sh");
