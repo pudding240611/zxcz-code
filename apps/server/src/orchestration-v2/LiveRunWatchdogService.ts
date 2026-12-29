@@ -20,7 +20,10 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -258,6 +261,8 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
   UpstreamHealthProbe,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const usageLimitSourcesOpt = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
     return UpstreamHealthProbe.of({
       getPoolHealth: Effect.fn("LiveRunWatchdogService.getPoolHealth")(function* (input) {
         if (input.providerInstanceId === null) {
@@ -266,10 +271,33 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
         const resolveSharedKeys = yield* SharedAccountKeyResolver;
-        const externalAccountKeys = (yield* resolveSharedKeys(input.providerInstanceId).pipe(
+        const resolvedKeySet = new Set<string>();
+        const externalAccountKeys = yield* resolveSharedKeys(input.providerInstanceId).pipe(
           Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
-        )).filter((key) => key.trim().length > 0);
-        const externalKeysJson = encodeStringArrayJson(externalAccountKeys);
+        );
+        for (const key of externalAccountKeys) {
+          if (key.trim().length > 0) resolvedKeySet.add(key);
+        }
+        if (Option.isSome(providerRegistryOpt)) {
+          const providers = yield* providerRegistryOpt.value.getProviders.pipe(
+            Effect.orElseSucceed(() => [] as ReadonlyArray<never>),
+          );
+          const provider = providers.find(
+            (candidate) => candidate.instanceId === input.providerInstanceId,
+          );
+          if (provider !== undefined) {
+            const sources = Option.isSome(usageLimitSourcesOpt)
+              ? yield* usageLimitSourcesOpt.value.current.pipe(
+                  Effect.orElseSucceed(() => [] as ReadonlyArray<never>),
+                )
+              : [];
+            const identity = QuotaRoutingService.resolveProviderAccountIdentity(provider, sources);
+            if (identity.kind === "single" && identity.key.trim().length > 0) {
+              resolvedKeySet.add(identity.key);
+            }
+          }
+        }
+        const externalKeysJson = encodeStringArrayJson([...resolvedKeySet]);
         // Aggregate per distinct account_key on the target instance plus any externally resolved
         // shared account_keys (even when the target instance has 0 rows of its own).
         return yield* sql<{
@@ -768,10 +796,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       const postStopRun = postStopRunOpt.value;
       if (
         postStopRun !== undefined &&
-        postStopRun.status !== "preparing" &&
-        postStopRun.status !== "starting" &&
-        postStopRun.status !== "running" &&
-        postStopRun.status !== "waiting"
+        (postStopRun.status === "interrupted" || postStopRun.status === "failed")
       ) {
         const terminalMs = DateTime.toEpochMillis(postStopRun.completedAt ?? now);
         yield* sql`

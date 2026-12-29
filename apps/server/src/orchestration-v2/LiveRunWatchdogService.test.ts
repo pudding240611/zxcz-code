@@ -19,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as EventSink from "./EventSink.ts";
 import * as LiveRunWatchdogService from "./LiveRunWatchdogService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -779,8 +780,19 @@ describe("LiveRunWatchdogService", () => {
         }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
         assert.strictEqual(halfOpenHealth, "degraded_wl4");
 
-        // Cross-instance shared account_key with ZERO rows for codex-b in quota_account_health:
-        // SharedAccountKeyResolver resolves 'acct-ho' for codex-b and sees codex's half_open lease.
+        // Cross-instance shared account_key with ZERO rows for codex-b in quota_account_health,
+        // resolved through production ProviderRegistry -> QuotaRoutingService.resolveProviderAccountIdentity.
+        yield* sql`
+          INSERT INTO quota_account_health (
+            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
+            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+            circuit_state, circuit_failure_count, circuit_opened_at_ms, circuit_half_open_until_ms, updated_at_ms
+          ) VALUES (
+            'codex:email:shared@example.com::account', '*', 'codex', 'codex:email:shared@example.com:', 'oauth', NULL,
+            ${nowMs - 60_000}, ${nowMs - 1_000}, 2, 'quota',
+            'half_open', 2, ${nowMs - 60_000}, ${nowMs + 30_000}, ${nowMs}
+          )
+        `;
         const sharedAccountHealth = yield* Effect.gen(function* () {
           const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
           return yield* probe.getPoolHealth({
@@ -790,10 +802,18 @@ describe("LiveRunWatchdogService", () => {
           });
         }).pipe(
           Effect.provide(
-            Layer.merge(
-              LiveRunWatchdogService.layerUpstreamHealthProbeFromSql,
-              Layer.succeed(LiveRunWatchdogService.SharedAccountKeyResolver, (instanceId) =>
-                Effect.succeed(instanceId === "codex-b" ? ["acct-ho"] : []),
+            LiveRunWatchdogService.layerUpstreamHealthProbeFromSql.pipe(
+              Layer.provide(
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([
+                    {
+                      instanceId: ProviderInstanceId.make("codex-b"),
+                      driver: "codex",
+                      quotaMode: "account",
+                      auth: { email: "shared@example.com" },
+                    } as never,
+                  ]),
+                }),
               ),
             ),
           ),

@@ -2977,6 +2977,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ),
                 )}
             `;
+              const runWaitKey = `run:${event.payload.id}`;
+              if (event.payload.status === "waiting") {
+                markLiveHumanWaitSync(event.threadId, runWaitKey);
+              } else {
+                clearLiveHumanWaitSync(event.threadId, runWaitKey);
+              }
               break;
             }
             case "run.background-work-cancelled": {
@@ -3384,12 +3390,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "runtime-request.updated": {
-              const reqKey = `rr:${event.payload.id}`;
-              if (event.payload.status === "pending") {
-                markLiveHumanWaitSync(event.threadId, reqKey);
-              } else {
-                clearLiveHumanWaitSync(event.threadId, reqKey);
-              }
               const payloadJson = yield* encodeRuntimeRequestPayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3426,6 +3426,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 resolved_at = excluded.resolved_at,
                 payload_json = excluded.payload_json
             `;
+              const reqKey = `rr:${event.payload.id}`;
+              if (event.payload.status === "pending") {
+                markLiveHumanWaitSync(event.threadId, reqKey);
+              } else {
+                clearLiveHumanWaitSync(event.threadId, reqKey);
+              }
               break;
             }
             case "message.updated": {
