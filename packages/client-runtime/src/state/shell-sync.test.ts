@@ -1726,6 +1726,57 @@ describe("environment shell cold start", () => {
             yield* hydration.read({ environmentId: TARGET.environmentId, backendId: "shell" }),
           ),
         ).toBe(true);
+
+        // Authoritative lower-sequence server reset overwrites a higher-sequence stale cache entry,
+        // and cold start prefers the newer authoritative origin timestamp over an older higher sequence.
+        const olderHighSequence = CACHED_SEQUENCE + 50;
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: olderHighSequence,
+          payload: {
+            ...v2ShellSnapshot,
+            snapshotSequence: olderHighSequence,
+            origin: { ...RECENT_ORIGIN, snapshotAt: NOW - 60_000 },
+          },
+          authoritative: true,
+        });
+        const newerLowSequence = 3;
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: newerLowSequence,
+          payload: {
+            ...v2ShellSnapshot,
+            snapshotSequence: newerLowSequence,
+            origin: { ...RECENT_ORIGIN, snapshotAt: NOW },
+          },
+          authoritative: true,
+        });
+        const overwritten = yield* hydration.read<{ readonly snapshotSequence: number }>({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+        });
+        expect(Option.getOrUndefined(overwritten)?.snapshotSequence).toBe(newerLowSequence);
+
+        // Even if HydrationCache still held an older higher sequence while EnvironmentCacheStore
+        // had a newer authoritative origin, cold start selects the newer authoritative snapshot.
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: olderHighSequence,
+          payload: {
+            ...v2ShellSnapshot,
+            snapshotSequence: olderHighSequence,
+            origin: { ...RECENT_ORIGIN, snapshotAt: RECENT_ORIGIN.snapshotAt - 60_000 },
+          },
+          authoritative: true,
+        });
+        const afterReset = yield* makeColdStart(RECENT_ORIGIN).pipe(Effect.provide(hydrationLayer));
+        const afterResetInitial = yield* SubscriptionRef.get(afterReset.shellState);
+        expect(Option.getOrUndefined(afterResetInitial.snapshot)?.snapshotSequence).toBe(
+          CACHED_SEQUENCE,
+        );
       }),
   );
 });

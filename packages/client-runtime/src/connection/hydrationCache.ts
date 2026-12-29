@@ -331,6 +331,7 @@ export interface HydrationCacheShape {
     input: HydrationCacheKey & {
       readonly snapshotSequence: number;
       readonly payload: T;
+      readonly authoritative?: boolean;
     },
   ) => Effect.Effect<boolean>;
   readonly invalidate: (key: HydrationCacheKey) => Effect.Effect<void>;
@@ -384,6 +385,7 @@ export function makeHydrationCache(options?: {
       input: HydrationCacheKey & {
         readonly snapshotSequence: number;
         readonly payload: T;
+        readonly authoritative?: boolean;
       },
     ) {
       if (!Number.isInteger(input.snapshotSequence) || input.snapshotSequence < 0) {
@@ -403,6 +405,7 @@ export function makeHydrationCache(options?: {
         storageKey,
         record,
         (existing) =>
+          input.authoritative === true ||
           !(
             isValidHydrationRecord(existing, input, schemaVersion, nowMs, ttlMs) &&
             existing.snapshotSequence > input.snapshotSequence

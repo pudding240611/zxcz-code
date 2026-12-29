@@ -190,6 +190,7 @@ interface LiveShell {
   readonly snapshot: OrchestrationV2ShellSnapshot;
   // Read together with the rows, so a save never pairs them with another snapshot's origin.
   readonly origin: Persistence.ShellCacheOrigin | undefined;
+  readonly authoritative: boolean;
 }
 
 const SHELL_HYDRATION_BACKEND_ID = "shell";
@@ -214,6 +215,13 @@ function selectFresherCachedShell(
   if (Option.isNone(secondary)) return primary;
   const primaryValue = primary.value;
   const secondaryValue = secondary.value;
+  const primaryAt = primaryValue.origin?.snapshotAt;
+  const secondaryAt = secondaryValue.origin?.snapshotAt;
+  // Prefer the newer authoritative snapshot timestamp first so a server reset to a lower
+  // sequence never loses to an older high-sequence entry cached before the reset.
+  if (primaryAt !== undefined && secondaryAt !== undefined && primaryAt !== secondaryAt) {
+    return secondaryAt > primaryAt ? secondary : primary;
+  }
   if (secondaryValue.snapshotSequence > primaryValue.snapshotSequence) {
     return secondary;
   }
@@ -316,12 +324,17 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       if (Option.isSome(hydrationCache)) {
         const cachedPayload: Persistence.CachedShellSnapshot =
           origin === undefined ? snapshot : { ...snapshot, origin };
+        const authoritativeOverwrite =
+          latest.value.authoritative ||
+          origin !== lastPersisted?.origin ||
+          snapshot.snapshotSequence < (lastPersisted?.snapshot.snapshotSequence ?? 0);
         yield* hydrationCache.value
           .write({
             environmentId,
             backendId: SHELL_HYDRATION_BACKEND_ID,
             snapshotSequence: snapshot.snapshotSequence,
             payload: cachedPayload,
+            ...(authoritativeOverwrite ? { authoritative: true } : {}),
           })
           .pipe(Effect.ignore);
       }
@@ -509,7 +522,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     if (Option.isSome(next.snapshot)) {
       yield* Ref.set(
         latestLive,
-        Option.some({ snapshot: next.snapshot.value, origin: nextOrigin }),
+        Option.some({
+          snapshot: next.snapshot.value,
+          origin: nextOrigin,
+          authoritative: receivedAuthoritativeSnapshot,
+        }),
       );
     }
     yield* SubscriptionRef.set(state, next);
@@ -588,7 +605,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       const live = yield* Ref.get(latestLive);
       if (Option.isNone(live)) return;
       const latest = Option.isSome(filled) ? filled.value : live.value.snapshot;
-      yield* Ref.set(latestLive, Option.some({ snapshot: latest, origin: live.value.origin }));
+      yield* Ref.set(
+        latestLive,
+        Option.some({
+          snapshot: latest,
+          origin: live.value.origin,
+          authoritative: live.value.authoritative,
+        }),
+      );
       yield* Queue.offer(persistence, latest);
     },
     (effect) => snapshotWriteLock.withPermit(effect),

@@ -353,20 +353,49 @@ describe("SharedWorkerSocket", () => {
         expect(upstreams).toHaveLength(2);
         expect(yield* hub.activeUpstreamCount).toBe(2);
 
-        // pagehide transitions local proxy to CLOSED and emits close so bfcache does not leave a zombie OPEN socket.
-        const [tabClient, tabHub] = makePortPair();
-        yield* hub.attachPort("pagehide-port", tabHub);
+        // Encoded query delimiters (%26 / %3D) must never collide with separate query parameters.
+        const [enc1Client, enc1Hub] = makePortPair();
+        const [enc2Client, enc2Hub] = makePortPair();
+        yield* hub.attachPort("enc-1", enc1Hub);
+        yield* hub.attachPort("enc-2", enc2Hub);
+        enc1Client.postMessage({
+          type: "attach",
+          clientToken: "e1",
+          channelKey: "ignored",
+          url: "wss://env-c.example/ws?a=1%26b=2",
+        });
+        enc2Client.postMessage({
+          type: "attach",
+          clientToken: "e2",
+          channelKey: "ignored",
+          url: "wss://env-c.example/ws?a=1&b=2",
+        });
+        expect(upstreams).toHaveLength(4);
+        expect(yield* hub.activeUpstreamCount).toBe(4);
+
+        // pagehide transitions local proxy to CLOSED, invalidates the closed MessagePort,
+        // and subsequent reconnects acquire a fresh MessagePort from connectPort().
+        const [tabClient1, tabHub1] = makePortPair();
+        const [tabClient2, tabHub2] = makePortPair();
+        yield* hub.attachPort("pagehide-port-1", tabHub1);
+        yield* hub.attachPort("pagehide-port-2", tabHub2);
+        const ports = [tabClient1, tabClient2];
+        let connectCalls = 0;
         const lifecycleTarget = new EventTarget();
         const { webSocketConstructor } = makeSharedWorkerWebSocketConstructor({
           fallbackConstructor: () => {
             throw new Error("fallback should not be called");
           },
-          connectPort: () => tabClient,
+          connectPort: () => {
+            connectCalls += 1;
+            return ports.shift() ?? null;
+          },
           lifecycleTarget,
         });
         const socket = webSocketConstructor("wss://env-a.example/ws");
         upstreams[0]!.open();
         expect(socket.readyState).toBe(1);
+        expect(connectCalls).toBe(1);
 
         let closeCount = 0;
         socket.addEventListener("close", () => {
@@ -375,6 +404,11 @@ describe("SharedWorkerSocket", () => {
         lifecycleTarget.dispatchEvent(new Event("pagehide"));
         expect(socket.readyState).toBe(3);
         expect(closeCount).toBe(1);
+
+        // After bfcache pageshow, creating a new socket acquires a fresh MessagePort seamlessly.
+        const reconnected = webSocketConstructor("wss://env-a.example/ws");
+        expect(connectCalls).toBe(2);
+        expect(reconnected.readyState).toBe(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 });

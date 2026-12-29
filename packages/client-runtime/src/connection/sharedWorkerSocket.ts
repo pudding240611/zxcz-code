@@ -162,8 +162,12 @@ export function isShareableSocketUrl(
 function canonicalChannelKey(url: string): string {
   try {
     const parsed = new URL(url);
-    const params = [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
-    const query = params.map(([k, v]) => `${k}=${v}`).join("&");
+    const params = [...parsed.searchParams.entries()].sort(
+      ([keyA, valA], [keyB, valB]) => keyA.localeCompare(keyB) || valA.localeCompare(valB),
+    );
+    const query = params
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join("&");
     return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}`;
   } catch {
     return url;
@@ -226,7 +230,8 @@ function localRequestKey(connectionId: string, localId: string | number): string
 
 /**
  * SharedWorker-side WebSocket multiplexer: binds worker-owned connectionIds to real ports,
- * reassembles socketFrameParts, rewrites numeric/string RPC IDs, and fails over in <500ms.
+ * reassembles socketFrameParts, rewrites numeric/string RPC IDs, hands off leadership
+ * immediately on explicit detach, and uses a 20s passive sweep timeout for background tabs.
  */
 export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocketHub")(
   function* (options: {
@@ -731,22 +736,40 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
   readonly mode: SharedSocketTransportMode;
   readonly webSocketConstructor: Socket.WebSocketConstructor["Service"];
 } {
-  const port = options.connectPort
-    ? (() => {
-        try {
-          return options.connectPort();
-        } catch {
-          return null;
-        }
-      })()
-    : null;
+  const connectNewPort = (): SharedSocketPortLike | null => {
+    if (!options.connectPort) return null;
+    try {
+      return options.connectPort();
+    } catch {
+      return null;
+    }
+  };
 
-  if (port === null) {
+  let activePort = connectNewPort();
+
+  if (activePort === null) {
     return {
       mode: "direct",
       webSocketConstructor: options.fallbackConstructor,
     };
   }
+
+  const invalidatePort = (target: SharedSocketPortLike) => {
+    if (activePort === target) {
+      activePort = null;
+    }
+    try {
+      target.close?.();
+    } catch {
+      // Ignore already-closed ports.
+    }
+  };
+
+  const acquirePort = (): SharedSocketPortLike | null => {
+    if (activePort !== null) return activePort;
+    activePort = connectNewPort();
+    return activePort;
+  };
 
   let nextClientTokenSeq = 0;
   const attachAckTimeoutMs = options.attachAckTimeoutMs ?? ATTACH_ACK_TIMEOUT_MS;
@@ -762,6 +785,11 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
   const webSocketConstructor: Socket.WebSocketConstructor["Service"] = (url, protocols) => {
     if (!isShareableSocketUrl(url, protocols)) {
+      return options.fallbackConstructor(url, protocols);
+    }
+
+    const port = acquirePort();
+    if (port === null) {
       return options.fallbackConstructor(url, protocols);
     }
 
@@ -799,6 +827,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
           // Ignore teardown errors on page unload.
         }
       }
+      invalidatePort(port);
       emit("close", {
         type: "close",
         code: 1001,
@@ -819,6 +848,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     const switchToDirectFallback = () => {
       if (closed || connectionId !== null || fallbackSocket !== null) return;
       cleanup();
+      invalidatePort(port);
       const direct = options.fallbackConstructor(url, protocols);
       fallbackSocket = direct;
       direct.addEventListener("open", (event) => {
@@ -892,6 +922,9 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
             closed = true;
             readyState = 3;
             cleanup();
+            if (msg.reason === "heartbeat_timeout") {
+              invalidatePort(port);
+            }
             emit("close", {
               type: "close",
               code: msg.code ?? 1006,
@@ -922,6 +955,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     } catch {
       closed = true;
       cleanup();
+      invalidatePort(port);
       return options.fallbackConstructor(url, protocols);
     }
 
