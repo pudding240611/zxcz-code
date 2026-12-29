@@ -306,6 +306,15 @@ class ComposerPasteTest {
   }
 
   @Test
+  fun hasThreadLinkRecognizesCurrentAndLegacyThreadLinks() {
+    assertTrue(T3ComposerClipboard.hasThreadLink("zxcz-code://threads/env/thread-1"))
+    assertTrue(T3ComposerClipboard.hasThreadLink("workspace-thread://v2/env/thread-1"))
+    assertTrue(T3ComposerClipboard.hasThreadLink("t3-thread://v2/env/thread-1"))
+    assertTrue(T3ComposerClipboard.hasThreadLink("https://app.t3.codes/threads/env/thread-1"))
+    assertFalse(T3ComposerClipboard.hasThreadLink("plain text"))
+  }
+
+  @Test
   fun autofillCannotWriteIntoTheDraft() {
     assertEquals(
       "Autofill services such as SMS verification codes must not target the composer",

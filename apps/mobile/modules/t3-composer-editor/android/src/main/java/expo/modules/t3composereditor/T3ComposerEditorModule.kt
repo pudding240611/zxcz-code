@@ -13,6 +13,7 @@ internal object T3ComposerClipboard {
   fun hasThreadLink(text: String): Boolean =
     text.contains("workspace-thread://v2/") ||
       text.contains("t3-thread://v2/") ||
+      text.contains("zxcz-code://threads/") ||
       text.contains("https://app.t3.codes/threads/")
 
   // Clipboard bridges can echo our text back without its HTML context metadata.

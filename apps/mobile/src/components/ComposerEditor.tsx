@@ -100,13 +100,28 @@ export function ComposerEditor({
   const pasteContext = async (
     clipboard: Parameters<NonNullable<NativeComposerEditorProps["onPasteContext"]>>[0],
   ) => {
-    if (
-      !draftKey ||
-      appAtomRegistry.get(composerContextImportsAtom)[draftKey] ||
-      props.readOnly ||
-      props.editable === false
-    )
+    if (props.readOnly || props.editable === false) return;
+    if (!draftKey) {
+      if (!clipboard.text) return;
+      const start = Math.max(
+        0,
+        Math.min(clipboard.selection.start, clipboard.selection.end, clipboard.value.length),
+      );
+      const end = Math.max(
+        start,
+        Math.min(
+          Math.max(clipboard.selection.start, clipboard.selection.end),
+          clipboard.value.length,
+        ),
+      );
+      const nextText =
+        clipboard.value.slice(0, start) + clipboard.text + clipboard.value.slice(end);
+      const cursor = start + clipboard.text.length;
+      props.onChangeText(nextText);
+      props.onSelectionChange?.({ start: cursor, end: cursor });
       return;
+    }
+    if (appAtomRegistry.get(composerContextImportsAtom)[draftKey]) return;
     const insertion = { text: clipboard.value, ...clipboard.selection };
     const operation = startComposerDraftOperation(draftKey);
     const { signal } = operation;

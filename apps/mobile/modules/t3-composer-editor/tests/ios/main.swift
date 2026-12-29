@@ -186,6 +186,50 @@ do {
   check(view.text == "hi ok", "Redo did not cut again: \(view.text)")
 }
 
+// T3ComposerClipboard writes the zxcz pasteboard type and reads both new and legacy types.
+do {
+  let savedItems = UIPasteboard.general.items
+  defer { UIPasteboard.general.items = savedItems }
+
+  let sampleText = "[Ref](t3-context://v1/file/ctx-1)"
+  let sampleFragment = #"{"source":{"environmentId":"env-1"},"records":[{"contextId":"ctx-1","kind":"file","label":"README.md"}]}"#
+  T3ComposerClipboard.write(text: sampleText, fragment: sampleFragment)
+  check(
+    UIPasteboard.general.data(forPasteboardType: T3ComposerClipboard.fragmentType) != nil,
+    "Clipboard write must populate de.zxcz.context-fragment"
+  )
+  check(
+    UIPasteboard.general.data(forPasteboardType: T3ComposerClipboard.legacyFragmentType) == nil,
+    "Clipboard write must not emit legacy app.t3.context-fragment"
+  )
+  let written = T3ComposerClipboard.read()
+  check(written["text"] == sampleText, "Clipboard read did not preserve plain text")
+  check(written["fragment"]?.contains("ctx-1") == true, "Clipboard read did not return de.zxcz.context-fragment")
+
+  let legacyPayload = #"{"source":{"environmentId":"env-legacy"},"records":[]}"#
+  UIPasteboard.general.items = [[
+    UTType.utf8PlainText.identifier: "legacy paste",
+    T3ComposerClipboard.legacyFragmentType: Data(legacyPayload.utf8),
+  ]]
+  let legacyRead = T3ComposerClipboard.read()
+  check(legacyRead["fragment"] == legacyPayload, "Clipboard read must fall back to legacy app.t3.context-fragment")
+
+  let newPayload = #"{"source":{"environmentId":"env-new"},"records":[]}"#
+  UIPasteboard.general.items = [[
+    UTType.utf8PlainText.identifier: "dual paste",
+    T3ComposerClipboard.fragmentType: Data(newPayload.utf8),
+    T3ComposerClipboard.legacyFragmentType: Data(legacyPayload.utf8),
+  ]]
+  let dualRead = T3ComposerClipboard.read()
+  check(dualRead["fragment"] == newPayload, "Clipboard read must prefer de.zxcz.context-fragment over legacy")
+
+  check(T3ComposerClipboard.hasThreadLink("zxcz-code://threads/env/thread-1"), "Must recognize zxcz-code://threads/ links")
+  check(T3ComposerClipboard.hasThreadLink("workspace-thread://v2/env/thread-1"), "Must recognize workspace-thread://v2/ links")
+  check(T3ComposerClipboard.hasThreadLink("t3-thread://v2/env/thread-1"), "Must recognize legacy t3-thread://v2/ links")
+  check(T3ComposerClipboard.hasThreadLink("https://app.t3.codes/threads/env/thread-1"), "Must recognize legacy hosted thread links")
+  check(!T3ComposerClipboard.hasThreadLink("plain text"), "Must not match plain text as thread link")
+}
+
 print("composer editor tests passed")
 
 private let dropEditor = ComposerTextView()

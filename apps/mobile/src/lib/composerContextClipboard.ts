@@ -16,6 +16,9 @@ import {
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import {
+  collectComposerContextReferences,
+  formatComposerContextHref,
+  formatComposerContextReference,
   threadContextsOutsideEnvironment,
   threadLinkContextReferences,
 } from "@t3tools/shared/composerContextReferences";
@@ -41,10 +44,74 @@ import {
 } from "../state/use-composer-drafts";
 import { loadLocalAttachmentPreview } from "./localAttachmentPreview";
 
+export const COMPOSER_CONTEXT_PASTEBOARD_TYPE = "de.zxcz.context-fragment";
+
 export interface NativeContextClipboard {
   readonly text: string;
   readonly fragment: string;
   readonly html: string;
+}
+
+export function applyPlainTextPasteFallback(
+  value: string,
+  selection: { readonly start: number; readonly end: number },
+  text: string,
+): {
+  readonly text: string;
+  readonly selection: { readonly start: number; readonly end: number };
+} {
+  const start = Math.max(0, Math.min(selection.start, selection.end, value.length));
+  const end = Math.max(start, Math.min(Math.max(selection.start, selection.end), value.length));
+  const nextText = value.slice(0, start) + text + value.slice(end);
+  const cursor = start + text.length;
+  return { text: nextText, selection: { start: cursor, end: cursor } };
+}
+
+export function buildEnrichedSelectionClipboard(
+  contextClipboardFragment: string | undefined,
+  markdown: string,
+) {
+  const fragment = decodeComposerContextFragment(contextClipboardFragment);
+  if (!fragment || !contextClipboardFragment) return undefined;
+  const references = collectComposerContextReferences(markdown);
+  const referencedIds = new Set(references.map((reference) => reference.contextId));
+  const selectedRecords = fragment.records.filter((record) => referencedIds.has(record.contextId));
+  const screenshotIds = new Set(
+    selectedRecords.flatMap((record) =>
+      "screenshotContextId" in record && typeof record.screenshotContextId === "string"
+        ? [record.screenshotContextId]
+        : [],
+    ),
+  );
+  const retainedRecords = fragment.records.filter(
+    (record) => referencedIds.has(record.contextId) || screenshotIds.has(record.contextId),
+  );
+  if (retainedRecords.length === 0) return undefined;
+  const encodedFragment =
+    retainedRecords.length === fragment.records.length
+      ? contextClipboardFragment
+      : encodeComposerContextFragment({ ...fragment, records: retainedRecords });
+  if (!encodedFragment) return undefined;
+  const linkTextByUrl = Object.fromEntries(
+    references.flatMap((reference) => {
+      const record = retainedRecords.find((entry) => entry.contextId === reference.contextId);
+      return record
+        ? [
+            [
+              formatComposerContextHref(reference.kind, reference.contextId),
+              formatComposerContextReference({ ...reference, label: record.label }),
+            ],
+          ]
+        : [];
+    }),
+  );
+  return {
+    linkTextByUrl,
+    htmlAttributes: {
+      "data-t3-context-fragment": encodeURIComponent(encodedFragment),
+    },
+    mimeTypes: { [COMPOSER_CONTEXT_PASTEBOARD_TYPE]: encodedFragment },
+  };
 }
 
 function checkAborted(signal: AbortSignal): void {
