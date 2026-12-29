@@ -51,6 +51,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
 import * as RemoteProfileSkills from "../workspace/RemoteProfileSkills.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -1167,6 +1168,18 @@ export const layer: Layer.Layer<
               .findThread(lineage.parentThreadId!)
               .pipe(Effect.orElseSucceed(() => null))
           : null;
+      const wantsRemoteWorktree =
+        worktreePath !== null &&
+        (isRemoteBound ||
+          Object.hasOwn(bindings.value, projectId) ||
+          RemoteBinding.isRemotePlaceholderPath(cwd));
+      let remoteManagedWorktreesSupported = false;
+      if (wantsRemoteWorktree && cwd !== undefined) {
+        const probeResult = yield* inWorkspace(
+          RemoteGitAdapter.probeRemoteManagedWorktreesSupportedIfRemote(cwd),
+        ).pipe(Effect.option);
+        remoteManagedWorktreesSupported = Option.isSome(probeResult) && probeResult.value === true;
+      }
       const selected = yield* Effect.try({
         try: () =>
           RemoteBinding.selectBinding(
@@ -1200,12 +1213,33 @@ export const layer: Layer.Layer<
                 : undefined,
               expectedDelegateTargetDigest: projection.thread.remoteDelegateTargetDigest,
               requireRemote: isRemoteBound,
+              ...(wantsRemoteWorktree
+                ? {
+                    isolation: "remote_worktree" as const,
+                    managedWorktreesSupported: remoteManagedWorktreesSupported,
+                  }
+                : {}),
             },
           ),
-        catch: RemoteBinding.unavailable,
-      }).pipe(Effect.option);
-      if (Option.isNone(selected)) return yield* failRemote();
-      const remote = selected.value;
+        catch: (cause) =>
+          cause instanceof Error &&
+          cause.message === RemoteBinding.REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE
+            ? cause
+            : RemoteBinding.unavailable(),
+      }).pipe(Effect.result);
+      if (selected._tag === "Failure") {
+        if (selected.failure instanceof Error) {
+          routes?.markRemote(threadId);
+          return yield* settleStartFailure({
+            signal: "remote-unavailable",
+            title: "Remote workspace unavailable",
+            error: selected.failure,
+            message: selected.failure.message,
+          });
+        }
+        return yield* failRemote();
+      }
+      const remote = selected.success;
       if (!remote && routes?.isKnownRemote(threadId)) return yield* failRemote();
       if (remote) {
         if (!routes || !cwd || projectRecord?.deletedAt != null) return yield* failRemote();
@@ -1728,15 +1762,44 @@ export const layer: Layer.Layer<
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
         if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
+        let activeRemoteBinding = effectiveRemoteBinding;
+        let managedWorktreeProjectId: string | undefined;
+        if (wantsRemoteWorktree && worktreePath !== null) {
+          const preparedWt = yield* inWorkspace(
+            RemoteGitAdapter.prepareRemoteManagedWorktreeIfRemote({
+              cwd,
+              sourcePath: worktreePath,
+            }),
+          ).pipe(Effect.result);
+          if (preparedWt._tag === "Failure" || preparedWt.success === null) {
+            routes.markRemote(threadId);
+            const detail =
+              preparedWt._tag === "Failure"
+                ? preparedWt.failure.detail
+                : RemoteBinding.REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE;
+            return yield* settleStartFailure({
+              signal: "remote-unavailable",
+              title: "Remote workspace unavailable",
+              error: new Error(detail),
+              message: detail,
+            });
+          }
+          managedWorktreeProjectId = preparedWt.success.remoteProjectId;
+          activeRemoteBinding = {
+            ...effectiveRemoteBinding,
+            remoteProject: managedWorktreeProjectId,
+          };
+        }
         const prepared = yield* inWorkspace(
-          RemoteBinding.prepareRemote(effectiveRemoteBinding, cwd, projectId),
+          RemoteBinding.prepareRemote(activeRemoteBinding, cwd, projectId),
         ).pipe(Effect.option);
         if (Option.isNone(prepared)) return yield* failRemote();
+        const runCleanupPromise = Effect.runPromiseWith(yield* Effect.context<never>());
         const acquired = yield* Effect.tryPromise({
           try: async (signal) => {
             lease.release = await routes.bindWithQueue(
               threadId,
-              effectiveRemoteBinding,
+              activeRemoteBinding,
               prepared.value,
               run.id,
               {
@@ -1746,6 +1809,23 @@ export const layer: Layer.Layer<
                   parentThread !== null && parentThread.projectId === projectId
                     ? (lineage.parentThreadId ?? undefined)
                     : undefined,
+                ...(managedWorktreeProjectId !== undefined
+                  ? {
+                      isolation: "remote_worktree" as const,
+                      managedWorktreesSupported: true,
+                      worktreeProjectId: managedWorktreeProjectId,
+                      onWorktreeCleanup: async (wtProjId) => {
+                        await runCleanupPromise(
+                          inWorkspace(
+                            RemoteGitAdapter.removeRemoteManagedWorktreeIfRemote({
+                              cwd,
+                              worktreeProjectId: wtProjId,
+                            }),
+                          ),
+                        );
+                      },
+                    }
+                  : {}),
               },
               { signal },
             );

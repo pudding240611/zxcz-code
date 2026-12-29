@@ -1632,10 +1632,10 @@ export function parseZxczExperimentalCapabilities(
 ): ZxczExperimentalCapabilities {
   const caps = asJsonRecord(initRes.capabilities);
   const experimental = asJsonRecord(caps?.experimental);
-  const zxcz = asJsonRecord(experimental?.zxcz) ?? asJsonRecord(experimental?.["zxcz-v1"]);
+  const zxcz = asJsonRecord(experimental?.zxcz);
   return {
     remoteCheckpoints: zxcz?.remote_checkpoints === true,
-    managedWorktrees: zxcz?.managed_worktrees === true || zxcz?.remote_worktree === true,
+    managedWorktrees: zxcz?.managed_worktrees === true,
   };
 }
 
@@ -2323,8 +2323,10 @@ async function withReadOnlyMcpClient<A>(
   opDiag?: {
     readonly phase: RemoteGitOperationPhase;
     readonly fileCount?: ((result: A) => number | undefined) | undefined;
+    readonly timeoutMs?: number | undefined;
   },
 ): Promise<A> {
+  const effectiveTimeoutMs = opDiag?.timeoutMs ?? READONLY_TIMEOUT_MS;
   const opStartedAt = diag.enabled && opDiag ? performance.now() : 0;
   let rpcCount = 0;
   let lastSessionReused = false;
@@ -2362,7 +2364,7 @@ async function withReadOnlyMcpClient<A>(
       const callSignal = AbortSignal.any([
         interrupt,
         abort.signal,
-        AbortSignal.timeout(READONLY_TIMEOUT_MS),
+        AbortSignal.timeout(effectiveTimeoutMs),
       ]);
       try {
         const session = await initReadOnlyMcpSession(
@@ -2391,7 +2393,7 @@ async function withReadOnlyMcpClient<A>(
     const tokenHash = NodeCrypto.createHash("sha256").update(token).digest("hex");
     const key = `${binding.mcpEndpoint}\0${binding.remoteProject}\0${tokenHash}`;
 
-    const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(READONLY_TIMEOUT_MS)]);
+    const callSignal = AbortSignal.any([interrupt, AbortSignal.timeout(effectiveTimeoutMs)]);
     const runAttempt = async (allowEvictRetry: boolean): Promise<A> => {
       const { session, reused } = await acquirePooledReadOnlySession(
         bucket,
@@ -4825,6 +4827,8 @@ export interface RemoveRemoteManagedWorktreeResult {
 const SAFE_CHECKPOINT_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_RUNNER_TURN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_WORKTREE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// Exceeds Runner's 60s CHECKPOINT_OP_WAIT_SECS so hub HTTP calls do not time out prematurely.
+const HUB_INTERNAL_RPC_TIMEOUT_MS = 70_000;
 
 export function toRemoteCheckpointTurnId(checkpointId: string): string {
   const trimmed = checkpointId.trim();
@@ -4999,8 +5003,10 @@ export const captureRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.captu
                 ? { max_new_file_size_bytes: input.maxNewFileSizeBytes }
                 : {}),
             });
-            const returnedTurnId = sanitizeOptionalBoundedString(output.turn_id, 128);
-            if (returnedTurnId !== null && returnedTurnId !== turnId) {
+            if (
+              output.turn_id !== undefined &&
+              (typeof output.turn_id !== "string" || output.turn_id !== turnId)
+            ) {
               throw makeUserGitError("Remote checkpoint capture target mismatch.");
             }
             const rawTreeOid = typeof output.tree_oid === "string" ? output.tree_oid : undefined;
@@ -5028,7 +5034,7 @@ export const captureRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.captu
             } satisfies CaptureRemoteCheckpointResult;
           },
           options?.enableSessionPool,
-          { phase: "git_rpc" },
+          { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
         ),
       catch: (cause) =>
         makeGitCommandError(
@@ -5113,8 +5119,7 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
             if (output.restored !== true) {
               throw makeUserGitError("Remote runner did not confirm checkpoint restore.");
             }
-            const returnedTurnId = sanitizeOptionalBoundedString(output.turn_id, 128);
-            if (returnedTurnId !== turnId) {
+            if (typeof output.turn_id !== "string" || output.turn_id !== turnId) {
               throw makeUserGitError("Remote checkpoint restore target mismatch.");
             }
             invalidateRemoteGitCacheForProject(
@@ -5129,7 +5134,7 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
             } satisfies RestoreRemoteCheckpointResult;
           },
           options?.enableSessionPool,
-          { phase: "git_rpc" },
+          { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
         ),
       catch: (cause) =>
         makeGitCommandError(
@@ -5207,7 +5212,7 @@ export const deleteRemoteCheckpointsOlderThanIfRemote = Effect.fn(
           return { deletedCount, keptCount } satisfies DeleteRemoteCheckpointsResult;
         },
         options?.enableSessionPool,
-        { phase: "git_rpc" },
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
       ),
     catch: (cause) =>
       makeGitCommandError(
@@ -5279,7 +5284,7 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
               : {}),
           });
           const remoteProjectId = normalizeManagedWorktreeProjectId(
-            output.id ?? output.project_id,
+            output.id,
             ctx.binding.runnerId,
           );
           if (remoteProjectId === null) {
@@ -5291,7 +5296,7 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
           return { remoteProjectId, path } satisfies PrepareRemoteManagedWorktreeResult;
         },
         options?.enableSessionPool,
-        { phase: "git_rpc" },
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
       ),
     catch: (cause) =>
       makeGitCommandError(
@@ -5366,7 +5371,7 @@ export const removeRemoteManagedWorktreeIfRemote = Effect.fn(
           return { removed: true } satisfies RemoveRemoteManagedWorktreeResult;
         },
         options?.enableSessionPool,
-        { phase: "git_rpc" },
+        { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
       ),
     catch: (cause) =>
       makeGitCommandError(

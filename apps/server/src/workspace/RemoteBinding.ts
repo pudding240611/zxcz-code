@@ -394,11 +394,13 @@ export function selectBinding(
   ) {
     throw new Error("Remote target binding changed since delegation");
   }
-  if (worktree || !isValidPlaceholderPath(cwd, projectId)) throw new Error("Invalid placeholder");
   const isChild = parentId !== null || isCrossHubDelegated;
   const wantsRemoteWorktree = options?.isolation === "remote_worktree";
   if (wantsRemoteWorktree && options?.managedWorktreesSupported !== true) {
     throw new Error(REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE);
+  }
+  if ((worktree && !wantsRemoteWorktree) || !isValidPlaceholderPath(cwd, projectId)) {
+    throw new Error("Invalid placeholder");
   }
   const canKeepWrite =
     !isCrossHubDelegated &&
@@ -427,6 +429,8 @@ interface RouteEntry {
   readonly ownerRunId: RunId | undefined;
   released: boolean;
   fenced: boolean;
+  rollbackPinCount: number;
+  pendingWorktreeCleanup: boolean;
   stopping: Promise<RemoteStopResult> | undefined;
   reconciling: Promise<RemoteStopResult> | undefined;
   unconfirmedStop: boolean;
@@ -766,6 +770,8 @@ export class RemoteRoutes {
         ownerRunId: p.ownerRunId,
         released: true,
         fenced: true,
+        rollbackPinCount: 0,
+        pendingWorktreeCleanup: p.pendingWorktreeCleanup === true,
         stopping: undefined,
         reconciling: undefined,
         unconfirmedStop: p.unconfirmedStop,
@@ -850,6 +856,7 @@ export class RemoteRoutes {
     if (
       !unconfirmedStop &&
       !entry.needsReconcile &&
+      !entry.pendingWorktreeCleanup &&
       !pendingWork &&
       activeJobIds.length === 0 &&
       !contradictedJobIds &&
@@ -890,6 +897,7 @@ export class RemoteRoutes {
       ...(entry.worktreeProjectId !== undefined
         ? { worktreeProjectId: entry.worktreeProjectId }
         : {}),
+      ...(entry.pendingWorktreeCleanup ? { pendingWorktreeCleanup: true } : {}),
       ...(entry.ownerRunId !== undefined ? { ownerRunId: entry.ownerRunId } : {}),
       activeJobIds,
       ...(exp?.ownedJobIds?.length ? { ownedJobIds: [...exp.ownedJobIds] } : {}),
@@ -945,9 +953,35 @@ export class RemoteRoutes {
     return false;
   }
 
-  private triggerWorktreeCleanup(entry: RouteEntry, notifyAfter: boolean): void {
-    const finish = () => {
+  private triggerWorktreeCleanup(entry: RouteEntry, notifyAfter: boolean, thread?: ThreadId): void {
+    const finishSuccess = () => {
+      entry.pendingWorktreeCleanup = false;
       this.cleaningWorktrees.delete(entry.lockKey);
+      if (thread !== undefined && this.pendingStopEntries.get(thread) === entry) {
+        this.pendingStopEntries.delete(thread);
+      }
+      if (entry.binding.access === "write") {
+        this.persistState(thread);
+      }
+      if (notifyAfter) {
+        this.notifyNextWriteWaiter(entry.lockKey);
+      }
+    };
+    const finishFailure = (registered: {
+      readonly targetId: string;
+      readonly cleanup: (worktreeProjectOrId: string) => void | Promise<void>;
+    }) => {
+      // Retain pending cleanup obligation so reconciliation or restart can retry removal.
+      entry.pendingWorktreeCleanup = true;
+      entry.needsReconcile = true;
+      this.worktreeCleanups.set(entry.lockKey, registered);
+      if (thread !== undefined) {
+        this.pendingStopEntries.set(thread, entry);
+      }
+      this.cleaningWorktrees.delete(entry.lockKey);
+      if (entry.binding.access === "write") {
+        this.persistState();
+      }
       if (notifyAfter) {
         this.notifyNextWriteWaiter(entry.lockKey);
       }
@@ -963,18 +997,29 @@ export class RemoteRoutes {
       return;
     }
     this.worktreeCleanups.delete(entry.lockKey);
+    entry.pendingWorktreeCleanup = true;
+    if (thread !== undefined) {
+      this.pendingStopEntries.set(thread, entry);
+    }
+    if (entry.binding.access === "write") {
+      this.persistState();
+    }
     // Seal this worktree lockKey until async cleanup settles so no new writer overlaps with removal.
     this.cleaningWorktrees.add(entry.lockKey);
     try {
       const maybePromise = registered.cleanup(registered.targetId);
-      if (maybePromise && typeof (maybePromise as Promise<void>).finally === "function") {
-        void (maybePromise as Promise<void>).catch(() => undefined).finally(finish);
+      if (maybePromise && typeof (maybePromise as Promise<void>).then === "function") {
+        void (maybePromise as Promise<void>).then(
+          () => finishSuccess(),
+          () => finishFailure(registered),
+        );
         return;
       }
     } catch {
-      // Worktree cleanup must never prevent releasing the write lease or waking queued waiters.
+      finishFailure(registered);
+      return;
     }
-    finish();
+    finishSuccess();
   }
   private notifyNextWriteWaiter(lockKey: string): void {
     if (this.writers.has(lockKey) || this.cleaningWorktrees.has(lockKey)) return;
@@ -993,10 +1038,10 @@ export class RemoteRoutes {
     }
     this.writeLockQueues.delete(lockKey);
   }
-  private releaseWriterLock(entry: RouteEntry): void {
+  private releaseWriterLock(entry: RouteEntry, thread?: ThreadId): void {
     const target = entry.lockKey;
     if (entry.binding.access !== "write" || this.writers.get(target)?.lease !== entry.lease) {
-      this.triggerWorktreeCleanup(entry, false);
+      this.triggerWorktreeCleanup(entry, false, thread);
       return;
     }
     const borrowed = entry.borrowedFromParent;
@@ -1038,7 +1083,7 @@ export class RemoteRoutes {
           leaseHolderKind: "delegated_child",
         });
       }
-      this.triggerWorktreeCleanup(entry, true);
+      this.triggerWorktreeCleanup(entry, true, thread);
       return;
     }
     this.writers.delete(target);
@@ -1054,7 +1099,7 @@ export class RemoteRoutes {
         leaseHolderKind: "top_level",
       });
     }
-    this.triggerWorktreeCleanup(entry, true);
+    this.triggerWorktreeCleanup(entry, true, thread);
   }
   isWriteHandedOff(thread: ThreadId): boolean {
     this.pruneSettledPendingEntries();
@@ -1147,7 +1192,29 @@ export class RemoteRoutes {
           entry.lease === existingWriter.lease &&
           entry.binding.access === "write"
         ) {
-          return () => {};
+          entry.rollbackPinCount += 1;
+          let pinReleased = false;
+          return () => {
+            if (pinReleased) return;
+            pinReleased = true;
+            entry.rollbackPinCount = Math.max(0, entry.rollbackPinCount - 1);
+            if (
+              entry.rollbackPinCount === 0 &&
+              entry.released &&
+              entry.stopping === undefined &&
+              entry.reconciling === undefined &&
+              !entry.unconfirmedStop &&
+              !entry.needsReconcile &&
+              !this.entryHasPendingWork(entry)
+            ) {
+              if (this.pendingStopEntries.get(thread) === entry) {
+                this.pendingStopEntries.delete(thread);
+              }
+              this.detachStateListener(entry);
+              this.releaseWriterLock(entry, thread);
+              this.persistState(thread);
+            }
+          };
         }
       }
       throw new Error(
@@ -1165,6 +1232,56 @@ export class RemoteRoutes {
         this.notifyNextWriteWaiter(lockKey);
       }
     };
+  }
+  markRollbackIndeterminate(
+    thread: ThreadId,
+    binding: RemoteBinding,
+    worktreeProjectId?: string,
+  ): void {
+    const lockKey = resolveWriterLockKey(binding.remoteProject, worktreeProjectId);
+    const active = this.routes.get(thread);
+    if (active && active.lockKey === lockKey) {
+      active.unconfirmedStop = true;
+      active.needsReconcile = true;
+      this.pendingStopEntries.set(thread, active);
+      this.persistState();
+      return;
+    }
+    const existingPending = this.pendingStopEntries.get(thread);
+    if (existingPending && existingPending.lockKey === lockKey) {
+      existingPending.unconfirmedStop = true;
+      existingPending.needsReconcile = true;
+      this.persistState();
+      return;
+    }
+    const lease = Symbol("remote-rollback-indeterminate-lease");
+    const indeterminateEntry: RouteEntry = {
+      binding,
+      lockKey,
+      worktreeId: undefined,
+      worktreeProjectId,
+      projectId: undefined,
+      cwd: undefined,
+      proxy: undefined,
+      persistedState: undefined,
+      lease,
+      ownerRunId: undefined,
+      released: true,
+      fenced: true,
+      rollbackPinCount: 0,
+      pendingWorktreeCleanup: false,
+      stopping: undefined,
+      reconciling: undefined,
+      unconfirmedStop: true,
+      needsReconcile: true,
+      unsubscribeStateChange: undefined,
+      handedOffTo: undefined,
+      borrowedFromParent: undefined,
+    };
+    this.knownRemoteThreads.add(thread);
+    this.pendingStopEntries.set(thread, indeterminateEntry);
+    this.writers.set(lockKey, { lease, threadId: thread });
+    this.persistState();
   }
   writeLockQueueDepth(remoteProject: string, worktreeProjectOrId?: string): number {
     const lockKey =
@@ -1242,6 +1359,8 @@ export class RemoteRoutes {
     for (const [thread, pending] of this.pendingStopEntries.entries()) {
       if (
         pending.released &&
+        pending.rollbackPinCount === 0 &&
+        !pending.pendingWorktreeCleanup &&
         pending.stopping === undefined &&
         pending.reconciling === undefined &&
         !pending.unconfirmedStop &&
@@ -1254,7 +1373,7 @@ export class RemoteRoutes {
         if (!this.hasActiveRoute(thread)) {
           this.recordConfirmedStop(thread, pending.ownerRunId);
         }
-        this.releaseWriterLock(pending);
+        this.releaseWriterLock(pending, thread);
         if (pending.binding.access === "write") this.persistState(thread);
       }
     }
@@ -1295,6 +1414,8 @@ export class RemoteRoutes {
     const active = this.routes.get(thread);
     if (active === undefined) return;
     if (
+      active.rollbackPinCount > 0 ||
+      active.pendingWorktreeCleanup ||
       active.stopping !== undefined ||
       active.reconciling !== undefined ||
       active.unconfirmedStop ||
@@ -1312,7 +1433,7 @@ export class RemoteRoutes {
     if (this.pendingStopEntries.get(thread)?.lease === active.lease) {
       this.pendingStopEntries.delete(thread);
     }
-    this.releaseWriterLock(active);
+    this.releaseWriterLock(active, thread);
     if (active.binding.access === "write") this.persistState(thread);
   }
   markRemote(thread: ThreadId): void {
@@ -1790,6 +1911,7 @@ export class RemoteRoutes {
       handoffParent.binding.access === "write" &&
       handoffParent.borrowedFromParent === undefined &&
       handoffParent.handedOffTo === undefined &&
+      handoffParent.rollbackPinCount === 0 &&
       handoffParent.stopping === undefined &&
       handoffParent.reconciling === undefined &&
       !handoffParent.unconfirmedStop &&
@@ -1919,6 +2041,8 @@ export class RemoteRoutes {
       ownerRunId,
       released: false,
       fenced: false,
+      rollbackPinCount: 0,
+      pendingWorktreeCleanup: false,
       stopping: undefined,
       reconciling: undefined,
       unconfirmedStop: false,
@@ -1944,7 +2068,10 @@ export class RemoteRoutes {
       proxy.close();
       // Only clear if this lease still owns the route/writer lock so stale attempts cannot evict newer ones.
       if (this.routes.get(thread)?.lease === lease) this.routes.delete(thread);
-      const hasPending = Boolean(proxy.hasPendingStopWork?.()) || entry.unconfirmedStop;
+      const hasPending =
+        Boolean(proxy.hasPendingStopWork?.()) ||
+        entry.unconfirmedStop ||
+        entry.rollbackPinCount > 0;
       if (hasPending || entry.stopping) {
         this.pendingStopEntries.set(thread, entry);
       } else {
@@ -1955,10 +2082,12 @@ export class RemoteRoutes {
         if (!this.hasActiveRoute(thread)) {
           this.recordConfirmedStop(thread, entry.ownerRunId);
         }
-        this.releaseWriterLock(entry);
+        this.releaseWriterLock(entry, thread);
       }
       if (effectiveBinding.access === "write")
-        this.persistState(hasPending || entry.stopping ? undefined : thread);
+        this.persistState(
+          hasPending || entry.stopping || entry.pendingWorktreeCleanup ? undefined : thread,
+        );
     };
   }
 

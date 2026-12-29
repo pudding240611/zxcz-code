@@ -64,6 +64,9 @@ export interface RemoteCheckpointRollbackHooksShape {
     threadId: ThreadId,
     binding: RemoteBinding.RemoteBinding,
   ) => () => void;
+  readonly markRollbackIndeterminate?:
+    | ((threadId: ThreadId, binding: RemoteBinding.RemoteBinding) => void)
+    | undefined;
   readonly transportOptions?: RemoteGitAdapter.RemoteGitTransportOptions | undefined;
 }
 
@@ -82,6 +85,8 @@ export function makeRemoteCheckpointRollbackHooks(
         ? routes.hasActiveOrUnconfirmedJobsForProject(threadId, remoteProject)
         : routes.hasActiveOrUnconfirmedJobs(threadId) || routes.isWriteHandedOff(threadId),
     acquireWriteLock: (threadId, binding) => routes.acquireRollbackWriteLock(threadId, binding),
+    markRollbackIndeterminate: (threadId, binding) =>
+      routes.markRollbackIndeterminate(threadId, binding),
     ...(transportOptions !== undefined ? { transportOptions } : {}),
   };
 }
@@ -359,6 +364,7 @@ export const layer: Layer.Layer<
         projections,
         projects,
         path,
+        isRemoteWorkspace,
       });
       const sharedWorkspace = () =>
         new CheckpointRollbackExecutionError({
@@ -605,16 +611,27 @@ export const layer: Layer.Layer<
               Effect.provideService(ServerConfig.ServerConfig, serverConfig),
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
-              Effect.mapError(
-                (err) =>
-                  new CheckpointRollbackExecutionError({
-                    reason: "rollback-target-invalid",
-                    threadId: input.threadId,
-                    providerThreadId: input.providerThreadId,
-                    checkpointId: input.checkpointId,
-                    cause: new Error(err.detail),
-                  }),
-              ),
+              Effect.mapError((err) => {
+                const lower = err.detail.toLowerCase();
+                if (
+                  lower.includes("timeout") ||
+                  lower.includes("timed out") ||
+                  lower.includes("operation_indeterminate") ||
+                  lower.includes("abort")
+                ) {
+                  remoteHooks.value.markRollbackIndeterminate?.(
+                    input.threadId,
+                    resolvedRemoteBinding,
+                  );
+                }
+                return new CheckpointRollbackExecutionError({
+                  reason: "rollback-target-invalid",
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThreadId,
+                  checkpointId: input.checkpointId,
+                  cause: new Error(err.detail),
+                });
+              }),
             );
             if (remoteRestored === null) {
               return yield* new CheckpointRollbackExecutionError({

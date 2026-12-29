@@ -892,10 +892,9 @@ export const layer: Layer.Layer<
         // Stopped runs capture rollback points for the next message; enqueue before later starts on this effect lane.
         const finalization = {
           effects:
-            input.remoteWorkspace !== true &&
-            (input.terminal.status === "completed" ||
-              input.terminal.status === "interrupted" ||
-              input.terminal.status === "cancelled")
+            input.terminal.status === "completed" ||
+            input.terminal.status === "interrupted" ||
+            input.terminal.status === "cancelled"
               ? [
                   {
                     id: `effect:checkpoint.capture:${input.run.id}`,

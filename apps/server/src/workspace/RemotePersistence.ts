@@ -63,6 +63,7 @@ const persistedUnsettledWorkspaceSchema = Schema.Struct({
   cwd: Schema.optional(Schema.String),
   worktreeId: Schema.optional(Schema.String),
   worktreeProjectId: Schema.optional(Schema.String),
+  pendingWorktreeCleanup: Schema.optional(Schema.Boolean),
   ownerRunId: Schema.optional(RunId),
   activeJobIds: Schema.Array(Schema.String),
   ownedJobIds: Schema.optional(Schema.Array(Schema.String)),

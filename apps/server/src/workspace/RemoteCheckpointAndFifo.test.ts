@@ -166,13 +166,14 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
         },
       }),
     ).toEqual({ remoteCheckpoints: true, managedWorktrees: true });
+    // Strict contract: non-canonical aliases must not be accepted.
     expect(
       parseZxczExperimentalCapabilities({
         capabilities: {
           experimental: { "zxcz-v1": { remote_checkpoints: true, remote_worktree: true } },
         },
       }),
-    ).toEqual({ remoteCheckpoints: true, managedWorktrees: true });
+    ).toEqual({ remoteCheckpoints: false, managedWorktrees: false });
     expect(parseZxczExperimentalCapabilities({})).toEqual({
       remoteCheckpoints: false,
       managedWorktrees: false,
@@ -404,6 +405,25 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
             ),
           );
           expect(mismatchErr.detail).toContain("target mismatch");
+
+          // Strict turn_id equality: whitespace-padded turn_id must be rejected.
+          const paddedTurnIdTransport = makeCheckpointMcpTransport(
+            () => ({ output: { turn_id: " cp_1 ", restored: true } }),
+            { remoteCheckpoints: true },
+          );
+          const paddedErr = yield* Effect.flip(
+            restoreRemoteCheckpointIfRemote(
+              {
+                cwd: fixture.placeholder,
+                threadId: "t1",
+                checkpointId: "cp_1",
+                hasActiveRemoteJobs: false,
+                holdsWriteLock: true,
+              },
+              { transport: paddedTurnIdTransport, enableSessionPool: false },
+            ),
+          );
+          expect(paddedErr.detail).toContain("target mismatch");
         }).pipe(Effect.provide(fixture.layer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -576,6 +596,38 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
     await expect(timedOutWait).rejects.toThrow(REMOTE_WRITE_LOCK_TIMEOUT_MESSAGE);
     expect(routes.writeLockQueueDepth(REMOTE_PROJECT)).toBe(0);
     holder2();
+
+    // Same-thread rollback pin prevents mid-rollback lock release and child handoff.
+    const pinnedThread = ThreadId.make("thread-rollback-pinned");
+    const releasePinnedRoute = routes.bind(pinnedThread, WRITE_BINDING, makeProxy());
+    const releaseRollbackPin = routes.acquireRollbackWriteLock(pinnedThread, WRITE_BINDING);
+    // Child handoff is blocked while rollback pin is active.
+    expect(() =>
+      routes.bind(ThreadId.make("thread-pinned-child"), WRITE_BINDING, makeProxy(), undefined, {
+        parentThreadId: pinnedThread,
+      }),
+    ).toThrow("Remote workspace busy");
+    // Releasing the route mid-rollback keeps the write lock held until the rollback pin releases.
+    releasePinnedRoute();
+    expect(() =>
+      routes.bind(ThreadId.make("thread-mid-rollback-intruder"), WRITE_BINDING, makeProxy()),
+    ).toThrow("Remote workspace busy");
+    releaseRollbackPin();
+    // Now the lock is cleanly released.
+    const releaseAfterPin = routes.bind(
+      ThreadId.make("thread-after-pin"),
+      WRITE_BINDING,
+      makeProxy(),
+    );
+    releaseAfterPin();
+
+    // Indeterminate rollback marks thread needsReconcile and holds the write lock.
+    const indetThread = ThreadId.make("thread-indet");
+    routes.markRollbackIndeterminate(indetThread, WRITE_BINDING);
+    expect(routes.needsReconcile(indetThread)).toBe(true);
+    expect(() =>
+      routes.bind(ThreadId.make("thread-after-indet"), WRITE_BINDING, makeProxy()),
+    ).toThrow(/unsettled|busy/i);
 
     // NaN constructor/timeout options safely fall back to finite defaults.
     const routesNaN = new RemoteRoutes({ maxWriteLockQueueSize: Number.NaN });

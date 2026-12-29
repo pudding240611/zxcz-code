@@ -16897,10 +16897,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (command.restoreFiles === false || restoresRepositories)
         )
       ) {
+        const cause =
+          isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "missing"
+            ? "This remote runner does not support file-level checkpoint restore (missing snapshot). Rewind the conversation without restoring files instead."
+            : `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`;
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`,
+          cause,
         });
       }
       const targetScope = projection.checkpointScopes.find(
@@ -16938,6 +16942,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             path,
             fileSystem,
             projections: projectionStore,
+            isRemoteWorkspace: isRemoteTarget && hasValidRemoteBinding,
           },
         ).pipe(
           Effect.mapError(
