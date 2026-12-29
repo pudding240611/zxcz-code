@@ -1220,4 +1220,94 @@ describe("makeManagedServerProvider", () => {
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "transitions snapshot to error/unauthenticated when usage-only refresh reports authExpired",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({
+              ...refreshedSnapshot,
+              status: "ready",
+              auth: { status: "authenticated", email: "user@example.com", label: "Plus" },
+            }),
+            checkUsageLimits: Effect.succeed({
+              usageLimits: {
+                checkedAt: "2026-04-10T00:06:00.000Z",
+                windows: [],
+                unavailable: { reason: "probeFailed", message: "JSON-RPC -32603" },
+              },
+              authExpired: {
+                message:
+                  "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+              },
+            }),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          yield* provider.refreshUsage!;
+          const expired = yield* provider.getSnapshot;
+          assert.strictEqual(expired.status, "error");
+          assert.strictEqual(expired.auth.status, "unauthenticated");
+          assert.strictEqual(expired.auth.email, "user@example.com");
+          assert.ok(expired.message?.includes("authentication expired or was revoked"));
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "ignores a late authExpired usage probe that started before a full refresh re-authenticated the same account",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const probeEntered = yield* Deferred.make<void>();
+          const releaseStaleProbe = yield* Deferred.make<void>();
+          const authenticatedSnapshot = {
+            ...refreshedSnapshot,
+            status: "ready" as const,
+            auth: { status: "authenticated" as const, email: "user@example.com", label: "Plus" },
+          };
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed(authenticatedSnapshot),
+            checkUsageLimits: Deferred.succeed(probeEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseStaleProbe)),
+              Effect.as({
+                usageLimits: {
+                  checkedAt: "2026-04-10T00:06:00.000Z",
+                  windows: [],
+                  unavailable: { reason: "probeFailed" as const, message: "JSON-RPC -32603" },
+                },
+                authExpired: {
+                  message:
+                    "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                },
+              }),
+            ),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          const staleUsageFiber = yield* provider.refreshUsage!.pipe(Effect.forkChild);
+          yield* Deferred.await(probeEntered);
+          // Full refresh completes after re-authentication for the same email while the old usage probe is still in flight.
+          yield* provider.refresh;
+          yield* Deferred.succeed(releaseStaleProbe, undefined);
+          yield* Fiber.join(staleUsageFiber);
+          const finalSnapshot = yield* provider.getSnapshot;
+          assert.strictEqual(finalSnapshot.status, "ready");
+          assert.strictEqual(finalSnapshot.auth.status, "authenticated");
+          assert.strictEqual(finalSnapshot.auth.email, "user@example.com");
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

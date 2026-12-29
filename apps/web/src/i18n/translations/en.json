@@ -2034,6 +2034,7 @@
   "dec509ec41570c46": "Open app",
   "60e61c1f47ab5efe": "Toggle task",
   "db0b0f5af59690af": "Thread",
+  "707dcfa79035726d": "Unable to open file",
   "302b55f66796f688": "Unable to link pull request",
   "28e9aee059c43f2a": "Unable to unlink pull request",
   "33e75f56788514b7": "Mermaid diagram",
@@ -2470,7 +2471,6 @@
   "693e5ab425b5ca03": "Updated {ref} from upstream",
   "21c91dccca84c8c7": "{ref} is already synchronized.",
   "b878f0bae5cf772e": "Editor opening is unavailable.",
-  "707dcfa79035726d": "Unable to open file",
   "0282c27e763f6e1d": "Git initialization failed",
   "72941c977ef9beab": "Detached HEAD: create and check out a branch to enable push and {term, select, mr {merge request} cr {change request} other {pull request}} actions.",
   "9130ab3c1d3a51e4": "Git actions for {name}",
@@ -9876,6 +9876,7 @@
   "4b49b8d743979dd1": "Complete sign-in in the terminal below.",
   "11397d63b896f93a": "Open your browser to sign in, then paste the code below.",
   "857854730cc338c2": "Enter your credentials below.",
+  "c2c378726cf1c487": "Session expired or revoked. Re-authenticate on {environment}.",
   "72e721333daf10c0": "Signed in.",
   "2e5faa8c1b194a16": "Discovering sign-in methods…",
   "300d4800cd6292f9": "No in-app sign-in advertised. Follow the provider's docs to finish setup.",
@@ -9891,6 +9892,9 @@
   "5bee53e8f73ed9c6": "Could not copy the sign-in link.",
   "31ec0bc3424717ae": "Cancel sign-in",
   "0af35846388d7fdf": "Start a new Codex sign-in on {environment}? Starting Codex CLI sign-in clears the current login even if you cancel.",
+  "7ebc969bc2a0ffad": "Start a new {provider} sign-in on {environment}? Running threads sharing this login may be interrupted.",
+  "eca9d366156febf4": "Re-authenticate",
+  "421b7cb4d98385f6": "Re-authenticate / Switch account",
   "99bb27b91bab1824": "Change account",
   "bab85ed5989ef4df": "Retry sign-in",
   "8c4f4ec4de08ed72": "Connect",
@@ -9926,23 +9930,38 @@
     "in your browser."
   ],
   "a11d2816a2b3106c": "Loading sign-in terminal…",
-  "8caa3dc2359b28a2": [
-    "If you are remote and the browser stops on",
+  "a549425050fd5c6f": [
+    "On a remote Hub, if the browser stops on",
     " ",
     {
       "t": "code",
       "i": 1,
       "c": [
-        "localhost:",
+        "http://127.0.0.1:",
         {
           "i": 2,
           "k": "_gt_value_2",
           "v": "v"
         },
-        "/auth/callback"
+        "/auth/callback?..."
       ]
     },
-    ", paste that full redirect URL (including query parameters) here."
+    " ",
+    "(or",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": [
+        "localhost:",
+        {
+          "i": 4,
+          "k": "_gt_value_4",
+          "v": "v"
+        }
+      ]
+    },
+    "), paste the full redirect URL from the address bar here."
   ],
   "b2f7638eb3def111": "If the final localhost page does not load, paste its full URL here.",
   "c749e91a6fec5cf9": "Clear {field}",
@@ -10162,6 +10181,7 @@
   "0e6c155d1fa85649": "Decrease provider health check interval",
   "aca42a9ff5f0242d": "Provider health check interval in seconds",
   "6d23b21d23259063": "Increase provider health check interval",
+  "141afc882933c375": "Provider sign-in failed",
   "8188ba79577edefb": "Cursor account",
   "bf587581b2a3d24d": "Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in.",
   "b0481e41f335f1d2": "Reset {provider} provider settings to default",
@@ -12395,6 +12415,9 @@
   "8616e4ebc7424ed0": "This provider is installed but disabled for new sessions in zxcz Code.",
   "a887d07963e1f028": "Not found",
   "d49898dcd40e6332": "CLI not detected on PATH.",
+  "dabdfbf608a7a154": "Re-authentication required · {method}",
+  "e4fbc8142ffca5a3": "Re-authentication required",
+  "e77e4adb0b35aae5": "Session expired or revoked. Sign in again.",
   "b2768aa900b19198": "Not authenticated · {method}",
   "24a4bbee246a576f": "Installed · Sign-in not checked",
   "0e56ea6a22e303ca": "Needs attention",

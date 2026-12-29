@@ -32,6 +32,7 @@ import { claudeUsageReader } from "./claudeUsage.ts";
 import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
+import { isProviderAuthExpiredError } from "../providerAuthExpiry.ts";
 import {
   checkClaudeProviderStatus,
   makePendingClaudeProvider,
@@ -365,7 +366,16 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ).pipe(Effect.result);
       if (!(yield* quotaAllowed)) return undefined;
       if (probed._tag === "Failure") {
-        return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+        const usageLimits = makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+        return isProviderAuthExpiredError(probed.failure)
+          ? {
+              usageLimits,
+              authExpired: {
+                message:
+                  "Claude authentication expired or was revoked. Re-authenticate to refresh credentials.",
+              },
+            }
+          : usageLimits;
       }
       const capabilities = probed.success;
       const usesSavedOAuth =
@@ -395,6 +405,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         return {
           usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
           ...(auth ? { auth } : {}),
+          ...(capabilities.usageAuthExpired
+            ? {
+                authExpired: {
+                  message:
+                    "Claude authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                },
+              }
+            : {}),
         };
       }
       const usageLimits = yield* recordClaudeUsageResponse(scopedLimitNames, {

@@ -54,6 +54,7 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import { isProviderAuthExpiredError, isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
   claudeSignedOutMessage,
@@ -329,6 +330,7 @@ export type ClaudeCapabilitiesProbe = {
   /** OAuth applies only to firstParty; Bedrock uses external AWS credentials and omits subscription/token fields. */
   readonly apiProvider: string | undefined;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
+  readonly usageAuthExpired?: boolean | undefined;
   readonly models?: ReadonlyArray<ClaudeModelInfo>;
   /** Undefined means get_usage failed; absent windows on success mean no subscription windows, as with API keys. */
   readonly usage?: Pick<SDKControlGetUsageResponse, "rate_limits_available" | "rate_limits">;
@@ -588,6 +590,10 @@ const probeClaudeCapabilities = (
           ],
           { concurrency: "unbounded" },
         );
+        const usageAuthExpired =
+          usageResult !== undefined &&
+          Result.isFailure(usageResult) &&
+          isProviderAuthExpiredError(usageResult.failure);
         const usage =
           usageResult && Result.isSuccess(usageResult)
             ? {
@@ -616,6 +622,7 @@ const probeClaudeCapabilities = (
           slashCommands: parseClaudeInitializationCommands(init.commands),
           ...(init.models?.length ? { models: init.models } : {}),
           ...(usage ? { usage, usageCheckedAt } : {}),
+          ...(usageAuthExpired ? { usageAuthExpired: true } : {}),
           ...(effortCapSources ? { effortCapSources } : {}),
         } satisfies ClaudeCapabilitiesProbe;
       }).pipe(
@@ -907,6 +914,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     parsedVersion
       ? yield* resolveResetCredits(parsedVersion)
       : undefined;
+  const usageAuthExpired =
+    !customApiEndpoint &&
+    (capabilities.usageAuthExpired === true ||
+      isProviderAuthExpiredMessage(usageLimits.unavailable?.message));
   const provider = buildServerProvider({
     presentation: CLAUDE_PRESENTATION,
     enabled: claudeSettings.enabled,
@@ -918,14 +929,21 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probe: {
       installed: true,
       version: parsedVersion,
-      status: "ready",
+      status: usageAuthExpired ? "error" : "ready",
       auth: {
-        status: "authenticated",
+        status: usageAuthExpired ? "unauthenticated" : "authenticated",
         ...(capabilities.email ? { email: capabilities.email } : {}),
         ...(capabilities.workspaceId ? { workspaceId: capabilities.workspaceId } : {}),
         ...(authMetadata ? authMetadata : {}),
       },
-      ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
+      ...(usageAuthExpired
+        ? {
+            message:
+              "Claude authentication expired or was revoked. Re-authenticate to refresh credentials.",
+          }
+        : versionUpgradeMessage
+          ? { message: versionUpgradeMessage }
+          : {}),
       usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
     },
   });

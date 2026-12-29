@@ -50,8 +50,52 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:http[\s]+)?(?:403|5\d\d)\b/i,
+  /\bforbidden\b/i,
+  /\bservice[\s]+unavailable\b/i,
+  /\bbad[\s]+gateway\b/i,
+  /\bgateway[\s]+timeout\b/i,
+];
+
+const AUTH_EXPIRED_PATTERNS: ReadonlyArray<RegExp> = [
+  /refresh[\s_-]*token[\s_-]*(?:was[\s_-]*)?(?:revoked|expired|invalidated|reused|invalid)/i,
+  /\binvalid_grant\b/i,
+  /\binvalid_refresh_token\b/i,
+  /\b(?:oauth[\s_-]*|access[\s_-]*|id[\s_-]*)?token[\s_-]*(?:has[\s_-]*)?expired\b/i,
+  /\bsession[\s_-]*(?:has[\s_-]*)?expired\b/i,
+  /\bauthentication_error\b/i,
+  /\b(?:http[\s]+)?401\b(?:\s+unauthorized)?/i,
+  /\bauthentication[\s]+expired[\s]+or[\s]+was[\s]+revoked\b/i,
+];
+
+const USAGE_PERMISSION_CONTEXT = /\b(?:usage|quota|billing|plan|permission|scope)\b/i;
+
+export function isProviderAuthExpiredMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const trimmed = message.trim();
+  if (trimmed.length === 0) return false;
+  if (NON_AUTH_HTTP_OR_GATEWAY_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return false;
+  }
+  if (AUTH_EXPIRED_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return true;
+  }
+  return /\bunauthorized\b/i.test(trimmed) && !USAGE_PERMISSION_CONTEXT.test(trimmed);
+}
+
+export function isProviderReauthRequired(provider: ServerProvider | undefined): boolean {
+  if (!provider || !provider.enabled || !provider.installed) return false;
+  if (isProviderAuthExpiredMessage(provider.message)) return true;
+  return (
+    provider.auth.status === "unauthenticated" &&
+    isProviderAuthExpiredMessage(provider.usageLimits?.unavailable?.message)
+  );
+}
+
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
   if (provider && !provider.enabled) return "disabled";
+  if (provider && isProviderReauthRequired(provider)) return "error";
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
 }
@@ -80,6 +124,18 @@ export function getProviderSummary(
     return {
       headline: resolve(msg("Not found", { $context: "provider status, CLI is missing" })),
       detail: provider.message ?? resolve(msg("CLI not detected on PATH.")),
+    };
+  }
+  if (isProviderReauthRequired(provider)) {
+    const authLabel = providerAuthLabel(provider.auth, resolve);
+    return {
+      headline: authLabel
+        ? resolve(msg("Re-authentication required · {method}", { method: authLabel }))
+        : resolve(msg("Re-authentication required")),
+      detail:
+        provider.message ??
+        provider.usageLimits?.unavailable?.message ??
+        resolve(msg("Session expired or revoked. Sign in again.")),
     };
   }
   if (provider.auth.status === "unauthenticated") {

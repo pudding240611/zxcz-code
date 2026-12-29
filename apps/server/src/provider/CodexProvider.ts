@@ -44,6 +44,7 @@ import {
   formatCodexModelName,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { isProviderAuthExpiredError, isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 import {
   codexAppServerArgs,
   codexUsesStrictConfig,
@@ -79,7 +80,7 @@ type CodexRateLimitsProbe =
       readonly resetCredits: CodexResetCreditsSummary | null | undefined;
       readonly accountId?: string | null | undefined;
     }
-  | { readonly failure: string };
+  | { readonly failure: string; readonly authExpired?: boolean | undefined };
 
 const CodexRoutingConfig = Schema.Struct({
   model_provider: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -735,7 +736,7 @@ const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =
 
 // Usage is an enrichment: a failure or a slow answer degrades to "no usage this
 // probe" rather than costing the account and models.
-const readCodexRateLimits = (
+export const readCodexRateLimits = (
   client: CodexClient.CodexAppServerClient["Service"],
   deadlineMs: number,
 ) =>
@@ -752,7 +753,10 @@ const readCodexRateLimits = (
     ),
     Effect.catch((error) =>
       Effect.logDebug("Codex rate-limit read failed.", { cause: error }).pipe(
-        Effect.as<CodexRateLimitsProbe>({ failure: codexRateLimitsFailureMessage(error) }),
+        Effect.as<CodexRateLimitsProbe>({
+          failure: codexRateLimitsFailureMessage(error),
+          ...(isProviderAuthExpiredError(error) ? { authExpired: true } : {}),
+        }),
       ),
     ),
   );
@@ -1088,6 +1092,14 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
               message: rateLimits.failure,
             }),
             ...(baseAuth ? { auth: baseAuth } : {}),
+            ...(rateLimits.authExpired
+              ? {
+                  authExpired: {
+                    message:
+                      "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                  },
+                }
+              : {}),
           };
         }
         const workspaceId = rateLimits.accountId?.trim() || undefined;
@@ -1118,15 +1130,24 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
           }),
         ),
       ),
-      Effect.catch((error) =>
-        Effect.succeed(
-          makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            message: codexRateLimitsFailureMessage(error),
-          }),
-        ),
-      ),
+      Effect.catch((error) => {
+        const usageLimits = makeUnavailableUsageLimits({
+          checkedAt,
+          reason: "probeFailed",
+          message: codexRateLimitsFailureMessage(error),
+        });
+        return Effect.succeed(
+          isProviderAuthExpiredError(error)
+            ? {
+                usageLimits,
+                authExpired: {
+                  message:
+                    "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                },
+              }
+            : usageLimits,
+        );
+      }),
     );
 });
 
@@ -1174,7 +1195,7 @@ const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvid
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
-function accountProbeStatus(
+export function accountProbeStatus(
   { account, rateLimits }: CodexAppServerProviderSnapshot,
   codexHome: string | undefined,
 ): {
@@ -1196,6 +1217,19 @@ function accountProbeStatus(
     ...(authEmail ? { email: authEmail } : {}),
     ...(workspaceId ? { workspaceId } : {}),
   } satisfies ServerProvider["auth"];
+
+  const rateLimitAuthExpired =
+    rateLimits !== undefined &&
+    "failure" in rateLimits &&
+    (rateLimits.authExpired === true || isProviderAuthExpiredMessage(rateLimits.failure));
+  if (account.account && rateLimitAuthExpired) {
+    return {
+      status: "error",
+      auth: { ...auth, status: "unauthenticated" },
+      message:
+        "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+    };
+  }
 
   if (account.account) {
     return { status: "ready", auth };

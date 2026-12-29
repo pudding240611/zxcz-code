@@ -1,8 +1,9 @@
 import { userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 
 import { render } from "../../../test/render";
-import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
+import { ProviderEnvironmentSection, ProviderInstanceCard } from "./ProviderInstanceCard";
 
 const savedSecret = {
   name: "FAKE_API_KEY",
@@ -172,5 +173,89 @@ describe("ProviderEnvironmentSection external settings writes", () => {
     // Another client deletes the variable. The row must not come back.
     await screen.rerender(<ProviderEnvironmentSection environment={[]} onChange={onChange} />);
     await expect.element(acknowledged).not.toBeInTheDocument();
+  });
+});
+
+function makeLiveCodexProvider(overrides: Partial<ServerProvider> = {}): ServerProvider {
+  return {
+    provider: "codex",
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: "0.100.0",
+    status: "ready",
+    auth: { status: "authenticated", label: "ChatGPT Plus", email: "user@example.com" },
+    checkedAt: "2026-12-28T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+    setup: { canAuthenticate: true, canInstall: false },
+    ...overrides,
+  } as ServerProvider;
+}
+
+describe("ProviderInstanceCard re-authentication affordances", () => {
+  it("shows a direct Re-authenticate button on the list card when a session is revoked", async () => {
+    const onSelect = vi.fn();
+    const onQuickAuthenticate = vi.fn();
+    const revokedProvider = makeLiveCodexProvider({
+      status: "error",
+      auth: { status: "unauthenticated", label: "ChatGPT Plus", email: "user@example.com" },
+      message:
+        "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+    });
+
+    await using screen = await render(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("codex")}
+        instance={{ driver: ProviderDriverKind.make("codex"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={revokedProvider}
+        mode="list"
+        onSelect={onSelect}
+        onQuickAuthenticate={onQuickAuthenticate}
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    const reauthButton = screen.getByRole("button", { name: "Re-authenticate" });
+    await expect.element(reauthButton).toBeVisible();
+    await userEvent.click(reauthButton);
+    expect(onQuickAuthenticate).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a visible Re-authenticate / Switch account button in the editor status row for signed-in Codex", async () => {
+    const onQuickAuthenticate = vi.fn();
+    await using screen = await render(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("codex")}
+        instance={{ driver: ProviderDriverKind.make("codex"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={makeLiveCodexProvider()}
+        mode="editor"
+        onQuickAuthenticate={onQuickAuthenticate}
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    const switchButton = screen.getByRole("button", { name: "Re-authenticate / Switch account" });
+    await expect.element(switchButton).toBeVisible();
+    await userEvent.click(switchButton);
+    expect(onQuickAuthenticate).toHaveBeenCalledTimes(1);
   });
 });

@@ -43,6 +43,7 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { waitForQuerySettled } from "../../state/waitForQuerySettled";
 import { Button } from "../ui/button";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
+import { isProviderReauthRequired } from "./providerStatus";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
 import { Input } from "../ui/input";
@@ -105,6 +106,10 @@ interface CodexSetupSectionProps {
   readonly autoStart?: boolean;
   readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
+  readonly environmentLabel?: string | undefined;
+  readonly quickAuthRequest?: number | undefined;
+  readonly onQuickAuthConsumed?: (() => void) | undefined;
+  readonly onBusyChange?: ((busy: boolean) => void) | undefined;
   readonly onSignInCancelled?: (() => void) | undefined;
 }
 
@@ -278,6 +283,10 @@ function ManagedCodexSetup({
   existingCliDisabled,
   presentation,
   displayName,
+  environmentLabel,
+  quickAuthRequest = 0,
+  onQuickAuthConsumed,
+  onBusyChange,
   onSignInCancelled,
 }: CodexSetupSectionProps & {
   readonly autoStart: boolean;
@@ -356,7 +365,8 @@ function ManagedCodexSetup({
   useEffect(() => () => operation.current?.abort(), []);
   const [autoStartHandled, setAutoStartHandled] = useState(false);
   const installed = installation?.installedVersion != null;
-  const authenticated = provider?.auth.status === "authenticated";
+  const authenticated =
+    !isProviderReauthRequired(provider) && provider?.auth.status === "authenticated";
   const updateAvailable =
     installed &&
     installation?.source !== "local" &&
@@ -736,6 +746,31 @@ function ManagedCodexSetup({
               : gt("Signing in...")}
     </Button>
   );
+  const lastQuickAuthRequestRef = useRef(0);
+  const reportBusy = useEffectEvent((nextBusy: boolean) => {
+    onBusyChange?.(nextBusy);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- shares ManagedCodexSetup local busy/install state with parent list card and status row buttons
+  useEffect(() => {
+    reportBusy(busy);
+    return () => reportBusy(false);
+  }, [busy]);
+  const triggerQuickAuth = useEffectEvent(() => {
+    onQuickAuthConsumed?.();
+    if (unavailable || busy) return;
+    if (authenticated) {
+      void setup("chatgpt-change-account");
+    } else {
+      void setup();
+    }
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reacts to parent quick-authenticate clicks by launching CodexSetupSection's managed OAuth flow
+  useEffect(() => {
+    if (quickAuthRequest <= lastQuickAuthRequestRef.current) return;
+    lastQuickAuthRequestRef.current = quickAuthRequest;
+    triggerQuickAuth();
+  }, [quickAuthRequest]);
+
   const callbackCompletion =
     !handoff && auth?.phase === "waiting" && url ? (
       <div className="flex w-full flex-col gap-3 text-xs leading-relaxed text-muted-foreground">
@@ -827,6 +862,28 @@ function ManagedCodexSetup({
     </div>
   ) : null;
 
+  const confirmAndSetup = (methodId?: string) => {
+    const mayInterruptExistingSession =
+      authenticated || isProviderReauthRequired(provider) || Boolean(provider?.auth.email?.trim());
+    if (!mayInterruptExistingSession) {
+      void setup(methodId);
+      return;
+    }
+    void ensureLocalApi()
+      .dialogs.confirm(
+        gt(
+          "Start a new {provider} sign-in on {environment}? Running threads sharing this login may be interrupted.",
+          {
+            provider: displayName ?? provider?.displayName ?? "Codex",
+            environment: environmentLabel ?? displayName ?? "Codex",
+          },
+        ),
+      )
+      .then((confirmed) => {
+        if (confirmed) void setup(methodId);
+      });
+  };
+
   const accountPicker = (
     <ChatGptAccountPicker
       open={accountPickerOpen}
@@ -840,7 +897,7 @@ function ManagedCodexSetup({
       }}
       onSelect={(methodId) => {
         setAccountPickerOpen(false);
-        void setup(
+        confirmAndSetup(
           auth?.methods?.some((method) => method.id === methodId)
             ? methodId
             : "chatgpt-change-account",
@@ -923,7 +980,7 @@ function ManagedCodexSetup({
                 }
                 onClick={() => {
                   if (hasSavedAccount) setAccountPickerOpen(true);
-                  else void setup();
+                  else confirmAndSetup();
                 }}
               >
                 {installActive || pending
@@ -959,7 +1016,7 @@ function ManagedCodexSetup({
                 size="sm"
                 variant="ghost-muted"
                 disabled={unavailable || busy}
-                onClick={() => void setup("chatgpt-change-account")}
+                onClick={() => confirmAndSetup("chatgpt-change-account")}
               >
                 <T>Use a different account</T>
               </Button>
@@ -987,7 +1044,11 @@ function ManagedCodexSetup({
   }
 
   return (
-    <section aria-label={gt("Codex setup")} className="divide-y divide-border/50">
+    <section
+      data-provider-auth-section
+      aria-label={gt("Codex setup")}
+      className="divide-y divide-border/50"
+    >
       {accountPicker}
       <SettingsRow
         title={gt("ChatGPT account")}
@@ -1073,7 +1134,7 @@ function ManagedCodexSetup({
                   }
                   onClick={() => {
                     if (hasSavedAccount) setAccountPickerOpen(true);
-                    else void setup();
+                    else confirmAndSetup();
                   }}
                 >
                   {pending
@@ -1087,7 +1148,7 @@ function ManagedCodexSetup({
                     size="sm"
                     variant="ghost"
                     disabled={unavailable || busy}
-                    onClick={() => void setup("chatgpt-change-account")}
+                    onClick={() => confirmAndSetup("chatgpt-change-account")}
                   >
                     <T>Use a different account</T>
                   </Button>

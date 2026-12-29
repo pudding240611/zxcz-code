@@ -2034,6 +2034,7 @@
   "dec509ec41570c46": "Abrir app",
   "60e61c1f47ab5efe": "Alternar tarea",
   "db0b0f5af59690af": "Hilo",
+  "707dcfa79035726d": "No se puede abrir el archivo",
   "302b55f66796f688": "No se puede vincular la pull request",
   "28e9aee059c43f2a": "No se puede desvincular la pull request",
   "33e75f56788514b7": "Diagrama Mermaid",
@@ -2470,7 +2471,6 @@
   "693e5ab425b5ca03": "Se actualizó {ref} desde upstream",
   "21c91dccca84c8c7": "{ref} ya está sincronizada.",
   "b878f0bae5cf772e": "No se pueden abrir editores.",
-  "707dcfa79035726d": "No se puede abrir el archivo",
   "0282c27e763f6e1d": "Falló la inicialización de Git",
   "72941c977ef9beab": "HEAD desacoplado: crea una rama y haz checkout para activar las acciones de push y de {term, select, mr {merge request} cr {solicitud de cambios} other {pull request}}.",
   "9130ab3c1d3a51e4": "Acciones de Git para {name}",
@@ -9867,6 +9867,7 @@
   "4b49b8d743979dd1": "Completa el inicio de sesión en la terminal de abajo.",
   "11397d63b896f93a": "Abre el enlace en tu navegador para iniciar sesión y luego pega el código abajo.",
   "857854730cc338c2": "Introduce tus credenciales abajo.",
+  "c2c378726cf1c487": "La sesión ha caducado o fue revocada. Vuelve a iniciar sesión en {environment}.",
   "72e721333daf10c0": "Sesión iniciada.",
   "2e5faa8c1b194a16": "Buscando métodos de inicio de sesión…",
   "300d4800cd6292f9": "No se ofrece inicio de sesión en la app. Sigue la documentación del proveedor para terminar la configuración.",
@@ -9882,6 +9883,9 @@
   "5bee53e8f73ed9c6": "No se pudo copiar el enlace de inicio de sesión.",
   "31ec0bc3424717ae": "Cancelar inicio de sesión",
   "0af35846388d7fdf": "¿Iniciar una nueva sesión de Codex en {environment}? Iniciar sesión con Codex CLI borra la sesión actual incluso si cancelas.",
+  "7ebc969bc2a0ffad": "¿Iniciar una nueva sesión de {provider} en {environment}? Los hilos en ejecución que comparten este inicio de sesión pueden interrumpirse.",
+  "eca9d366156febf4": "Volver a iniciar sesión",
+  "421b7cb4d98385f6": "Volver a iniciar sesión / Cambiar cuenta",
   "99bb27b91bab1824": "Cambiar de cuenta",
   "bab85ed5989ef4df": "Reintentar inicio de sesión",
   "8c4f4ec4de08ed72": "Conectar",
@@ -9917,23 +9921,38 @@
     "en tu navegador."
   ],
   "a11d2816a2b3106c": "Cargando la terminal de inicio de sesión…",
-  "8caa3dc2359b28a2": [
-    "Si estás conectado de forma remota y el navegador se detiene en",
+  "a549425050fd5c6f": [
+    "En un Hub remoto, si el navegador se detiene en",
     " ",
     {
       "t": "code",
       "i": 1,
       "c": [
-        "localhost:",
+        "http://127.0.0.1:",
         {
           "i": 2,
           "k": "_gt_value_2",
           "v": "v"
         },
-        "/auth/callback"
+        "/auth/callback?..."
       ]
     },
-    ", pega aquí la URL completa de redirección (incluidos los parámetros de consulta)."
+    " ",
+    "(o",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": [
+        "localhost:",
+        {
+          "i": 4,
+          "k": "_gt_value_4",
+          "v": "v"
+        }
+      ]
+    },
+    "), pega aquí la URL completa de redirección desde la barra de direcciones."
   ],
   "b2f7638eb3def111": "Si la última página de localhost no carga, pega aquí su URL completa.",
   "c749e91a6fec5cf9": "Borrar {field}",
@@ -10153,6 +10172,7 @@
   "0e6c155d1fa85649": "Reducir el intervalo de comprobación de estado de proveedores",
   "aca42a9ff5f0242d": "Intervalo de comprobación de estado de proveedores en segundos",
   "6d23b21d23259063": "Aumentar el intervalo de comprobación de estado de proveedores",
+  "141afc882933c375": "Error al iniciar sesión en el proveedor",
   "8188ba79577edefb": "Cuenta de Cursor",
   "bf587581b2a3d24d": "Usando CURSOR_API_KEY. Quítala del entorno de este proveedor para iniciar sesión en el navegador.",
   "b0481e41f335f1d2": "Restablecer los ajustes del proveedor {provider} al valor predeterminado",
@@ -12381,6 +12401,9 @@
   "8616e4ebc7424ed0": "Este proveedor está instalado, pero desactivado para las nuevas sesiones de zxcz Code.",
   "a887d07963e1f028": "No encontrado",
   "d49898dcd40e6332": "No se detectó la CLI en el PATH.",
+  "dabdfbf608a7a154": "Debes volver a iniciar sesión · {method}",
+  "e4fbc8142ffca5a3": "Debes volver a iniciar sesión",
+  "e77e4adb0b35aae5": "La sesión ha caducado o fue revocada. Inicia sesión de nuevo.",
   "b2768aa900b19198": "No autenticado · {method}",
   "24a4bbee246a576f": "Instalado · Inicio de sesión sin comprobar",
   "0e56ea6a22e303ca": "Requiere atención",

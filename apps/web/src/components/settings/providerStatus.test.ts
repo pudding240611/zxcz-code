@@ -2,9 +2,11 @@ import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  getProviderStatusKey,
   getProviderSummary,
   getProviderVersionAdvisoryPresentation,
-  getProviderStatusKey,
+  isProviderAuthExpiredMessage,
+  isProviderReauthRequired,
 } from "./providerStatus";
 
 const provider: ServerProvider = {
@@ -231,5 +233,62 @@ it("shows compatibility in the version popover even when the installed version i
     updateCommand: null,
     emphasis: "normal",
     targetVersion: null,
+  });
+});
+
+describe("providerStatus auth expiration detection", () => {
+  it("flags revoked/expired/401 messages and ignores 403/5xx/transient errors", () => {
+    expect(isProviderAuthExpiredMessage("refresh token was revoked")).toBe(true);
+    expect(isProviderAuthExpiredMessage("OAuth error: invalid_grant")).toBe(true);
+    expect(isProviderAuthExpiredMessage("HTTP 401 Unauthorized")).toBe(true);
+    expect(isProviderAuthExpiredMessage("token expired")).toBe(true);
+    expect(isProviderAuthExpiredMessage("HTTP 403 Forbidden: unauthorized for usage")).toBe(false);
+    expect(
+      isProviderAuthExpiredMessage("HTTP 503 Service Unavailable: please sign in again later"),
+    ).toBe(false);
+    expect(isProviderAuthExpiredMessage("HTTP 429 Too Many Requests")).toBe(false);
+    expect(isProviderAuthExpiredMessage("Request timed out")).toBe(false);
+  });
+
+  it("switches status to error and re-authentication required when server reports revoked auth", () => {
+    const expired: ServerProvider = {
+      ...provider,
+      status: "error",
+      auth: { status: "unauthenticated", label: "ChatGPT Plus", email: "user@example.com" },
+      message:
+        "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+      usageLimits: {
+        checkedAt: "2026-12-28T00:00:00.000Z",
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message: "Codex could not read usage (JSON-RPC -32603).",
+        },
+      },
+    };
+
+    expect(isProviderReauthRequired(expired)).toBe(true);
+    expect(getProviderStatusKey(expired)).toBe("error");
+    const summary = getProviderSummary(expired);
+    expect(summary.headline).toBe("Re-authentication required · ChatGPT Plus");
+    expect(summary.detail).toContain("authentication expired or was revoked");
+  });
+
+  it("keeps healthy authenticated providers ready even when usage probe returns 403/503", () => {
+    const healthy: ServerProvider = {
+      ...provider,
+      auth: { status: "authenticated", label: "ChatGPT Plus", email: "user@example.com" },
+      usageLimits: {
+        checkedAt: "2026-12-28T00:00:00.000Z",
+        windows: [],
+        unavailable: {
+          reason: "probeFailed",
+          message: "HTTP 403 Forbidden: unauthorized for usage",
+        },
+      },
+    };
+    expect(isProviderReauthRequired(healthy)).toBe(false);
+    expect(getProviderStatusKey(healthy)).toBe("ready");
+    expect(getProviderSummary(healthy).headline).toBe("Authenticated · ChatGPT Plus");
   });
 });

@@ -84,6 +84,7 @@ import {
   getProviderStatusKey,
   getProviderSummary,
   getProviderVersionLabel,
+  isProviderReauthRequired,
   providerAuthLabel,
 } from "./providerStatus";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -726,6 +727,8 @@ interface ProviderInstanceCardProps {
   readonly onInstallRecommended?: (() => void) | undefined;
   readonly isUpdating?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
+  readonly onQuickAuthenticate?: (() => void) | undefined;
+  readonly isQuickAuthenticating?: boolean | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
@@ -797,6 +800,8 @@ export function ProviderInstanceCard({
   onInstallRecommended,
   isUpdating = false,
   onAcceptUrlAuth,
+  onQuickAuthenticate,
+  isQuickAuthenticating = false,
   environmentId,
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
@@ -813,9 +818,22 @@ export function ProviderInstanceCard({
     ? getProviderSummary(effectiveProvider, m)
     : { headline: gt("Disabled", { $context: "provider status" }), detail: null };
   const authEmail = liveProvider?.auth.email?.trim();
-  const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
+  const reauthRequired = enabled && isProviderReauthRequired(effectiveProvider);
+  const isAuthenticated =
+    enabled && !reauthRequired && liveProvider?.auth.status === "authenticated";
+  const needsSignIn =
+    enabled &&
+    liveProvider?.installed === true &&
+    liveProvider.setup?.canAuthenticate === true &&
+    (reauthRequired || liveProvider.auth.status === "unauthenticated");
+  const canQuickReauth =
+    !readOnly &&
+    enabled &&
+    Boolean(onQuickAuthenticate) &&
+    liveProvider?.installed === true &&
+    liveProvider.setup?.canAuthenticate === true;
   const authLabel =
-    enabled && liveProvider?.auth.status === "authenticated"
+    enabled && !reauthRequired && liveProvider?.auth.status === "authenticated"
       ? (providerAuthLabel(liveProvider.auth, m) ?? null)
       : null;
   const versionLabel = getProviderVersionLabel(liveProvider?.version);
@@ -1193,7 +1211,12 @@ export function ProviderInstanceCard({
               ) : null}
               {versionAdvisoryNode}
             </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+            <span
+              className={cn(
+                "mt-0.5 flex items-start gap-1.5 text-xs leading-normal",
+                reauthRequired ? "text-destructive" : "text-muted-foreground/80",
+              )}
+            >
               {statusDotNode && !updateProgress ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
               ) : null}
@@ -1216,7 +1239,18 @@ export function ProviderInstanceCard({
             </span>
           </span>
         </div>
-        <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
+        <span className="pointer-events-none relative flex shrink-0 items-center gap-1.5 *:pointer-events-auto">
+          {canQuickReauth && needsSignIn ? (
+            <Button
+              type="button"
+              size="xs"
+              variant={reauthRequired ? "destructive" : "outline"}
+              disabled={isQuickAuthenticating}
+              onClick={onQuickAuthenticate}
+            >
+              {reauthRequired ? gt("Re-authenticate") : gt("Sign in")}
+            </Button>
+          ) : null}
           {projectOverride?.value !== undefined ? (
             <span className="flex items-center">
               <ProjectOverrideInheritance
@@ -1346,10 +1380,34 @@ export function ProviderInstanceCard({
     />
   );
 
+  const statusQuickAuthControl = canQuickReauth ? (
+    needsSignIn ? (
+      <Button
+        type="button"
+        size="sm"
+        variant="default"
+        disabled={isQuickAuthenticating}
+        onClick={onQuickAuthenticate}
+      >
+        {reauthRequired ? gt("Re-authenticate") : gt("Sign in")}
+      </Button>
+    ) : isAuthenticated && (instance.driver === "codex" || instance.driver === "claudeAgent") ? (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={isQuickAuthenticating}
+        onClick={onQuickAuthenticate}
+      >
+        {gt("Re-authenticate / Switch account")}
+      </Button>
+    ) : null
+  ) : null;
+
   return (
     <>
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
-        <SettingsRow title={gt("Status")} status={statusContent} />
+        <SettingsRow title={gt("Status")} status={statusContent} control={statusQuickAuthControl} />
         <SettingsRow
           title={gt("Display name")}
           control={
