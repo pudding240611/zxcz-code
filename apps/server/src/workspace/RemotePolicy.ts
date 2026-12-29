@@ -42,8 +42,9 @@ import type { RemoteBinding } from "./RemoteBinding.ts";
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
 const IPV4_LITERAL = new RegExp(`(?<![A-Za-z0-9.])${IPV4_CORE}(?![A-Za-z0-9]|\\.\\d)`, "g");
-const SAFE_IPV4_LITERAL =
-  /^(?:127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255|192\.0\.2\.\d{1,3}|198\.51\.100\.\d{1,3}|203\.0\.113\.\d{1,3})$/;
+const SAFE_IPV4_LITERAL = new RegExp(
+  `^(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0|255\\.255\\.255\\.255|192\\.0\\.2\\.${IPV4_OCTET}|198\\.51\\.100\\.${IPV4_OCTET}|203\\.0\\.113\\.${IPV4_OCTET})$`,
+);
 const PRIVATE_OR_CGNAT_IPV4_LITERAL =
   /^(?:10\.(?:\d{1,3}\.){2}\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|198\.1[89]\.\d{1,3}\.\d{1,3})$/;
 const VERSION_PREFIX_CONTEXT =
@@ -58,11 +59,110 @@ const MAC_ADDRESS_LITERAL =
 const SAFE_MAC_LITERAL =
   /^(?:00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|00-00-00-00-00-00|ff-ff-ff-ff-ff-ff)$/i;
 const IPV6_PREFIX = "(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])";
+const IPV6_ZONE_UNIT = "(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9_~-])";
+const IPV6_ZONE_ID = `%${IPV6_ZONE_UNIT}+(?:\\.+${IPV6_ZONE_UNIT}+)*`;
 const IPV6_LITERAL = new RegExp(
-  `(?<![A-Za-z0-9:])${IPV6_PREFIX}(?:(?::[0-9a-f]{1,4}){7}|(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?)(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9:])`,
+  `(?<![A-Za-z0-9]|(?:(?<![A-Za-z0-9])[0-9a-fA-F]{1,4}|:):)${IPV6_PREFIX}(?:(?:(?::[0-9a-f]{1,4}){7}|(?::[0-9a-f]{1,4}){5}:${IPV4_CORE})(?:${IPV6_ZONE_ID})?(?![A-Za-z0-9]|\\.[0-9]|::)|(?::[0-9a-f]{1,4}){0,6}::(?:(?:[0-9a-f]{1,4}:){0,5}${IPV4_CORE}|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?:${IPV6_ZONE_ID}(?![A-Za-z0-9])|(?![A-Za-z0-9]|\\.[0-9]|:(?:[0-9a-fA-F]{1,4}(?![A-Za-z0-9])|:))))`,
   "gi",
 );
-const SAFE_IPV6_LITERAL = /^2001:0?db8(?::|$)/i;
+const IPV4_MAPPED_IPV6_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9]|(?:(?<![A-Za-z0-9])[0-9a-fA-F]{1,4}|:):)(?:(?:0{1,4}:){5}|(?:0{1,4}:){1,4}:(?:0{1,4}:){0,4}|::(?:0{1,4}:){0,4})ffff:(?:(${IPV4_CORE})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))(?:${IPV6_ZONE_ID})?(?![A-Za-z0-9]|\\.\\d|::)`,
+  "gi",
+);
+const EXACT_IPV4_CORE = new RegExp(`^${IPV4_CORE}$`);
+const EXACT_HEX_GROUP = /^[0-9a-f]{1,4}$/i;
+
+function parseIpv6To16BitGroups(raw: string): ReadonlyArray<number> | undefined {
+  const zoneIdx = raw.indexOf("%");
+  const addr = zoneIdx === -1 ? raw : raw.slice(0, zoneIdx);
+  if (addr.length < 2) return undefined;
+  const doubleColonIdx = addr.indexOf("::");
+  if (doubleColonIdx !== -1 && addr.indexOf("::", doubleColonIdx + 2) !== -1) {
+    return undefined;
+  }
+  const parseSide = (side: string, allowIpv4Tail: boolean): Array<number> | undefined => {
+    if (side.length === 0) return [];
+    const parts = side.split(":");
+    const groups: Array<number> = [];
+    for (let idx = 0; idx < parts.length; idx += 1) {
+      const part = parts[idx]!;
+      if (allowIpv4Tail && idx === parts.length - 1 && part.includes(".")) {
+        if (!EXACT_IPV4_CORE.test(part)) return undefined;
+        const octets = part.split(".").map((segment) => Number.parseInt(segment, 10));
+        groups.push(((octets[0]! << 8) | octets[1]!) & 0xffff);
+        groups.push(((octets[2]! << 8) | octets[3]!) & 0xffff);
+      } else {
+        if (!EXACT_HEX_GROUP.test(part)) return undefined;
+        groups.push(Number.parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+  if (doubleColonIdx === -1) {
+    const groups = parseSide(addr, true);
+    return groups && groups.length === 8 ? groups : undefined;
+  }
+  const head = parseSide(addr.slice(0, doubleColonIdx), false);
+  const tail = parseSide(addr.slice(doubleColonIdx + 2), true);
+  if (!head || !tail || head.length + tail.length > 7) return undefined;
+  const zeros = 8 - head.length - tail.length;
+  return [...head, ...Array.from({ length: zeros }, () => 0), ...tail];
+}
+
+function isSafeIpv6Groups(groups: ReadonlyArray<number>): boolean {
+  // RFC 3849 documentation prefix 2001:db8::/32
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+  // Loopback ::1 and unspecified ::
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    (groups[7] === 0 || groups[7] === 1)
+  ) {
+    return true;
+  }
+  // Safe/documentation IPv4-mapped IPv6 ::ffff:127.0.0.1, ::ffff:192.0.2.x, etc.
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return SAFE_IPV4_LITERAL.test(ipv4);
+  }
+  return false;
+}
+
+function isCompleteSafeIpv6Literal(candidate: string, activeSentinelExact?: RegExp): boolean {
+  const zoneIdx = candidate.indexOf("%");
+  if (
+    zoneIdx !== -1 &&
+    !isAlreadyRedactedToken(candidate.slice(zoneIdx + 1), activeSentinelExact)
+  ) {
+    return false;
+  }
+  const groups = parseIpv6To16BitGroups(candidate);
+  return groups !== undefined && isSafeIpv6Groups(groups);
+}
+const LOOPBACK_IPV6_WITH_ZONE_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9:])((?:(?:0{1,4}:){7}0{0,3}[01]|(?:0{1,4}:){6}0\\.0\\.0\\.[01]|(?:0{1,4}:){1,6}:(?:0{1,4}:){0,5}(?:0{0,3}[01]?|0\\.0\\.0\\.[01])|::(?:0{1,4}:){0,6}(?:0{0,3}[01]?|0\\.0\\.0\\.[01])))(${IPV6_ZONE_ID})(?![A-Za-z0-9])`,
+  "gi",
+);
+
+function preserveSafeIpv6RedactZone(match: string, replacer: (raw: string) => string): string {
+  const zoneIdx = match.indexOf("%");
+  if (zoneIdx === -1) return match;
+  return `${match.slice(0, zoneIdx)}%${replacer(match.slice(zoneIdx + 1))}`;
+}
 // Disjoint placeholder atom so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
 const REDACTED_NONWORD_ATOM = "(?:⟦redacted(?:#\\d+)?⟧|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
 const FQDN_LABEL = `(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9])(?:(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9-]){0,61}(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9]))?`;
@@ -76,8 +176,32 @@ const HOSTNAME_ASSIGNMENT = new RegExp(
   `\\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\\b|127\\.0\\.0\\.1\\b|\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+`,
   "g",
 );
+function trimTrailingHorizontalWs(value: string): {
+  readonly trimmed: string;
+  readonly trailing: string;
+} {
+  let end = value.length;
+  while (end > 0 && (value[end - 1] === " " || value[end - 1] === "\t")) {
+    end -= 1;
+  }
+  return end === value.length
+    ? { trimmed: value, trailing: "" }
+    : { trimmed: value.slice(0, end), trailing: value.slice(end) };
+}
+
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === ".") {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+const HOST_DOT_WORD = `(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_-])*(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_-])+)*`;
+const SAFE_HOST_NAME_EXACT = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|sandbox)\.?$/;
+const PRETTY_HOSTNAME_PROBE_LABEL = /\b(Pretty[ \t]+hostname)([ \t]*:[ \t]*)([^\r\n;\s][^\r\n;]*)/g;
 const HOST_PROBE_LABEL = new RegExp(
-  `\\b((?:Static|Transient|Pretty)\\s+hostname|LocalHostName|ComputerName|HostName)(\\s*:\\s*)(?!localhost\\b|127\\.0\\.0\\.1\\b|sandbox\\b)((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9 ._-]){0,62}(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]))`,
+  `\\b((?:Static|Transient)[ \\t]+hostname|LocalHostName|ComputerName|HostName|Hostname|Host[ \\t]+Name)([ \\t]*:[ \\t]*)(?!(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|sandbox)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]))(\\[[^\\r\\n\\[\\]]+\\]|${HOST_DOT_WORD}(?:[ ]${HOST_DOT_WORD}){0,6})`,
   "g",
 );
 const HOST_MACHINE_ID_LABEL =
@@ -87,13 +211,248 @@ const UNAME_HOSTNAME = new RegExp(
   "g",
 );
 const URL_CREDENTIAL_IDENTITY = new RegExp(
-  `\\b((?:ssh|https?|git|sftp):\\/\\/)([^\\s/@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
+  `\\b((?:ssh|https?|wss?|git|sftp|ftps?|socks5h?):\\/\\/)([^\\s/?#@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-zA-Z:%._~-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
   "gi",
 );
-const SCP_IDENTITY_LITERAL = new RegExp(
-  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+)*)):((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._~/-])[^\\s"'<>\\\\]*)`,
-  "g",
-);
+const REDACTED_ATOM_STICKY = /(?:⟦redacted(?:#\d+)?⟧|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002)/y;
+const SCP_LEFT_BOUNDARY_CHAR = /[A-Za-z0-9._%+/-]/;
+const SCP_USER_CHAR = /[A-Za-z0-9._-]/;
+const SCP_BRACKET_HOST_CHAR = /[0-9a-zA-Z:%._~-]/;
+const SCP_HOST_LABEL_CHAR = /[A-Za-z0-9-]/;
+const SCP_PATH_FIRST_CHAR = /[A-Za-z0-9._~/-]/;
+const SCP_PATH_STOP_CHAR = /[\s"'<>\\]/;
+
+function matchRedactedAtomAt(text: string, idx: number): number {
+  const ch = text[idx];
+  if (ch !== "⟦" && ch !== "\u0001") return -1;
+  REDACTED_ATOM_STICKY.lastIndex = idx;
+  const matched = REDACTED_ATOM_STICKY.exec(text);
+  return matched ? idx + matched[0].length : -1;
+}
+
+const SCP_HARD_URL_DELIM = /[\s"<>]/;
+
+function matchRedactedAtomEndingAt(text: string, end: number, minStart: number): number {
+  if (end <= minStart) return -1;
+  const last = text[end - 1];
+  if (last === "\u0002") {
+    // `\u0001WS_` (4) + 32 hex + `_` (1) + 8 hex + `\u0002` (1) = 46 chars.
+    const start = end - 46;
+    if (start >= minStart && matchRedactedAtomAt(text, start) === end) return start;
+    return -1;
+  }
+  if (last === "⟧") {
+    const windowStart = Math.max(minStart, end - 24);
+    for (let open = end - 1; open >= windowStart; open -= 1) {
+      if (text[open] === "⟦") {
+        return matchRedactedAtomAt(text, open) === end ? open : -1;
+      }
+    }
+  }
+  return -1;
+}
+
+// Strict O(N) `@`-anchored SCP identity redactor (avoids O(N^2) backtracking on repeated placeholders without `@`).
+function redactScpIdentitiesLinear(
+  text: string,
+  replacer: (raw: string) => string,
+  activeSentinelExact?: RegExp,
+): string {
+  if (!text.includes("@")) return text;
+  let out = "";
+  let cursor = 0;
+  let searchFrom = 0;
+  let lastAtIdx = -1;
+  let tokenScanPos = 0;
+  let urlState: "none" | "authority_or_path" | "after_path_sep" | "query_or_frag" = "none";
+  let urlParenDepth = 0;
+  let urlWrappedQuote: "'" | '"' | "" = "";
+  const resetUrlState = () => {
+    urlState = "none";
+    urlParenDepth = 0;
+    urlWrappedQuote = "";
+  };
+  while (searchFrom < text.length) {
+    const atIdx = text.indexOf("@", searchFrom);
+    if (atIdx === -1) break;
+    while (tokenScanPos < atIdx) {
+      const ch = text[tokenScanPos]!;
+      if (SCP_HARD_URL_DELIM.test(ch)) {
+        resetUrlState();
+      } else if (urlState === "none") {
+        if (
+          ch === ":" &&
+          tokenScanPos + 2 < atIdx &&
+          text[tokenScanPos + 1] === "/" &&
+          text[tokenScanPos + 2] === "/" &&
+          tokenScanPos > 0 &&
+          /[A-Za-z0-9+.-]/.test(text[tokenScanPos - 1]!)
+        ) {
+          let schemeStart = tokenScanPos - 1;
+          while (
+            schemeStart > 0 &&
+            tokenScanPos - schemeStart < 24 &&
+            /[A-Za-z0-9+.-]/.test(text[schemeStart - 1]!)
+          ) {
+            schemeStart -= 1;
+          }
+          const beforeScheme = schemeStart > 0 ? text[schemeStart - 1]! : "";
+          urlWrappedQuote = beforeScheme === "'" || beforeScheme === '"' ? beforeScheme : "";
+          urlParenDepth = 0;
+          urlState = "authority_or_path";
+        }
+      } else if (ch === "'") {
+        if (urlWrappedQuote === "'" || urlState !== "query_or_frag") {
+          resetUrlState();
+        }
+      } else if (ch === "(") {
+        if (urlState === "query_or_frag") {
+          urlParenDepth += 1;
+        } else {
+          resetUrlState();
+        }
+      } else if (ch === ")") {
+        if (urlState === "query_or_frag" && urlParenDepth > 0) {
+          urlParenDepth -= 1;
+        } else {
+          resetUrlState();
+        }
+      } else if (urlState === "authority_or_path") {
+        if (ch === "?" || ch === "#") {
+          urlState = "query_or_frag";
+        } else if (ch === ";" || ch === ",") {
+          urlState = "after_path_sep";
+        }
+      } else if (urlState === "after_path_sep") {
+        if (ch === "?" || ch === "#") {
+          urlState = "query_or_frag";
+        }
+      }
+      tokenScanPos += 1;
+    }
+    const minUserStart = Math.max(cursor, lastAtIdx + 1);
+    // Scan user backward bounded by `minUserStart` (never crossing a previous `@` or emitted match).
+    let userStart = atIdx;
+    while (userStart > minUserStart) {
+      const atomStart = matchRedactedAtomEndingAt(text, userStart, minUserStart);
+      if (atomStart !== -1) {
+        userStart = atomStart;
+        continue;
+      }
+      if (SCP_USER_CHAR.test(text[userStart - 1]!)) {
+        userStart -= 1;
+        continue;
+      }
+      break;
+    }
+    if (
+      userStart === atIdx ||
+      (userStart > 0 && SCP_LEFT_BOUNDARY_CHAR.test(text[userStart - 1]!)) ||
+      urlState === "authority_or_path" ||
+      urlState === "query_or_frag"
+    ) {
+      lastAtIdx = atIdx;
+      searchFrom = atIdx + 1;
+      continue;
+    }
+    // Scan host forward from `atIdx + 1` (stops before any `@`, keeping total scan O(N)).
+    let hostEnd = atIdx + 1;
+    let validHost = false;
+    if (hostEnd < text.length && text[hostEnd] === "[") {
+      let inner = hostEnd + 1;
+      const innerStart = inner;
+      while (inner < text.length) {
+        const atomEnd = matchRedactedAtomAt(text, inner);
+        if (atomEnd !== -1) {
+          inner = atomEnd;
+          continue;
+        }
+        if (SCP_BRACKET_HOST_CHAR.test(text[inner]!)) {
+          inner += 1;
+          continue;
+        }
+        break;
+      }
+      if (inner > innerStart && inner < text.length && text[inner] === "]") {
+        hostEnd = inner + 1;
+        validHost = true;
+      }
+    } else {
+      let pos = hostEnd;
+      let labelCount = 0;
+      let validLabels = true;
+      while (pos < text.length) {
+        const labelStart = pos;
+        while (pos < text.length) {
+          const atomEnd = matchRedactedAtomAt(text, pos);
+          if (atomEnd !== -1) {
+            pos = atomEnd;
+            continue;
+          }
+          if (SCP_HOST_LABEL_CHAR.test(text[pos]!)) {
+            pos += 1;
+            continue;
+          }
+          break;
+        }
+        if (pos === labelStart) {
+          validLabels = false;
+          break;
+        }
+        labelCount += 1;
+        if (pos < text.length && text[pos] === ".") {
+          pos += 1;
+          continue;
+        }
+        break;
+      }
+      if (validLabels && labelCount > 0) {
+        hostEnd = pos;
+        validHost = true;
+      }
+    }
+    if (!validHost || hostEnd >= text.length || text[hostEnd] !== ":") {
+      lastAtIdx = atIdx;
+      searchFrom = atIdx + 1;
+      continue;
+    }
+    const pathStart = hostEnd + 1;
+    if (pathStart >= text.length) {
+      lastAtIdx = atIdx;
+      searchFrom = atIdx + 1;
+      continue;
+    }
+    let pathEnd = matchRedactedAtomAt(text, pathStart);
+    if (pathEnd === -1) {
+      if (!SCP_PATH_FIRST_CHAR.test(text[pathStart]!)) {
+        lastAtIdx = atIdx;
+        searchFrom = atIdx + 1;
+        continue;
+      }
+      pathEnd = pathStart + 1;
+    }
+    while (pathEnd < text.length && !SCP_PATH_STOP_CHAR.test(text[pathEnd]!)) {
+      pathEnd += 1;
+    }
+    const user = text.slice(userStart, atIdx);
+    const host = text.slice(atIdx + 1, hostEnd);
+    const repoPath = text.slice(pathStart, pathEnd);
+    out += text.slice(cursor, userStart);
+    if (
+      isAlreadyRedactedToken(user, activeSentinelExact) &&
+      isAlreadyRedactedToken(host, activeSentinelExact)
+    ) {
+      out += text.slice(userStart, pathEnd);
+    } else {
+      out += `${replacer(`${user}@${host}`)}:${repoPath}`;
+    }
+    cursor = pathEnd;
+    lastAtIdx = atIdx;
+    searchFrom = pathEnd;
+  }
+  if (cursor === 0) return text;
+  return out + text.slice(cursor);
+}
 const USER_ENV_ASSIGNMENT = new RegExp(
   `\\b(USER|LOGNAME)=(?!=)(?!\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]){2,}`,
   "g",
@@ -111,8 +470,269 @@ const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Z][A-Za-z0-9_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
 const ZERO_UTC_OFFSET = /^[+-]0?0(?::?00)?$/;
-const HOST_PATH_LITERAL =
-  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\\\\\\\\\\\\\?\\\\\\\\)?[A-Za-z]:\\\\\\\\Users\\\\\\\\[^\\\s:"'<>)]+(?:\\\\\\\\[^\\\s:"'<>)]+)*|(?<![A-Za-z0-9_./\\-])(?:\\\\\\\\\?\\\\)?[A-Za-z]:\\\\Users\\\\[^\\\s:"'<>)]+(?:\\\\[^\\\s:"'<>)]+)*|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\[^\s:"'<>)]*)?)/g;
+const HOST_PATH_ANCHOR =
+  /(?:(?<![A-Za-z0-9_.-])((?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|\/mnt\/[A-Za-z]\/[Uu][Ss][Ee][Rr][Ss]\/))|(?<![A-Za-z0-9_.-])((?:\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?)|(?<![A-Za-z0-9_.\\-]|(?<![Ff][Ii][Ll][Ee]:\/\/)\/)([A-Za-z]:\/[Uu][Ss][Ee][Rr][Ss]\/)|(?<![A-Za-z0-9_./\\-])((?:\\\\\\\\\?\\\\\\\\)?[A-Za-z]:\\\\\\\\[Uu][Ss][Ee][Rr][Ss]\\\\\\\\)|(?<![A-Za-z0-9_./\\-])((?:\\\\\\\\\?\\\\)?[A-Za-z]:\\\\[Uu][Ss][Ee][Rr][Ss]\\\\)|(?<![A-Za-z0-9_./\\-])((?:\\\\\?\\)?[A-Za-z]:\\[Uu][Ss][Ee][Rr][Ss]\\))/g;
+const NEW_PATH_OR_URL_ROOT_AT_TOKEN = /^(?:\/|[A-Za-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/)/i;
+
+function computeStackAtPrefixEnd(text: string, lineStart: number): number {
+  let pos = lineStart;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos += 1;
+  }
+  if (pos + 2 < text.length && text[pos] === "a" && text[pos + 1] === "t") {
+    let wsEnd = pos + 2;
+    while (wsEnd < text.length && (text[wsEnd] === " " || text[wsEnd] === "\t")) {
+      wsEnd += 1;
+    }
+    if (wsEnd > pos + 2) return wsEnd;
+  }
+  return -1;
+}
+
+function scanUserPathEnd(
+  text: string,
+  pathStart: number,
+  afterPrefix: number,
+  sep: string,
+  lineStackAtEnd: number,
+): number {
+  if (afterPrefix >= text.length || /[\s:"'<>)]/.test(text[afterPrefix]!)) {
+    return afterPrefix;
+  }
+  if (sep === "/" && (text[afterPrefix] === "/" || text[afterPrefix] === "\\")) {
+    return afterPrefix;
+  }
+  if (sep !== "/" && text[afterPrefix] === "\\") {
+    return afterPrefix;
+  }
+  let effectiveStart = pathStart;
+  if (pathStart >= 8 && /^file:\/\/\/$/i.test(text.slice(pathStart - 8, pathStart))) {
+    effectiveStart = pathStart - 8;
+  }
+  const openDelim = effectiveStart > 0 ? text[effectiveStart - 1]! : "";
+  const isDirectlyQuoted = openDelim === '"' || openDelim === "'";
+  const isInStackParens = openDelim === "(";
+  const isStandaloneStackLine = lineStackAtEnd !== -1 && effectiveStart === lineStackAtEnd;
+
+  const MAX_UNQUOTED_SPACE_PATH_SCAN = 256;
+  let hardEnd = afterPrefix;
+  let stoppedAtLineCol = false;
+  let sawSpace = false;
+  let sawTopLevelComma = false;
+  let parenDepth = 0;
+  while (hardEnd < text.length) {
+    const ch = text[hardEnd]!;
+    if (ch === "\r" || ch === "\n" || ch === "<" || ch === ">") break;
+    if (ch === "(") {
+      parenDepth += 1;
+      hardEnd += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) {
+        parenDepth -= 1;
+        hardEnd += 1;
+        continue;
+      }
+      break;
+    }
+    if (isDirectlyQuoted) {
+      if (ch === openDelim) break;
+    } else if (ch === '"') {
+      break;
+    } else if (
+      ch === "'" &&
+      !(
+        hardEnd > afterPrefix &&
+        /[A-Za-z]/.test(text[hardEnd - 1]!) &&
+        hardEnd + 1 < text.length &&
+        /[A-Za-z]/.test(text[hardEnd + 1]!)
+      )
+    ) {
+      break;
+    }
+    if (ch === ":") {
+      if (hardEnd + 1 < text.length && /[0-9]/.test(text[hardEnd + 1]!)) {
+        stoppedAtLineCol = true;
+      }
+      break;
+    }
+    if (ch === "," && parenDepth === 0) {
+      sawTopLevelComma = true;
+      if (!isDirectlyQuoted && sawSpace && !isInStackParens) {
+        break;
+      }
+    }
+    if (!isDirectlyQuoted && sawSpace && (ch === ";" || ch === "=")) {
+      break;
+    }
+    if (sep === "/" && ch === "\\") break;
+    if (sep !== "/" && sep.length >= 2 && ch === "\\") {
+      let bsEnd = hardEnd;
+      while (bsEnd < text.length && text[bsEnd] === "\\") {
+        bsEnd += 1;
+      }
+      if (bsEnd - hardEnd !== sep.length) break;
+      if (bsEnd >= text.length || /[\s:"'<>)]/.test(text[bsEnd]!)) break;
+      hardEnd = bsEnd;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      sawSpace = true;
+      let wsEnd = hardEnd;
+      while (wsEnd < text.length && (text[wsEnd] === " " || text[wsEnd] === "\t")) {
+        wsEnd += 1;
+      }
+      if (
+        wsEnd < text.length &&
+        NEW_PATH_OR_URL_ROOT_AT_TOKEN.test(text.slice(wsEnd, wsEnd + 24))
+      ) {
+        break;
+      }
+      if (!isDirectlyQuoted && wsEnd - afterPrefix > MAX_UNQUOTED_SPACE_PATH_SCAN) {
+        break;
+      }
+      hardEnd = wsEnd;
+      continue;
+    }
+    hardEnd += 1;
+  }
+
+  let trimmedHardEnd = hardEnd;
+  while (
+    trimmedHardEnd > afterPrefix &&
+    (text[trimmedHardEnd - 1] === " " || text[trimmedHardEnd - 1] === "\t")
+  ) {
+    trimmedHardEnd -= 1;
+  }
+  const rawTail = text.slice(afterPrefix, trimmedHardEnd);
+  const reachedLineEnd =
+    hardEnd === text.length || text[hardEnd] === "\r" || text[hardEnd] === "\n";
+  const hasStrictProseBoundary = /[;=]/.test(rawTail) || parenDepth > 0;
+  const hasProseBoundary = hasStrictProseBoundary || sawTopLevelComma;
+  let validLineColTarget = stoppedAtLineCol;
+  if (!isDirectlyQuoted && validLineColTarget) {
+    const lastSepIdx = rawTail.lastIndexOf(sep);
+    const lastSeg = lastSepIdx === -1 ? rawTail : rawTail.slice(lastSepIdx + sep.length);
+    if (/[ \t,]/.test(lastSeg)) {
+      validLineColTarget =
+        !/,/.test(lastSeg) &&
+        /\.[A-Za-z0-9]{1,10}$/.test(lastSeg) &&
+        !/\.[A-Za-z0-9]{1,10}[ \t]/.test(lastSeg);
+    }
+  }
+  const hasStackParenLineColClose =
+    isInStackParens &&
+    validLineColTarget &&
+    /^:\d+(?::\d+)?\)/.test(text.slice(hardEnd, hardEnd + 24));
+  const isParenthesizedStackFrame =
+    hasStackParenLineColClose ||
+    (isInStackParens && lineStackAtEnd !== -1 && text[hardEnd] === ")" && !hasProseBoundary);
+  if (
+    trimmedHardEnd > afterPrefix &&
+    (isDirectlyQuoted ||
+      (hasStackParenLineColClose && !hasStrictProseBoundary) ||
+      (isParenthesizedStackFrame && !hasProseBoundary) ||
+      (validLineColTarget && !hasProseBoundary) ||
+      (isStandaloneStackLine && reachedLineEnd && !hasProseBoundary))
+  ) {
+    return trimmedHardEnd;
+  }
+
+  // Unquoted inline prose: allow bounded spaces and paired parens inside the username segment only when followed by `sep`.
+  const firstSepIdx = rawTail.indexOf(sep);
+  if (firstSepIdx > 0) {
+    const firstSeg = rawTail.slice(0, firstSepIdx);
+    const spaceMatches = firstSeg.match(/[ \t]+/g);
+    const afterFirstSep = afterPrefix + firstSepIdx + sep.length;
+    if (
+      spaceMatches !== null &&
+      spaceMatches.length <= 3 &&
+      !/[;=,]/.test(firstSeg) &&
+      afterFirstSep < hardEnd &&
+      !/[\s:"'<>)]/.test(text[afterFirstSep]!)
+    ) {
+      let end = afterFirstSep;
+      let tailParenDepth = 0;
+      while (end < hardEnd) {
+        const ch = text[end]!;
+        if (/\s/.test(ch)) break;
+        if (ch === "(") tailParenDepth += 1;
+        else if (ch === ")") {
+          if (tailParenDepth > 0) tailParenDepth -= 1;
+          else break;
+        }
+        end += 1;
+      }
+      return end;
+    }
+  }
+
+  let nonWsEnd = afterPrefix;
+  let nonWsParenDepth = 0;
+  while (nonWsEnd < hardEnd) {
+    const ch = text[nonWsEnd]!;
+    if (/[\s,;=]/.test(ch)) break;
+    if (ch === "(") nonWsParenDepth += 1;
+    else if (ch === ")") {
+      if (nonWsParenDepth > 0) nonWsParenDepth -= 1;
+      else break;
+    }
+    nonWsEnd += 1;
+  }
+  return nonWsEnd;
+}
+
+function redactHostPathsLinear(
+  text: string,
+  replacer: (raw: string) => string,
+  activeSentinelExact?: RegExp,
+): string {
+  HOST_PATH_ANCHOR.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let lineScanPos = 0;
+  let currentLineStart = 0;
+  let cachedLineStartForAt = -1;
+  let cachedLineStackAtEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = HOST_PATH_ANCHOR.exec(text)) !== null) {
+    const start = match.index;
+    while (lineScanPos < start) {
+      if (text[lineScanPos] === "\n" || text[lineScanPos] === "\r") {
+        currentLineStart = lineScanPos + 1;
+      }
+      lineScanPos += 1;
+    }
+    if (cachedLineStartForAt !== currentLineStart) {
+      cachedLineStartForAt = currentLineStart;
+      cachedLineStackAtEnd = computeStackAtPrefixEnd(text, currentLineStart);
+    }
+    let end = start + match[0].length;
+    if (match[2] === undefined) {
+      const sep =
+        match[1] !== undefined || match[3] !== undefined
+          ? "/"
+          : match[4] !== undefined
+            ? "\\\\\\\\"
+            : match[5] !== undefined
+              ? "\\\\"
+              : "\\";
+      const scannedEnd = scanUserPathEnd(text, start, end, sep, cachedLineStackAtEnd);
+      if (scannedEnd === end) {
+        continue;
+      }
+      end = scannedEnd;
+    }
+    const rawMatch = text.slice(start, end);
+    out += text.slice(cursor, start);
+    out += isAlreadyRedactedToken(rawMatch, activeSentinelExact) ? rawMatch : replacer(rawMatch);
+    cursor = end;
+    HOST_PATH_ANCHOR.lastIndex = end;
+  }
+  if (cursor === 0) return text;
+  return out + text.slice(cursor);
+}
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -407,7 +1027,7 @@ function isAlreadyRedactedToken(value: string, activeSentinelExact?: RegExp): bo
 }
 
 const HOST_USERNAME_EXTRACT =
-  /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\{2,4}\?\\{1,4})?[A-Za-z]:\\{1,4}Users\\{1,4}|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|\/mnt\/[A-Za-z]\/[Uu][Ss][Ee][Rr][Ss]\/)|(?<![A-Za-z0-9_.\\-]|(?<![Ff][Ii][Ll][Ee]:\/\/)\/)[A-Za-z]:\/[Uu][Ss][Ee][Rr][Ss]\/|(?<![A-Za-z0-9_./\\-])(?:\\{2,4}\?\\{1,4})?[A-Za-z]:\\{1,4}[Uu][Ss][Ee][Rr][Ss]\\{1,4}|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g;
 
 function extractHostUsernames(text: string): Array<string> {
   return Array.from(text.matchAll(HOST_USERNAME_EXTRACT), (m) => m[1]!).filter(
@@ -1949,23 +2569,14 @@ function applyPlainHostFingerprintRedaction(
   let result = text;
   if (mode === "strict") {
     // Redact URL/SCP credentials before IP/FQDN rules so `ssh://user@10.1.2.3` cannot lose its host match and leak `user@`.
-    result = result
-      .replace(
-        URL_CREDENTIAL_IDENTITY,
-        (_match, scheme: string, userAt: string, host: string) =>
-          `${scheme}${replacer(userAt + host)}`,
-      )
-      .replace(SCP_IDENTITY_LITERAL, (match, user: string, host: string, repoPath: string) =>
-        isAlreadyRedactedToken(user, activeSentinelExact) &&
-        isAlreadyRedactedToken(host, activeSentinelExact)
-          ? match
-          : `${replacer(`${user}@${host}`)}:${repoPath}`,
-      );
+    result = result.replace(
+      URL_CREDENTIAL_IDENTITY,
+      (_match, scheme: string, userAt: string, host: string) =>
+        `${scheme}${replacer(userAt + host)}`,
+    );
+    result = redactScpIdentitiesLinear(result, replacer, activeSentinelExact);
   }
-  result = result
-    .replace(HOST_PATH_LITERAL, (match) =>
-      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
-    )
+  result = redactHostPathsLinear(result, replacer, activeSentinelExact)
     .replace(HOSTNAME_ASSIGNMENT, (match) =>
       isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
     )
@@ -1982,9 +2593,77 @@ function applyPlainHostFingerprintRedaction(
         ? match
         : `${key}=${quote}${colon}${replacer(value)}${quote}`,
     )
+    // Redact IPv6 literals and full %zone IDs before PRIVATE_FQDN_LITERAL so zone IDs containing
+    // private domains (e.g. `[2001:db8::1%25fixture.corp.internal%2Dprivate-zone]`) are never split.
+    .replace(
+      IPV4_MAPPED_IPV6_LITERAL,
+      (
+        match,
+        dottedIpv4: string | undefined,
+        hexHi: string | undefined,
+        hexLo: string | undefined,
+        offset: number,
+        source: string,
+      ) => {
+        const mappedGroups = parseIpv6To16BitGroups(match);
+        if (
+          !mappedGroups ||
+          mappedGroups[0] !== 0 ||
+          mappedGroups[1] !== 0 ||
+          mappedGroups[2] !== 0 ||
+          mappedGroups[3] !== 0 ||
+          mappedGroups[4] !== 0 ||
+          mappedGroups[5] !== 0xffff
+        ) {
+          return match;
+        }
+        let ipv4 = dottedIpv4;
+        if (!ipv4 && hexHi && hexLo) {
+          const hi = Number.parseInt(hexHi, 16);
+          const lo = Number.parseInt(hexLo, 16);
+          ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+        if (!ipv4 || SAFE_IPV4_LITERAL.test(ipv4)) {
+          return preserveSafeIpv6RedactZone(match, replacer);
+        }
+        if (PRIVATE_OR_CGNAT_IPV4_LITERAL.test(ipv4) || mode === "strict") {
+          return replacer(match);
+        }
+        const bracketed =
+          offset > 0 && source[offset - 1] === "[" && source[offset + match.length] === "]";
+        const contextStart = bracketed ? offset - 1 : offset;
+        const contextEnd = bracketed ? offset + match.length + 1 : offset + match.length;
+        const prefix = source.slice(Math.max(0, contextStart - 32), contextStart);
+        const suffix = source.slice(contextEnd, contextEnd + 24);
+        if (URL_OR_ENDPOINT_PREFIX_CONTEXT.test(prefix) || CIDR_OR_PORT_SUFFIX.test(suffix)) {
+          return replacer(match);
+        }
+        return preserveSafeIpv6RedactZone(match, replacer);
+      },
+    )
+    .replace(IPV6_LITERAL, (match) => {
+      const groups = parseIpv6To16BitGroups(match);
+      if (!groups) return match;
+      if (isSafeIpv6Groups(groups)) return preserveSafeIpv6RedactZone(match, replacer);
+      return replacer(match);
+    })
+    .replace(LOOPBACK_IPV6_WITH_ZONE_LITERAL, (match, addr: string, zone: string) => {
+      const groups = parseIpv6To16BitGroups(addr);
+      if (!groups || !isSafeIpv6Groups(groups)) return match;
+      return `${addr}%${replacer(zone.slice(1))}`;
+    })
     .replace(PRIVATE_FQDN_LITERAL, replacer)
     .replace(IPV4_LITERAL, (match, offset: number, source: string) => {
       if (SAFE_IPV4_LITERAL.test(match)) return match;
+      if (offset > 0 && source[offset - 1] === ":") {
+        let ipv6Start = offset;
+        while (ipv6Start > 0 && /[0-9a-fA-F:]/.test(source[ipv6Start - 1]!)) {
+          ipv6Start -= 1;
+        }
+        if (isCompleteSafeIpv6Literal(source.slice(ipv6Start, offset + match.length))) {
+          return match;
+        }
+      }
       const prefix = source.slice(Math.max(0, offset - 32), offset);
       const suffix = source.slice(offset + match.length, offset + match.length + 24);
       if (URL_OR_ENDPOINT_PREFIX_CONTEXT.test(prefix) || CIDR_OR_PORT_SUFFIX.test(suffix)) {
@@ -2000,14 +2679,58 @@ function applyPlainHostFingerprintRedaction(
     })
     .replace(MAC_ADDRESS_LITERAL, (match) =>
       SAFE_MAC_LITERAL.test(match) ? match : replacer(match),
-    )
-    .replace(IPV6_LITERAL, (match) => (SAFE_IPV6_LITERAL.test(match) ? match : replacer(match)));
+    );
   if (mode === "strict") {
     result = result
-      .replace(HOST_PROBE_LABEL, (match, label: string, sep: string, host: string) =>
-        isAlreadyRedactedToken(host, activeSentinelExact)
-          ? match
-          : `${label}${sep}${replacer(host)}`,
+      .replace(
+        PRETTY_HOSTNAME_PROBE_LABEL,
+        (match, label: string, sep: string, rawValue: string) => {
+          const { trimmed: value, trailing: trailingWs } = trimTrailingHorizontalWs(rawValue);
+          const trimmedDot = stripTrailingDots(value);
+          if (
+            value.length === 0 ||
+            isAlreadyRedactedToken(value, activeSentinelExact) ||
+            SAFE_HOST_NAME_EXACT.test(value) ||
+            SAFE_IPV4_LITERAL.test(trimmedDot) ||
+            isCompleteSafeIpv6Literal(trimmedDot, activeSentinelExact) ||
+            (value.startsWith("[") &&
+              value.endsWith("]") &&
+              (isAlreadyRedactedToken(value.slice(1, -1), activeSentinelExact) ||
+                isCompleteSafeIpv6Literal(value.slice(1, -1), activeSentinelExact)))
+          ) {
+            return match;
+          }
+          return `${label}${sep}${replacer(value)}${trailingWs}`;
+        },
+      )
+      .replace(
+        HOST_PROBE_LABEL,
+        (match, label: string, sep: string, host: string, offset: number, source: string) => {
+          if (host.startsWith("[") && host.endsWith("]")) {
+            const inner = host.slice(1, -1);
+            if (
+              isAlreadyRedactedToken(inner, activeSentinelExact) ||
+              isCompleteSafeIpv6Literal(inner, activeSentinelExact)
+            ) {
+              return match;
+            }
+            return `${label}${sep}${replacer(host)}`;
+          }
+          if (isAlreadyRedactedToken(host, activeSentinelExact) || SAFE_IPV4_LITERAL.test(host)) {
+            return match;
+          }
+          const valueStart = offset + label.length + sep.length;
+          let valueEnd = valueStart;
+          while (valueEnd < source.length && !/[\s,;)\]]/.test(source[valueEnd]!)) {
+            valueEnd += 1;
+          }
+          const rawCandidate =
+            valueEnd > valueStart ? stripTrailingDots(source.slice(valueStart, valueEnd)) : "";
+          if (rawCandidate && isCompleteSafeIpv6Literal(rawCandidate, activeSentinelExact)) {
+            return match;
+          }
+          return `${label}${sep}${replacer(host)}`;
+        },
       )
       .replace(HOST_MACHINE_ID_LABEL, (match, label: string, sep: string, id: string) =>
         isAlreadyRedactedToken(id, activeSentinelExact) ? match : `${label}${sep}${replacer(id)}`,
@@ -2082,8 +2805,10 @@ const GIT_DIFF_NEXT_HEADER_RE =
 const GIT_DIFF_PREAMBLE_LINE_RE =
   /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |\+\+\+ |Binary files |GIT binary patch)/;
 const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
-const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
+const REGEX_VALID_AFTER_FLAGS = /[;,[)\]}?:.&|!+*/%^~<>=-]/;
 const REGEX_FLAG_CHAR = /[dgimsuvy]/;
+const JS_LINE_TERMINATOR = /[\r\n\u2028\u2029]/;
+const JS_HORIZONTAL_WS = /[^\S\r\n\u2028\u2029]/;
 const RUST_LIFETIME_LOOKAHEAD = /^'[A-Za-z_]\w*(?:[\s>,:);]|$)/;
 
 type ParenKind = "control" | "catch" | "fn_decl" | "fn_expr" | "expr";
@@ -2106,6 +2831,7 @@ interface BraceEntry {
 interface LexStreamState {
   inBlockComment: boolean;
   sawStrayBlockCommentClose: boolean;
+  sawAmbiguousStrayCloseRegex: boolean;
   newlineAfterToken: boolean;
   regexAllowed: boolean;
   stmtStart: boolean;
@@ -2120,12 +2846,15 @@ interface LexStreamState {
   prevPrevWord: string;
   parenStack: ParenKind[];
   braceStack: BraceEntry[];
+  minParenDepth: number;
+  minBraceDepth: number;
 }
 
 function createLexStreamState(): LexStreamState {
   return {
     inBlockComment: false,
     sawStrayBlockCommentClose: false,
+    sawAmbiguousStrayCloseRegex: false,
     newlineAfterToken: false,
     regexAllowed: true,
     stmtStart: true,
@@ -2140,12 +2869,15 @@ function createLexStreamState(): LexStreamState {
     prevPrevWord: "",
     parenStack: [],
     braceStack: [],
+    minParenDepth: 0,
+    minBraceDepth: 0,
   };
 }
 
 function resetLexStreamState(state: LexStreamState): void {
   state.inBlockComment = false;
   state.sawStrayBlockCommentClose = false;
+  state.sawAmbiguousStrayCloseRegex = false;
   state.newlineAfterToken = false;
   state.regexAllowed = true;
   state.stmtStart = true;
@@ -2160,6 +2892,8 @@ function resetLexStreamState(state: LexStreamState): void {
   state.prevPrevWord = "";
   state.parenStack.length = 0;
   state.braceStack.length = 0;
+  state.minParenDepth = 0;
+  state.minBraceDepth = 0;
 }
 
 function readLineRange(
@@ -2338,6 +3072,8 @@ function scanLexLineSegment(
   state: LexStreamState,
   outSpans: Array<readonly [number, number]> | null,
 ): void {
+  state.minParenDepth = state.parenStack.length;
+  state.minBraceDepth = state.braceStack.length;
   let i = segStart;
   let noBacktickCloseUntil = -1;
   let noRegexRetryUntil = -1;
@@ -2375,12 +3111,19 @@ function scanLexLineSegment(
     }
   };
 
+  let firstNonWsIdx = -1;
   while (i < lineEnd) {
     const ch = text[i]!;
-    if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
+    if (ch === "\u2028" || ch === "\u2029") {
+      finishLine();
       i += 1;
       continue;
     }
+    if (JS_HORIZONTAL_WS.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (firstNonWsIdx === -1) firstNonWsIdx = i;
     if (
       ch === "/" &&
       i + 1 < lineEnd &&
@@ -2390,8 +3133,20 @@ function scanLexLineSegment(
       if (i > segStart && text[i - 1] === "*") {
         state.sawStrayBlockCommentClose = true;
       }
-      if (outSpans) outSpans.push([i, lineEnd]);
+      let commentEnd = i + 2;
+      while (
+        commentEnd < lineEnd &&
+        text[commentEnd] !== "\u2028" &&
+        text[commentEnd] !== "\u2029"
+      ) {
+        commentEnd += 1;
+      }
+      if (outSpans) outSpans.push([i, commentEnd]);
       finishLine();
+      if (commentEnd < lineEnd) {
+        i = commentEnd + 1;
+        continue;
+      }
       return;
     }
     if (ch === "/" && i + 1 < lineEnd && text[i + 1] === "*") {
@@ -2400,8 +3155,13 @@ function scanLexLineSegment(
       }
       let k = i + 2;
       let closeIdx = -1;
+      let sawCommentLineTerminator = false;
       while (k < lineEnd) {
-        if (text[k] === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
+        const inner = text[k]!;
+        if (inner === "\u2028" || inner === "\u2029") {
+          sawCommentLineTerminator = true;
+        }
+        if (inner === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
           closeIdx = k;
           break;
         }
@@ -2409,6 +3169,7 @@ function scanLexLineSegment(
       }
       if (closeIdx !== -1) {
         if (outSpans) outSpans.push([i, closeIdx + 2]);
+        if (sawCommentLineTerminator) finishLine();
         i = closeIdx + 2;
       } else {
         if (outSpans) outSpans.push([i, lineEnd]);
@@ -2533,6 +3294,9 @@ function scanLexLineSegment(
           k += 2;
           continue;
         }
+        if (JS_LINE_TERMINATOR.test(inner)) {
+          break;
+        }
         if (inCharClass) {
           if (inner === "]") inCharClass = false;
           k += 1;
@@ -2563,10 +3327,37 @@ function scanLexLineSegment(
           f += 1;
         }
         const afterCh = f < lineEnd ? text[f] : undefined;
-        const validAfter =
-          validFlags &&
-          (afterCh === undefined || /\s/.test(afterCh) || REGEX_VALID_AFTER_FLAGS.test(afterCh));
+        let validAfter = validFlags;
+        if (validAfter && afterCh !== undefined && !REGEX_VALID_AFTER_FLAGS.test(afterCh)) {
+          if (JS_LINE_TERMINATOR.test(afterCh)) {
+            validAfter = true;
+          } else if (JS_HORIZONTAL_WS.test(afterCh)) {
+            let nextNonWs = f;
+            while (nextNonWs < lineEnd && JS_HORIZONTAL_WS.test(text[nextNonWs]!)) {
+              nextNonWs += 1;
+            }
+            if (nextNonWs < lineEnd && !JS_LINE_TERMINATOR.test(text[nextNonWs]!)) {
+              const nextCh = text[nextNonWs]!;
+              if (!REGEX_VALID_AFTER_FLAGS.test(nextCh)) {
+                if (/[A-Za-z_$]/.test(nextCh)) {
+                  let kwEnd = nextNonWs + 1;
+                  while (kwEnd < lineEnd && /[A-Za-z0-9_$]/.test(text[kwEnd]!)) {
+                    kwEnd += 1;
+                  }
+                  validAfter = BINARY_CONTINUATION_KEYWORDS.has(text.slice(nextNonWs, kwEnd));
+                } else {
+                  validAfter = false;
+                }
+              }
+            }
+          } else {
+            validAfter = false;
+          }
+        }
         if (validAfter) {
+          if (i > segStart && text[i - 1] === "*" && i - 1 === firstNonWsIdx) {
+            state.sawAmbiguousStrayCloseRegex = true;
+          }
           if (outSpans) outSpans.push([i, f]);
           i = f;
           clearPendingNonTsBrace();
@@ -2702,6 +3493,9 @@ function scanLexLineSegment(
     }
     if (ch === ")") {
       const tag = state.parenStack.pop() ?? "expr";
+      if (state.parenStack.length < state.minParenDepth) {
+        state.minParenDepth = state.parenStack.length;
+      }
       state.pendingAsyncStmtStart = false;
       state.pendingExportDefault = false;
       state.inTsReturnType = false;
@@ -2797,6 +3591,9 @@ function scanLexLineSegment(
     }
     if (ch === "}") {
       const popped = state.braceStack.pop();
+      if (state.braceStack.length < state.minBraceDepth) {
+        state.minBraceDepth = state.braceStack.length;
+      }
       const afterRegex = popped ? popped.afterCloseAllowsRegex : true;
       if (
         state.nextBraceOverride !== null &&
@@ -3040,6 +3837,44 @@ function scanPlainSourceSpans(text: string): {
   return { spans, isDiff: false };
 }
 
+function lexScalarFieldsEqual(a: LexStreamState, b: LexStreamState): boolean {
+  return (
+    a.inBlockComment === b.inBlockComment &&
+    a.newlineAfterToken === b.newlineAfterToken &&
+    a.regexAllowed === b.regexAllowed &&
+    a.stmtStart === b.stmtStart &&
+    a.pendingAsyncStmtStart === b.pendingAsyncStmtStart &&
+    a.pendingExportDefault === b.pendingExportDefault &&
+    a.fnHeaderState === b.fnHeaderState &&
+    a.nextBraceOverride === b.nextBraceOverride &&
+    a.nextBraceOverrideDepth === b.nextBraceOverrideDepth &&
+    a.inTsReturnType === b.inTsReturnType &&
+    a.prevSigChar === b.prevSigChar &&
+    a.prevWord === b.prevWord &&
+    a.prevPrevWord === b.prevPrevWord &&
+    a.parenStack.length === b.parenStack.length &&
+    a.braceStack.length === b.braceStack.length
+  );
+}
+
+function braceEntryEqual(a: BraceEntry, b: BraceEntry): boolean {
+  return (
+    a.insideIsStatements === b.insideIsStatements &&
+    a.afterCloseAllowsRegex === b.afterCloseAllowsRegex &&
+    a.parenDepth === b.parenDepth
+  );
+}
+
+function mergeRegionPlainSpansIntoTail(
+  spans: Array<readonly [number, number]>,
+  tailStartIdx: number,
+  plainRegionSpans: ReadonlyArray<readonly [number, number]>,
+): void {
+  if (plainRegionSpans.length === 0) return;
+  const diffTail = spans.splice(tailStartIdx);
+  appendMergedLineSpans(spans, diffTail, plainRegionSpans);
+}
+
 function collectQuotedStringSpansLinear(text: string): {
   readonly spans: Array<readonly [number, number]>;
   readonly isDiff: boolean;
@@ -3051,6 +3886,18 @@ function collectQuotedStringSpansLinear(text: string): {
   const spans: Array<readonly [number, number]> = [];
   const plusState = createLexStreamState();
   const minusState = createLexStreamState();
+  const plainState = startedAsUnifiedDiff ? null : createLexStreamState();
+  let divergedPlainSpans: Array<readonly [number, number]> = [];
+  let divergedRegionSpanIdx = 0;
+  let commonParenPrefix = 0;
+  let commonBracePrefix = 0;
+  let mismatchParenIdx = -1;
+  let mismatchBraceIdx = -1;
+  let streamsConverged = true;
+  let hadConfirmedDiffRegion = false;
+  let currentRegionHadDiffLine = false;
+  let hadUnconfirmedStrayClose = false;
+  let plainFallbackMode: "none" | "merge" = "none";
   let pos = 0;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
@@ -3060,39 +3907,157 @@ function collectQuotedStringSpansLinear(text: string): {
       pos = nextLineStart;
       continue;
     }
-    if (
-      !startedAsUnifiedDiff &&
+    if (plainState !== null && streamsConverged && plainFallbackMode === "none") {
+      divergedRegionSpanIdx = spans.length;
+      divergedPlainSpans = [];
+      currentRegionHadDiffLine = false;
+    }
+    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+    const isPlusCommentOnlyMinusLine =
+      plainState !== null &&
       pos < lineEnd &&
       plusState.inBlockComment &&
       !minusState.inBlockComment &&
-      text[pos] === "-"
-    ) {
-      return scanPlainSourceSpans(text);
-    }
-    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+      text[pos] === "-";
     plusState.sawStrayBlockCommentClose = false;
     minusState.sawStrayBlockCommentClose = false;
-    if (pos < lineEnd && text[pos] === "+") {
-      scanLexLineSegment(text, pos + 1, lineEnd, plusState, spans);
-    } else if (pos < lineEnd && text[pos] === "-") {
-      scanLexLineSegment(text, pos + 1, lineEnd, minusState, spans);
+    plusState.sawAmbiguousStrayCloseRegex = false;
+    minusState.sawAmbiguousStrayCloseRegex = false;
+    plusState.minParenDepth = plusState.parenStack.length;
+    plusState.minBraceDepth = plusState.braceStack.length;
+    minusState.minParenDepth = minusState.parenStack.length;
+    minusState.minBraceDepth = minusState.braceStack.length;
+    if (plainState !== null) {
+      plainState.minParenDepth = plainState.parenStack.length;
+      plainState.minBraceDepth = plainState.braceStack.length;
+    }
+    const diffLineSpans: Array<readonly [number, number]> = [];
+    const isPlusLine = pos < lineEnd && text[pos] === "+";
+    const isMinusLine = pos < lineEnd && text[pos] === "-";
+    if (isPlusLine || isMinusLine) {
+      currentRegionHadDiffLine = true;
+    }
+    if (isPlusLine) {
+      scanLexLineSegment(text, pos + 1, lineEnd, plusState, diffLineSpans);
+    } else if (isMinusLine) {
+      scanLexLineSegment(text, pos + 1, lineEnd, minusState, diffLineSpans);
     } else {
       const plusSpans: Array<readonly [number, number]> = [];
       const minusSpans: Array<readonly [number, number]> = [];
       scanLexLineSegment(text, pos, lineEnd, plusState, plusSpans);
       scanLexLineSegment(text, pos, lineEnd, minusState, minusSpans);
-      appendMergedLineSpans(spans, plusSpans, minusSpans);
+      appendMergedLineSpans(diffLineSpans, plusSpans, minusSpans);
     }
-    if (
-      !startedAsUnifiedDiff &&
+    const plainLineSpans: Array<readonly [number, number]> = [];
+    if (plainState !== null) {
+      scanLexLineSegment(text, pos, lineEnd, plainState, plainLineSpans);
+    }
+    const sawStrayCloseInDivergentComment =
+      plainState !== null &&
       wasDivergentBlockComment &&
-      (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose)
-    ) {
-      return scanPlainSourceSpans(text);
+      (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose);
+    const triggerDivergentMerge =
+      plainState !== null &&
+      (isPlusCommentOnlyMinusLine ||
+        sawStrayCloseInDivergentComment ||
+        (wasDivergentBlockComment &&
+          (plusState.sawAmbiguousStrayCloseRegex || minusState.sawAmbiguousStrayCloseRegex)));
+
+    if (sawStrayCloseInDivergentComment && !hadConfirmedDiffRegion) {
+      hadUnconfirmedStrayClose = true;
+    }
+
+    if (plainFallbackMode === "merge") {
+      appendMergedLineSpans(spans, diffLineSpans, plainLineSpans);
+    } else if (triggerDivergentMerge) {
+      // Fail-closed union across the diverged region so neither dual-view diff comments nor plain-source spans are lost.
+      for (const span of diffLineSpans) spans.push(span);
+      for (const span of plainLineSpans) divergedPlainSpans.push(span);
+      mergeRegionPlainSpansIntoTail(spans, divergedRegionSpanIdx, divergedPlainSpans);
+      divergedPlainSpans = [];
+      plainFallbackMode = "merge";
+    } else {
+      for (const span of diffLineSpans) spans.push(span);
+      if (plainState !== null) {
+        for (const span of plainLineSpans) divergedPlainSpans.push(span);
+      }
+    }
+    if (plainState !== null) {
+      if (streamsConverged && !isPlusLine && !isMinusLine) {
+        commonParenPrefix = plusState.parenStack.length;
+        commonBracePrefix = plusState.braceStack.length;
+      } else {
+        const minParen = Math.min(
+          plusState.minParenDepth,
+          minusState.minParenDepth,
+          plainState.minParenDepth,
+        );
+        const minBrace = Math.min(
+          plusState.minBraceDepth,
+          minusState.minBraceDepth,
+          plainState.minBraceDepth,
+        );
+        if (minParen < commonParenPrefix) commonParenPrefix = minParen;
+        if (minBrace < commonBracePrefix) commonBracePrefix = minBrace;
+        if (mismatchParenIdx !== -1 && minParen <= mismatchParenIdx) {
+          mismatchParenIdx = -1;
+        }
+        if (mismatchBraceIdx !== -1 && minBrace <= mismatchBraceIdx) {
+          mismatchBraceIdx = -1;
+        }
+        if (
+          mismatchParenIdx !== -1 ||
+          mismatchBraceIdx !== -1 ||
+          !lexScalarFieldsEqual(plusState, minusState) ||
+          !lexScalarFieldsEqual(plainState, plusState)
+        ) {
+          streamsConverged = false;
+        } else {
+          // Advance common prefix monotonically; any first mismatch caches its index for O(1) skips until popped.
+          let parenEqual = true;
+          while (commonParenPrefix < plusState.parenStack.length) {
+            const p = plusState.parenStack[commonParenPrefix];
+            if (
+              p !== minusState.parenStack[commonParenPrefix] ||
+              p !== plainState.parenStack[commonParenPrefix]
+            ) {
+              mismatchParenIdx = commonParenPrefix;
+              parenEqual = false;
+              break;
+            }
+            commonParenPrefix += 1;
+          }
+          let braceEqual = parenEqual;
+          if (braceEqual) {
+            while (commonBracePrefix < plusState.braceStack.length) {
+              const b = plusState.braceStack[commonBracePrefix]!;
+              if (
+                !braceEntryEqual(b, minusState.braceStack[commonBracePrefix]!) ||
+                !braceEntryEqual(b, plainState.braceStack[commonBracePrefix]!)
+              ) {
+                mismatchBraceIdx = commonBracePrefix;
+                braceEqual = false;
+                break;
+              }
+              commonBracePrefix += 1;
+            }
+          }
+          streamsConverged = parenEqual && braceEqual;
+        }
+      }
+      if (streamsConverged) {
+        if (currentRegionHadDiffLine && !hadUnconfirmedStrayClose) {
+          hadConfirmedDiffRegion = true;
+        }
+        currentRegionHadDiffLine = false;
+        plainFallbackMode = "none";
+        divergedPlainSpans = [];
+        divergedRegionSpanIdx = spans.length;
+      }
     }
     pos = nextLineStart;
   }
-  return { spans, isDiff: true };
+  return { spans, isDiff: !hadUnconfirmedStrayClose };
 }
 
 interface DecodedJsonStringWithOffsets {
@@ -3322,22 +4287,76 @@ function isFollowedByColon(source: string, startIndex: number): boolean {
   return false;
 }
 
+interface JsonKeyFlags {
+  readonly isMetadataKey: boolean;
+  readonly isVersionFieldKey: boolean;
+  readonly isStrictFieldKey: boolean;
+  readonly isStrictCredentialKey: boolean;
+  readonly isEnvKey: boolean;
+}
+
+const EMPTY_JSON_KEY_FLAGS: JsonKeyFlags = {
+  isMetadataKey: false,
+  isVersionFieldKey: false,
+  isStrictFieldKey: false,
+  isStrictCredentialKey: false,
+  isEnvKey: false,
+};
+
+function classifyJsonKey(key: string): JsonKeyFlags {
+  if (key.length === 0) return EMPTY_JSON_KEY_FLAGS;
+  const isMetadataKey = METADATA_RESPONSE_KEY.test(key);
+  const isVersionFieldKey = VERSION_FIELD_KEY.test(key);
+  const isStrictFieldKey = key === "error" || key === "stderr" || key === "message";
+  const isStrictCredentialKey = isStrictCredentialJsonKey(key);
+  const isEnvKey = /^env$/i.test(key);
+  if (
+    !isMetadataKey &&
+    !isVersionFieldKey &&
+    !isStrictFieldKey &&
+    !isStrictCredentialKey &&
+    !isEnvKey
+  ) {
+    return EMPTY_JSON_KEY_FLAGS;
+  }
+  return {
+    isMetadataKey,
+    isVersionFieldKey,
+    isStrictFieldKey,
+    isStrictCredentialKey,
+    isEnvKey,
+  };
+}
+
 type JsonContainerFrame =
   | {
       readonly kind: "object";
       key: string | null;
+      keyFlags: JsonKeyFlags | null;
       readonly rawOriginalKeys: ReadonlySet<string>;
       readonly emittedKeys: Set<string>;
       readonly nextSuffixByBase: Map<string, number>;
+      readonly underStrictFieldAncestor: boolean;
       readonly underStrictCredentialAncestor: boolean;
       readonly underStrictEnvAncestor: boolean;
     }
   | {
       readonly kind: "array";
-      readonly inheritedKey: string | null;
+      readonly inheritedKeyFlags: JsonKeyFlags;
+      readonly underStrictFieldAncestor: boolean;
       readonly underStrictCredentialAncestor: boolean;
       readonly underStrictEnvAncestor: boolean;
     };
+
+function resolveJsonFrameKeyFlags(frame: JsonContainerFrame | undefined): JsonKeyFlags {
+  if (!frame) return EMPTY_JSON_KEY_FLAGS;
+  if (frame.kind === "array") return frame.inheritedKeyFlags;
+  if (frame.key === null) return EMPTY_JSON_KEY_FLAGS;
+  if (frame.keyFlags === null) {
+    frame.keyFlags = classifyJsonKey(frame.key);
+  }
+  return frame.keyFlags;
+}
 
 interface JsonTokenRedactionOptions {
   readonly allowMetadataIrreversible?: boolean | undefined;
@@ -3432,41 +4451,36 @@ function redactJsonStringTokensInPlace(
   return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
     if (rawToken === "{") {
       const top = stack.at(-1);
-      const parentKey =
-        top?.kind === "object"
-          ? (top.key ?? "")
-          : top?.kind === "array"
-            ? (top.inheritedKey ?? "")
-            : "";
-      const strictActive = allowMetadataIrreversible && mode === "strict";
+      const parentFlags = resolveJsonFrameKeyFlags(top);
+      const underStrictFieldAncestor =
+        (top?.underStrictFieldAncestor ?? false) || parentFlags.isStrictFieldKey;
       stack.push({
         kind: "object",
         key: null,
+        keyFlags: null,
         rawOriginalKeys: rawObjectKeysByOffset.get(offset) ?? new Set<string>(),
         emittedKeys: new Set<string>(),
         nextSuffixByBase: new Map<string, number>(),
+        underStrictFieldAncestor,
         underStrictCredentialAncestor:
-          strictActive &&
-          ((top?.underStrictCredentialAncestor ?? false) || isStrictCredentialJsonKey(parentKey)),
-        underStrictEnvAncestor:
-          strictActive && ((top?.underStrictEnvAncestor ?? false) || /^env$/i.test(parentKey)),
+          (top?.underStrictCredentialAncestor ?? false) || parentFlags.isStrictCredentialKey,
+        underStrictEnvAncestor: (top?.underStrictEnvAncestor ?? false) || parentFlags.isEnvKey,
       });
       return rawToken;
     }
     if (rawToken === "[") {
       const top = stack.at(-1);
-      const inheritedKey =
-        top?.kind === "object" ? top.key : top?.kind === "array" ? top.inheritedKey : null;
-      const parentKey = inheritedKey ?? "";
-      const strictActive = allowMetadataIrreversible && mode === "strict";
+      const inheritedKeyFlags = resolveJsonFrameKeyFlags(top);
+      const underStrictFieldAncestor =
+        (top?.underStrictFieldAncestor ?? false) || inheritedKeyFlags.isStrictFieldKey;
       stack.push({
         kind: "array",
-        inheritedKey,
+        inheritedKeyFlags,
+        underStrictFieldAncestor,
         underStrictCredentialAncestor:
-          strictActive &&
-          ((top?.underStrictCredentialAncestor ?? false) || isStrictCredentialJsonKey(parentKey)),
+          (top?.underStrictCredentialAncestor ?? false) || inheritedKeyFlags.isStrictCredentialKey,
         underStrictEnvAncestor:
-          strictActive && ((top?.underStrictEnvAncestor ?? false) || /^env$/i.test(parentKey)),
+          (top?.underStrictEnvAncestor ?? false) || inheritedKeyFlags.isEnvKey,
       });
       return rawToken;
     }
@@ -3476,7 +4490,10 @@ function redactJsonStringTokensInPlace(
     }
     if (rawToken === ",") {
       const top = stack.at(-1);
-      if (top?.kind === "object") top.key = null;
+      if (top?.kind === "object") {
+        top.key = null;
+        top.keyFlags = null;
+      }
       return rawToken;
     }
     if (rawToken === ":") {
@@ -3484,21 +4501,16 @@ function redactJsonStringTokensInPlace(
     }
     if (rawToken[0] !== '"') {
       const top = stack.at(-1);
-      const numKey =
-        top?.kind === "object"
-          ? (top.key ?? "")
-          : top?.kind === "array"
-            ? (top.inheritedKey ?? "")
-            : "";
-      if (
-        allowMetadataIrreversible &&
-        mode === "strict" &&
-        (isStrictCredentialJsonKey(numKey) ||
-          /^env$/i.test(numKey) ||
+      if (allowMetadataIrreversible && (mode === "strict" || top?.underStrictFieldAncestor)) {
+        const numFlags = resolveJsonFrameKeyFlags(top);
+        if (
+          numFlags.isStrictCredentialKey ||
+          numFlags.isEnvKey ||
           top?.underStrictCredentialAncestor ||
-          top?.underStrictEnvAncestor)
-      ) {
-        return JSON.stringify(IRREVERSIBLE_REDACTED);
+          top?.underStrictEnvAncestor
+        ) {
+          return JSON.stringify(IRREVERSIBLE_REDACTED);
+        }
       }
       return mode === "strict" && redactStrictNumber ? redactStrictNumber(rawToken) : rawToken;
     }
@@ -3513,6 +4525,7 @@ function redactJsonStringTokensInPlace(
     const { decoded, offsets } = decodedWithOffsets;
     if (isObjectKey) {
       top.key = decoded;
+      top.keyFlags = null;
       if (transformRawReversible) {
         return transformRawReversible(rawToken, decoded, offsets, mode, sharedUsers);
       }
@@ -3538,29 +4551,21 @@ function redactJsonStringTokensInPlace(
       top.emittedKeys.add(uniqueKey);
       return JSON.stringify(uniqueKey);
     }
-    const key =
-      top?.kind === "object"
-        ? (top.key ?? "")
-        : top?.kind === "array"
-          ? (top.inheritedKey ?? "")
-          : "";
+    const keyFlags = resolveJsonFrameKeyFlags(top);
     const matchesBinding = hasBindingMatch?.(decoded) === true;
-    if (allowMetadataIrreversible && METADATA_RESPONSE_KEY.test(key)) {
+    if (allowMetadataIrreversible && keyFlags.isMetadataKey) {
       if (!matchesBinding && SAFE_UTC_TZ_VALUE.test(decoded)) {
         return rawToken;
       }
       return JSON.stringify(IRREVERSIBLE_REDACTED);
     }
-    if (!matchesBinding && VERSION_FIELD_KEY.test(key) && EXACT_IPV4_PATTERN.test(decoded)) {
-      return rawToken;
-    }
-    const fieldMode: RemoteRedactionMode =
-      key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
+    const underStrictField = keyFlags.isStrictFieldKey || (top?.underStrictFieldAncestor ?? false);
+    const fieldMode: RemoteRedactionMode = underStrictField ? "strict" : mode;
     if (allowMetadataIrreversible && (mode === "strict" || fieldMode === "strict")) {
-      if (isStrictCredentialJsonKey(key) || top?.underStrictCredentialAncestor) {
+      if (keyFlags.isStrictCredentialKey || top?.underStrictCredentialAncestor) {
         return JSON.stringify(IRREVERSIBLE_REDACTED);
       }
-      if (/^env$/i.test(key) || top?.underStrictEnvAncestor) {
+      if (keyFlags.isEnvKey || top?.underStrictEnvAncestor) {
         if (
           !matchesBinding &&
           (SAFE_ENV_LITERAL.test(decoded) || SAFE_UTC_TZ_VALUE.test(decoded))
@@ -3569,6 +4574,14 @@ function redactJsonStringTokensInPlace(
         }
         return JSON.stringify(IRREVERSIBLE_REDACTED);
       }
+    }
+    if (
+      !matchesBinding &&
+      keyFlags.isVersionFieldKey &&
+      !underStrictField &&
+      EXACT_IPV4_PATTERN.test(decoded)
+    ) {
+      return rawToken;
     }
     if (transformRawReversible) {
       return transformRawReversible(rawToken, decoded, offsets, fieldMode, sharedUsers);
