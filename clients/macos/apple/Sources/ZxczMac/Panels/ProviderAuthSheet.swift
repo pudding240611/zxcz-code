@@ -39,7 +39,7 @@ struct ProviderAuthSheet: View {
         ProviderAuthHealth.isSignedIn(
             authStatus: liveProvider.authStatus,
             reauthRequired: reauthRequired,
-            authFlowPhase: authState?.phase
+            authFlowPhase: liveAuthState?.phase
         )
     }
     private var isLive: Bool {
@@ -47,7 +47,10 @@ struct ProviderAuthSheet: View {
         return false
     }
     private var isAuthStateReady: Bool {
-        authState != nil
+        authState != nil && authStream.isLiveReady
+    }
+    private var liveAuthState: ProviderAuthStateModel? {
+        isAuthStateReady ? authState : nil
     }
 
     var body: some View {
@@ -112,7 +115,7 @@ struct ProviderAuthSheet: View {
                         installSection
                     }
 
-                    if liveProvider.canAuthenticate || liveProvider.canLogout || authState != nil {
+                    if liveProvider.canAuthenticate || liveProvider.canLogout || authState != nil || authStream.errorMsg != nil {
                         authSection
                     }
                 }
@@ -166,6 +169,9 @@ struct ProviderAuthSheet: View {
             } else {
                 installStream.stop()
                 authStream.stop()
+                authState = nil
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
             }
         }
         .onChange(of: store.canOperateServerProviders) { _, _ in
@@ -194,6 +200,7 @@ struct ProviderAuthSheet: View {
                 let method = pendingConfirmedMethodId
                 pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
+                guard isAuthStateReady else { return }
                 startAuth(methodId: method)
             }
         } message: {
@@ -339,17 +346,21 @@ struct ProviderAuthSheet: View {
 
     private var authSection: some View {
         sectionBox("Authentication", icon: "person.badge.key") {
-            let phase = authState?.phase ?? "idle"
-            let active = authState?.isActive == true
-            let methods = authState?.methods ?? []
+            let currentAuthState = liveAuthState
+            let phase = currentAuthState?.phase ?? "idle"
+            let active = currentAuthState?.isActive == true
+            let methods = currentAuthState?.methods ?? []
 
             HStack(spacing: 10) {
-                let authSubscriptionError = (store.canOperateServerProviders && !isAuthStateReady) ? authStream.errorMsg : nil
+                let authSubscriptionError = (isLive && store.canOperateServerProviders && !isAuthStateReady) ? authStream.errorMsg : nil
                 VStack(alignment: .leading, spacing: 2) {
                     let statusHeadline: String = {
                         if active { return "Sign-in in progress (\(phase))…" }
                         if let authSubscriptionError, !authSubscriptionError.isEmpty {
-                            return "Could not load sign-in methods"
+                            return "Could not sync sign-in status"
+                        }
+                        if !isLive && store.canOperateServerProviders {
+                            return "Waiting for server connection…"
                         }
                         if store.canOperateServerProviders && !isAuthStateReady {
                             return "Loading sign-in methods…"
@@ -376,7 +387,7 @@ struct ProviderAuthSheet: View {
                             .foregroundStyle(theme.textSecondary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if let owner = authState?.credentialOwner {
+                    } else if let owner = currentAuthState?.credentialOwner {
                         Text("Credential owner: \(owner)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
@@ -389,35 +400,35 @@ struct ProviderAuthSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(isBusy || !store.canOperateServerProviders)
+                    .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                 }
-                if active, authState?.flowId != nil {
+                if active, currentAuthState?.flowId != nil {
                     Button("Cancel") { cancelAuth() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isBusy || !store.canOperateServerProviders)
+                        .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                 } else {
                     if isSignedIn && liveProvider.canLogout {
                         Button("Sign Out", role: .destructive) { confirmLogout = true }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(isBusy || !store.canOperateServerProviders)
+                            .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                     }
                     if liveProvider.canAuthenticate {
                         Button(reauthRequired ? "Re-authenticate" : (isSignedIn ? "Reconnect" : "Sign In")) {
-                            guard let currentAuthState = authState else { return }
+                            guard let readyAuthState = liveAuthState else { return }
                             let resolvedMethod = ProviderAuthReauthPolicy.resolveManualStartMethodId(
                                 driver: liveProvider.driver,
-                                methods: currentAuthState.methods,
+                                methods: readyAuthState.methods,
                                 selectedMethodId: selectedMethodId,
-                                credentialOwner: currentAuthState.credentialOwner
+                                credentialOwner: readyAuthState.credentialOwner
                             )
-                            requestStartAuth(methodId: resolvedMethod, currentAuthState: currentAuthState)
+                            requestStartAuth(methodId: resolvedMethod, currentAuthState: readyAuthState)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(reauthRequired ? theme.statusDanger : theme.accent)
                         .controlSize(.small)
-                        .disabled(isBusy || !store.canOperateServerProviders || !isAuthStateReady)
+                        .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady)
                     }
                 }
             }
@@ -463,9 +474,9 @@ struct ProviderAuthSheet: View {
                 }
             }
 
-            if let urlStr = authState?.authorizationUrl,
+            if let urlStr = currentAuthState?.authorizationUrl,
                let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr),
-               authState?.interaction == nil,
+               currentAuthState?.interaction == nil,
                active {
                 HStack(spacing: 8) {
                     Button {
@@ -484,12 +495,12 @@ struct ProviderAuthSheet: View {
                 }
             }
 
-            if let interaction = authState?.interaction, let flowId = authState?.flowId {
+            if let interaction = currentAuthState?.interaction, let flowId = currentAuthState?.flowId {
                 Divider().opacity(0.45)
                 interactionView(interaction, flowId: flowId)
             }
 
-            if let msg = authState?.message, !msg.isEmpty {
+            if let msg = currentAuthState?.message, !msg.isEmpty {
                 Text(msg)
                     .font(.system(size: 11.5))
                     .foregroundStyle(phase == "failed" ? Color.red : Color.secondary)
@@ -604,7 +615,7 @@ struct ProviderAuthSheet: View {
 
         case .credentials(let interactionId, let fields):
             VStack(alignment: .leading, spacing: 8) {
-                if let urlStr = authState?.authorizationUrl,
+                if let urlStr = liveAuthState?.authorizationUrl,
                    let validUrl = ProviderInstanceSlug.validatedSignInURL(urlStr) {
                     HStack(spacing: 8) {
                         Button {
@@ -643,14 +654,14 @@ struct ProviderAuthSheet: View {
                 }
                 HStack {
                     Spacer()
-                    Button(authState?.authorizationUrl != nil ? "Submit Code" : "Submit Credentials") {
+                    Button(liveAuthState?.authorizationUrl != nil ? "Submit Code" : "Submit Credentials") {
                         var values: [String: String] = [:]
                         for f in fields { values[f.name] = credentialValues[f.name] ?? "" }
                         respondAuth(flowId: flowId, interactionId: interactionId, response: ["type": "credentials", "values": values])
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isBusy || !store.canOperateServerProviders)
+                    .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady)
                 }
             }
 
@@ -759,8 +770,13 @@ struct ProviderAuthSheet: View {
               (liveProvider.canAuthenticate || liveProvider.canLogout) else {
             authStream.stop()
             authState = nil
+            pendingConfirmation = nil
+            pendingConfirmedMethodId = nil
             return
         }
+        authState = nil
+        pendingConfirmation = nil
+        pendingConfirmedMethodId = nil
         let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
         let transport = CoreManagedStreamTransport(core: store.core)
         let envId = boundEnvironmentId ?? store.activeProfile?.environmentId
@@ -769,7 +785,14 @@ struct ProviderAuthSheet: View {
             transport: transport,
             environmentId: envId,
             method: "provider.auth.subscribe",
-            payloadJson: payload
+            payloadJson: payload,
+            onClosed: { _ in
+                guard boundConnectionGeneration == store.connectionGeneration,
+                      boundEnvironmentId == store.activeProfile?.environmentId else { return }
+                authState = nil
+                pendingConfirmation = nil
+                pendingConfirmedMethodId = nil
+            }
         ) { raw in
             guard boundConnectionGeneration == store.connectionGeneration,
                   boundEnvironmentId == store.activeProfile?.environmentId else { return }
@@ -853,15 +876,17 @@ struct ProviderAuthSheet: View {
     }
 
     private func startAuth(methodId: String?) {
+        guard isAuthStateReady else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthStart(environmentId: env, instanceId: instanceId, methodId: methodId)
         }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
 
     private func respondAuth(flowId: String, interactionId: String, response: [String: Any]) {
+        guard isAuthStateReady else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: response),
               let responseJson = String(data: data, encoding: .utf8) else {
             actionError = "Could not encode provider auth response."
@@ -877,11 +902,12 @@ struct ProviderAuthSheet: View {
                 responseJson: responseJson
             )
         }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
 
     private func completeAuth(flowId: String, callbackUrl: String) {
+        guard isAuthStateReady else { return }
         let trimmed = callbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let instanceId = provider.instanceId
@@ -894,18 +920,18 @@ struct ProviderAuthSheet: View {
             )
         }) { raw in
             callbackUrlInput = ""
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
 
     private func cancelAuth() {
-        guard let flowId = authState?.flowId else { return }
+        guard let flowId = liveAuthState?.flowId else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthCancel(environmentId: env, instanceId: instanceId, flowId: flowId)
         }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
         }
     }
 
@@ -914,17 +940,18 @@ struct ProviderAuthSheet: View {
         runTypedProviderAction({ core, env in
             try core.providerAuthLogout(environmentId: env, instanceId: instanceId)
         }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
 
     private func removeAuthMethod(methodId: String) {
+        guard isAuthStateReady else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthRemoveMethod(environmentId: env, instanceId: instanceId, methodId: methodId)
         }) { raw in
-            if let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
