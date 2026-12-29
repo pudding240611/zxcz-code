@@ -86,7 +86,8 @@ export function FloatingWorkingControl(props: {
   const actions: ReadonlyArray<FloatingStatusAction> =
     props.status?.kind === "goal"
       ? props.status.actions
-      : props.status?.kind === "stop" && props.status.action !== null
+      : (props.status?.kind === "stop" || props.status?.kind === "connection") &&
+          props.status.action != null
         ? [props.status.action]
         : [];
   const [agentsWidth, setAgentsWidth] = useState(0);
@@ -166,7 +167,7 @@ export function FloatingWorkingControl(props: {
     hasQueue ||
     (props.devicePreview !== null && props.browserPreview !== null);
   const statusInteractive =
-    props.status?.kind === "connection" ||
+    (props.status?.kind === "connection" && props.status.onPress !== undefined) ||
     props.status?.kind === "extension" ||
     props.status?.kind === "child-input";
   const capsuleInteractive =
@@ -430,12 +431,16 @@ function FloatingStatusLabel(props: {
       <StatusLabelRow
         key="connection"
         accessibilityLabel={props.status.label}
-        accessibilityRole="button"
+        accessibilityRole={props.status.onPress ? "button" : undefined}
         className="gap-2"
         onLayout={props.onLayout}
         onPress={props.status.onPress}
       >
-        <View className="h-2 w-2 rounded-full bg-red-500" />
+        {props.status.reconnecting ? (
+          <AppActivityIndicator size="small" colorClassName="accent-icon-muted" />
+        ) : (
+          <View className="h-2 w-2 rounded-full bg-red-500" />
+        )}
         <Text
           className="max-w-[260px] shrink font-t3-medium text-xs text-foreground"
           numberOfLines={1}

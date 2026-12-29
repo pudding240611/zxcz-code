@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 
-import { environmentCatalog } from "../../connection/catalog";
+import { environmentCatalog, retryBackoffNow } from "../../connection/catalog";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 export function useRetryEnvironment() {
@@ -14,4 +14,16 @@ export function useRetryEnvironment() {
     catalog.entries.get(environmentId)?.enabled === false
       ? setEnabled({ environmentId, enabled: true })
       : retryNow(environmentId);
+}
+
+/** Retries an environment only if its live supervisor state at execution time is still recoverable (not connecting/connected/offline/awaiting approval). */
+export function useGuardedRetryEnvironment() {
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const retryBackoff = useAtomCommand(retryBackoffNow, "environment retry");
+  const setEnabled = useAtomCommand(environmentCatalog.setEnabled, "environment toggle");
+
+  return (environmentId: EnvironmentId) =>
+    catalog.entries.get(environmentId)?.enabled === false
+      ? setEnabled({ environmentId, enabled: true })
+      : retryBackoff(environmentId);
 }

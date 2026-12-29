@@ -230,6 +230,8 @@ export function useThreadComposerState(input: {
     message: SideChatMessage,
     settings: { readonly runtimeMode: RuntimeMode; readonly modelSelection: ModelSelection },
   ) => Promise<boolean>;
+  /** Synchronously reads live connection state at send/save time; falls back to rendered runtime state in tests. */
+  readonly isEnvironmentConnectedNow?: (environmentId: EnvironmentId) => boolean;
 }) {
   const {
     selectedThread: selectedThreadShell,
@@ -256,6 +258,10 @@ export function useThreadComposerState(input: {
   });
   const [isSavingQueuedEdit, setIsSavingQueuedEdit] = useState(false);
   const savingQueuedEditRef = useRef(false);
+  const isConnectedNow = (environmentId: EnvironmentId) =>
+    input.isEnvironmentConnectedNow
+      ? input.isEnvironmentConnectedNow(environmentId)
+      : selectedEnvironmentRuntime?.connectionState === "connected";
   const startingSideChatRef = useRef(false);
 
   const selectedThreadKey = selectedThreadShell
@@ -504,7 +510,7 @@ export function useThreadComposerState(input: {
 
   const saveQueuedRunEdit = async () => {
     const thread = selectedThreadShell;
-    if (!thread || savingQueuedEditRef.current) return;
+    if (!thread || savingQueuedEditRef.current || !isConnectedNow(thread.environmentId)) return;
     const threadKey = scopedThreadKey(thread.environmentId, thread.id);
     const edit = getQueuedRunEdit(threadKey);
     if (edit === null) return;
@@ -573,6 +579,12 @@ export function useThreadComposerState(input: {
       return;
     }
     if (prepared.value.status !== "ready") {
+      savingQueuedEditRef.current = false;
+      setIsSavingQueuedEdit(false);
+      finishSave(false);
+      return;
+    }
+    if (!isConnectedNow(thread.environmentId)) {
       savingQueuedEditRef.current = false;
       setIsSavingQueuedEdit(false);
       finishSave(false);

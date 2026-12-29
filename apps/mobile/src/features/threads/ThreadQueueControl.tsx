@@ -25,6 +25,7 @@ import ReanimatedSwipeable, {
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
@@ -33,6 +34,8 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { environmentCatalog } from "../../connection/catalog";
+import { useDeadlinePassed } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useAssetUrl } from "../../state/assets";
 import { useQuietThreadShell } from "../../state/entities";
@@ -44,14 +47,51 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { beginQueuedRunEdit, useQueuedRunEdit } from "../../state/queued-run-edit";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
+import { connectionTone } from "../connection/connectionTone";
+import { useGuardedRetryEnvironment } from "../connection/useRetryEnvironment";
 import {
+  clearManualReconnectCooldown,
+  MANUAL_RECONNECT_COOLDOWN_MS,
+  runGuardedManualRetry,
+} from "./floating-working-status";
+import {
+  type ActiveQueueOperation,
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
   resolveThreadQueueRowControls,
+  resolveVisibleQueueOperation,
+  shouldAbortActiveQueueOperation,
 } from "./threadQueueControlPresentation";
 
 const REMOVE_ACTION_WIDTH = 76;
 const THUMBNAIL_LIMIT = 3;
+const QUEUE_ACTION_TIMEOUT_MS = 15_000;
+
+async function runAbortableQueueCommand<T>(
+  controller: AbortController,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<{ readonly value: T; readonly timedOut: false } | { readonly timedOut: true }> {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, QUEUE_ACTION_TIMEOUT_MS);
+  try {
+    const value = await run(controller.signal);
+    if (timedOut) {
+      return { timedOut: true };
+    }
+    return { value, timedOut: false };
+  } catch (error) {
+    if (timedOut) {
+      return { timedOut: true };
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
   Atom.withLabel("mobile-thread-queue-count:empty"),
 );
@@ -137,6 +177,20 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
+  const environmentRuntime = useRemoteEnvironmentRuntime(target.environmentId);
+  const supervisorPhase = useAtomValue(
+    environmentCatalog.stateAtom(target.environmentId),
+    (result) => (result._tag === "Success" ? result.value.phase : null),
+  );
+  const sessionGeneration = useAtomValue(
+    environmentCatalog.sessionGenerationAtom(target.environmentId),
+  );
+  const connectionState = environmentRuntime?.connectionState ?? "available";
+  const awaitingApproval = environmentRuntime?.connectionAwaitingApproval === true;
+  const isHandshakeConnecting =
+    supervisorPhase === "connecting" || connectionState === "connecting";
+  const disconnected = connectionState !== "connected";
+  const retryEnvironment = useGuardedRetryEnvironment();
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -147,17 +201,92 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     m,
   );
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun, "promote queued message");
-  const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, "remove queued message");
+  const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun, {
+    label: "remove queued message",
+    reportFailure: false,
+  });
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue, "resume queue");
   const resumeHeldQueue = useAtomCommand(threadEnvironment.resumeThreadQueue, {
     label: "resume queue",
     reportFailure: false,
   });
-  const [resuming, setResuming] = useState(false);
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [activeQueueOp, setActiveQueueOp] = useState<ActiveQueueOperation | null>(null);
+  const visibleQueueOp = resolveVisibleQueueOperation({
+    activeOp: activeQueueOp,
+    connected: !disconnected,
+    environmentId: target.environmentId,
+    sessionGeneration,
+  });
+  const activeBusyRunId = visibleQueueOp?.kind === "run" ? visibleQueueOp.runId : null;
+  const activeResuming = visibleQueueOp?.kind === "resume";
+  const [retryCooldownUntil, setRetryCooldownUntil] = useState<number | null>(null);
+  const retryCooldownExpired = useDeadlinePassed(retryCooldownUntil);
+  const retryCooldown =
+    isHandshakeConnecting ||
+    (retryCooldownUntil !== null && !retryCooldownExpired && connectionState !== "connected");
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const nextOpIdRef = useRef(0);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const activeOpSessionRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly sessionGeneration: number;
+  } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and aborts any in-flight queue command on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
+      busyRef.current = false;
+    };
+  }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- aborts in-flight queue commands on disconnect or session replacement and clears retry cooldown once reconnected
+  useEffect(() => {
+    if (
+      shouldAbortActiveQueueOperation({
+        activeSession: activeOpSessionRef.current,
+        disconnected,
+        environmentId: target.environmentId,
+        sessionGeneration,
+      })
+    ) {
+      activeAbortControllerRef.current?.abort();
+      activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
+      busyRef.current = false;
+    }
+    if (!disconnected) {
+      clearManualReconnectCooldown(target.environmentId);
+    }
+  }, [disconnected, sessionGeneration, target.environmentId]);
+
+  const handleRetryConnection = () => {
+    if (connectionState === "offline" || connectionState === "unsupported" || awaitingApproval) {
+      return;
+    }
+    const now = Date.now();
+    const dispatched = runGuardedManualRetry({
+      environmentId: target.environmentId,
+      nowMs: now,
+      readLiveSupervisorState: () => {
+        const result = appAtomRegistry.get(environmentCatalog.stateAtom(target.environmentId));
+        return result._tag === "Success" ? result.value : null;
+      },
+      retry: () => {
+        void retryEnvironment(target.environmentId);
+      },
+    });
+    if (dispatched) {
+      setRetryCooldownUntil(now + MANUAL_RECONNECT_COOLDOWN_MS);
+    }
+  };
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -204,31 +333,75 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       return;
     }
     if (action !== "steer" && action !== "remove") return;
+    if (disconnected) return;
+    const opId = ++nextOpIdRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+    activeOpSessionRef.current = {
+      environmentId: target.environmentId,
+      sessionGeneration,
+    };
     busyRef.current = true;
-    setBusyRunId(runId);
+    setActiveQueueOp({
+      kind: "run",
+      runId,
+      opId,
+      environmentId: target.environmentId,
+      sessionGeneration,
+    });
     void Haptics.selectionAsync();
-    const result =
+    const runCommand =
       action === "remove"
-        ? await cancel(buildCancelQueuedRunCommand({ ...target, runId }))
+        ? (signal: AbortSignal) =>
+            cancel(buildCancelQueuedRunCommand({ ...target, runId }), { signal })
         : workflow?.canSendNow
-          ? await resume({ ...target, input: { threadId: target.threadId, runId } })
+          ? (signal: AbortSignal) =>
+              resume({ ...target, input: { threadId: target.threadId, runId } }, { signal })
           : workflow?.activeRun && workflow.canPromoteToSteer
-            ? await promote({
-                ...target,
-                input: {
-                  threadId: target.threadId,
-                  queuedRunId: runId,
-                  targetRunId: workflow.activeRun.id,
-                },
-              })
+            ? (signal: AbortSignal) =>
+                promote(
+                  {
+                    ...target,
+                    input: {
+                      threadId: target.threadId,
+                      queuedRunId: runId,
+                      targetRunId: workflow.activeRun!.id,
+                    },
+                  },
+                  { signal },
+                )
             : null;
-    busyRef.current = false;
-    setBusyRunId(null);
-    if (action === "steer" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    const outcome =
+      runCommand !== null ? await runAbortableQueueCommand(controller, runCommand) : null;
+    const isCurrent = activeAbortControllerRef.current === controller;
+    if (isCurrent) {
+      activeAbortControllerRef.current = null;
+      activeOpSessionRef.current = null;
+      busyRef.current = false;
+    }
+    if (mountedRef.current) {
+      setActiveQueueOp((current) => (current?.opId === opId ? null : current));
+    }
+    if (!mountedRef.current || !isCurrent) return;
+    if (outcome?.timedOut) {
+      Dialog.alert(
+        action === "remove"
+          ? m(msg("Could not remove queued message"))
+          : m(msg("Could not send queued message")),
+        m(msg("Try again.")),
+      );
+      return;
+    }
+    const result = outcome?.value ?? null;
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       Dialog.alert(
-        m(msg("Could not send queued message")),
-        errorDisplayMessage(error, m) ?? m(msg("Try again.")),
+        action === "remove"
+          ? m(msg("Could not remove queued message"))
+          : m(msg("Could not send queued message")),
+        action === "remove"
+          ? m(msg("Try again."))
+          : (errorDisplayMessage(error, m) ?? m(msg("Try again."))),
       );
     }
   };
@@ -242,6 +415,37 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
+      {disconnected && queuedRuns.length > 0 ? (
+        <View className="mt-3 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-subtle px-3.5 py-2.5">
+          <View className="min-w-0 flex-1 flex-row items-center gap-2.5">
+            {!awaitingApproval &&
+            (connectionState === "connecting" || connectionState === "reconnecting") ? (
+              <AppActivityIndicator size="small" colorClassName="accent-icon-muted" />
+            ) : (
+              <SymbolView
+                name={connectionState === "offline" ? "wifi.slash" : "bolt.horizontal.circle"}
+                size={16}
+                tintColorClassName="accent-icon-muted"
+                type="monochrome"
+              />
+            )}
+            <Text className="min-w-0 flex-1 text-sm text-foreground-muted" numberOfLines={2}>
+              {connectionTone(connectionState, awaitingApproval, m)?.label ?? gt("Reconnecting…")}
+            </Text>
+          </View>
+          {!awaitingApproval &&
+          connectionState !== "offline" &&
+          connectionState !== "unsupported" ? (
+            <Button
+              size="compact"
+              tone="secondary"
+              label={gt("Retry now")}
+              disabled={retryCooldown}
+              onPress={handleRetryConnection}
+            />
+          ) : null}
+        </View>
+      ) : null}
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
           <Text className="text-sm text-foreground-muted">
@@ -249,17 +453,47 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           </Text>
           <Button
             label={gt("Resume queue")}
-            disabled={resuming || busyRunId !== null}
+            disabled={disconnected || activeResuming || activeBusyRunId !== null}
             onPress={async () => {
-              if (busyRef.current) return;
+              if (disconnected || busyRef.current) return;
+              const opId = ++nextOpIdRef.current;
+              const controller = new AbortController();
+              activeAbortControllerRef.current = controller;
+              activeOpSessionRef.current = {
+                environmentId: target.environmentId,
+                sessionGeneration,
+              };
               busyRef.current = true;
-              setResuming(true);
-              const result = await resumeHeldQueue({
-                ...target,
-                input: { threadId: target.threadId },
+              setActiveQueueOp({
+                kind: "resume",
+                opId,
+                environmentId: target.environmentId,
+                sessionGeneration,
               });
-              busyRef.current = false;
-              setResuming(false);
+              const outcome = await runAbortableQueueCommand(controller, (signal) =>
+                resumeHeldQueue(
+                  {
+                    ...target,
+                    input: { threadId: target.threadId },
+                  },
+                  { signal },
+                ),
+              );
+              const isCurrent = activeAbortControllerRef.current === controller;
+              if (isCurrent) {
+                activeAbortControllerRef.current = null;
+                activeOpSessionRef.current = null;
+                busyRef.current = false;
+              }
+              if (mountedRef.current) {
+                setActiveQueueOp((current) => (current?.opId === opId ? null : current));
+              }
+              if (!mountedRef.current || !isCurrent) return;
+              if (outcome.timedOut) {
+                Dialog.alert(gt("Could not resume queue"), gt("Try again."));
+                return;
+              }
+              const result = outcome.value;
               // A usage limit holds the queue until the composer's Resume thread continues the run.
               if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                 const error = squashAtomCommandFailure(result);
@@ -282,7 +516,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const controls = resolveThreadQueueRowControls({
-          busy: busyRunId !== null,
+          busy: activeBusyRunId !== null,
+          disconnected,
           // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
           canPromoteToSteer:
             (workflow?.canPromoteToSteer ?? false) &&
@@ -299,7 +534,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         return (
           <View key={run.id} className="flex-row items-center border-b border-border bg-sheet">
             <QueueRowSwipeable
-              enabled={busyRunId === null && controls.canDismiss}
+              enabled={activeBusyRunId === null && controls.canDismiss}
               background={theme["--color-sheet"]}
               onRemove={() => void act(run.id, "remove")}
             >
@@ -395,11 +630,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"
                   >
                     <View className="min-h-9 flex-row items-center gap-1.5 rounded-full bg-primary px-4">
-                      <SymbolView
-                        name="arrow.up"
-                        size={13}
-                        tintColorClassName="accent-primary-foreground"
-                      />
+                      {activeBusyRunId === run.id ? (
+                        <AppActivityIndicator
+                          size="small"
+                          colorClassName="accent-primary-foreground"
+                        />
+                      ) : (
+                        <SymbolView
+                          name="arrow.up"
+                          size={13}
+                          tintColorClassName="accent-primary-foreground"
+                        />
+                      )}
                       <Text className="font-t3-medium text-sm text-primary-foreground">
                         <T>Send now</T>
                       </Text>
