@@ -4179,11 +4179,93 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
     unmatchedClosePlaceholders,
   );
 
-  // Bracketed HostName without closing `]` must not exhibit exponential regex backtracking.
+  // Bracketed HostName without closing `]` must not exhibit exponential or quadratic scanning.
   const openBracketPlaceholders = `HostName: [${"⟦redacted⟧".repeat(2_000)}`;
   expect(redactHostFingerprintText(openBracketPlaceholders, { mode: "strict" })).toBe(
     openBracketPlaceholders,
   );
+  const repeatedUnclosedBrackets = "HostName: [ ".repeat(250);
+  expect(redactHostFingerprintText(repeatedUnclosedBrackets, { mode: "strict" })).toBe(
+    repeatedUnclosedBrackets,
+  );
+
+  // R3 boundary coverage: 64-char label + private suffix, Pretty hostname consecutive spaces,
+  // parenthesized stack path with comma, IPv6 zone with private domain & dotted loopback,
+  // URL query parens/apostrophe vs outer delimiters, and long leading-whitespace multi-path line.
+  const label64 = `${"a".repeat(64)}.corp.internal`;
+  const r3Payload = [
+    `HostName: ${label64}`,
+    "Pretty hostname: Fixture  Admin Workstation",
+    "Pretty hostname: localhost",
+    "Pretty hostname: 192.0.2.10.",
+    "Pretty hostname:\nBuild completed",
+    "    at runCommaStack (C:\\Users\\Fixture (Admin, QA)\\app.ts:12:3)",
+    "    at C:\\Users\\Fixture (Admin, QA)\\app.ts:12:3",
+    `Pretty hostname: a${" ".repeat(4_000)}b`,
+    `HostName: a${".".repeat(4_000)}b`,
+    "inline_comma=(/home/alice/main.ts, missing:404) two_paths=(/home/alice/main.ts, /home/bob/app.ts)",
+    "doc_zone_fqdn=[2001:db8::1%25fixture.corp.internal%2Dprivate-zone]",
+    "dotted_loopback_zone=[::0.0.0.1%25fixture]",
+    "query_paren=https://example.com/path?topic=(fixture@public.example:item)",
+    "query_apos=https://example.com/path?q=O'Brien&topic=fixture@public.example:item",
+    "wrapped_paren=(https://example.com/path?topic=(ok)),fixture@public.example:item",
+    "prose_paren=(see https://example.com/path?q=1),fixture@public.example:item",
+    "wrapped_apos='https://example.com/path?q=1',fixture@public.example:item",
+    "standalone_paren_scp=(fixture@public.example:item)",
+    `${" ".repeat(4_000)}at first (/home/fixture-user/one.ts:1:1) at second (/home/fixture-user/two.ts:2:2)`,
+  ].join("\n");
+
+  const r3Strict = redactHostFingerprintText(r3Payload, { mode: "strict" });
+  expect(r3Strict).not.toContain(label64);
+  expect(r3Strict).not.toContain("corp.internal");
+  expect(r3Strict).not.toContain("Admin Workstation");
+  expect(r3Strict).not.toContain("Fixture (Admin, QA)");
+  expect(r3Strict).not.toContain("%2Dprivate-zone");
+  expect(r3Strict).not.toContain("%25fixture");
+  expect(r3Strict).not.toContain("fixture-user");
+  expect(r3Strict).toContain("HostName: ⟦redacted⟧");
+  expect(r3Strict).toContain("Pretty hostname: ⟦redacted⟧");
+  expect(r3Strict).toContain("Pretty hostname: localhost");
+  expect(r3Strict).toContain("Pretty hostname: 192.0.2.10.");
+  expect(r3Strict).toContain("Pretty hostname:\nBuild completed");
+  expect(r3Strict).toContain("at runCommaStack (⟦redacted⟧:12:3)");
+  expect(r3Strict).toContain("    at ⟦redacted⟧:12:3");
+  expect(r3Strict).toContain(
+    "inline_comma=(⟦redacted⟧, missing:404) two_paths=(⟦redacted⟧, ⟦redacted⟧)",
+  );
+  expect(r3Strict).toContain("doc_zone_fqdn=[2001:db8::1%⟦redacted⟧]");
+  expect(r3Strict).toContain("dotted_loopback_zone=[::0.0.0.1%⟦redacted⟧]");
+  expect(r3Strict).toContain(
+    "query_paren=https://example.com/path?topic=(fixture@public.example:item)",
+  );
+  expect(r3Strict).toContain(
+    "query_apos=https://example.com/path?q=O'Brien&topic=fixture@public.example:item",
+  );
+  expect(r3Strict).toContain("wrapped_paren=(https://example.com/path?topic=(ok)),⟦redacted⟧:item");
+  expect(r3Strict).toContain("prose_paren=(see https://example.com/path?q=1),⟦redacted⟧:item");
+  expect(r3Strict).toContain("wrapped_apos='https://example.com/path?q=1',⟦redacted⟧:item");
+  expect(r3Strict).toContain("standalone_paren_scp=(⟦redacted⟧:item)");
+  expect(r3Strict).toContain("at first (⟦redacted⟧:1:1) at second (⟦redacted⟧:2:2)");
+
+  const numericId = "9007199254740993";
+  const numericPolicy = workspacePolicy({ ...binding, runnerId: numericId });
+  for (const mode of ["source", "search"] as const) {
+    const zoneOut = redactHostFingerprintText(
+      "doc_zone_fqdn=[2001:db8::1%25fixture.corp.internal%2Dprivate-zone] dotted_loopback_zone=[::0.0.0.1%25fixture]",
+      { mode },
+    );
+    expect(zoneOut).toBe(
+      "doc_zone_fqdn=[2001:db8::1%⟦redacted⟧] dotted_loopback_zone=[::0.0.0.1%⟦redacted⟧]",
+    );
+
+    // Headerless diff where `+ /*` opens a multiline comment and an intervening `- /* old comment */`
+    // must not close the added comment and leak a numeric runner ID inside the added comment.
+    const addedCommentDiff = ["+ /*", "- /* old comment */", `+ [1, ${numericId}]`, "+ */"].join(
+      "\n",
+    );
+    const addedCommentOut = numericPolicy.redact(addedCommentDiff, { reversible: false, mode });
+    expect(addedCommentOut).not.toContain(numericId);
+  }
 });
 
 it("redacts IPv6 ULA/link-local, IPv4-mapped IPv6, URLs with ports, hostnames, WSL/Windows paths, and error stacks", () => {
