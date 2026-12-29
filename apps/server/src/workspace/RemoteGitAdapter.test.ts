@@ -4035,3 +4035,567 @@ effectIt.effect(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+effectIt.effect(
+  "scrubs inner output.error credentials/endpoints and rejects unknown error_kind codes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        let getGitStatusCalled = false;
+        const innerErrorTransport = makeMcpFetch(
+          (name) => {
+            if (name === "get_git_status") {
+              getGitStatusCalled = true;
+              return {
+                output: {
+                  error:
+                    `fatal: ssh://fixture-user@10.24.0.9 git@runner.example:org/repo.git ${binding.mcpEndpoint} ` +
+                    `Authorization: Bearer short123 header Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Bearer proxy456 ` +
+                    `Authorization: "Basic cXVvdGVkMTIz" Authorization: 'Bearer sq456' Proxy-Authorization="Token tok789" ` +
+                    `Authorization: \\"Basic ZXNjMTIz\\" Authorization: Basic "inner456" ` +
+                    `Authorization: "Digest username=\\"fixture-alice\\", realm=\\"git\\", nonce=\\"nonce12345\\", response=\\"digestresp01\\"" ` +
+                    `{"err":"Authorization: \\"Digest username=\\\\\\"fixture-bob\\\\\\", nonce=\\\\\\"nonce67890\\\\\\", response=\\\\\\"digestresp02\\\\\\"\\""} ` +
+                    `Authorization: Digest username="fixture-carol", realm="git", nonce="nonce54321", response="digestresp03" ` +
+                    `Authorization: Digest username*=UTF-8''fixture-dave, realm="git", nonce="nonce77777", response="digestresp04" ` +
+                    `Authorization: Basic dXNlcjpw= Proxy-Authorization: Bearer adjacentsecret99 ` +
+                    `Proxy-Authorization=Basic\u00A0Zml4OnB3 Authorization: Bearer\u00A0nbspbearertok ` +
+                    `Authorization: Digest\u00A0username="fixture-eve",\u00A0nonce="nbspnonce88",\u00A0response="nbspresp99" ` +
+                    `Authorization: Basic\u2028Authorization: Bearer lssecret123\u2029` +
+                    `Authorization: Basic\u2029Proxy-Authorization: Token pstok456\r` +
+                    `Authorization: Basic\rAuthorization: Bearer crsecret789 ` +
+                    `Proxy-Authorization: 'Basic cHJveHliYXNpYw=='`,
+                },
+              };
+            }
+            return { output: {} };
+          },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+
+        const innerErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: innerErrorTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(getGitStatusCalled).toBe(true);
+        expect(innerErr.detail).toContain("fatal:");
+        expect(innerErr.detail).not.toContain("fixture-user@");
+        expect(innerErr.detail).not.toContain("git@runner.example");
+        expect(innerErr.detail).not.toContain(binding.mcpEndpoint);
+        expect(innerErr.detail).not.toContain("10.24.0.9");
+        expect(innerErr.detail).not.toContain("short123");
+        expect(innerErr.detail).not.toContain("dXNlcjpwYXNz");
+        expect(innerErr.detail).not.toContain("proxy456");
+        expect(innerErr.detail).not.toContain("cXVvdGVkMTIz");
+        expect(innerErr.detail).not.toContain("sq456");
+        expect(innerErr.detail).not.toContain("tok789");
+        expect(innerErr.detail).not.toContain("ZXNjMTIz");
+        expect(innerErr.detail).not.toContain("inner456");
+        expect(innerErr.detail).not.toContain("nonce12345");
+        expect(innerErr.detail).not.toContain("digestresp01");
+        expect(innerErr.detail).not.toContain("nonce67890");
+        expect(innerErr.detail).not.toContain("digestresp02");
+        expect(innerErr.detail).not.toContain("nonce54321");
+        expect(innerErr.detail).not.toContain("digestresp03");
+        expect(innerErr.detail).not.toContain("nonce77777");
+        expect(innerErr.detail).not.toContain("digestresp04");
+        expect(innerErr.detail).not.toContain("dXNlcjpw=");
+        expect(innerErr.detail).not.toContain("adjacentsecret99");
+        expect(innerErr.detail).not.toContain("Zml4OnB3");
+        expect(innerErr.detail).not.toContain("nbspbearertok");
+        expect(innerErr.detail).not.toContain("nbspnonce88");
+        expect(innerErr.detail).not.toContain("nbspresp99");
+        expect(innerErr.detail).not.toContain("lssecret123");
+        expect(innerErr.detail).not.toContain("pstok456");
+        expect(innerErr.detail).not.toContain("crsecret789");
+        expect(innerErr.detail).not.toContain("cHJveHliYXNpYw==");
+
+        // Single long line with 5,000 padded Basic Authorization headers must scrub linearly without O(N^2) slowdown.
+        const manyAuthLine = Array.from(
+          { length: 5_000 },
+          () => "Authorization: Basic dXNlcjpw=",
+        ).join(" ");
+        const manyAuthTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${manyAuthLine}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const manyAuthErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: manyAuthTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(manyAuthErr.detail).not.toContain("dXNlcjpw=");
+
+        // Leading Authorization headers, Cookie headers, PEM private keys, and JSON headers across U+2028/U+2029
+        // must scrub all secrets without swallowing subsequent diagnostics.
+        const unicodeBreakTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      "Authorization: Basic Zml4OnB3\u2028fatal: repository not found\n" +
+                      "Proxy-Authorization: Bearer tok123\u2029remote: access denied\n" +
+                      "remote: error\u2028Cookie: session=supersecret\u2029fatal: failed\n" +
+                      "-----BEGIN OPENSSH PRIVATE KEY-----\u2028b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\u2029-----END OPENSSH PRIVATE KEY-----\n" +
+                      '{"authorization":"Bearer part1\u2028part2","cookie":["sid=[abc]",\u2029"tok=[def]"]}\n' +
+                      '{"\\u0063ookie"\u2028:\u2029[\u2028"sid=[1]"\u2028,\u2029"tok=2"\u2028]}\n' +
+                      '{\\"cookie\\":[\\"escsid=[ghi]\\",\u2029\\"esctok=jkl\\"]}\n' +
+                      '{"note":"hello \\"world\\"","cookie":["quotedprev=[mno]",\u2029"quotednext=pqr"]}\n' +
+                      `${JSON.stringify({
+                        payload: JSON.stringify({
+                          "\\u0063ookie": ["nestedbs=[stu]\\", "nestednext=vwx"],
+                        }).replace("\\\\u0063", "\\u0063"),
+                      })}\n` +
+                      'fatal: body={\\"\\\\u0063ookie\\":[\\"barebs=[yz1]\\\\\\\\\\",\u2029\\"barenext=234\\"]}',
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const unicodeBreakErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: unicodeBreakTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(unicodeBreakErr.detail).not.toContain("Zml4OnB3");
+        expect(unicodeBreakErr.detail).not.toContain("tok123");
+        expect(unicodeBreakErr.detail).not.toContain("supersecret");
+        expect(unicodeBreakErr.detail).not.toContain("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=");
+        expect(unicodeBreakErr.detail).not.toContain("part1");
+        expect(unicodeBreakErr.detail).not.toContain("part2");
+        expect(unicodeBreakErr.detail).not.toContain("sid=[abc]");
+        expect(unicodeBreakErr.detail).not.toContain("tok=[def]");
+        expect(unicodeBreakErr.detail).not.toContain("sid=[1]");
+        expect(unicodeBreakErr.detail).not.toContain("tok=2");
+        expect(unicodeBreakErr.detail).not.toContain("escsid=[ghi]");
+        expect(unicodeBreakErr.detail).not.toContain("esctok=jkl");
+        expect(unicodeBreakErr.detail).toContain('"note":"hello \\"world\\""');
+        expect(unicodeBreakErr.detail).not.toContain("quotedprev=[mno]");
+        expect(unicodeBreakErr.detail).not.toContain("quotednext=pqr");
+        expect(unicodeBreakErr.detail).not.toContain("nestedbs=[stu]");
+        expect(unicodeBreakErr.detail).not.toContain("nestednext=vwx");
+        expect(unicodeBreakErr.detail).not.toContain("barebs=[yz1]");
+        expect(unicodeBreakErr.detail).not.toContain("barenext=234");
+        expect(unicodeBreakErr.detail).toContain("\u2028fatal: repository not found");
+        expect(unicodeBreakErr.detail).toContain("\u2029remote: access denied");
+        expect(unicodeBreakErr.detail).toContain("remote: error\u2028Cookie:");
+        expect(unicodeBreakErr.detail).toContain("\u2029fatal: failed");
+
+        // 20,000 non-key strings followed by a sensitive JSON cookie array must scrub linearly in O(N).
+        const largeJsonArrayPayload = `${JSON.stringify(
+          Array.from({ length: 20_000 }, (_, k) => `item-${k}`),
+        )} {"cookie":["tailsecret=[abc]"]}`;
+        const largeJsonArrayTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${largeJsonArrayPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const largeJsonArrayErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: largeJsonArrayTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(largeJsonArrayErr.detail).not.toContain("tailsecret=[abc]");
+
+        // Quoted outer string containing raw newline + escaped cookie array, truncated cookie array,
+        // and adversarial nested unclosed arrays must all scrub linearly without leaks.
+        const rawNlEscapedAndTruncTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      'fatal: response="{\\"cookie\\":[\\"rawnlsid=[abc]\\",\n\\"rawnltok=def\\"]}"\n' +
+                      '{"cookie":["truncsid=[xyz]","trunctok=half_cut',
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const rawNlEscapedAndTruncErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: rawNlEscapedAndTruncTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("rawnlsid=[abc]");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("rawnltok=def");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("truncsid=[xyz]");
+        expect(rawNlEscapedAndTruncErr.detail).not.toContain("trunctok=half_cut");
+
+        const adversarialNestedPayload = `${'{"cookie":['.repeat(10_000)}"deepsecret=[abc]"`;
+        const adversarialNestedTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${adversarialNestedPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const adversarialNestedErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: adversarialNestedTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(adversarialNestedErr.detail).not.toContain("deepsecret=[abc]");
+
+        // Arrays with null/number/boolean/nested objects, quoted Cookie/Set-Cookie lines,
+        // and inputs with zero `]` characters must scrub completely in O(N) time.
+        const nullAndCookieTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? {
+                  output: {
+                    error:
+                      '{"cookie":["nullpre=sec1", null, 0, true, {}, {"v":"objsec2"}, "nullpost=sec3"]}\n' +
+                      '{\\"cookie\\":[\\"escnullpre=sec4\\", null, {}, \\"escnullpost=sec5\\"]}\n' +
+                      'Cookie: theme="dark"; sid="quoted_cookie_sec1"\n' +
+                      "Cookie: prefs=a,b_comma_sec1; sid=after_comma_sec2\n" +
+                      "Cookie: sid=adj_cookie_sec1,Authorization: Bearer adj_auth_sec2\n" +
+                      "Cookie: sid=adj_cookie_sec3,X-Api-Key: adj_key_sec4\n" +
+                      "Set-Cookie: sid=adj_sc_sec5,X-Api-Key=adj_key_sec6\n" +
+                      'Cookie: expires="cookie_exp_sec1"; sid=cookie_exp_sec2\n' +
+                      "Cookie: owner=O'Reilly_sec1; sid=after_quote_sec2\n" +
+                      "fatal: couldn't authenticate, Cookie: owner=O'Reilly_sec3; sid=apostrophe_sec4\n" +
+                      "fatal: 'Cookie: owner=O'Reilly_sec5; sid=wrapped_sec6' retry=true\n" +
+                      "fatal: 'couldn't send Cookie: owner=O'Reilly_sec7; sid=inner_ap_sec8' retry=true\n" +
+                      'Set-Cookie: id="quoted_setcookie_sec2"; Path=/; HttpOnly\n' +
+                      'Set-Cookie: first="fold_q_sec1"; Path=/, second=fold_q_sec2; HttpOnly\n' +
+                      'Set-Cookie: first="sp_eq_sec3", second =sp_eq_sec4; HttpOnly\n' +
+                      'Set-Cookie: first=sp_eq_sec5, second = "sp_eq_sec6"\n' +
+                      'Set-Cookie: a=fold_exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT, expires="fold_exp_sec4"\n' +
+                      "fatal: Set-Cookie: id=exp_sec3; Expires=Wed, 21 Oct 2026 07:28:00 GMT rejected by upstream\n" +
+                      "fatal: Set-Cookie: id=gmt_sec7; Expires=Wed, 21 Oct 2026 07:28:00 GMT retry=true\n" +
+                      "https://example.com/search?q=Cookie:keep_query_val&page=2\n" +
+                      "fatal: 'Cookie: a=encl_sec1; b=encl_sec2' kept_after_quote\n" +
+                      'fatal: Cookie: a="secA"; b="secB" rejected\n' +
+                      '\\"cookie":["unpaired_esc_sec"]\n' +
+                      'prefix " {"cookie":["stray_quote_sec"]}',
+                  },
+                }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const nullAndCookieErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: nullAndCookieTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(nullAndCookieErr.detail).not.toContain("nullpre=sec1");
+        expect(nullAndCookieErr.detail).not.toContain("objsec2");
+        expect(nullAndCookieErr.detail).not.toContain("nullpost=sec3");
+        expect(nullAndCookieErr.detail).toContain("null");
+        expect(nullAndCookieErr.detail).not.toContain("escnullpre=sec4");
+        expect(nullAndCookieErr.detail).not.toContain("escnullpost=sec5");
+        expect(nullAndCookieErr.detail).not.toContain("quoted_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("b_comma_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("after_comma_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("adj_cookie_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("adj_auth_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("adj_cookie_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("adj_key_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("adj_sc_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("adj_key_sec6");
+        expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("cookie_exp_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("after_quote_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("apostrophe_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("wrapped_sec6");
+        expect(nullAndCookieErr.detail).not.toContain("O'Reilly_sec7");
+        expect(nullAndCookieErr.detail).not.toContain("inner_ap_sec8");
+        expect(nullAndCookieErr.detail).toContain(
+          "'couldn't send Cookie: [redacted-secret]' retry=true",
+        );
+        expect(nullAndCookieErr.detail).toContain("' retry=true");
+        expect(nullAndCookieErr.detail).not.toContain("quoted_setcookie_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("fold_q_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("fold_q_sec2");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec5");
+        expect(nullAndCookieErr.detail).not.toContain("sp_eq_sec6");
+        expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec3");
+        expect(nullAndCookieErr.detail).not.toContain("fold_exp_sec4");
+        expect(nullAndCookieErr.detail).not.toContain("exp_sec3");
+        expect(nullAndCookieErr.detail).toContain("rejected by upstream");
+        expect(nullAndCookieErr.detail).not.toContain("gmt_sec7");
+        expect(nullAndCookieErr.detail).toContain("Cookie: [redacted-secret] retry=true");
+        expect(nullAndCookieErr.detail).toContain(
+          "https://example.com/search?q=Cookie:keep_query_val&page=2",
+        );
+        expect(nullAndCookieErr.detail).not.toContain("encl_sec1");
+        expect(nullAndCookieErr.detail).not.toContain("encl_sec2");
+        expect(nullAndCookieErr.detail).toContain("' kept_after_quote");
+        expect(nullAndCookieErr.detail).not.toContain("secA");
+        expect(nullAndCookieErr.detail).not.toContain("secB");
+        expect(nullAndCookieErr.detail).toContain("rejected");
+        expect(nullAndCookieErr.detail).not.toContain("unpaired_esc_sec");
+        expect(nullAndCookieErr.detail).not.toContain("stray_quote_sec");
+
+        // Single long URL containing 4,000 query values with `Cookie:` must pass through untouched in O(N) time.
+        const longUrlQuery = `https://example.com/search?${Array.from(
+          { length: 4_000 },
+          (_, k) => `k${k}=Cookie:val${k}`,
+        ).join("&")}`;
+        const longUrlTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${longUrlQuery}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const longUrlErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: longUrlTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(longUrlErr.detail).toBe(`fatal: ${longUrlQuery}`);
+
+        const zeroClosingBracketPayload = [
+          '{"cookie":['.repeat(4_000),
+          '\\"cookie":['.repeat(4_000),
+          `prefix " ${'{"cookie":['.repeat(4_000)}`,
+        ].join("\n");
+        const zeroBracketTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status"
+              ? { output: { error: `fatal: ${zeroClosingBracketPayload}` } }
+              : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const zeroBracketErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: zeroBracketTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(zeroBracketErr.detail).toContain("fatal:");
+
+        const unknownCodeTransport: typeof fetch = async (_url, init) => {
+          const req = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method: string;
+            params?: { name?: string };
+          };
+          if (req.method === "initialize") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: {
+                    tools: {},
+                    experimental: {
+                      zxcz: { surface: "zxcz-v1", current_admission_seq: 1, git_snapshot: true },
+                    },
+                  },
+                },
+              },
+              { headers: { "mcp-session-id": "sess-unknown-code" } },
+            );
+          }
+          if (req.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (req.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                tools: [
+                  {
+                    name: "get_git_status",
+                    inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                  },
+                ],
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              structuredContent: {
+                success: false,
+                output: { error_kind: "fixture_host_10_1_2_3" },
+                error: "failed",
+              },
+              content: [{ type: "text", text: "failed" }],
+            },
+          });
+        };
+
+        const unknownCodeErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: unknownCodeTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        expect(unknownCodeErr.detail).not.toContain("fixture_host_10_1_2_3");
+        expect(unknownCodeErr.detail).toContain("returned an error");
+
+        // Binding fields containing a brand token (`zxcz`) must still be scrubbed before branding neutralization.
+        const brandedBinding: RemoteBinding = {
+          ...binding,
+          runnerId: "zxcz",
+          remoteProject: "agent:zxcz:repo-a",
+        };
+        const brandedFixture = yield* makeRemoteFixture({
+          bindingsOverride: { [ProjectId.make("proj-remote-1")]: brandedBinding },
+        });
+        yield* Effect.gen(function* () {
+          const brandedTransport: typeof fetch = async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+            };
+            if (req.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      tools: {},
+                      experimental: {
+                        zxcz: { surface: "zxcz-v1", current_admission_seq: 1, git_snapshot: true },
+                      },
+                    },
+                  },
+                },
+                { headers: { "mcp-session-id": "sess-branded" } },
+              );
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "get_git_status",
+                      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    error: `fatal: failed for ${brandedBinding.remoteProject} at ${brandedBinding.mcpEndpoint}`,
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "error" }],
+              },
+            });
+          };
+          const brandedErr = yield* readRemoteBranchStatusIfRemote(brandedFixture.placeholder, {
+            transport: brandedTransport,
+            enableReadCache: false,
+          }).pipe(Effect.flip);
+          expect(brandedErr.detail).toContain("fatal:");
+          expect(brandedErr.detail).not.toContain("agent:zxcz:repo-a");
+          expect(brandedErr.detail).not.toContain("agent:workspace:repo-a");
+          expect(brandedErr.detail).not.toContain("18480");
+        }).pipe(Effect.provide(brandedFixture.layer));
+
+        // Remote JSON file preview uses source mode: preserves unquoted numeric runnerId while redacting quoted strings.
+        const numericBinding: RemoteBinding = {
+          ...binding,
+          runnerId: "9007199254740993",
+          remoteProject: "agent:9007199254740993:repo-a",
+        };
+        const numericFixture = yield* makeRemoteFixture({
+          bindingsOverride: { [ProjectId.make("proj-remote-1")]: numericBinding },
+        });
+        yield* Effect.gen(function* () {
+          const previewTransport: typeof fetch = async (_url, init) => {
+            const req = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: number;
+              method: string;
+            };
+            if (req.method === "initialize") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      tools: {},
+                      experimental: {
+                        zxcz: { surface: "zxcz-v1", current_admission_seq: 1 },
+                      },
+                    },
+                  },
+                },
+                { headers: { "mcp-session-id": "sess-numeric-preview" } },
+              );
+            }
+            if (req.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            if (req.method === "tools/list") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: {
+                  tools: [
+                    {
+                      name: "read_files",
+                      inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                    },
+                  ],
+                },
+              });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                structuredContent: {
+                  success: true,
+                  output: {
+                    items: [
+                      {
+                        path: "data.json",
+                        success: true,
+                        output: {
+                          text: '{\n  "id": 9007199254740993,\n  "runner": "9007199254740993"\n}',
+                          has_more: false,
+                        },
+                      },
+                    ],
+                  },
+                  error: null,
+                },
+                content: [{ type: "text", text: "ok" }],
+              },
+            });
+          };
+          const preview = yield* readRemoteFilePreviewIfRemote(
+            { cwd: numericFixture.placeholder, relativePath: "data.json" },
+            { transport: previewTransport },
+          );
+          expect(preview?.contents).toContain('"id": 9007199254740993,');
+          expect(preview?.contents).toContain('"runner": "⟦redacted⟧"');
+        }).pipe(Effect.provide(numericFixture.layer));
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

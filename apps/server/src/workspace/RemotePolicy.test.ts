@@ -14,6 +14,8 @@ import {
   buildZxczMcpHeaders,
   connectWorkspace,
   parseZxczV1InitCapabilities,
+  redactHostFingerprintText,
+  resolveRemoteToolRedactionMode,
   workspacePolicy,
   ZXCZ_MCP_HEADERS,
 } from "./RemotePolicy.ts";
@@ -2527,4 +2529,1329 @@ it("builds canonical X-Zxcz-MCP-* headers only and never emits X-WebCodex-MCP-* 
     }),
   );
   expect(keys.every((key) => key.startsWith("X-Zxcz-MCP-"))).toBe(true);
+});
+
+it("resolves per-tool redaction modes and redacts private/CGNAT/benchmark IPv4 ranges without touching safe/RFC5737 IPs", () => {
+  for (const ip of [
+    "10.0.0.1",
+    "10.255.255.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.0.1",
+    "192.168.100.42",
+    "100.64.0.1",
+    "100.99.0.1",
+    "100.127.255.254",
+    "169.254.169.254",
+    "198.18.0.1",
+    "198.19.255.254",
+  ]) {
+    expect(redactHostFingerprintText(`host=${ip}`, { mode: "search" })).not.toContain(ip);
+  }
+  for (const ip of ["127.0.0.1", "0.0.0.0", "192.0.2.10", "198.51.100.42", "203.0.113.7"]) {
+    expect(redactHostFingerprintText(`host=${ip}`, { mode: "strict" })).toContain(ip);
+  }
+
+  expect(resolveRemoteToolRedactionMode("read_files")).toBe("source");
+  expect(resolveRemoteToolRedactionMode("search_project_texts")).toBe("search");
+  expect(resolveRemoteToolRedactionMode("run_shell")).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("run_process")).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("read_files", { isError: true })).toBe("strict");
+  expect(resolveRemoteToolRedactionMode("search_project_texts", { isError: true })).toBe("strict");
+});
+
+it("redacts host fingerprints across private/CGNAT IPs, URLs, MACs, non-UTC TZ, and probe headers without false positives", () => {
+  const probeOutput = [
+    "Linux fixture-runner-host 6.8.0-45-generic #45-Ubuntu SMP x86_64 GNU/Linux",
+    "Static hostname: fixture-runner-host",
+    "LocalHostName: fixture-mac-box",
+    "ComputerName: Fixture Laptop",
+    "Machine ID: 4c6e3b1f2a904f7da81c923e01f2b3c4",
+    "Hardware UUID: 11223344-5566-7788-99aa-bbccddeeff00",
+    "tailscale0 inet 100.88.12.34/32 eth0 10.24.0.9 172.20.4.18 192.168.50.7",
+    "server=10.1.2.3:443 ssh: connect to host 10.1.2.4-prod port 22",
+    "fatal: ssh://fixture-user@10.1.2.5:22/repo.git ssh://fixture-user@[fd00::1]:22/repo git@runner.example:org/repo.git",
+    "win_paths: C:\\Users\\fixture-user\\reports\\fixture-file.txt C:\\Users\\fixture-user\\notes\\a.txt C:\\Users\\fixture-user\\temp\\b.txt",
+    "mac_colon=52:54:00:ab:cd:ef link/ether:52:54:00:12:34:56 link/ether:52-54-00-AB-CD-EF",
+    'TZ=Asia/Shanghai TZ=:America/Los_Angeles TZ=PST8PDT TZ="CST-8" offset=UTC+8 gmt=GMT-07:00',
+    "safe: 127.0.0.1 0.0.0.0 ::1 255.255.255.255 00:00:00:00:00:00 ff-ff-ff-ff-ff-ff",
+    "safe_tz: TZ=UTC TZ=Etc/UTC TZ=GMT TZ=Z UTC+0 GMT-00:00",
+    'safe_ver: v1.2.3.4 1.2.3.4-beta.1 "version": "10.16.0.1" build SDK 10.16.0.1',
+  ].join("\n");
+
+  const strictRedacted = redactHostFingerprintText(probeOutput, { mode: "strict" });
+  expect(strictRedacted).not.toMatch(
+    /fixture-runner-host|fixture-mac-box|Fixture Laptop|4c6e3b1f2a904f7da81c923e01f2b3c4|11223344-5566-7788-99aa-bbccddeeff00/,
+  );
+  expect(strictRedacted).not.toMatch(
+    /100\.88\.12\.34|10\.24\.0\.9|172\.20\.4\.18|192\.168\.50\.7|10\.1\.2\.3|10\.1\.2\.4|10\.1\.2\.5/,
+  );
+  expect(strictRedacted).not.toMatch(/fixture-user@|git@runner\.example|fd00::1/);
+  expect(strictRedacted).not.toMatch(/fixture-file\.txt|\\reports\\|\\notes\\|\\temp\\/);
+  expect(strictRedacted).not.toMatch(/52:54:00:ab:cd:ef|52:54:00:12:34:56|52-54-00-AB-CD-EF/);
+  expect(strictRedacted).not.toMatch(
+    /Asia\/Shanghai|America\/Los_Angeles|PST8PDT|CST-8|UTC\+8|GMT-07:00/,
+  );
+  expect(strictRedacted).toContain("127.0.0.1");
+  expect(strictRedacted).toContain("0.0.0.0");
+  expect(strictRedacted).toContain("::1");
+  expect(strictRedacted).toContain("255.255.255.255");
+  expect(strictRedacted).toContain("00:00:00:00:00:00");
+  expect(strictRedacted).toContain("ff-ff-ff-ff-ff-ff");
+  expect(strictRedacted).toContain("TZ=UTC TZ=Etc/UTC TZ=GMT TZ=Z UTC+0 GMT-00:00");
+  expect(strictRedacted).toContain(
+    'v1.2.3.4 1.2.3.4-beta.1 "version": "10.16.0.1" build SDK 10.16.0.1',
+  );
+
+  // Pretty-printed JSON keeps indentation, newlines, and >53-bit integers byte-for-byte intact while redacting string values.
+  const prettyJson = [
+    "{",
+    '  "bigInt": 9007199254740993,',
+    '  "hostname": ["fixture-box-1", "fixture-box-2", "fixture-box-3"],',
+    '  "stdout": "TZ=:/etc/localtime\\nTZ=\\"PST8PDT\\"\\nPASS\\nPASS",',
+    '  "timezone": "PST8PDT",',
+    '  "safe_tz": "UTC",',
+    '  "version": "10.16.0.1"',
+    "}",
+  ].join("\n");
+  const redactedJsonText = redactHostFingerprintText(prettyJson, { mode: "strict" });
+  expect(redactedJsonText).toContain('  "bigInt": 9007199254740993,\n');
+  const parsedRedactedJson = JSON.parse(redactedJsonText) as {
+    hostname: Array<string>;
+    stdout: string;
+    timezone: string;
+    safe_tz: string;
+    version: string;
+  };
+  expect(parsedRedactedJson.hostname).toEqual(["⟦redacted⟧", "⟦redacted⟧", "⟦redacted⟧"]);
+  expect(parsedRedactedJson.stdout).toContain("\nPASS\nPASS");
+  expect(parsedRedactedJson.stdout).not.toMatch(/localtime|PST8PDT/);
+  expect(parsedRedactedJson.timezone).toBe("⟦redacted⟧");
+  expect(parsedRedactedJson.safe_tz).toBe("UTC");
+  expect(parsedRedactedJson.version).toBe("10.16.0.1");
+
+  // Numeric runnerId must redact JSON string values without corrupting unquoted JSON number literals
+  // in file/diff modes, while strict metadata/error redaction always redacts numeric runnerIds (even in JSON).
+  const numericRunnerPolicy = workspacePolicy({ ...binding, runnerId: "9007199254740993" });
+  const numericJson =
+    '{"display id": 9007199254740993, "id": [9007199254740993], "pair": [1, 9007199254740993], "runner": "9007199254740993"}';
+  const sourceNumericJson = numericRunnerPolicy.redact(numericJson, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(sourceNumericJson).toContain('"display id": 9007199254740993');
+  expect(sourceNumericJson).toContain('"id": [9007199254740993]');
+  const parsedNumeric = JSON.parse(sourceNumericJson) as { runner: string };
+  expect(parsedNumeric.runner).toBe("⟦redacted⟧");
+
+  // Strict metadata/gateway error redaction must redact both bare and JSON-embedded numeric runnerIds.
+  expect(numericRunnerPolicy.redactMetadata("9007199254740993")).toBe("⟦redacted⟧");
+  expect(
+    JSON.parse(numericRunnerPolicy.redactMetadata('{"id":9007199254740993}') as string),
+  ).toEqual({ id: "⟦redacted⟧" });
+  expect(
+    numericRunnerPolicy.redact("9007199254740993", { reversible: false, mode: "source" }),
+  ).toBe("9007199254740993");
+  const diffHunk = [
+    '+  "display id": 9007199254740993,',
+    '+  "split"',
+    "+  : 9007199254740993,",
+    '+  "id": [9007199254740993],',
+    '+  "pair": [1, 9007199254740993],',
+    '+  "quoted": "[9007199254740993, 1]",',
+    '+  "runner": "9007199254740993",',
+    "+  9007199254740993",
+  ].join("\n");
+  const redactedDiffHunk = numericRunnerPolicy.redact(diffHunk, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(redactedDiffHunk).toContain('+  "display id": 9007199254740993,');
+  expect(redactedDiffHunk).toContain("+  : 9007199254740993,");
+  expect(redactedDiffHunk).toContain('+  "id": [9007199254740993],');
+  expect(redactedDiffHunk).toContain('+  "pair": [1, 9007199254740993],');
+  expect(redactedDiffHunk).toContain('+  "quoted": "[⟦redacted⟧, 1]",');
+  expect(redactedDiffHunk).toContain('+  "runner": "⟦redacted⟧",');
+  expect(redactedDiffHunk).toContain("+  9007199254740993");
+
+  // Mixed +/- unified diff hunks ignore opposite-side lines when checking the preceding JSON punctuation.
+  const mixedDiffHunk = [
+    "@@ -1,4 +1,4 @@",
+    '  "id":',
+    "-  1",
+    "+  9007199254740993",
+    '  "items": [',
+    "-  1",
+    "+  9007199254740993",
+    "  ]",
+  ].join("\n");
+  const redactedMixedDiffHunk = numericRunnerPolicy.redact(mixedDiffHunk, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(redactedMixedDiffHunk).toBe(mixedDiffHunk);
+
+  // Leading newline before a numeric runnerId must terminate without looping.
+  expect(
+    numericRunnerPolicy.redact("\n9007199254740993\ntrailing", {
+      reversible: false,
+      mode: "source",
+    }),
+  ).toBe("\n9007199254740993\ntrailing");
+
+  // JSON object keys carrying endpoints, runnerId, or host paths are redacted in both strict and reversible modes.
+  const sensitiveKeysJson = `{"${binding.mcpEndpoint}":"failed","9007199254740993":"err","/Users/fixture-user/app":1}`;
+  const strictRedactedKeys = numericRunnerPolicy.redactMetadata(sensitiveKeysJson) as string;
+  expect(strictRedactedKeys).not.toContain(binding.mcpEndpoint);
+  expect(strictRedactedKeys).not.toContain("9007199254740993");
+  expect(strictRedactedKeys).not.toContain("/Users/fixture-user/app");
+  expect(() => JSON.parse(strictRedactedKeys)).not.toThrow();
+  expect(Object.keys(JSON.parse(strictRedactedKeys) as Record<string, unknown>)).toHaveLength(3);
+
+  // Irreversible redaction deduplicates colliding sensitive keys so JSON.parse keeps every member.
+  const multiPrivateIpKeys = '{"10.0.0.1":"a","10.0.0.2":"b","10.0.0.3":"c"}';
+  const redactedMultiKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(multiPrivateIpKeys) as string,
+  ) as Record<string, string>;
+  expect(Object.values(redactedMultiKeys)).toEqual(["a", "b", "c"]);
+  expect(Object.keys(redactedMultiKeys)).toEqual(["⟦redacted⟧", "⟦redacted#2⟧", "⟦redacted#3⟧"]);
+
+  // Pre-scanned original keys prevent later literal "⟦redacted⟧"/"⟦redacted#2⟧" keys from overwriting earlier redacted keys.
+  const collidingLiteralKeys = '{"10.0.0.1":1,"10.0.0.2":2,"⟦redacted⟧":3,"⟦redacted#2⟧":4}';
+  const redactedCollidingKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(collidingLiteralKeys) as string,
+  ) as Record<string, number>;
+  expect(Object.keys(redactedCollidingKeys)).toHaveLength(4);
+  expect(Object.values(redactedCollidingKeys).toSorted((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+
+  // 20,000 colliding private IP keys deduplicate in linear O(N) time with zero member loss.
+  const manyIpKeysJson = `{${Array.from(
+    { length: 20_000 },
+    (_, idx) => `"10.0.${Math.floor(idx / 256)}.${idx % 256}":${idx}`,
+  ).join(",")}}`;
+  const redactedManyIpKeys = JSON.parse(
+    numericRunnerPolicy.redactMetadata(manyIpKeysJson) as string,
+  ) as Record<string, number>;
+  expect(Object.keys(redactedManyIpKeys)).toHaveLength(20_000);
+
+  const reversibleRedactedKeys = numericRunnerPolicy.redact(sensitiveKeysJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleRedactedKeys).not.toContain(binding.mcpEndpoint);
+  expect(reversibleRedactedKeys).not.toContain("9007199254740993");
+  expect(reversibleRedactedKeys).not.toContain("/Users/fixture-user/app");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "keys.json",
+          edits: [{ old_text: reversibleRedactedKeys, new_text: reversibleRedactedKeys }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "keys.json",
+        edits: [{ old_text: sensitiveKeysJson, new_text: sensitiveKeysJson }],
+      },
+    ],
+  });
+
+  const reversibleNumericJson = numericRunnerPolicy.redact(numericJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleNumericJson).toContain('"display id": 9007199254740993');
+  expect(reversibleNumericJson).toContain('"id": [9007199254740993]');
+  expect(reversibleNumericJson).toContain('"pair": [1, 9007199254740993]');
+  expect(reversibleNumericJson).toMatch(/"runner": "__WS_[0-9a-f]{36}__"/);
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "data.json",
+          edits: [{ old_text: reversibleNumericJson, new_text: reversibleNumericJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "data.json", edits: [{ old_text: numericJson, new_text: numericJson }] }],
+  });
+
+  // Cross-field host username correlation works for both reversible (even with escaped slashes) and irreversible JSON.
+  const crossFieldUserJson = '{"path": "/Users/fixture-user/app.ts", "owner": "fixture-user"}';
+  const irreversibleUserJson = numericRunnerPolicy.redactMetadata(crossFieldUserJson) as string;
+  expect(JSON.parse(irreversibleUserJson)).toEqual({
+    path: "⟦redacted⟧",
+    owner: "⟦redacted⟧",
+  });
+  const escapedSlashUserJson = '{"path":"\\/Users\\/fixture-user\\/app","owner":"fixture-user"}';
+  const reversibleUserJson = numericRunnerPolicy.redact(escapedSlashUserJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(reversibleUserJson).not.toContain("fixture-user");
+  expect(reversibleUserJson).toMatch(/"owner":"__WS_[0-9a-f]{36}__"/);
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "owner.json",
+          edits: [{ old_text: reversibleUserJson, new_text: reversibleUserJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "owner.json",
+        edits: [{ old_text: escapedSlashUserJson, new_text: escapedSlashUserJson }],
+      },
+    ],
+  });
+
+  // Reversible JSON upgrades error/message fields to strict and round-trips byte-for-byte.
+  const strictFieldJson = '{"message":"Static hostname: fixture-box"}';
+  const maskedStrictFieldJson = numericRunnerPolicy.redact(strictFieldJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedStrictFieldJson).not.toContain("fixture-box");
+  expect(maskedStrictFieldJson).toMatch(/^\{"message":"Static hostname: __WS_[0-9a-f]{36}__"\}$/);
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "msg.json",
+          edits: [{ old_text: maskedStrictFieldJson, new_text: maskedStrictFieldJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      { path: "msg.json", edits: [{ old_text: strictFieldJson, new_text: strictFieldJson }] },
+    ],
+  });
+
+  // Reversible JSON with TZ=:/etc/localtime (and escaped slashes) never double-redacts the sentinel
+  // and round-trips byte-for-byte through edit_project_files.
+  const tzJsonSource = '{"env":"TZ=:/etc/localtime","escaped":"TZ=:\\/etc\\/localtime"}';
+  const maskedTzJson = numericRunnerPolicy.redact(tzJsonSource, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedTzJson).not.toContain("/etc/localtime");
+  expect(maskedTzJson).not.toContain("\\/etc\\/localtime");
+  expect(maskedTzJson).toMatch(
+    /^\{"env":"TZ=:__WS_[0-9a-f]{36}__","escaped":"TZ=:__WS_[0-9a-f]{36}__"\}$/,
+  );
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "tz.json",
+          edits: [{ old_text: maskedTzJson, new_text: maskedTzJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "tz.json", edits: [{ old_text: tzJsonSource, new_text: tzJsonSource }] }],
+  });
+
+  // Unicode-escaped placeholder lookalike inside a JSON string cannot collide with the per-call CSPRNG sentinel.
+  const escapedLookalikeJson =
+    '{"note":"\\u005f\\u005fWS_000000000000000000000000000000000000__ /Users/fixture-user/app"}';
+  const maskedLookalikeJson = numericRunnerPolicy.redact(escapedLookalikeJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLookalikeJson).not.toContain("/Users/fixture-user/app");
+  expect(maskedLookalikeJson).toContain("\\u005f\\u005fWS_000000000000000000000000000000000000__");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "lookalike.json",
+          edits: [{ old_text: maskedLookalikeJson, new_text: maskedLookalikeJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "lookalike.json",
+        edits: [{ old_text: escapedLookalikeJson, new_text: escapedLookalikeJson }],
+      },
+    ],
+  });
+
+  // 8-hex sentinel indices handle >65,536 (>0xffff) matches inside a single JSON string without overflow.
+  const largeTokenCount = 65_537;
+  const largeRepeatJson = `{"ips":"${Array.from({ length: largeTokenCount }, () => "10.1.2.3").join(" ")}"}`;
+  const maskedLargeJson = numericRunnerPolicy.redact(largeRepeatJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLargeJson).not.toContain("10.1.2.3");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "large.json",
+          edits: [{ old_text: maskedLargeJson, new_text: maskedLargeJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "large.json",
+        edits: [{ old_text: largeRepeatJson, new_text: largeRepeatJson }],
+      },
+    ],
+  });
+
+  // A 40-hex __WS_...__ substring in user content must never bypass host path redaction,
+  // and a path containing a binding remoteProject must be fully redacted and round-trip cleanly.
+  const user40HexPathJson =
+    '{"p":"/Users/fixture-user/__WS_0123456789abcdef0123456789abcdef00000000__/secret"}';
+  const maskedUser40HexPath = numericRunnerPolicy.redact(user40HexPathJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedUser40HexPath).not.toContain("/Users/fixture-user/");
+  expect(maskedUser40HexPath).not.toContain("secret");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "p40.json",
+          edits: [{ old_text: maskedUser40HexPath, new_text: maskedUser40HexPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "p40.json",
+        edits: [{ old_text: user40HexPathJson, new_text: user40HexPathJson }],
+      },
+    ],
+  });
+
+  const adjacentBindingPathJson = `{"p":"/Users/fixture-user/${binding.remoteProject}/file.ts"}`;
+  const maskedAdjacentBindingPath = numericRunnerPolicy.redact(adjacentBindingPathJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedAdjacentBindingPath).not.toContain("/Users/fixture-user/");
+  expect(maskedAdjacentBindingPath).not.toContain(binding.remoteProject);
+  expect(maskedAdjacentBindingPath).not.toContain("file.ts");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "adj.json",
+          edits: [{ old_text: maskedAdjacentBindingPath, new_text: maskedAdjacentBindingPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "adj.json",
+        edits: [{ old_text: adjacentBindingPathJson, new_text: adjacentBindingPathJson }],
+      },
+    ],
+  });
+
+  // Literal "⟦redacted⟧" inside a host path must never bypass host path redaction (irreversible or reversible).
+  const literalRedactedPath = "/Users/fixture-user/⟦redacted⟧/secret.txt";
+  expect(numericRunnerPolicy.redactMetadata(literalRedactedPath)).not.toContain(
+    "/Users/fixture-user",
+  );
+  const maskedLiteralRedactedPath = numericRunnerPolicy.redact(literalRedactedPath, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedLiteralRedactedPath).not.toContain("/Users/fixture-user");
+  expect(maskedLiteralRedactedPath).not.toContain("secret.txt");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "lit.txt",
+          edits: [{ old_text: maskedLiteralRedactedPath, new_text: maskedLiteralRedactedPath }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "lit.txt",
+        edits: [{ old_text: literalRedactedPath, new_text: literalRedactedPath }],
+      },
+    ],
+  });
+
+  // Binding remoteProject embedded in a host path or SCP host must never leave host path/user unredacted,
+  // and reversible plain-text + JSON modes must round-trip cleanly in a single unmask pass.
+  const projBindingPolicy = workspacePolicy({ ...binding, remoteProject: "my-proj" });
+  const projPathText = "/Users/fixture-user/my-proj/secret.txt";
+  const projScpText = "fixture-alice@my-proj:org/repo.git";
+  expect(projBindingPolicy.redactMetadata(projPathText)).not.toContain("/Users/fixture-user");
+  expect(projBindingPolicy.redactMetadata(projScpText)).not.toContain("fixture-alice@");
+  const maskedProjPath = projBindingPolicy.redact(projPathText, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedProjPath).not.toContain("/Users/fixture-user");
+  expect(maskedProjPath).not.toContain("secret.txt");
+  const maskedProjScp = projBindingPolicy.redact(projScpText, {
+    reversible: true,
+    mode: "strict",
+  }) as string;
+  expect(maskedProjScp).not.toContain("fixture-alice@");
+  expect(
+    projBindingPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "proj.txt",
+          edits: [
+            { old_text: maskedProjPath, new_text: maskedProjPath },
+            { old_text: maskedProjScp, new_text: maskedProjScp },
+          ],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "proj.txt",
+        edits: [
+          { old_text: projPathText, new_text: projPathText },
+          { old_text: projScpText, new_text: projScpText },
+        ],
+      },
+    ],
+  });
+
+  // Binding remoteProject as only a substring of composite hostnames/users must still redact the full identity
+  // with zero leftover suffixes in strict, plain reversible, and JSON reversible modes.
+  const compositeSamples = [
+    "fixture-alice@my-proj-east:org/repo.git",
+    "fixture-alice@east.example:my-proj/repo.git",
+    "fixture-alice@my-proj-east:my-proj/repo.git",
+    "my-proj-alice@east.internal:org/repo.git",
+    "ssh://fixture-alice@my-proj-east:2222/org/repo.git",
+    "HOSTNAME=my-proj-east",
+    "HostName: my-proj-east",
+    "Linux my-proj-east 6.1.0",
+    "USER=my-proj-alice",
+    "uid=1000(my-proj-alice)",
+  ];
+  const compositeBlock = compositeSamples.join("\n");
+  const strictComposite = projBindingPolicy.redactMetadata(compositeBlock) as string;
+  expect(strictComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
+  const plainRevComposite = projBindingPolicy.redact(compositeBlock, {
+    reversible: true,
+    mode: "strict",
+  }) as string;
+  expect(plainRevComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
+  const jsonComposite = JSON.stringify({ message: compositeBlock });
+  const jsonRevComposite = projBindingPolicy.redact(jsonComposite, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(jsonRevComposite).not.toMatch(
+    /fixture-alice|my-proj|-east|-alice|east\.internal|east\.example/,
+  );
+  expect(
+    projBindingPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "comp.txt",
+          edits: [{ old_text: plainRevComposite, new_text: plainRevComposite }],
+        },
+        {
+          path: "comp.json",
+          edits: [{ old_text: jsonRevComposite, new_text: jsonRevComposite }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      { path: "comp.txt", edits: [{ old_text: compositeBlock, new_text: compositeBlock }] },
+      { path: "comp.json", edits: [{ old_text: jsonComposite, new_text: jsonComposite }] },
+    ],
+  });
+
+  // Plain-text reversible mode uses transient non-word sentinels so long composite hostnames
+  // (up to 64 chars) never overflow or split __WS_...__ mid-placeholder, and composite FQDNs redact whole.
+  const longUname = `Linux east-my-proj-${"a".repeat(39)} 6.1.0`;
+  const longComputerName = `ComputerName: ${"a".repeat(50)}-my-proj`;
+  const over64ComputerName = `ComputerName: ${"b".repeat(60)}-my-proj-tail`;
+  const compositeFqdn = "east-my-proj.ts.net";
+  const longCompositeText = [longUname, longComputerName, over64ComputerName, compositeFqdn].join(
+    "\n",
+  );
+  const strictLongComposite = projBindingPolicy.redactMetadata(longCompositeText) as string;
+  expect(strictLongComposite).not.toContain("my-proj");
+  expect(strictLongComposite).not.toContain("east-");
+  expect(strictLongComposite).not.toContain(".ts.net");
+  const maskedLongComposite = projBindingPolicy.redact(longCompositeText, {
+    reversible: true,
+    mode: "strict",
+  }) as string;
+  expect(maskedLongComposite).not.toContain("my-proj");
+  expect(maskedLongComposite).not.toContain("east-");
+  expect(maskedLongComposite).not.toContain(".ts.net");
+  expect(
+    projBindingPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "long.txt",
+          edits: [{ old_text: maskedLongComposite, new_text: maskedLongComposite }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      { path: "long.txt", edits: [{ old_text: longCompositeText, new_text: longCompositeText }] },
+    ],
+  });
+
+  // Valid JSON with 4-backslash and 2-backslash Windows paths (including single-letter n/r/t dirs)
+  // round-trips byte-for-byte through reversible read_files -> edit_project_files.
+  const winJsonSource = [
+    "{",
+    '  "win2": "C:\\\\Users\\\\fixture-user\\\\n\\\\file.txt\\nPASS",',
+    '  "win4": "C:\\\\\\\\Users\\\\\\\\fixture-user\\\\\\\\r\\\\\\\\t\\\\\\\\file.txt\\\\nPASS"',
+    "}",
+  ].join("\n");
+  const maskedWinJson = numericRunnerPolicy.redact(winJsonSource, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedWinJson).not.toContain("fixture-user");
+  expect(maskedWinJson).not.toContain("file.txt");
+  expect(maskedWinJson).toContain("\\nPASS");
+  expect(maskedWinJson).toContain("\\\\nPASS");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "win.json",
+          edits: [{ old_text: maskedWinJson, new_text: maskedWinJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "win.json", edits: [{ old_text: winJsonSource, new_text: winJsonSource }] }],
+  });
+
+  // Binding runnerId matching version IPv4 or UTC must never bypass redaction via field exemptions.
+  const ipRunnerPolicy = workspacePolicy({ ...binding, runnerId: "10.16.0.1" });
+  expect(ipRunnerPolicy.redactMetadata('{"version": "10.16.0.1"}')).toBe(
+    '{"version": "⟦redacted⟧"}',
+  );
+  const utcRunnerPolicy = workspacePolicy({ ...binding, runnerId: "UTC" });
+  expect(utcRunnerPolicy.redactMetadata('{"runner": "UTC"}')).toBe('{"runner": "⟦redacted⟧"}');
+
+  // 500 distinct synthetic usernames across 500 fields redact in O(N) time via single-pass token lookup.
+  const manyUsersObj: Record<string, string> = {};
+  for (let idx = 1; idx <= 500; idx += 1) {
+    const uname = `synth-user-${String(idx).padStart(4, "0")}`;
+    manyUsersObj[`p${idx}`] = `/Users/${uname}/a`;
+    manyUsersObj[`u${idx}`] = uname;
+  }
+  const manyUsersJson = JSON.stringify(manyUsersObj);
+  const redactedManyUsers = numericRunnerPolicy.redactMetadata(manyUsersJson) as string;
+  expect(redactedManyUsers).not.toContain("synth-user-0001");
+  expect(redactedManyUsers).not.toContain("synth-user-0250");
+  expect(redactedManyUsers).not.toContain("synth-user-0500");
+
+  // Reversible read_files JSON containing "token" or "env" keys stays 100% byte-reversible.
+  const revCredSourceJson = '{"token":"fixture","env":"TZ=:/etc/localtime"}';
+  const maskedRevCredJson = numericRunnerPolicy.redact(revCredSourceJson, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(maskedRevCredJson).toContain('"token":"fixture"');
+  expect(maskedRevCredJson).not.toContain("/etc/localtime");
+  expect(
+    numericRunnerPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "revcred.json",
+          edits: [{ old_text: maskedRevCredJson, new_text: maskedRevCredJson }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "revcred.json",
+        edits: [{ old_text: revCredSourceJson, new_text: revCredSourceJson }],
+      },
+    ],
+  });
+
+  const codeSnippet = [
+    'const listen = "127.0.0.1:5173";',
+    'const bindAll = "0.0.0.0";',
+    'const ipv6Loop = "::1";',
+    'const pkgVersion = "1.2.3.4";',
+    'const sdkVersion = { version: "10.16.0.1" };',
+    'const tag = "v1.2.3.4";',
+    'const defaultZone = "Asia/Shanghai";',
+    'const leakedEnv = "TZ=Asia/Shanghai";',
+    'const leakedApiCidr = "api=10.16.0.1/24";',
+    'const leakedBench = "nameserver 198.18.0.1";',
+    'const leakedUrl = "http://10.20.30.40:8080/api";',
+    'const leakedLan = "100.99.88.77";',
+    'const leakedMac = "aa-bb-cc-dd-ee-ff";',
+  ].join("\n");
+
+  const searchRedacted = redactHostFingerprintText(codeSnippet, { mode: "search" });
+  expect(searchRedacted).toContain('const listen = "127.0.0.1:5173";');
+  expect(searchRedacted).toContain('const bindAll = "0.0.0.0";');
+  expect(searchRedacted).toContain('const ipv6Loop = "::1";');
+  expect(searchRedacted).toContain('const pkgVersion = "1.2.3.4";');
+  expect(searchRedacted).toContain('const sdkVersion = { version: "10.16.0.1" };');
+  expect(searchRedacted).toContain('const tag = "v1.2.3.4";');
+  expect(searchRedacted).toContain('const defaultZone = "Asia/Shanghai";');
+  expect(searchRedacted).not.toContain("TZ=Asia/Shanghai");
+  expect(searchRedacted).not.toContain("10.16.0.1/24");
+  expect(searchRedacted).not.toContain("198.18.0.1");
+  expect(searchRedacted).not.toContain("10.20.30.40");
+  expect(searchRedacted).not.toContain("100.99.88.77");
+  expect(searchRedacted).not.toContain("aa-bb-cc-dd-ee-ff");
+});
+
+it("keeps TZ=:/etc/localtime reversible without double-redaction and upgrades structuredContent.success=false to strict end-to-end", async () => {
+  const policy = workspacePolicy(binding);
+  const tzSource =
+    "const zone = 'TZ=:/etc/localtime'; const api = 'http://10.20.30.40:8080'; const p = '/Users/fixture-user/seattle/app.ts'; const win = \"C:\\\\Users\\\\fixture-user\\\\n\\\\file.txt\\nPASS\"; const win2 = \"C:\\\\\\\\Users\\\\\\\\fixture-user\\\\\\\\n\\\\\\\\file.txt\\\\nPASS\";";
+  const masked = policy.redact(tzSource, { reversible: true, mode: "source" }) as string;
+  expect(masked).not.toContain("/etc/localtime");
+  expect(masked).not.toContain("10.20.30.40");
+  expect(masked).not.toContain("seattle");
+  expect(masked).not.toContain("file.txt");
+  expect(masked).toContain("\\nPASS");
+  expect(masked).toContain("\\\\nPASS");
+  expect(masked).toMatch(
+    /^const zone = 'TZ=:__WS_[0-9a-f]{36}__'; const api = 'http:\/\/__WS_[0-9a-f]{36}__:8080'; const p = '__WS_[0-9a-f]{36}__'; const win = "__WS_[0-9a-f]{36}__\\nPASS"; const win2 = "__WS_[0-9a-f]{36}__\\\\nPASS";$/,
+  );
+  expect(
+    policy.args("edit_project_files", {
+      changes: [{ path: "tz.ts", edits: [{ old_text: masked, new_text: masked }] }],
+    }),
+  ).toMatchObject({
+    changes: [{ path: "tz.ts", edits: [{ old_text: tzSource, new_text: tzSource }] }],
+  });
+
+  let gitStatusCalls = 0;
+  let capturedEditArgs: Record<string, unknown> | undefined;
+  const businessJsonFixture =
+    '{"success":false,"token":"keep_business_token","path":"/Users/fixture-user/src/a.ts"}';
+  const proxy = await connectWorkspace(binding, "test", async (_url, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: number;
+      method: string;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    if (req.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: {
+            tools: {},
+            experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+          },
+        },
+      });
+    }
+    if (req.method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (req.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          tools: [
+            {
+              name: "get_git_status",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "read_files",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "edit_project_files",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "list_jobs",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+            {
+              name: "fence_execution_requests",
+              inputSchema: { type: "object", properties: { project: { type: "string" } } },
+            },
+          ],
+        },
+      });
+    }
+    if (req.params?.name === "read_files") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          content: [{ type: "text", text: businessJsonFixture }],
+        },
+      });
+    }
+    if (req.params?.name === "edit_project_files") {
+      capturedEditArgs = req.params.arguments;
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "edited" }] },
+      });
+    }
+    gitStatusCalls += 1;
+    if (gitStatusCalls === 1) {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      });
+    }
+    if (gitStatusCalls === 3) {
+      // Outer success: true with nested output.error must still upgrade get_git_status to strict mode.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: { error: "fatal: auth failed" },
+          },
+          content: [{ type: "text", text: "fatal: password=nested_out_err_sec5" }],
+        },
+      });
+    }
+    if (gitStatusCalls === 4) {
+      // Outer structuredContent: { success: true } with error envelope in content[1].text must upgrade to strict.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: { success: true },
+          content: [
+            { type: "text", text: "status preamble" },
+            { type: "text", text: '{"success":false,"output":"fatal: password=str_out_err_sec5"}' },
+          ],
+        },
+      });
+    }
+    if (gitStatusCalls === 5) {
+      // Outer structuredContent.output as a serialized JSON error string must also upgrade to strict.
+      return Response.json({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: {
+          structuredContent: {
+            success: true,
+            output: '{"error":"git failed"}',
+          },
+          content: [{ type: "text", text: "fatal: token=json_str_out_sec6" }],
+        },
+      });
+    }
+    // Structured failure with object error and no top-level isError must still upgrade to strict redaction,
+    // scrubbing serialized JSON credentials and inline Cookie headers in content[].text.
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        structuredContent: {
+          success: false,
+          output: {},
+          error: { code: "E_GIT", message: "git status failed" },
+        },
+        content: [
+          {
+            type: "text",
+            text: "Static hostname: fixture-box\nMachine ID: 4c6e3b1f2a904f7da81c923e01f2b3c4",
+          },
+          {
+            type: "text",
+            text: '{"error":"failed","authorization":"Bearer strict_auth_sec1","cookie":"sid=strict_cookie_sec2","set-cookie":["sc1=sec3",null,"sc2=sec4"],"nested":{"password":"pw_sec5","token":"tok_sec6"},"env":{"CUSTOM_KEY":"env_sec7","NODE_ENV":"production"}}',
+          },
+          {
+            type: "text",
+            text: 'Failed payload: {"authorization":"Bearer pre_sec8","cookie":["c_sec9",null,"c_sec10"]}\nCookie: k="line_sec11"',
+          },
+          {
+            type: "text",
+            text: '{"token": 987654321, "nested": {"password": 123456}}',
+          },
+          {
+            type: "text",
+            text:
+              'Failed: {"env":{"CUSTOM_ENV":"env_sub_sec1","PIN":4321,"NODE_ENV":"production"},"token":{"access":"obj_tok_sec2","code":8888},"num_token_err":{"secret":7777}}\n' +
+              'token=plain_tok_sec3 password="plain_pw_sec4" secret=plain_sec5 after_observation_token=obs_keep_123\n' +
+              'password="$VAR" token="${API_TOKEN}" secret=\'$MY_SEC\' password=$BARE_VAR token=${API_TOKEN} ' +
+              '{"note":"token=${API_TOKEN}"} {"note":"password="} {"note":"secret=O\'Reilly_sec"} {"note":"secret=\\"unclosed_sec"} ' +
+              'password="$2b$12$bcrypthashsecret123456" secret="${DB_PASS:-fallback_inline_sec}" ' +
+              "secret=${DB_PASS:-bare_fallback_sec} " +
+              "secret=${DB_PASS:-\"quoted_fallback_sec1\"} secret=${DB_PASS:-'sq_fallback_sec2'} " +
+              'secret="${DB_PASS:-"nested_dq_fallback_sec1"}" secret="${DB_PASS:-\'nested_sq_space_sec2\'}" ' +
+              "password=barepre'mid space sec3'baresuf password=O'Reilly_bare_ap_sec4 " +
+              'password="$VAR"concat_suffix_sec3 token=${API_TOKEN}concat_tok_sec4\n' +
+              'Failed: {"log":"secret=\\"${DB_PASS:-\\"brace}inside_sec1\\"}_tail_sec2\\""} ' +
+              '{"log2":"secret=\\"${DB_PASS:-\\\\\\"brace}esc3_sec1\\\\\\"}_tail3_sec2\\""}\n' +
+              "password=O'Reilly_ap_sec3 note='keep_diag_note' msg=couldn't\n" +
+              "password=O'Reilly_ap_sec4 'keep_trailing_quoted'\n" +
+              "password=O'Reilly_ap_sec5 couldn't connect\n" +
+              "password=barepre'mid space=fixture_eq_sec1'baresuf\n" +
+              "password=barepre'mid space=fixture_eq_sec2'baresuf msg=\"O'Reilly\" note='keep_after_eq_quote'\n" +
+              'password=barepre\'mid "quote token=inner_sec1\'baresuf_sec2 note="keep_dq_diag"\n' +
+              'Failed: {"log":"password=barepre\'mid \\"quote token=inner_json_sec1\'baresuf_json_sec2 note=\\"keep_json_dq_diag\\""}\n' +
+              "password=barepre'mid secret_hidden_trunc1'baresuf_trunc1 note=\"truncated\n" +
+              "password=barepre'mid \"quote_trunc2'baresuf_trunc2 note=\"truncated\n" +
+              "password=barepre'mid \"quote_trunc5'baresuf_trunc5 note= \"truncated_spaced\n" +
+              "password=barepre'mid \"quote_trunc6'baresuf_trunc6 \"truncated_bare_arg\n" +
+              "password=O'Reilly_trunc3 msg=\"foo ' bar\"\n" +
+              "password=O'Reilly_trunc4 msg=\"foo ' \"\n" +
+              'password="$VAR!\n' +
+              'password="$VAR\\"\n' +
+              "token='$API_TOKEN!",
+          },
+        ],
+      },
+    });
+  });
+
+  try {
+    const res = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(res.content[0]!.text).not.toContain("fixture-box");
+    expect(res.content[0]!.text).not.toContain("4c6e3b1f2a904f7da81c923e01f2b3c4");
+    const jsonErrText = res.content[1]!.text;
+    expect(jsonErrText).not.toContain("strict_auth_sec1");
+    expect(jsonErrText).not.toContain("strict_cookie_sec2");
+    expect(jsonErrText).not.toContain("sc1=sec3");
+    expect(jsonErrText).not.toContain("sc2=sec4");
+    expect(jsonErrText).not.toContain("pw_sec5");
+    expect(jsonErrText).not.toContain("tok_sec6");
+    expect(jsonErrText).not.toContain("env_sec7");
+    expect(jsonErrText).toContain('"NODE_ENV":"production"');
+    const mixedErrText = res.content[2]!.text;
+    expect(mixedErrText).not.toContain("pre_sec8");
+    expect(mixedErrText).not.toContain("c_sec9");
+    expect(mixedErrText).not.toContain("c_sec10");
+    expect(mixedErrText).not.toContain("line_sec11");
+    const numericCredText = res.content[3]!.text;
+    expect(JSON.parse(numericCredText)).toEqual({
+      token: "⟦redacted⟧",
+      nested: { password: "⟦redacted⟧" },
+    });
+    const prefixedMixedText = res.content[4]!.text;
+    expect(prefixedMixedText).not.toContain("env_sub_sec1");
+    expect(prefixedMixedText).not.toContain("4321");
+    expect(prefixedMixedText).toContain('"NODE_ENV":"production"');
+    expect(prefixedMixedText).not.toContain("obj_tok_sec2");
+    expect(prefixedMixedText).not.toContain("8888");
+    expect(prefixedMixedText).not.toContain("7777");
+    expect(prefixedMixedText).not.toContain("plain_tok_sec3");
+    expect(prefixedMixedText).not.toContain("plain_pw_sec4");
+    expect(prefixedMixedText).not.toContain("plain_sec5");
+    expect(prefixedMixedText).toContain("after_observation_token=obs_keep_123");
+    expect(prefixedMixedText).toContain('password="$VAR"');
+    expect(prefixedMixedText).toContain('token="${API_TOKEN}"');
+    expect(prefixedMixedText).toContain("secret='$MY_SEC'");
+    expect(prefixedMixedText).toContain("password=$BARE_VAR");
+    expect(prefixedMixedText).toContain("token=${API_TOKEN}");
+    expect(prefixedMixedText).toContain('{"note":"token=${API_TOKEN}"}');
+    expect(prefixedMixedText).toContain('{"note":"password="}');
+    expect(prefixedMixedText).toContain('{"note":"secret=[redacted-secret]"}');
+    expect(prefixedMixedText).not.toContain("Reilly_sec");
+    expect(prefixedMixedText).not.toContain("unclosed_sec");
+    expect(prefixedMixedText).not.toContain("bcrypthashsecret123456");
+    expect(prefixedMixedText).not.toContain("fallback_inline_sec");
+    expect(prefixedMixedText).not.toContain("bare_fallback_sec");
+    expect(prefixedMixedText).not.toContain("quoted_fallback_sec1");
+    expect(prefixedMixedText).not.toContain("sq_fallback_sec2");
+    expect(prefixedMixedText).not.toContain("nested_dq_fallback_sec1");
+    expect(prefixedMixedText).not.toContain("nested_sq_space_sec2");
+    expect(prefixedMixedText).not.toContain("barepre");
+    expect(prefixedMixedText).not.toContain("mid space sec3");
+    expect(prefixedMixedText).not.toContain("baresuf");
+    expect(prefixedMixedText).not.toContain("O'Reilly_bare_ap_sec4");
+    expect(prefixedMixedText).not.toContain("concat_suffix_sec3");
+    expect(prefixedMixedText).not.toContain("concat_tok_sec4");
+    expect(prefixedMixedText).not.toContain("brace}inside_sec1");
+    expect(prefixedMixedText).not.toContain("_tail_sec2");
+    expect(prefixedMixedText).not.toContain("brace}esc3_sec1");
+    expect(prefixedMixedText).not.toContain("_tail3_sec2");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec3");
+    expect(prefixedMixedText).toContain("note='keep_diag_note' msg=couldn't");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec4");
+    expect(prefixedMixedText).toContain("'keep_trailing_quoted'");
+    expect(prefixedMixedText).not.toContain("O'Reilly_ap_sec5");
+    expect(prefixedMixedText).toContain("couldn't connect");
+    expect(prefixedMixedText).not.toContain("fixture_eq_sec1");
+    expect(prefixedMixedText).not.toContain("fixture_eq_sec2");
+    expect(prefixedMixedText).toContain("msg=\"O'Reilly\" note='keep_after_eq_quote'");
+    expect(prefixedMixedText).not.toContain("inner_sec1");
+    expect(prefixedMixedText).not.toContain("baresuf_sec2");
+    expect(prefixedMixedText).toContain('note="keep_dq_diag"');
+    expect(prefixedMixedText).not.toContain("inner_json_sec1");
+    expect(prefixedMixedText).not.toContain("baresuf_json_sec2");
+    expect(prefixedMixedText).toContain('note=\\"keep_json_dq_diag\\"');
+    expect(prefixedMixedText).not.toContain("secret_hidden_trunc1");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc1");
+    expect(prefixedMixedText).not.toContain("quote_trunc2");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc2");
+    expect(prefixedMixedText).toContain('note="truncated');
+    expect(prefixedMixedText).not.toContain("quote_trunc5");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc5");
+    expect(prefixedMixedText).toContain('note= "truncated_spaced');
+    expect(prefixedMixedText).not.toContain("quote_trunc6");
+    expect(prefixedMixedText).not.toContain("baresuf_trunc6");
+    expect(prefixedMixedText).toContain('"truncated_bare_arg');
+    expect(prefixedMixedText).not.toContain("O'Reilly_trunc3");
+    expect(prefixedMixedText).toContain('msg="foo \' bar"');
+    expect(prefixedMixedText).not.toContain("O'Reilly_trunc4");
+    expect(prefixedMixedText).toContain('msg="foo \' "');
+    expect(prefixedMixedText).not.toContain("[redacted-secret]}");
+    expect(prefixedMixedText).not.toContain('"$VAR!');
+    expect(prefixedMixedText).not.toContain('"$VAR\\"');
+    expect(prefixedMixedText).not.toContain("'$API_TOKEN!");
+
+    const nestedErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(nestedErrRes.content[0]!.text).not.toContain("nested_out_err_sec5");
+
+    const secondBlockErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(secondBlockErrRes.content[1]!.text).not.toContain("str_out_err_sec5");
+
+    const jsonStringOutErrRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "get_git_status", arguments: {} },
+    })) as { content: Array<{ text: string }> };
+    expect(jsonStringOutErrRes.content[0]!.text).not.toContain("json_str_out_sec6");
+
+    // read_files returning a normal business JSON file with "success": false must stay reversible source mode.
+    const readRes = (await proxy.handle({
+      method: "tools/call",
+      params: { name: "read_files", arguments: { paths: ["fixture.json"] } },
+    })) as { content: Array<{ text: string }> };
+    const maskedBizJson = readRes.content[0]!.text;
+    expect(maskedBizJson).toContain('"token":"keep_business_token"');
+    expect(maskedBizJson).not.toContain("/Users/fixture-user");
+    expect(maskedBizJson).toMatch(/__WS_[0-9a-f]{36}__/);
+    await proxy.handle({
+      method: "tools/call",
+      params: {
+        name: "edit_project_files",
+        arguments: {
+          changes: [
+            {
+              path: "fixture.json",
+              edits: [{ old_text: maskedBizJson, new_text: maskedBizJson }],
+            },
+          ],
+        },
+      },
+    });
+    expect(capturedEditArgs).toMatchObject({
+      changes: [
+        {
+          path: "fixture.json",
+          edits: [{ old_text: businessJsonFixture, new_text: businessJsonFixture }],
+        },
+      ],
+    });
+  } finally {
+    proxy.close();
+  }
+});
+
+it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array non-JSON payloads", () => {
+  const numericId = "9007199254740993";
+  const numericPolicy = workspacePolicy({ ...binding, runnerId: numericId });
+
+  // 5,000 quoted spans + 5,000 numeric IDs across diff/text lines.
+  const lines: string[] = ["diff --git a/data.json b/data.json", "@@ -1,2 +1,2 @@"];
+  for (let i = 0; i < 5_000; i += 1) {
+    lines.push(`+"q${i}": "${numericId}", "n${i}": ${numericId},`);
+  }
+  const mixedDiffPayload = lines.join("\n");
+  const sourceOut = numericPolicy.redact(mixedDiffPayload, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  const searchOut = numericPolicy.redact(mixedDiffPayload, {
+    reversible: false,
+    mode: "search",
+  }) as string;
+  for (const out of [sourceOut, searchOut]) {
+    expect(out).toContain(`+"q0": "⟦redacted⟧", "n0": ${numericId},`);
+    expect(out).toContain(`+"q4999": "⟦redacted⟧", "n4999": ${numericId},`);
+    expect(out).not.toContain(`"${numericId}"`);
+  }
+
+  // Single-line 5,000-element array mixed with non-JSON prefix so replaceRunnerId runs on non-JSON text.
+  const singleLineArray = `prefix\n[${Array.from({ length: 5_000 }, () => numericId).join(", ")}]`;
+  const arrayOut = numericPolicy.redact(singleLineArray, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(arrayOut).toBe(singleLineArray);
+
+  // 10,000 consecutive escaped quotes with no closing unescaped quote must remain strictly O(N).
+  const escapedQuotesPayload = `${'\\"'.repeat(10_000)} ${numericId}`;
+  for (const mode of ["source", "search"] as const) {
+    const out = numericPolicy.redact(escapedQuotesPayload, { reversible: false, mode }) as string;
+    expect(out).toBe(`${'\\"'.repeat(10_000)} ⟦redacted⟧`);
+  }
+
+  // CR-only line endings must match LF/CRLF numeric slot preservation and quoted string redaction.
+  const crOnlyJsonLike = `{\r  "id": ${numericId}\r  "name": "${numericId}"\r}`;
+  const crOut = numericPolicy.redact(crOnlyJsonLike, {
+    reversible: false,
+    mode: "source",
+  }) as string;
+  expect(crOut).toBe(`{\r  "id": ${numericId}\r  "name": "⟦redacted⟧"\r}`);
+
+  // Mixed escaped log and unclosed quotes must redact numeric runnerId while preserving next-line JSON/diff slots.
+  const mixedEscapedLog = `\\"id: ${numericId}, x"`;
+  const unclosedDqPayload = `msg = "id: ${numericId},\n{"ok": ${numericId}}`;
+  const unclosedSqPayload = `msg = 'id: ${numericId},\n+  "it's": ${numericId},`;
+  for (const mode of ["source", "search"] as const) {
+    expect(numericPolicy.redact(mixedEscapedLog, { reversible: false, mode })).toBe(
+      '\\"id: ⟦redacted⟧, x"',
+    );
+    expect(numericPolicy.redact(unclosedDqPayload, { reversible: false, mode })).toBe(
+      `msg = "id: ⟦redacted⟧,\n{"ok": ${numericId}}`,
+    );
+    expect(numericPolicy.redact(unclosedSqPayload, { reversible: false, mode })).toBe(
+      `msg = 'id: ⟦redacted⟧,\n+  "it's": ${numericId},`,
+    );
+  }
+
+  // Regex literals, comments, backtick literals, Rust lifetimes, and non-regex slash paths must not poison numeric slots.
+  const lexicalSourceCases = [
+    `+  const quote = /'/; const ids = [1, ${numericId}];`,
+    `+  const re = /['"/]/gi; const ids = [1, ${numericId}];`,
+    `+  /* user's */ const ids = [1, ${numericId}];`,
+    `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];\n-  */`,
+    `+  const q = \`'\`; const ids = [1, ${numericId}];`,
+    `note = /foo; msg = "/"; const ids = [1, ${numericId}];`,
+    `+  type Ref<'a> = [1, ${numericId}];`,
+    `+  if (ok) /'/.test(s); const ids = [1, ${numericId}];`,
+    `+  if (a && (b || c)) /'/.test(s); const ids = [1, ${numericId}];`,
+    `+  if (ok) { step(); } /'/.test(s); const ids = [1, ${numericId}];`,
+    `function () {} / [1, ${numericId}][0] / 2`,
+    `const f = function named() {} / [1, ${numericId}][0] / 2`,
+    `async function () {} / [1, ${numericId}][0] / 2`,
+    `class {} / [1, ${numericId}][0] / 2`,
+    `const g = () => {} / [1, ${numericId}][0] / 2`,
+    `function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `if (\n  ok\n)\n  /'/.test(s);\nconst ids = [1, ${numericId}];`,
+    `const ready = true\nfunction f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const ready = true\n/* note */\nasync function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const ready = true\n{ step(); } /'/.test(s); const ids = [1, ${numericId}];`,
+    `export async function f() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `export default function () {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `function () {}\n/ [1, ${numericId}][0] / 2`,
+    `const f =\nfunction named() {} / [1, ${numericId}][0] / 2`,
+    `const f = function ()\n{ return 1; } / [1, ${numericId}][0] / 2`,
+    `const f2 = function (): number\n{ return 1; } / [1, ${numericId}][0] / 2`,
+    `const C = class\n{} / [1, ${numericId}][0] / 2`,
+    `const G = () =>\n{} / [1, ${numericId}][0] / 2`,
+    `function\nf() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `class\nFoo {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `function f<T>() {} /'/.test(s); const ids = [1, ${numericId}];`,
+    `const gf = function <T>() {} / [1, ${numericId}][0] / 2`,
+    `diff --git a/dir with space/f.ts b/dir with space/f.ts\n@@ -1,2 +1,2 @@\n   /*\n-  old\n+  new\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `diff --git "a/dir with \\"quote\\"/f.ts" "b/dir with \\"quote\\"/f.ts"\nindex 1234567..89abcde 100644\n--- "a/dir with \\"quote\\"/f.ts"\n+++ "b/dir with \\"quote\\"/f.ts"\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `${Array.from({ length: 18 }, (_, idx) => `old mode 100644${idx > 0 ? "" : ""}`).join("\n")}\n@@ -1,2 +1,2 @@\n   /*\n@@ -20,2 +20,2 @@\n+  const ids = [1, ${numericId}];`,
+    `diff --git a/x${" b/".repeat(20_000)}\u2028\n@@ -1,1 +1,1 @@\n+  const ids = [1, ${numericId}];`,
+    `x*/'/.test(s); const ids = [1, ${numericId}];`,
+    `   const ids = [\n-  /* deleted comment\n+  [1, ${numericId}],\n-  */\n   ];`,
+  ];
+  for (const sample of lexicalSourceCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(sample);
+    }
+  }
+  const revHeaderlessDeletedCommentDiff = `   const ids = [\n-  /* deleted comment\n+  [1, ${numericId}],\n-  */\n   ];`;
+  expect(
+    numericPolicy.redact(revHeaderlessDeletedCommentDiff, { reversible: true, mode: "source" }),
+  ).toBe(revHeaderlessDeletedCommentDiff);
+  const mulRegexPayload = `const r = 2*/${numericId}/; const ids = [1, ${numericId}];`;
+  const mulRegexExpected = `const r = 2*/⟦redacted⟧/; const ids = [1, ${numericId}];`;
+  for (const mode of ["source", "search"] as const) {
+    expect(numericPolicy.redact(mulRegexPayload, { reversible: false, mode })).toBe(
+      mulRegexExpected,
+    );
+  }
+  const blockCommentRedactionCases: Array<readonly [string, string]> = [
+    [
+      `/*\n * [1, ${numericId}]\n */\nconst ids = [1, ${numericId}];`,
+      `/*\n * [1, ⟦redacted⟧]\n */\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `/*\n--- note\n[1, ${numericId}]\n*/\nconst ids = [1, ${numericId}];`,
+      `/*\n--- note\n[1, ⟦redacted⟧]\n*/\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `+  /*\n+++ note\n+  [1, ${numericId}]\n+  */\n+  const ids = [1, ${numericId}];`,
+      `+  /*\n+++ note\n+  [1, ⟦redacted⟧]\n+  */\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `-  /*\n   [1, ${numericId}]\n-  */\nconst ids = [1, ${numericId}];`,
+      `-  /*\n   [1, ⟦redacted⟧]\n-  */\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `@@ -1,1 +1,3 @@\n+  /*\n+++ [1, ${numericId}]\n@@ -20,1 +22,1 @@\n+  const ids = [1, ${numericId}];`,
+      `@@ -1,1 +1,3 @@\n+  /*\n+++ [1, ⟦redacted⟧]\n@@ -20,1 +22,1 @@\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `@@ -1,3 +1,3 @@\n   /*\n--- [1, ${numericId}]\n+++ [1, ${numericId}]\n@@ -20,1 +20,1 @@\n+  const ids = [1, ${numericId}];`,
+      `@@ -1,3 +1,3 @@\n   /*\n--- [1, ⟦redacted⟧]\n+++ [1, ⟦redacted⟧]\n@@ -20,1 +20,1 @@\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/\nconst ids = [1, ${numericId}];`,
+      `/*\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n[1, ⟦redacted⟧]\n*/\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/ b;\nconst ids = [1, ${numericId}];`,
+      `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ⟦redacted⟧]\n*/ b;\nconst ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ${numericId}]\n  */ b;\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  diff --git a/x b/x\n  @@ -1,1 +1,1 @@\n- [1, ⟦redacted⟧]\n  */ b;\n  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n- [1, ⟦redacted⟧]\n+*/ b;\n  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n  [1, ${numericId}]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  [1, ⟦redacted⟧]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `  const total = a\n+ /*\n  [1, ${numericId}]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+      `  const total = a\n+ /*\n  [1, ⟦redacted⟧]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+    ],
+  ];
+  for (const [sample, expected] of blockCommentRedactionCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
+    }
+  }
+  for (const strayCloseSample of [
+    `  const total = a\n+ /*\n  [1, ${numericId}]\n  */// end comment\n  const ids = [1, ${numericId}];`,
+    `  const total = a\n+ /*\n  [1, ${numericId}]\n  *//* next */\n  const ids = [1, ${numericId}];`,
+  ]) {
+    const maskedStray = numericPolicy.redact(strayCloseSample, {
+      reversible: true,
+      mode: "source",
+    }) as string;
+    expect(maskedStray).toMatch(/  \[1, __WS_[0-9a-f]{36}__\]/);
+    expect(maskedStray).toContain(`  const ids = [1, ${numericId}];`);
+  }
+  const revIndentedPlusCloseComment = `  const total = a\n+ /*\n- [1, ${numericId}]\n+*/ b;\n  const ids = [1, ${numericId}];`;
+  const revIndentedMasked = numericPolicy.redact(revIndentedPlusCloseComment, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(revIndentedMasked).toMatch(/- \[1, __WS_[0-9a-f]{36}__\]/);
+  expect(revIndentedMasked).toContain(`  const ids = [1, ${numericId}];`);
+  expect(
+    numericPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "indented.ts",
+          edits: [{ old_text: revIndentedMasked, new_text: revIndentedMasked }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "indented.ts",
+        edits: [{ old_text: revIndentedPlusCloseComment, new_text: revIndentedPlusCloseComment }],
+      },
+    ],
+  });
+  const revPlainExprComment = `const total = a\n+ /*\ndiff --git a/x b/x\n@@ -1,1 +1,1 @@\n[1, ${numericId}]\n*/ b;\nconst ids = [1, ${numericId}];`;
+  const revPlainMasked = numericPolicy.redact(revPlainExprComment, {
+    reversible: true,
+    mode: "source",
+  }) as string;
+  expect(revPlainMasked).toMatch(/\[1, __WS_[0-9a-f]{36}__\]/);
+  expect(revPlainMasked).toContain(`const ids = [1, ${numericId}];`);
+  expect(
+    numericPolicy.args("edit_project_files", {
+      changes: [
+        {
+          path: "expr.ts",
+          edits: [{ old_text: revPlainMasked, new_text: revPlainMasked }],
+        },
+      ],
+    }),
+  ).toMatchObject({
+    changes: [
+      {
+        path: "expr.ts",
+        edits: [{ old_text: revPlainExprComment, new_text: revPlainExprComment }],
+      },
+    ],
+  });
+  const divisionCases = [
+    `const x = (a + b) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
+    `const x = obj.if(a) / c; const y = "${numericId}"; const ids = [1, ${numericId}];`,
+  ];
+  for (const sample of divisionCases) {
+    const expected = sample.replace(`"${numericId}"`, '"⟦redacted⟧"');
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
+    }
+  }
+
+  // Alternating top-level and double-quoted credential assignments on a single line must stay strictly O(N).
+  const alternatingParts: string[] = [];
+  for (let i = 0; i < 1_000; i += 1) {
+    alternatingParts.push(`password=top'sec_${i}'end {"m":"password=in'sec_${i}'end"}`);
+  }
+  const alternatingLine = alternatingParts.join(" ");
+  const scrubbedAlternating = numericPolicy.redact(alternatingLine, {
+    reversible: false,
+    mode: "strict",
+  }) as string;
+  expect(scrubbedAlternating).not.toContain("sec_0");
+  expect(scrubbedAlternating).not.toContain("sec_500");
+  expect(scrubbedAlternating).not.toContain("sec_999");
 });

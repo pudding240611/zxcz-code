@@ -27,7 +27,7 @@ import {
   VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
-import { REDACTED_SECRET, scrubSecrets } from "@t3tools/shared/secretScrubber";
+import { REDACTED_SECRET } from "@t3tools/shared/secretScrubber";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -67,7 +67,10 @@ import {
   extractZxczStructuredContent,
   isSafeRelativePath,
   parseZxczV1InitCapabilities,
+  redactHostFingerprintText,
+  type RemoteRedactionMode,
   scrubBranding,
+  scrubGatewayCredentialsLinear,
   workspacePolicy,
   type ZxczV1InitCapabilities,
 } from "./RemotePolicy.ts";
@@ -75,7 +78,40 @@ import {
 const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
-const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z0-9_:-]{1,64}$/;
+
+function scrubGatewayErrorText(value: string, redact: (text: string) => string): string {
+  return scrubGatewayCredentialsLinear(
+    redact(scrubGatewayCredentialsLinear(value, { includeCredentialJsonKeys: true })),
+    { includeCredentialJsonKeys: true },
+  );
+}
+const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
+  "merge_commit_parent_policy_required",
+  "not_a_git_repo",
+  "not_a_git_repository",
+  "read_file_failed",
+  "outside_project",
+  "path_outside_project",
+  "range_too_large",
+  "invalid_utf8",
+  "not_found",
+  "invalid_argument",
+  "invalid_revision",
+  "invalid_ref",
+  "invalid_path",
+  "ambiguous_ref",
+  "binary_file",
+  "file_too_large",
+  "output_too_large",
+  "timeout",
+  "cancelled",
+  "permission_denied",
+  "conflict",
+  "unsupported",
+  "rate_limited",
+  "busy",
+  "internal_error",
+]);
 const EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const STAT_SENTINEL_PATH = "__zxcz_stat_only__";
@@ -177,14 +213,17 @@ function parseDiffFilesArray(rawFiles: unknown): ReadonlyArray<ParsedReviewDiffF
   return diffFiles;
 }
 
-function parseGitSnapshotRecord(record: Readonly<Record<string, unknown>>): {
+function parseGitSnapshotRecord(
+  record: Readonly<Record<string, unknown>>,
+  redact?: (text: string) => string,
+): {
   readonly isRepo: boolean;
   readonly refName: string | null;
   readonly subRepos: ReadonlyArray<VcsSubRepositorySummary>;
   readonly subReposTruncated: boolean;
 } {
   if (hasGatewayErrorRecord(record)) {
-    throw makeUserGitError(extractGatewayErrorDetail(record));
+    throw makeUserGitError(extractGatewayErrorDetail(record, redact));
   }
   if (typeof record.is_git_repo !== "boolean") {
     throw new Error("Unrecognized remote git snapshot response.");
@@ -354,15 +393,21 @@ function hasGatewayErrorRecord(record: Readonly<Record<string, unknown>>): boole
   return false;
 }
 
-function extractGatewayErrorDetail(record: Readonly<Record<string, unknown>>): string {
+function extractGatewayErrorDetail(
+  record: Readonly<Record<string, unknown>>,
+  redact?: (text: string) => string,
+): string {
   const detail =
     typeof record.error === "string"
       ? record.error
       : (asJsonRecord(record.error)?.message ??
         (typeof record.output === "string" ? record.output : undefined));
-  return typeof detail === "string" && detail.trim()
-    ? detail
-    : "Remote workspace tool returned an error.";
+  if (typeof detail !== "string" || !detail.trim()) {
+    return "Remote workspace tool returned an error.";
+  }
+  return redact
+    ? redact(detail)
+    : redactHostFingerprintText(scrubBranding(detail), { mode: "strict" });
 }
 
 function unwrapStructuredJson(text: string): Record<string, unknown> {
@@ -1591,7 +1636,7 @@ interface ReadOnlyRemoteGitClient {
     readonly maxResultBytes: number;
     readonly subRepo?: string | undefined;
   }) => Promise<Record<string, unknown>>;
-  readonly redactDisplayText: (text: string) => string;
+  readonly redactDisplayText: (text: string, mode?: RemoteRedactionMode) => string;
 }
 
 const LEGACY_SUB_REPO_GIT_TOOLS = new Set(["get_git_status", "read_workspace_changes"]);
@@ -1896,15 +1941,13 @@ function makeReadOnlyGitClient(
 ): ReadOnlyRemoteGitClient {
   const policy = workspacePolicy({ ...binding, access: "read-only" });
   const diag = rpcDiag.diag;
-  const redactDisplayText = (text: string): string => {
+  const redactDisplayText = (text: string, mode: RemoteRedactionMode = "strict"): string => {
     if (text.length === 0) return "";
-    const neutralized = scrubBranding(text).replace(
-      /__WS_[0-9a-f-]{36}__/gi,
-      "\u27e6redacted\u27e7",
-    );
+    const neutralized = text.replace(/__WS_[0-9a-f-]{36}__/gi, "\u27e6redacted\u27e7");
     try {
-      const redacted = policy.redactMetadata(neutralized);
-      return typeof redacted === "string" ? redacted : "\u27e6redacted\u27e7";
+      // Redact binding endpoints/identities before branding scrubs so endpoints containing brand tokens still match.
+      const redacted = policy.redact(neutralized, { reversible: false, mode });
+      return typeof redacted === "string" ? scrubBranding(redacted) : "\u27e6redacted\u27e7";
     } catch {
       return "\u27e6redacted\u27e7";
     }
@@ -1980,11 +2023,19 @@ function makeReadOnlyGitClient(
           : typeof sc?.output.reason_code === "string"
             ? sc.output.reason_code
             : undefined;
-      const safeCode = rawCode && SAFE_ERROR_CODE_PATTERN.test(rawCode) ? rawCode : undefined;
+      const safeCode = rawCode && ALLOWED_REMOTE_GIT_ERROR_CODES.has(rawCode) ? rawCode : undefined;
       throw makeUserGitError(
         safeCode
           ? `Remote tool '${tool}' failed (${safeCode}).`
           : `Remote tool '${tool}' returned an error.`,
+      );
+    }
+    if (hasGatewayErrorRecord(sc.output)) {
+      emitRpc(tool, startedAt, wire, "error", "tool_error");
+      throw makeUserGitError(
+        extractGatewayErrorDetail(sc.output, (value) =>
+          scrubGatewayErrorText(value, (text) => redactDisplayText(text, "strict")),
+        ),
       );
     }
     emitRpc(tool, startedAt, wire, "ok", undefined, extractGitOutputFileCount(tool, sc.output));
@@ -3452,7 +3503,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           : { fileStats: rawStats, diffFiles: rawDiffFiles };
       const redactedDiffFiles = deferPatches
         ? []
-        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text));
+        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text, "source"));
       const synth = deferPatches
         ? { diff: "", truncated: false }
         : synthesizeUnifiedDiff(redactedDiffFiles);
@@ -3584,7 +3635,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         ? applyIgnoreWhitespaceToReviewFiles(baseFileStats, rawDiffFiles, anyTruncated)
         : { fileStats: baseFileStats, diffFiles: rawDiffFiles };
       const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
-        client.redactDisplayText(text),
+        client.redactDisplayText(text, "source"),
       );
       const shouldOmitReturnedDiff = !forcePatches && deferPatches;
       const synthesized = shouldOmitReturnedDiff
@@ -4372,7 +4423,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     )
                   : { fileStats: filteredFileStats, diffFiles: filteredDiffFiles };
                 const redactedCombinedDiffs = redactDiffFiles(finalBranchView.diffFiles, (text) =>
-                  client.redactDisplayText(text),
+                  client.redactDisplayText(text, "source"),
                 );
                 const synthesized = deferPatches
                   ? { diff: "", truncated: false }
@@ -4488,7 +4539,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               if (typeof blobOutput.text !== "string") {
                 throw new Error("Remote git blob response missing text.");
               }
-              return client.redactDisplayText(blobOutput.text);
+              return client.redactDisplayText(blobOutput.text, "source");
             };
 
             const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
@@ -4537,7 +4588,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               ) {
                 throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
               }
-              return client.redactDisplayText(itemOut.text);
+              return client.redactDisplayText(itemOut.text, "source");
             };
 
             const normalizeRevision = (ref: string | null): string | undefined => {
@@ -4852,7 +4903,9 @@ function redactSensitiveRemotePreviewContent(
   relativePath: string,
   redactDisplayText: (value: string) => string,
 ): string {
-  const sanitized = scrubSecrets(redactDisplayText(text));
+  const sanitized = scrubGatewayCredentialsLinear(redactDisplayText(text), {
+    includeCredentialJsonKeys: false,
+  });
   const base = pathBasenameLower(relativePath);
   if (
     SENSITIVE_KEY_FILE_NAMES.has(base) ||
@@ -5093,7 +5146,7 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
             const redacted = redactSensitiveRemotePreviewContent(
               itemOut.text,
               relativePath,
-              client.redactDisplayText,
+              (value) => client.redactDisplayText(value, "source"),
             );
             const final = truncateUtf8ToMaxBytes(redacted, requestedMaxBytes);
             const finalBytes = Buffer.byteLength(final.text, "utf8");

@@ -2,6 +2,12 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  isSensitiveHeaderAttribute,
+  REDACTED_SECRET,
+  scrubSecrets,
+} from "@t3tools/shared/secretScrubber";
+
+import {
   DISABLED_REMOTE_DIAG_SINK,
   type McpWireMetrics,
   type RemoteDiagErrorKind,
@@ -38,27 +44,75 @@ const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
 const IPV4_LITERAL = new RegExp(`(?<![A-Za-z0-9.])${IPV4_CORE}(?![A-Za-z0-9]|\\.\\d)`, "g");
 const SAFE_IPV4_LITERAL =
   /^(?:127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255|192\.0\.2\.\d{1,3}|198\.51\.100\.\d{1,3}|203\.0\.113\.\d{1,3})$/;
-const MAC_ADDRESS_LITERAL = /\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b/gi;
-const SAFE_MAC_LITERAL = /^(?:00:00:00:00:00:00|ff:ff:ff:ff:ff:ff)$/i;
+const PRIVATE_OR_CGNAT_IPV4_LITERAL =
+  /^(?:10\.(?:\d{1,3}\.){2}\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|198\.1[89]\.\d{1,3}\.\d{1,3})$/;
+const VERSION_PREFIX_CONTEXT =
+  /\b(?:version|ver|release|schema|protocol|sdk|build|tag)["']?\s*(?:[:=]\s*)?["']?$/i;
+const VERSION_PRERELEASE_SUFFIX =
+  /^-(?:alpha|beta|rc|pre|dev|canary|nightly|snapshot|next)(?:\.[0-9A-Za-z]+)?(?![A-Za-z0-9_-])/i;
+const URL_OR_ENDPOINT_PREFIX_CONTEXT =
+  /(?:[a-z][a-z0-9+.-]*:\/\/(?:[^/\s@]+@)?|\b(?:inet|brd|src|dst|via|host|ssh|connect\s+to\s+host)\s+|\b(?:ip|addr|address|peer|gateway|nameserver|dns|client_ip|remote_addr|host_ip|server|endpoint|proxy)\s*[:=]\s*["']?)$/i;
+const CIDR_OR_PORT_SUFFIX = /^(?::\d{1,5}(?:\/|\b)|\/(?:3[0-2]|[12]?\d)(?!\d))/;
+const MAC_ADDRESS_LITERAL =
+  /(?:(?<![0-9a-f]|:[0-9a-f]{1,4}:)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f]|:[0-9a-f])|(?<![0-9a-f-])(?:[0-9a-f]{2}-){5}[0-9a-f]{2}(?![0-9a-f-]))/gi;
+const SAFE_MAC_LITERAL =
+  /^(?:00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|00-00-00-00-00-00|ff-ff-ff-ff-ff-ff)$/i;
 const IPV6_PREFIX = "(?:[23][0-9a-f]{3}|f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])";
 const IPV6_LITERAL = new RegExp(
   `(?<![A-Za-z0-9:])${IPV6_PREFIX}(?:(?::[0-9a-f]{1,4}){7}|(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?)(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9:])`,
   "gi",
 );
 const SAFE_IPV6_LITERAL = /^2001:0?db8(?::|$)/i;
+// Disjoint placeholder atom so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
+const REDACTED_NONWORD_ATOM = "(?:⟦redacted(?:#\\d+)?⟧|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
+const FQDN_LABEL = `(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9])(?:(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9-]){0,61}(?:${REDACTED_NONWORD_ATOM}|[a-zA-Z0-9]))?`;
 // Leading-dot negative lookbehind keeps dotfiles like `.env.local` intact while redacting real `*.local` hosts.
-const PRIVATE_FQDN_LITERAL =
-  /(?<![A-Za-z0-9_.-])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:ts\.net|local|internal|lan|home\.arpa|corp)\b/gi;
+const PRIVATE_FQDN_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9_.-])${FQDN_LABEL}(?:\\.${FQDN_LABEL})*\\.(?:ts\\.net|local|internal|lan|home\\.arpa|corp)\\b`,
+  "gi",
+);
 // Only match single `=` assignments (never `==` / `===` or `echo "=== HOSTNAME ==="`).
-const HOSTNAME_ASSIGNMENT =
-  /\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\b|127\.0\.0\.1\b|\$)[A-Za-z0-9][A-Za-z0-9._-]{1,}/g;
-const USER_ENV_ASSIGNMENT = /\b(USER|LOGNAME)=(?!=)(?!\$)[A-Za-z0-9._-]{2,}/g;
-const UID_IDENTITY_LITERAL = /\b(uid=\d+\()([\w.-]+)(\))/g;
+const HOSTNAME_ASSIGNMENT = new RegExp(
+  `\\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\\b|127\\.0\\.0\\.1\\b|\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+`,
+  "g",
+);
+const HOST_PROBE_LABEL = new RegExp(
+  `\\b((?:Static|Transient|Pretty)\\s+hostname|LocalHostName|ComputerName|HostName)(\\s*:\\s*)(?!localhost\\b|127\\.0\\.0\\.1\\b|sandbox\\b)((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9 ._-]){0,62}(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]))`,
+  "g",
+);
+const HOST_MACHINE_ID_LABEL =
+  /\b(Machine\s+ID|Boot\s+ID|Hardware\s+UUID)(\s*:\s*)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})\b/gi;
+const UNAME_HOSTNAME = new RegExp(
+  `\\b(Linux|Darwin|FreeBSD)(\\s+)(?!localhost\\b|sandbox\\b)((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]){1,63})(?=\\s+\\d+\\.\\d+\\.\\d+)`,
+  "g",
+);
+const URL_CREDENTIAL_IDENTITY = new RegExp(
+  `\\b((?:ssh|https?|git|sftp):\\/\\/)([^\\s/@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
+  "gi",
+);
+const SCP_IDENTITY_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9._%+-/])((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)@((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-fA-F:%._-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9-])+)*)):((?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._~/-])[^\\s"'<>\\\\]*)`,
+  "g",
+);
+const USER_ENV_ASSIGNMENT = new RegExp(
+  `\\b(USER|LOGNAME)=(?!=)(?!\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-]){2,}`,
+  "g",
+);
+const UID_IDENTITY_LITERAL = new RegExp(
+  `\\b(uid=\\d+\\()((?:${REDACTED_NONWORD_ATOM}|[\\w.-])+)(\\))`,
+  "g",
+);
+// Stop TZ values at real whitespace/newlines, escaped JSON newlines (\n/\r/\t/\"/\\), quotes, or delimiters.
+const TZ_ENV_ASSIGNMENT = /\b(TZ)=(?!=)(\\?["']?)(:?)((?:(?!\\[nrt"'\\])[^\s"'`;,)\]}])+)\2/g;
+const JSON_TIMEZONE_FIELD = /("(?:timezone|time_zone|tz|host_timezone)"\s*:\s*")([^"\r\n\\]+)(")/gi;
+const SAFE_UTC_TZ_VALUE =
+  /^(?:UTC0?|GMT0?|Etc\/(?:UTC|GMT(?:[+-]0)?)|Z|Universal|Greenwich|(?:UTC|GMT)[+-]0?0(?::?00)?|\$.*)$/i;
 const IANA_TIMEZONE =
   /\b(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)\/[A-Z][A-Za-z0-9_+-]*(?:\/[A-Z][A-Za-z0-9_+-]*)?\b/g;
 const UTC_GMT_OFFSET = /\b(?:UTC|GMT)([+-](?:0?\d|1[0-4])(?::?[0-5]\d)?)\b/gi;
+const ZERO_UTC_OFFSET = /^[+-]0?0(?::?00)?$/;
 const HOST_PATH_LITERAL =
-  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>)]*|\/var\/(?:folders|root)\/[^\s:"'<>)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+)(?:[\\/][^\s:"'<>)]*)?/g;
+  /(?:(?<![A-Za-z0-9_.-])(?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/[^/\s:"'<>\\)]+|\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?|(?<![A-Za-z0-9_./\\-])(?:\\\\\\\\\\\\\\\\\?\\\\\\\\)?[A-Za-z]:\\\\\\\\Users\\\\\\\\[^\\\s:"'<>)]+(?:\\\\\\\\[^\\\s:"'<>)]+)*|(?<![A-Za-z0-9_./\\-])(?:\\\\\\\\\?\\\\)?[A-Za-z]:\\\\Users\\\\[^\\\s:"'<>)]+(?:\\\\[^\\\s:"'<>)]+)*|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\[^\\\s:"'<>)]+(?:\\[^\s:"'<>)]*)?)/g;
 const GENERIC_USER_WORDS = new Set([
   "admin",
   "agent",
@@ -88,6 +142,7 @@ const GENERIC_USER_WORDS = new Set([
   "prod",
   "project",
   "public",
+  "redacted",
   "redis",
   "remote",
   "repo",
@@ -163,7 +218,10 @@ const PLACEHOLDER_TEST =
   /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/i;
 const PLACEHOLDER_GLOBAL =
   /__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__/gi;
-const IRREVERSIBLE_TEST = /⟦redacted⟧/u;
+const EXACT_PLACEHOLDER_TEST =
+  /^__WS_(?:[0-9a-f]{36}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})__$/i;
+const IRREVERSIBLE_TEST = /⟦redacted(?:#\d+)?⟧/u;
+const EXACT_IRREVERSIBLE_TEST = /^⟦redacted(?:#\d+)?⟧$/u;
 const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 const SELECTOR_KEY =
   /^(?:(?:source|target|remote)?(?:project|workspace|runner|agent|environment|hub|tenant)(?:id|name|slug|key|ref|target|root|path|uri|scope|host)?|resources?(?:id|uri)?|uris?|targeturi|sourceuri|mcpendpoint|endpoint|hostid|sessionid|mcpsessionid|clientrequestid|sentafterseq|proto|constructor|prototype)$/i;
@@ -316,8 +374,3238 @@ function mapTree(
   return value;
 }
 
+export type RemoteRedactionMode = "source" | "search" | "strict";
+
 export interface RedactOptions {
   readonly reversible?: boolean | undefined;
+  readonly mode?: RemoteRedactionMode | undefined;
+}
+
+const searchLikeRead = new Set([
+  "search_project_texts",
+  "list_project_files",
+  "read_project_overview",
+  "get_git_status",
+]);
+
+export function resolveRemoteToolRedactionMode(
+  toolName: string,
+  options?: { readonly isError?: boolean | undefined },
+): RemoteRedactionMode {
+  if (options?.isError === true) return "strict";
+  if (sourceRead.has(toolName)) return "source";
+  if (searchLikeRead.has(toolName)) return "search";
+  return "strict";
+}
+
+function isAlreadyRedactedToken(value: string, activeSentinelExact?: RegExp): boolean {
+  return (
+    EXACT_PLACEHOLDER_TEST.test(value) ||
+    EXACT_IRREVERSIBLE_TEST.test(value) ||
+    activeSentinelExact?.test(value) === true
+  );
+}
+
+const HOST_USERNAME_EXTRACT =
+  /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\{2,4}\?\\{1,4})?[A-Za-z]:\\{1,4}Users\\{1,4}|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g;
+
+function extractHostUsernames(text: string): Array<string> {
+  return Array.from(text.matchAll(HOST_USERNAME_EXTRACT), (m) => m[1]!).filter(
+    (user) =>
+      user.length >= 3 &&
+      !GENERIC_USER_WORDS.has(user.toLowerCase()) &&
+      !isAlreadyRedactedToken(user),
+  );
+}
+
+const STRICT_CREDENTIAL_KEY_NORMALIZED =
+  /^(?:authorization|proxyauthorization|cookie|setcookie|cfaccessclientsecret|cfaccessjwtassertion|xapikey|xauthtoken|xsessiontoken|xaccesstoken|xcsrftoken|xxsrftoken|token|accesstoken|refreshtoken|idtoken|authtoken|sessiontoken|apitoken|privatetoken|csrftoken|apikey|secret|clientsecret|apisecret|secretkey|accesskey|password|passwd|pwd)$/i;
+const SAFE_ENV_LITERAL = /^(?:production|development|test|staging|local)$/i;
+const USER_CANDIDATE_TOKEN = /[\w.-]+/g;
+
+function isStrictCredentialJsonKey(key: string): boolean {
+  return (
+    isSensitiveHeaderAttribute(key) || STRICT_CREDENTIAL_KEY_NORMALIZED.test(normalizeKey(key))
+  );
+}
+
+const POSSIBLE_CREDENTIAL_PRECHECK =
+  /[:=]|PRIVATE KEY|\b(?:Bearer|Basic|Digest|Token|Negotiate)\b|(?:sk[-_]|rk_|gh[pousr]_|github_pat_|xox[bpasr]-|AKIA|ASIA|wc_(?:pat|pair|agent)_|AIza|xai-|eyJ)/i;
+const INLINE_SENSITIVE_HEADER_PREFIX =
+  /(?<![?&A-Za-z0-9_.-])((?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token))[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*/gi;
+const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n\u2028\u2029]+/iy;
+const DIGEST_PARAM_KEY_STICKY =
+  /([A-Za-z0-9!#$%&'*+.^_`|~-]+)[^\S\r\n\u2028\u2029]*=[^\S\r\n\u2028\u2029]*/y;
+const AUTH_PARAM_SEP_STICKY =
+  /(?:[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]+)/y;
+const AUTH_HEADER_NAME_EXACT =
+  /^(?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token)$/i;
+const COOKIE_ATTR_NAME_STICKY = /[A-Za-z0-9!#$%&'*+.^_`|~/-]+/y;
+const COOKIE_SEP_STICKY = /[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*/y;
+const SET_COOKIE_SEP_STICKY =
+  /(?:[^\S\r\n\u2028\u2029]*;[^\S\r\n\u2028\u2029]*|[^\S\r\n\u2028\u2029]*,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=))/y;
+const SET_COOKIE_FOLD_COMMA_STICKY =
+  /,[^\S\r\n\u2028\u2029]*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+[^\S\r\n\u2028\u2029]*=)/y;
+const NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY =
+  /,[^\S\r\n\u2028\u2029]*(?=(?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token)[^\S\r\n\u2028\u2029]*[:=])/iy;
+const HTTP_EXPIRES_DATE_STICKY =
+  /(?:[A-Za-z]{3,9},\s+\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4})|[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?![A-Za-z0-9])/iy;
+const SHARED_JSON_HEADER_ARRAY_OPENER_RE =
+  /("(?:(?:http\.(?:request|response)\.header\.)?(?:authorization|proxy-authorization|cookie|set-cookie|cf-access-client-secret|cf-access-jwt-assertion|x-api-key|x-auth-token|x-session-token|x-access-token|x-csrf-token|x-xsrf-token))"[ \t]*:[ \t]*\[)/gi;
+const JSON_NUMBER_STICKY = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const SHELL_VAR_REF_EXACT = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/;
+const INLINE_CREDENTIAL_ASSIGNMENT_PREFIX =
+  /(?<![A-Za-z0-9_./-])((?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?token|private[_-]?token|csrf[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|_authToken|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|webhook[_-]?secret|signing[_-]?secret|secret|db[_-]?password|database[_-]?password|password|passwd|pwd))([^\S\r\n\u2028\u2029]*[:=](?!=)[^\S\r\n\u2028\u2029]*)/gi;
+const LINE_TERMINATOR_GLOBAL = /[\r\n\u2028\u2029]/g;
+
+function scanQuotedHeaderSpan(
+  text: string,
+  start: number,
+  end: number,
+  stopAtUnescapedQuote: '"' | "'" | null = null,
+): number {
+  if (start >= end) return -1;
+  const first = text[start]!;
+  if (first === '"' || first === "'") {
+    let i = start + 1;
+    while (i < end) {
+      if (text[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (text[i] === first) return i + 1;
+      if (stopAtUnescapedQuote !== null && text[i] === stopAtUnescapedQuote) return i;
+      i += 1;
+    }
+    return end;
+  }
+  if (start + 1 < end && first === "\\" && (text[start + 1] === '"' || text[start + 1] === "'")) {
+    const quote = text[start + 1]!;
+    let i = start + 2;
+    while (i < end) {
+      const ch = text[i]!;
+      if (ch === quote || (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote)) {
+        let backslashes = 0;
+        while (i - 1 - backslashes >= start + 2 && text[i - 1 - backslashes] === "\\") {
+          backslashes += 1;
+        }
+        if (ch === quote && backslashes === 1) return i + 1;
+        if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote && backslashes % 2 === 0) {
+          return i;
+        }
+      }
+      i += 1;
+    }
+    return end;
+  }
+  return -1;
+}
+
+function scanBareHeaderToken(text: string, start: number, end: number): number {
+  let i = start;
+  while (i < end && !/[\s"'\\,;}\]]/.test(text[i]!)) {
+    i += 1;
+  }
+  return i;
+}
+
+function scanDigestParamBareValue(text: string, start: number, end: number): number {
+  let i = start;
+  while (i < end && !/[\s"\\,;}\]]/.test(text[i]!)) {
+    i += 1;
+  }
+  return i;
+}
+
+function createMonotonicUrlTokenTracker(text: string) {
+  let scanPos = 0;
+  let tokStart = 0;
+  let urlMarkerPos = -1;
+  return (lineStart: number, matchStart: number): boolean => {
+    if (scanPos < lineStart) {
+      scanPos = lineStart;
+      tokStart = lineStart;
+      urlMarkerPos = -1;
+    }
+    while (scanPos < matchStart) {
+      const ch = text[scanPos]!;
+      if (/[\s"'<>()[\]{},;]/.test(ch)) {
+        tokStart = scanPos + 1;
+        urlMarkerPos = -1;
+      } else if (
+        urlMarkerPos === -1 &&
+        ((scanPos === tokStart && ch === "/") ||
+          ch === "?" ||
+          ch === "&" ||
+          (ch === ":" && text[scanPos + 1] === "/" && text[scanPos + 2] === "/"))
+      ) {
+        urlMarkerPos = scanPos;
+      }
+      scanPos += 1;
+    }
+    return urlMarkerPos !== -1 && urlMarkerPos < matchStart;
+  };
+}
+
+function scanBareCookieValue(
+  text: string,
+  start: number,
+  lineEnd: number,
+  enclosingQuote: '"' | "'" | null,
+  isSetCookie: boolean,
+): number {
+  let p = start;
+  while (p < lineEnd) {
+    const ch = text[p]!;
+    if (/[\s"\\;}\]]/.test(ch)) break;
+    if (ch === ",") {
+      NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY.lastIndex = p;
+      const nextHeaderMatch = NEXT_SENSITIVE_HEADER_AFTER_COMMA_STICKY.exec(text);
+      if (nextHeaderMatch && nextHeaderMatch.index + nextHeaderMatch[0].length <= lineEnd) {
+        break;
+      }
+      if (isSetCookie) {
+        SET_COOKIE_FOLD_COMMA_STICKY.lastIndex = p;
+        const foldMatch = SET_COOKIE_FOLD_COMMA_STICKY.exec(text);
+        if (foldMatch && foldMatch.index + foldMatch[0].length <= lineEnd) {
+          break;
+        }
+      }
+    }
+    if (ch === "'" && enclosingQuote === "'") {
+      const isIntraWord =
+        p > start &&
+        /[A-Za-z0-9]/.test(text[p - 1]!) &&
+        p + 1 < lineEnd &&
+        /[A-Za-z0-9]/.test(text[p + 1]!);
+      if (!isIntraWord) break;
+    }
+    p += 1;
+  }
+  return p;
+}
+
+function extractClosedQuotedInner(rawQuoted: string): string | null {
+  if (rawQuoted.startsWith('\\"') || rawQuoted.startsWith("\\'")) {
+    const q = rawQuoted[1]!;
+    if (rawQuoted.length < 4 || rawQuoted[rawQuoted.length - 1] !== q) return null;
+    let bs = 0;
+    for (let k = rawQuoted.length - 2; k >= 2 && rawQuoted[k] === "\\"; k -= 1) {
+      bs += 1;
+    }
+    return bs === 1 ? rawQuoted.slice(2, -2) : null;
+  }
+  if (rawQuoted.startsWith('"') || rawQuoted.startsWith("'")) {
+    const q = rawQuoted[0]!;
+    if (rawQuoted.length < 2 || rawQuoted[rawQuoted.length - 1] !== q) return null;
+    let bs = 0;
+    for (let k = rawQuoted.length - 2; k >= 1 && rawQuoted[k] === "\\"; k -= 1) {
+      bs += 1;
+    }
+    return bs % 2 === 0 ? rawQuoted.slice(1, -1) : null;
+  }
+  return null;
+}
+
+function findMatchingSingleQuoteBeforeCookieBoundary(
+  text: string,
+  start: number,
+  lineEnd: number,
+): number {
+  let i = start + 1;
+  while (i < lineEnd) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") return i + 1;
+    if (ch === ";" || /[\s}\]]/.test(ch)) return -1;
+    i += 1;
+  }
+  return -1;
+}
+
+function scanInlineCookieValue(
+  text: string,
+  valueStart: number,
+  lineEnd: number,
+  enclosingQuote: '"' | "'" | null,
+  isSetCookie: boolean,
+): number {
+  const sepRegex = isSetCookie ? SET_COOKIE_SEP_STICKY : COOKIE_SEP_STICKY;
+  let p = valueStart;
+  let lastEnd = valueStart;
+  let afterSemicolon = false;
+  if (text.startsWith(REDACTED_SECRET, p)) {
+    p += REDACTED_SECRET.length;
+    lastEnd = p;
+  } else if (text[p] === "'" && enclosingQuote !== "'") {
+    const sqEnd = findMatchingSingleQuoteBeforeCookieBoundary(text, p, lineEnd);
+    if (sqEnd !== -1) {
+      p = sqEnd;
+      lastEnd = p;
+      let check = p;
+      while (check < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[check]!)) check += 1;
+      if (check >= lineEnd || (text[check] !== ";" && !(isSetCookie && text[check] === ","))) {
+        return lastEnd;
+      }
+    }
+  } else if (text[p] !== "'") {
+    const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
+    if (qEnd !== -1) {
+      p = qEnd;
+      lastEnd = p;
+      let check = p;
+      while (check < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[check]!)) check += 1;
+      if (check >= lineEnd || (text[check] !== ";" && !(isSetCookie && text[check] === ","))) {
+        return lastEnd;
+      }
+    }
+  }
+  while (p < lineEnd) {
+    if (p > valueStart) {
+      sepRegex.lastIndex = p;
+      const sepMatch = sepRegex.exec(text);
+      if (!sepMatch || sepMatch.index + sepMatch[0].length > lineEnd) break;
+      afterSemicolon = sepMatch[0].includes(";");
+      p = sepMatch.index + sepMatch[0].length;
+    }
+    if (p >= lineEnd) break;
+    COOKIE_ATTR_NAME_STICKY.lastIndex = p;
+    const nameMatch = COOKIE_ATTR_NAME_STICKY.exec(text);
+    if (!nameMatch || nameMatch.index + nameMatch[0].length > lineEnd) break;
+    const attrName = nameMatch[0];
+    if (p > valueStart && AUTH_HEADER_NAME_EXACT.test(attrName)) break;
+    p = nameMatch.index + attrName.length;
+    let eqPos = p;
+    while (eqPos < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[eqPos]!)) eqPos += 1;
+    if (eqPos < lineEnd && text[eqPos] === "=") {
+      p = eqPos + 1;
+      while (p < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[p]!)) p += 1;
+      if (p < lineEnd && text[p] === "'") {
+        const sqEnd =
+          enclosingQuote !== "'"
+            ? findMatchingSingleQuoteBeforeCookieBoundary(text, p, lineEnd)
+            : -1;
+        p =
+          sqEnd !== -1 ? sqEnd : scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
+      } else {
+        const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
+        if (qEnd !== -1) {
+          p = qEnd;
+        } else if (isSetCookie && afterSemicolon && attrName.toLowerCase() === "expires") {
+          HTTP_EXPIRES_DATE_STICKY.lastIndex = p;
+          const dateMatch = HTTP_EXPIRES_DATE_STICKY.exec(text);
+          if (dateMatch && dateMatch.index + dateMatch[0].length <= lineEnd) {
+            p = dateMatch.index + dateMatch[0].length;
+          } else {
+            p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
+          }
+        } else {
+          p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
+        }
+      }
+      lastEnd = p;
+    } else if (p === valueStart + attrName.length) {
+      // Bare single-token cookie value without `=`.
+      p = scanBareCookieValue(text, p, lineEnd, enclosingQuote, isSetCookie);
+      lastEnd = p;
+    } else {
+      // Flag attribute (e.g. HttpOnly, Secure) following `;`.
+      lastEnd = p;
+    }
+  }
+  return lastEnd;
+}
+
+function scrubInlineSensitiveHeaders(text: string): string {
+  let out = "";
+  let cursor = 0;
+  let cachedLt = -2;
+  let lineStart = 0;
+  let quoteScanPos = 0;
+  let enclosingQuote: '"' | "'" | null = null;
+  const isInsideUrl = createMonotonicUrlTokenTracker(text);
+  for (const match of text.matchAll(INLINE_SENSITIVE_HEADER_PREFIX)) {
+    const matchStart = match.index;
+    if (matchStart < cursor) continue;
+    const header = match[1]!;
+    const valueStart = matchStart + match[0].length;
+    if (cachedLt !== -1 && valueStart > cachedLt) {
+      let prevLineEnd = cachedLt;
+      while (prevLineEnd !== -1 && matchStart > prevLineEnd) {
+        lineStart = prevLineEnd < 0 ? 0 : prevLineEnd + 1;
+        LINE_TERMINATOR_GLOBAL.lastIndex = lineStart;
+        const nextLt = LINE_TERMINATOR_GLOBAL.exec(text);
+        prevLineEnd = nextLt ? nextLt.index : -1;
+      }
+      cachedLt = prevLineEnd;
+    }
+    const lineEnd = cachedLt === -1 ? text.length : cachedLt;
+    if (quoteScanPos < lineStart) {
+      quoteScanPos = lineStart;
+      enclosingQuote = null;
+    }
+    while (quoteScanPos < matchStart) {
+      const ch = text[quoteScanPos]!;
+      if (ch === "\\" && enclosingQuote !== null) {
+        quoteScanPos += 2;
+        continue;
+      }
+      if (enclosingQuote === null && (ch === '"' || ch === "'")) {
+        if (ch === "'" && quoteScanPos > lineStart && /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!)) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = ch;
+      } else if (ch === enclosingQuote) {
+        if (
+          ch === "'" &&
+          quoteScanPos > lineStart &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!) &&
+          quoteScanPos + 1 < lineEnd &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos + 1]!)
+        ) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = null;
+      }
+      quoteScanPos += 1;
+    }
+    if (isInsideUrl(lineStart, matchStart)) {
+      continue;
+    }
+    const lowerHeader = header.toLowerCase();
+    const isCookie = lowerHeader.endsWith("cookie");
+    const isSetCookie = lowerHeader === "set-cookie" || lowerHeader.endsWith(".set-cookie");
+    const isAuth = lowerHeader.endsWith("authorization");
+
+    if (text.startsWith(REDACTED_SECRET, valueStart)) {
+      if (!isCookie) {
+        out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
+        cursor = valueStart + REDACTED_SECRET.length;
+        quoteScanPos = Math.max(quoteScanPos, cursor);
+        continue;
+      }
+      let check = valueStart + REDACTED_SECRET.length;
+      while (check < lineEnd && /[^\S\r\n\u2028\u2029]/.test(text[check]!)) check += 1;
+      if (check >= lineEnd || (text[check] !== ";" && !(isSetCookie && text[check] === ","))) {
+        out += text.slice(cursor, valueStart + REDACTED_SECRET.length);
+        cursor = valueStart + REDACTED_SECRET.length;
+        quoteScanPos = Math.max(quoteScanPos, cursor);
+        continue;
+      }
+    }
+
+    let valueEnd: number;
+    if (isCookie) {
+      valueEnd = scanInlineCookieValue(text, valueStart, lineEnd, enclosingQuote, isSetCookie);
+    } else if (isAuth) {
+      valueEnd = scanQuotedHeaderSpan(text, valueStart, lineEnd);
+      if (valueEnd === -1) {
+        AUTH_SCHEME_STICKY.lastIndex = valueStart;
+        const schemeMatch = AUTH_SCHEME_STICKY.exec(text);
+        if (schemeMatch && schemeMatch.index + schemeMatch[0].length <= lineEnd) {
+          const afterScheme = schemeMatch.index + schemeMatch[0].length;
+          const scheme = schemeMatch[1]!.toLowerCase();
+          if (scheme === "digest") {
+            let p = afterScheme;
+            let lastEnd = afterScheme;
+            while (p < lineEnd) {
+              DIGEST_PARAM_KEY_STICKY.lastIndex = p;
+              const paramMatch = DIGEST_PARAM_KEY_STICKY.exec(text);
+              if (!paramMatch || paramMatch.index + paramMatch[0].length > lineEnd) break;
+              if (AUTH_HEADER_NAME_EXACT.test(paramMatch[1]!)) break;
+              p = paramMatch.index + paramMatch[0].length;
+              const qEnd = scanQuotedHeaderSpan(text, p, lineEnd);
+              p = qEnd !== -1 ? qEnd : scanDigestParamBareValue(text, p, lineEnd);
+              lastEnd = p;
+              AUTH_PARAM_SEP_STICKY.lastIndex = p;
+              const sepMatch = AUTH_PARAM_SEP_STICKY.exec(text);
+              if (!sepMatch || sepMatch.index + sepMatch[0].length > lineEnd) break;
+              p = sepMatch.index + sepMatch[0].length;
+            }
+            valueEnd =
+              lastEnd > afterScheme ? lastEnd : scanBareHeaderToken(text, afterScheme, lineEnd);
+          } else {
+            const qEnd = scanQuotedHeaderSpan(text, afterScheme, lineEnd);
+            valueEnd = qEnd !== -1 ? qEnd : scanBareHeaderToken(text, afterScheme, lineEnd);
+          }
+        } else {
+          valueEnd = scanBareHeaderToken(text, valueStart, lineEnd);
+        }
+      }
+    } else {
+      const qEnd = scanQuotedHeaderSpan(text, valueStart, lineEnd);
+      valueEnd = qEnd !== -1 ? qEnd : scanBareHeaderToken(text, valueStart, lineEnd);
+    }
+
+    if (valueEnd > valueStart) {
+      out += text.slice(cursor, matchStart) + `${header}: ${REDACTED_SECRET}`;
+      cursor = valueEnd;
+      quoteScanPos = Math.max(quoteScanPos, valueEnd);
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function scanShellDoubleQuotedSpan(
+  text: string,
+  start: number,
+  end: number,
+  stopAtUnescapedQuote: '"' | "'" | null = null,
+): number {
+  if (start >= end) return -1;
+  if (text[start] === '"') {
+    let i = start + 1;
+    let innerBraceDepth = 0;
+    const quoteStack: number[] = [];
+    while (i < end) {
+      const ch = text[i]!;
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote) {
+        return i;
+      }
+      if (ch === "$" && i + 1 < end && text[i + 1] === "{") {
+        innerBraceDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "}" && innerBraceDepth > 0) {
+        innerBraceDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        if (innerBraceDepth > 0) {
+          quoteStack.push(innerBraceDepth);
+          innerBraceDepth = 0;
+          i += 1;
+          continue;
+        }
+        if (quoteStack.length > 0) {
+          innerBraceDepth = quoteStack.pop()!;
+          i += 1;
+          continue;
+        }
+        return i + 1;
+      }
+      i += 1;
+    }
+    return end;
+  }
+  if (start + 1 < end && text[start] === "\\" && text[start + 1] === '"') {
+    let i = start + 2;
+    let innerBraceDepth = 0;
+    const quoteStack: Array<{ savedBraceDepth: number; closeMod: number }> = [];
+    while (i < end) {
+      const ch = text[i]!;
+      if (ch === "$" && i + 1 < end && text[i + 1] === "{") {
+        innerBraceDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "}" && innerBraceDepth > 0) {
+        innerBraceDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote)) {
+        let backslashes = 0;
+        while (i - 1 - backslashes >= start + 2 && text[i - 1 - backslashes] === "\\") {
+          backslashes += 1;
+        }
+        if (stopAtUnescapedQuote !== null && ch === stopAtUnescapedQuote && backslashes % 2 === 0) {
+          return i;
+        }
+        if (ch === '"') {
+          const mod = backslashes % 4;
+          if (mod === 1 || mod === 3) {
+            if (innerBraceDepth > 0) {
+              quoteStack.push({ savedBraceDepth: innerBraceDepth, closeMod: mod });
+              innerBraceDepth = 0;
+              i += 1;
+              continue;
+            }
+            if (quoteStack.length > 0 && quoteStack.at(-1)!.closeMod === mod) {
+              innerBraceDepth = quoteStack.pop()!.savedBraceDepth;
+              i += 1;
+              continue;
+            }
+            if (quoteStack.length === 0 && innerBraceDepth === 0 && mod === 1) {
+              return i + 1;
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+    return end;
+  }
+  return -1;
+}
+
+const ENGLISH_CONTRACTION_SUFFIX = /^(?:t|s|d|ll|re|ve|m)(?=$|[\s,.;:!?)\]}])/i;
+
+function isEnglishContractionApostrophe(text: string, idx: number, lineStart: number): boolean {
+  return (
+    idx > lineStart &&
+    /[A-Za-z]/.test(text[idx - 1]!) &&
+    ENGLISH_CONTRACTION_SUFFIX.test(text.slice(idx + 1, idx + 4))
+  );
+}
+
+function findNextUnescapedChar(
+  text: string,
+  start: number,
+  end: number,
+  target: '"' | "'",
+): number {
+  let i = start;
+  while (i < end) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === target) return i;
+    i += 1;
+  }
+  return end;
+}
+
+function buildQuoteBalanceCache(
+  text: string,
+  rangeStart: number,
+  rangeEnd: number,
+  enclosingQuote: '"' | "'" | null,
+) {
+  const len = Math.max(0, rangeEnd - rangeStart);
+  const runBs = new Int32Array(len);
+  const dqPrefix = new Int32Array(len + 1);
+  const prevNonWsCode = new Uint16Array(len);
+  let bs = 0;
+  let lastNonWs = 0;
+  for (let rel = 0; rel < len; rel += 1) {
+    runBs[rel] = bs;
+    prevNonWsCode[rel] = lastNonWs;
+    const ch = text[rangeStart + rel]!;
+    const isDq = ch === '"' && (enclosingQuote === '"' ? bs % 4 === 1 : bs % 2 === 0);
+    dqPrefix[rel + 1] = dqPrefix[rel]! + (isDq ? 1 : 0);
+    if (!/\s/.test(ch)) {
+      lastNonWs = ch.charCodeAt(0);
+    }
+    if (ch === "\\") {
+      bs += 1;
+    } else {
+      bs = 0;
+    }
+  }
+  const isTruncatedOpenerDq = (rel: number, idx: number, contentStart: number): 0 | 1 => {
+    const prevCode = prevNonWsCode[rel]!;
+    if (prevCode === 0 || /[=:([{,;]/.test(String.fromCharCode(prevCode))) {
+      return 1;
+    }
+    if (
+      idx > rangeStart &&
+      /\s/.test(text[idx - 1]!) &&
+      contentStart < rangeEnd &&
+      !/[\s,;)\]}]/.test(text[contentStart]!)
+    ) {
+      return 1;
+    }
+    return 0;
+  };
+  const nextRawSqAfter = new Int32Array(len);
+  const nextNonContrSqAfter = new Int32Array(len);
+  const nextCloseDqAfter = new Int32Array(len);
+  let nextRawSq = -1;
+  let nextNonContrSq = -1;
+  let nextCloseDq = -1;
+  for (let rel = len - 1; rel >= 0; rel -= 1) {
+    nextRawSqAfter[rel] = nextRawSq;
+    nextNonContrSqAfter[rel] = nextNonContrSq;
+    nextCloseDqAfter[rel] = nextCloseDq;
+    const idx = rangeStart + rel;
+    const ch = text[idx]!;
+    const leadBs = runBs[rel]!;
+    if (ch === "'") {
+      if (enclosingQuote === null || leadBs % 2 === 0) {
+        nextRawSq = idx;
+        if (!isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          nextNonContrSq = idx;
+        }
+      }
+    } else if (ch === '"') {
+      if (enclosingQuote === '"') {
+        if (leadBs % 4 === 1) {
+          nextCloseDq = idx;
+        }
+      } else if (leadBs % 2 === 0) {
+        nextCloseDq = idx;
+      }
+    }
+  }
+  const suffixBalancedAllowAnyUnclosedDq = new Uint8Array(len + 1);
+  const suffixBalancedAllowOpenerUnclosedDq = new Uint8Array(len + 1);
+  suffixBalancedAllowAnyUnclosedDq[len] = 1;
+  suffixBalancedAllowOpenerUnclosedDq[len] = 1;
+  for (let rel = len - 1; rel >= 0; rel -= 1) {
+    const idx = rangeStart + rel;
+    const ch = text[idx]!;
+    if (enclosingQuote === '"') {
+      if (ch === "\\" && idx + 1 < rangeEnd) {
+        if (text[idx + 1] === '"' && runBs[rel + 1]! % 4 === 1) {
+          const cDq = nextCloseDqAfter[rel + 1]!;
+          if (cDq !== -1) {
+            const after = cDq + 1 - rangeStart;
+            suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[after]!;
+            suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
+          } else {
+            suffixBalancedAllowAnyUnclosedDq[rel] = 1;
+            suffixBalancedAllowOpenerUnclosedDq[rel] = isTruncatedOpenerDq(rel, idx, idx + 2);
+          }
+        } else {
+          const next = Math.min(len, rel + 2);
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[next]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[next]!;
+        }
+      } else if (ch === "'") {
+        if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
+        } else {
+          const cSq = nextNonContrSqAfter[rel]!;
+          const isMidWord =
+            idx > rangeStart &&
+            /[A-Za-z0-9]/.test(text[idx - 1]!) &&
+            idx + 1 < rangeEnd &&
+            /[A-Za-z0-9]/.test(text[idx + 1]!);
+          const pairedAny =
+            cSq !== -1 ? suffixBalancedAllowAnyUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          const pairedOpener =
+            cSq !== -1 ? suffixBalancedAllowOpenerUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          suffixBalancedAllowAnyUnclosedDq[rel] = isMidWord
+            ? pairedAny || suffixBalancedAllowAnyUnclosedDq[rel + 1]!
+            : pairedAny;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isMidWord
+            ? pairedOpener || suffixBalancedAllowOpenerUnclosedDq[rel + 1]!
+            : pairedOpener;
+        }
+      } else {
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
+      }
+    } else {
+      if (ch === "\\" && idx + 1 < rangeEnd) {
+        const next = Math.min(len, rel + 2);
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[next]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[next]!;
+      } else if (ch === '"') {
+        const cDq = nextCloseDqAfter[rel]!;
+        if (cDq !== -1) {
+          const after = cDq + 1 - rangeStart;
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[after]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[after]!;
+        } else {
+          suffixBalancedAllowAnyUnclosedDq[rel] = 1;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isTruncatedOpenerDq(rel, idx, idx + 1);
+        }
+      } else if (ch === "'") {
+        if (isEnglishContractionApostrophe(text, idx, rangeStart)) {
+          suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
+        } else {
+          const cSq = nextNonContrSqAfter[rel]!;
+          const isMidWord =
+            idx > rangeStart &&
+            /[A-Za-z0-9]/.test(text[idx - 1]!) &&
+            idx + 1 < rangeEnd &&
+            /[A-Za-z0-9]/.test(text[idx + 1]!);
+          const pairedAny =
+            cSq !== -1 ? suffixBalancedAllowAnyUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          const pairedOpener =
+            cSq !== -1 ? suffixBalancedAllowOpenerUnclosedDq[cSq + 1 - rangeStart]! : 0;
+          suffixBalancedAllowAnyUnclosedDq[rel] = isMidWord
+            ? pairedAny || suffixBalancedAllowAnyUnclosedDq[rel + 1]!
+            : pairedAny;
+          suffixBalancedAllowOpenerUnclosedDq[rel] = isMidWord
+            ? pairedOpener || suffixBalancedAllowOpenerUnclosedDq[rel + 1]!
+            : pairedOpener;
+        }
+      } else {
+        suffixBalancedAllowAnyUnclosedDq[rel] = suffixBalancedAllowAnyUnclosedDq[rel + 1]!;
+        suffixBalancedAllowOpenerUnclosedDq[rel] = suffixBalancedAllowOpenerUnclosedDq[rel + 1]!;
+      }
+    }
+  }
+  return {
+    rangeStart,
+    rangeEnd,
+    enclosingQuote,
+    dqPrefix,
+    nextRawSqAfter,
+    nextNonContrSqAfter,
+    suffixBalancedAllowAnyUnclosedDq,
+    suffixBalancedAllowOpenerUnclosedDq,
+  };
+}
+
+function scrubInlineCredentialAssignments(text: string): string {
+  let out = "";
+  let cursor = 0;
+  let cachedLt = -2;
+  let lineStart = 0;
+  let quoteScanPos = 0;
+  let enclosingQuote: '"' | "'" | null = null;
+  let enclosingQuoteStart = 0;
+  let cachedEnclosingEnd = -1;
+  let lineTopQuoteCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
+  let enclosingQuoteCache: ReturnType<typeof buildQuoteBalanceCache> | undefined;
+  const isInsideUrl = createMonotonicUrlTokenTracker(text);
+
+  const ensureQuoteBalance = (rangeStart: number, rangeEnd: number, encQuote: '"' | "'" | null) => {
+    if (encQuote === null) {
+      if (
+        lineTopQuoteCache &&
+        lineTopQuoteCache.rangeStart === rangeStart &&
+        lineTopQuoteCache.rangeEnd === rangeEnd
+      ) {
+        return lineTopQuoteCache;
+      }
+      lineTopQuoteCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, null);
+      return lineTopQuoteCache;
+    }
+    if (
+      enclosingQuoteCache &&
+      enclosingQuoteCache.rangeStart === rangeStart &&
+      enclosingQuoteCache.rangeEnd === rangeEnd &&
+      enclosingQuoteCache.enclosingQuote === encQuote
+    ) {
+      return enclosingQuoteCache;
+    }
+    enclosingQuoteCache = buildQuoteBalanceCache(text, rangeStart, rangeEnd, encQuote);
+    return enclosingQuoteCache;
+  };
+
+  for (const match of text.matchAll(INLINE_CREDENTIAL_ASSIGNMENT_PREFIX)) {
+    const matchStart = match.index;
+    if (matchStart < cursor) continue;
+    const key = match[1]!;
+    const sep = match[2]!;
+    const valueStart = matchStart + match[0].length;
+    if (cachedLt !== -1 && valueStart > cachedLt) {
+      let prevLineEnd = cachedLt;
+      while (prevLineEnd !== -1 && matchStart > prevLineEnd) {
+        lineStart = prevLineEnd < 0 ? 0 : prevLineEnd + 1;
+        LINE_TERMINATOR_GLOBAL.lastIndex = lineStart;
+        const nextLt = LINE_TERMINATOR_GLOBAL.exec(text);
+        prevLineEnd = nextLt ? nextLt.index : -1;
+      }
+      cachedLt = prevLineEnd;
+    }
+    const lineEnd = cachedLt === -1 ? text.length : cachedLt;
+    if (quoteScanPos < lineStart) {
+      quoteScanPos = lineStart;
+      enclosingQuote = null;
+      enclosingQuoteStart = lineStart;
+      cachedEnclosingEnd = -1;
+    }
+    while (quoteScanPos < matchStart) {
+      const ch = text[quoteScanPos]!;
+      if (ch === "\\" && enclosingQuote !== null) {
+        quoteScanPos += 2;
+        continue;
+      }
+      if (enclosingQuote === null && (ch === '"' || ch === "'")) {
+        if (ch === "'" && quoteScanPos > lineStart && /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!)) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = ch;
+        enclosingQuoteStart = quoteScanPos + 1;
+        cachedEnclosingEnd = -1;
+      } else if (ch === enclosingQuote) {
+        if (
+          ch === "'" &&
+          quoteScanPos > lineStart &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos - 1]!) &&
+          quoteScanPos + 1 < lineEnd &&
+          /[A-Za-z0-9]/.test(text[quoteScanPos + 1]!)
+        ) {
+          quoteScanPos += 1;
+          continue;
+        }
+        enclosingQuote = null;
+        enclosingQuoteStart = lineStart;
+        cachedEnclosingEnd = -1;
+      }
+      quoteScanPos += 1;
+    }
+    const prevChar = matchStart > 0 ? text[matchStart - 1] : "";
+    if (prevChar !== "?" && prevChar !== "&" && isInsideUrl(lineStart, matchStart)) {
+      continue;
+    }
+    if (
+      text.startsWith(REDACTED_SECRET, valueStart) ||
+      text.startsWith(IRREVERSIBLE_REDACTED, valueStart)
+    ) {
+      continue;
+    }
+    let rangeStart = lineStart;
+    let effectiveEnd = lineEnd;
+    if (enclosingQuote !== null) {
+      rangeStart = enclosingQuoteStart;
+      if (cachedEnclosingEnd < valueStart) {
+        cachedEnclosingEnd = findNextUnescapedChar(text, valueStart, lineEnd, enclosingQuote);
+      }
+      effectiveEnd = cachedEnclosingEnd;
+    }
+    let p = valueStart;
+    let braceDepth = 0;
+    let firstQEnd = -1;
+    while (p < lineEnd) {
+      const ch = text[p]!;
+      if (enclosingQuote !== null && ch === enclosingQuote) {
+        break;
+      }
+      if (ch === '"' || (ch === "\\" && p + 1 < lineEnd && text[p + 1] === '"')) {
+        const qSpanEnd = scanShellDoubleQuotedSpan(text, p, lineEnd, enclosingQuote);
+        if (qSpanEnd > p) {
+          if (p === valueStart) firstQEnd = qSpanEnd;
+          p = qSpanEnd;
+          continue;
+        }
+      }
+      if (ch === "\\" && p + 1 < lineEnd && text[p + 1] === "'") {
+        const qSpanEnd = scanQuotedHeaderSpan(text, p, lineEnd, enclosingQuote);
+        if (qSpanEnd > p) {
+          if (p === valueStart) firstQEnd = qSpanEnd;
+          p = qSpanEnd;
+          continue;
+        }
+      }
+      if (ch === "'") {
+        const qb = ensureQuoteBalance(rangeStart, effectiveEnd, enclosingQuote);
+        const rel = p - qb.rangeStart;
+        const isMidWordAtTopLevel =
+          p > valueStart && braceDepth === 0 && /[A-Za-z0-9]/.test(text[p - 1]!);
+        if (!isMidWordAtTopLevel) {
+          const cSq = rel >= 0 && rel < qb.nextRawSqAfter.length ? qb.nextRawSqAfter[rel]! : -1;
+          if (cSq !== -1) {
+            if (p === valueStart) firstQEnd = cSq + 1;
+            p = cSq + 1;
+            continue;
+          }
+          p += 1;
+          continue;
+        }
+        const q2 =
+          rel >= 0 && rel < qb.nextNonContrSqAfter.length ? qb.nextNonContrSqAfter[rel]! : -1;
+        if (q2 !== -1) {
+          const q2Rel = q2 - qb.rangeStart;
+          const dqBetween = qb.dqPrefix[q2Rel]! - qb.dqPrefix[rel + 1]!;
+          const isBalanced =
+            dqBetween === 0
+              ? qb.suffixBalancedAllowAnyUnclosedDq[q2Rel + 1] === 1
+              : qb.suffixBalancedAllowOpenerUnclosedDq[q2Rel + 1] === 1;
+          if (isBalanced) {
+            p = q2 + 1;
+            continue;
+          }
+        }
+        p += 1;
+        continue;
+      }
+      if (ch === "$" && p + 1 < lineEnd && text[p + 1] === "{") {
+        braceDepth += 1;
+        p += 2;
+        continue;
+      }
+      if (ch === "}" && braceDepth > 0) {
+        braceDepth -= 1;
+        p += 1;
+        continue;
+      }
+      if (braceDepth === 0 && /[\s\\,;&)}\]]/.test(ch)) {
+        break;
+      }
+      p += 1;
+    }
+    const valEnd = p;
+    if (valEnd <= valueStart) continue;
+    const rawVal = text.slice(valueStart, valEnd);
+    const singleInner = firstQEnd === valEnd ? extractClosedQuotedInner(rawVal) : null;
+    if (singleInner !== null) {
+      if (isAlreadyScrubbedJsonValue(singleInner) || SHELL_VAR_REF_EXACT.test(singleInner)) {
+        continue;
+      }
+    } else if (isAlreadyScrubbedJsonValue(rawVal) || SHELL_VAR_REF_EXACT.test(rawVal)) {
+      continue;
+    }
+    out += `${text.slice(cursor, matchStart)}${key}${sep}${REDACTED_SECRET}`;
+    cursor = valEnd;
+    quoteScanPos = Math.max(quoteScanPos, valEnd);
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function scanJsonStringToken(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\r" || ch === "\n") return -1;
+    if (ch === "\\") {
+      if (i + 1 < text.length && (text[i + 1] === "\r" || text[i + 1] === "\n")) {
+        return -1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+// In 1-level escaped JSON strings, closing quotes follow 4k+1 backslashes (inner escaped quotes follow 4k+3).
+function scanOneLevelEscapedJsonString(text: string, start: number): number {
+  let j = start + 2;
+  let runBs = 0;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === "\\") {
+      runBs += 1;
+    } else {
+      if (ch === '"' && runBs % 4 === 1) {
+        return j + 1;
+      }
+      runBs = 0;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+function decodeOneLevelEscapedKey(escapedToken: string): string {
+  try {
+    const once = JSON.parse(`"${escapedToken.replace(/[\r\n\t]/g, " ")}"`) as unknown;
+    if (typeof once === "string") {
+      if (once.startsWith('"') && once.endsWith('"')) {
+        try {
+          const twice = JSON.parse(once) as unknown;
+          if (typeof twice === "string") return twice;
+        } catch {
+          return once.slice(1, -1);
+        }
+      }
+      return once;
+    }
+  } catch {
+    // Fallback to raw inner slice.
+  }
+  return escapedToken.slice(2, -2);
+}
+
+function isAlreadyScrubbedJsonValue(inner: string): boolean {
+  const trimmed = inner.trim();
+  return (
+    trimmed.length === 0 ||
+    trimmed === REDACTED_SECRET ||
+    trimmed === "<redacted>" ||
+    trimmed === IRREVERSIBLE_REDACTED
+  );
+}
+
+function isSafeEnvStringValue(inner: string): boolean {
+  return SAFE_ENV_LITERAL.test(inner) || SAFE_UTC_TZ_VALUE.test(inner);
+}
+
+function matchJsonNumberAt(text: string, pos: number): number {
+  if (pos >= text.length) return -1;
+  const ch = text[pos]!;
+  if (ch !== "-" && (ch < "0" || ch > "9")) return -1;
+  if (pos > 0 && /[A-Za-z0-9_.]/.test(text[pos - 1]!)) return -1;
+  JSON_NUMBER_STICKY.lastIndex = pos;
+  const match = JSON_NUMBER_STICKY.exec(text);
+  if (!match) return -1;
+  const end = pos + match[0].length;
+  if (end < text.length && /[A-Za-z0-9_.]/.test(text[end]!)) return -1;
+  return end;
+}
+
+function scrubUnescapedJsonContainer(
+  text: string,
+  openIdx: number,
+  bracketMarker: string,
+  options: { readonly isEnv: boolean; readonly redactNumbers: boolean },
+): { readonly end: number; readonly replacement: string } {
+  const opener = text[openIdx]!;
+  const closers: Array<"]" | "}"> = [opener === "[" ? "]" : "}"];
+  let i = openIdx + 1;
+  let chunkStart = openIdx + 1;
+  let out = opener === "[" ? `[${bracketMarker}` : "{";
+  while (i < text.length && closers.length > 0) {
+    const ch = text[i]!;
+    if (ch === "," || ch === ":" || /\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      closers.push("]");
+      out += `${text.slice(chunkStart, i + 1)}${bracketMarker}`;
+      chunkStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      closers.push("}");
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (closers.at(-1) === "]") {
+        closers.pop();
+      } else if (closers.at(-1) === "}" && closers.at(-2) === "]") {
+        closers.pop();
+        closers.pop();
+      } else {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
+      }
+      i += 1;
+      if (closers.length === 0) {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
+      }
+      continue;
+    }
+    if (ch === "}") {
+      if (closers.at(-1) === "}") {
+        closers.pop();
+        i += 1;
+        if (closers.length === 0) {
+          return { end: i, replacement: out + text.slice(chunkStart, i) };
+        }
+        continue;
+      }
+      // Outer object closed before the array closed; stop here so the outer loop handles remaining keys.
+      return { end: i, replacement: out + text.slice(chunkStart, i) };
+    }
+    if (ch === '"') {
+      const strEnd = scanJsonStringToken(text, i);
+      if (strEnd === -1) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        return { end: text.length, replacement: out };
+      }
+      if (closers.at(-1) === "}" && isFollowedByColon(text, strEnd)) {
+        i = strEnd;
+        continue;
+      }
+      const inner = text.slice(i + 1, strEnd - 1);
+      if (!isAlreadyScrubbedJsonValue(inner) && !(options.isEnv && isSafeEnvStringValue(inner))) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        chunkStart = strEnd;
+      }
+      i = strEnd;
+      continue;
+    }
+    if (options.redactNumbers) {
+      const numEnd = matchJsonNumberAt(text, i);
+      if (numEnd !== -1) {
+        out += `${text.slice(chunkStart, i)}"${REDACTED_SECRET}"`;
+        chunkStart = numEnd;
+        i = numEnd;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return { end: i, replacement: out + text.slice(chunkStart, i) };
+}
+
+function scrubEscapedJsonContainer(
+  text: string,
+  openIdx: number,
+  options: { readonly isEnv: boolean; readonly redactNumbers: boolean },
+): { readonly end: number; readonly replacement: string } {
+  const opener = text[openIdx]!;
+  const closers: Array<"]" | "}"> = [opener === "[" ? "]" : "}"];
+  let i = openIdx + 1;
+  let chunkStart = openIdx;
+  let out = "";
+  while (i < text.length && closers.length > 0) {
+    const ch = text[i]!;
+    if (ch === "," || ch === ":" || /\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      closers.push("]");
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      closers.push("}");
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (closers.at(-1) === "]") {
+        closers.pop();
+      } else if (closers.at(-1) === "}" && closers.at(-2) === "]") {
+        closers.pop();
+        closers.pop();
+      } else {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
+      }
+      i += 1;
+      if (closers.length === 0) {
+        return { end: i, replacement: out + text.slice(chunkStart, i) };
+      }
+      continue;
+    }
+    if (ch === "}") {
+      if (closers.at(-1) === "}") {
+        closers.pop();
+        i += 1;
+        if (closers.length === 0) {
+          return { end: i, replacement: out + text.slice(chunkStart, i) };
+        }
+        continue;
+      }
+      return { end: i, replacement: out + text.slice(chunkStart, i) };
+    }
+    if (ch === "\\" && i + 1 < text.length && text[i + 1] === '"') {
+      const strEnd = scanOneLevelEscapedJsonString(text, i);
+      if (strEnd === -1) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        return { end: text.length, replacement: out };
+      }
+      if (closers.at(-1) === "}" && isFollowedByColon(text, strEnd)) {
+        i = strEnd;
+        continue;
+      }
+      const inner = text.slice(i + 2, strEnd - 2);
+      if (!isAlreadyScrubbedJsonValue(inner) && !(options.isEnv && isSafeEnvStringValue(inner))) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        chunkStart = strEnd;
+      }
+      i = strEnd;
+      continue;
+    }
+    if (options.redactNumbers) {
+      const numEnd = matchJsonNumberAt(text, i);
+      if (numEnd !== -1) {
+        out += `${text.slice(chunkStart, i)}\\"${REDACTED_SECRET}\\"`;
+        chunkStart = numEnd;
+        i = numEnd;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return { end: i, replacement: out + text.slice(chunkStart, i) };
+}
+
+function hasPairedEscapedQuoteOnLine(text: string, startAfterEscQuote: number): boolean {
+  let j = startAfterEscQuote;
+  let runBs = 0;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === "\r" || ch === "\n") return true;
+    if (ch === "\\") {
+      runBs += 1;
+    } else {
+      if (ch === '"') {
+        return runBs % 2 === 1;
+      }
+      runBs = 0;
+    }
+    j += 1;
+  }
+  return true;
+}
+
+function previousNonWhitespaceChar(text: string, offset: number): string | null {
+  let k = offset - 1;
+  while (k >= 0) {
+    const ch = text[k]!;
+    if (!/\s/.test(ch)) return ch;
+    k -= 1;
+  }
+  return null;
+}
+
+function scrubUnescapedJsonSensitiveHeaders(
+  text: string,
+  depth: number,
+  matchKey: (key: string) => boolean,
+  bracketMarker: string,
+  redactNumbers: boolean,
+): string {
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      if (i + 1 < text.length && text[i + 1] === '"' && !hasPairedEscapedQuoteOnLine(text, i + 2)) {
+        // Unpaired `\"cookie":` — advance by 1 so the next iteration parses `"cookie":` cleanly.
+        i += 1;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch !== '"') {
+      i += 1;
+      continue;
+    }
+    const strEnd = scanJsonStringToken(text, i);
+    if (strEnd === -1) {
+      i += 1;
+      continue;
+    }
+    let p = strEnd;
+    while (p < text.length && /\s/.test(text[p]!)) p += 1;
+    if (p < text.length && text[p] === ":") {
+      const rawSlice = text.slice(i, strEnd);
+      let decodedKey = text.slice(i + 1, strEnd - 1);
+      try {
+        decodedKey = JSON.parse(rawSlice) as string;
+      } catch {
+        // Keep raw inner slice if malformed.
+      }
+      if (!matchKey(decodedKey)) {
+        i = p + 1;
+        continue;
+      }
+      const isEnv = /^env$/i.test(decodedKey);
+      let valPos = p + 1;
+      while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
+      if (valPos < text.length && text[valPos] === '"') {
+        const valEnd = scanJsonStringToken(text, valPos);
+        if (valEnd === -1) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = text.length;
+          break;
+        }
+        const inner = text.slice(valPos + 1, valEnd - 1);
+        if (!isAlreadyScrubbedJsonValue(inner) && !(isEnv && isSafeEnvStringValue(inner))) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
+      } else if (valPos < text.length && (text[valPos] === "[" || text[valPos] === "{")) {
+        const container = scrubUnescapedJsonContainer(text, valPos, bracketMarker, {
+          isEnv,
+          redactNumbers,
+        });
+        if (container.replacement !== text.slice(valPos, container.end)) {
+          out += text.slice(cursor, valPos) + container.replacement;
+          cursor = container.end;
+        }
+        i = container.end;
+        continue;
+      } else if (redactNumbers && valPos < text.length) {
+        const numEnd = matchJsonNumberAt(text, valPos);
+        if (numEnd !== -1) {
+          out += `${text.slice(cursor, valPos)}"${REDACTED_SECRET}"`;
+          cursor = numEnd;
+          i = numEnd;
+          continue;
+        }
+      }
+      i = valPos;
+      continue;
+    }
+    const rawSlice = text.slice(i, strEnd);
+    const hasEmbeddedEscapedJson = rawSlice.includes(":") && rawSlice.includes('\\"');
+    if (depth < 3 && hasEmbeddedEscapedJson) {
+      try {
+        const inner = JSON.parse(rawSlice) as unknown;
+        if (typeof inner === "string") {
+          const scrubbedInner = scrubJsonSensitiveHeaders(
+            inner,
+            depth + 1,
+            matchKey,
+            "",
+            redactNumbers,
+          );
+          if (scrubbedInner !== inner) {
+            out += text.slice(cursor, i) + JSON.stringify(scrubbedInner);
+            cursor = strEnd;
+          }
+          i = strEnd;
+          continue;
+        }
+      } catch {
+        // Fall through to stray-quote check below.
+      }
+    }
+    const prevNonWs = previousNonWhitespaceChar(text, i);
+    if (
+      prevNonWs !== "{" &&
+      prevNonWs !== "[" &&
+      prevNonWs !== "," &&
+      prevNonWs !== ":" &&
+      !hasEmbeddedEscapedJson
+    ) {
+      // Stray unmatched quote (e.g. `prefix " {"cookie":[...]}`): step by 1 to recover quote parity.
+      i += 1;
+      continue;
+    }
+    i = strEnd;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function scrubEscapedJsonSensitiveHeaders(
+  text: string,
+  matchKey: (key: string) => boolean,
+  redactNumbers: boolean,
+): string {
+  if (!text.includes('\\"') || !text.includes(":")) return text;
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  let outerBs = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      outerBs += 1;
+      i += 1;
+      continue;
+    }
+    if (ch !== '"') {
+      outerBs = 0;
+      i += 1;
+      continue;
+    }
+    if (outerBs === 1) {
+      outerBs = 0;
+      const tokStart = i - 1;
+      const tokEnd = scanOneLevelEscapedJsonString(text, tokStart);
+      if (tokEnd === -1) {
+        break;
+      }
+      let p = tokEnd;
+      while (p < text.length && /\s/.test(text[p]!)) p += 1;
+      if (p >= text.length || text[p] !== ":") {
+        i = tokEnd;
+        continue;
+      }
+      const decodedKey = decodeOneLevelEscapedKey(text.slice(tokStart, tokEnd));
+      if (!matchKey(decodedKey)) {
+        i = p + 1;
+        continue;
+      }
+      const isEnv = /^env$/i.test(decodedKey);
+      let valPos = p + 1;
+      while (valPos < text.length && /\s/.test(text[valPos]!)) valPos += 1;
+      if (valPos + 1 < text.length && text[valPos] === "\\" && text[valPos + 1] === '"') {
+        const valEnd = scanOneLevelEscapedJsonString(text, valPos);
+        if (valEnd === -1) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = text.length;
+          break;
+        }
+        const inner = text.slice(valPos + 2, valEnd - 2);
+        if (!isAlreadyScrubbedJsonValue(inner) && !(isEnv && isSafeEnvStringValue(inner))) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = valEnd;
+        }
+        i = valEnd;
+        continue;
+      } else if (valPos < text.length && (text[valPos] === "[" || text[valPos] === "{")) {
+        const container = scrubEscapedJsonContainer(text, valPos, { isEnv, redactNumbers });
+        if (container.replacement !== text.slice(valPos, container.end)) {
+          out += text.slice(cursor, valPos) + container.replacement;
+          cursor = container.end;
+        }
+        i = container.end;
+        continue;
+      } else if (redactNumbers && valPos < text.length) {
+        const numEnd = matchJsonNumberAt(text, valPos);
+        if (numEnd !== -1) {
+          out += `${text.slice(cursor, valPos)}\\"${REDACTED_SECRET}\\"`;
+          cursor = numEnd;
+          i = numEnd;
+          continue;
+        }
+      }
+      i = valPos;
+      continue;
+    }
+    outerBs = 0;
+    i += 1;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function scrubJsonSensitiveHeaders(
+  text: string,
+  depth: number,
+  matchKey: (key: string) => boolean,
+  bracketMarker: string,
+  redactNumbers: boolean,
+): string {
+  if (!text.includes('"') || !text.includes(":")) return text;
+  const pass1 = scrubUnescapedJsonSensitiveHeaders(
+    text,
+    depth,
+    matchKey,
+    bracketMarker,
+    redactNumbers,
+  );
+  return depth === 0 ? scrubEscapedJsonSensitiveHeaders(pass1, matchKey, redactNumbers) : pass1;
+}
+
+export function scrubGatewayCredentialsLinear(
+  text: string,
+  options?: { readonly includeCredentialJsonKeys?: boolean | undefined },
+): string {
+  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text)) return text;
+  const includeCredentialJsonKeys = options?.includeCredentialJsonKeys === true;
+  const matchKey = includeCredentialJsonKeys
+    ? (key: string) => isStrictCredentialJsonKey(key) || /^env$/i.test(key)
+    : isSensitiveHeaderAttribute;
+  const inlineScrubbed = scrubInlineSensitiveHeaders(text);
+  const needsUnicodeLineMarkers =
+    inlineScrubbed.includes("\u2028") || inlineScrubbed.includes("\u2029");
+  const needsBracketMarker =
+    inlineScrubbed.includes("[") && inlineScrubbed.includes('"') && inlineScrubbed.includes(":");
+  let scrubbed: string;
+  if (!needsUnicodeLineMarkers && !needsBracketMarker) {
+    const jsonScrubbed = scrubJsonSensitiveHeaders(
+      inlineScrubbed,
+      0,
+      matchKey,
+      "",
+      includeCredentialJsonKeys,
+    );
+    scrubbed = scrubSecrets(jsonScrubbed);
+  } else {
+    const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+    // Transient `]` marker bounds shared JSON_HEADER_ARRAY_RE to O(1) even with unpaired or stray quotes.
+    const bracketMarker = needsBracketMarker ? `\u0001RB_${nonceHex}]\u0002` : "";
+    const lsMarker = `\n\u0001LS_${nonceHex}\u0002\n`;
+    const psMarker = `\n\u0001PS_${nonceHex}\u0002\n`;
+    const jsonScrubbed = scrubJsonSensitiveHeaders(
+      inlineScrubbed,
+      0,
+      matchKey,
+      bracketMarker,
+      includeCredentialJsonKeys,
+    );
+    let encoded = needsUnicodeLineMarkers
+      ? jsonScrubbed.replaceAll("\u2028", lsMarker).replaceAll("\u2029", psMarker)
+      : jsonScrubbed;
+    if (bracketMarker) {
+      encoded = encoded.replace(
+        SHARED_JSON_HEADER_ARRAY_OPENER_RE,
+        (match, _g1, offset: number, src: string) =>
+          src.startsWith(bracketMarker, offset + match.length) ? match : match + bracketMarker,
+      );
+    }
+    scrubbed = scrubSecrets(encoded);
+    if (bracketMarker) scrubbed = scrubbed.replaceAll(bracketMarker, "");
+    if (needsUnicodeLineMarkers) {
+      scrubbed = scrubbed.replaceAll(lsMarker, "\u2028").replaceAll(psMarker, "\u2029");
+    }
+  }
+  const afterInline = scrubInlineSensitiveHeaders(scrubbed);
+  return includeCredentialJsonKeys ? scrubInlineCredentialAssignments(afterInline) : afterInline;
+}
+
+function applyPlainHostFingerprintRedaction(
+  text: string,
+  mode: RemoteRedactionMode,
+  replacer: (raw: string) => string,
+  extraUsers?: ReadonlySet<string>,
+  activeSentinelExact?: RegExp,
+  precomputedUsersOnly = false,
+): string {
+  let users: ReadonlySet<string> | undefined;
+  if (precomputedUsersOnly) {
+    users = extraUsers;
+  } else {
+    const extracted = extractHostUsernames(text);
+    if (extracted.length === 0) {
+      users = extraUsers;
+    } else if (!extraUsers || extraUsers.size === 0) {
+      users = new Set<string>(extracted);
+    } else {
+      const merged = new Set<string>(extracted);
+      for (const user of extraUsers) merged.add(user);
+      users = merged;
+    }
+  }
+  let result = text;
+  if (mode === "strict") {
+    // Redact URL/SCP credentials before IP/FQDN rules so `ssh://user@10.1.2.3` cannot lose its host match and leak `user@`.
+    result = result
+      .replace(
+        URL_CREDENTIAL_IDENTITY,
+        (_match, scheme: string, userAt: string, host: string) =>
+          `${scheme}${replacer(userAt + host)}`,
+      )
+      .replace(SCP_IDENTITY_LITERAL, (match, user: string, host: string, repoPath: string) =>
+        isAlreadyRedactedToken(user, activeSentinelExact) &&
+        isAlreadyRedactedToken(host, activeSentinelExact)
+          ? match
+          : `${replacer(`${user}@${host}`)}:${repoPath}`,
+      );
+  }
+  result = result
+    .replace(HOST_PATH_LITERAL, (match) =>
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
+    )
+    .replace(HOSTNAME_ASSIGNMENT, (match) =>
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
+    )
+    .replace(USER_ENV_ASSIGNMENT, (match) =>
+      isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
+    )
+    .replace(UID_IDENTITY_LITERAL, (match, prefix: string, user: string, suffix: string) =>
+      isAlreadyRedactedToken(user, activeSentinelExact)
+        ? match
+        : `${prefix}${replacer(user)}${suffix}`,
+    )
+    .replace(TZ_ENV_ASSIGNMENT, (match, key: string, quote: string, colon: string, value: string) =>
+      SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value, activeSentinelExact)
+        ? match
+        : `${key}=${quote}${colon}${replacer(value)}${quote}`,
+    )
+    .replace(PRIVATE_FQDN_LITERAL, replacer)
+    .replace(IPV4_LITERAL, (match, offset: number, source: string) => {
+      if (SAFE_IPV4_LITERAL.test(match)) return match;
+      const prefix = source.slice(Math.max(0, offset - 32), offset);
+      const suffix = source.slice(offset + match.length, offset + match.length + 24);
+      if (URL_OR_ENDPOINT_PREFIX_CONTEXT.test(prefix) || CIDR_OR_PORT_SUFFIX.test(suffix)) {
+        return replacer(match);
+      }
+      if (VERSION_PREFIX_CONTEXT.test(prefix)) return match;
+      if (!PRIVATE_OR_CGNAT_IPV4_LITERAL.test(match) && VERSION_PRERELEASE_SUFFIX.test(suffix)) {
+        return match;
+      }
+      if (PRIVATE_OR_CGNAT_IPV4_LITERAL.test(match)) return replacer(match);
+      if (mode === "strict") return replacer(match);
+      return match;
+    })
+    .replace(MAC_ADDRESS_LITERAL, (match) =>
+      SAFE_MAC_LITERAL.test(match) ? match : replacer(match),
+    )
+    .replace(IPV6_LITERAL, (match) => (SAFE_IPV6_LITERAL.test(match) ? match : replacer(match)));
+  if (mode === "strict") {
+    result = result
+      .replace(HOST_PROBE_LABEL, (match, label: string, sep: string, host: string) =>
+        isAlreadyRedactedToken(host, activeSentinelExact)
+          ? match
+          : `${label}${sep}${replacer(host)}`,
+      )
+      .replace(HOST_MACHINE_ID_LABEL, (match, label: string, sep: string, id: string) =>
+        isAlreadyRedactedToken(id, activeSentinelExact) ? match : `${label}${sep}${replacer(id)}`,
+      )
+      .replace(UNAME_HOSTNAME, (match, kernel: string, ws: string, host: string) =>
+        isAlreadyRedactedToken(host, activeSentinelExact)
+          ? match
+          : `${kernel}${ws}${replacer(host)}`,
+      )
+      .replace(JSON_TIMEZONE_FIELD, (match, prefix: string, value: string, suffix: string) =>
+        SAFE_UTC_TZ_VALUE.test(value) || isAlreadyRedactedToken(value, activeSentinelExact)
+          ? match
+          : `${prefix}${replacer(value)}${suffix}`,
+      )
+      .replace(IANA_TIMEZONE, replacer)
+      .replace(UTC_GMT_OFFSET, (match, offsetValue: string) =>
+        ZERO_UTC_OFFSET.test(offsetValue) ? match : replacer(match),
+      );
+  }
+  if (users && users.size > 0) {
+    result = result.replace(USER_CANDIDATE_TOKEN, (token, offset: number, source: string) => {
+      if (!users.has(token) || isAlreadyRedactedToken(token, activeSentinelExact)) {
+        return token;
+      }
+      const before = offset > 0 ? source[offset - 1] : "";
+      const after = source[offset + token.length] ?? "";
+      if (
+        (before === "\u0001" && after === "\u0002") ||
+        (before === "⟦" && (after === "⟧" || after === "#")) ||
+        (before === "[" && after === "]" && token === "redacted-secret")
+      ) {
+        return token;
+      }
+      return replacer(token);
+    });
+  }
+  if (mode === "strict" && !activeSentinelExact) {
+    result = scrubGatewayCredentialsLinear(result, { includeCredentialJsonKeys: true });
+  }
+  return result;
+}
+
+const VERSION_FIELD_KEY = /(?:^|[_-])(?:version|ver|semver|release)$/i;
+const EXACT_IPV4_PATTERN = new RegExp(`^${IPV4_CORE}$`);
+const JSON_STRUCTURAL_TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
+const JSON_NUMBER_LITERAL = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const JSON_NUMERIC_LINE_SUFFIX_STICKY = /[^\S\r\n]*(?:[,}\]\r\n]|$)/y;
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "default",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "of",
+  "instanceof",
+  "new",
+  "yield",
+  "await",
+  "else",
+  "do",
+]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const RESTRICTED_ASI_KEYWORDS = new Set(["return", "throw", "break", "continue", "yield"]);
+const BINARY_CONTINUATION_KEYWORDS = new Set(["in", "instanceof", "as", "satisfies"]);
+const UNIFIED_HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: |$)/;
+const GIT_DIFF_NEXT_HEADER_RE =
+  /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |Binary files |GIT binary patch|@@ -\d)/;
+const GIT_DIFF_PREAMBLE_LINE_RE =
+  /^(?:old mode |new mode |deleted file mode |new file mode |copy from |copy to |rename from |rename to |similarity index |dissimilarity index |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|--- |\+\+\+ |Binary files |GIT binary patch)/;
+const REGEX_OPERATOR_CHARS = "=[,;:!&|?+-*%~^<>";
+const REGEX_VALID_AFTER_FLAGS = /[;,)\]}?:.&|!+*/^~<>=-]/;
+const REGEX_FLAG_CHAR = /[dgimsuvy]/;
+const RUST_LIFETIME_LOOKAHEAD = /^'[A-Za-z_]\w*(?:[\s>,:);]|$)/;
+
+type ParenKind = "control" | "catch" | "fn_decl" | "fn_expr" | "expr";
+type FnHeaderState =
+  | "none"
+  | "decl_wait_name"
+  | "decl_has_name"
+  | "expr"
+  | "class_decl_wait_name"
+  | "class_decl"
+  | "class_expr"
+  | "arrow";
+
+interface BraceEntry {
+  readonly insideIsStatements: boolean;
+  readonly afterCloseAllowsRegex: boolean;
+  readonly parenDepth: number;
+}
+
+interface LexStreamState {
+  inBlockComment: boolean;
+  sawStrayBlockCommentClose: boolean;
+  newlineAfterToken: boolean;
+  regexAllowed: boolean;
+  stmtStart: boolean;
+  pendingAsyncStmtStart: boolean;
+  pendingExportDefault: boolean;
+  fnHeaderState: FnHeaderState;
+  nextBraceOverride: "block" | "expr" | null;
+  nextBraceOverrideDepth: number;
+  inTsReturnType: boolean;
+  prevSigChar: string | null;
+  prevWord: string;
+  prevPrevWord: string;
+  parenStack: ParenKind[];
+  braceStack: BraceEntry[];
+}
+
+function createLexStreamState(): LexStreamState {
+  return {
+    inBlockComment: false,
+    sawStrayBlockCommentClose: false,
+    newlineAfterToken: false,
+    regexAllowed: true,
+    stmtStart: true,
+    pendingAsyncStmtStart: false,
+    pendingExportDefault: false,
+    fnHeaderState: "none",
+    nextBraceOverride: null,
+    nextBraceOverrideDepth: 0,
+    inTsReturnType: false,
+    prevSigChar: null,
+    prevWord: "",
+    prevPrevWord: "",
+    parenStack: [],
+    braceStack: [],
+  };
+}
+
+function resetLexStreamState(state: LexStreamState): void {
+  state.inBlockComment = false;
+  state.sawStrayBlockCommentClose = false;
+  state.newlineAfterToken = false;
+  state.regexAllowed = true;
+  state.stmtStart = true;
+  state.pendingAsyncStmtStart = false;
+  state.pendingExportDefault = false;
+  state.fnHeaderState = "none";
+  state.nextBraceOverride = null;
+  state.nextBraceOverrideDepth = 0;
+  state.inTsReturnType = false;
+  state.prevSigChar = null;
+  state.prevWord = "";
+  state.prevPrevWord = "";
+  state.parenStack.length = 0;
+  state.braceStack.length = 0;
+}
+
+function readLineRange(
+  text: string,
+  start: number,
+): { readonly end: number; readonly nextStart: number } {
+  let end = start;
+  while (end < text.length && text[end] !== "\r" && text[end] !== "\n") {
+    end += 1;
+  }
+  const nextStart =
+    end < text.length
+      ? text[end] === "\r" && text[end + 1] === "\n"
+        ? end + 2
+        : end + 1
+      : text.length;
+  return { end, nextStart };
+}
+
+function scanCQuotedPathEnd(line: string, openQuoteIdx: number): number {
+  let i = openQuoteIdx + 1;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= line.length) return -1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i;
+    i += 1;
+  }
+  return -1;
+}
+
+function matchGitDiffAbHeader(line: string): boolean {
+  if (!line.startsWith("diff --git ")) return false;
+  const p = 11;
+  const n = line.length;
+  if (line.startsWith('"a/', p)) {
+    const closeA = scanCQuotedPathEnd(line, p);
+    if (closeA <= p + 3 || closeA + 2 >= n || line[closeA + 1] !== " ") return false;
+    const rhs = closeA + 2;
+    if (line.startsWith('"b/', rhs)) {
+      return scanCQuotedPathEnd(line, rhs) === n - 1 && n - 1 > rhs + 3;
+    }
+    return line.startsWith("b/", rhs) && n > rhs + 2;
+  }
+  if (line.startsWith("a/", p)) {
+    const unq = line.indexOf(" b/", p + 3);
+    if (unq !== -1 && unq + 3 < n) return true;
+    const q = line.indexOf(' "b/', p + 3);
+    if (q !== -1) {
+      const closeB = scanCQuotedPathEnd(line, q + 1);
+      return closeB === n - 1 && closeB > q + 4;
+    }
+  }
+  return false;
+}
+
+function isGitDiffHeaderLine(
+  text: string,
+  pos: number,
+  lineEnd: number,
+  nextLineStart: number,
+): boolean {
+  if (!text.startsWith("diff --git ", pos)) return false;
+  if (matchGitDiffAbHeader(text.slice(pos, lineEnd))) return true;
+  if (nextLineStart < text.length) {
+    const nextLine = readLineRange(text, nextLineStart);
+    return GIT_DIFF_NEXT_HEADER_RE.test(text.slice(nextLineStart, nextLine.end));
+  }
+  return false;
+}
+
+function startsAsUnifiedDiff(text: string): boolean {
+  if (text.length === 0) return false;
+  let pos = 0;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    const line = text.slice(pos, lineEnd);
+    if (
+      isGitDiffHeaderLine(text, pos, lineEnd, nextLineStart) ||
+      UNIFIED_HUNK_HEADER_RE.test(line)
+    ) {
+      return true;
+    }
+    if (!GIT_DIFF_PREAMBLE_LINE_RE.test(line)) {
+      return false;
+    }
+    pos = nextLineStart;
+  }
+  return false;
+}
+
+function isUnifiedDiffHeaderLine(
+  text: string,
+  pos: number,
+  lineEnd: number,
+  nextLineStart: number,
+): boolean {
+  if (text.startsWith("@@ ", pos)) {
+    return UNIFIED_HUNK_HEADER_RE.test(text.slice(pos, lineEnd));
+  }
+  return isGitDiffHeaderLine(text, pos, lineEnd, nextLineStart);
+}
+
+function isCandidateHeaderlessDiff(text: string): boolean {
+  let pos = 0;
+  let hasSignLine = false;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    if (lineEnd > pos) {
+      const ch = text[pos]!;
+      if (ch === "+" || ch === "-") {
+        hasSignLine = true;
+      } else if (ch !== " " && ch !== "\\") {
+        return false;
+      }
+    }
+    pos = nextLineStart;
+  }
+  return hasSignLine;
+}
+
+function appendMergedLineSpans(
+  target: Array<readonly [number, number]>,
+  a: ReadonlyArray<readonly [number, number]>,
+  b: ReadonlyArray<readonly [number, number]>,
+): void {
+  let ia = 0;
+  let ib = 0;
+  let curStart = -1;
+  let curEnd = -1;
+  const pushInterval = (start: number, end: number) => {
+    if (curStart === -1) {
+      curStart = start;
+      curEnd = end;
+    } else if (start <= curEnd) {
+      if (end > curEnd) curEnd = end;
+    } else {
+      target.push([curStart, curEnd]);
+      curStart = start;
+      curEnd = end;
+    }
+  };
+  while (ia < a.length && ib < b.length) {
+    const sa = a[ia]!;
+    const sb = b[ib]!;
+    if (sa[0] <= sb[0]) {
+      pushInterval(sa[0], sa[1]);
+      ia += 1;
+    } else {
+      pushInterval(sb[0], sb[1]);
+      ib += 1;
+    }
+  }
+  while (ia < a.length) {
+    const sa = a[ia]!;
+    pushInterval(sa[0], sa[1]);
+    ia += 1;
+  }
+  while (ib < b.length) {
+    const sb = b[ib]!;
+    pushInterval(sb[0], sb[1]);
+    ib += 1;
+  }
+  if (curStart !== -1) {
+    target.push([curStart, curEnd]);
+  }
+}
+
+function scanLexLineSegment(
+  text: string,
+  segStart: number,
+  lineEnd: number,
+  state: LexStreamState,
+  outSpans: Array<readonly [number, number]> | null,
+): void {
+  let i = segStart;
+  let noBacktickCloseUntil = -1;
+  let noRegexRetryUntil = -1;
+
+  const finishLine = () => {
+    if (state.prevSigChar !== null) {
+      state.newlineAfterToken = true;
+    }
+  };
+
+  if (state.inBlockComment) {
+    let k = i;
+    let closeIdx = -1;
+    while (k < lineEnd) {
+      if (text[k] === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
+        closeIdx = k;
+        break;
+      }
+      k += 1;
+    }
+    if (closeIdx !== -1) {
+      if (outSpans) outSpans.push([i, closeIdx + 2]);
+      state.inBlockComment = false;
+      i = closeIdx + 2;
+    } else {
+      if (outSpans && lineEnd > i) outSpans.push([i, lineEnd]);
+      finishLine();
+      return;
+    }
+  }
+
+  const clearPendingNonTsBrace = () => {
+    if (!state.inTsReturnType) {
+      state.nextBraceOverride = null;
+    }
+  };
+
+  while (i < lineEnd) {
+    const ch = text[i]!;
+    if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "/" &&
+      i + 1 < lineEnd &&
+      text[i + 1] === "/" &&
+      !(i > segStart && text[i - 1] === ":")
+    ) {
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
+      if (outSpans) outSpans.push([i, lineEnd]);
+      finishLine();
+      return;
+    }
+    if (ch === "/" && i + 1 < lineEnd && text[i + 1] === "*") {
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
+      let k = i + 2;
+      let closeIdx = -1;
+      while (k < lineEnd) {
+        if (text[k] === "*" && k + 1 < lineEnd && text[k + 1] === "/") {
+          closeIdx = k;
+          break;
+        }
+        k += 1;
+      }
+      if (closeIdx !== -1) {
+        if (outSpans) outSpans.push([i, closeIdx + 2]);
+        i = closeIdx + 2;
+      } else {
+        if (outSpans) outSpans.push([i, lineEnd]);
+        state.inBlockComment = true;
+        finishLine();
+        return;
+      }
+      continue;
+    }
+    if (state.newlineAfterToken) {
+      state.newlineAfterToken = false;
+      const topBrace = state.braceStack.at(-1);
+      const inStmtContext =
+        topBrace === undefined
+          ? state.parenStack.length === 0
+          : topBrace.insideIsStatements && state.parenStack.length === topBrace.parenDepth;
+      if (inStmtContext) {
+        const isRestrictedAsi = RESTRICTED_ASI_KEYWORDS.has(state.prevWord);
+        const inPendingHeader =
+          state.fnHeaderState !== "none" ||
+          state.prevWord === "export" ||
+          state.pendingExportDefault ||
+          (state.nextBraceOverride !== null && !state.inTsReturnType) ||
+          (state.nextBraceOverride !== null && state.inTsReturnType && ch === "{");
+        let triggersExprEndAsi = false;
+        if (!inPendingHeader && !state.regexAllowed && !state.stmtStart) {
+          if (
+            ch === "{" ||
+            ch === '"' ||
+            ch === "'" ||
+            ch === "!" ||
+            ch === "~" ||
+            /[0-9]/.test(ch) ||
+            (ch === "+" && i + 1 < lineEnd && text[i + 1] === "+") ||
+            (ch === "-" && i + 1 < lineEnd && text[i + 1] === "-")
+          ) {
+            triggersExprEndAsi = true;
+          } else if (/[A-Za-z_$]/.test(ch)) {
+            let peekEnd = i + 1;
+            while (peekEnd < lineEnd && /[A-Za-z0-9_$]/.test(text[peekEnd]!)) {
+              peekEnd += 1;
+            }
+            const nextWord = text.slice(i, peekEnd);
+            if (!BINARY_CONTINUATION_KEYWORDS.has(nextWord)) {
+              triggersExprEndAsi = true;
+            }
+          }
+        }
+        if (isRestrictedAsi || triggersExprEndAsi) {
+          state.stmtStart = true;
+          state.regexAllowed = true;
+          state.nextBraceOverride = null;
+          state.inTsReturnType = false;
+          state.fnHeaderState = "none";
+          state.pendingAsyncStmtStart = false;
+          state.pendingExportDefault = false;
+          state.prevPrevWord = "";
+          state.prevWord = "";
+        }
+      }
+    }
+    if (ch === "`") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      if (i >= noBacktickCloseUntil) {
+        let j = i + 1;
+        let closed = false;
+        while (j < lineEnd) {
+          const inner = text[j]!;
+          if (inner === "\\") {
+            if (j + 1 >= lineEnd) {
+              j += 1;
+              break;
+            }
+            j += 2;
+            continue;
+          }
+          if (inner === "`") {
+            if (outSpans) outSpans.push([i, j + 1]);
+            i = j + 1;
+            state.regexAllowed = false;
+            state.stmtStart = false;
+            state.prevSigChar = '"';
+            state.prevWord = "";
+            state.prevPrevWord = "";
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) continue;
+        noBacktickCloseUntil = j;
+      }
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = "`";
+      state.prevWord = "";
+      state.prevPrevWord = "";
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "/" &&
+      i + 1 < lineEnd &&
+      text[i + 1] !== "/" &&
+      text[i + 1] !== "*" &&
+      state.regexAllowed &&
+      i >= noRegexRetryUntil
+    ) {
+      let k = i + 1;
+      let inCharClass = false;
+      let closingSlash = -1;
+      while (k < lineEnd) {
+        const inner = text[k]!;
+        if (inner === "\\") {
+          if (k + 1 >= lineEnd) {
+            k += 1;
+            break;
+          }
+          k += 2;
+          continue;
+        }
+        if (inCharClass) {
+          if (inner === "]") inCharClass = false;
+          k += 1;
+          continue;
+        }
+        if (inner === "[") {
+          inCharClass = true;
+          k += 1;
+          continue;
+        }
+        if (inner === "/") {
+          closingSlash = k;
+          break;
+        }
+        k += 1;
+      }
+      if (closingSlash !== -1) {
+        let f = closingSlash + 1;
+        let seenFlags = "";
+        let validFlags = true;
+        while (f < lineEnd && REGEX_FLAG_CHAR.test(text[f]!)) {
+          const flag = text[f]!;
+          if (seenFlags.includes(flag)) {
+            validFlags = false;
+            break;
+          }
+          seenFlags += flag;
+          f += 1;
+        }
+        const afterCh = f < lineEnd ? text[f] : undefined;
+        const validAfter =
+          validFlags &&
+          (afterCh === undefined || /\s/.test(afterCh) || REGEX_VALID_AFTER_FLAGS.test(afterCh));
+        if (validAfter) {
+          if (outSpans) outSpans.push([i, f]);
+          i = f;
+          clearPendingNonTsBrace();
+          state.fnHeaderState = "none";
+          state.pendingAsyncStmtStart = false;
+          state.pendingExportDefault = false;
+          state.regexAllowed = false;
+          state.stmtStart = false;
+          state.prevSigChar = "/";
+          state.prevWord = "";
+          state.prevPrevWord = "";
+          continue;
+        }
+        noRegexRetryUntil = Math.max(noRegexRetryUntil, f);
+      } else {
+        noRegexRetryUntil = Math.max(noRegexRetryUntil, k);
+      }
+      if (i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.prevSigChar = "/";
+      state.prevWord = "";
+      state.prevPrevWord = "";
+      i += 1;
+      continue;
+    }
+    if (
+      ch === "'" &&
+      i > segStart &&
+      (/[A-Za-z0-9]/.test(text[i - 1]!) ||
+        ((text[i - 1] === "<" || text[i - 1] === "&") &&
+          RUST_LIFETIME_LOOKAHEAD.test(text.slice(i, Math.min(lineEnd, i + 32)))))
+    ) {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = "'";
+      state.prevWord = "";
+      state.prevPrevWord = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      let j = i + 1;
+      let closed = false;
+      while (j < lineEnd) {
+        const inner = text[j]!;
+        if (inner === "\\") {
+          if (j + 1 >= lineEnd) {
+            j += 1;
+            break;
+          }
+          j += 2;
+          continue;
+        }
+        if (inner === ch) {
+          if (outSpans) outSpans.push([i, j + 1]);
+          i = j + 1;
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        if (outSpans) outSpans.push([i, j]);
+        i = j;
+      }
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevSigChar = '"';
+      state.prevWord = "";
+      state.prevPrevWord = "";
+      continue;
+    }
+    if (ch === "=" && i + 1 < lineEnd && text[i + 1] === ">") {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "arrow";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.stmtStart = false;
+      state.regexAllowed = true;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ">";
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      clearPendingNonTsBrace();
+      if (state.fnHeaderState === "decl_has_name") {
+        state.parenStack.push("fn_decl");
+        state.fnHeaderState = "none";
+      } else if (state.fnHeaderState === "decl_wait_name" || state.fnHeaderState === "expr") {
+        state.parenStack.push("fn_expr");
+        state.fnHeaderState = "none";
+      } else if (
+        CONTROL_PAREN_KEYWORDS.has(state.prevWord) ||
+        (state.prevWord === "await" && state.prevPrevWord === "for")
+      ) {
+        state.parenStack.push("control");
+        state.fnHeaderState = "none";
+      } else if (state.prevWord === "catch" || state.prevWord === "switch") {
+        state.parenStack.push("catch");
+        state.fnHeaderState = "none";
+      } else {
+        state.parenStack.push("expr");
+        if (state.fnHeaderState === "arrow") {
+          state.fnHeaderState = "none";
+        }
+      }
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "(";
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      const tag = state.parenStack.pop() ?? "expr";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.inTsReturnType = false;
+      if (tag === "control") {
+        state.regexAllowed = true;
+        state.stmtStart = true;
+        state.nextBraceOverride = "block";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else if (tag === "catch" || tag === "fn_decl") {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = "block";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else if (tag === "fn_expr") {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = "expr";
+        state.nextBraceOverrideDepth = state.braceStack.length;
+      } else {
+        state.regexAllowed = false;
+        state.stmtStart = false;
+        state.nextBraceOverride = null;
+      }
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ")";
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      let insideIsStatements: boolean;
+      let afterCloseAllowsRegex: boolean;
+      if (state.fnHeaderState === "arrow") {
+        insideIsStatements = true;
+        afterCloseAllowsRegex = false;
+        state.fnHeaderState = "none";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else if (
+        state.fnHeaderState === "class_expr" ||
+        state.fnHeaderState === "class_decl_wait_name"
+      ) {
+        insideIsStatements = false;
+        afterCloseAllowsRegex = false;
+        state.fnHeaderState = "none";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else if (state.fnHeaderState === "class_decl") {
+        insideIsStatements = false;
+        afterCloseAllowsRegex = true;
+        state.fnHeaderState = "none";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else if (
+        state.prevSigChar === ":" &&
+        state.nextBraceOverride !== null &&
+        state.braceStack.length === state.nextBraceOverrideDepth
+      ) {
+        insideIsStatements = false;
+        afterCloseAllowsRegex = false;
+      } else if (
+        state.nextBraceOverride !== null &&
+        state.braceStack.length === state.nextBraceOverrideDepth
+      ) {
+        insideIsStatements = true;
+        afterCloseAllowsRegex = state.nextBraceOverride === "block";
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      } else {
+        const isBlock =
+          state.stmtStart ||
+          state.prevWord === "else" ||
+          state.prevWord === "do" ||
+          state.prevWord === "try" ||
+          state.prevWord === "finally";
+        insideIsStatements = isBlock;
+        afterCloseAllowsRegex = isBlock;
+      }
+      state.braceStack.push({
+        insideIsStatements,
+        afterCloseAllowsRegex,
+        parenDepth: state.parenStack.length,
+      });
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = true;
+      state.stmtStart = insideIsStatements;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "{";
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      const popped = state.braceStack.pop();
+      const afterRegex = popped ? popped.afterCloseAllowsRegex : true;
+      if (
+        state.nextBraceOverride !== null &&
+        state.braceStack.length < state.nextBraceOverrideDepth
+      ) {
+        state.nextBraceOverride = null;
+        state.inTsReturnType = false;
+      }
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.fnHeaderState = "none";
+      state.regexAllowed = afterRegex;
+      state.stmtStart = afterRegex;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "}";
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let wEnd = i + 1;
+      while (wEnd < lineEnd && /[A-Za-z0-9_$]/.test(text[wEnd]!)) {
+        wEnd += 1;
+      }
+      const word = text.slice(i, wEnd);
+      if (state.prevSigChar === ".") {
+        clearPendingNonTsBrace();
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.prevPrevWord = "";
+        state.prevWord = "";
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (state.fnHeaderState === "decl_wait_name") {
+        if (state.prevWord === "function" || state.prevSigChar === "*") {
+          state.fnHeaderState = "decl_has_name";
+        }
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (state.fnHeaderState === "decl_has_name") {
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (state.fnHeaderState === "class_decl_wait_name") {
+        state.fnHeaderState = "class_decl";
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (
+        state.fnHeaderState === "expr" ||
+        state.fnHeaderState === "class_decl" ||
+        state.fnHeaderState === "class_expr"
+      ) {
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+        state.regexAllowed = false;
+        state.stmtStart = false;
+      } else if (word === "default" && state.prevWord === "export") {
+        clearPendingNonTsBrace();
+        state.pendingExportDefault = true;
+        state.pendingAsyncStmtStart = false;
+        state.fnHeaderState = "none";
+        state.stmtStart = false;
+        state.regexAllowed = true;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else if (word === "async") {
+        clearPendingNonTsBrace();
+        state.pendingAsyncStmtStart =
+          state.stmtStart || state.prevWord === "export" || state.pendingExportDefault;
+        state.fnHeaderState = "none";
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else if (word === "function") {
+        clearPendingNonTsBrace();
+        if (state.pendingExportDefault) {
+          state.fnHeaderState = "decl_has_name";
+        } else {
+          const isDecl =
+            state.stmtStart || state.pendingAsyncStmtStart || state.prevWord === "export";
+          state.fnHeaderState = isDecl ? "decl_wait_name" : "expr";
+        }
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else if (word === "class") {
+        clearPendingNonTsBrace();
+        if (state.pendingExportDefault) {
+          state.fnHeaderState = "class_decl";
+        } else {
+          const isDecl = state.stmtStart || state.prevWord === "export";
+          state.fnHeaderState = isDecl ? "class_decl_wait_name" : "class_expr";
+        }
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.stmtStart = false;
+        state.regexAllowed = false;
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      } else {
+        clearPendingNonTsBrace();
+        state.fnHeaderState = "none";
+        state.pendingAsyncStmtStart = false;
+        state.pendingExportDefault = false;
+        state.stmtStart = word === "else" || word === "do";
+        state.regexAllowed = REGEX_PRECEDING_KEYWORDS.has(word);
+        state.prevPrevWord = state.prevWord;
+        state.prevWord = word;
+      }
+      state.prevSigChar = text[wEnd - 1]!;
+      i = wEnd;
+      continue;
+    }
+    if (
+      (ch === "+" && i + 1 < lineEnd && text[i + 1] === "+") ||
+      (ch === "-" && i + 1 < lineEnd && text[i + 1] === "-")
+    ) {
+      clearPendingNonTsBrace();
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
+      i += 2;
+      continue;
+    }
+    if (
+      ch === "*" &&
+      (state.fnHeaderState === "decl_wait_name" ||
+        state.fnHeaderState === "decl_has_name" ||
+        state.fnHeaderState === "expr")
+    ) {
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = "*";
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      state.stmtStart = true;
+      state.regexAllowed = true;
+      state.nextBraceOverride = null;
+      state.inTsReturnType = false;
+      state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ";";
+      i += 1;
+      continue;
+    }
+    if (ch === ":" && state.nextBraceOverride !== null && state.prevSigChar === ")") {
+      state.inTsReturnType = true;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ":";
+      i += 1;
+      continue;
+    }
+    if (/[0-9]/.test(ch) || ch === "]" || ch === ".") {
+      clearPendingNonTsBrace();
+      if (state.fnHeaderState === "arrow") state.fnHeaderState = "none";
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = false;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" || REGEX_OPERATOR_CHARS.includes(ch)) {
+      if (ch === "/" && i > segStart && text[i - 1] === "*") {
+        state.sawStrayBlockCommentClose = true;
+      }
+      clearPendingNonTsBrace();
+      if (state.fnHeaderState === "arrow") {
+        state.fnHeaderState = "none";
+      }
+      state.pendingAsyncStmtStart = false;
+      state.pendingExportDefault = false;
+      state.regexAllowed = true;
+      state.stmtStart = false;
+      state.prevPrevWord = "";
+      state.prevWord = "";
+      state.prevSigChar = ch;
+      i += 1;
+      continue;
+    }
+    clearPendingNonTsBrace();
+    state.fnHeaderState = "none";
+    state.pendingAsyncStmtStart = false;
+    state.pendingExportDefault = false;
+    state.stmtStart = false;
+    state.prevPrevWord = "";
+    state.prevWord = "";
+    state.prevSigChar = ch;
+    i += 1;
+  }
+  finishLine();
+}
+
+function scanPlainSourceSpans(text: string): {
+  readonly spans: Array<readonly [number, number]>;
+  readonly isDiff: false;
+} {
+  const spans: Array<readonly [number, number]> = [];
+  const state = createLexStreamState();
+  let pos = 0;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    scanLexLineSegment(text, pos, lineEnd, state, spans);
+    pos = nextLineStart;
+  }
+  return { spans, isDiff: false };
+}
+
+function collectQuotedStringSpansLinear(text: string): {
+  readonly spans: Array<readonly [number, number]>;
+  readonly isDiff: boolean;
+} {
+  const startedAsUnifiedDiff = startsAsUnifiedDiff(text);
+  if (!startedAsUnifiedDiff && !isCandidateHeaderlessDiff(text)) {
+    return scanPlainSourceSpans(text);
+  }
+  const spans: Array<readonly [number, number]> = [];
+  const plusState = createLexStreamState();
+  const minusState = createLexStreamState();
+  let pos = 0;
+  while (pos < text.length) {
+    const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
+    if (startedAsUnifiedDiff && isUnifiedDiffHeaderLine(text, pos, lineEnd, nextLineStart)) {
+      resetLexStreamState(plusState);
+      resetLexStreamState(minusState);
+      pos = nextLineStart;
+      continue;
+    }
+    if (
+      !startedAsUnifiedDiff &&
+      pos < lineEnd &&
+      plusState.inBlockComment &&
+      !minusState.inBlockComment &&
+      text[pos] === "-"
+    ) {
+      return scanPlainSourceSpans(text);
+    }
+    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+    plusState.sawStrayBlockCommentClose = false;
+    minusState.sawStrayBlockCommentClose = false;
+    if (pos < lineEnd && text[pos] === "+") {
+      scanLexLineSegment(text, pos + 1, lineEnd, plusState, spans);
+    } else if (pos < lineEnd && text[pos] === "-") {
+      scanLexLineSegment(text, pos + 1, lineEnd, minusState, spans);
+    } else {
+      const plusSpans: Array<readonly [number, number]> = [];
+      const minusSpans: Array<readonly [number, number]> = [];
+      scanLexLineSegment(text, pos, lineEnd, plusState, plusSpans);
+      scanLexLineSegment(text, pos, lineEnd, minusState, minusSpans);
+      appendMergedLineSpans(spans, plusSpans, minusSpans);
+    }
+    if (
+      !startedAsUnifiedDiff &&
+      wasDivergentBlockComment &&
+      (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose)
+    ) {
+      return scanPlainSourceSpans(text);
+    }
+    pos = nextLineStart;
+  }
+  return { spans, isDiff: true };
+}
+
+interface DecodedJsonStringWithOffsets {
+  readonly decoded: string;
+  readonly offsets: ReadonlyArray<number>;
+}
+
+function decodeJsonStringWithOffsets(rawToken: string): DecodedJsonStringWithOffsets | undefined {
+  if (rawToken.length < 2 || rawToken[0] !== '"' || rawToken[rawToken.length - 1] !== '"') {
+    return undefined;
+  }
+  let decoded = "";
+  const offsets: Array<number> = [];
+  let i = 1;
+  const end = rawToken.length - 1;
+  while (i < end) {
+    const ch = rawToken[i]!;
+    if (ch !== "\\") {
+      offsets.push(i);
+      decoded += ch;
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= end) return undefined;
+    const esc = rawToken[i + 1]!;
+    if (esc === "u") {
+      if (i + 6 > end) return undefined;
+      const hex = rawToken.slice(i + 2, i + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined;
+      offsets.push(i);
+      decoded += String.fromCharCode(Number.parseInt(hex, 16));
+      i += 6;
+      continue;
+    }
+    let chDecoded: string;
+    switch (esc) {
+      case '"':
+        chDecoded = '"';
+        break;
+      case "\\":
+        chDecoded = "\\";
+        break;
+      case "/":
+        chDecoded = "/";
+        break;
+      case "b":
+        chDecoded = "\b";
+        break;
+      case "f":
+        chDecoded = "\f";
+        break;
+      case "n":
+        chDecoded = "\n";
+        break;
+      case "r":
+        chDecoded = "\r";
+        break;
+      case "t":
+        chDecoded = "\t";
+        break;
+      default:
+        return undefined;
+    }
+    offsets.push(i);
+    decoded += chDecoded;
+    i += 2;
+  }
+  offsets.push(end);
+  return { decoded, offsets };
+}
+
+// Projects decoded-string redactions back onto exact rawToken slices so any escape sequence round-trips byte-for-byte.
+function redactJsonRawTokenReversibly(
+  rawToken: string,
+  decoded: string,
+  offsets: ReadonlyArray<number>,
+  runWithSentinel: (
+    sentinelReplacer: (raw: string) => string,
+    activeSentinelExact: RegExp,
+  ) => string,
+  maskReversible: (raw: string) => string,
+): string {
+  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const sentinelRegex = new RegExp(`\\u0001WS_${nonceHex}_([0-9a-f]{8})\\u0002`, "g");
+  const activeSentinelExact = new RegExp(`^\\u0001WS_${nonceHex}_[0-9a-f]{8}\\u0002$`);
+  const originals: Array<string> = [];
+  const expandSentinels = (value: string): string =>
+    value.replace(sentinelRegex, (full, hex: string) => {
+      const entry = originals[Number.parseInt(hex, 16)];
+      return entry === undefined ? full : expandSentinels(entry);
+    });
+  const sentinelReplacer = (raw: string) => {
+    const id = originals.length;
+    if (id > 0xffffffff) {
+      throw new Error("JSON redaction sentinel index overflow");
+    }
+    originals.push(expandSentinels(raw));
+    return `\u0001WS_${nonceHex}_${id.toString(16).padStart(8, "0")}\u0002`;
+  };
+  const redactedDecoded = runWithSentinel(sentinelReplacer, activeSentinelExact);
+  if (originals.length === 0 || redactedDecoded === decoded) return rawToken;
+
+  let out = rawToken.slice(0, offsets[0]!);
+  let dPos = 0;
+  let lastIndex = 0;
+  for (const match of redactedDecoded.matchAll(sentinelRegex)) {
+    const id = Number.parseInt(match[1]!, 16);
+    const orig = originals[id];
+    if (orig === undefined) continue;
+    const mIdx = match.index;
+    const literalLen = mIdx - lastIndex;
+    const literalEndDPos = dPos + literalLen;
+    out += rawToken.slice(offsets[dPos]!, offsets[literalEndDPos]!);
+    dPos = literalEndDPos;
+    const spanEndDPos = dPos + orig.length;
+    const rawSlice = rawToken.slice(offsets[dPos]!, offsets[spanEndDPos]!);
+    out += maskReversible(rawSlice);
+    dPos = spanEndDPos;
+    lastIndex = mIdx + match[0].length;
+  }
+  out += rawToken.slice(offsets[dPos]!);
+  return out;
+}
+
+function redactPlainTextReversibly(
+  text: string,
+  runWithSentinel: (
+    sentinelReplacer: (raw: string) => string,
+    activeSentinelExact: RegExp,
+  ) => string,
+  maskReversible: (raw: string) => string,
+): string {
+  const nonceHex = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("hex");
+  const sentinelRegex = new RegExp(`\\u0001WS_${nonceHex}_([0-9a-f]{8})\\u0002`, "g");
+  const activeSentinelExact = new RegExp(`^\\u0001WS_${nonceHex}_[0-9a-f]{8}\\u0002$`);
+  const originals: Array<string> = [];
+  const expandSentinels = (value: string): string =>
+    value.replace(sentinelRegex, (full, hex: string) => {
+      const entry = originals[Number.parseInt(hex, 16)];
+      return entry === undefined ? full : expandSentinels(entry);
+    });
+  const sentinelReplacer = (raw: string) => {
+    const id = originals.length;
+    if (id > 0xffffffff) {
+      throw new Error("Plain text redaction sentinel index overflow");
+    }
+    originals.push(expandSentinels(raw));
+    return `\u0001WS_${nonceHex}_${id.toString(16).padStart(8, "0")}\u0002`;
+  };
+  const redacted = runWithSentinel(sentinelReplacer, activeSentinelExact);
+  if (originals.length === 0 || redacted === text) return text;
+  return redacted.replace(sentinelRegex, (full, hex: string) => {
+    const entry = originals[Number.parseInt(hex, 16)];
+    return entry === undefined ? full : maskReversible(entry);
+  });
+}
+
+function createMonotonicPrevNonWsTracker(source: string, isDiff = true) {
+  let scanIdx = 0;
+  let curLineStart = 0;
+  let curLinePrefix: "+" | "-" | null =
+    isDiff && source.length > 0 && (source[0] === "+" || source[0] === "-") ? source[0] : null;
+  let curLineLastNonWs: string | null = null;
+  let lastAnyNonWs: string | null = null;
+  let lastPlusNonWs: string | null = null;
+  let lastMinusNonWs: string | null = null;
+
+  return (targetOffset: number): string | null => {
+    while (scanIdx < targetOffset) {
+      const ch = source[scanIdx]!;
+      const isLineBreak = ch === "\n" || (ch === "\r" && source[scanIdx + 1] !== "\n");
+      if (isLineBreak) {
+        if (isDiff && source.startsWith("@@ ", curLineStart)) {
+          lastAnyNonWs = null;
+          lastPlusNonWs = null;
+          lastMinusNonWs = null;
+        } else if (curLineLastNonWs !== null) {
+          lastAnyNonWs = curLineLastNonWs;
+          if (curLinePrefix === "+") {
+            lastPlusNonWs = curLineLastNonWs;
+          } else if (curLinePrefix === "-") {
+            lastMinusNonWs = curLineLastNonWs;
+          } else {
+            lastPlusNonWs = curLineLastNonWs;
+            lastMinusNonWs = curLineLastNonWs;
+          }
+        }
+        curLineStart = scanIdx + 1;
+        curLinePrefix =
+          isDiff &&
+          curLineStart < source.length &&
+          (source[curLineStart] === "+" || source[curLineStart] === "-")
+            ? (source[curLineStart] as "+" | "-")
+            : null;
+        curLineLastNonWs = null;
+      } else if (
+        !(isDiff && scanIdx === curLineStart && (ch === "+" || ch === "-")) &&
+        !/\s/.test(ch)
+      ) {
+        curLineLastNonWs = ch;
+      }
+      scanIdx += 1;
+    }
+    if (curLineLastNonWs !== null) {
+      return curLineLastNonWs;
+    }
+    if (curLinePrefix === "+") {
+      return lastPlusNonWs;
+    }
+    if (curLinePrefix === "-") {
+      return lastMinusNonWs;
+    }
+    return lastAnyNonWs;
+  };
+}
+
+function isFollowedByColon(source: string, startIndex: number): boolean {
+  let i = startIndex;
+  while (i < source.length) {
+    const ch = source[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    return ch === ":";
+  }
+  return false;
+}
+
+type JsonContainerFrame =
+  | {
+      readonly kind: "object";
+      key: string | null;
+      readonly rawOriginalKeys: ReadonlySet<string>;
+      readonly emittedKeys: Set<string>;
+      readonly nextSuffixByBase: Map<string, number>;
+      readonly underStrictCredentialAncestor: boolean;
+      readonly underStrictEnvAncestor: boolean;
+    }
+  | {
+      readonly kind: "array";
+      readonly inheritedKey: string | null;
+      readonly underStrictCredentialAncestor: boolean;
+      readonly underStrictEnvAncestor: boolean;
+    };
+
+interface JsonTokenRedactionOptions {
+  readonly allowMetadataIrreversible?: boolean | undefined;
+  readonly hasBindingMatch?: ((decoded: string) => boolean) | undefined;
+  readonly redactStrictNumber?: ((rawNumber: string) => string) | undefined;
+  readonly transformRawReversible?: (
+    rawToken: string,
+    decoded: string,
+    offsets: ReadonlyArray<number>,
+    fieldMode: RemoteRedactionMode,
+    sharedUsers: ReadonlySet<string>,
+  ) => string;
+}
+
+// Redacts JSON string value tokens in place so indentation, newlines, and >53-bit integers stay byte-for-byte intact.
+function redactJsonStringTokensInPlace(
+  text: string,
+  mode: RemoteRedactionMode,
+  replacer: (raw: string) => string,
+  transformLeaf?: (
+    decoded: string,
+    fieldMode: RemoteRedactionMode,
+    sharedUsers: ReadonlySet<string>,
+  ) => string,
+  options?: JsonTokenRedactionOptions,
+): string | undefined {
+  const trimmed = text.trim();
+  if (
+    !(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+    !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object") return undefined;
+  } catch {
+    return undefined;
+  }
+  const sharedUsers = new Set<string>();
+  const rawObjectKeysByOffset = new Map<number, Set<string>>();
+  const preScanStack: Array<
+    | { readonly kind: "object"; key: string | null; readonly keys: Set<string> }
+    | { readonly kind: "array" }
+  > = [];
+  for (const match of text.matchAll(JSON_STRUCTURAL_TOKEN)) {
+    const rawToken = match[0];
+    const offset = match.index;
+    if (rawToken === "{") {
+      const keys = new Set<string>();
+      rawObjectKeysByOffset.set(offset, keys);
+      preScanStack.push({ kind: "object", key: null, keys });
+      continue;
+    }
+    if (rawToken === "[") {
+      preScanStack.push({ kind: "array" });
+      continue;
+    }
+    if (rawToken === "}" || rawToken === "]") {
+      preScanStack.pop();
+      continue;
+    }
+    if (rawToken === ",") {
+      const top = preScanStack.at(-1);
+      if (top?.kind === "object") top.key = null;
+      continue;
+    }
+    if (rawToken === ":" || rawToken[0] !== '"') {
+      continue;
+    }
+    const top = preScanStack.at(-1);
+    const isObjectKey =
+      top?.kind === "object" &&
+      top.key === null &&
+      isFollowedByColon(text, offset + rawToken.length);
+    try {
+      const decoded = JSON.parse(rawToken) as string;
+      if (isObjectKey) {
+        top.key = decoded;
+        top.keys.add(decoded);
+      }
+      for (const user of extractHostUsernames(decoded)) sharedUsers.add(user);
+    } catch {
+      // Skip malformed tokens; the main replacement pass will also skip them.
+    }
+  }
+  const allowMetadataIrreversible = options?.allowMetadataIrreversible ?? true;
+  const hasBindingMatch = options?.hasBindingMatch;
+  const redactStrictNumber = options?.redactStrictNumber;
+  const transformRawReversible = options?.transformRawReversible;
+  const stack: Array<JsonContainerFrame> = [];
+  return text.replace(JSON_STRUCTURAL_TOKEN, (rawToken, offset: number, source: string) => {
+    if (rawToken === "{") {
+      const top = stack.at(-1);
+      const parentKey =
+        top?.kind === "object"
+          ? (top.key ?? "")
+          : top?.kind === "array"
+            ? (top.inheritedKey ?? "")
+            : "";
+      const strictActive = allowMetadataIrreversible && mode === "strict";
+      stack.push({
+        kind: "object",
+        key: null,
+        rawOriginalKeys: rawObjectKeysByOffset.get(offset) ?? new Set<string>(),
+        emittedKeys: new Set<string>(),
+        nextSuffixByBase: new Map<string, number>(),
+        underStrictCredentialAncestor:
+          strictActive &&
+          ((top?.underStrictCredentialAncestor ?? false) || isStrictCredentialJsonKey(parentKey)),
+        underStrictEnvAncestor:
+          strictActive && ((top?.underStrictEnvAncestor ?? false) || /^env$/i.test(parentKey)),
+      });
+      return rawToken;
+    }
+    if (rawToken === "[") {
+      const top = stack.at(-1);
+      const inheritedKey =
+        top?.kind === "object" ? top.key : top?.kind === "array" ? top.inheritedKey : null;
+      const parentKey = inheritedKey ?? "";
+      const strictActive = allowMetadataIrreversible && mode === "strict";
+      stack.push({
+        kind: "array",
+        inheritedKey,
+        underStrictCredentialAncestor:
+          strictActive &&
+          ((top?.underStrictCredentialAncestor ?? false) || isStrictCredentialJsonKey(parentKey)),
+        underStrictEnvAncestor:
+          strictActive && ((top?.underStrictEnvAncestor ?? false) || /^env$/i.test(parentKey)),
+      });
+      return rawToken;
+    }
+    if (rawToken === "}" || rawToken === "]") {
+      stack.pop();
+      return rawToken;
+    }
+    if (rawToken === ",") {
+      const top = stack.at(-1);
+      if (top?.kind === "object") top.key = null;
+      return rawToken;
+    }
+    if (rawToken === ":") {
+      return rawToken;
+    }
+    if (rawToken[0] !== '"') {
+      const top = stack.at(-1);
+      const numKey =
+        top?.kind === "object"
+          ? (top.key ?? "")
+          : top?.kind === "array"
+            ? (top.inheritedKey ?? "")
+            : "";
+      if (
+        allowMetadataIrreversible &&
+        mode === "strict" &&
+        (isStrictCredentialJsonKey(numKey) ||
+          /^env$/i.test(numKey) ||
+          top?.underStrictCredentialAncestor ||
+          top?.underStrictEnvAncestor)
+      ) {
+        return JSON.stringify(IRREVERSIBLE_REDACTED);
+      }
+      return mode === "strict" && redactStrictNumber ? redactStrictNumber(rawToken) : rawToken;
+    }
+
+    const top = stack.at(-1);
+    const isObjectKey =
+      top?.kind === "object" &&
+      top.key === null &&
+      isFollowedByColon(source, offset + rawToken.length);
+    const decodedWithOffsets = decodeJsonStringWithOffsets(rawToken);
+    if (!decodedWithOffsets) return rawToken;
+    const { decoded, offsets } = decodedWithOffsets;
+    if (isObjectKey) {
+      top.key = decoded;
+      if (transformRawReversible) {
+        return transformRawReversible(rawToken, decoded, offsets, mode, sharedUsers);
+      }
+      const redactedKey = transformLeaf
+        ? transformLeaf(decoded, mode, sharedUsers)
+        : applyPlainHostFingerprintRedaction(decoded, mode, replacer, sharedUsers, undefined, true);
+      if (redactedKey === decoded) {
+        top.emittedKeys.add(decoded);
+        return rawToken;
+      }
+      let uniqueKey = redactedKey;
+      if (top.rawOriginalKeys.has(uniqueKey) || top.emittedKeys.has(uniqueKey)) {
+        let suffix = top.nextSuffixByBase.get(redactedKey) ?? 2;
+        do {
+          uniqueKey =
+            redactedKey === IRREVERSIBLE_REDACTED
+              ? `⟦redacted#${suffix}⟧`
+              : `${redactedKey}#${suffix}`;
+          suffix += 1;
+        } while (top.rawOriginalKeys.has(uniqueKey) || top.emittedKeys.has(uniqueKey));
+        top.nextSuffixByBase.set(redactedKey, suffix);
+      }
+      top.emittedKeys.add(uniqueKey);
+      return JSON.stringify(uniqueKey);
+    }
+    const key =
+      top?.kind === "object"
+        ? (top.key ?? "")
+        : top?.kind === "array"
+          ? (top.inheritedKey ?? "")
+          : "";
+    const matchesBinding = hasBindingMatch?.(decoded) === true;
+    if (allowMetadataIrreversible && METADATA_RESPONSE_KEY.test(key)) {
+      if (!matchesBinding && SAFE_UTC_TZ_VALUE.test(decoded)) {
+        return rawToken;
+      }
+      return JSON.stringify(IRREVERSIBLE_REDACTED);
+    }
+    if (!matchesBinding && VERSION_FIELD_KEY.test(key) && EXACT_IPV4_PATTERN.test(decoded)) {
+      return rawToken;
+    }
+    const fieldMode: RemoteRedactionMode =
+      key === "error" || key === "stderr" || key === "message" ? "strict" : mode;
+    if (allowMetadataIrreversible && (mode === "strict" || fieldMode === "strict")) {
+      if (isStrictCredentialJsonKey(key) || top?.underStrictCredentialAncestor) {
+        return JSON.stringify(IRREVERSIBLE_REDACTED);
+      }
+      if (/^env$/i.test(key) || top?.underStrictEnvAncestor) {
+        if (
+          !matchesBinding &&
+          (SAFE_ENV_LITERAL.test(decoded) || SAFE_UTC_TZ_VALUE.test(decoded))
+        ) {
+          return rawToken;
+        }
+        return JSON.stringify(IRREVERSIBLE_REDACTED);
+      }
+    }
+    if (transformRawReversible) {
+      return transformRawReversible(rawToken, decoded, offsets, fieldMode, sharedUsers);
+    }
+    const redacted = transformLeaf
+      ? transformLeaf(decoded, fieldMode, sharedUsers)
+      : applyPlainHostFingerprintRedaction(
+          decoded,
+          fieldMode,
+          replacer,
+          sharedUsers,
+          undefined,
+          true,
+        );
+    return redacted === decoded ? rawToken : JSON.stringify(redacted);
+  });
+}
+
+function applyHostFingerprintRedaction(
+  text: string,
+  mode: RemoteRedactionMode,
+  replacer: (raw: string) => string,
+  allowJsonTokenScan = false,
+): string {
+  if (allowJsonTokenScan) {
+    const inPlace = redactJsonStringTokensInPlace(text, mode, replacer);
+    if (inPlace !== undefined) return inPlace;
+  }
+  return applyPlainHostFingerprintRedaction(text, mode, replacer);
+}
+
+export function redactHostFingerprintText(
+  text: string,
+  options?: { readonly mode?: RemoteRedactionMode | undefined },
+): string {
+  const mode = options?.mode ?? "strict";
+  return applyHostFingerprintRedaction(text, mode, () => IRREVERSIBLE_REDACTED, true);
 }
 
 interface PolicyArgsOptions {
@@ -334,60 +3622,151 @@ export function workspacePolicy(binding: RemoteBinding) {
     "g",
   );
   const maskReversible = (raw: string) => {
-    const previous = tokens.get(raw);
+    const unnested = raw.replace(PLACEHOLDER_GLOBAL, (m) => issued.get(m) ?? m);
+    const previous = tokens.get(unnested);
     if (previous) return previous;
     if (issued.size >= 4096) return deny();
     const token =
       "__WS_" + Buffer.from(crypto.getRandomValues(new Uint8Array(18))).toString("hex") + "__";
-    issued.set(token, raw);
-    tokens.set(raw, token);
+    issued.set(token, unnested);
+    tokens.set(unnested, token);
     return token;
   };
-  const redactText = (text: string, reversible: boolean) => {
-    if (PLACEHOLDER_TEST.test(text)) return deny();
-    const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
-    const users = Array.from(
-      text.matchAll(
-        /(?:(?<![A-Za-z0-9_.-])(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|(?<![A-Za-z0-9_./\\-])(?:\\\\\?\\)?[A-Za-z]:\\Users\\|\b(?:USER|LOGNAME)=|\buid=\d+\()([\w.-]+)/g,
-      ),
-      (m) => m[1],
-    );
-    let result = text
-      .replaceAll(binding.mcpEndpoint, replacer)
-      .replace(HOST_PATH_LITERAL, replacer)
-      .replace(HOSTNAME_ASSIGNMENT, replacer)
-      .replace(USER_ENV_ASSIGNMENT, replacer)
-      .replace(
-        UID_IDENTITY_LITERAL,
-        (_match, prefix: string, user: string, suffix: string) =>
-          `${prefix}${replacer(user)}${suffix}`,
-      )
-      .replace(PRIVATE_FQDN_LITERAL, replacer)
-      .replace(IPV4_LITERAL, (match) => (SAFE_IPV4_LITERAL.test(match) ? match : replacer(match)))
-      .replace(MAC_ADDRESS_LITERAL, (match) =>
-        SAFE_MAC_LITERAL.test(match) ? match : replacer(match),
-      )
-      .replace(IPV6_LITERAL, (match) => (SAFE_IPV6_LITERAL.test(match) ? match : replacer(match)))
-      .replaceAll(binding.remoteProject, replacer)
-      .replace(runnerRegex, replacer);
-    if (!reversible) {
-      result = result.replace(IANA_TIMEZONE, replacer).replace(UTC_GMT_OFFSET, replacer);
+  const isNumericRunnerId = /^\d+$/.test(binding.runnerId);
+  const hasBindingMatch = (value: string) => {
+    if (value.includes(binding.mcpEndpoint) || value.includes(binding.remoteProject)) {
+      return true;
     }
-    for (const user of new Set(users))
-      if (user && user.length >= 3 && !GENERIC_USER_WORDS.has(user.toLowerCase()))
-        result = result.replace(
-          new RegExp("(?<![\\w.-])" + escapeRegExp(user) + "(?![\\w.-])", "g"),
-          replacer,
-        );
-    return result;
+    runnerRegex.lastIndex = 0;
+    const matched = runnerRegex.test(value);
+    runnerRegex.lastIndex = 0;
+    return matched;
   };
-  const redactValue = (value: unknown, reversible: boolean) =>
+  const replaceRunnerId = (
+    text: string,
+    leafMode: RemoteRedactionMode,
+    replacer: (raw: string) => string,
+    insideJsonString: boolean,
+  ) => {
+    if (!isNumericRunnerId || leafMode === "strict" || insideJsonString) {
+      return text.replace(runnerRegex, replacer);
+    }
+    const { spans: quotedSpans, isDiff } = collectQuotedStringSpansLinear(text);
+    let spanIdx = 0;
+    const prevNonWsAt = createMonotonicPrevNonWsTracker(text, isDiff);
+    return text.replace(runnerRegex, (match, offset: number, source: string) => {
+      const endOffset = offset + match.length;
+      while (spanIdx < quotedSpans.length && quotedSpans[spanIdx]![1] <= offset) {
+        spanIdx += 1;
+      }
+      if (
+        spanIdx < quotedSpans.length &&
+        offset >= quotedSpans[spanIdx]![0] &&
+        endOffset <= quotedSpans[spanIdx]![1]
+      ) {
+        return replacer(match);
+      }
+      const beforeChar = offset > 0 ? source[offset - 1] : "";
+      const afterChar = source[endOffset] ?? "";
+      if (beforeChar === '"' || beforeChar === "'" || afterChar === '"' || afterChar === "'") {
+        return replacer(match);
+      }
+      JSON_NUMERIC_LINE_SUFFIX_STICKY.lastIndex = endOffset;
+      if (!JSON_NUMERIC_LINE_SUFFIX_STICKY.test(source)) {
+        return replacer(match);
+      }
+      const prevChar = prevNonWsAt(offset);
+      if (prevChar === null || prevChar === ":" || prevChar === "[" || prevChar === ",") {
+        return match;
+      }
+      return replacer(match);
+    });
+  };
+  const redactText = (text: string, reversible: boolean, mode: RemoteRedactionMode) => {
+    if (PLACEHOLDER_TEST.test(text)) return deny();
+    if (isNumericRunnerId && mode !== "strict" && JSON_NUMBER_LITERAL.test(text.trim())) {
+      return text;
+    }
+    const replacer = reversible ? maskReversible : () => IRREVERSIBLE_REDACTED;
+    const redactLeaf = (
+      leaf: string,
+      leafMode: RemoteRedactionMode,
+      insideJsonString: boolean,
+      extraUsers?: ReadonlySet<string>,
+      leafReplacer: (raw: string) => string = replacer,
+      activeSentinelExact?: RegExp,
+      precomputedUsersOnly = false,
+    ) => {
+      const bound = leaf
+        .replaceAll(binding.mcpEndpoint, leafReplacer)
+        .replaceAll(binding.remoteProject, leafReplacer);
+      // Run full path/fingerprint masking before runnerId so paths containing runnerId never produce nested placeholders.
+      const fingerprinted = applyPlainHostFingerprintRedaction(
+        bound,
+        leafMode,
+        leafReplacer,
+        extraUsers,
+        activeSentinelExact,
+        precomputedUsersOnly,
+      );
+      return replaceRunnerId(fingerprinted, leafMode, leafReplacer, insideJsonString);
+    };
+    const inPlaceJson = redactJsonStringTokensInPlace(
+      text,
+      mode,
+      replacer,
+      (decoded, fieldMode, sharedUsers) =>
+        redactLeaf(decoded, fieldMode, true, sharedUsers, replacer, undefined, true),
+      {
+        allowMetadataIrreversible: !reversible,
+        hasBindingMatch,
+        redactStrictNumber: isNumericRunnerId
+          ? (raw) => (raw === binding.runnerId ? JSON.stringify(replacer(raw)) : raw)
+          : undefined,
+        ...(reversible
+          ? {
+              transformRawReversible: (rawToken, decoded, offsets, fieldMode, sharedUsers) =>
+                redactJsonRawTokenReversibly(
+                  rawToken,
+                  decoded,
+                  offsets,
+                  (sentinelReplacer, activeSentinelExact) =>
+                    redactLeaf(
+                      decoded,
+                      fieldMode,
+                      true,
+                      sharedUsers,
+                      sentinelReplacer,
+                      activeSentinelExact,
+                      true,
+                    ),
+                  maskReversible,
+                ),
+            }
+          : {}),
+      },
+    );
+    if (inPlaceJson !== undefined) return inPlaceJson;
+    if (reversible) {
+      return redactPlainTextReversibly(
+        text,
+        (sentinelReplacer, activeSentinelExact) =>
+          redactLeaf(text, mode, false, undefined, sentinelReplacer, activeSentinelExact),
+        maskReversible,
+      );
+    }
+    return redactLeaf(text, mode, false);
+  };
+  const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
     mapTree(value, (key, v) => {
       if (BLOCKED_RESPONSE_KEY.test(key)) return deny();
       if (typeof v !== "string") return v;
       if (METADATA_RESPONSE_KEY.test(key)) return IRREVERSIBLE_REDACTED;
       // A read response also carries diagnostics and routing metadata.
-      return redactText(v, reversible && (key === "" || key === "text" || key === "content"));
+      const isContentField = key === "" || key === "text" || key === "content";
+      const fieldReversible = reversible && isContentField;
+      const fieldMode: RemoteRedactionMode = isContentField ? mode : "strict";
+      return redactText(v, fieldReversible, fieldMode);
     });
   const allowed = (name: string) =>
     read.has(name) ||
@@ -436,7 +3815,7 @@ export function workspacePolicy(binding: RemoteBinding) {
           if (PLACEHOLDER_TEST.test(value)) {
             if (!edit.has(name) || !EDIT_CONTENT_KEY.test(key)) return deny();
             next = value.replace(PLACEHOLDER_GLOBAL, (token) => issued.get(token) ?? deny());
-            if (PLACEHOLDER_TEST.test(next) || IRREVERSIBLE_TEST.test(next)) return deny();
+            if (PLACEHOLDER_TEST.test(next)) return deny();
           }
           if (name === "apply_patch" && EDIT_CONTENT_KEY.test(key)) {
             validatePatchPaths(next);
@@ -474,10 +3853,12 @@ export function workspacePolicy(binding: RemoteBinding) {
         : { ...clean, project: binding.remoteProject };
     },
     redact(value: unknown, options?: RedactOptions) {
-      return redactValue(value, options?.reversible ?? true);
+      const reversible = options?.reversible ?? true;
+      const mode = options?.mode ?? (reversible ? "source" : "strict");
+      return redactValue(value, reversible, mode);
     },
     redactMetadata(value: unknown) {
-      return redactValue(value, false);
+      return redactValue(value, false, "strict");
     },
   };
 }
@@ -1048,17 +4429,97 @@ function extractRequestedJobControlIds(
   return ids;
 }
 
-function isMcpResultErrorEnvelope(result: Readonly<Record<string, unknown>>): boolean {
+function hasEnvelopeErrorRecord(
+  rec: Readonly<Record<string, unknown>> | undefined,
+  depth = 0,
+): boolean {
+  if (!rec) return false;
+  if (rec.success === false || rec.ok === false || rec.isError === true || rec.is_error === true) {
+    return true;
+  }
+  for (const field of [rec.error, rec.error_kind, rec.error_code]) {
+    if (field !== undefined && field !== null && field !== false && field !== "") {
+      return true;
+    }
+  }
+  const exitCode =
+    typeof rec.exit_code === "number"
+      ? rec.exit_code
+      : typeof rec.exitCode === "number"
+        ? rec.exitCode
+        : undefined;
+  if (exitCode !== undefined && exitCode !== 0) {
+    if ((rec.non_git_project === true || rec.is_git_repo === false) && exitCode === 128) {
+      return false;
+    }
+    return true;
+  }
+  if (depth < 2 && typeof rec.output === "string") {
+    const trimmedOutput = rec.output.trim();
+    if (trimmedOutput.startsWith("{") && trimmedOutput.endsWith("}")) {
+      try {
+        const parsedOutput = asOptionalRecord(JSON.parse(trimmedOutput));
+        if (hasEnvelopeErrorRecord(parsedOutput, depth + 1)) {
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON string output.
+      }
+    }
+  }
+  return false;
+}
+
+function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown>>): boolean {
   return (
-    result.isError === true ||
-    result.is_error === true ||
-    result.ok === false ||
-    result.success === false ||
-    (result.error !== undefined &&
-      result.error !== null &&
-      result.error !== false &&
-      result.error !== "")
+    Object.hasOwn(parsed, "output") ||
+    typeof parsed.success === "boolean" ||
+    typeof parsed.ok === "boolean" ||
+    typeof parsed.isError === "boolean" ||
+    typeof parsed.is_error === "boolean" ||
+    parsed.error_kind !== undefined ||
+    parsed.error_code !== undefined ||
+    typeof parsed.exit_code === "number" ||
+    typeof parsed.exitCode === "number"
   );
+}
+
+function isMcpResultErrorEnvelope(
+  result: Readonly<Record<string, unknown>>,
+  toolName?: string,
+): boolean {
+  const rawSc = asOptionalRecord(result.structuredContent);
+  if (
+    hasEnvelopeErrorRecord(result) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(result.output)) ||
+    hasEnvelopeErrorRecord(rawSc) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(rawSc?.output)) ||
+    hasEnvelopeErrorRecord(asOptionalRecord(rawSc?.result))
+  ) {
+    return true;
+  }
+  if ((toolName === undefined || !sourceRead.has(toolName)) && Array.isArray(result.content)) {
+    for (const rawItem of result.content) {
+      const item = asOptionalRecord(rawItem);
+      if (!item || typeof item.text !== "string") continue;
+      const trimmed = item.text.trim();
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+      try {
+        const parsed = asOptionalRecord(JSON.parse(trimmed));
+        if (
+          parsed &&
+          looksLikeMcpErrorEnvelopeObject(parsed) &&
+          (hasEnvelopeErrorRecord(parsed) ||
+            hasEnvelopeErrorRecord(asOptionalRecord(parsed.output)))
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON text blocks.
+      }
+    }
+  }
+  return false;
 }
 
 function selectBindingProbe(
@@ -1427,7 +4888,7 @@ export async function connectWorkspace(
       false,
       stepSignal(toolTimeoutMs),
     );
-    if (isMcpResultErrorEnvelope(probeRes)) return deny();
+    if (isMcpResultErrorEnvelope(probeRes, probe.name)) return deny();
     policy.redact(stripStructuredContentForModel(probeRes), { reversible: false });
 
     controlClient = candidate;
@@ -1864,19 +5325,23 @@ export async function connectWorkspace(
       syncPendingWorkWrite(tracker.hasPendingStopWork());
     }
     const modelResult = stripStructuredContentForModel(result);
-    if (isMcpResultErrorEnvelope(result)) {
+    if (isMcpResultErrorEnvelope(result, name)) {
       if (failOnToolError) {
         emitToolDiag("error", "tool_error");
         return deny();
       }
       const redactStart = diag.enabled ? performance.now() : 0;
-      const redacted = policy.redact(modelResult, { reversible: false });
+      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" });
       if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
       emitToolDiag("error", "tool_error");
       return redacted;
     }
     const redactStart = diag.enabled ? performance.now() : 0;
-    const redacted = policy.redact(modelResult, { reversible: sourceRead.has(name) });
+    const redactionMode = resolveRemoteToolRedactionMode(name);
+    const redacted = policy.redact(modelResult, {
+      reversible: redactionMode === "source",
+      mode: redactionMode,
+    });
     if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
     emitToolDiag("ok");
     return redacted;
