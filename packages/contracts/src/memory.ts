@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { NonNegativeInt, ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
+import { EnvironmentProfileId } from "./environmentProfile.ts";
 
 export const MemoryId = Schema.String.check(
   Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u),
@@ -111,6 +112,7 @@ const filters = Schema.Struct({
   topic: Schema.optionalKey(inputTopic),
   limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
   cursor: Schema.optionalKey(wireText(512)),
+  profile: Schema.optionalKey(EnvironmentProfileId),
 });
 export const MemoryListInput = Schema.Union([
   Schema.Struct({ ...globalTarget.fields, ...filters.fields }),
@@ -136,7 +138,10 @@ export const MemorySearchResult = MemoryListResult.mapFields((fields) => ({
 }));
 export type MemorySearchResult = typeof MemorySearchResult.Type;
 
-export const MemoryGetInput = Schema.Struct({ id: MemoryId });
+export const MemoryGetInput = Schema.Struct({
+  id: MemoryId,
+  profile: Schema.optionalKey(EnvironmentProfileId),
+});
 export type MemoryGetInput = typeof MemoryGetInput.Type;
 const versionedId = MemoryGetInput.mapFields((fields) => ({
   ...fields,
@@ -155,6 +160,7 @@ const saveFields = Schema.Struct({
   pinned: Schema.optionalKey(Schema.Boolean),
   confidence: Schema.optionalKey(MemoryConfidence),
   supersedes: Schema.optionalKey(versionedId),
+  profile: Schema.optionalKey(EnvironmentProfileId),
 });
 export const MemorySaveInput = Schema.Union([
   Schema.Struct({ ...globalTarget.fields, ...saveFields.fields }),
@@ -204,6 +210,7 @@ export const MemoryConsolidateInput = Schema.Union([
     expectedSources: Schema.optionalKey(
       Schema.Array(memoryRevisionRef).check(Schema.isMaxLength(200)),
     ),
+    profile: Schema.optionalKey(EnvironmentProfileId),
   }),
   Schema.Struct({
     ...projectTarget.fields,
@@ -212,6 +219,7 @@ export const MemoryConsolidateInput = Schema.Union([
     expectedSources: Schema.optionalKey(
       Schema.Array(memoryRevisionRef).check(Schema.isMaxLength(200)),
     ),
+    profile: Schema.optionalKey(EnvironmentProfileId),
   }),
 ]);
 export type MemoryConsolidateInput = typeof MemoryConsolidateInput.Type;

@@ -15,6 +15,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
+  DEFAULT_ENVIRONMENT_PROFILE,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
@@ -49,6 +50,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteProfileSkills from "../workspace/RemoteProfileSkills.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -1756,9 +1758,31 @@ export const layer: Layer.Layer<
           });
         }
       }
+      const currentSettingsForProfile = yield* settings.getSettings.pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      const projectProfileOverride =
+        currentSettingsForProfile?.projectSettingsOverrides?.[projectId];
+      const fallbackEnvironmentProfile =
+        currentSettingsForProfile?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+      const resolvedTargetProfileId = RemoteBinding.resolveBindingProfileId(
+        remote,
+        projectProfileOverride?.profileId ?? fallbackEnvironmentProfile,
+      );
+      const resolvedTargetRepositoryIdentity = RemoteBinding.resolveBindingRepositoryIdentity(
+        remote,
+        projectProfileOverride?.repositoryIdentity ??
+          projectRecord?.repositoryIdentity?.canonicalKey,
+      );
       let profileConfig: ProviderAdapter.ProviderAdapterV2ProfileConfig | undefined;
-      if (!remote && profileRoaming !== undefined) {
-        const projected = yield* Effect.result(profileRoaming.getActiveProjection());
+      if (profileRoaming !== undefined) {
+        const projected = yield* Effect.result(
+          profileRoaming.getActiveProjection(undefined, {
+            profile: resolvedTargetProfileId,
+            projectId,
+            repositoryIdentity: resolvedTargetRepositoryIdentity,
+          }),
+        );
         if (projected._tag === "Failure") {
           yield* Effect.logWarning("orchestration-v2.profile-roaming-projection-failed", {
             threadId,
@@ -1771,7 +1795,94 @@ export const layer: Layer.Layer<
             message: projected.failure.message,
           });
         }
-        profileConfig = projected.success;
+        const projectedConfig = projected.success;
+        if (remote) {
+          const remoteDriver = RemoteProfileSkills.toRemoteSkillDriver(providerThread.driver);
+          let materialized: RemoteProfileSkills.MaterializedRemoteProfileSkills | undefined;
+          if (remoteDriver !== undefined && typeof config.stateDir === "string") {
+            if (projectedConfig !== undefined && projectedConfig.skills.length > 0) {
+              const materializedResult = yield* inWorkspace(
+                RemoteProfileSkills.materializeProjectedProfileSkills({
+                  stateDir: config.stateDir,
+                  driver: remoteDriver,
+                  instanceId: run.providerInstanceId,
+                  projectId,
+                  profileId: projectedConfig.profile,
+                  repositoryIdentity: resolvedTargetRepositoryIdentity,
+                  profileConfig: projectedConfig,
+                }),
+              ).pipe(Effect.result);
+              if (materializedResult._tag === "Failure") {
+                yield* Effect.logWarning(
+                  "orchestration-v2.remote-profile-skills-materialization-failed",
+                  {
+                    threadId,
+                    cause: materializedResult.failure,
+                  },
+                );
+                return yield* settleStartFailure({
+                  signal: "profile-roaming-unavailable",
+                  title: "Environment profile unavailable",
+                  error: materializedResult.failure,
+                  message: materializedResult.failure.message,
+                });
+              }
+              materialized = materializedResult.success;
+            } else {
+              const clearedResult = yield* inWorkspace(
+                RemoteProfileSkills.clearRemoteProfileSkills({
+                  stateDir: config.stateDir,
+                  driver: remoteDriver,
+                  instanceId: run.providerInstanceId,
+                  projectId,
+                }),
+              ).pipe(Effect.result);
+              if (clearedResult._tag === "Failure") {
+                yield* Effect.logWarning("orchestration-v2.remote-profile-skills-clear-failed", {
+                  threadId,
+                  cause: clearedResult.failure,
+                });
+                return yield* settleStartFailure({
+                  signal: "profile-roaming-unavailable",
+                  title: "Environment profile unavailable",
+                  error: clearedResult.failure,
+                  message: clearedResult.failure.message,
+                });
+              }
+            }
+          }
+          if (projectedConfig !== undefined) {
+            const remoteSkills =
+              materialized === undefined
+                ? []
+                : materialized.skills.map((skill) => ({
+                    slug: skill.slug,
+                    title: skill.title,
+                    description: skill.description,
+                    skillPath: skill.skillPath,
+                  }));
+            const hasPersonalInstructions =
+              projectedConfig.personalInstructions !== undefined &&
+              projectedConfig.personalInstructions.length > 0;
+            if (hasPersonalInstructions || remoteSkills.length > 0) {
+              profileConfig = {
+                profile: projectedConfig.profile,
+                revision: projectedConfig.revision,
+                ...(hasPersonalInstructions
+                  ? { personalInstructions: projectedConfig.personalInstructions }
+                  : {}),
+                ...(materialized !== undefined && remoteSkills.length > 0
+                  ? { skillsDir: materialized.skillsDir }
+                  : {}),
+                skills: remoteSkills,
+                // Remote A+ workspaces never expose host-local profile MCP templates.
+                mcpServers: [],
+              };
+            }
+          }
+        } else {
+          profileConfig = projectedConfig;
+        }
       }
       const resolvedRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = remote
         ? {
@@ -1781,7 +1892,7 @@ export const layer: Layer.Layer<
             maxRuntimeMode: "approval-required",
             sandboxPolicy: { type: "readOnly" },
             approvalPolicy: "never",
-            profileConfig: undefined,
+            ...(profileConfig === undefined ? {} : { profileConfig }),
           }
         : profileConfig === undefined
           ? resolvedPolicy.success
@@ -3398,8 +3509,16 @@ export const layer: Layer.Layer<
             if (byteBudget > 0) {
               const recalled = yield* Effect.gen(function* () {
                 const { recallMode, profile } = yield* privateMemory.authorizeRun(memoryRun);
+                if (profile !== resolvedTargetProfileId) return undefined;
                 const digest = yield* memoryBank.buildPromptDigest(
-                  { projectId: memoryRun.projectId, recallMode, profile },
+                  {
+                    projectId: memoryRun.projectId,
+                    recallMode,
+                    profile,
+                    ...(resolvedTargetRepositoryIdentity === undefined
+                      ? {}
+                      : { repositoryIdentity: resolvedTargetRepositoryIdentity }),
+                  },
                   { query: promptText, byteBudget },
                 );
                 if (digest.bytes === 0) return undefined;

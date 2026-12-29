@@ -14,11 +14,13 @@ import {
   type ProfileRoamingPushResult,
   type ProfileRoamingSaveInput,
   type ProfileRoamingState,
+  type ProjectId,
   type RoamingMcpTemplate,
   type RoamingSkill,
   MAX_ROAMING_BUNDLE_JSON_BYTES,
   fitsEncodedBundleBudget,
   isReservedProfileMcpSlug,
+  normalizeRepositoryIdentity,
   parsePersonalInstructions,
 } from "@t3tools/contracts";
 import type { ProviderAdapterV2ProfileConfig } from "@t3tools/provider-core/server/ProviderAdapter";
@@ -40,13 +42,21 @@ import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/h
 
 import * as ServerConfig from "../config.ts";
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "../filePermissions.ts";
-import { hasSensitiveMemoryContent } from "../memory/MemoryContent.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  assertRoamingBundleHygiene,
+  inspectMcpTemplateHygiene,
+  inspectPersonalInstructionsHygiene,
+  inspectRoamingBundleHygiene,
+  inspectSkillHygiene,
+  renderVerifiedMaterializedSkill,
+  verifyNoSymlinkEscape,
+  type RoamingHygieneReport,
+} from "./RoamingHygiene.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
 const LINK_EXPIRY_HEADER = "x-t3-link-expires-at";
-const FRONTMATTER_PREFIX = /^---\r?\n/;
 const STAGED_SKILLS_DIR_PREFIX = "skills-v";
 const MAX_PEER_RESPONSE_BYTES = 64 * 1024;
 
@@ -155,20 +165,19 @@ export interface ProfileRoamingApplyResult {
   readonly mcpTemplateCount: number;
 }
 
-const renderMaterializedSkill = (skill: RoamingSkill): string => {
-  if (FRONTMATTER_PREFIX.test(skill.content)) {
-    return skill.content.endsWith("\n") ? skill.content : `${skill.content}\n`;
-  }
-  const description = skill.description.length > 0 ? skill.description : skill.title;
-  const header = [
-    "---",
-    `name: ${JSON.stringify(skill.slug)}`,
-    `description: ${JSON.stringify(description)}`,
-    "---",
-    "",
-  ].join("\n");
-  const body = skill.content.endsWith("\n") ? skill.content : `${skill.content}\n`;
-  return `${header}${body}`;
+const normalizeScopedEntry = <T extends { readonly repositoryIdentity?: string }>(entry: T): T => {
+  if (entry.repositoryIdentity === undefined) return entry;
+  const normalized = normalizeRepositoryIdentity(entry.repositoryIdentity);
+  return normalized === undefined ? entry : { ...entry, repositoryIdentity: normalized };
+};
+
+const matchesRepositoryScope = (
+  entryRepositoryIdentity: string | undefined,
+  targetRepositoryIdentity: string | undefined,
+): boolean => {
+  if (entryRepositoryIdentity === undefined) return true;
+  if (targetRepositoryIdentity === undefined) return false;
+  return normalizeRepositoryIdentity(entryRepositoryIdentity) === targetRepositoryIdentity;
 };
 
 const emptyStoredManifest = (profile: EnvironmentProfileId): StoredRoamingManifest => ({
@@ -250,17 +259,35 @@ const readBoundedResponseText = (
   );
 };
 
+export interface ProfileRoamingScopeOptions {
+  readonly profile?: EnvironmentProfileId | undefined;
+  readonly projectId?: ProjectId | undefined;
+  readonly repositoryIdentity?: string | null | undefined;
+}
+
+export interface ProfileRoamingMutationOptions {
+  readonly allowInactiveProfile?: boolean | undefined;
+}
+
 export interface ProfileRoamingServiceShape {
-  readonly get: () => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
+  readonly get: (
+    options?: ProfileRoamingScopeOptions,
+  ) => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
+  readonly inspectHygiene: (
+    options?: ProfileRoamingScopeOptions,
+  ) => Effect.Effect<RoamingHygieneReport, ProfileRoamingError>;
   readonly getActiveProjection: (
     hostEnv?: Readonly<Record<string, string | undefined>>,
+    options?: ProfileRoamingScopeOptions,
   ) => Effect.Effect<ProviderAdapterV2ProfileConfig | undefined, ProfileRoamingError>;
   readonly subscribeChanges: Stream.Stream<number>;
   readonly save: (
     input: ProfileRoamingSaveInput,
+    options?: ProfileRoamingMutationOptions,
   ) => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
   readonly clear: (
     input: ProfileRoamingClearInput,
+    options?: ProfileRoamingMutationOptions,
   ) => Effect.Effect<ProfileRoamingState, ProfileRoamingError>;
   readonly applyReceivedBundle: (
     input: ProfileRoamingApplyInput,
@@ -322,6 +349,34 @@ export const layer = Layer.effect(
       ),
     );
 
+    const resolveScope = Effect.fn("ProfileRoamingService.resolveScope")(function* (
+      options?: ProfileRoamingScopeOptions,
+    ) {
+      const current = yield* settings.getSettings.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProfileRoamingError({
+              message: `Could not read environment profile settings: ${String(cause)}`,
+            }),
+        ),
+      );
+      const projectOverride =
+        options?.projectId === undefined
+          ? undefined
+          : current.projectSettingsOverrides?.[options.projectId];
+      const profile =
+        options?.profile ??
+        projectOverride?.profileId ??
+        current.environmentProfile?.profile ??
+        DEFAULT_ENVIRONMENT_PROFILE;
+      const rawRepo =
+        options?.repositoryIdentity !== undefined
+          ? options.repositoryIdentity
+          : projectOverride?.repositoryIdentity;
+      const repositoryIdentity = normalizeRepositoryIdentity(rawRepo);
+      return { profile, repositoryIdentity };
+    });
+
     const pathsForProfile = (profile: EnvironmentProfileId) => {
       const roamingDir = path.join(config.stateDir, "profiles", profile, "roaming");
       return {
@@ -330,9 +385,23 @@ export const layer = Layer.effect(
       };
     };
 
+    const ensureNoParentSymlinkFromStateDir = (targetPath: string) =>
+      verifyNoSymlinkEscape(config.stateDir, targetPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+
     const readManifestForProfile = Effect.fn("ProfileRoamingService.readManifestForProfile")(
       function* (profile: EnvironmentProfileId) {
         const { bundlePath } = pathsForProfile(profile);
+        const stateExists = yield* fs
+          .exists(config.stateDir)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (stateExists) {
+          yield* ensureNoParentSymlinkFromStateDir(bundlePath).pipe(
+            Effect.mapError((cause) => new ProfileRoamingError({ message: cause.message })),
+          );
+        }
         const raw = yield* fs.readFileString(bundlePath).pipe(
           Effect.asSome,
           Effect.catchIf(
@@ -386,8 +455,12 @@ export const layer = Layer.effect(
       options?: {
         readonly beforeCommit?: Effect.Effect<void, ProfileRoamingCommitRefusedError>;
         readonly requireLinkedEnvironments?: boolean;
+        readonly allowInactiveProfile?: boolean;
       },
     ) {
+      yield* assertRoamingBundleHygiene(bundle).pipe(
+        Effect.mapError((cause) => new ProfileRoamingError({ message: cause.message })),
+      );
       const { roamingDir, bundlePath } = pathsForProfile(bundle.profile);
       const token = (yield* random.uuidV4()).slice(0, 8);
       const skillsDirName = `${STAGED_SKILLS_DIR_PREFIX}${bundle.revision}-${token}`;
@@ -400,11 +473,20 @@ export const layer = Layer.effect(
 
       yield* Effect.scoped(
         Effect.gen(function* () {
+          yield* fs.makeDirectory(config.stateDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+          yield* ensureNoParentSymlinkFromStateDir(stagedSkillsDir);
+          yield* fs.makeDirectory(roamingDir, { recursive: true, mode: PRIVATE_DIR_MODE });
+          yield* ensureNoParentSymlinkFromStateDir(stagedSkillsDir);
           yield* fs.makeDirectory(stagedSkillsDir, { recursive: true, mode: PRIVATE_DIR_MODE });
           for (const skill of bundle.skills) {
+            const renderedSkill = yield* renderVerifiedMaterializedSkill(skill);
             const skillDir = path.join(stagedSkillsDir, skill.slug);
             const skillFile = path.join(skillDir, "SKILL.md");
-            yield* writeAtomicFile(skillDir, skillFile, renderMaterializedSkill(skill));
+            yield* verifyNoSymlinkEscape(stagedSkillsDir, skillFile).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            );
+            yield* writeAtomicFile(skillDir, skillFile, renderedSkill);
           }
 
           const encoded = yield* encodeStoredManifestJson({
@@ -437,13 +519,15 @@ export const layer = Layer.effect(
                       detail: "Linked environments is off on the target machine.",
                     });
                   }
-                  const latestProfile =
-                    latestSettings.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
-                  if (latestProfile !== bundle.profile) {
-                    return yield* new ProfileRoamingProfileMismatchError({
-                      activeProfile: latestProfile,
-                      requestedProfile: bundle.profile,
-                    });
+                  if (options?.allowInactiveProfile !== true) {
+                    const latestProfile =
+                      latestSettings.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
+                    if (latestProfile !== bundle.profile) {
+                      return yield* new ProfileRoamingProfileMismatchError({
+                        activeProfile: latestProfile,
+                        requestedProfile: bundle.profile,
+                      });
+                    }
                   }
                   yield* fs.rename(tempManifest, bundlePath);
                   committed = true;
@@ -469,25 +553,50 @@ export const layer = Layer.effect(
           cause._tag === "ProfileRoamingProfileMismatchError" ||
           cause._tag === "ProfileRoamingCommitRefusedError"
             ? cause
-            : new ProfileRoamingError({
-                message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
-              }),
+            : cause._tag === "RoamingHygieneError"
+              ? new ProfileRoamingError({ message: cause.message })
+              : new ProfileRoamingError({
+                  message: `Could not persist roaming bundle for profile '${bundle.profile}': ${String(cause)}`,
+                }),
         ),
       );
 
       return { bundle } satisfies ProfileRoamingState;
     });
 
-    const get = Effect.fn("ProfileRoamingService.get")(function* () {
-      const profile = yield* activeProfile;
+    const get = Effect.fn("ProfileRoamingService.get")(function* (
+      options?: ProfileRoamingScopeOptions,
+    ) {
+      const { profile, repositoryIdentity } = yield* resolveScope(options);
       const stored = yield* readManifestForProfile(profile);
-      return { bundle: stored.bundle } satisfies ProfileRoamingState;
+      if (options?.repositoryIdentity === undefined && options?.projectId === undefined) {
+        return { bundle: stored.bundle } satisfies ProfileRoamingState;
+      }
+      return {
+        bundle: {
+          ...stored.bundle,
+          skills: stored.bundle.skills.filter((skill) =>
+            matchesRepositoryScope(skill.repositoryIdentity, repositoryIdentity),
+          ),
+          mcpTemplates: stored.bundle.mcpTemplates.filter((template) =>
+            matchesRepositoryScope(template.repositoryIdentity, repositoryIdentity),
+          ),
+        },
+      } satisfies ProfileRoamingState;
+    });
+
+    const inspectHygiene = Effect.fn("ProfileRoamingService.inspectHygiene")(function* (
+      options?: ProfileRoamingScopeOptions,
+    ) {
+      const state = yield* get(options);
+      return inspectRoamingBundleHygiene(state.bundle);
     });
 
     const getActiveProjection = Effect.fn("ProfileRoamingService.getActiveProjection")(function* (
       hostEnv?: Readonly<Record<string, string | undefined>>,
+      options?: ProfileRoamingScopeOptions,
     ) {
-      const profile = yield* activeProfile;
+      const { profile, repositoryIdentity } = yield* resolveScope(options);
       const stored = yield* readManifestForProfile(profile);
       const { bundle } = stored;
       const now = yield* DateTime.now;
@@ -497,29 +606,65 @@ export const layer = Layer.effect(
       );
       const safePersonalInstructions =
         parsedInstructions.activeText.length > 0 &&
-        !hasSensitiveMemoryContent(parsedInstructions.activeText)
+        inspectPersonalInstructionsHygiene(parsedInstructions.activeText).ok
           ? parsedInstructions.activeText
           : "";
 
+      const scopedSkills = bundle.skills.filter(
+        (skill) =>
+          matchesRepositoryScope(skill.repositoryIdentity, repositoryIdentity) &&
+          inspectSkillHygiene(skill).ok,
+      );
+
       let skillsDir: string | undefined;
       let skills: Array<ProviderAdapterV2ProfileConfig["skills"][number]> = [];
-      if (bundle.skills.length > 0 && stored.activeSkillsDir !== undefined) {
+      if (scopedSkills.length > 0 && stored.activeSkillsDir !== undefined) {
         const dirName = stored.activeSkillsDir;
         if (path.basename(dirName) === dirName && dirName.startsWith(STAGED_SKILLS_DIR_PREFIX)) {
           const { roamingDir } = pathsForProfile(profile);
           const candidateDir = path.join(roamingDir, dirName);
-          const stat = yield* fs.lstat(candidateDir).pipe(
-            Effect.asSome,
-            Effect.orElseSucceed(() => Option.none()),
+          const verifiedDir = yield* ensureNoParentSymlinkFromStateDir(candidateDir).pipe(
+            Effect.option,
           );
+          const stat = Option.isSome(verifiedDir)
+            ? yield* fs.lstat(candidateDir).pipe(
+                Effect.asSome,
+                Effect.orElseSucceed(() => Option.none()),
+              )
+            : Option.none();
           if (Option.isSome(stat) && stat.value.type === "Directory") {
-            skillsDir = candidateDir;
-            skills = bundle.skills.map((skill) => ({
-              slug: skill.slug,
-              title: skill.title,
-              description: skill.description,
-              skillPath: path.join(candidateDir, skill.slug, "SKILL.md"),
-            }));
+            const verifiedSkills: Array<ProviderAdapterV2ProfileConfig["skills"][number]> = [];
+            for (const skill of scopedSkills) {
+              const skillPath = path.join(candidateDir, skill.slug, "SKILL.md");
+              const safePath = yield* verifyNoSymlinkEscape(candidateDir, skillPath).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+                Effect.option,
+              );
+              if (Option.isNone(safePath)) continue;
+              const fileStat = yield* fs.lstat(skillPath).pipe(
+                Effect.asSome,
+                Effect.orElseSucceed(() => Option.none()),
+              );
+              if (Option.isNone(fileStat) || fileStat.value.type !== "File") continue;
+              const diskContent = yield* fs.readFileString(skillPath).pipe(Effect.option);
+              if (
+                Option.isNone(diskContent) ||
+                !inspectSkillHygiene({ ...skill, content: diskContent.value }).ok
+              ) {
+                continue;
+              }
+              verifiedSkills.push({
+                slug: skill.slug,
+                title: skill.title,
+                description: skill.description,
+                skillPath,
+              });
+            }
+            if (verifiedSkills.length > 0) {
+              skillsDir = candidateDir;
+              skills = verifiedSkills;
+            }
           }
         }
       }
@@ -528,7 +673,9 @@ export const layer = Layer.effect(
       const mcpServers = bundle.mcpTemplates
         .filter(
           (template) =>
+            matchesRepositoryScope(template.repositoryIdentity, repositoryIdentity) &&
             !isReservedProfileMcpSlug(template.slug) &&
+            inspectMcpTemplateHygiene(template).ok &&
             template.requiredEnvVars.every((varName) => {
               const value = envLookup[varName];
               return typeof value === "string" && value.trim().length > 0;
@@ -558,34 +705,37 @@ export const layer = Layer.effect(
 
     const save = Effect.fn("ProfileRoamingService.save")(function* (
       input: ProfileRoamingSaveInput,
+      options?: ProfileRoamingMutationOptions,
     ) {
       return yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const currentProfile = yield* activeProfile;
-          if (currentProfile !== input.profile) {
+          const allowInactiveProfile = options?.allowInactiveProfile === true;
+          const targetProfile = allowInactiveProfile ? input.profile : yield* activeProfile;
+          if (!allowInactiveProfile && targetProfile !== input.profile) {
             return yield* new ProfileRoamingError({
-              message: `Active profile changed to '${currentProfile}'; reload before saving changes for '${input.profile}'.`,
+              message: `Active profile changed to '${targetProfile}'; reload before saving changes for '${input.profile}'.`,
             });
           }
-          const stored = yield* readManifestForProfile(currentProfile);
+          const stored = yield* readManifestForProfile(targetProfile);
           if (stored.bundle.revision !== input.expectedRevision) {
             return yield* new ProfileRoamingError({
-              message: `Profile '${currentProfile}' changed to revision ${stored.bundle.revision}; reload before saving.`,
+              message: `Profile '${targetProfile}' changed to revision ${stored.bundle.revision}; reload before saving.`,
             });
           }
           const personalInstructions =
             input.personalInstructions ?? stored.bundle.personalInstructions;
-          if (personalInstructions.length > 0 && hasSensitiveMemoryContent(personalInstructions)) {
-            return yield* new ProfileRoamingError({
-              message:
-                "Personal instructions must not contain credentials, API keys, or secret tokens.",
-            });
-          }
+          yield* assertRoamingBundleHygiene({
+            personalInstructions,
+            skills: input.skills,
+            mcpTemplates: input.mcpTemplates,
+          }).pipe(Effect.mapError((cause) => new ProfileRoamingError({ message: cause.message })));
+          const normalizedSkills = input.skills.map(normalizeScopedEntry);
+          const normalizedTemplates = input.mcpTemplates.map(normalizeScopedEntry);
           if (
             !fitsEncodedBundleBudget({
               personalInstructions,
-              skills: input.skills,
-              mcpTemplates: input.mcpTemplates,
+              skills: normalizedSkills,
+              mcpTemplates: normalizedTemplates,
             })
           ) {
             return yield* new ProfileRoamingError({
@@ -594,15 +744,17 @@ export const layer = Layer.effect(
           }
           const now = yield* DateTime.now;
           const next: ProfileRoamingBundle = {
-            profile: currentProfile,
+            profile: targetProfile,
             revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
             personalInstructions,
-            skills: input.skills,
-            mcpTemplates: input.mcpTemplates,
+            skills: normalizedSkills,
+            mcpTemplates: normalizedTemplates,
           };
-          return yield* persistManifest(next, stored.sourceRevisions ?? {}).pipe(
+          return yield* persistManifest(next, stored.sourceRevisions ?? {}, {
+            allowInactiveProfile,
+          }).pipe(
             Effect.mapError((cause) =>
               cause._tag === "ProfileRoamingError"
                 ? cause
@@ -615,24 +767,26 @@ export const layer = Layer.effect(
 
     const clear = Effect.fn("ProfileRoamingService.clear")(function* (
       input: ProfileRoamingClearInput,
+      options?: ProfileRoamingMutationOptions,
     ) {
       return yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const currentProfile = yield* activeProfile;
-          if (currentProfile !== input.profile) {
+          const allowInactiveProfile = options?.allowInactiveProfile === true;
+          const targetProfile = allowInactiveProfile ? input.profile : yield* activeProfile;
+          if (!allowInactiveProfile && targetProfile !== input.profile) {
             return yield* new ProfileRoamingError({
-              message: `Active profile changed to '${currentProfile}'; reload before clearing '${input.profile}'.`,
+              message: `Active profile changed to '${targetProfile}'; reload before clearing '${input.profile}'.`,
             });
           }
-          const stored = yield* readManifestForProfile(currentProfile);
+          const stored = yield* readManifestForProfile(targetProfile);
           if (stored.bundle.revision !== input.expectedRevision) {
             return yield* new ProfileRoamingError({
-              message: `Profile '${currentProfile}' changed to revision ${stored.bundle.revision}; reload before clearing.`,
+              message: `Profile '${targetProfile}' changed to revision ${stored.bundle.revision}; reload before clearing.`,
             });
           }
           const now = yield* DateTime.now;
           const next: ProfileRoamingBundle = {
-            profile: currentProfile,
+            profile: targetProfile,
             revision: stored.bundle.revision + 1,
             updatedAt: now,
             source: null,
@@ -640,7 +794,9 @@ export const layer = Layer.effect(
             skills: [],
             mcpTemplates: [],
           };
-          return yield* persistManifest(next, stored.sourceRevisions ?? {}).pipe(
+          return yield* persistManifest(next, stored.sourceRevisions ?? {}, {
+            allowInactiveProfile,
+          }).pipe(
             Effect.mapError((cause) =>
               cause._tag === "ProfileRoamingError"
                 ? cause
@@ -719,12 +875,13 @@ export const layer = Layer.effect(
           }
 
           const personalInstructions = input.personalInstructions ?? "";
-          if (personalInstructions.length > 0 && hasSensitiveMemoryContent(personalInstructions)) {
-            return yield* new ProfileRoamingError({
-              message:
-                "Personal instructions must not contain credentials, API keys, or secret tokens.",
-            });
-          }
+          yield* assertRoamingBundleHygiene({
+            personalInstructions,
+            skills: input.skills,
+            mcpTemplates: input.mcpTemplates,
+          }).pipe(Effect.mapError((cause) => new ProfileRoamingError({ message: cause.message })));
+          const normalizedSkills = input.skills.map(normalizeScopedEntry);
+          const normalizedTemplates = input.mcpTemplates.map(normalizeScopedEntry);
 
           const now = yield* DateTime.now;
           const nextRevision = stored.bundle.revision + 1;
@@ -738,8 +895,8 @@ export const layer = Layer.effect(
               revision: input.revision,
             },
             personalInstructions,
-            skills: input.skills,
-            mcpTemplates: input.mcpTemplates,
+            skills: normalizedSkills,
+            mcpTemplates: normalizedTemplates,
           };
           yield* persistManifest(
             next,
@@ -844,6 +1001,11 @@ export const layer = Layer.effect(
           "stale_revision",
           `Profile '${bundle.profile}' changed to revision ${bundle.revision}; reload before pushing.`,
         );
+      }
+
+      const hygieneCheck = yield* assertRoamingBundleHygiene(bundle).pipe(Effect.result);
+      if (hygieneCheck._tag === "Failure") {
+        return refusal("rejected", hygieneCheck.failure.message);
       }
 
       if (!(yield* peerLinks.enabled)) {
@@ -1045,6 +1207,7 @@ export const layer = Layer.effect(
 
     return ProfileRoamingService.of({
       get,
+      inspectHygiene,
       getActiveProjection,
       subscribeChanges,
       save,
