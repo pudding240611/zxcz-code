@@ -8,7 +8,7 @@ export const UNTRUSTED_DATA_TAG = "zxcz_untrusted_data";
  * attacker-controlled repository or command data and therefore require nonce
  * delimiting and turn-level taint tracking as defense in depth.
  */
-export const UNTRUSTED_REMOTE_CONTENT_TOOLS: ReadonlySet<string> = new Set([
+const UNTRUSTED_REMOTE_CONTENT_TOOLS: ReadonlySet<string> = new Set([
   "read_files",
   "run_shell",
   "run_process",
