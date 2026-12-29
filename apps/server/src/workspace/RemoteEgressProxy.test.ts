@@ -6,6 +6,7 @@ import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import { describe, expect, it } from "vite-plus/test";
 
@@ -279,18 +280,26 @@ describe("ResolvedAddressGuard", () => {
     expect(matchesAllowedHost("evilvendor.example", ["*.vendor.example"])).toBe(false);
     expect(matchesAllowedHost("anything.example", ["*"])).toBe(false);
 
-    const extractedV4 = extractAuthorizedMcpEndpoints([
-      "http://127.0.0.1:43123/mcp",
-      "http://localhost:43123/mcp",
-    ]);
+    const extractedV4 = extractAuthorizedMcpEndpoints(["http://127.0.0.1:43123/mcp"]);
     expect(extractedV4.loopbackPorts).toEqual([43123]);
     expect(extractedV4.loopbackTargets).toEqual([{ host: "127.0.0.1", family: 4, port: 43123 }]);
-    expect(extractedV4.noProxyEntries).toEqual(["127.0.0.1:43123", "localhost:43123"]);
+    expect(extractedV4.noProxyEntries).toEqual(["127.0.0.1:43123"]);
 
     const extractedV6 = extractAuthorizedMcpEndpoints(["http://[::1]:43124/mcp"]);
     expect(extractedV6.loopbackPorts).toEqual([43124]);
     expect(extractedV6.loopbackTargets).toEqual([{ host: "::1", family: 6, port: 43124 }]);
-    expect(extractedV6.noProxyEntries).toEqual(["[::1]:43124", "localhost:43124"]);
+    expect(extractedV6.noProxyEntries).toEqual(["[::1]:43124"]);
+
+    const extractedLocalhost = extractAuthorizedMcpEndpoints(["http://localhost:43125/mcp"]);
+    expect(extractedLocalhost.loopbackTargets).toEqual([
+      { host: "127.0.0.1", family: 4, port: 43125 },
+      { host: "::1", family: 6, port: 43125 },
+    ]);
+    expect(extractedLocalhost.noProxyEntries).toEqual([
+      "127.0.0.1:43125",
+      "[::1]:43125",
+      "localhost:43125",
+    ]);
   });
 });
 
@@ -707,6 +716,319 @@ describe("RemoteEgressProxy HTTP/HTTPS/CONNECT placeholder substitution, pinned 
       await new Promise<void>((resolve) => upstreamProxy.close(() => resolve()));
       await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
       await new Promise<void>((resolve) => forbiddenLoopbackServer.close(() => resolve()));
+    }
+  });
+
+  it("enforces address-family-exact loopback authorization (IPv6 ::1 does not allow IPv4 127.0.0.1 on the same port) and supports real IPv6 MCP forwarding", async () => {
+    const ipv6McpServer = NodeHttp.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("IPV6_MCP_OK");
+    });
+    await new Promise<void>((resolve) => ipv6McpServer.listen(0, "::1", () => resolve()));
+    const v6Port = (ipv6McpServer.address() as { port: number }).port;
+
+    const proxy = await startRemoteEgressProxy({
+      allowedLoopbackTargets: [{ host: "::1", family: 6, port: v6Port }],
+      getNetworkInterfaces: fakeInterfaces([]),
+    });
+
+    try {
+      const proxyPort = proxy.port!;
+      const allowedV6 = await httpProxyRequest({
+        proxyPort,
+        targetUrl: `http://[::1]:${v6Port}/mcp`,
+      });
+      expect(allowedV6.statusCode).toBe(200);
+      expect(allowedV6.body).toBe("IPV6_MCP_OK");
+
+      // Same port on IPv4 127.0.0.1 must be rejected with 403 when only IPv6 ::1 was authorized.
+      const deniedCrossFamilyV4 = await httpProxyRequest({
+        proxyPort,
+        targetUrl: `http://127.0.0.1:${v6Port}/mcp`,
+      });
+      expect(deniedCrossFamilyV4.statusCode).toBe(403);
+      expect(deniedCrossFamilyV4.body).toContain("loopback-port-not-allowed");
+    } finally {
+      await proxy.close();
+      ipv6McpServer.closeAllConnections();
+      await new Promise<void>((resolve) => ipv6McpServer.close(() => resolve()));
+    }
+  });
+
+  it("preserves gzip binary responses when no credentials are substituted and scrubs chunk-split multi-byte UTF-8 without corruption when credentials are substituted", async () => {
+    const gzipPayload = NodeZlib.gzipSync(
+      Buffer.from("binary-gzip-payload-你好世界-12345", "utf8"),
+    );
+    let receivedAcceptEncodingForCred: string | undefined;
+    const localServer = NodeHttp.createServer((req, res) => {
+      if (req.url === "/gzip") {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-encoding": "gzip",
+        });
+        res.end(gzipPayload);
+        return;
+      }
+      if (req.url === "/chunked-utf8") {
+        receivedAcceptEncodingForCred = String(req.headers["accept-encoding"] ?? "");
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+        const fullBuf = Buffer.from("前缀-你好世界-sk-real-utf8-secret-后缀-中文完好", "utf8");
+        // Split deliberately inside a 3-byte Chinese UTF-8 character AND inside the reflected secret.
+        const split1 = Buffer.from("前缀-你", "utf8").length - 1;
+        const split2 = fullBuf.indexOf(Buffer.from("utf8-secret", "utf8")) + 4;
+        res.write(fullBuf.subarray(0, split1));
+        res.write(fullBuf.subarray(split1, split2));
+        res.end(fullBuf.subarray(split2));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => localServer.listen(0, "127.0.0.1", () => resolve()));
+    const localPort = (localServer.address() as { port: number }).port;
+
+    const placeholder = createCredentialPlaceholder("utf8");
+    const proxy = await startRemoteEgressProxy({
+      allowedLoopbackTargets: [{ host: "127.0.0.1", family: 4, port: localPort }],
+      getNetworkInterfaces: fakeInterfaces([]),
+      credentials: [
+        {
+          placeholder,
+          realValue: "sk-real-utf8-secret",
+          allowedHosts: ["127.0.0.1"],
+          placement: "authorization-bearer",
+        },
+      ],
+    });
+
+    try {
+      const proxyPort = proxy.port!;
+      // 1. Gzip binary passthrough with zero credential substitution is byte-for-byte intact.
+      const gzipRaw = await new Promise<{ statusCode: number; body: Buffer }>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            method: "GET",
+            path: `http://127.0.0.1:${localPort}/gzip`,
+            headers: { "accept-encoding": "gzip" },
+          },
+          (res) => {
+            const chunks: Array<Buffer> = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () =>
+              resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks) }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(gzipRaw.statusCode).toBe(200);
+      expect(Buffer.compare(gzipRaw.body, gzipPayload)).toBe(0);
+      expect(NodeZlib.gunzipSync(gzipRaw.body).toString("utf8")).toBe(
+        "binary-gzip-payload-你好世界-12345",
+      );
+
+      // 2. Chunk-split multi-byte UTF-8 + reflected secret is scrubbed cleanly with zero UTF-8 corruption.
+      const utf8Resp = await httpProxyRequest({
+        proxyPort,
+        targetUrl: `http://127.0.0.1:${localPort}/chunked-utf8`,
+        headers: {
+          authorization: `Bearer ${placeholder}`,
+          "accept-encoding": "gzip, br",
+        },
+      });
+      expect(utf8Resp.statusCode).toBe(200);
+      expect(receivedAcceptEncodingForCred).toBe("identity");
+      expect(utf8Resp.body).not.toContain("sk-real-utf8-secret");
+      expect(utf8Resp.body).toBe(`前缀-你好世界-${placeholder}-后缀-中文完好`);
+    } finally {
+      await proxy.close();
+      localServer.closeAllConnections();
+      await new Promise<void>((resolve) => localServer.close(() => resolve()));
+    }
+  });
+
+  it("cascades plaintext HTTP and IPv6 CONNECT using pinned IP authorities, re-checks credential revocation after CONNECT handshake, and cancels upstream on early client abort", async () => {
+    const plainTarget = NodeHttp.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(`PLAIN_OK:${req.headers.host}:${req.url}`);
+    });
+    await new Promise<void>((resolve) => plainTarget.listen(0, "127.0.0.1", () => resolve()));
+    const plainTargetPort = (plainTarget.address() as { port: number }).port;
+
+    const tlsCreds = generateSelfSignedCert("api.allowed.example");
+    let httpsHitCount = 0;
+    const httpsTarget = NodeHttps.createServer(
+      { key: tlsCreds.key, cert: tlsCreds.cert },
+      (_req, res) => {
+        httpsHitCount += 1;
+        res.writeHead(200);
+        res.end("SHOULD_NOT_HIT_AFTER_REVOKE");
+      },
+    );
+    await new Promise<void>((resolve) => httpsTarget.listen(0, "127.0.0.1", () => resolve()));
+    const httpsTargetPort = (httpsTarget.address() as { port: number }).port;
+
+    const connectAuthorities: Array<string> = [];
+    const connectSockets = new Set<NodeNet.Socket>();
+    let onConnectHook: ((authority: string, clientSocket: NodeNet.Socket) => boolean) | undefined;
+    const upstreamProxy = NodeHttp.createServer();
+    upstreamProxy.on("connect", (req, clientSocket, head) => {
+      const netClient = clientSocket as NodeNet.Socket;
+      connectSockets.add(netClient);
+      netClient.once("close", () => connectSockets.delete(netClient));
+      const authority = req.url ?? "";
+      connectAuthorities.push(authority);
+      if (onConnectHook?.(authority, netClient) === true) {
+        return;
+      }
+      if (authority === "198.51.100.77:80") {
+        const ts = NodeNet.connect({ host: "127.0.0.1", port: plainTargetPort }, () => {
+          netClient.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head.length > 0) ts.write(head);
+          ts.pipe(netClient);
+          netClient.pipe(ts);
+        });
+        connectSockets.add(ts);
+        ts.once("close", () => {
+          connectSockets.delete(ts);
+          if (!netClient.destroyed) netClient.destroy();
+        });
+        netClient.once("close", () => {
+          if (!ts.destroyed) ts.destroy();
+        });
+        return;
+      }
+      if (authority === "198.51.100.77:443") {
+        const ts = NodeNet.connect({ host: "127.0.0.1", port: httpsTargetPort }, () => {
+          netClient.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head.length > 0) ts.write(head);
+          ts.pipe(netClient);
+          netClient.pipe(ts);
+        });
+        connectSockets.add(ts);
+        ts.once("close", () => {
+          connectSockets.delete(ts);
+          if (!netClient.destroyed) netClient.destroy();
+        });
+        netClient.once("close", () => {
+          if (!ts.destroyed) ts.destroy();
+        });
+        return;
+      }
+      netClient.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    });
+    await new Promise<void>((resolve) => upstreamProxy.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamProxyPort = (upstreamProxy.address() as { port: number }).port;
+
+    const handshakeRevokePlaceholder = createCredentialPlaceholder("handshake");
+    const proxy = await startRemoteEgressProxy({
+      lookup: async (hostname) => {
+        if (hostname === "plain.allowed.example" || hostname === "api.allowed.example") {
+          return [{ address: "198.51.100.77", family: 4 }];
+        }
+        if (hostname === "ipv6.allowed.example") {
+          return [{ address: "2001:db8::99", family: 6 }];
+        }
+        return [];
+      },
+      getNetworkInterfaces: fakeInterfaces([]),
+      upstreamHttpProxy: `http://127.0.0.1:${upstreamProxyPort}`,
+      upstreamHttpsProxy: `http://127.0.0.1:${upstreamProxyPort}`,
+      tlsCa: tlsCreds.cert,
+      credentials: [
+        {
+          placeholder: handshakeRevokePlaceholder,
+          realValue: "sk-revoked-during-handshake",
+          allowedHosts: ["api.allowed.example"],
+          placement: "authorization-bearer",
+          upgradeToHttps: true,
+        },
+      ],
+    });
+
+    try {
+      const proxyPort = proxy.port!;
+
+      // 1. Plaintext HTTP (no credentials) cascades over pinned-IP CONNECT 198.51.100.77:80 with original Host header.
+      const plainResp = await httpProxyRequest({
+        proxyPort,
+        targetUrl: "http://plain.allowed.example/hello",
+      });
+      expect(plainResp.statusCode).toBe(200);
+      expect(plainResp.body).toBe("PLAIN_OK:plain.allowed.example:/hello");
+      expect(connectAuthorities[0]).toBe("198.51.100.77:80");
+
+      // 2. IPv6 CONNECT cascade formats pinned authority as [2001:db8::99]:443.
+      const ipv6ConnectResp = await sendConnectRequest({
+        proxyPort,
+        authority: "ipv6.allowed.example:443",
+      });
+      expect(ipv6ConnectResp.statusCode).toBe(502);
+      expect(connectAuthorities[1]).toBe("[2001:db8::99]:443");
+
+      // 3. Credential revoked during upstream CONNECT handshake fails closed with 403 before inner HTTP request is sent.
+      onConnectHook = (authority) => {
+        if (authority === "198.51.100.77:443") {
+          proxy.revokeCredential(handshakeRevokePlaceholder);
+        }
+        return false;
+      };
+      const revokedDuringHandshake = await httpProxyRequest({
+        proxyPort,
+        targetUrl: "https://api.allowed.example/secret",
+        headers: { authorization: `Bearer ${handshakeRevokePlaceholder}` },
+      });
+      expect(revokedDuringHandshake.statusCode).toBe(403);
+      expect(revokedDuringHandshake.body).toContain("revoked-credential-placeholder");
+      expect(httpsHitCount).toBe(0);
+
+      // 4. Early client abort while upstream CONNECT is stalled immediately closes the upstream CONNECT socket.
+      let upstreamClosedOnAbort = false;
+      let notifyConnectReceived: (() => void) | undefined;
+      const connectReceived = new Promise<void>((resolve) => {
+        notifyConnectReceived = resolve;
+      });
+      const upstreamClosedPromise = new Promise<void>((resolve) => {
+        onConnectHook = (_authority, netClient) => {
+          const onUpstreamClosed = () => {
+            upstreamClosedOnAbort = true;
+            if (!netClient.destroyed) netClient.destroy();
+            resolve();
+          };
+          netClient.once("end", onUpstreamClosed);
+          netClient.once("close", onUpstreamClosed);
+          netClient.resume();
+          notifyConnectReceived?.();
+          // Intentionally stall CONNECT response until client aborts.
+          return true;
+        };
+      });
+      const abortReq = NodeHttp.request({
+        host: "127.0.0.1",
+        port: proxyPort,
+        method: "GET",
+        path: "http://plain.allowed.example/stalled",
+      });
+      abortReq.on("error", () => {});
+      abortReq.end();
+      await connectReceived;
+      abortReq.destroy();
+      await upstreamClosedPromise;
+      expect(upstreamClosedOnAbort).toBe(true);
+    } finally {
+      await proxy.close();
+      for (const socket of connectSockets) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      upstreamProxy.closeAllConnections();
+      plainTarget.closeAllConnections();
+      httpsTarget.closeAllConnections();
+      await new Promise<void>((resolve) => upstreamProxy.close(() => resolve()));
+      await new Promise<void>((resolve) => plainTarget.close(() => resolve()));
+      await new Promise<void>((resolve) => httpsTarget.close(() => resolve()));
     }
   });
 });

@@ -121,6 +121,26 @@ function resolveRemoteSandboxMode(
   return isTestRuntimeEnv(processEnv) ? "auto" : "required";
 }
 
+function isExplicitSandboxRequired(
+  override: RemoteSandboxMode | undefined,
+  processEnv: NodeJS.ProcessEnv,
+): boolean {
+  if (override === "required") return true;
+  if (override !== undefined) return false;
+  const raw = readZxczEnv(processEnv, "REMOTE_SANDBOX")?.trim().toLowerCase();
+  return raw === "required" || raw === "strict" || raw === "1" || raw === "true";
+}
+
+function isExplicitEgressRequired(
+  egressOptions: RemoteSandboxEgressProxyOptions | undefined,
+  processEnv: NodeJS.ProcessEnv,
+): boolean {
+  if (egressOptions?.mode === "required") return true;
+  if (egressOptions?.mode !== undefined) return false;
+  const raw = readZxczEnv(processEnv, "REMOTE_EGRESS_PROXY")?.trim().toLowerCase();
+  return raw === "required" || raw === "strict";
+}
+
 function resolveRemoteEgressProxyMode(
   egressOptions: RemoteSandboxEgressProxyOptions | undefined,
   processEnv: NodeJS.ProcessEnv = process.env,
@@ -844,15 +864,16 @@ function setupSandboxEgressBridge(input: {
     const mcpExtracted = extractAuthorizedMcpEndpoints(
       input.egressOptions?.allowedMcpEndpoints ?? [],
     );
-    const allowedLoopbackPortSet = new Set<number>([
+    const explicitLoopbackPorts = (input.egressOptions?.allowedLoopbackPorts ?? []).filter(
+      (port) => Number.isInteger(port) && port >= 1 && port <= 65535,
+    );
+    const reservedSandboxPorts = new Set<number>([
       ...mcpExtracted.loopbackPorts,
-      ...(input.egressOptions?.allowedLoopbackPorts ?? []).filter(
-        (port) => Number.isInteger(port) && port >= 1 && port <= 65535,
-      ),
+      ...explicitLoopbackPorts,
     ]);
     const sandboxProxyPort = pickSandboxProxyPort(
       input.egressOptions?.sandboxProxyPort,
-      allowedLoopbackPortSet,
+      reservedSandboxPorts,
     );
 
     // Linux sockaddr_un.sun_path is capped at 108 bytes; spill UDS sockets to a short temp dir if needed.
@@ -896,7 +917,8 @@ function setupSandboxEgressBridge(input: {
       hostEgressSocketPath = NodePath.join(udsBaseDir, "egress.sock");
       ownedEgressProxy = startRemoteEgressProxySync({
         socketPath: hostEgressSocketPath,
-        allowedLoopbackPorts: allowedLoopbackPortSet,
+        allowedLoopbackPorts: explicitLoopbackPorts,
+        allowedLoopbackTargets: mcpExtracted.loopbackTargets,
         allowedHosts: input.egressOptions?.allowedHosts,
         credentials: input.egressOptions?.credentials,
         upstreamHttpProxy,
@@ -974,8 +996,25 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   const egressMode = resolveRemoteEgressProxyMode(input.egressProxy, processEnv);
   const hostPlatform = yield* HostProcess.Platform;
   const platform = input.platform ?? hostPlatform;
-  if (mode === "off" || platform !== "linux") {
-    if (egressMode === "required" && platform === "linux") {
+  if (platform !== "linux") {
+    if (
+      isExplicitSandboxRequired(input.mode, processEnv) ||
+      isExplicitEgressRequired(input.egressProxy, processEnv)
+    ) {
+      return yield* new RemoteSandboxUnavailableError({
+        reason: `bubblewrap (bwrap) / --unshare-net isolation is only supported on Linux (current platform: ${platform}).`,
+      });
+    }
+    return {
+      command: input.command,
+      args: input.args,
+      env: sanitizedEnv,
+      sandboxed: false,
+      cleanup: Effect.void,
+    };
+  }
+  if (mode === "off") {
+    if (egressMode === "required") {
       return yield* new RemoteSandboxUnavailableError({
         reason:
           "Remote egress isolation (ZXCZ_REMOTE_EGRESS_PROXY=required) cannot run when ZXCZ_REMOTE_SANDBOX=off.",

@@ -699,7 +699,7 @@ effectIt.effect(
         expect(prepared.env.HTTP_PROXY).toBe("http://127.0.0.1:18443");
         expect(prepared.env.HTTPS_PROXY).toBe("http://127.0.0.1:18443");
         expect(prepared.env.ALL_PROXY).toBeUndefined();
-        expect(prepared.env.NO_PROXY).toBe("127.0.0.1:43123,localhost:43123");
+        expect(prepared.env.NO_PROXY).toBe("127.0.0.1:43123");
         expect(prepared.env.NO_PROXY).not.toContain("*");
         expect(prepared.env.NO_PROXY).not.toContain("169.254.169.254");
         expect(prepared.env.NO_PROXY).not.toContain("192.0.0.192");
@@ -802,7 +802,7 @@ effectIt.effect(
         expect(ipv6McpPrepared.egressProxyActive).toBe(true);
         const ipv6RwBinds = collectArgPairs(ipv6McpPrepared.args, "--bind");
         expect(ipv6RwBinds.some(([, dst]) => dst === "/run/zxcz/mcp6-43124.sock")).toBe(true);
-        expect(ipv6McpPrepared.env.NO_PROXY).toBe("[::1]:43124,localhost:43124");
+        expect(ipv6McpPrepared.env.NO_PROXY).toBe("[::1]:43124");
         const ipv6EntryBind = collectArgPairs(ipv6McpPrepared.args, "--ro-bind").find(
           ([, dst]) => dst === "/run/zxcz/egress-entry.sh",
         );
@@ -811,6 +811,39 @@ effectIt.effect(
           "TCP6-LISTEN:43124,bind=[::1],ipv6only=1,fork,reuseaddr",
         );
         yield* ipv6McpPrepared.cleanup;
+
+        // Non-Linux platforms fail closed when sandbox or egress isolation is explicitly required,
+        // while keeping unsandboxed dev fallback when unset.
+        const darwinDefault = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: {},
+          platform: "darwin",
+          processEnv: {},
+        });
+        expect(darwinDefault.sandboxed).toBe(false);
+
+        const darwinRequiredSandbox = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            platform: "darwin",
+            mode: "required",
+          }),
+        );
+        expect(darwinRequiredSandbox._tag).toBe("Failure");
+
+        const darwinRequiredEgressEnv = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            platform: "darwin",
+            processEnv: { ZXCZ_REMOTE_EGRESS_PROXY: "required" },
+          }),
+        );
+        expect(darwinRequiredEgressEnv._tag).toBe("Failure");
       } finally {
         NodeFS.rmSync(root, { recursive: true, force: true });
       }
