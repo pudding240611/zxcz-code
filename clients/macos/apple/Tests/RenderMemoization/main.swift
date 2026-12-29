@@ -244,7 +244,7 @@ precondition(
         paneError: "OAuth refresh token was revoked",
         errorBoundProviderInstanceId: "codex",
         currentProviderInstanceId: "codex",
-        wasUnhealthy: true,
+        wasExplicitAuthFailure: true,
         isNowHealthyAuthenticated: true
     )
 )
@@ -254,7 +254,7 @@ precondition(
         paneError: "OAuth refresh token was revoked",
         errorBoundProviderInstanceId: "codex",
         currentProviderInstanceId: "claudeAgent",
-        wasUnhealthy: true,
+        wasExplicitAuthFailure: true,
         isNowHealthyAuthenticated: true
     )
 )
@@ -263,7 +263,7 @@ precondition(
         paneError: "OAuth refresh token was revoked",
         errorBoundProviderInstanceId: "codex",
         currentProviderInstanceId: "codex",
-        wasUnhealthy: true,
+        wasExplicitAuthFailure: true,
         isNowHealthyAuthenticated: false
     )
 )
@@ -272,10 +272,48 @@ precondition(
         paneError: "OAuth refresh token was revoked",
         errorBoundProviderInstanceId: "codex",
         currentProviderInstanceId: "codex",
-        wasUnhealthy: false,
+        wasExplicitAuthFailure: false,
         isNowHealthyAuthenticated: true
     )
 )
+precondition(
+    !ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: false, installed: true, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    !ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: true, installed: false, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isExplicitAuthFailureState(
+        enabled: true, installed: true, authStatus: "unauthenticated",
+        message: nil, usageUnavailableMessage: nil
+    )
+)
+// BoundPaneAuthErrorState freezes originProviderInstanceId across model switches and rejects disable->enable false recovery.
+var boundDisableTest = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: false
+)!
+// Disabling codex is NOT an explicit auth failure, so re-enabling codex must NOT auto-clear the error.
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+// Switching to claudeAgent recovering must NEVER clear codex's frozen error.
+var boundSwitchTest = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundSwitchTest.evaluateOriginUpdate(originProviderId: "claudeAgent", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+// Only when the frozen origin provider ("codex") itself transitions to healthy authenticated does it auto-clear.
+precondition(boundSwitchTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
 precondition(
     !ProviderAuthHealth.isHealthyAuthenticated(
         enabled: false, installed: true, authStatus: "authenticated",
@@ -293,7 +331,7 @@ precondition(
         paneError: "Disk quota exceeded",
         errorBoundProviderInstanceId: "codex",
         currentProviderInstanceId: "codex",
-        wasUnhealthy: true,
+        wasExplicitAuthFailure: true,
         isNowHealthyAuthenticated: true
     )
 )

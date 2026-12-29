@@ -1210,7 +1210,8 @@ struct SettingsView: View {
                                 Spacer()
 
                                 if supportsSetup {
-                                    if summary.reauthRequired && provider.canAuthenticate {
+                                    let canInspectReadOnlyInstall = store.isLiveConnection && provider.canInstall
+                                    if store.canOperateServerProviders && summary.reauthRequired && provider.canAuthenticate {
                                         Button {
                                             activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: true)
                                         } label: {
@@ -1220,17 +1221,17 @@ struct SettingsView: View {
                                         .buttonStyle(.borderedProminent)
                                         .tint(theme.statusDanger)
                                         .controlSize(.mini)
-                                        .disabled(!store.canOperateServerProviders || isDeleting)
+                                        .disabled(isDeleting)
                                     } else {
                                         Button {
                                             activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: false)
                                         } label: {
-                                            Text(providerSetupButtonTitle(provider))
+                                            Text(store.canOperateServerProviders ? providerSetupButtonTitle(provider) : "Install Status")
                                                 .font(.system(size: 11, weight: .medium))
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.mini)
-                                        .disabled(!store.canOperateServerProviders || isDeleting)
+                                        .disabled((!store.canOperateServerProviders && !canInspectReadOnlyInstall) || isDeleting)
                                     }
                                 }
 
@@ -1363,18 +1364,22 @@ struct SettingsView: View {
                                         }
                                     }
 
-                                    if (store.canOperateServerProviders && supportsSetup) || (store.canManageServerProviders && (!provider.isDefault || isDefaultDirty)) {
+                                    let canInspectReadOnlyInstall = store.isLiveConnection && provider.canInstall
+                                    if ((store.canOperateServerProviders && supportsSetup) || canInspectReadOnlyInstall)
+                                        || (store.canManageServerProviders && (!provider.isDefault || isDefaultDirty)) {
                                         HStack(spacing: 8) {
-                                            if supportsSetup && store.canOperateServerProviders {
+                                            if (supportsSetup && store.canOperateServerProviders) || canInspectReadOnlyInstall {
                                                 Button {
                                                     activeProviderAuthSheet = ProviderSheetItem(
                                                         provider: provider,
-                                                        autoStartAuth: summary.reauthRequired
+                                                        autoStartAuth: store.canOperateServerProviders && summary.reauthRequired
                                                     )
                                                 } label: {
                                                     Label(
-                                                        summary.reauthRequired ? "Re-authenticate…" : "Install & Sign-In…",
-                                                        systemImage: "person.badge.key"
+                                                        !store.canOperateServerProviders
+                                                            ? "View Install Status…"
+                                                            : (summary.reauthRequired ? "Re-authenticate…" : "Install & Sign-In…"),
+                                                        systemImage: store.canOperateServerProviders ? "person.badge.key" : "arrow.down.circle"
                                                     )
                                                 }
                                                 .buttonStyle(.bordered)

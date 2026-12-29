@@ -200,4 +200,52 @@ precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: t
 precondition(keyForm.resolvePromptKey(overlayOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 precondition(keyForm.resolvePromptKey(unfocusedCardEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
+// Two cards in the same window, clicking empty transcript space, and modal/popover overlay suppression.
+var focusTracker = PromptCardFocusState()
+precondition(!focusTracker.isFocused("card-A") && !focusTracker.isFocused("card-B"))
+
+// Focus card A -> only card A responds; focusing card B immediately defocuses card A.
+focusTracker.focus(cardId: "card-A")
+precondition(focusTracker.isFocused("card-A") && !focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-A")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .submit
+)
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+focusTracker.focus(cardId: "card-B")
+precondition(!focusTracker.isFocused("card-A") && focusTracker.isFocused("card-B"))
+
+// Clicking empty transcript space (same host window, outside card B's bounds) clears focus immediately.
+let clearedOnTranscriptClick = focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: true, insideCardBounds: false)
+precondition(clearedOnTranscriptClick && !focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+// Clicking inside card B preserves focus; opening a modal sheet or popover still suppresses shortcuts.
+focusTracker.focus(cardId: "card-B")
+precondition(!focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: true, insideCardBounds: true))
+precondition(focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1", isHostWindowKey: true, hasModalOrPopoverOverlay: true, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+// Clicking another window also clears card focus.
+precondition(focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: false, insideCardBounds: false))
+precondition(!focusTracker.isFocused("card-B"))
+
 print("User input answer state tests passed.")

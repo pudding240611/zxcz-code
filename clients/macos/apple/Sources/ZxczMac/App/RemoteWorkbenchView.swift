@@ -186,8 +186,7 @@ private struct WorkspaceSessionPane: View {
     @State private var activeProviderAuthSheet: ActiveProviderAuthSheet? = nil
     @State private var showDedicatedProvidersSettingsSheet: Bool = false
     @State private var dismissedProviderNotices: [String: String] = [:]
-    @State private var authErrorBoundProviderId: String? = nil
-    @State private var authErrorProviderWasUnhealthy: Bool = false
+    @State private var boundAuthErrorState: BoundPaneAuthErrorState? = nil
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
@@ -225,10 +224,16 @@ private struct WorkspaceSessionPane: View {
             )
             if let error = paneError, !suppressDuplicateAuthError {
                 let errorMatchesAuthExpiry = ProviderAuthHealth.isAuthExpiredMessage(error)
+                let errorOriginProvider: FfiProviderEntry? = {
+                    if let frozen = boundAuthErrorState, frozen.errorText == error {
+                        return store.providers.first(where: { $0.instanceId == frozen.originProviderInstanceId })
+                    }
+                    return threadProvider
+                }()
                 let unrecoveredThreadProvider: FfiProviderEntry? = {
                     guard errorMatchesAuthExpiry,
-                          let candidate = threadProvider,
-                          candidate.isReauthRequired || (candidate.enabled && candidate.installed && candidate.authStatus == "unauthenticated")
+                          let candidate = errorOriginProvider,
+                          candidate.isExplicitAuthFailureState
                     else {
                         return nil
                     }
@@ -404,25 +409,32 @@ private struct WorkspaceSessionPane: View {
             providerSlashCommands = []
             loadedSlashCommands = false
             dismissedProviderNotices.removeAll()
-            authErrorBoundProviderId = nil
-            authErrorProviderWasUnhealthy = false
+            boundAuthErrorState = nil
             activeProviderAuthSheet = nil
             showDedicatedProvidersSettingsSheet = false
         }
         .onChange(of: threadId) { _, _ in
-            authErrorBoundProviderId = nil
-            authErrorProviderWasUnhealthy = false
+            boundAuthErrorState = nil
         }
         .onChange(of: isPrimary ? store.primaryError : store.secondaryError, initial: true) { _, newError in
-            if let newError,
-               ProviderAuthHealth.isAuthExpiredMessage(newError),
-               let bound = store.provider(forThread: thread) {
-                authErrorBoundProviderId = bound.instanceId
-                authErrorProviderWasUnhealthy = !bound.isHealthyAuthenticated
-            } else {
-                authErrorBoundProviderId = nil
-                authErrorProviderWasUnhealthy = false
+            guard let newError else {
+                boundAuthErrorState = nil
+                return
             }
+            let currentVisitId = thread?.visitId
+            if let existing = boundAuthErrorState,
+               existing.errorText == newError,
+               existing.visitId == currentVisitId {
+                // Keep the original provider binding frozen even if the user switched models since the error appeared.
+                return
+            }
+            let origin = store.provider(forThread: thread)
+            boundAuthErrorState = BoundPaneAuthErrorState.capture(
+                paneError: newError,
+                visitId: currentVisitId,
+                originProviderInstanceId: origin?.instanceId,
+                originIsExplicitAuthFailure: origin?.isExplicitAuthFailureState ?? false
+            )
         }
         .onChange(of: store.providers.map { "\($0.instanceId):\($0.enabled):\($0.installed):\($0.authStatus):\($0.isReauthRequired):\($0.threadAuthNotice?.dismissSignature ?? "")" }) { _, _ in
             let activeSignatures = Dictionary(uniqueKeysWithValues: store.providers.compactMap { provider -> (String, String)? in
@@ -432,25 +444,23 @@ private struct WorkspaceSessionPane: View {
             dismissedProviderNotices = dismissedProviderNotices.filter { key, sig in
                 activeSignatures[key] == sig
             }
+            guard var state = boundAuthErrorState else { return }
             let currentError = isPrimary ? store.primaryError : store.secondaryError
-            if let bound = store.provider(forThread: thread) {
-                if let trackedId = authErrorBoundProviderId, trackedId == bound.instanceId {
-                    if ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
-                        paneError: currentError,
-                        errorBoundProviderInstanceId: trackedId,
-                        currentProviderInstanceId: bound.instanceId,
-                        wasUnhealthy: authErrorProviderWasUnhealthy,
-                        isNowHealthyAuthenticated: bound.isHealthyAuthenticated
-                    ) {
-                        authErrorBoundProviderId = nil
-                        authErrorProviderWasUnhealthy = false
-                        if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
-                    } else if !bound.isHealthyAuthenticated {
-                        authErrorProviderWasUnhealthy = true
-                    }
-                } else if let currentError, ProviderAuthHealth.isAuthExpiredMessage(currentError) {
-                    authErrorBoundProviderId = bound.instanceId
-                    authErrorProviderWasUnhealthy = !bound.isHealthyAuthenticated
+            guard currentError == state.errorText else {
+                boundAuthErrorState = nil
+                return
+            }
+            if let originProvider = store.providers.first(where: { $0.instanceId == state.originProviderInstanceId }) {
+                let shouldClear = state.evaluateOriginUpdate(
+                    originProviderId: originProvider.instanceId,
+                    isExplicitAuthFailure: originProvider.isExplicitAuthFailureState,
+                    isHealthyAuthenticated: originProvider.isHealthyAuthenticated
+                )
+                if shouldClear {
+                    boundAuthErrorState = nil
+                    if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
+                } else {
+                    boundAuthErrorState = state
                 }
             }
         }

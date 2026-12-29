@@ -100,6 +100,16 @@ extension FfiProviderEntry {
         )
     }
 
+    var isExplicitAuthFailureState: Bool {
+        ProviderAuthHealth.isExplicitAuthFailureState(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
     var authMethodLabel: String? {
         ProviderAuthHealth.authMethodLabel(authType: authType, authLabel: authLabel)
     }

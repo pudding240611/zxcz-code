@@ -31,69 +31,126 @@ private struct ApprovalHostWindowAnchor: NSViewRepresentable {
 
 @MainActor
 private final class PromptKeyMonitorBox {
-    nonisolated(unsafe) private var monitor: Any?
+    nonisolated(unsafe) private var keyMonitor: Any?
+    nonisolated(unsafe) private var mouseMonitor: Any?
     weak var hostWindow: NSWindow?
     weak var hostView: NSView?
-    var isCardFocused: Bool = false
+    var cardId: String = ""
+    var focusState = PromptCardFocusState()
+    var onDefocus: (() -> Void)?
     var handler: ((PromptKeyInput) -> Bool)?
 
-    func installIfNeeded() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // AppKit invokes local keyDown monitors synchronously on the main thread; extract
-            // window/focus/key metadata into a Sendable snapshot before entering @MainActor.
-            let keyCode = event.keyCode
-            let hasModifiers = !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
-            let chars = event.charactersIgnoringModifiers
-            let eventWindowId = event.window.map(ObjectIdentifier.init)
-            let consumed = MainActor.assumeIsolated {
-                guard let self else { return false }
-                let resolvedHost = self.hostWindow ?? self.hostView?.window
-                let isVisibleInHierarchy = self.hostView.map { !$0.isHiddenOrHasHiddenAncestor } ?? (resolvedHost != nil)
-                let hostMatchesEvent: Bool = {
-                    guard let resolvedHost, let eventWindowId else { return false }
-                    return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
-                }()
-                let hasModalOrPopoverOverlay: Bool = {
-                    guard let resolvedHost else { return true }
-                    if resolvedHost.attachedSheet != nil { return true }
-                    // Popovers and auxiliary floating panels attach as visible child windows of the host window.
-                    if let children = resolvedHost.childWindows,
-                       children.contains(where: { $0.isVisible && $0 !== resolvedHost }) {
-                        return true
-                    }
-                    return false
-                }()
-                let input = PromptKeyInput(
-                    keyCode: keyCode,
-                    hasModifiers: hasModifiers,
-                    charactersIgnoringModifiers: chars,
-                    isHostWindowKey: hostMatchesEvent && isVisibleInHierarchy,
-                    hasModalOrPopoverOverlay: hasModalOrPopoverOverlay,
-                    isCardFocused: self.isCardFocused
-                )
-                return self.handler?(input) ?? false
+    var isCardFocused: Bool {
+        get { focusState.isFocused(cardId) }
+        set {
+            if newValue {
+                focusState.focus(cardId: cardId)
+            } else {
+                focusState.clearFocus(cardId: cardId)
             }
-            return consumed ? nil : event
+        }
+    }
+
+    func installIfNeeded() {
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                // AppKit invokes local monitors synchronously on the main thread; extract
+                // window/focus/key metadata into Sendable scalars before entering @MainActor.
+                let keyCode = event.keyCode
+                let hasModifiers = !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                let chars = event.charactersIgnoringModifiers
+                let eventWindowId = event.window.map(ObjectIdentifier.init)
+                let consumed = MainActor.assumeIsolated {
+                    guard let self else { return false }
+                    let resolvedHost = self.hostWindow ?? self.hostView?.window
+                    let isVisibleInHierarchy = self.hostView.map { !$0.isHiddenOrHasHiddenAncestor } ?? (resolvedHost != nil)
+                    let hostMatchesEvent: Bool = {
+                        guard let resolvedHost, let eventWindowId else { return false }
+                        return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
+                    }()
+                    let hasModalOrPopoverOverlay: Bool = {
+                        guard let resolvedHost else { return true }
+                        if resolvedHost.attachedSheet != nil { return true }
+                        // Popovers and auxiliary floating panels attach as visible child windows of the host window.
+                        if let children = resolvedHost.childWindows,
+                           children.contains(where: { $0.isVisible && $0 !== resolvedHost }) {
+                            return true
+                        }
+                        return false
+                    }()
+                    let input = PromptKeyInput(
+                        keyCode: keyCode,
+                        hasModifiers: hasModifiers,
+                        charactersIgnoringModifiers: chars,
+                        isHostWindowKey: hostMatchesEvent && isVisibleInHierarchy,
+                        hasModalOrPopoverOverlay: hasModalOrPopoverOverlay,
+                        isCardFocused: self.isCardFocused
+                    )
+                    return self.handler?(input) ?? false
+                }
+                return consumed ? nil : event
+            }
+        }
+
+        if mouseMonitor == nil {
+            // TranscriptTableView refuses first responder, so clicking empty transcript space does not move
+            // AppKit's firstResponder. Monitor window pointer-down clicks and defocus whenever a click lands
+            // outside this card's bounds or in another window.
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                let eventWindowId = event.window.map(ObjectIdentifier.init)
+                let locationInWindow = event.locationInWindow
+                MainActor.assumeIsolated {
+                    guard let self, self.isCardFocused else { return }
+                    let resolvedHost = self.hostWindow ?? self.hostView?.window
+                    let inHostWindow: Bool = {
+                        guard let resolvedHost, let eventWindowId else { return false }
+                        return ObjectIdentifier(resolvedHost) == eventWindowId
+                    }()
+                    let insideCardBounds: Bool = {
+                        guard inHostWindow, let hostView = self.hostView, !hostView.isHiddenOrHasHiddenAncestor else {
+                            return false
+                        }
+                        let localPoint = hostView.convert(locationInWindow, from: nil)
+                        return hostView.bounds.contains(localPoint)
+                    }()
+                    if self.focusState.handlePointerDown(
+                        forCardId: self.cardId,
+                        inHostWindow: inHostWindow,
+                        insideCardBounds: insideCardBounds
+                    ) {
+                        self.onDefocus?()
+                    }
+                }
+                return event
+            }
         }
     }
 
     func remove() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
         }
         handler = nil
+        onDefocus = nil
     }
 
     deinit {
-        if let monitor {
-            if Thread.isMainThread {
+        let monitors = [keyMonitor, mouseMonitor].compactMap { $0 }
+        guard !monitors.isEmpty else { return }
+        if Thread.isMainThread {
+            for monitor in monitors {
                 NSEvent.removeMonitor(monitor)
-            } else {
-                let boxed = UncheckedMonitorToken(value: monitor)
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(boxed.value)
+            }
+        } else {
+            let boxed = monitors.map(UncheckedMonitorToken.init)
+            DispatchQueue.main.async {
+                for item in boxed {
+                    NSEvent.removeMonitor(item.value)
                 }
             }
         }
@@ -241,7 +298,6 @@ struct ApprovalBannerView: View {
                 keyMonitor.hostWindow = window
                 keyMonitor.hostView = view
             }
-            .frame(width: 0, height: 0)
             .allowsHitTesting(false)
         )
         .focusable(!isApproval && canRespond)
@@ -267,6 +323,8 @@ struct ApprovalBannerView: View {
             feedbackText = ""
             isSubmitting = false
             hoveredOptionIndex = nil
+            isCardFocused = false
+            keyMonitor.focusState.clearFocus()
             form.reset(questions: Self.questionSpecs(for: request))
             syncKeyMonitorLifecycle()
         }
@@ -676,7 +734,13 @@ struct ApprovalBannerView: View {
     }
 
     private func updateKeyMonitorHandler() {
+        keyMonitor.cardId = request.requestId
         keyMonitor.isCardFocused = isCardFocused
+        keyMonitor.onDefocus = {
+            if isCardFocused {
+                isCardFocused = false
+            }
+        }
         keyMonitor.handler = { input in
             let firstResponder = keyMonitor.hostWindow?.firstResponder ?? NSApp.keyWindow?.firstResponder
             let isEditingText: Bool = {

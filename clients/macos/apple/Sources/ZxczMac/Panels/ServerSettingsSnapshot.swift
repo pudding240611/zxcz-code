@@ -556,20 +556,42 @@ enum ProviderAuthHealth {
         )
     }
 
-    /// Automatically clears stale auth-expiry pane errors only when the exact same bound
-    /// `providerInstanceId` transitions from an unhealthy auth state to a healthy authenticated state.
-    /// Disabling the provider or unrelated changes on other providers must NOT clear the error.
+    /// True only when an enabled, installed provider is explicitly in an auth failure/unauthenticated state.
+    /// Disabled or uninstalled providers are NOT auth failures, so disable -> enable never masquerades as recovery.
+    static func isExplicitAuthFailureState(
+        enabled: Bool,
+        installed: Bool,
+        authStatus: String,
+        message: String?,
+        usageUnavailableMessage: String?
+    ) -> Bool {
+        guard enabled, installed else { return false }
+        if isReauthRequired(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        ) {
+            return true
+        }
+        return authStatus == "unauthenticated"
+    }
+
+    /// Automatically clears stale auth-expiry pane errors only when the exact same origin
+    /// `providerInstanceId` transitions from an explicit auth failure state to a healthy authenticated state.
+    /// Disabling/re-enabling the provider or switching the thread to another provider must NOT clear the error.
     static func shouldAutoClearPaneErrorOnRecovery(
         paneError: String?,
         errorBoundProviderInstanceId: String?,
         currentProviderInstanceId: String?,
-        wasUnhealthy: Bool,
+        wasExplicitAuthFailure: Bool,
         isNowHealthyAuthenticated: Bool
     ) -> Bool {
         guard let errorBoundProviderInstanceId,
               !errorBoundProviderInstanceId.isEmpty,
               errorBoundProviderInstanceId == currentProviderInstanceId,
-              wasUnhealthy,
+              wasExplicitAuthFailure,
               isNowHealthyAuthenticated,
               isAuthExpiredMessage(paneError) else {
             return false
@@ -590,5 +612,56 @@ enum ProviderAuthHealth {
         return displayName.lowercased().contains(q)
             || instanceId.lowercased().contains(q)
             || driver.lowercased().contains(q)
+    }
+}
+
+/// Freezes the originating `(visitId, errorText, originProviderInstanceId)` when a pane-level
+/// auth-expiry error first appears so switching the thread's model never rebinds the old error
+/// to a different provider, and disable -> enable never masquerades as auth recovery.
+struct BoundPaneAuthErrorState: Equatable, Sendable {
+    let visitId: UInt64?
+    let errorText: String
+    let originProviderInstanceId: String
+    var observedExplicitAuthFailure: Bool
+
+    static func capture(
+        paneError: String?,
+        visitId: UInt64?,
+        originProviderInstanceId: String?,
+        originIsExplicitAuthFailure: Bool
+    ) -> BoundPaneAuthErrorState? {
+        guard let paneError,
+              ProviderAuthHealth.isAuthExpiredMessage(paneError),
+              let originProviderInstanceId,
+              !originProviderInstanceId.isEmpty else {
+            return nil
+        }
+        return BoundPaneAuthErrorState(
+            visitId: visitId,
+            errorText: paneError,
+            originProviderInstanceId: originProviderInstanceId,
+            observedExplicitAuthFailure: originIsExplicitAuthFailure
+        )
+    }
+
+    /// Evaluates an update for the frozen `originProviderInstanceId`.
+    /// Returns `true` iff the pane error should now be auto-cleared.
+    mutating func evaluateOriginUpdate(
+        originProviderId: String?,
+        isExplicitAuthFailure: Bool,
+        isHealthyAuthenticated: Bool
+    ) -> Bool {
+        guard originProviderId == originProviderInstanceId else { return false }
+        if isExplicitAuthFailure {
+            observedExplicitAuthFailure = true
+            return false
+        }
+        return ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+            paneError: errorText,
+            errorBoundProviderInstanceId: originProviderInstanceId,
+            currentProviderInstanceId: originProviderId,
+            wasExplicitAuthFailure: observedExplicitAuthFailure,
+            isNowHealthyAuthenticated: isHealthyAuthenticated
+        )
     }
 }

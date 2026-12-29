@@ -344,9 +344,13 @@ struct ProviderAuthSheet: View {
             let methods = authState?.methods ?? []
 
             HStack(spacing: 10) {
+                let authSubscriptionError = (store.canOperateServerProviders && !isAuthStateReady) ? authStream.errorMsg : nil
                 VStack(alignment: .leading, spacing: 2) {
                     let statusHeadline: String = {
                         if active { return "Sign-in in progress (\(phase))…" }
+                        if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                            return "Could not load sign-in methods"
+                        }
                         if store.canOperateServerProviders && !isAuthStateReady {
                             return "Loading sign-in methods…"
                         }
@@ -361,14 +365,32 @@ struct ProviderAuthSheet: View {
                     }()
                     Text(statusHeadline)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(reauthRequired && !active ? theme.statusDangerText : theme.textPrimary)
-                    if let owner = authState?.credentialOwner {
+                        .foregroundStyle(
+                            (authSubscriptionError != nil || (reauthRequired && !active))
+                                ? theme.statusDangerText
+                                : theme.textPrimary
+                        )
+                    if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                        Text(authSubscriptionError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textSecondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if let owner = authState?.credentialOwner {
                         Text("Credential owner: \(owner)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
                 Spacer()
+                if let authSubscriptionError, !authSubscriptionError.isEmpty {
+                    Button("Retry") {
+                        syncAuthStreamForPermissions()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy || !store.canOperateServerProviders)
+                }
                 if active, authState?.flowId != nil {
                     Button("Cancel") { cancelAuth() }
                         .buttonStyle(.bordered)

@@ -401,3 +401,48 @@ extension UserInputFormState {
         return .none
     }
 }
+
+/// Pure focus tracker for one or more prompt cards in a window:
+/// - focusing a card clears focus from any sibling card in the same window;
+/// - any pointer down outside the focused card's bounds (including empty transcript space)
+///   or in another window immediately clears card focus so Return / digit shortcuts never fire.
+struct PromptCardFocusState: Equatable, Sendable {
+    private(set) var focusedCardId: String?
+
+    init(focusedCardId: String? = nil) {
+        self.focusedCardId = focusedCardId
+    }
+
+    func isFocused(_ cardId: String) -> Bool {
+        focusedCardId == cardId
+    }
+
+    mutating func focus(cardId: String) {
+        focusedCardId = cardId
+    }
+
+    mutating func clearFocus(cardId: String? = nil) {
+        if let cardId {
+            if focusedCardId == cardId {
+                focusedCardId = nil
+            }
+        } else {
+            focusedCardId = nil
+        }
+    }
+
+    /// Evaluates a local mouse-down event against a specific card. Returns `true` if focus was cleared.
+    @discardableResult
+    mutating func handlePointerDown(
+        forCardId cardId: String,
+        inHostWindow: Bool,
+        insideCardBounds: Bool
+    ) -> Bool {
+        guard focusedCardId == cardId else { return false }
+        if !inHostWindow || !insideCardBounds {
+            focusedCardId = nil
+            return true
+        }
+        return false
+    }
+}
