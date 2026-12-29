@@ -251,7 +251,7 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
 
 const encodeStringArrayJson = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
-export const SharedAccountKeyResolver = Context.Reference<
+const SharedAccountKeyResolver = Context.Reference<
   (providerInstanceId: ProviderInstanceId) => Effect.Effect<ReadonlyArray<string>>
 >("t3/orchestration-v2/LiveRunWatchdogService/SharedAccountKeyResolver", {
   defaultValue: () => () => Effect.succeed([]),
