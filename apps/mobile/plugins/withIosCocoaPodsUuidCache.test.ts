@@ -98,4 +98,36 @@ describe("withIosCocoaPodsUuidCache", () => {
     );
     expect(await runPlugin(migrated)).toBe(migrated);
   });
+
+  it("respects 4-space post_install indentation and ignores Ruby comments containing the legacy log line", async () => {
+    const commentedLine =
+      '      # Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
+    const outsideAfterBlock =
+      '  Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
+    const legacy = [
+      "abstract_target 'Shared' do",
+      "  target 'zxczCode' do",
+      "    post_install do |installer|",
+      "    # t3code: repair cached CocoaPods UUID allocation before SPM integration",
+      "      pods_project = installer.pods_project",
+      commentedLine,
+      '      Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"',
+      "    end",
+      "  end",
+      outsideAfterBlock,
+      "end",
+      "",
+    ].join("\n");
+
+    const migrated = await runPlugin(legacy);
+    expect(migrated).toContain(
+      "    # zxcz-code: repair cached CocoaPods UUID allocation before SPM integration\n",
+    );
+    expect(migrated).toContain(`${commentedLine}\n`);
+    expect(migrated).toContain(
+      '      Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"\n',
+    );
+    expect(migrated).toContain(`${outsideAfterBlock}\n`);
+    expect(await runPlugin(migrated)).toBe(migrated);
+  });
 });

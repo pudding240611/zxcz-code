@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - inspects native module manifests and bridge sources on disk.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -7,7 +8,25 @@ const mobileRoot = NodePath.resolve(__dirname, "../..");
 const modulesRoot = NodePath.join(mobileRoot, "modules");
 const srcRoot = NodePath.join(mobileRoot, "src");
 
+const requireFromMobile = NodeModule.createRequire(import.meta.url);
+const babel = requireFromMobile("@babel/core") as {
+  readonly parseSync: (code: string, options: Record<string, unknown>) => AstNode | null;
+};
+
 const EXTERNAL_NATIVE_MODULES = new Set(["ExpoWidgets", "ExpoDevMenu"]);
+const NATIVE_LOOKUP_CALLEES = new Set([
+  "requireNativeModule",
+  "requireOptionalNativeModule",
+  "requireNativeView",
+  "requireNativeViewManager",
+]);
+
+type SinglePlatform = "ios" | "android";
+
+interface AstNode {
+  readonly type: string;
+  readonly [key: string]: unknown;
+}
 
 interface ExpoModuleConfig {
   readonly platforms?: ReadonlyArray<string>;
@@ -33,7 +52,7 @@ function collectFiles(directory: string, predicate: (filePath: string) => boolea
   return results;
 }
 
-/** Strips line and block comments while preserving string literals. */
+/** Strips line and block comments while preserving string literals (for Swift/Kotlin scanning). */
 function stripComments(source: string): string {
   return source.replace(
     /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
@@ -133,46 +152,286 @@ function discoverRegisteredExpoModuleNames(): {
   return { ios, android };
 }
 
-function extractStringConstants(strippedSource: string): Map<string, string> {
-  const constants = new Map<string, string>();
-  for (const match of strippedSource.matchAll(
-    /\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"([^"]+)"/g,
-  )) {
-    if (match[1] && match[2]) constants.set(match[1], match[2]);
+function isAstNode(value: unknown): value is AstNode {
+  return typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
+}
+
+function unwrapExpression(node: AstNode): AstNode {
+  let current = node;
+  while (
+    current.type === "ParenthesizedExpression" ||
+    current.type === "TSAsExpression" ||
+    current.type === "TSNonNullExpression" ||
+    current.type === "TSSatisfiesExpression"
+  ) {
+    if (!isAstNode(current.expression)) break;
+    current = current.expression;
   }
-  return constants;
+  return current;
+}
+
+function isPlatformOsAccess(node: AstNode): boolean {
+  const unwrapped = unwrapExpression(node);
+  return (
+    unwrapped.type === "MemberExpression" &&
+    unwrapped.computed === false &&
+    isAstNode(unwrapped.object) &&
+    unwrapped.object.type === "Identifier" &&
+    unwrapped.object.name === "Platform" &&
+    isAstNode(unwrapped.property) &&
+    unwrapped.property.type === "Identifier" &&
+    unwrapped.property.name === "OS"
+  );
+}
+
+function readSinglePlatformLiteral(node: AstNode): SinglePlatform | null {
+  const unwrapped = unwrapExpression(node);
+  if (unwrapped.type !== "StringLiteral") return null;
+  if (unwrapped.value === "ios" || unwrapped.value === "android") return unwrapped.value;
+  return null;
+}
+
+interface PlatformConditionEffect {
+  readonly whenTrue: SinglePlatform | null;
+  readonly whenFalse: SinglePlatform | null;
+}
+
+function combineConjunction(
+  left: SinglePlatform | null,
+  right: SinglePlatform | null,
+): SinglePlatform | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return left === right ? left : null;
+}
+
+function combineDisjunction(
+  left: SinglePlatform | null,
+  right: SinglePlatform | null,
+): SinglePlatform | null {
+  return left !== null && left === right ? left : null;
 }
 
 /**
- * Resolves which platforms a specific native lookup expression executes on, based on platform
- * filename suffixes or an immediately enclosing `Platform.OS` guard in comment-stripped code.
+ * Evaluates whether a branch condition proves a single platform when true or when false.
+ * Disjunctions (`cond || Platform.OS === "android"`) never narrow `whenTrue` unless every branch
+ * proves the same platform.
  */
-function resolveLookupExpectedPlatforms(
-  relativePath: string,
-  strippedSource: string,
-  lookupIndex: number,
-): "ios" | "android" | "both" {
-  if (/\.ios\.(?:ts|tsx)$/.test(relativePath)) return "ios";
-  if (/\.android\.(?:ts|tsx)$/.test(relativePath)) return "android";
+function evaluatePlatformCondition(node: AstNode): PlatformConditionEffect {
+  const expr = unwrapExpression(node);
+  if (expr.type === "UnaryExpression" && expr.operator === "!" && isAstNode(expr.argument)) {
+    const inner = evaluatePlatformCondition(expr.argument);
+    return { whenTrue: inner.whenFalse, whenFalse: inner.whenTrue };
+  }
+  if (expr.type === "BinaryExpression" && isAstNode(expr.left) && isAstNode(expr.right)) {
+    const platform = isPlatformOsAccess(expr.left)
+      ? readSinglePlatformLiteral(expr.right)
+      : isPlatformOsAccess(expr.right)
+        ? readSinglePlatformLiteral(expr.left)
+        : null;
+    if (platform !== null) {
+      if (expr.operator === "===" || expr.operator === "==") {
+        return { whenTrue: platform, whenFalse: null };
+      }
+      if (expr.operator === "!==" || expr.operator === "!=") {
+        return { whenTrue: null, whenFalse: platform };
+      }
+    }
+  }
+  if (expr.type === "LogicalExpression" && isAstNode(expr.left) && isAstNode(expr.right)) {
+    const left = evaluatePlatformCondition(expr.left);
+    const right = evaluatePlatformCondition(expr.right);
+    if (expr.operator === "&&") {
+      return {
+        whenTrue: combineConjunction(left.whenTrue, right.whenTrue),
+        whenFalse: combineDisjunction(left.whenFalse, right.whenFalse),
+      };
+    }
+    if (expr.operator === "||") {
+      return {
+        whenTrue: combineDisjunction(left.whenTrue, right.whenTrue),
+        whenFalse: combineConjunction(left.whenFalse, right.whenFalse),
+      };
+    }
+  }
+  return { whenTrue: null, whenFalse: null };
+}
 
-  const immediatePrefix = strippedSource.slice(Math.max(0, lookupIndex - 160), lookupIndex);
-  if (
-    /Platform\.OS\s*===\s*"android"\s*\?\s*$/.test(immediatePrefix) ||
-    /if\s*\(\s*Platform\.OS\s*!==\s*"android"\s*\)\s*return(?:\s+[^;]+)?;\s*(?:return\s+|void\s+)?$/.test(
-      immediatePrefix,
-    )
-  ) {
-    return "android";
+function narrowConstraint(
+  current: SinglePlatform | null,
+  added: SinglePlatform | null,
+): SinglePlatform | null {
+  return current ?? added;
+}
+
+function statementAlwaysExits(node: AstNode): boolean {
+  if (node.type === "ReturnStatement" || node.type === "ThrowStatement") return true;
+  if (node.type === "BlockStatement" && Array.isArray(node.body)) {
+    return node.body.some((stmt) => isAstNode(stmt) && statementAlwaysExits(stmt));
+  }
+  return false;
+}
+
+function readLookupCalleeName(callee: AstNode): string | null {
+  const unwrapped = unwrapExpression(callee);
+  if (unwrapped.type === "Identifier" && typeof unwrapped.name === "string") {
+    return unwrapped.name;
   }
   if (
-    /Platform\.OS\s*===\s*"ios"\s*\?\s*$/.test(immediatePrefix) ||
-    /if\s*\(\s*Platform\.OS\s*!==\s*"ios"\s*\)\s*return(?:\s+[^;]+)?;\s*(?:return\s+|void\s+)?$/.test(
-      immediatePrefix,
-    )
+    unwrapped.type === "MemberExpression" &&
+    unwrapped.computed === false &&
+    isAstNode(unwrapped.property) &&
+    unwrapped.property.type === "Identifier" &&
+    typeof unwrapped.property.name === "string"
   ) {
-    return "ios";
+    return unwrapped.property.name;
   }
-  return "both";
+  return null;
+}
+
+function collectStringConstants(ast: AstNode): Map<string, string> {
+  const constants = new Map<string, string>();
+  const visit = (node: AstNode) => {
+    if (
+      node.type === "VariableDeclaration" &&
+      node.kind === "const" &&
+      Array.isArray(node.declarations)
+    ) {
+      for (const decl of node.declarations) {
+        if (
+          isAstNode(decl) &&
+          decl.type === "VariableDeclarator" &&
+          isAstNode(decl.id) &&
+          decl.id.type === "Identifier" &&
+          typeof decl.id.name === "string" &&
+          isAstNode(decl.init)
+        ) {
+          const init = unwrapExpression(decl.init);
+          if (init.type === "StringLiteral" && typeof init.value === "string") {
+            constants.set(decl.id.name, init.value);
+          }
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "loc" || key === "start" || key === "end") continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isAstNode(item)) visit(item);
+        }
+      } else if (isAstNode(value)) {
+        visit(value);
+      }
+    }
+  };
+  visit(ast);
+  return constants;
+}
+
+interface NativeLookupOccurrence {
+  readonly moduleName: string;
+  readonly expected: SinglePlatform | "both";
+}
+
+function extractNativeLookupsFromSource(
+  relativePath: string,
+  source: string,
+): ReadonlyArray<NativeLookupOccurrence> {
+  const ast = babel.parseSync(source, {
+    filename: relativePath,
+    configFile: false,
+    babelrc: false,
+    parserOpts: { plugins: ["typescript", "jsx"] },
+  });
+  if (!ast) return [];
+
+  const constants = collectStringConstants(ast);
+  const fileConstraint: SinglePlatform | null = /\.ios\.(?:ts|tsx)$/.test(relativePath)
+    ? "ios"
+    : /\.android\.(?:ts|tsx)$/.test(relativePath)
+      ? "android"
+      : null;
+  const lookups: NativeLookupOccurrence[] = [];
+
+  const walk = (node: AstNode, constraint: SinglePlatform | null) => {
+    if (node.type === "CallExpression" && isAstNode(node.callee) && Array.isArray(node.arguments)) {
+      const calleeName = readLookupCalleeName(node.callee);
+      if (calleeName && NATIVE_LOOKUP_CALLEES.has(calleeName) && isAstNode(node.arguments[0])) {
+        const firstArg = unwrapExpression(node.arguments[0]);
+        const moduleName =
+          firstArg.type === "StringLiteral" && typeof firstArg.value === "string"
+            ? firstArg.value
+            : firstArg.type === "Identifier" && typeof firstArg.name === "string"
+              ? constants.get(firstArg.name)
+              : undefined;
+        if (moduleName && !EXTERNAL_NATIVE_MODULES.has(moduleName)) {
+          lookups.push({ moduleName, expected: constraint ?? "both" });
+        }
+      }
+    }
+
+    if (node.type === "BlockStatement" && Array.isArray(node.body)) {
+      let blockConstraint = constraint;
+      for (const stmt of node.body) {
+        if (!isAstNode(stmt)) continue;
+        walk(stmt, blockConstraint);
+        if (
+          stmt.type === "IfStatement" &&
+          stmt.alternate == null &&
+          isAstNode(stmt.test) &&
+          isAstNode(stmt.consequent) &&
+          statementAlwaysExits(stmt.consequent)
+        ) {
+          blockConstraint = narrowConstraint(
+            blockConstraint,
+            evaluatePlatformCondition(stmt.test).whenFalse,
+          );
+        }
+      }
+      return;
+    }
+
+    if (
+      (node.type === "IfStatement" || node.type === "ConditionalExpression") &&
+      isAstNode(node.test) &&
+      isAstNode(node.consequent)
+    ) {
+      walk(node.test, constraint);
+      const effect = evaluatePlatformCondition(node.test);
+      walk(node.consequent, narrowConstraint(constraint, effect.whenTrue));
+      if (isAstNode(node.alternate)) {
+        walk(node.alternate, narrowConstraint(constraint, effect.whenFalse));
+      }
+      return;
+    }
+
+    if (node.type === "LogicalExpression" && isAstNode(node.left) && isAstNode(node.right)) {
+      walk(node.left, constraint);
+      const effect = evaluatePlatformCondition(node.left);
+      if (node.operator === "&&") {
+        walk(node.right, narrowConstraint(constraint, effect.whenTrue));
+      } else if (node.operator === "||") {
+        walk(node.right, narrowConstraint(constraint, effect.whenFalse));
+      } else {
+        walk(node.right, constraint);
+      }
+      return;
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "loc" || key === "start" || key === "end") continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isAstNode(item)) walk(item, constraint);
+        }
+      } else if (isAstNode(value)) {
+        walk(value, constraint);
+      }
+    }
+  };
+
+  walk(ast, fileConstraint);
+  return lookups;
 }
 
 describe("mobile native module bridge contracts", () => {
@@ -184,39 +443,32 @@ describe("mobile native module bridge contracts", () => {
     );
     const missing: Array<{
       readonly file: string;
-      readonly platform: "ios" | "android";
+      readonly platform: SinglePlatform;
       readonly moduleName: string;
     }> = [];
     const dualChecked = new Set<string>();
 
     for (const file of tsSources) {
       const relativePath = NodePath.relative(mobileRoot, file).split(NodePath.sep).join("/");
-      const strippedSource = stripComments(NodeFS.readFileSync(file, "utf8"));
-      const constants = extractStringConstants(strippedSource);
+      const source = NodeFS.readFileSync(file, "utf8");
 
-      for (const match of strippedSource.matchAll(
-        /require(?:Optional)?Native(?:Module|View)(?:<[\s\S]*?>)?\(\s*(?:"([^"]+)"|([A-Za-z_$][A-Za-z0-9_$]*))/g,
-      )) {
-        const moduleName = match[1] ?? (match[2] ? constants.get(match[2]) : undefined);
-        if (!moduleName || EXTERNAL_NATIVE_MODULES.has(moduleName)) continue;
-        const expected = resolveLookupExpectedPlatforms(
-          relativePath,
-          strippedSource,
-          match.index ?? 0,
-        );
-
-        if (expected === "both") {
-          dualChecked.add(moduleName);
-          if (!registered.ios.has(moduleName)) {
-            missing.push({ file: relativePath, platform: "ios", moduleName });
+      for (const lookup of extractNativeLookupsFromSource(relativePath, source)) {
+        if (lookup.expected === "both") {
+          dualChecked.add(lookup.moduleName);
+          if (!registered.ios.has(lookup.moduleName)) {
+            missing.push({ file: relativePath, platform: "ios", moduleName: lookup.moduleName });
           }
-          if (!registered.android.has(moduleName)) {
-            missing.push({ file: relativePath, platform: "android", moduleName });
+          if (!registered.android.has(lookup.moduleName)) {
+            missing.push({
+              file: relativePath,
+              platform: "android",
+              moduleName: lookup.moduleName,
+            });
           }
-        } else if (expected === "ios" && !registered.ios.has(moduleName)) {
-          missing.push({ file: relativePath, platform: "ios", moduleName });
-        } else if (expected === "android" && !registered.android.has(moduleName)) {
-          missing.push({ file: relativePath, platform: "android", moduleName });
+        } else if (lookup.expected === "ios" && !registered.ios.has(lookup.moduleName)) {
+          missing.push({ file: relativePath, platform: "ios", moduleName: lookup.moduleName });
+        } else if (lookup.expected === "android" && !registered.android.has(lookup.moduleName)) {
+          missing.push({ file: relativePath, platform: "android", moduleName: lookup.moduleName });
         }
       }
     }
@@ -229,7 +481,7 @@ describe("mobile native module bridge contracts", () => {
     expect(missing).toEqual([]);
   });
 
-  it("enforces manifest platform filtering, Android FQCN package matching, and comment-free guard scoping", () => {
+  it("enforces manifest platform filtering, Android FQCN package matching, and AST guard scoping", () => {
     const kotlinSource = `
       package expo.modules.t3composereditor
       class T3ComposerEditorModule : Module() {
@@ -267,30 +519,54 @@ describe("mobile native module bridge contracts", () => {
     });
     expect(wrongPackageManifest.android.has("T3ComposerEditor")).toBe(false);
 
-    // Commented-out Platform.OS checks must not downgrade a shared lookup to single-platform.
-    const commentedSource = stripComments(`
-      // Platform.OS === "android" ?
-      const native = requireOptionalNativeModule("T3ComposerEditor");
-    `);
+    // Disjunctive guards (`cond || Platform.OS === "android"`) can run on iOS too -> must stay "both".
     expect(
-      resolveLookupExpectedPlatforms(
+      extractNativeLookupsFromSource(
         "src/native/example.ts",
-        commentedSource,
-        commentedSource.indexOf("requireOptionalNativeModule"),
+        `
+        const native = Constants.expoConfig !== null || Platform.OS === "android"
+          ? requireOptionalNativeModule("T3AgentNotifications")
+          : null;
+        if (Constants.expoConfig !== null || Platform.OS === "android") {
+          requireNativeViewManager("T3AgentNotifications");
+        }
+        `,
       ),
-    ).toBe("both");
+    ).toEqual([
+      { moduleName: "T3AgentNotifications", expected: "both" },
+      { moduleName: "T3AgentNotifications", expected: "both" },
+    ]);
 
-    // An immediate Platform.OS ternary binds only that lookup branch to Android.
-    const guardedSource = stripComments(`
-      const native = Platform.OS === "android" ? requireOptionalNativeModule("T3AgentNotifications") : null;
-    `);
+    // Commented-out guards and completed if-blocks must not narrow a subsequent lookup.
     expect(
-      resolveLookupExpectedPlatforms(
-        "src/features/agent-awareness/androidNotifications.ts",
-        guardedSource,
-        guardedSource.indexOf("requireOptionalNativeModule"),
+      extractNativeLookupsFromSource(
+        "src/native/example.ts",
+        `
+        // Platform.OS === "android" ?
+        if (Platform.OS === "android") { console.log("android"); }
+        const native = requireOptionalNativeModule("T3ComposerEditor");
+        `,
       ),
-    ).toBe("android");
+    ).toEqual([{ moduleName: "T3ComposerEditor", expected: "both" }]);
+
+    // Conjunctive `&&`, strict ternary, and early-return guards narrow only their guarded branch.
+    expect(
+      extractNativeLookupsFromSource(
+        "src/features/agent-awareness/androidNotifications.ts",
+        `
+        const a = Platform.OS === "android" ? requireOptionalNativeModule("T3AgentNotifications") : null;
+        const b = Constants.expoConfig !== null && Platform.OS === "android" && requireNativeModule("T3AgentNotifications");
+        function run() {
+          if (Platform.OS !== "android") return;
+          return requireNativeModule("T3AgentNotifications");
+        }
+        `,
+      ),
+    ).toEqual([
+      { moduleName: "T3AgentNotifications", expected: "android" },
+      { moduleName: "T3AgentNotifications", expected: "android" },
+      { moduleName: "T3AgentNotifications", expected: "android" },
+    ]);
   });
 
   it("keeps expo-module.config.json class declarations, packages, and cross-platform names aligned", () => {

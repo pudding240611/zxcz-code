@@ -30,6 +30,46 @@ const UUID_REPAIR = `${MARKER}
     ${LOG_LINE}
 `;
 
+function migrateLegacyUuidRepairBlock(podfile) {
+  const lines = podfile.split("\n");
+  const legacyLineIndex = lines.findIndex((line) => line.trim() === LEGACY_MARKER);
+  if (legacyLineIndex === -1) return null;
+
+  // Match the enclosing post_install block's indentation so block boundaries never cross user code.
+  let postInstallIndent = null;
+  for (let i = legacyLineIndex - 1; i >= 0; i -= 1) {
+    const match = /^([ \t]*)post_install\s+do\b/.exec(lines[i]);
+    if (match) {
+      postInstallIndent = match[1];
+      break;
+    }
+  }
+  if (postInstallIndent === null) return null;
+
+  let blockEndIndex = -1;
+  for (let i = legacyLineIndex + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith(postInstallIndent)) {
+      const rest = lines[i].slice(postInstallIndent.length);
+      if (/^end(?:\s|$|#)/.test(rest)) {
+        blockEndIndex = i;
+        break;
+      }
+    }
+  }
+  if (blockEndIndex === -1) return null;
+
+  const nextLines = [...lines];
+  nextLines[legacyLineIndex] = nextLines[legacyLineIndex].replace(LEGACY_MARKER, MARKER);
+  for (let i = legacyLineIndex + 1; i < blockEndIndex; i += 1) {
+    if (/^\s*#/.test(nextLines[i])) continue;
+    if (nextLines[i].trim() === LEGACY_LOG_LINE) {
+      nextLines[i] = nextLines[i].replace(LEGACY_LOG_LINE, LOG_LINE);
+      break;
+    }
+  }
+  return nextLines.join("\n");
+}
+
 module.exports = function withIosCocoaPodsUuidCache(config) {
   return withDangerousMod(config, [
     "ios",
@@ -41,16 +81,11 @@ module.exports = function withIosCocoaPodsUuidCache(config) {
         return nextConfig;
       }
 
-      const legacyStart = podfile.indexOf(LEGACY_MARKER);
-      if (legacyStart !== -1) {
-        // Anchor migration inside the legacy block so custom Ruby outside it is never modified.
-        const before = podfile.slice(0, legacyStart);
-        const afterMarker = podfile.slice(legacyStart + LEGACY_MARKER.length);
-        const blockEndMatch = /\n {2}end\b/.exec(afterMarker);
-        const blockEnd = blockEndMatch ? blockEndMatch.index : afterMarker.length;
-        const migratedBlockBody = afterMarker.slice(0, blockEnd).replace(LEGACY_LOG_LINE, LOG_LINE);
-        const tail = afterMarker.slice(blockEnd);
-        fs.writeFileSync(podfilePath, `${before}${MARKER}${migratedBlockBody}${tail}`, "utf8");
+      if (podfile.includes(LEGACY_MARKER)) {
+        const migrated = migrateLegacyUuidRepairBlock(podfile);
+        if (migrated !== null) {
+          fs.writeFileSync(podfilePath, migrated, "utf8");
+        }
         return nextConfig;
       }
 
