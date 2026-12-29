@@ -360,13 +360,24 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
     }
   }
 
+  let abortedByGuard = false;
+  const checkLiveHumanWaitSync = (): boolean => {
+    if (input.shouldAbort === undefined) return false;
+    if (ProjectionStore.hasLiveHumanWaitSync(input.threadId)) {
+      abortedByGuard = true;
+      input.onAborted?.();
+      return true;
+    }
+    return false;
+  };
+
   const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
     input.remoteRoutes,
     input.threadId,
-    ownerMatches,
+    (actualOwner) => ownerMatches(actualOwner) && !checkLiveHumanWaitSync(),
   );
-  if (input.shouldAbort !== undefined && (yield* input.shouldAbort)) {
-    input.onAborted?.();
+  if (abortedByGuard || (input.shouldAbort !== undefined && (yield* input.shouldAbort))) {
+    if (!abortedByGuard) input.onAborted?.();
     return { state: "remote_terminal_confirmed", matchedOwner: false };
   }
   if (!remoteStop.matchedOwner) {
@@ -1056,21 +1067,38 @@ export const layer: Layer.Layer<
             input.onAborted?.();
             return;
           }
+          let abortedByGuard = false;
+          const checkLiveHumanWaitSync = (): boolean => {
+            if (input.shouldAbort === undefined) return false;
+            if (ProjectionStore.hasLiveHumanWaitSync(input.threadId)) {
+              abortedByGuard = true;
+              input.onAborted?.();
+              return true;
+            }
+            return false;
+          };
           const remoteStop =
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
               ? input.routeOwnerRunId !== undefined
                 ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
                     sessions.remoteRoutes,
                     input.threadId,
-                    (ownerRunId) => ownerRunId === input.routeOwnerRunId,
+                    (ownerRunId) =>
+                      ownerRunId === input.routeOwnerRunId && !checkLiveHumanWaitSync(),
                   )
-                : yield* RemoteBinding.prepareRemoteStopEffect(
-                    sessions.remoteRoutes,
-                    input.threadId,
-                  )
+                : input.shouldAbort !== undefined
+                  ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                      sessions.remoteRoutes,
+                      input.threadId,
+                      () => !checkLiveHumanWaitSync(),
+                    )
+                  : yield* RemoteBinding.prepareRemoteStopEffect(
+                      sessions.remoteRoutes,
+                      input.threadId,
+                    )
               : undefined;
-          if (input.shouldAbort !== undefined && (yield* input.shouldAbort)) {
-            input.onAborted?.();
+          if (abortedByGuard || (input.shouldAbort !== undefined && (yield* input.shouldAbort))) {
+            if (!abortedByGuard) input.onAborted?.();
             return;
           }
           if (remoteStop && !remoteStop.confirmed) {

@@ -779,19 +779,8 @@ describe("LiveRunWatchdogService", () => {
         }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
         assert.strictEqual(halfOpenHealth, "degraded_wl4");
 
-        // Cross-instance shared account_key: codex-b's healthy row is blocked by codex-a's
-        // active half_open probe lease on the same shared account_key.
-        yield* sql`
-          INSERT INTO quota_account_health (
-            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
-            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
-            circuit_state, circuit_failure_count, circuit_opened_at_ms, circuit_half_open_until_ms, updated_at_ms
-          ) VALUES (
-            'acct-ho:codex-b', '*', 'codex-b', 'acct-ho', 'oauth', NULL,
-            ${nowMs - 120_000}, ${nowMs - 60_000}, 0, 'quota',
-            'closed', 0, NULL, NULL, ${nowMs}
-          )
-        `;
+        // Cross-instance shared account_key with ZERO rows for codex-b in quota_account_health:
+        // SharedAccountKeyResolver resolves 'acct-ho' for codex-b and sees codex's half_open lease.
         const sharedAccountHealth = yield* Effect.gen(function* () {
           const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
           return yield* probe.getPoolHealth({
@@ -799,7 +788,16 @@ describe("LiveRunWatchdogService", () => {
             runId: RunId.make("run-ho-shared"),
             providerInstanceId: ProviderInstanceId.make("codex-b"),
           });
-        }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              LiveRunWatchdogService.layerUpstreamHealthProbeFromSql,
+              Layer.succeed(LiveRunWatchdogService.SharedAccountKeyResolver, (instanceId) =>
+                Effect.succeed(instanceId === "codex-b" ? ["acct-ho"] : []),
+              ),
+            ),
+          ),
+        );
         assert.strictEqual(sharedAccountHealth, "degraded_wl4");
 
         // Verify Tier 2 onAborted skips hard stop and does not advance to Tier 3.
@@ -903,6 +901,76 @@ describe("LiveRunWatchdogService", () => {
           assert.isFalse(yield* Ref.get(abortedRef));
           assert.isTrue(yield* Ref.get(interruptedRef));
         }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "reconciles two-phase hard_stop_pending episodes (promotes interrupted, cleans up non-interrupted) and tracks sync human waits",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse(BASE_TIME_ISO);
+        yield* TestClock.setTime(nowMs);
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        const tInterrupted = ThreadId.make("thread-wd-2phase-int");
+        const rInterrupted = RunId.make("run-wd-2phase-int");
+        const tCompleted = ThreadId.make("thread-wd-2phase-done");
+        const rCompleted = RunId.make("run-wd-2phase-done");
+        yield* seedRunningThread({
+          threadId: tInterrupted,
+          runId: rInterrupted,
+          attemptId: RunAttemptId.make("att-2phase-int"),
+          providerSessionId: ProviderSessionId.make("ps-2phase-int"),
+          providerThreadId: ProviderThreadId.make("pt-2phase-int"),
+          providerTurnId: ProviderTurnId.make("pturn-2phase-int"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+        yield* seedRunningThread({
+          threadId: tCompleted,
+          runId: rCompleted,
+          attemptId: RunAttemptId.make("att-2phase-done"),
+          providerSessionId: ProviderSessionId.make("ps-2phase-done"),
+          providerThreadId: ProviderThreadId.make("pt-2phase-done"),
+          providerTurnId: ProviderTurnId.make("pturn-2phase-done"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE run_id = ${rInterrupted}`;
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = ${rCompleted}`;
+        yield* sql`
+          INSERT INTO orchestration_v2_stall_episodes (
+            episode_id, thread_id, run_id, stall_reason, stage_reached,
+            remote_stop_confirmed, loop_circuit_tripped, detail, detected_at_ms, created_at, resolved_at
+          ) VALUES
+            ('stall:run-wd-2phase-int', ${tInterrupted}, ${rInterrupted}, 'idle_timeout', 'hard_stop_pending', NULL, 0, 'pending', ${nowMs}, ${BASE_TIME_ISO}, NULL),
+            ('stall:run-wd-2phase-done', ${tCompleted}, ${rCompleted}, 'idle_timeout', 'hard_stop_pending', NULL, 0, 'pending', ${nowMs}, ${BASE_TIME_ISO}, NULL)
+        `;
+
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* watchdog.sweep;
+          const intEpisodes = yield* watchdog.listStallEpisodes(tInterrupted);
+          const doneEpisodes = yield* watchdog.listStallEpisodes(tCompleted);
+          assert.strictEqual(intEpisodes.length, 1);
+          assert.strictEqual(intEpisodes[0]?.stageReached, "hard_stopped");
+          assert.strictEqual(doneEpisodes.length, 0);
+        }).pipe(Effect.provide(layer));
+
+        // Zero-I/O sync human-wait tracker toggles synchronously without SQLite worker calls.
+        const syncThreadId = ThreadId.make("thread-wd-sync-wait");
+        assert.isFalse(ProjectionStore.hasLiveHumanWaitSync(syncThreadId));
+        ProjectionStore.markLiveHumanWaitSync(syncThreadId, "rr:sync-1");
+        assert.isTrue(ProjectionStore.hasLiveHumanWaitSync(syncThreadId));
+        ProjectionStore.clearLiveHumanWaitSync(syncThreadId, "rr:sync-1");
+        assert.isFalse(ProjectionStore.hasLiveHumanWaitSync(syncThreadId));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

@@ -230,11 +230,24 @@ export const make = Effect.gen(function* () {
     if (Option.isNone(sqlOpt)) return false;
     const cutoffMs =
       DateTime.toEpochMillis(now) - DEFAULT_RUN_WATCHDOG_THRESHOLDS.stallEpisodeWindowMs;
+    // Promote any crash-orphaned hard_stop_pending episode whose run actually reached interrupted/failed.
+    yield* sqlOpt.value`
+      UPDATE orchestration_v2_stall_episodes
+      SET stage_reached = 'hard_stopped'
+      WHERE thread_id = ${threadId}
+        AND stage_reached = 'hard_stop_pending'
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.run_id = orchestration_v2_stall_episodes.run_id
+            AND r.status IN ('interrupted', 'failed')
+        )
+    `.pipe(Effect.ignore);
     const rows = yield* sqlOpt.value<{ readonly tripped: number }>`
       SELECT EXISTS (
         SELECT 1
         FROM orchestration_v2_stall_episodes
         WHERE thread_id = ${threadId}
+          AND stage_reached IN ('hard_stopped', 'stalled_terminal')
           AND loop_circuit_tripped = 1
           AND resolved_at IS NULL
           AND detected_at_ms >= ${cutoffMs}

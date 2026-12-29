@@ -173,6 +173,29 @@ export class ProjectionStoreThreadNotFoundError extends Schema.TaggedError<Proje
   }
 }
 
+const liveHumanWaitsByThread = new Map<ThreadId, Set<string>>();
+
+export function markLiveHumanWaitSync(threadId: ThreadId, waitKey: string): void {
+  let set = liveHumanWaitsByThread.get(threadId);
+  if (set === undefined) {
+    set = new Set();
+    liveHumanWaitsByThread.set(threadId, set);
+  }
+  set.add(waitKey);
+}
+
+export function clearLiveHumanWaitSync(threadId: ThreadId, waitKey: string): void {
+  const set = liveHumanWaitsByThread.get(threadId);
+  if (set === undefined) return;
+  set.delete(waitKey);
+  if (set.size === 0) liveHumanWaitsByThread.delete(threadId);
+}
+
+export function hasLiveHumanWaitSync(threadId: ThreadId): boolean {
+  const set = liveHumanWaitsByThread.get(threadId);
+  return set !== undefined && set.size > 0;
+}
+
 export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStoreReadError>()(
   "ProjectionStoreReadError",
   {
@@ -3361,6 +3384,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "runtime-request.updated": {
+              const reqKey = `rr:${event.payload.id}`;
+              if (event.payload.status === "pending") {
+                markLiveHumanWaitSync(event.threadId, reqKey);
+              } else {
+                clearLiveHumanWaitSync(event.threadId, reqKey);
+              }
               const payloadJson = yield* encodeRuntimeRequestPayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`

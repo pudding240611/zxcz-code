@@ -246,6 +246,14 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
   }),
 );
 
+const encodeStringArrayJson = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+
+export const SharedAccountKeyResolver = Context.Reference<
+  (providerInstanceId: ProviderInstanceId) => Effect.Effect<ReadonlyArray<string>>
+>("t3/orchestration-v2/LiveRunWatchdogService/SharedAccountKeyResolver", {
+  defaultValue: () => () => Effect.succeed([]),
+});
+
 export const layerUpstreamHealthProbeFromSql = Layer.effect(
   UpstreamHealthProbe,
   Effect.gen(function* () {
@@ -257,9 +265,13 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
         }
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
-        // Aggregate per distinct account_key on the target instance, also checking sibling
-        // instances that share the same non-empty account_key for active open circuits or
-        // half_open probe leases.
+        const resolveSharedKeys = yield* SharedAccountKeyResolver;
+        const externalAccountKeys = (yield* resolveSharedKeys(input.providerInstanceId).pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<string>),
+        )).filter((key) => key.trim().length > 0);
+        const externalKeysJson = encodeStringArrayJson(externalAccountKeys);
+        // Aggregate per distinct account_key on the target instance plus any externally resolved
+        // shared account_keys (even when the target instance has 0 rows of its own).
         return yield* sql<{
           readonly total_accounts: number;
           readonly blocked_accounts: number;
@@ -305,6 +317,13 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
               SELECT DISTINCT account_key
               FROM quota_account_health
               WHERE instance_id = ${input.providerInstanceId}
+              UNION
+              SELECT DISTINCT value AS account_key
+              FROM json_each(${externalKeysJson})
+              WHERE EXISTS (
+                SELECT 1 FROM quota_account_health qh
+                WHERE qh.account_key = value
+              )
             ) AS target
             INNER JOIN quota_account_health AS h
               ON (
@@ -410,6 +429,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         SELECT COUNT(*) AS count
         FROM orchestration_v2_stall_episodes
         WHERE thread_id = ${threadId}
+          AND stage_reached IN ('hard_stopped', 'stalled_terminal')
           AND detected_at_ms >= ${cutoffMs}
       `;
       return rows[0]?.count ?? 0;
@@ -421,7 +441,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       readonly threadId: ThreadId;
       readonly runId: RunId;
       readonly stallReason: StallReason;
-      readonly stageReached: "hard_stopped" | "stalled_terminal";
+      readonly stageReached: "hard_stop_pending" | "hard_stopped" | "stalled_terminal";
       readonly remoteStopConfirmed: boolean | null;
       readonly loopCircuitTripped: boolean;
       readonly detail: string;
@@ -633,13 +653,14 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       WHERE episode_id = ${tier2EpisodeId}
     `.pipe(Effect.ignore);
 
-    // Pre-write the Tier 2 stall episode before issuing the interrupt so a crash between
-    // run termination and post-stop bookkeeping cannot lose the 3-strike circuit count.
+    // Pre-write a non-counting hard_stop_pending marker before issuing the interrupt so a crash
+    // before interrupt never trips circuit breakers, while a crash after interrupt is promoted
+    // to hard_stopped on recovery/reconciliation.
     yield* recordStallEpisode({
       threadId: current.threadId,
       runId: current.runId,
       stallReason,
-      stageReached: "hard_stopped",
+      stageReached: "hard_stop_pending",
       remoteStopConfirmed: null,
       loopCircuitTripped,
       detail: stallReasonLabel(stallReason),
@@ -737,28 +758,33 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       }
     }
 
-    // Reconcile the pre-written Tier 2 episode: finalize timestamp/remoteStopConfirmed if the run
-    // reached a terminal status, or remove it if the run remained active (Tier 3 will take over).
-    const postStopRun = yield* projections
+    // Reconcile the pre-written hard_stop_pending marker: promote to hard_stopped if confirmed
+    // terminal, delete if confirmed still active, and KEEP pending if getRun failed so the next
+    // sweep/recovery reconciliation can promote it once DB reads recover.
+    const postStopRunOpt = yield* projections
       .getRun(current.threadId, current.runId)
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (
-      postStopRun !== undefined &&
-      postStopRun.status !== "preparing" &&
-      postStopRun.status !== "starting" &&
-      postStopRun.status !== "running" &&
-      postStopRun.status !== "waiting"
-    ) {
-      const terminalMs = DateTime.toEpochMillis(postStopRun.completedAt ?? now);
-      yield* sql`
-        UPDATE orchestration_v2_stall_episodes
-        SET
-          remote_stop_confirmed = ${remoteStopConfirmed === null ? null : remoteStopConfirmed ? 1 : 0},
-          detected_at_ms = ${terminalMs}
-        WHERE episode_id = ${tier2EpisodeId}
-      `.pipe(Effect.ignore);
-    } else {
-      yield* clearPrewrittenTier2Episode;
+      .pipe(Effect.option);
+    if (Option.isSome(postStopRunOpt)) {
+      const postStopRun = postStopRunOpt.value;
+      if (
+        postStopRun !== undefined &&
+        postStopRun.status !== "preparing" &&
+        postStopRun.status !== "starting" &&
+        postStopRun.status !== "running" &&
+        postStopRun.status !== "waiting"
+      ) {
+        const terminalMs = DateTime.toEpochMillis(postStopRun.completedAt ?? now);
+        yield* sql`
+          UPDATE orchestration_v2_stall_episodes
+          SET
+            stage_reached = 'hard_stopped',
+            remote_stop_confirmed = ${remoteStopConfirmed === null ? null : remoteStopConfirmed ? 1 : 0},
+            detected_at_ms = ${terminalMs}
+          WHERE episode_id = ${tier2EpisodeId}
+        `.pipe(Effect.ignore);
+      } else {
+        yield* clearPrewrittenTier2Episode;
+      }
     }
 
     return true;
@@ -1006,6 +1032,27 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   const reconcileMissingStallEpisodes = Effect.fn(
     "LiveRunWatchdogService.reconcileMissingStallEpisodes",
   )(function* (now: DateTime.Utc) {
+    // Two-phase Tier 2 reconciliation: promote hard_stop_pending episodes whose run actually
+    // reached interrupted/failed, and clean up stale ones whose run completed or never stopped.
+    yield* sql`
+      UPDATE orchestration_v2_stall_episodes
+      SET stage_reached = 'hard_stopped'
+      WHERE stage_reached = 'hard_stop_pending'
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.run_id = orchestration_v2_stall_episodes.run_id
+            AND r.status IN ('interrupted', 'failed')
+        )
+    `.pipe(Effect.ignore);
+    yield* sql`
+      DELETE FROM orchestration_v2_stall_episodes
+      WHERE stage_reached = 'hard_stop_pending'
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.run_id = orchestration_v2_stall_episodes.run_id
+            AND r.status NOT IN ('interrupted', 'failed')
+        )
+    `.pipe(Effect.ignore);
     const fallbackNowMs = DateTime.toEpochMillis(now);
     const fallbackCreatedAt = DateTime.formatIso(now);
     const missing = yield* sql<{
