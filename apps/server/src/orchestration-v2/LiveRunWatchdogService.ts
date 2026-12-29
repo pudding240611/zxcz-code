@@ -41,7 +41,7 @@ export interface StallEpisodeRecord {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly stallReason: StallReason;
-  readonly stageReached: "stalled_terminal";
+  readonly stageReached: "hard_stopped" | "stalled_terminal";
   readonly remoteStopConfirmed: boolean | null;
   readonly loopCircuitTripped: boolean;
   readonly detail: string | null;
@@ -78,8 +78,6 @@ export class LiveRunWatchdogError extends Schema.TaggedError<LiveRunWatchdogErro
     return `Live run watchdog failed during ${this.operation}.`;
   }
 }
-
-const isLiveRunWatchdogError = Schema.is(LiveRunWatchdogError);
 
 export class RemoteActiveJobProbe extends Context.Service<
   RemoteActiveJobProbe,
@@ -153,12 +151,14 @@ function rowToStallEpisode(row: StallEpisodeRow): StallEpisodeRecord {
     row.stall_reason === "max_runtime_exceeded"
       ? row.stall_reason
       : "idle_timeout";
+  const stageReached: StallEpisodeRecord["stageReached"] =
+    row.stage_reached === "hard_stopped" ? "hard_stopped" : "stalled_terminal";
   return {
     episodeId: row.episode_id,
     threadId: ThreadId.make(row.thread_id),
     runId: RunId.make(row.run_id),
     stallReason,
-    stageReached: "stalled_terminal",
+    stageReached,
     remoteStopConfirmed:
       row.remote_stop_confirmed === null ? null : row.remote_stop_confirmed === 1,
     loopCircuitTripped: row.loop_circuit_tripped === 1,
@@ -180,17 +180,16 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
         if (!(remoteRoutes instanceof RemoteBinding.RemoteRoutes)) {
           return "inactive" as const;
         }
-        const hasRemoteBinding =
-          remoteRoutes.hasActiveRoute(input.threadId) ||
-          remoteRoutes.hasPendingStop(input.threadId);
-        if (!hasRemoteBinding) {
+        const hasActiveRoute = remoteRoutes.hasActiveRoute(input.threadId);
+        const hasPendingStop = remoteRoutes.hasPendingStop(input.threadId);
+        if (!hasActiveRoute && !hasPendingStop) {
           return "inactive" as const;
         }
         const ownerRunId = remoteRoutes.getStopTargetOwnerRunId(input.threadId);
         if (ownerRunId !== undefined && ownerRunId !== null && ownerRunId !== input.runId) {
           return "inactive" as const;
         }
-        return yield* sql<{ readonly active_job: number }>`
+        const localActiveJob = yield* sql<{ readonly active_job: number }>`
           SELECT EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_turn_items ti
@@ -199,15 +198,27 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
               AND ti.status IN ('pending', 'running')
           ) AS active_job
         `.pipe(
-          Effect.map((rows) =>
-            rows[0]?.active_job === 1 ? ("active" as const) : ("inactive" as const),
-          ),
+          Effect.map((rows) => rows[0]?.active_job === 1),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
-            () => Effect.succeed("unknown" as const),
+            () => Effect.succeed(null),
           ),
-          Effect.orElseSucceed(() => "unknown" as const),
+          Effect.orElseSucceed(() => null),
         );
+        if (localActiveJob === true) {
+          return "active" as const;
+        }
+        // When a remote route is live/pending-stop for this run but no local tool item proves
+        // runner-side quiet jobs have finished, treat as "unknown" so bounded lease protects it.
+        const liveProxy = remoteRoutes.get(input.threadId);
+        if (
+          localActiveJob === null ||
+          hasPendingStop ||
+          (liveProxy !== null && liveProxy !== undefined)
+        ) {
+          return "unknown" as const;
+        }
+        return "inactive" as const;
       }),
     });
   }),
@@ -224,29 +235,48 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
         }
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
-        return yield* sql<{ readonly total: number; readonly degraded: number }>`
+        // Aggregate per distinct account_key so an expired model-level row on the same account
+        // cannot mask an active account-level open circuit or cooldown.
+        return yield* sql<{
+          readonly total_accounts: number;
+          readonly blocked_accounts: number;
+        }>`
           SELECT
-            COUNT(*) AS total,
-            SUM(
-              CASE
-                WHEN cooldown_until_ms > ${nowMs}
-                  OR (
-                    circuit_state = 'open'
-                    AND (circuit_half_open_until_ms IS NULL OR circuit_half_open_until_ms > ${nowMs})
+            COUNT(*) AS total_accounts,
+            SUM(is_account_blocked) AS blocked_accounts
+          FROM (
+            SELECT
+              account_key,
+              MAX(
+                CASE
+                  WHEN (
+                    failed_models_json IS NULL
+                    OR failed_models_json = ''
+                    OR failed_models_json = '[]'
                   )
-                THEN 1
-                ELSE 0
-              END
-            ) AS degraded
-          FROM quota_account_health
-          WHERE instance_id = ${input.providerInstanceId}
+                  AND (
+                    cooldown_until_ms > ${nowMs}
+                    OR (
+                      circuit_state = 'open'
+                      AND (
+                        circuit_half_open_until_ms IS NULL
+                        OR circuit_half_open_until_ms > ${nowMs}
+                      )
+                    )
+                  )
+                  THEN 1
+                  ELSE 0
+                END
+              ) AS is_account_blocked
+            FROM quota_account_health
+            WHERE instance_id = ${input.providerInstanceId}
+            GROUP BY account_key
+          )
         `.pipe(
           Effect.map((rows) => {
-            const total = rows[0]?.total ?? 0;
-            const degraded = rows[0]?.degraded ?? 0;
-            return total > 0 && degraded >= total
-              ? ("degraded_wl4" as const)
-              : ("healthy" as const);
+            const total = rows[0]?.total_accounts ?? 0;
+            const blocked = rows[0]?.blocked_accounts ?? 0;
+            return total > 0 && blocked >= total ? ("degraded_wl4" as const) : ("healthy" as const);
           }),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
@@ -281,6 +311,45 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   const trackStatesRef = yield* Ref.make(new Map<RunId, RunWatchdogTrackState>());
   const remoteStopConfirmedByRunRef = yield* Ref.make(new Map<RunId, boolean>());
 
+  const hasPendingHumanWaitForRun = Effect.fn("LiveRunWatchdogService.hasPendingHumanWaitForRun")(
+    function* (candidate: ProjectionStore.ProjectionLiveRunWatchdogCandidate) {
+      const rows = yield* sql<{ readonly waiting: number }>`
+        SELECT (
+          EXISTS (
+            SELECT 1
+            FROM orchestration_v2_projection_runtime_requests rr
+            LEFT JOIN orchestration_v2_projection_nodes n
+              ON n.node_id = rr.node_id
+            WHERE rr.thread_id = ${candidate.threadId}
+              AND rr.status = 'pending'
+              AND (
+                (${candidate.providerTurnId} IS NOT NULL AND rr.provider_turn_id = ${candidate.providerTurnId})
+                OR (rr.provider_turn_id IS NULL AND n.run_id = ${candidate.runId})
+              )
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM orchestration_v2_projection_turn_items secret_ti
+            WHERE secret_ti.run_id = ${candidate.runId}
+              AND secret_ti.type = 'secret_request'
+              AND secret_ti.status IN ('pending', 'waiting')
+              AND (
+                NOT json_valid(secret_ti.payload_json)
+                OR json_extract(secret_ti.payload_json, '$.secretStatus') IS NULL
+                OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
+              )
+              AND (
+                ${candidate.providerTurnId} IS NULL
+                OR secret_ti.provider_turn_id IS NULL
+                OR secret_ti.provider_turn_id = ${candidate.providerTurnId}
+              )
+          )
+        ) AS waiting
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly waiting: number }>));
+      return rows[0]?.waiting === 1;
+    },
+  );
+
   const countRecentStallEpisodes = Effect.fn("LiveRunWatchdogService.countRecentStallEpisodes")(
     function* (threadId: ThreadId, nowMs: number) {
       const cutoffMs = nowMs - thresholds.stallEpisodeWindowMs;
@@ -299,6 +368,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       readonly threadId: ThreadId;
       readonly runId: RunId;
       readonly stallReason: StallReason;
+      readonly stageReached: "hard_stopped" | "stalled_terminal";
       readonly remoteStopConfirmed: boolean | null;
       readonly loopCircuitTripped: boolean;
       readonly detail: string;
@@ -325,7 +395,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         ${input.threadId},
         ${input.runId},
         ${input.stallReason},
-        ${"stalled_terminal"},
+        ${input.stageReached},
         ${input.remoteStopConfirmed === null ? null : input.remoteStopConfirmed ? 1 : 0},
         ${input.loopCircuitTripped ? 1 : 0},
         ${input.detail},
@@ -350,19 +420,22 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
   // In-place steer only: never falls back to restarting or opening a new turn.
   const sendSoftProbe = Effect.fn("LiveRunWatchdogService.sendSoftProbe")(function* (
     candidate: ProjectionStore.ProjectionLiveRunWatchdogCandidate,
-  ): Effect.fn.Return<void> {
+  ): Effect.fn.Return<boolean> {
     if (
       Option.isNone(sessionsOpt) ||
       candidate.providerSessionId === null ||
       candidate.providerThreadId === null ||
       candidate.providerTurnId === null
     ) {
-      return;
+      return true;
+    }
+    if (yield* hasPendingHumanWaitForRun(candidate)) {
+      return false;
     }
     const sessionOpt = yield* sessionsOpt.value
       .get(candidate.providerSessionId)
       .pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isNone(sessionOpt)) return;
+    if (Option.isNone(sessionOpt)) return true;
 
     const contextOpt = yield* projections
       .getProviderControlContext(candidate.threadId, {
@@ -373,7 +446,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         Effect.asSome,
         Effect.orElseSucceed(() => Option.none()),
       );
-    if (Option.isNone(contextOpt)) return;
+    if (Option.isNone(contextOpt)) return true;
 
     const { providerThread, providerTurn, run } = contextOpt.value;
     if (
@@ -384,7 +457,12 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       run.id !== candidate.runId ||
       run.activeAttemptId !== candidate.activeAttemptId
     ) {
-      return;
+      return false;
+    }
+
+    // Re-check immediately before dispatching steer to close post-scan approval race.
+    if (yield* hasPendingHumanWaitForRun(candidate)) {
+      return false;
     }
 
     yield* sessionOpt.value
@@ -415,14 +493,19 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         ),
         Effect.orElseSucceed(() => undefined),
       );
+    return true;
   });
 
-  const executeHardStop = Effect.fn("LiveRunWatchdogService.executeHardStop")(function* (
-    candidate: ProjectionStore.ProjectionLiveRunWatchdogCandidate,
-  ): Effect.fn.Return<boolean> {
+  const executeHardStop = Effect.fn("LiveRunWatchdogService.executeHardStop")(function* (input: {
+    readonly candidate: ProjectionStore.ProjectionLiveRunWatchdogCandidate;
+    readonly stallReason: StallReason;
+    readonly trackState: RunWatchdogTrackState;
+    readonly recentStallEpisodesCount: number;
+    readonly now: DateTime.Utc;
+  }): Effect.fn.Return<boolean, LiveRunWatchdogError> {
+    const { candidate, stallReason, trackState, recentStallEpisodesCount, now } = input;
     if (Option.isNone(turnControlOpt)) return true;
 
-    // Re-verify run/attempt identity, progress, human wait, and WL4 immediately before stopping.
     const refreshedCandidates =
       projections.listLiveRunWatchdogCandidates === undefined
         ? []
@@ -438,7 +521,8 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       current === undefined ||
       current.activeAttemptId !== candidate.activeAttemptId ||
       current.awaitingHuman ||
-      current.lastProgressAtMs > candidate.lastProgressAtMs
+      (stallReason !== "max_runtime_exceeded" &&
+        current.lastProgressAtMs > candidate.lastProgressAtMs)
     ) {
       return false;
     }
@@ -456,7 +540,36 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       }
     }
 
+    // Re-check remote active job immediately before Tier 2 hard-stop (bounded by maxHold/maxRuntime).
+    if (stallReason !== "max_runtime_exceeded" && Option.isSome(remoteJobProbeOpt)) {
+      const nowMs = DateTime.toEpochMillis(now);
+      const runtimeCeilingMs =
+        current.startedAtMs + trackState.pausedDurationMs + thresholds.maxRuntimeMs;
+      const holdStartMs = trackState.remoteHoldStartedAtMs ?? nowMs;
+      const maxHoldUntilMs = Math.min(
+        holdStartMs + thresholds.remoteJobMaxHoldMs,
+        runtimeCeilingMs,
+      );
+      if (nowMs < maxHoldUntilMs) {
+        const remoteState = yield* remoteJobProbeOpt.value
+          .getRemoteJobState({
+            threadId: current.threadId,
+            runId: current.runId,
+          })
+          .pipe(Effect.orElseSucceed(() => "unknown" as const));
+        if (remoteState !== "inactive") {
+          return false;
+        }
+      }
+    }
+
+    // Final synchronous SQL guard right before dispatching hard stop.
+    if (yield* hasPendingHumanWaitForRun(current)) {
+      return false;
+    }
+
     const turnControl = turnControlOpt.value;
+    let remoteStopConfirmed: boolean | null = null;
 
     if (
       current.providerSessionId !== null &&
@@ -487,34 +600,69 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           ),
           Effect.orElseSucceed(() => false),
         );
+      remoteStopConfirmed = confirmed;
       yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
         new Map(map).set(current.runId, confirmed),
       );
     } else if (turnControl.stopRemoteWorkspace !== undefined) {
-      const confirmed = yield* turnControl
-        .stopRemoteWorkspace({
-          threadId: current.threadId,
-          targetRunId: current.runId,
-          routeOwnerRunId: current.runId,
-          warnRunId: current.runId,
-        })
-        .pipe(
-          Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
-          Effect.map(Option.isSome),
-          Effect.catchCauseIf(
-            (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              Effect.logWarning("orchestration-v2.watchdog.remote-stop-unconfirmed", {
-                threadId: current.threadId,
-                runId: current.runId,
-                cause: Cause.pretty(cause),
-              }).pipe(Effect.as(false)),
-          ),
-          Effect.orElseSucceed(() => false),
+      const remoteRoutes = Option.isSome(sessionsOpt) ? sessionsOpt.value.remoteRoutes : undefined;
+      const explicitOwnerMatch =
+        remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+        remoteRoutes.getStopTargetOwnerRunId(current.threadId) === current.runId;
+      if (explicitOwnerMatch) {
+        const confirmed = yield* turnControl
+          .stopRemoteWorkspace({
+            threadId: current.threadId,
+            targetRunId: current.runId,
+            routeOwnerRunId: current.runId,
+            warnRunId: current.runId,
+            strictOwnerMatch: true,
+          })
+          .pipe(
+            Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
+            Effect.map(Option.isSome),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning("orchestration-v2.watchdog.remote-stop-unconfirmed", {
+                  threadId: current.threadId,
+                  runId: current.runId,
+                  cause: Cause.pretty(cause),
+                }).pipe(Effect.as(false)),
+            ),
+            Effect.orElseSucceed(() => false),
+          );
+        remoteStopConfirmed = confirmed;
+        yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
+          new Map(map).set(current.runId, confirmed),
         );
-      yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
-        new Map(map).set(current.runId, confirmed),
-      );
+      }
+    }
+
+    // If the run responded to Tier 2 interrupt and reached a terminal status, record the episode
+    // so 3-strike loop protection still counts it accurately.
+    const postStopRun = yield* projections
+      .getRun(current.threadId, current.runId)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (
+      postStopRun !== undefined &&
+      postStopRun.status !== "preparing" &&
+      postStopRun.status !== "starting" &&
+      postStopRun.status !== "running" &&
+      postStopRun.status !== "waiting"
+    ) {
+      const loopCircuitTripped =
+        recentStallEpisodesCount + 1 >= thresholds.maxConsecutiveStallEpisodes;
+      yield* recordStallEpisode({
+        threadId: current.threadId,
+        runId: current.runId,
+        stallReason,
+        stageReached: "hard_stopped",
+        remoteStopConfirmed,
+        loopCircuitTripped,
+        detail: stallReasonLabel(stallReason),
+        now,
+      });
     }
 
     return true;
@@ -597,6 +745,94 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         },
       });
 
+      // Terminalize associated running attempt, root node, and provider turn so no dangling
+      // running child records remain after Tier 3 fallback.
+      const childRecords = yield* projections
+        .getThreadRecords(input.candidate.threadId, ["attempts", "nodes", "providerTurns"], {
+          runIds: [storedRun.id],
+          ...(storedRun.activeAttemptId === null
+            ? {}
+            : { providerTurnAttemptIds: [storedRun.activeAttemptId] }),
+        })
+        .pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("orchestration-v2.watchdog.load-child-records-failed", {
+              threadId: input.candidate.threadId,
+              runId: storedRun.id,
+              cause,
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+
+      if (childRecords !== null) {
+        for (const attempt of childRecords.attempts) {
+          if (
+            attempt.runId === storedRun.id &&
+            (attempt.status === "pending" || attempt.status === "running")
+          ) {
+            events.push({
+              id: EventId.make(`event:watchdog-stalled-attempt:${attempt.id}:${nowMs}`),
+              type: "run-attempt.updated",
+              threadId: input.candidate.threadId,
+              runId: storedRun.id,
+              nodeId: attempt.rootNodeId,
+              providerInstanceId: storedRun.providerInstanceId,
+              occurredAt: input.now,
+              payload: {
+                ...attempt,
+                status: "failed",
+                completedAt: input.now,
+              },
+            });
+          }
+        }
+        for (const node of childRecords.nodes) {
+          if (
+            node.runId === storedRun.id &&
+            (node.id === storedRun.rootNodeId || node.rootNodeId === storedRun.rootNodeId) &&
+            (node.status === "pending" || node.status === "running" || node.status === "waiting")
+          ) {
+            events.push({
+              id: EventId.make(`event:watchdog-stalled-node:${node.id}:${nowMs}`),
+              type: "node.updated",
+              threadId: input.candidate.threadId,
+              runId: storedRun.id,
+              nodeId: node.id,
+              providerInstanceId: storedRun.providerInstanceId,
+              occurredAt: input.now,
+              payload: {
+                ...node,
+                status: "failed",
+                completedAt: input.now,
+              },
+            });
+          }
+        }
+        for (const turn of childRecords.providerTurns) {
+          if (
+            turn.runAttemptId !== null &&
+            turn.runAttemptId === storedRun.activeAttemptId &&
+            (turn.status === "pending" || turn.status === "running")
+          ) {
+            events.push({
+              id: EventId.make(`event:watchdog-stalled-turn:${turn.id}:${nowMs}`),
+              type: "provider-turn.updated",
+              threadId: input.candidate.threadId,
+              runId: storedRun.id,
+              nodeId: turn.nodeId,
+              providerInstanceId: storedRun.providerInstanceId,
+              occurredAt: input.now,
+              payload: {
+                ...turn,
+                status: "failed",
+                completedAt: input.now,
+              },
+            });
+          }
+        }
+      }
+
       events.push({
         id: EventId.make(`event:watchdog-stalled-run:${storedRun.id}:${nowMs}`),
         type: "run.updated",
@@ -611,114 +847,58 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         },
       });
 
-      // Re-verify human wait and attempt identity right before committing terminal state.
-      const refreshedCandidates =
-        projections.listLiveRunWatchdogCandidates === undefined
-          ? []
-          : yield* projections
-              .listLiveRunWatchdogCandidates()
-              .pipe(
-                Effect.orElseSucceed(
-                  () => [] as ReadonlyArray<ProjectionStore.ProjectionLiveRunWatchdogCandidate>,
-                ),
-              );
-      const liveMatch = refreshedCandidates.find((entry) => entry.runId === input.candidate.runId);
-      if (
-        liveMatch === undefined ||
-        liveMatch.awaitingHuman ||
-        liveMatch.activeAttemptId !== input.candidate.activeAttemptId ||
-        liveMatch.runStatus !== input.candidate.runStatus
-      ) {
+      // Use EventSink's own transaction boundary via `onlyIf` (never wrap EventSink in an outer
+      // sql.withTransaction) so subscribers never observe phantom events on rollback.
+      const guardStillCurrentAndNotWaiting = Effect.gen(function* () {
+        const currentRun = yield* projections
+          .getRun(input.candidate.threadId, storedRun.id)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (
+          currentRun === undefined ||
+          currentRun.status !== input.candidate.runStatus ||
+          currentRun.activeAttemptId !== input.candidate.activeAttemptId
+        ) {
+          return false;
+        }
+        return !(yield* hasPendingHumanWaitForRun(input.candidate));
+      });
+
+      const committed = yield* eventSink
+        .writeWithEffects({
+          onlyIf: guardStillCurrentAndNotWaiting,
+          events,
+          effects: [],
+        })
+        .pipe(
+          Effect.map((storedEvents) => storedEvents.length > 0),
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("orchestration-v2.watchdog.terminalize-write-failed", {
+                threadId: input.candidate.threadId,
+                runId: storedRun.id,
+                cause: Cause.pretty(cause),
+              }).pipe(Effect.as(false)),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+
+      if (!committed) {
         return false;
       }
 
-      return yield* sql
-        .withTransaction(
-          Effect.gen(function* () {
-            let committed = false;
-            if (input.candidate.activeAttemptId !== null) {
-              const writeResult = yield* eventSink
-                .writeIfRunCurrent({
-                  threadId: input.candidate.threadId,
-                  runId: storedRun.id,
-                  activeAttemptId: input.candidate.activeAttemptId,
-                  expectedStatus: input.candidate.runStatus,
-                  events,
-                })
-                .pipe(
-                  Effect.map((res) => res.committed),
-                  Effect.catchCauseIf(
-                    (cause) => !Cause.hasInterruptsOnly(cause),
-                    (cause) =>
-                      Effect.logWarning("orchestration-v2.watchdog.terminalize-write-failed", {
-                        threadId: input.candidate.threadId,
-                        runId: storedRun.id,
-                        cause: Cause.pretty(cause),
-                      }).pipe(Effect.as(false)),
-                  ),
-                  Effect.orElseSucceed(() => false),
-                );
-              committed = writeResult;
-            } else {
-              const writeResult = yield* eventSink
-                .writeWithEffects({
-                  onlyIf: projections.getRun(input.candidate.threadId, storedRun.id).pipe(
-                    Effect.map(
-                      (currentRun) =>
-                        currentRun !== undefined &&
-                        currentRun.status === input.candidate.runStatus &&
-                        currentRun.activeAttemptId === null,
-                    ),
-                    Effect.orElseSucceed(() => false),
-                  ),
-                  events,
-                  effects: [],
-                })
-                .pipe(
-                  Effect.map((storedEvents) => storedEvents.length > 0),
-                  Effect.catchCauseIf(
-                    (cause) => !Cause.hasInterruptsOnly(cause),
-                    (cause) =>
-                      Effect.logWarning("orchestration-v2.watchdog.terminalize-write-failed", {
-                        threadId: input.candidate.threadId,
-                        runId: storedRun.id,
-                        cause: Cause.pretty(cause),
-                      }).pipe(Effect.as(false)),
-                  ),
-                  Effect.orElseSucceed(() => false),
-                );
-              committed = writeResult;
-            }
+      yield* recordStallEpisode({
+        threadId: input.candidate.threadId,
+        runId: input.candidate.runId,
+        stallReason: input.stallReason,
+        stageReached: "stalled_terminal",
+        remoteStopConfirmed,
+        loopCircuitTripped: input.loopCircuitTripped,
+        detail,
+        now: input.now,
+      });
 
-            if (!committed) {
-              return false;
-            }
-
-            yield* recordStallEpisode({
-              threadId: input.candidate.threadId,
-              runId: input.candidate.runId,
-              stallReason: input.stallReason,
-              remoteStopConfirmed,
-              loopCircuitTripped: input.loopCircuitTripped,
-              detail,
-              now: input.now,
-            });
-
-            return true;
-          }),
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            isLiveRunWatchdogError(cause)
-              ? cause
-              : new LiveRunWatchdogError({
-                  operation: "record-stall-episode",
-                  threadId: input.candidate.threadId,
-                  runId: input.candidate.runId,
-                  cause,
-                }),
-          ),
-        );
+      return true;
     },
   );
 
@@ -779,6 +959,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             activeAttemptId: candidate.activeAttemptId,
             runStatus: candidate.runStatus,
             startedAtMs: candidate.startedAtMs,
+            attemptStartedAtMs: candidate.attemptStartedAtMs,
             hasFirstProgressEvent: candidate.hasFirstProgressEvent,
             lastProgressAtMs: candidate.lastProgressAtMs,
             awaitingHuman: candidate.awaitingHuman,
@@ -804,12 +985,23 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           case "extend_remote_hold":
             extendedRemoteHolds += 1;
             break;
-          case "soft_probe":
-            softProbesSent += 1;
-            yield* sendSoftProbe(candidate);
+          case "soft_probe": {
+            const sent = yield* sendSoftProbe(candidate);
+            if (sent) {
+              softProbesSent += 1;
+            } else if (previousState !== undefined) {
+              stateToPersist = previousState;
+            }
             break;
+          }
           case "hard_stop": {
-            const stopped = yield* executeHardStop(candidate);
+            const stopped = yield* executeHardStop({
+              candidate,
+              stallReason: decision.action.stallReason,
+              trackState: decision.nextState,
+              recentStallEpisodesCount,
+              now,
+            });
             if (stopped) {
               hardStopsSent += 1;
             } else if (previousState !== undefined) {

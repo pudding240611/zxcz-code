@@ -663,6 +663,7 @@ export interface ProjectionLiveRunWatchdogCandidate {
   readonly providerThreadId: ProviderThreadId | null;
   readonly providerTurnId: ProviderTurnId | null;
   readonly startedAtMs: number;
+  readonly attemptStartedAtMs: number;
   readonly hasFirstProgressEvent: boolean;
   readonly lastProgressAtMs: number;
   readonly awaitingHuman: boolean;
@@ -10681,6 +10682,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly started_at: string | null;
         readonly attempt_provider_thread_id: string | null;
         readonly attempt_provider_turn_id: string | null;
+        readonly attempt_started_at: string | null;
         readonly provider_session_id: string | null;
         readonly latest_item_updated_at: string | null;
         readonly latest_assistant_message_updated_at: string | null;
@@ -10700,18 +10702,42 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(r.payload_json, '$.startedAt') AS started_at,
             a.provider_thread_id AS attempt_provider_thread_id,
             a.provider_turn_id AS attempt_provider_turn_id,
+            CASE WHEN json_valid(a.payload_json)
+              THEN json_extract(a.payload_json, '$.startedAt')
+              ELSE NULL END AS attempt_started_at,
             pt.provider_session_id AS provider_session_id,
             (
               SELECT MAX(ti.updated_at)
               FROM orchestration_v2_projection_turn_items ti
               WHERE ti.run_id = r.run_id
                 AND ti.type != 'user_message'
-                AND (a.provider_turn_id IS NULL OR ti.provider_turn_id IS NULL OR ti.provider_turn_id = a.provider_turn_id)
+                AND (
+                  a.provider_turn_id IS NULL
+                  OR ti.provider_turn_id = a.provider_turn_id
+                  OR (
+                    ti.provider_turn_id IS NULL
+                    AND ti.updated_at >= COALESCE(
+                      CASE WHEN json_valid(a.payload_json)
+                        THEN json_extract(a.payload_json, '$.startedAt')
+                        ELSE NULL END,
+                      json_extract(r.payload_json, '$.startedAt'),
+                      r.requested_at
+                    )
+                  )
+                )
             ) AS latest_item_updated_at,
             (
               SELECT MAX(m.updated_at)
               FROM orchestration_v2_projection_messages m
-              WHERE m.run_id = r.run_id AND m.role = 'assistant'
+              WHERE m.run_id = r.run_id
+                AND m.role = 'assistant'
+                AND m.updated_at >= COALESCE(
+                  CASE WHEN json_valid(a.payload_json)
+                    THEN json_extract(a.payload_json, '$.startedAt')
+                    ELSE NULL END,
+                  json_extract(r.payload_json, '$.startedAt'),
+                  r.requested_at
+                )
             ) AS latest_assistant_message_updated_at,
             EXISTS (
               SELECT 1
@@ -10722,12 +10748,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             EXISTS (
               SELECT 1
               FROM orchestration_v2_projection_runtime_requests rr
+              LEFT JOIN orchestration_v2_projection_nodes n
+                ON n.node_id = rr.node_id
               WHERE rr.thread_id = r.thread_id
                 AND rr.status = 'pending'
                 AND (
-                  a.provider_turn_id IS NULL
-                  OR rr.provider_turn_id IS NULL
-                  OR rr.provider_turn_id = a.provider_turn_id
+                  (a.provider_turn_id IS NOT NULL AND rr.provider_turn_id = a.provider_turn_id)
+                  OR (rr.provider_turn_id IS NULL AND n.run_id = r.run_id)
                 )
             ) AS has_pending_runtime_request,
             EXISTS (
@@ -10771,9 +10798,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           return [];
         }
         const startedAtMs = parseEpochMs(row.started_at) ?? parseEpochMs(row.requested_at) ?? 0;
+        const attemptStartedAtMs = parseEpochMs(row.attempt_started_at) ?? startedAtMs;
         const latestItemMs = parseEpochMs(row.latest_item_updated_at);
         const latestAssistantMs = parseEpochMs(row.latest_assistant_message_updated_at);
-        const lastProgressAtMs = Math.max(startedAtMs, latestItemMs ?? 0, latestAssistantMs ?? 0);
+        const lastProgressAtMs = Math.max(
+          attemptStartedAtMs,
+          latestItemMs ?? 0,
+          latestAssistantMs ?? 0,
+        );
         const providerThreadIdRaw = row.attempt_provider_thread_id ?? row.run_provider_thread_id;
         return [
           {
@@ -10798,6 +10830,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? null
                 : ProviderTurnId.make(row.attempt_provider_turn_id),
             startedAtMs,
+            attemptStartedAtMs,
             hasFirstProgressEvent:
               row.has_provider_turn === 1 || latestItemMs !== null || latestAssistantMs !== null,
             lastProgressAtMs,

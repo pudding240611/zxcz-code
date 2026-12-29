@@ -38,6 +38,7 @@ export interface LiveRunWatchdogSnapshot {
   readonly activeAttemptId?: RunAttemptId | null | undefined;
   readonly runStatus: "preparing" | "starting" | "running";
   readonly startedAtMs: number;
+  readonly attemptStartedAtMs?: number | undefined;
   readonly hasFirstProgressEvent: boolean;
   readonly lastProgressAtMs: number;
   readonly awaitingHuman: boolean;
@@ -124,19 +125,20 @@ function detectStallReason(input: {
   readonly thresholds: RunWatchdogThresholds;
 }): StallReason | null {
   const { snapshot, pausedDurationMs, lastResumedFromHumanAtMs, nowMs, thresholds } = input;
+  const attemptStartedAtMs = snapshot.attemptStartedAtMs ?? snapshot.startedAtMs;
   const totalActiveRuntimeMs = Math.max(0, nowMs - snapshot.startedAtMs - pausedDurationMs);
   if (totalActiveRuntimeMs >= thresholds.maxRuntimeMs) {
     return "max_runtime_exceeded";
   }
   if (!snapshot.hasFirstProgressEvent) {
-    const startupElapsedMs = Math.max(0, nowMs - snapshot.startedAtMs - pausedDurationMs);
+    const startupElapsedMs = Math.max(0, nowMs - attemptStartedAtMs - pausedDurationMs);
     if (startupElapsedMs >= thresholds.startupTimeoutMs) {
       return "startup_timeout";
     }
     return null;
   }
   const idleBaselineMs = Math.max(
-    snapshot.startedAtMs,
+    attemptStartedAtMs,
     snapshot.lastProgressAtMs,
     lastResumedFromHumanAtMs ?? 0,
   );

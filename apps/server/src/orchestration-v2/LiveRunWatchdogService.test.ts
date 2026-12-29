@@ -64,16 +64,30 @@ function seedRunningThread(input: {
     const threadPayload = JSON.stringify({
       id: input.threadId,
       projectId: "project-watchdog",
+      createdBy: "user",
+      creationSource: "web",
       title: "Watchdog test thread",
-      defaultProvider: "codex",
       providerInstanceId,
+      modelSelection: {
+        provider: "codex",
+        providerInstanceId,
+        model: "gpt-6.2-sol",
+      },
       runtimeMode: "full-access",
       interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: input.providerThreadId,
+      forkedFrom: null,
       createdAt: input.startedAtIso,
       updatedAt: input.startedAtIso,
       archivedAt: null,
       deletedAt: null,
-      lineage: { rootThreadId: input.threadId },
+      lineage: {
+        parentThreadId: null,
+        rootThreadId: input.threadId,
+        relationshipToParent: null,
+      },
     });
     const runPayload = JSON.stringify({
       id: input.runId,
@@ -98,14 +112,13 @@ function seedRunningThread(input: {
     });
     const attemptPayload = JSON.stringify({
       id: input.attemptId,
-      threadId: input.threadId,
       runId: input.runId,
       attemptOrdinal: 1,
       rootNodeId: nodeId,
-      provider: "codex",
       providerInstanceId,
       providerThreadId: input.providerThreadId,
       providerTurnId: input.providerTurnId,
+      reason: "initial",
       status: "running",
       startedAt: input.startedAtIso,
       completedAt: null,
@@ -152,6 +165,34 @@ function seedRunningThread(input: {
       ) VALUES (
         ${input.attemptId}, ${input.threadId}, ${input.runId}, 1, ${nodeId}, 'codex',
         ${input.providerThreadId}, ${input.providerTurnId}, 'running', ${attemptPayload}
+      )
+    `;
+    yield* sql`
+      INSERT OR REPLACE INTO orchestration_v2_projection_nodes (
+        node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status,
+        provider_thread_id, provider_turn_id, runtime_request_id, checkpoint_scope_id,
+        started_at, completed_at, payload_json
+      ) VALUES (
+        ${nodeId}, ${input.threadId}, ${input.runId}, NULL, ${nodeId}, 'root_turn', 'running',
+        ${input.providerThreadId}, ${input.providerTurnId}, NULL, NULL,
+        ${input.startedAtIso}, NULL,
+        ${JSON.stringify({
+          id: nodeId,
+          threadId: input.threadId,
+          runId: input.runId,
+          parentNodeId: null,
+          rootNodeId: nodeId,
+          kind: "root_turn",
+          status: "running",
+          countsForRun: true,
+          providerThreadId: input.providerThreadId,
+          providerTurnId: input.providerTurnId,
+          nativeItemRef: null,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: input.startedAtIso,
+          completedAt: null,
+        })}
       )
     `;
     yield* sql`
@@ -236,16 +277,16 @@ describe("LiveRunWatchdogService", () => {
           Layer.provide(ProjectionStore.layer),
           Layer.provide(
             Layer.mock(EventSink.EventSinkV2)({
-              writeIfRunCurrent: (input) =>
-                Ref.update(writtenEventTypes, (curr) => [
-                  ...curr,
-                  ...input.events.map((event) => event.type),
-                ]).pipe(Effect.as({ committed: true, storedEvents: [] })),
               writeWithEffects: (input) =>
-                Ref.update(writtenEventTypes, (curr) => [
-                  ...curr,
-                  ...input.events.map((event) => event.type),
-                ]).pipe(Effect.as([])),
+                Effect.gen(function* () {
+                  const allowed = input.onlyIf === undefined ? true : yield* input.onlyIf;
+                  if (!allowed) return [];
+                  yield* Ref.update(writtenEventTypes, (curr) => [
+                    ...curr,
+                    ...input.events.map((event) => event.type),
+                  ]);
+                  return input.events.map((event) => ({ sequence: 1, event })) as never;
+                }),
             }),
           ),
           Layer.provide(
@@ -298,12 +339,15 @@ describe("LiveRunWatchdogService", () => {
             { turnId: providerTurnId, ownerRunId: runId },
           ]);
 
-          // At 165s (+15s hardStopGraceMs): stalled_terminal recorded in SQLite and EventSink.
+          // At 165s (+15s hardStopGraceMs): stalled_terminal recorded and child records closed.
           yield* TestClock.adjust("15 seconds");
           const s3 = yield* watchdog.sweep;
           assert.strictEqual(s3.stalledTerminalized, 1);
           assert.deepStrictEqual(yield* Ref.get(writtenEventTypes), [
             "turn-item.updated",
+            "run-attempt.updated",
+            "node.updated",
+            "provider-turn.updated",
             "run.updated",
           ]);
 
@@ -346,7 +390,6 @@ describe("LiveRunWatchdogService", () => {
           Layer.provide(ProjectionStore.layer),
           Layer.provide(
             Layer.mock(EventSink.EventSinkV2)({
-              writeIfRunCurrent: () => Effect.succeed({ committed: false, storedEvents: [] }),
               writeWithEffects: () => Effect.succeed([]),
             }),
           ),
@@ -413,8 +456,8 @@ describe("LiveRunWatchdogService", () => {
           Layer.provide(ProjectionStore.layer),
           Layer.provide(
             Layer.mock(EventSink.EventSinkV2)({
-              writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
-              writeWithEffects: () => Effect.succeed([]),
+              writeWithEffects: (input) =>
+                Effect.succeed(input.events.map((event) => ({ sequence: 1, event })) as never),
             }),
           ),
           Layer.provide(
@@ -484,8 +527,8 @@ describe("LiveRunWatchdogService", () => {
       const baseLayer = Layer.mergeAll(
         ProjectionStore.layer,
         Layer.mock(EventSink.EventSinkV2)({
-          writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
-          writeWithEffects: () => Effect.succeed([]),
+          writeWithEffects: (input) =>
+            Effect.succeed(input.events.map((event) => ({ sequence: 1, event })) as never),
         }),
         Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
           interruptAndAwaitTerminal: () => Effect.void,
@@ -536,35 +579,104 @@ describe("LiveRunWatchdogService", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("SQL upstream health probe detects WL4 pool-wide open circuit or cooldown", () =>
-    Effect.gen(function* () {
-      const nowMs = Date.parse(BASE_TIME_ISO);
-      yield* TestClock.setTime(nowMs);
-      yield* runMigrations();
-      const sql = yield* SqlClient.SqlClient;
+  it.effect(
+    "SQL upstream health probe aggregates per account_key even with expired model rows present",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = Date.parse(BASE_TIME_ISO);
+        yield* TestClock.setTime(nowMs);
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
 
-      yield* sql`
-        INSERT INTO quota_account_health (
-          entity_key, scope, instance_id, account_key, account_kind,
-          failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
-          circuit_state, circuit_failure_count, updated_at_ms
-        ) VALUES (
-          'acct-1', 'default', 'codex', 'acct-1', 'oauth',
-          ${nowMs}, ${nowMs + 60_000}, 3, 'quota',
-          'open', 3, ${nowMs}
-        )
-      `;
+        // Account-level open circuit + expired model-level row on the same account_key.
+        yield* sql`
+          INSERT INTO quota_account_health (
+            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
+            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+            circuit_state, circuit_failure_count, updated_at_ms
+          ) VALUES (
+            'acct-1:account', 'default', 'codex', 'acct-1', 'oauth', NULL,
+            ${nowMs}, ${nowMs + 60_000}, 3, 'quota',
+            'open', 3, ${nowMs}
+          )
+        `;
+        yield* sql`
+          INSERT INTO quota_account_health (
+            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
+            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+            circuit_state, circuit_failure_count, updated_at_ms
+          ) VALUES (
+            'acct-1:model', 'default', 'codex', 'acct-1', 'oauth', '["gpt-6.2-sol"]',
+            ${nowMs - 120_000}, ${nowMs - 60_000}, 1, 'quota',
+            'closed', 0, ${nowMs - 60_000}
+          )
+        `;
 
-      const health = yield* Effect.gen(function* () {
-        const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
-        return yield* probe.getPoolHealth({
-          threadId: ThreadId.make("thread-wl4"),
-          runId: RunId.make("run-wl4"),
-          providerInstanceId: ProviderInstanceId.make("codex"),
+        const health = yield* Effect.gen(function* () {
+          const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
+          return yield* probe.getPoolHealth({
+            threadId: ThreadId.make("thread-wl4"),
+            runId: RunId.make("run-wl4"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          });
+        }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
+
+        assert.strictEqual(health, "degraded_wl4");
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "records StallEpisode when Tier 2 hard_stop successfully interrupts a stalled run and aborts Tier 3 if approval arrives before commit",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        const threadId = ThreadId.make("thread-wd-tier2-ep");
+        const runId = RunId.make("run-wd-tier2-ep");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-tier2-ep"),
+          providerSessionId: ProviderSessionId.make("ps-wd-tier2-ep"),
+          providerThreadId: ProviderThreadId.make("pt-wd-tier2-ep"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-tier2-ep"),
+          startedAtIso: BASE_TIME_ISO,
         });
-      }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
 
-      assert.strictEqual(health, "degraded_wl4");
-    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: () =>
+                sql`
+                  UPDATE orchestration_v2_projection_runs
+                  SET status = 'interrupted',
+                      payload_json = json_set(payload_json, '$.status', 'interrupted')
+                  WHERE run_id = ${runId}
+                `.pipe(Effect.orDie, Effect.asVoid),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.hardStopsSent, 1);
+
+          const episodes = yield* watchdog.listStallEpisodes(threadId);
+          assert.strictEqual(episodes.length, 1);
+          assert.strictEqual(episodes[0]?.stageReached, "hard_stopped");
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

@@ -163,6 +163,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly routeOwnerRunId?: RunId | undefined;
     readonly warnRunId?: RunId | undefined;
     readonly willRetry?: boolean | undefined;
+    readonly strictOwnerMatch?: boolean | undefined;
   }) => Effect.Effect<void, RemoteWorkspaceStopError>;
 }
 
@@ -258,6 +259,7 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
   readonly routeOwnerRunId?: RunId | undefined;
   readonly warnRunId?: RunId | undefined;
   readonly willRetry?: boolean | undefined;
+  readonly strictOwnerMatch?: boolean | undefined;
 }): Effect.fn.Return<CommittedRemoteWorkspaceStopOutcome, RemoteWorkspaceStopError> {
   const mapPersistenceError = (cause: unknown) =>
     new RemoteWorkspaceStopError({
@@ -322,17 +324,21 @@ export const executeCommittedRemoteWorkspaceStop = Effect.fn(
         ).pipe(Effect.mapError(mapPersistenceError), Effect.asVoid);
 
   const unownedRouteAllowed =
-    allowedRunIds.size === 0
-      ? true
-      : Option.isSome(recordsOpt)
-        ? !hasNewerRunAfterAllowed(recordsOpt.value.runs)
-        : false;
+    input.strictOwnerMatch === true
+      ? false
+      : allowedRunIds.size === 0
+        ? true
+        : Option.isSome(recordsOpt)
+          ? !hasNewerRunAfterAllowed(recordsOpt.value.runs)
+          : false;
   const ownerMatches = (actualOwner: RunId | undefined) =>
-    allowedRunIds.size === 0
-      ? true
-      : actualOwner !== undefined
-        ? allowedRunIds.has(actualOwner)
-        : unownedRouteAllowed;
+    input.strictOwnerMatch === true
+      ? actualOwner !== undefined && allowedRunIds.has(actualOwner)
+      : allowedRunIds.size === 0
+        ? true
+        : actualOwner !== undefined
+          ? allowedRunIds.has(actualOwner)
+          : unownedRouteAllowed;
 
   const remoteStop = yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
     input.remoteRoutes,
@@ -1227,6 +1233,7 @@ export const layer: Layer.Layer<
             routeOwnerRunId: input.routeOwnerRunId,
             warnRunId: input.warnRunId,
             willRetry: input.willRetry,
+            strictOwnerMatch: input.strictOwnerMatch,
           });
           if (outcome.state === "remote_state_unknown") {
             return yield* new RemoteWorkspaceStopError({

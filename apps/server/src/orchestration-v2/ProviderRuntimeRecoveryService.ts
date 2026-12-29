@@ -31,6 +31,7 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { DEFAULT_RUN_WATCHDOG_THRESHOLDS } from "./RunWatchdogPolicy.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -225,8 +226,10 @@ export const make = Effect.gen(function* () {
   const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
   const isStallLoopCircuitTripped = Effect.fn(
     "ProviderRuntimeRecoveryService.isStallLoopCircuitTripped",
-  )(function* (threadId: ThreadId) {
+  )(function* (threadId: ThreadId, now: DateTime.Utc) {
     if (Option.isNone(sqlOpt)) return false;
+    const cutoffMs =
+      DateTime.toEpochMillis(now) - DEFAULT_RUN_WATCHDOG_THRESHOLDS.stallEpisodeWindowMs;
     const rows = yield* sqlOpt.value<{ readonly tripped: number }>`
       SELECT EXISTS (
         SELECT 1
@@ -234,6 +237,7 @@ export const make = Effect.gen(function* () {
         WHERE thread_id = ${threadId}
           AND loop_circuit_tripped = 1
           AND resolved_at IS NULL
+          AND detected_at_ms >= ${cutoffMs}
       ) AS tripped
     `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly tripped: number }>));
     return rows[0]?.tripped === 1;
@@ -1155,7 +1159,7 @@ export const make = Effect.gen(function* () {
           : undefined;
       if (
         continuationRun !== undefined &&
-        (yield* isStallLoopCircuitTripped(projection.thread.id))
+        (yield* isStallLoopCircuitTripped(projection.thread.id, now))
       ) {
         yield* Effect.logWarning(
           "Provider runtime recovery skipped automatic continuation because the stall loop circuit breaker is tripped",
@@ -1392,12 +1396,10 @@ export const make = Effect.gen(function* () {
               .continueThreadsAfterServerUpdate
           )
             return;
-          const run = restartContinuationRun(
-            yield* rewindUnacceptedRuns(projection),
-            yield* DateTime.now,
-          );
+          const shutdownNow = yield* DateTime.now;
+          const run = restartContinuationRun(yield* rewindUnacceptedRuns(projection), shutdownNow);
           if (!run) return;
-          if (yield* isStallLoopCircuitTripped(threadId)) {
+          if (yield* isStallLoopCircuitTripped(threadId, shutdownNow)) {
             yield* Effect.logWarning(
               "Provider runtime shutdown skipped automatic continuation because the stall loop circuit breaker is tripped",
               {
