@@ -3608,27 +3608,30 @@ const make = Effect.gen(function* () {
       const reviewIsolatedInstances = new Set<ProviderInstanceId>();
       const reviewBinding = settings.modelOrchestration.roleBindings.review;
       if (settings.modelOrchestration.enabled && reviewBinding !== undefined) {
-        const nonReviewInstances = new Set<ProviderInstanceId>();
-        for (const item of resolveOrchestrationModelChain(settings.modelOrchestration, "primary")) {
-          nonReviewInstances.add(item.instanceId);
-        }
-        for (const [role, binding] of Object.entries(settings.modelOrchestration.roleBindings)) {
-          if (role === "review" || binding === undefined) continue;
-          nonReviewInstances.add(binding.primary.instanceId);
-          for (const fallback of binding.fallbacks ?? []) {
-            nonReviewInstances.add(fallback.instanceId);
+        const primaryChain = resolveOrchestrationModelChain(settings.modelOrchestration, "primary");
+        if (primaryChain.length > 0) {
+          const nonReviewInstances = new Set<ProviderInstanceId>();
+          for (const item of primaryChain) {
+            nonReviewInstances.add(item.instanceId);
           }
-        }
-        const reviewChain = resolveOrchestrationModelChain(settings.modelOrchestration, "review");
-        for (const item of reviewChain) {
-          if (!nonReviewInstances.has(item.instanceId)) {
-            reviewIsolatedInstances.add(item.instanceId);
+          for (const [role, binding] of Object.entries(settings.modelOrchestration.roleBindings)) {
+            if (role === "review" || binding === undefined) continue;
+            nonReviewInstances.add(binding.primary.instanceId);
+            for (const fallback of binding.fallbacks ?? []) {
+              nonReviewInstances.add(fallback.instanceId);
+            }
+          }
+          const reviewChain = resolveOrchestrationModelChain(settings.modelOrchestration, "review");
+          for (const item of reviewChain) {
+            if (!nonReviewInstances.has(item.instanceId)) {
+              reviewIsolatedInstances.add(item.instanceId);
+            }
           }
         }
       }
 
       const driverOrdinals = new Map<string, number>();
-      const accounts: Array<QuotaRoutingAccountSnapshot> = routableProviders.map((provider) => {
+      const evaluated = routableProviders.map((provider) => {
         const ordinal = (driverOrdinals.get(provider.driver) ?? 0) + 1;
         driverOrdinals.set(provider.driver, ordinal);
         const prefix = DRIVER_DISPLAY_PREFIX[provider.driver] ?? "Provider";
@@ -3684,7 +3687,8 @@ const make = Effect.gen(function* () {
             continue;
           }
           if (entry.failureKind !== "auth") {
-            if (entry.resetAt !== undefined && entry.resetAt !== null) {
+            const resetMs = Date.parse(entry.resetAt ?? "");
+            if (Number.isFinite(resetMs) && resetMs > entry.failedAtMs) {
               hasQuotaResetCooldown = true;
             } else {
               hasBurstPauseCooldown = true;
@@ -3741,12 +3745,16 @@ const make = Effect.gen(function* () {
           billingKind === "subscription" && identity.kind === "single"
             ? DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT
             : undefined;
+        const concurrencyCapped =
+          maxConcurrency !== undefined && activeConcurrency >= maxConcurrency;
 
         const limits = provider.usageLimits;
         const limitsCheckedAtMs = Date.parse(limits?.checkedAt ?? "");
         const limitsFresh =
           limits !== undefined &&
+          limits.unavailable === undefined &&
           Number.isFinite(limitsCheckedAtMs) &&
+          limitsCheckedAtMs <= nowMs + 60_000 &&
           nowMs - limitsCheckedAtMs <= DEFAULT_MAX_AGE_MS;
         const rawWindows = limitsFresh ? limits.windows : [];
         const hasCodexPlan =
@@ -3755,13 +3763,17 @@ const make = Effect.gen(function* () {
         const hasClaudePlan =
           provider.driver === "claudeAgent" &&
           rawWindows.some(({ id }) => id === "five_hour" || id === "seven_day");
-        const relevantWindows = rawWindows.filter(
+        // Keep account-wide windows only; single-model / sub-provider windows do not exhaust the whole account.
+        const accountWideWindows = rawWindows.filter(
           (window) =>
             (!hasCodexPlan || window.id !== "individual") &&
-            (!hasClaudePlan || window.id !== "monthly_spend"),
+            (!hasClaudePlan || window.id !== "monthly_spend") &&
+            (window.modelIds === undefined || window.modelIds.length === 0) &&
+            (window.providerIds === undefined || window.providerIds.length === 0) &&
+            !(window.id.startsWith("seven_day_") && window.id !== "seven_day"),
         );
 
-        const fiveHourCandidate = relevantWindows.find(
+        const fiveHourCandidate = accountWideWindows.find(
           (window) =>
             window.id === "five_hour" ||
             (window.windowDurationMins !== undefined &&
@@ -3790,7 +3802,7 @@ const make = Effect.gen(function* () {
                 };
               })();
 
-        const anyWindowExhausted = relevantWindows.some((window) => {
+        const anyWindowExhausted = accountWideWindows.some((window) => {
           const resetMs = Date.parse(window.resetsAt ?? "");
           const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
           return !resetPassed && window.usedPercent >= 100;
@@ -3800,23 +3812,6 @@ const make = Effect.gen(function* () {
           !quotaExhausted &&
           fiveHourUsedPercent !== null &&
           fiveHourUsedPercent >= SESSION_SOFT_THRESHOLD_PERCENT;
-
-        const skipReasons: Array<QuotaRoutingSkipReason> = [];
-        if (circuitBlocking) skipReasons.push("circuit_open");
-        if (maxConcurrency !== undefined && activeConcurrency >= maxConcurrency) {
-          skipReasons.push("concurrency_capped");
-        }
-        if (quotaExhausted) {
-          skipReasons.push("quota_exhausted");
-        } else if (sessionSoftThresholdHit) {
-          skipReasons.push("soft_threshold_handoff");
-        }
-        if (hasBurstPauseCooldown && !quotaExhausted) {
-          skipReasons.push("burst_pause");
-        }
-        if (reviewIsolatedInstances.has(provider.instanceId)) {
-          skipReasons.push("review_isolated");
-        }
 
         const ready =
           provider.enabled &&
@@ -3830,31 +3825,86 @@ const make = Effect.gen(function* () {
             : !ready
               ? "unavailable"
               : "ready";
+        const canAbsorbHandoff =
+          state === "ready" &&
+          !quotaExhausted &&
+          !sessionSoftThresholdHit &&
+          !concurrencyCapped &&
+          !reviewIsolatedInstances.has(provider.instanceId);
         const recent = recentStats.get(provider.instanceId) ?? { count: 0, lastAssignedMs: null };
         const recentAssignmentSharePct =
           totalRecentAssignments > 0
             ? Math.round((recent.count * 100) / totalRecentAssignments)
             : 0;
+
         return {
+          provider,
           slotId,
           accountLabel,
-          driverKind: provider.driver,
           billingKind,
           routingPriority,
           state,
           coolingDownUntil,
           cooldownRemainingMs,
           activeCooldowns,
-          recentAssignments: recent.count,
+          recent,
           recentAssignmentSharePct,
+          circuitBlocking,
+          concurrencyCapped,
+          quotaExhausted,
+          sessionSoftThresholdHit,
+          hasBurstPauseCooldown,
+          canAbsorbHandoff,
+          activeConcurrency,
+          maxConcurrency,
+          fiveHourWindow,
+        };
+      });
+
+      const accounts: Array<QuotaRoutingAccountSnapshot> = evaluated.map((item) => {
+        const hasHandoffTarget =
+          item.sessionSoftThresholdHit &&
+          evaluated.some(
+            (other) =>
+              other.provider.instanceId !== item.provider.instanceId &&
+              other.provider.driver === item.provider.driver &&
+              other.canAbsorbHandoff,
+          );
+        const skipReasons: Array<QuotaRoutingSkipReason> = [];
+        if (item.circuitBlocking) skipReasons.push("circuit_open");
+        if (item.concurrencyCapped) skipReasons.push("concurrency_capped");
+        if (item.quotaExhausted) {
+          skipReasons.push("quota_exhausted");
+        } else if (hasHandoffTarget) {
+          skipReasons.push("soft_threshold_handoff");
+        }
+        if (item.hasBurstPauseCooldown && !item.quotaExhausted) {
+          skipReasons.push("burst_pause");
+        }
+        if (reviewIsolatedInstances.has(item.provider.instanceId)) {
+          skipReasons.push("review_isolated");
+        }
+
+        return {
+          slotId: item.slotId,
+          accountLabel: item.accountLabel,
+          driverKind: item.provider.driver,
+          billingKind: item.billingKind,
+          routingPriority: item.routingPriority,
+          state: item.state,
+          coolingDownUntil: item.coolingDownUntil,
+          cooldownRemainingMs: item.cooldownRemainingMs,
+          activeCooldowns: item.activeCooldowns,
+          recentAssignments: item.recent.count,
+          recentAssignmentSharePct: item.recentAssignmentSharePct,
           lastRecentAssignmentAt:
-            recent.lastAssignedMs !== null
-              ? DateTime.formatIso(DateTime.makeUnsafe(recent.lastAssignedMs))
+            item.recent.lastAssignedMs !== null
+              ? DateTime.formatIso(DateTime.makeUnsafe(item.recent.lastAssignedMs))
               : null,
           skipReasons,
-          activeConcurrency,
-          ...(maxConcurrency === undefined ? {} : { maxConcurrency }),
-          fiveHourWindow,
+          activeConcurrency: item.activeConcurrency,
+          ...(item.maxConcurrency === undefined ? {} : { maxConcurrency: item.maxConcurrency }),
+          fiveHourWindow: item.fiveHourWindow,
         };
       });
 

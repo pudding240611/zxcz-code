@@ -3579,10 +3579,27 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           ],
           profileId: "prof-review",
         });
+        const healthyPeerAccount = makeProvider({
+          id: "codex_healthy_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 20,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-healthy",
+        });
         const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
           softAccount,
           exhaustedAccount,
           reviewAccount,
+          healthyPeerAccount,
         ]);
         const settings = {
           providerInstances: {
@@ -3593,6 +3610,11 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
               routingPriority: 2,
             },
             [reviewAccount.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 3 },
+            [healthyPeerAccount.instanceId]: {
+              driver: codexDriver,
+              enabled: true,
+              routingPriority: 4,
+            },
           },
           modelOrchestration: {
             enabled: true,
@@ -3620,6 +3642,7 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
                     softAccount.instanceId,
                     exhaustedAccount.instanceId,
                     reviewAccount.instanceId,
+                    healthyPeerAccount.instanceId,
                   ]),
               }),
             ),
