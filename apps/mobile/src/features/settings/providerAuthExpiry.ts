@@ -1,6 +1,7 @@
 import {
   isManagedDriverAllowed,
   type ManagedPolicySummary,
+  type ProviderInstanceConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
 
@@ -25,6 +26,28 @@ const AUTH_EXPIRED_PATTERNS: ReadonlyArray<RegExp> = [
 
 const USAGE_PERMISSION_CONTEXT = /\b(?:usage|quota|billing|plan|permission|scope)\b/i;
 
+const CLAUDE_EXTERNAL_AUTH_TYPES = new Set([
+  "apiKey",
+  "customEndpoint",
+  "bedrock",
+  "vertex",
+  "foundry",
+]);
+
+const CLAUDE_EXTERNAL_ENV_NAMES = new Set([
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+]);
+
+let providerFocusNonceCounter = 0;
+
+export function nextProviderFocusNonce(): number {
+  providerFocusNonceCounter += 1;
+  return providerFocusNonceCounter;
+}
+
 export function isProviderAuthExpiredMessage(message: string | null | undefined): boolean {
   if (!message) return false;
   const trimmed = message.trim();
@@ -47,27 +70,53 @@ export function isProviderReauthRequired(provider: ServerProvider | null | undef
   );
 }
 
-export function isProviderAuthExpiryPendingRefresh(input: {
-  readonly authPhase: string | null | undefined;
-  readonly authStartedAtCheckedAt: string | null;
-  readonly providerCheckedAt: string;
-}): boolean {
-  return (
-    input.authPhase === "succeeded" &&
-    input.authStartedAtCheckedAt !== null &&
-    input.providerCheckedAt === input.authStartedAtCheckedAt
-  );
+export function providerAuthEvidenceSignature(provider: ServerProvider): string {
+  return [
+    provider.checkedAt,
+    provider.status,
+    provider.auth.status,
+    provider.message ?? "",
+    provider.usageLimits?.checkedAt ?? "",
+    provider.usageLimits?.unavailable?.message ?? "",
+  ].join("\u0000");
 }
 
+export interface StartedReauthFlow {
+  readonly flowId: string;
+  readonly evidenceSignature: string;
+}
+
+export function isProviderAuthExpiryPendingRefresh(input: {
+  readonly authPhase: string | null | undefined;
+  readonly authFlowId: string | null | undefined;
+  readonly startedFlow: StartedReauthFlow | null;
+  readonly timedOutFlowId: string | null;
+  readonly currentEvidenceSignature: string;
+}): boolean {
+  if (input.authPhase !== "succeeded" || input.startedFlow === null) return false;
+  if (!input.authFlowId || input.authFlowId !== input.startedFlow.flowId) return false;
+  if (input.timedOutFlowId === input.startedFlow.flowId) return false;
+  return input.currentEvidenceSignature === input.startedFlow.evidenceSignature;
+}
+
+export function requiresProviderSignInConfirmation(
+  provider: ServerProvider,
+  input: { readonly signedIn: boolean; readonly reauthRequired: boolean },
+): boolean {
+  if (provider.driver !== "codex" && provider.driver !== "claudeAgent") return false;
+  return input.signedIn || input.reauthRequired || Boolean(provider.auth.email?.trim());
+}
+
+/** Whether mobile can start an interactive in-app authentication flow for this provider. */
 export function canAuthenticateProviderInMobileApp(
   provider: ServerProvider | null | undefined,
 ): boolean {
-  if (!provider) return false;
-  return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
-  );
+  if (!provider || !provider.enabled || !provider.installed) return false;
+  if (provider.setup?.canAuthenticate === true) return true;
+  return provider.driver === "acpRegistry" && provider.setup?.canAuthenticate !== false;
 }
 
+/** Whether the provider renders a row inside Settings -> Providers on mobile. */
 export function hasMobileProviderAccountRow(
   provider: ServerProvider | null | undefined,
   managedPolicy?: ManagedPolicySummary | null,
@@ -75,7 +124,41 @@ export function hasMobileProviderAccountRow(
   if (!provider || !isManagedDriverAllowed(managedPolicy ?? undefined, provider.driver)) {
     return false;
   }
-  return canAuthenticateProviderInMobileApp(provider) || provider.driver === "claudeAgent";
+  return (
+    canAuthenticateProviderInMobileApp(provider) ||
+    (provider.driver === "acpRegistry" && provider.installed) ||
+    provider.driver === "claudeAgent"
+  );
+}
+
+/** Whether deep-linking to Settings -> Providers gives the user an actionable recovery path. */
+export function hasMobileProviderRecoveryAction(
+  provider: ServerProvider | null | undefined,
+  managedPolicy?: ManagedPolicySummary | null,
+): boolean {
+  if (!provider || !hasMobileProviderAccountRow(provider, managedPolicy)) return false;
+  if (canAuthenticateProviderInMobileApp(provider)) return true;
+  if (provider.driver === "claudeAgent") return true;
+  return Boolean(provider.setup?.documentationUrl);
+}
+
+export function resolveClaudeReauthGuidanceKind(
+  provider: ServerProvider,
+  instance?: ProviderInstanceConfig | null,
+): "external_credentials" | "cli_config_dir" {
+  if (
+    provider.setup?.canAuthenticate === false ||
+    Boolean(provider.auth.endpoint) ||
+    (provider.auth.type !== undefined && CLAUDE_EXTERNAL_AUTH_TYPES.has(provider.auth.type)) ||
+    instance?.environment?.some(
+      (entry) =>
+        CLAUDE_EXTERNAL_ENV_NAMES.has(entry.name) &&
+        (typeof entry.value !== "string" || entry.value.trim().length > 0),
+    )
+  ) {
+    return "external_credentials";
+  }
+  return "cli_config_dir";
 }
 
 export function providerAuthExpiryDetail(
@@ -92,6 +175,10 @@ export function providerAuthExpiryDetail(
     return provider.usageLimits?.unavailable?.message?.trim() || null;
   }
   return null;
+}
+
+export function providerAuthFailureSignature(provider: ServerProvider): string {
+  return [provider.auth.status, providerAuthExpiryDetail(provider) ?? ""].join("\u0000");
 }
 
 export function countProvidersRequiringReauth(

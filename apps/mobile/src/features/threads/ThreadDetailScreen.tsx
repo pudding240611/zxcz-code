@@ -187,6 +187,7 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+import { nextProviderFocusNonce } from "../settings/providerAuthExpiry";
 import { openSettings } from "../settings/settings-navigation";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
@@ -1852,6 +1853,8 @@ function ThreadDetailBody(
                       environmentId={props.environmentId}
                     />
                     <ProviderAuthExpiryCard
+                      environmentId={props.environmentId}
+                      threadId={props.selectedThread.id}
                       provider={selectedProvider}
                       managedPolicy={props.serverConfig?.managedPolicy}
                       canManageProviders={canManageProviders}
@@ -1860,6 +1863,7 @@ function ThreadDetailBody(
                         openSettings(navigation, "SettingsProviderAccounts", {
                           environmentId: props.environmentId,
                           ...(selectedProvider ? { instanceId: selectedProvider.instanceId } : {}),
+                          focusNonce: nextProviderFocusNonce(),
                         });
                       }}
                     />

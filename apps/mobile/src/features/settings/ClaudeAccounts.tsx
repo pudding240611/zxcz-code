@@ -28,7 +28,11 @@ import {
   planClaudeAccountSave,
   type ClaudeAccountDraft,
 } from "./claude-accounts";
-import { isProviderReauthRequired, providerAuthExpiryDetail } from "./providerAuthExpiry";
+import {
+  isProviderReauthRequired,
+  providerAuthExpiryDetail,
+  resolveClaudeReauthGuidanceKind,
+} from "./providerAuthExpiry";
 import type { SettingsTarget } from "./settings-environment-filter";
 
 function useProviderInstanceMutation(environment: SettingsTarget) {
@@ -82,6 +86,7 @@ export function ClaudeAccount({
   const name = provider.displayName ?? "Claude";
   const reauthRequired = isProviderReauthRequired(provider);
   const expiryDetail = providerAuthExpiryDetail(provider);
+  const guidanceKind = resolveClaudeReauthGuidanceKind(provider, instance);
   const status = !provider.enabled
     ? gt("Turned off")
     : reauthRequired
@@ -159,10 +164,15 @@ export function ClaudeAccount({
                 </Text>
               ) : null}
               <Text textRole="footnote" className="text-foreground-muted">
-                {gt("Sign in again with the {cli} in this config folder on {environment}.", {
-                  cli: "Claude CLI",
-                  environment: environment.label,
-                })}
+                {guidanceKind === "external_credentials"
+                  ? gt(
+                      "Update the external credentials or environment variables configured for this account on {environment}.",
+                      { environment: environment.label },
+                    )
+                  : gt("Sign in again with the {cli} in this config folder on {environment}.", {
+                      cli: "Claude CLI",
+                      environment: environment.label,
+                    })}
               </Text>
             </>
           ) : null}

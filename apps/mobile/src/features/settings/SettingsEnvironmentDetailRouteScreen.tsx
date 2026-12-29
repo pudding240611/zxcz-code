@@ -47,8 +47,9 @@ import {
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
 import {
   canAuthenticateProviderInMobileApp,
-  hasMobileProviderAccountRow,
+  hasMobileProviderRecoveryAction,
   isProviderReauthRequired,
+  nextProviderFocusNonce,
   providerAuthExpiryDetail,
 } from "./providerAuthExpiry";
 import { openSettings } from "./settings-navigation";
@@ -384,7 +385,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       const canOpenAccountRow =
                         reauthRequired &&
                         canManageProviders &&
-                        hasMobileProviderAccountRow(provider, managedPolicy);
+                        hasMobileProviderRecoveryAction(provider, managedPolicy);
                       const canInAppReauth = canAuthenticateProviderInMobileApp(provider);
                       return (
                         <View key={provider.instanceId}>
@@ -471,6 +472,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                                 openSettings(navigation, "SettingsProviderAccounts", {
                                   environmentId,
                                   instanceId: provider.instanceId,
+                                  focusNonce: nextProviderFocusNonce(),
                                 })
                               }
                             />

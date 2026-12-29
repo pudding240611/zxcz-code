@@ -1,18 +1,54 @@
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
-import type { ManagedPolicySummary, ServerProvider } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ManagedPolicySummary,
+  ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import { useGT } from "gt-react-native";
+import { useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import {
   canAuthenticateProviderInMobileApp,
-  hasMobileProviderAccountRow,
+  hasMobileProviderRecoveryAction,
   isProviderReauthRequired,
   providerAuthExpiryDetail,
+  providerAuthFailureSignature,
 } from "../settings/providerAuthExpiry";
 
+const dismissedExpiryByScope = new Map<string, string>();
+const dismissalListeners = new Set<() => void>();
+
+function notifyDismissalListeners() {
+  for (const listener of dismissalListeners) listener();
+}
+
+function subscribeDismissals(listener: () => void) {
+  dismissalListeners.add(listener);
+  return () => {
+    dismissalListeners.delete(listener);
+  };
+}
+
+function expiryDismissalScopeKey(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  providerInstanceId: ServerProvider["instanceId"],
+): string {
+  return `${environmentId}\u0000${threadId}\u0000${providerInstanceId}`;
+}
+
+export function resetProviderAuthExpiryDismissalsForTests(): void {
+  dismissedExpiryByScope.clear();
+  notifyDismissalListeners();
+}
+
 export function ProviderAuthExpiryCard(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
   readonly provider: ServerProvider | null | undefined;
   readonly managedPolicy?: ManagedPolicySummary | null;
   readonly canManageProviders: boolean;
@@ -20,7 +56,25 @@ export function ProviderAuthExpiryCard(props: {
 }) {
   const gt = useGT();
   const provider = props.provider;
-  if (!provider || !isProviderReauthRequired(provider)) return null;
+  const scopeKey = provider
+    ? expiryDismissalScopeKey(props.environmentId, props.threadId, provider.instanceId)
+    : null;
+  const dismissedSignature = useSyncExternalStore(
+    subscribeDismissals,
+    () => (scopeKey === null ? undefined : dismissedExpiryByScope.get(scopeKey)),
+    () => undefined,
+  );
+  const reauthRequired = Boolean(provider && isProviderReauthRequired(provider));
+  if (!reauthRequired || !provider || scopeKey === null) {
+    // Clearing stored dismissal on healthy recovery ensures a future expiration re-prompts.
+    if (scopeKey !== null && dismissedExpiryByScope.delete(scopeKey)) {
+      queueMicrotask(notifyDismissalListeners);
+    }
+    return null;
+  }
+
+  const failureSignature = providerAuthFailureSignature(provider);
+  if (dismissedSignature === failureSignature) return null;
 
   const providerName =
     provider.displayName ?? providerClients.get(provider.driver)?.label ?? provider.driver;
@@ -29,7 +83,7 @@ export function ProviderAuthExpiryCard(props: {
     gt("Session expired or revoked. Sign in again to continue.");
   const canInAppReauth = canAuthenticateProviderInMobileApp(provider);
   const canOpenAccountRow =
-    props.canManageProviders && hasMobileProviderAccountRow(provider, props.managedPolicy);
+    props.canManageProviders && hasMobileProviderRecoveryAction(provider, props.managedPolicy);
   const actionLabel = canInAppReauth ? gt("Re-authenticate") : gt("Open provider settings");
 
   return (
@@ -64,6 +118,23 @@ export function ProviderAuthExpiryCard(props: {
           </View>
         ) : null}
       </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={gt("Dismiss")}
+        hitSlop={8}
+        onPress={() => {
+          dismissedExpiryByScope.set(scopeKey, failureSignature);
+          notifyDismissalListeners();
+        }}
+        className="-mr-1 -mt-1 h-8 w-8 items-center justify-center rounded-full active:opacity-70"
+      >
+        <SymbolView
+          name="xmark"
+          size={13}
+          tintColorClassName="accent-foreground-muted"
+          type="monochrome"
+        />
+      </Pressable>
     </View>
   );
 }

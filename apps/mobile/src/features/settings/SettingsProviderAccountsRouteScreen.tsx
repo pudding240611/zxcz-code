@@ -33,7 +33,7 @@ import {
 } from "@t3tools/shared/usageLimitsCopy";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { cn } from "../../lib/cn";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
@@ -49,10 +49,12 @@ import { ControlPill } from "../../components/ui/ControlPill";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { environmentPresentations } from "../../state/presentation";
+import { useEnvironments } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
@@ -66,11 +68,15 @@ import {
   canAuthenticateProviderInMobileApp,
   isProviderAuthExpiryPendingRefresh,
   isProviderReauthRequired,
+  providerAuthEvidenceSignature,
   providerAuthExpiryDetail,
+  requiresProviderSignInConfirmation,
+  type StartedReauthFlow,
 } from "./providerAuthExpiry";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 const CORE_ROUTABLE_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
+const REAUTH_REFRESH_SUPPRESSION_MS = 5_000;
 const ROUTING_PRIORITY_PRESETS: ReadonlyArray<{ readonly id: string; readonly value: number }> = [
   { id: "priority:50", value: 50 },
   { id: "priority:0", value: 0 },
@@ -84,30 +90,59 @@ export function SettingsProviderAccountsRouteScreen({
     readonly params?: {
       readonly environmentId?: EnvironmentId;
       readonly instanceId?: ProviderInstanceId;
+      readonly focusNonce?: number;
     };
   };
 } = {}) {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
-  const { availableTargets, selectedTargets } = useSettingsEnvironmentFilter();
-  const focusedEnvironmentId = route?.params?.environmentId;
-  const focusedInstanceId = route?.params?.instanceId;
+  const { availableTargets, selectedTargets, filterChangeVersion } = useSettingsEnvironmentFilter();
+  const { environments: allEnvironments } = useEnvironments();
+  const connections = useRemoteConnections();
+  const routeFocusKey = route?.params?.environmentId
+    ? `${route.params.environmentId}:${route.params.instanceId ?? ""}:${route.params.focusNonce ?? ""}`
+    : null;
+  const [focusState, setFocusState] = useState<{
+    readonly routeKey: string | null;
+    readonly filterVersion: number;
+  }>({ routeKey: routeFocusKey, filterVersion: filterChangeVersion });
+  if (focusState.routeKey !== routeFocusKey) {
+    setFocusState({ routeKey: routeFocusKey, filterVersion: filterChangeVersion });
+  }
+  const focusLocked =
+    routeFocusKey !== null &&
+    focusState.routeKey === routeFocusKey &&
+    filterChangeVersion === focusState.filterVersion;
+  const focusedEnvironmentId = focusLocked ? route?.params?.environmentId : undefined;
+  const focusedInstanceId = focusLocked ? route?.params?.instanceId : undefined;
   const focusedTarget =
     focusedEnvironmentId === undefined
       ? undefined
       : availableTargets.find((entry) => entry.environmentId === focusedEnvironmentId);
-  const displayedTargets = focusedTarget
-    ? [
-        focusedTarget,
-        ...selectedTargets.filter((entry) => entry.environmentId !== focusedTarget.environmentId),
-      ]
-    : selectedTargets;
+  const focusedDisconnectedEnvironment =
+    focusedEnvironmentId !== undefined && focusedTarget === undefined
+      ? (allEnvironments.find((entry) => entry.environmentId === focusedEnvironmentId) ?? null)
+      : undefined;
+  // Never silently fall back to other hosts when deep-linking to an offline/disconnected environment.
+  const showingOfflineDeepLinkTarget =
+    focusedEnvironmentId !== undefined && focusedTarget === undefined;
+  const displayedTargets = showingOfflineDeepLinkTarget
+    ? []
+    : focusedTarget
+      ? [
+          focusedTarget,
+          ...selectedTargets.filter((entry) => entry.environmentId !== focusedTarget.environmentId),
+        ]
+      : selectedTargets;
   const permittedEnvironments = useEnvironmentsWithScope(
     displayedTargets,
     AuthProvidersManageScope,
   );
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
+  const offlineEnvironmentLabel = focusedDisconnectedEnvironment?.label ?? gt("Target environment");
+  const offlineEnvironmentConnecting =
+    focusedDisconnectedEnvironment?.connection.phase === "connecting";
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
       <ScreenScrollView
@@ -116,7 +151,35 @@ export function SettingsProviderAccountsRouteScreen({
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        {displayedTargets.length === 0 ? (
+        {showingOfflineDeepLinkTarget ? (
+          <SettingsSection title={offlineEnvironmentLabel}>
+            <View className="gap-1 p-4">
+              <Text className="text-base text-foreground">
+                {focusedDisconnectedEnvironment === null
+                  ? gt("This environment is no longer saved on this device.")
+                  : offlineEnvironmentConnecting
+                    ? gt("Connecting to {environment}…", { environment: offlineEnvironmentLabel })
+                    : gt("Environment offline")}
+              </Text>
+              {focusedDisconnectedEnvironment !== null ? (
+                <Text className="text-sm text-foreground-muted">
+                  {gt("Reconnect {environment} to re-authenticate its providers.", {
+                    environment: offlineEnvironmentLabel,
+                  })}
+                </Text>
+              ) : null}
+            </View>
+            {focusedDisconnectedEnvironment !== null ? (
+              <SettingsActionRow
+                icon="arrow.clockwise"
+                label={gt("Reconnect")}
+                disabled={offlineEnvironmentConnecting}
+                loading={offlineEnvironmentConnecting}
+                onPress={() => connections.onReconnectEnvironment(focusedEnvironmentId)}
+              />
+            ) : null}
+          </SettingsSection>
+        ) : displayedTargets.length === 0 ? (
           <Text className="text-foreground-muted">
             <T>Select a connected environment.</T>
           </Text>
@@ -622,7 +685,10 @@ function managedProviders(
 }
 
 function canManageProvider(provider: ServerProvider) {
-  return canAuthenticateProviderInMobileApp(provider);
+  return (
+    canAuthenticateProviderInMobileApp(provider) ||
+    (provider.driver === "acpRegistry" && provider.installed)
+  );
 }
 
 function ProviderAccount({
@@ -657,18 +723,31 @@ function ProviderAccount({
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState({ id: "", values: {} as Record<string, string> });
-  const [authStartedAtCheckedAt, setAuthStartedAtCheckedAt] = useState<string | null>(null);
+  const [startedReauthFlow, setStartedReauthFlow] = useState<StartedReauthFlow | null>(null);
+  const [suppressionTimedOutFlowId, setSuppressionTimedOutFlowId] = useState<string | null>(null);
   const state = auth.data;
   const interaction = state?.interaction;
   const draftId = `${state?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
   const active =
     state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
+  const currentEvidenceSignature = providerAuthEvidenceSignature(provider);
   const pendingRefreshAfterReauth = isProviderAuthExpiryPendingRefresh({
     authPhase: state?.phase,
-    authStartedAtCheckedAt,
-    providerCheckedAt: provider.checkedAt,
+    authFlowId: state?.flowId,
+    startedFlow: startedReauthFlow,
+    timedOutFlowId: suppressionTimedOutFlowId,
+    currentEvidenceSignature,
   });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- bounds the temporary post-reauth refresh suppression window with a timer so stale snapshots cannot mask expiry indefinitely
+  useEffect(() => {
+    if (!pendingRefreshAfterReauth || startedReauthFlow === null) return;
+    const flowId = startedReauthFlow.flowId;
+    const timer = setTimeout(() => {
+      setSuppressionTimedOutFlowId(flowId);
+    }, REAUTH_REFRESH_SUPPRESSION_MS);
+    return () => clearTimeout(timer);
+  }, [pendingRefreshAfterReauth, startedReauthFlow]);
   const reauthRequired = !pendingRefreshAfterReauth && isProviderReauthRequired(provider);
   const expiryDetail = providerAuthExpiryDetail(provider);
   const signedIn =
@@ -678,6 +757,7 @@ function ProviderAccount({
   const effectiveSignedIn = !reauthRequired && signedIn;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
+    provider.setup?.canAuthenticate !== false &&
     !active &&
     !signedIn &&
     !auth.error &&
@@ -699,15 +779,17 @@ function ProviderAccount({
     return redirect?.port || "1455";
   })();
   const disabled = pending || auth.error !== null || isDiscovering;
-  async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
-    if (pendingRef.current) return false;
+  async function runResult<A>(
+    command: () => Promise<AtomCommandResult<A, unknown>>,
+  ): Promise<{ readonly ok: true; readonly value: A } | { readonly ok: false }> {
+    if (pendingRef.current) return { ok: false };
     pendingRef.current = true;
     setPending(true);
     setError(null);
     const result = await command();
     pendingRef.current = false;
     setPending(false);
-    if (result._tag === "Success") return true;
+    if (result._tag === "Success") return { ok: true, value: result.value };
     if (!isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
       setError(
@@ -716,7 +798,10 @@ function ProviderAccount({
           : gt("Could not update provider sign-in."),
       );
     }
-    return false;
+    return { ok: false };
+  }
+  async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
+    return (await runResult(command)).ok;
   }
   function send(response: ProviderAuthResponse) {
     if (!state?.flowId || !interaction) return Promise.resolve(false);
@@ -807,16 +892,33 @@ function ProviderAccount({
     : [];
   function startSignIn(methodId?: string) {
     const begin = () => {
-      setAuthStartedAtCheckedAt(provider.checkedAt);
-      void run(() => start(methodId ? { environmentId, input: { instanceId, methodId } } : target));
+      const evidenceAtStart = providerAuthEvidenceSignature(provider);
+      void runResult(() =>
+        start(methodId ? { environmentId, input: { instanceId, methodId } } : target),
+      ).then((outcome) => {
+        if (outcome.ok && outcome.value.flowId) {
+          setSuppressionTimedOutFlowId(null);
+          setStartedReauthFlow({
+            flowId: outcome.value.flowId,
+            evidenceSignature: evidenceAtStart,
+          });
+        }
+      });
     };
-    if ((signedIn || reauthRequired) && provider.driver === "codex") {
+    if (requiresProviderSignInConfirmation(provider, { signedIn, reauthRequired })) {
       Dialog.alert(
-        gt("Change Codex account?"),
-        gt(
-          "Starting Codex CLI sign-in on {environment} clears the current login even if you cancel.",
-          { environment: environment.label },
-        ),
+        provider.driver === "codex"
+          ? gt("Change Codex account?")
+          : gt("Re-authenticate {provider}?", { provider: name }),
+        provider.driver === "codex"
+          ? gt(
+              "Starting Codex CLI sign-in on {environment} clears the current login even if you cancel.",
+              { environment: environment.label },
+            )
+          : gt(
+              "Starting a new {provider} sign-in on {environment} may interrupt running threads sharing this login.",
+              { provider: name, environment: environment.label },
+            ),
         [
           { text: gt("Cancel"), style: "cancel" },
           { text: gt("Continue"), onPress: begin },

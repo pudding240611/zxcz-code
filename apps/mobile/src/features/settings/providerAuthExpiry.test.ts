@@ -2,12 +2,17 @@ import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  canAuthenticateProviderInMobileApp,
   countProvidersRequiringReauth,
   hasMobileProviderAccountRow,
+  hasMobileProviderRecoveryAction,
   isProviderAuthExpiredMessage,
   isProviderAuthExpiryPendingRefresh,
   isProviderReauthRequired,
+  providerAuthEvidenceSignature,
   providerAuthExpiryDetail,
+  requiresProviderSignInConfirmation,
+  resolveClaudeReauthGuidanceKind,
 } from "./providerAuthExpiry";
 
 function makeProvider(overrides: Partial<ServerProvider> = {}): ServerProvider {
@@ -80,7 +85,6 @@ describe("providerAuthExpiry", () => {
     expect(isProviderReauthRequired(expiredUsageOnly)).toBe(true);
     expect(providerAuthExpiryDetail(expiredUsageOnly)).toBe("OAuth token expired (401)");
 
-    // Authenticated provider whose usage endpoint alone reports 401 is not treated as expired.
     const authenticatedUsage401 = makeProvider({
       auth: { status: "authenticated" },
       message: undefined,
@@ -96,62 +100,193 @@ describe("providerAuthExpiry", () => {
     expect(isProviderReauthRequired(authenticatedUsage401)).toBe(false);
     expect(providerAuthExpiryDetail(authenticatedUsage401)).toBeNull();
 
-    // Disabled or uninstalled providers never demand re-authentication.
     expect(isProviderReauthRequired({ ...expiredPrimary, enabled: false })).toBe(false);
     expect(isProviderReauthRequired({ ...expiredPrimary, installed: false })).toBe(false);
   });
 
-  it("suppresses stale expired snapshots only for the just-completed auth flow until a newer check arrives", () => {
+  it("scopes post-reauth refresh suppression to the started flowId, evidence signature, and timeout", () => {
+    const expired = makeProvider({
+      status: "error",
+      auth: { status: "unauthenticated" },
+      message: "OAuth token expired",
+    });
+    const evidenceAtStart = providerAuthEvidenceSignature(expired);
+    const startedFlow = { flowId: "flow-2", evidenceSignature: evidenceAtStart };
+
     expect(
       isProviderAuthExpiryPendingRefresh({
         authPhase: "succeeded",
-        authStartedAtCheckedAt: "2026-12-28T00:00:00.000Z",
-        providerCheckedAt: "2026-12-28T00:00:00.000Z",
+        authFlowId: "flow-2",
+        startedFlow,
+        timedOutFlowId: null,
+        currentEvidenceSignature: evidenceAtStart,
       }),
     ).toBe(true);
 
-    // A newer snapshot after re-auth must not be suppressed.
+    // A stale succeeded phase from an older flowId must not mask expiry.
     expect(
       isProviderAuthExpiryPendingRefresh({
         authPhase: "succeeded",
-        authStartedAtCheckedAt: "2026-12-28T00:00:00.000Z",
-        providerCheckedAt: "2026-12-28T00:01:00.000Z",
+        authFlowId: "flow-1",
+        startedFlow,
+        timedOutFlowId: null,
+        currentEvidenceSignature: evidenceAtStart,
       }),
     ).toBe(false);
 
-    // A stale succeeded phase from a previous session without a started flow does not hide expiry.
+    // If start() failed (startedFlow === null), an older succeeded state must not mask expiry.
     expect(
       isProviderAuthExpiryPendingRefresh({
         authPhase: "succeeded",
-        authStartedAtCheckedAt: null,
-        providerCheckedAt: "2026-12-28T00:00:00.000Z",
+        authFlowId: "flow-1",
+        startedFlow: null,
+        timedOutFlowId: null,
+        currentEvidenceSignature: evidenceAtStart,
+      }),
+    ).toBe(false);
+
+    // A new usage auth error arriving with unchanged checkedAt must bust suppression immediately.
+    const mutatedUsage = {
+      ...expired,
+      usageLimits: {
+        checkedAt: "2026-12-28T00:00:05.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed" as const, message: "HTTP 401 Unauthorized" },
+      },
+    };
+    expect(
+      isProviderAuthExpiryPendingRefresh({
+        authPhase: "succeeded",
+        authFlowId: "flow-2",
+        startedFlow,
+        timedOutFlowId: null,
+        currentEvidenceSignature: providerAuthEvidenceSignature(mutatedUsage),
+      }),
+    ).toBe(false);
+
+    // Once the bounded refresh timeout fires, suppression lifts.
+    expect(
+      isProviderAuthExpiryPendingRefresh({
+        authPhase: "succeeded",
+        authFlowId: "flow-2",
+        startedFlow,
+        timedOutFlowId: "flow-2",
+        currentEvidenceSignature: evidenceAtStart,
       }),
     ).toBe(false);
   });
 
-  it("gates mobile account-row actions by managed policy and mobile account surface support", () => {
+  it("requires confirmation for Codex and Claude whenever signed in, expired, or carrying an account email", () => {
+    const codexWithEmail = makeProvider({
+      auth: { status: "unauthenticated", email: "user@example.com" },
+    });
+    const claudeInApp = makeProvider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      auth: { status: "unauthenticated" },
+    });
+    const antigravity = makeProvider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      auth: { status: "authenticated", email: "user@example.com" },
+    });
+
+    expect(
+      requiresProviderSignInConfirmation(codexWithEmail, {
+        signedIn: false,
+        reauthRequired: false,
+      }),
+    ).toBe(true);
+    expect(
+      requiresProviderSignInConfirmation(claudeInApp, {
+        signedIn: false,
+        reauthRequired: true,
+      }),
+    ).toBe(true);
+    expect(
+      requiresProviderSignInConfirmation(claudeInApp, {
+        signedIn: false,
+        reauthRequired: false,
+      }),
+    ).toBe(false);
+    expect(
+      requiresProviderSignInConfirmation(antigravity, {
+        signedIn: true,
+        reauthRequired: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("separates account-row presence from in-app authentication and recovery CTA eligibility", () => {
     const codex = makeProvider({ setup: { canAuthenticate: true, canInstall: false } });
+    const acpNoAuthNoDocs = makeProvider({
+      instanceId: ProviderInstanceId.make("acp-custom"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      setup: { canAuthenticate: false, canInstall: false },
+    });
+    const acpNoAuthWithDocs = makeProvider({
+      instanceId: ProviderInstanceId.make("acp-docs"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      setup: {
+        canAuthenticate: false,
+        canInstall: false,
+        documentationUrl: "https://example.com/auth",
+      },
+    });
     const claude = makeProvider({
       instanceId: ProviderInstanceId.make("claudeAgent"),
       driver: ProviderDriverKind.make("claudeAgent"),
       setup: { canAuthenticate: false, canInstall: false },
     });
-    const nonInAppOther = makeProvider({
-      instanceId: ProviderInstanceId.make("pi"),
-      driver: ProviderDriverKind.make("pi"),
-      setup: { canAuthenticate: false, canInstall: false },
-    });
 
-    expect(hasMobileProviderAccountRow(codex)).toBe(true);
-    expect(hasMobileProviderAccountRow(claude)).toBe(true);
-    expect(hasMobileProviderAccountRow(nonInAppOther)).toBe(false);
+    expect(canAuthenticateProviderInMobileApp(codex)).toBe(true);
+    expect(canAuthenticateProviderInMobileApp(acpNoAuthNoDocs)).toBe(false);
+    expect(hasMobileProviderAccountRow(acpNoAuthNoDocs)).toBe(true);
+    expect(hasMobileProviderRecoveryAction(acpNoAuthNoDocs)).toBe(false);
+    expect(hasMobileProviderRecoveryAction(acpNoAuthWithDocs)).toBe(true);
+    expect(hasMobileProviderRecoveryAction(claude)).toBe(true);
     expect(
-      hasMobileProviderAccountRow(claude, {
+      hasMobileProviderRecoveryAction(claude, {
         organization: "Acme",
         limits: { providers: { allowedDrivers: [ProviderDriverKind.make("codex")] } },
         lockedSettings: [],
       }),
     ).toBe(false);
+  });
+
+  it("distinguishes Claude external env/cloud credentials from config-dir CLI sign-in", () => {
+    const claudeEnvToken = makeProvider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      setup: { canAuthenticate: false, canInstall: false },
+    });
+    const claudeEnvConfig = makeProvider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      setup: undefined,
+    });
+    const claudeBedrock = makeProvider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      setup: undefined,
+      auth: { status: "unauthenticated", type: "bedrock" },
+    });
+    const claudeConfigDir = makeProvider({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      setup: undefined,
+      auth: { status: "unauthenticated" },
+    });
+
+    expect(resolveClaudeReauthGuidanceKind(claudeEnvToken)).toBe("external_credentials");
+    expect(
+      resolveClaudeReauthGuidanceKind(claudeEnvConfig, {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        environment: [{ name: "CLAUDE_CODE_OAUTH_TOKEN", value: "token", sensitive: true }],
+      }),
+    ).toBe("external_credentials");
+    expect(resolveClaudeReauthGuidanceKind(claudeBedrock)).toBe("external_credentials");
+    expect(resolveClaudeReauthGuidanceKind(claudeConfigDir)).toBe("cli_config_dir");
   });
 
   it("counts only managed-policy-allowed providers requiring re-authentication", () => {
