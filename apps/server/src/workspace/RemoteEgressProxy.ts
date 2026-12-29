@@ -8,6 +8,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodeStream from "node:stream";
 import * as NodeTls from "node:tls";
+import * as NodeZlib from "node:zlib";
 
 const DEFAULT_CREDENTIAL_PLACEHOLDER_PREFIX = "ZXCZ_EGRESS_CRED_";
 
@@ -397,22 +398,6 @@ export class ResolvedAddressGuard {
       this.allowedLoopbackPorts.has(port) ||
       this.allowedLoopbackTargetKeys.has(`${family}:${address}:${port}`)
     );
-  }
-
-  isAllowedLoopbackHost(normalizedHost: string, port: number): boolean {
-    if (normalizedHost === "127.0.0.1") {
-      return this.isAllowedLoopbackTarget(4, "127.0.0.1", port);
-    }
-    if (normalizedHost === "::1") {
-      return this.isAllowedLoopbackTarget(6, "::1", port);
-    }
-    if (normalizedHost === "localhost") {
-      return (
-        this.isAllowedLoopbackTarget(4, "127.0.0.1", port) ||
-        this.isAllowedLoopbackTarget(6, "::1", port)
-      );
-    }
-    return false;
   }
 
   checkHostname(
@@ -1054,7 +1039,10 @@ function collectConnectionHopByHopHeaders(
 function scrubResponseHeaders(
   headers: NodeHttp.IncomingHttpHeaders,
   substitutions: ReadonlyArray<{ readonly placeholder: string; readonly realValue: string }>,
-  dropContentLength = false,
+  options?: {
+    readonly dropContentLength?: boolean | undefined;
+    readonly dropContentEncoding?: boolean | undefined;
+  },
 ): NodeHttp.OutgoingHttpHeaders {
   const hopByHop = collectConnectionHopByHopHeaders(headers);
   const out: NodeHttp.OutgoingHttpHeaders = {};
@@ -1062,7 +1050,8 @@ function scrubResponseHeaders(
     if (value === undefined) continue;
     const lower = key.toLowerCase();
     if (hopByHop.has(lower)) continue;
-    if (dropContentLength && lower === "content-length") continue;
+    if (options?.dropContentLength === true && lower === "content-length") continue;
+    if (options?.dropContentEncoding === true && lower === "content-encoding") continue;
     if (substitutions.length === 0) {
       out[key] = value;
       continue;
@@ -1079,6 +1068,39 @@ function scrubResponseHeaders(
     out[key] = Array.isArray(value) ? value.map(scrub) : scrub(value);
   }
   return out;
+}
+
+function createResponseDecompressor(
+  contentEncodingHeader: string | Array<string> | undefined,
+):
+  | { readonly ok: true; readonly stream: NodeStream.Transform | undefined }
+  | { readonly ok: false } {
+  if (contentEncodingHeader === undefined) {
+    return { ok: true, stream: undefined };
+  }
+  const rawValues = (
+    Array.isArray(contentEncodingHeader) ? contentEncodingHeader : [contentEncodingHeader]
+  )
+    .flatMap((entry) => entry.split(","))
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token.length > 0 && token !== "identity");
+  if (rawValues.length === 0) {
+    return { ok: true, stream: undefined };
+  }
+  if (rawValues.length > 1) {
+    return { ok: false };
+  }
+  const encoding = rawValues[0]!;
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return { ok: true, stream: NodeZlib.createGunzip() };
+  }
+  if (encoding === "deflate") {
+    return { ok: true, stream: NodeZlib.createInflate() };
+  }
+  if (encoding === "br") {
+    return { ok: true, stream: NodeZlib.createBrotliDecompress() };
+  }
+  return { ok: false };
 }
 
 function formatConnectAuthority(host: string, port: number): string {
@@ -1128,6 +1150,7 @@ function pipeScrubbedResponseBody(
   upstreamRes: NodeHttp.IncomingMessage,
   res: NodeHttp.ServerResponse,
   substitutions: ReadonlyArray<{ readonly placeholder: string; readonly realValue: string }>,
+  decompressor?: NodeStream.Transform | undefined,
 ): void {
   if (upstreamRes.readableEnded) {
     res.end();
@@ -1154,7 +1177,9 @@ function pipeScrubbedResponseBody(
     transform(chunk: Buffer, _encoding, callback) {
       const combined = tail.length > 0 ? Buffer.concat([tail, chunk]) : chunk;
       const scrubbed = replaceBufferSequences(combined, bytePairs);
-      if (overlapBytes > 0 && scrubbed.length > overlapBytes) {
+      if (overlapBytes === 0) {
+        callback(null, scrubbed);
+      } else if (scrubbed.length > overlapBytes) {
         const splitAt = scrubbed.length - overlapBytes;
         tail = Buffer.from(scrubbed.subarray(splitAt));
         callback(null, scrubbed.subarray(0, splitAt));
@@ -1171,9 +1196,15 @@ function pipeScrubbedResponseBody(
       callback();
     },
   });
-  NodeStream.pipeline(upstreamRes, scrubTransform, res, () => {
+  const onPipelineDone = () => {
     if (!upstreamRes.destroyed) upstreamRes.destroy();
-  });
+    if (decompressor !== undefined && !decompressor.destroyed) decompressor.destroy();
+  };
+  if (decompressor !== undefined) {
+    NodeStream.pipeline(upstreamRes, decompressor, scrubTransform, res, onPipelineDone);
+  } else {
+    NodeStream.pipeline(upstreamRes, scrubTransform, res, onPipelineDone);
+  }
   upstreamRes.resume();
 }
 
@@ -1269,6 +1300,7 @@ function establishTlsOverTunnel(input: {
       tlsSocket.off("secureConnect", onSecureConnect);
       tlsSocket.off("error", onError);
       tlsSocket.off("timeout", onTimeout);
+      tlsSocket.off("close", onClose);
     };
     const onSecureConnect = () => {
       if (settled) return;
@@ -1293,9 +1325,17 @@ function establishTlsOverTunnel(input: {
       if (!input.tunnelSocket.destroyed) input.tunnelSocket.destroy();
       reject(new Error("upstream-tls-handshake-timeout"));
     };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!input.tunnelSocket.destroyed) input.tunnelSocket.destroy();
+      reject(new Error("upstream-tls-handshake-aborted"));
+    };
     tlsSocket.once("secureConnect", onSecureConnect);
     tlsSocket.once("error", onError);
     tlsSocket.once("timeout", onTimeout);
+    tlsSocket.once("close", onClose);
   });
 }
 
@@ -1541,11 +1581,14 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
       abortCurrentUpstream?.();
       abortCurrentUpstream = undefined;
     };
-    req.once("aborted", markClientAborted);
-    res.once("close", () => {
+    const reqSocket = req.socket;
+    const onSocketClose = () => {
       if (!res.writableEnded) markClientAborted();
-    });
-    req.socket?.once("close", () => {
+    };
+    req.once("aborted", markClientAborted);
+    reqSocket?.once("close", onSocketClose);
+    res.once("close", () => {
+      reqSocket?.off("close", onSocketClose);
       if (!res.writableEnded) markClientAborted();
     });
 
@@ -1614,8 +1657,18 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
           ? 443
           : 80;
 
-      // 2. Enforce transport & port boundaries for credential-bearing requests.
-      const isAuthorizedLoopback = guard.isAllowedLoopbackHost(finalHost, finalPort);
+      // 2. DNS recheck + non-overridable SSRF guard on the final dialed host & port FIRST so
+      //    loopback exemptions bind strictly to validated resolved loopback targets (never hostname alone).
+      const guardDecision = await guard.resolveAndValidate(finalHost, finalPort);
+      if (clientAborted) return;
+      if (!guardDecision.allowed) {
+        rejectRequest(403, `egress-blocked:${guardDecision.reason}`);
+        return;
+      }
+
+      const isAuthorizedLoopback = guardDecision.loopback;
+
+      // 3. Enforce transport & port boundaries for credential-bearing requests.
       if (credentialCheck.usedBindings.length > 0) {
         if (!isAuthorizedLoopback && outboundUrl.protocol !== "https:") {
           rejectRequest(403, "credential-placeholder-requires-https");
@@ -1634,21 +1687,13 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
         }
       }
 
-      // 3. Enforce global host allowlist if configured (session-authorized loopback targets remain reachable).
+      // 4. Enforce global host allowlist if configured (session-authorized loopback targets remain reachable).
       if (
         globalAllowedHosts !== undefined &&
         !isAuthorizedLoopback &&
         !matchesAllowedHost(finalHost, globalAllowedHosts)
       ) {
         rejectRequest(403, "target-host-not-allowed");
-        return;
-      }
-
-      // 4. DNS recheck + non-overridable SSRF guard on the final dialed host & port.
-      const guardDecision = await guard.resolveAndValidate(finalHost, finalPort);
-      if (clientAborted) return;
-      if (!guardDecision.allowed) {
-        rejectRequest(403, `egress-blocked:${guardDecision.reason}`);
         return;
       }
 
@@ -1722,7 +1767,17 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
             : redirectUrl.protocol === "https:"
               ? 443
               : 80;
-          const redirectLoopbackAllowed = guard.isAllowedLoopbackHost(redirectHost, redirectPort);
+          const redirectGuard = await guard.resolveAndValidate(redirectHost, redirectPort);
+          if (clientAborted) {
+            upstreamRes.destroy();
+            return;
+          }
+          if (!redirectGuard.allowed) {
+            upstreamRes.resume();
+            writeJsonError(res, 403, `redirect-blocked:${redirectGuard.reason}`);
+            return;
+          }
+          const redirectLoopbackAllowed = redirectGuard.loopback;
           for (const { binding } of credentialCheck.usedBindings) {
             if (!matchesAllowedHost(redirectHost, binding.allowedHosts)) {
               upstreamRes.resume();
@@ -1753,25 +1808,25 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
             writeJsonError(res, 403, "redirect-host-not-allowed");
             return;
           }
-          const redirectGuard = await guard.resolveAndValidate(redirectHost, redirectPort);
-          if (clientAborted) {
-            upstreamRes.destroy();
-            return;
-          }
-          if (!redirectGuard.allowed) {
-            upstreamRes.resume();
-            writeJsonError(res, 403, `redirect-blocked:${redirectGuard.reason}`);
-            return;
-          }
         }
 
-        const safeHeaders = scrubResponseHeaders(
-          upstreamRes.headers,
-          substitutions,
-          substitutions.length > 0,
-        );
+        let decompressor: NodeStream.Transform | undefined;
+        if (substitutions.length > 0) {
+          const decoded = createResponseDecompressor(upstreamRes.headers["content-encoding"]);
+          if (!decoded.ok) {
+            upstreamRes.destroy();
+            writeJsonError(res, 502, "unsupported-response-content-encoding");
+            return;
+          }
+          decompressor = decoded.stream;
+        }
+
+        const safeHeaders = scrubResponseHeaders(upstreamRes.headers, substitutions, {
+          dropContentLength: substitutions.length > 0,
+          dropContentEncoding: decompressor !== undefined,
+        });
         res.writeHead(statusCode, safeHeaders);
-        pipeScrubbedResponseBody(upstreamRes, res, substitutions);
+        pipeScrubbedResponseBody(upstreamRes, res, substitutions, decompressor);
       };
 
       const pinned = guardDecision.resolved[0]!;
@@ -1978,20 +2033,20 @@ function createEgressProxyServer(options?: RemoteEgressProxyOptions): EgressProx
       }
 
       const normalizedHost = normalizeHost(authority.host);
-      const isAuthorizedLoopback = guard.isAllowedLoopbackHost(normalizedHost, authority.port);
+      const guardDecision = await guard.resolveAndValidate(normalizedHost, authority.port);
+      if (clientClosed || netClientSocket.destroyed) return;
+      if (!guardDecision.allowed) {
+        rejectConnect(403, `egress-blocked:${guardDecision.reason}`);
+        return;
+      }
+
+      const isAuthorizedLoopback = guardDecision.loopback;
       if (
         globalAllowedHosts !== undefined &&
         !isAuthorizedLoopback &&
         !matchesAllowedHost(normalizedHost, globalAllowedHosts)
       ) {
         rejectConnect(403, "target-host-not-allowed");
-        return;
-      }
-
-      const guardDecision = await guard.resolveAndValidate(normalizedHost, authority.port);
-      if (clientClosed || netClientSocket.destroyed) return;
-      if (!guardDecision.allowed) {
-        rejectConnect(403, `egress-blocked:${guardDecision.reason}`);
         return;
       }
 

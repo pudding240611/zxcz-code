@@ -833,6 +833,37 @@ effectIt.effect(
           }),
         );
         expect(darwinRequiredSandbox._tag).toBe("Failure");
+        if (darwinRequiredSandbox._tag === "Failure") {
+          expect(darwinRequiredSandbox.failure._tag).toBe("RemoteSandboxUnavailableError");
+        }
+
+        const darwinRequiredSandboxEnv = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            platform: "darwin",
+            processEnv: { ZXCZ_REMOTE_SANDBOX: "required" },
+          }),
+        );
+        expect(darwinRequiredSandboxEnv._tag).toBe("Failure");
+        if (darwinRequiredSandboxEnv._tag === "Failure") {
+          expect(darwinRequiredSandboxEnv.failure._tag).toBe("RemoteSandboxUnavailableError");
+        }
+
+        const darwinRequiredEgressOpt = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            platform: "darwin",
+            egressProxy: { mode: "required" },
+          }),
+        );
+        expect(darwinRequiredEgressOpt._tag).toBe("Failure");
+        if (darwinRequiredEgressOpt._tag === "Failure") {
+          expect(darwinRequiredEgressOpt.failure._tag).toBe("RemoteSandboxUnavailableError");
+        }
 
         const darwinRequiredEgressEnv = yield* Effect.result(
           prepareRemoteSandboxCommand({
@@ -844,6 +875,9 @@ effectIt.effect(
           }),
         );
         expect(darwinRequiredEgressEnv._tag).toBe("Failure");
+        if (darwinRequiredEgressEnv._tag === "Failure") {
+          expect(darwinRequiredEgressEnv.failure._tag).toBe("RemoteSandboxUnavailableError");
+        }
       } finally {
         NodeFS.rmSync(root, { recursive: true, force: true });
       }
@@ -895,6 +929,20 @@ effectIt.live(
       );
       const forbiddenPort = (forbiddenHostServer.address() as { port: number }).port;
 
+      const ipv6McpServer = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const server = NodeHttp.createServer((_req, res) => {
+            res.writeHead(200, { "content-type": "text/plain" });
+            res.end("ok-from-ipv6-mcp");
+          });
+          await new Promise<void>((resolve) => server.listen(0, "::1", () => resolve()));
+          return server;
+        }),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const ipv6McpPort = (ipv6McpServer.address() as { port: number }).port;
+
       const placeholder = createCredentialPlaceholder("test");
       const root = yield* Effect.acquireRelease(
         Effect.sync(() => makeTempDir("zxcz-bwrap-live-net-")),
@@ -913,6 +961,8 @@ effectIt.live(
             `/usr/bin/curl -sS -i "http://127.0.0.1:${upstreamPort}/mcp"`,
             `printf '\\n---SEP---\\n'`,
             `/usr/bin/curl -sS -i "http://127.0.0.1:${forbiddenPort}/secret"`,
+            `printf '\\n---SEP---\\n'`,
+            `/usr/bin/curl -sS -i --noproxy "*" -g "http://[::1]:${ipv6McpPort}/mcp"`,
           ].join("\n"),
         ],
         env: { PATH: "/usr/bin:/bin" },
@@ -922,7 +972,10 @@ effectIt.live(
         egressProxy: {
           mode: "required",
           sandboxProxyPort: 18444,
-          allowedMcpEndpoints: [`http://127.0.0.1:${upstreamPort}/mcp`],
+          allowedMcpEndpoints: [
+            `http://127.0.0.1:${upstreamPort}/mcp`,
+            `http://[::1]:${ipv6McpPort}/mcp`,
+          ],
           credentials: [
             {
               placeholder,
@@ -957,8 +1010,13 @@ effectIt.live(
       );
 
       expect(output.code).toBe(0);
-      const [proxiedMcp = "", oracleMeta = "", directMcp = "", forbiddenResp = ""] =
-        output.stdout.split("\n---SEP---\n");
+      const [
+        proxiedMcp = "",
+        oracleMeta = "",
+        directMcp = "",
+        forbiddenResp = "",
+        directIpv6Mcp = "",
+      ] = output.stdout.split("\n---SEP---\n");
       expect(proxiedMcp).toContain("200 OK");
       expect(proxiedMcp).toContain("ok-from-mcp-or-upstream");
       expect(receivedAuthHeaders[0]).toBe("Bearer sk-real-e2e-value");
@@ -969,5 +1027,7 @@ effectIt.live(
       expect(receivedAuthHeaders).toHaveLength(2);
       expect(forbiddenResp).toContain("403 Forbidden");
       expect(forbiddenResp).toContain("loopback-port-not-allowed");
+      expect(directIpv6Mcp).toContain("200 OK");
+      expect(directIpv6Mcp).toContain("ok-from-ipv6-mcp");
     }).pipe(Effect.scoped),
 );

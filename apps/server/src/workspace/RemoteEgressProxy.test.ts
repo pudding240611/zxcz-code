@@ -1031,4 +1031,279 @@ describe("RemoteEgressProxy HTTP/HTTPS/CONNECT placeholder substitution, pinned 
       await new Promise<void>((resolve) => httpsTarget.close(() => resolve()));
     }
   });
+
+  it("binds localhost exemptions to resolved loopback IPs, decompresses gzip reflected secrets, fails closed on unknown encoding, streams 1-byte credentials, and handles TLS-phase revocation/abort", async () => {
+    // 1. localhost resolving to a public IP must NOT receive loopback exemptions for plaintext credentials or globalAllowedHosts.
+    const spoofedLocalhostPlaceholder = createCredentialPlaceholder("spoof");
+    const spoofedProxy = await startRemoteEgressProxy({
+      allowedLoopbackTargets: [{ host: "127.0.0.1", family: 4, port: 43123 }],
+      allowedHosts: ["api.allowed.example"],
+      lookup: async (host) =>
+        host === "localhost" ? [{ address: "198.51.100.77", family: 4 }] : [],
+      getNetworkInterfaces: fakeInterfaces([]),
+      credentials: [
+        {
+          placeholder: spoofedLocalhostPlaceholder,
+          realValue: "sk-localhost-spoof-secret",
+          allowedHosts: ["localhost"],
+          placement: "authorization-bearer",
+        },
+      ],
+    });
+    try {
+      const plainSpoof = await httpProxyRequest({
+        proxyPort: spoofedProxy.port!,
+        targetUrl: "http://localhost:43123/mcp",
+        headers: { authorization: `Bearer ${spoofedLocalhostPlaceholder}` },
+      });
+      expect(plainSpoof.statusCode).toBe(403);
+      expect(plainSpoof.body).toContain("credential-placeholder-requires-https");
+
+      const hostListSpoof = await httpProxyRequest({
+        proxyPort: spoofedProxy.port!,
+        targetUrl: "http://localhost:43123/mcp",
+      });
+      expect(hostListSpoof.statusCode).toBe(403);
+      expect(hostListSpoof.body).toContain("target-host-not-allowed");
+
+      const connectSpoof = await sendConnectRequest({
+        proxyPort: spoofedProxy.port!,
+        authority: "localhost:43123",
+      });
+      expect(connectSpoof.statusCode).toBe(403);
+    } finally {
+      await spoofedProxy.close();
+    }
+
+    // 2. Upstream forcing gzip / unknown encoding on credential-bearing responses, plus 1-byte streaming credential.
+    let finishStreamingResponse: (() => void) | undefined;
+    const localServer = NodeHttp.createServer((req, res) => {
+      if (req.url === "/forced-gzip") {
+        const compressed = NodeZlib.gzipSync(
+          Buffer.from(`reflected:${String(req.headers.authorization ?? "")}`, "utf8"),
+        );
+        res.writeHead(200, {
+          "content-type": "text/plain",
+          "content-encoding": "gzip",
+        });
+        res.end(compressed);
+        return;
+      }
+      if (req.url === "/unknown-encoding") {
+        res.writeHead(200, {
+          "content-type": "text/plain",
+          "content-encoding": "zstd",
+        });
+        res.end("opaque-compressed-bytes");
+        return;
+      }
+      if (req.url === "/stream-1byte") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.write("chunk1:X:end1");
+        finishStreamingResponse = () => {
+          res.end(":chunk2:X");
+        };
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => localServer.listen(0, "127.0.0.1", () => resolve()));
+    const localPort = (localServer.address() as { port: number }).port;
+
+    const gzipCredPlaceholder = createCredentialPlaceholder("gzipcred");
+    const oneBytePlaceholder = createCredentialPlaceholder("onebyte");
+    const encodingProxy = await startRemoteEgressProxy({
+      allowedLoopbackTargets: [{ host: "127.0.0.1", family: 4, port: localPort }],
+      getNetworkInterfaces: fakeInterfaces([]),
+      credentials: [
+        {
+          placeholder: gzipCredPlaceholder,
+          realValue: "sk-forced-gzip-secret",
+          allowedHosts: ["127.0.0.1"],
+          placement: "authorization-bearer",
+        },
+        {
+          placeholder: oneBytePlaceholder,
+          realValue: "X",
+          allowedHosts: ["127.0.0.1"],
+          placement: { type: "header", name: "x-short-key" },
+        },
+      ],
+    });
+
+    try {
+      const gzipScrubbed = await httpProxyRequest({
+        proxyPort: encodingProxy.port!,
+        targetUrl: `http://127.0.0.1:${localPort}/forced-gzip`,
+        headers: { authorization: `Bearer ${gzipCredPlaceholder}` },
+      });
+      expect(gzipScrubbed.statusCode).toBe(200);
+      expect(gzipScrubbed.headers["content-encoding"]).toBeUndefined();
+      expect(gzipScrubbed.body).not.toContain("sk-forced-gzip-secret");
+      expect(gzipScrubbed.body).toBe(`reflected:Bearer ${gzipCredPlaceholder}`);
+
+      const unknownEnc = await httpProxyRequest({
+        proxyPort: encodingProxy.port!,
+        targetUrl: `http://127.0.0.1:${localPort}/unknown-encoding`,
+        headers: { authorization: `Bearer ${gzipCredPlaceholder}` },
+      });
+      expect(unknownEnc.statusCode).toBe(502);
+      expect(unknownEnc.body).toContain("unsupported-response-content-encoding");
+
+      // Single-byte credential streams first chunk immediately before upstream calls res.end().
+      const streamedBody = await new Promise<string>((resolve, reject) => {
+        const req = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port: encodingProxy.port!,
+            method: "GET",
+            path: `http://127.0.0.1:${localPort}/stream-1byte`,
+            headers: { "x-short-key": oneBytePlaceholder },
+          },
+          (res) => {
+            let received = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              received += chunk;
+              if (received.includes("end1")) {
+                finishStreamingResponse?.();
+                finishStreamingResponse = undefined;
+              }
+            });
+            res.on("end", () => resolve(received));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(streamedBody).toBe(`chunk1:${oneBytePlaceholder}:end1:chunk2:${oneBytePlaceholder}`);
+    } finally {
+      await encodingProxy.close();
+      localServer.closeAllConnections();
+      await new Promise<void>((resolve) => localServer.close(() => resolve()));
+    }
+
+    // 3. TLS handshake in-flight revocation (403) and client abort during stalled TLS handshake.
+    const tlsCreds = generateSelfSignedCert("api.allowed.example");
+    let httpsReqCount = 0;
+    let onTlsClientHello: (() => void) | undefined;
+    const tlsTarget = NodeHttps.createServer(
+      {
+        key: tlsCreds.key,
+        cert: tlsCreds.cert,
+        SNICallback: (_servername, callback) => {
+          onTlsClientHello?.();
+          callback(null);
+        },
+      },
+      (_req, res) => {
+        httpsReqCount += 1;
+        res.writeHead(200);
+        res.end("NEVER");
+      },
+    );
+    await new Promise<void>((resolve) => tlsTarget.listen(0, "127.0.0.1", () => resolve()));
+    const tlsPort = (tlsTarget.address() as { port: number }).port;
+
+    let stallTlsSocket = false;
+    let notifyStalledTlsConnected: (() => void) | undefined;
+    let notifyStalledTlsEnded: (() => void) | undefined;
+    const tlsConnectSockets = new Set<NodeNet.Socket>();
+    const tlsUpstreamProxy = NodeHttp.createServer();
+    tlsUpstreamProxy.on("connect", (_req, clientSocket, head) => {
+      const netClient = clientSocket as NodeNet.Socket;
+      tlsConnectSockets.add(netClient);
+      netClient.once("close", () => tlsConnectSockets.delete(netClient));
+      if (stallTlsSocket) {
+        netClient.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        const onEnded = () => {
+          if (!netClient.destroyed) netClient.destroy();
+          notifyStalledTlsEnded?.();
+        };
+        netClient.once("end", onEnded);
+        netClient.once("close", onEnded);
+        netClient.resume();
+        notifyStalledTlsConnected?.();
+        return;
+      }
+      const ts = NodeNet.connect({ host: "127.0.0.1", port: tlsPort }, () => {
+        netClient.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) ts.write(head);
+        ts.pipe(netClient);
+        netClient.pipe(ts);
+      });
+      tlsConnectSockets.add(ts);
+      ts.once("close", () => {
+        tlsConnectSockets.delete(ts);
+        if (!netClient.destroyed) netClient.destroy();
+      });
+      netClient.once("close", () => {
+        if (!ts.destroyed) ts.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => tlsUpstreamProxy.listen(0, "127.0.0.1", () => resolve()));
+    const tlsUpstreamProxyPort = (tlsUpstreamProxy.address() as { port: number }).port;
+
+    const tlsRevokePlaceholder = createCredentialPlaceholder("tlsrev");
+    const tlsProxy = await startRemoteEgressProxy({
+      lookup: async () => [{ address: "198.51.100.77", family: 4 }],
+      getNetworkInterfaces: fakeInterfaces([]),
+      upstreamHttpsProxy: `http://127.0.0.1:${tlsUpstreamProxyPort}`,
+      tlsCa: tlsCreds.cert,
+      credentials: [
+        {
+          placeholder: tlsRevokePlaceholder,
+          realValue: "sk-tls-phase-secret",
+          allowedHosts: ["api.allowed.example"],
+          placement: "authorization-bearer",
+          upgradeToHttps: true,
+        },
+      ],
+    });
+
+    try {
+      onTlsClientHello = () => {
+        onTlsClientHello = undefined;
+        tlsProxy.revokeCredential(tlsRevokePlaceholder);
+      };
+      const revokedAtTls = await httpProxyRequest({
+        proxyPort: tlsProxy.port!,
+        targetUrl: "https://api.allowed.example/secret",
+        headers: { authorization: `Bearer ${tlsRevokePlaceholder}` },
+      });
+      expect(revokedAtTls.statusCode).toBe(403);
+      expect(revokedAtTls.body).toContain("revoked-credential-placeholder");
+      expect(httpsReqCount).toBe(0);
+
+      // Client abort during stalled TLS handshake resolves cleanly and closes the upstream tunnel socket.
+      stallTlsSocket = true;
+      const tlsStallConnected = new Promise<void>((resolve) => {
+        notifyStalledTlsConnected = resolve;
+      });
+      const tlsStallEnded = new Promise<void>((resolve) => {
+        notifyStalledTlsEnded = resolve;
+      });
+      const abortTlsReq = NodeHttp.request({
+        host: "127.0.0.1",
+        port: tlsProxy.port!,
+        method: "GET",
+        path: "https://api.allowed.example/stalled-tls",
+      });
+      abortTlsReq.on("error", () => {});
+      abortTlsReq.end();
+      await tlsStallConnected;
+      abortTlsReq.destroy();
+      await tlsStallEnded;
+    } finally {
+      await tlsProxy.close();
+      for (const socket of tlsConnectSockets) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      tlsUpstreamProxy.closeAllConnections();
+      tlsTarget.closeAllConnections();
+      await new Promise<void>((resolve) => tlsUpstreamProxy.close(() => resolve()));
+      await new Promise<void>((resolve) => tlsTarget.close(() => resolve()));
+    }
+  });
 });
