@@ -131,7 +131,7 @@ function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void
   // generation mismatch and fail closed instead of silently bypassing stage-2 drift checks.
 }
 
-export type RememberedReviewSnapshotLookup =
+type RememberedReviewSnapshotLookup =
   | { readonly kind: "missing" }
   | { readonly kind: "valid"; readonly fingerprint: string }
   | { readonly kind: "invalidated_by_write" };
@@ -181,17 +181,6 @@ export function getRememberedRemoteReviewSnapshot(input: {
     return { kind: "missing" };
   }
   return { kind: "valid", fingerprint: entry.snapshotId };
-}
-
-export function clearRememberedRemoteReviewSnapshot(input: {
-  readonly transport?: typeof fetch | undefined;
-  readonly mcpEndpoint: string;
-  readonly remoteProject: string;
-  readonly targetKey: string;
-}): void {
-  const bucket = getCacheBucket(input.transport);
-  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
-  bucket.reviewSnapshots.delete(`${scopeKey}\0${input.targetKey}`);
 }
 
 function bumpScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState {
