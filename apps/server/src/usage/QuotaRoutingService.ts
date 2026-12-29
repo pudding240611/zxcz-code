@@ -3607,7 +3607,11 @@ const make = Effect.gen(function* () {
 
       const reviewIsolatedInstances = new Set<ProviderInstanceId>();
       const reviewBinding = settings.modelOrchestration.roleBindings.review;
-      if (settings.modelOrchestration.enabled && reviewBinding !== undefined) {
+      if (
+        settings.modelOrchestration.enabled &&
+        settings.modelOrchestration.primaryOrchestrator !== null &&
+        reviewBinding !== undefined
+      ) {
         const primaryChain = resolveOrchestrationModelChain(settings.modelOrchestration, "primary");
         if (primaryChain.length > 0) {
           const nonReviewInstances = new Set<ProviderInstanceId>();
@@ -3688,7 +3692,7 @@ const make = Effect.gen(function* () {
           }
           if (entry.failureKind !== "auth") {
             const resetMs = Date.parse(entry.resetAt ?? "");
-            if (Number.isFinite(resetMs) && resetMs > entry.failedAtMs) {
+            if (entry.scope === "*" && Number.isFinite(resetMs) && resetMs > entry.failedAtMs) {
               hasQuotaResetCooldown = true;
             } else {
               hasBurstPauseCooldown = true;
@@ -3753,8 +3757,10 @@ const make = Effect.gen(function* () {
         const limitsFresh =
           limits !== undefined &&
           limits.unavailable === undefined &&
+          provider.quotaMode !== "off" &&
+          provider.quotaMode !== "local_estimate" &&
           Number.isFinite(limitsCheckedAtMs) &&
-          limitsCheckedAtMs <= nowMs + 60_000 &&
+          limitsCheckedAtMs <= nowMs + MINUTE_MS &&
           nowMs - limitsCheckedAtMs <= DEFAULT_MAX_AGE_MS;
         const rawWindows = limitsFresh ? limits.windows : [];
         const hasCodexPlan =
@@ -3763,7 +3769,6 @@ const make = Effect.gen(function* () {
         const hasClaudePlan =
           provider.driver === "claudeAgent" &&
           rawWindows.some(({ id }) => id === "five_hour" || id === "seven_day");
-        // Keep account-wide windows only; single-model / sub-provider windows do not exhaust the whole account.
         const accountWideWindows = rawWindows.filter(
           (window) =>
             (!hasCodexPlan || window.id !== "individual") &&
@@ -3784,7 +3789,6 @@ const make = Effect.gen(function* () {
               window.id === "primary" &&
               provider.driver === "codex"),
         );
-        let fiveHourUsedPercent: number | null = null;
         const fiveHourWindow: QuotaRoutingFiveHourWindowSummary | null =
           fiveHourCandidate === undefined
             ? null
@@ -3792,7 +3796,6 @@ const make = Effect.gen(function* () {
                 const resetMs = Date.parse(fiveHourCandidate.resetsAt ?? "");
                 const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
                 const used = resetPassed ? 0 : fiveHourCandidate.usedPercent;
-                fiveHourUsedPercent = used;
                 return {
                   remainingPercent: Math.max(0, Math.min(100, Math.round(100 - used))),
                   resetsAt:
@@ -3802,16 +3805,27 @@ const make = Effect.gen(function* () {
                 };
               })();
 
-        const anyWindowExhausted = accountWideWindows.some((window) => {
-          const resetMs = Date.parse(window.resetsAt ?? "");
-          const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
-          return !resetPassed && window.usedPercent >= 100;
-        });
-        const quotaExhausted = anyWindowExhausted || hasQuotaResetCooldown;
-        const sessionSoftThresholdHit =
-          !quotaExhausted &&
-          fiveHourUsedPercent !== null &&
-          fiveHourUsedPercent >= SESSION_SOFT_THRESHOLD_PERCENT;
+        // Reuse the live router's quota assessment (source precedence + quotaMode + model scoping):
+        // mark account-wide quota_exhausted only when every advertised model is exhausted or an
+        // account-wide (*) reset cooldown is active.
+        const modelSlugs = provider.models.map((model) => model.slug);
+        const allModelsExhausted =
+          modelSlugs.length > 0 &&
+          modelSlugs.every((modelSlug) => {
+            const assessed = assessProviderQuota(
+              provider,
+              sources,
+              settings,
+              modelSlug,
+              nowMs,
+              DEFAULT_MAX_AGE_MS,
+            );
+            return assessed === "empty_pool" || assessed.status === "exhausted";
+          });
+        const quotaExhausted = allModelsExhausted || hasQuotaResetCooldown;
+        const softThresholdModels = quotaExhausted
+          ? []
+          : modelSlugs.filter((modelSlug) => isSessionAtSoftThreshold(provider, modelSlug, nowMs));
 
         const ready =
           provider.enabled &&
@@ -3825,12 +3839,6 @@ const make = Effect.gen(function* () {
             : !ready
               ? "unavailable"
               : "ready";
-        const canAbsorbHandoff =
-          state === "ready" &&
-          !quotaExhausted &&
-          !sessionSoftThresholdHit &&
-          !concurrencyCapped &&
-          !reviewIsolatedInstances.has(provider.instanceId);
         const recent = recentStats.get(provider.instanceId) ?? { count: 0, lastAssignedMs: null };
         const recentAssignmentSharePct =
           totalRecentAssignments > 0
@@ -3839,6 +3847,8 @@ const make = Effect.gen(function* () {
 
         return {
           provider,
+          identity,
+          modelSlugSet: new Set(modelSlugs),
           slotId,
           accountLabel,
           billingKind,
@@ -3852,9 +3862,8 @@ const make = Effect.gen(function* () {
           circuitBlocking,
           concurrencyCapped,
           quotaExhausted,
-          sessionSoftThresholdHit,
+          softThresholdModels,
           hasBurstPauseCooldown,
-          canAbsorbHandoff,
           activeConcurrency,
           maxConcurrency,
           fiveHourWindow,
@@ -3862,13 +3871,27 @@ const make = Effect.gen(function* () {
       });
 
       const accounts: Array<QuotaRoutingAccountSnapshot> = evaluated.map((item) => {
+        // Match QuotaFailoverWorker: handoff requires a different ready native account
+        // supporting the same model with plentiful (<80%) session headroom.
         const hasHandoffTarget =
-          item.sessionSoftThresholdHit &&
-          evaluated.some(
-            (other) =>
-              other.provider.instanceId !== item.provider.instanceId &&
-              other.provider.driver === item.provider.driver &&
-              other.canAbsorbHandoff,
+          item.softThresholdModels.length > 0 &&
+          item.softThresholdModels.some((modelSlug) =>
+            evaluated.some(
+              (other) =>
+                other.provider.instanceId !== item.provider.instanceId &&
+                other.provider.driver === item.provider.driver &&
+                other.state === "ready" &&
+                !other.quotaExhausted &&
+                !other.concurrencyCapped &&
+                other.billingKind !== "balance_relay" &&
+                !(
+                  item.identity.kind === "single" &&
+                  other.identity.kind === "single" &&
+                  other.identity.key === item.identity.key
+                ) &&
+                other.modelSlugSet.has(modelSlug) &&
+                hasPlentifulSessionHeadroom(other.provider, modelSlug, nowMs),
+            ),
           );
         const skipReasons: Array<QuotaRoutingSkipReason> = [];
         if (item.circuitBlocking) skipReasons.push("circuit_open");

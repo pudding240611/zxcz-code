@@ -3695,6 +3695,59 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             [...(reviewObs?.skipReasons ?? [])],
             ["circuit_open", "review_isolated"],
           );
+
+          // Partial model-family exhaustion (3p-5h at 100% while gemini-5h is 10%) must NOT mark
+          // the whole account as quota_exhausted, and a peer at 85% (>=80%) must NOT trigger soft_threshold_handoff.
+          const agyDriver = ProviderDriverKind.make("antigravity");
+          const partialAgy = makeProvider({
+            id: "agy_partial_obs",
+            driver: agyDriver,
+            models: [
+              { slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null },
+              { slug: "gemini-4-neon", name: "Neon", isCustom: false, capabilities: null },
+            ],
+            windows: [
+              {
+                id: "3p-5h",
+                label: "3P 5h",
+                kind: "session",
+                usedPercent: 100,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+              {
+                id: "gemini-5h",
+                label: "Gemini 5h",
+                kind: "session",
+                usedPercent: 10,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-agy-partial",
+          });
+          const busyPeer = makeProvider({
+            id: "codex_busy_peer",
+            driver: codexDriver,
+            models: [model],
+            windows: [
+              {
+                id: "primary",
+                label: "5h window",
+                kind: "session",
+                usedPercent: 85,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-busy-peer",
+          });
+          yield* Ref.set(providersRef, [softAccount, busyPeer, partialAgy]);
+          const snap2 = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const agyObs = snap2.accounts.find((a) => a.driverKind === agyDriver);
+          const softNoTargetObs = snap2.accounts.find((a) => a.slotId === "codex#1");
+          assert.notInclude([...(agyObs?.skipReasons ?? [])], "quota_exhausted");
+          assert.notInclude([...(softNoTargetObs?.skipReasons ?? [])], "soft_threshold_handoff");
         }).pipe(Effect.provide(layer));
       }),
   );
