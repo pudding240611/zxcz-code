@@ -3913,8 +3913,37 @@ it("resolves headerless indented JS multiline comment diff ambiguity without poi
       `const value = /[, ⟦redacted⟧]/g ["source"];`,
     ],
     [
+      `const nbspVal = /[, ${numericId}]/g\u00A0.source;`,
+      `const nbspVal = /[, ⟦redacted⟧]/g\u00A0.source;`,
+    ],
+    [`const bomVal = /[, ${numericId}]/g\uFEFF+ 1;`, `const bomVal = /[, ⟦redacted⟧]/g\uFEFF+ 1;`],
+    [
+      `const lsVal = /[, ${numericId}]/g\u2028.source;`,
+      `const lsVal = /[, ⟦redacted⟧]/g\u2028.source;`,
+    ],
+    [
+      `const psVal = /[, ${numericId}]/g\u2029const ok = 1;`,
+      `const psVal = /[, ⟦redacted⟧]/g\u2029const ok = 1;`,
+    ],
+    [
+      `function f(){return\u2028{}/[, ${numericId}]/g;}`,
+      `function f(){return\u2028{}/[, ⟦redacted⟧]/g;}`,
+    ],
+    [
+      `function f(){return\u2029{}/[, ${numericId}]/g;}`,
+      `function f(){return\u2029{}/[, ⟦redacted⟧]/g;}`,
+    ],
+    [
+      `function f(){return/*\u2028*/{}/[, ${numericId}]/g;}`,
+      `function f(){return/*\u2028*/{}/[, ⟦redacted⟧]/g;}`,
+    ],
+    [
       `  const output = count\n- + /* removed explanation\n  */[1, ${numericId}] / + 2;\n  const next = a\n+ /*\n  [1, ${numericId}]\n  */ b;`,
       `  const output = count\n- + /* removed explanation\n  */[1, ⟦redacted⟧] / + 2;\n  const next = a\n+ /*\n  [1, ⟦redacted⟧]\n  */ b;`,
+    ],
+    [
+      `  const output = count\n- + /* removed explanation\n  */[1, ${numericId}] / + 2;\n- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
+      `  const output = count\n- + /* removed explanation\n  */[1, ⟦redacted⟧] / + 2;\n- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
     ],
   ];
   for (const [sample, expected] of realHeaderlessDiffCases) {
@@ -3963,9 +3992,155 @@ it("caches JsonContainerFrame inherited key flags across deeply nested large JSO
 
   let itemsLeaf: unknown = parsed.items;
   for (let i = 0; i < depth - 1; i += 1) itemsLeaf = (itemsLeaf as Array<unknown>)[0];
-  expect((itemsLeaf as Array<string>).length).toBe(2_000);
+  expect(itemsLeaf as Array<string>).toHaveLength(2_000);
   expect((itemsLeaf as Array<string>)[0]).toBe("item-0");
   expect((itemsLeaf as Array<string>)[1_999]).toBe("item-1999");
+
+  // Strict credential/env/error ancestors must override version-field IPv4 exemption in nested arrays/objects.
+  const nestedStrictVersionJson = JSON.stringify({
+    token: [[{ version: "10.16.0.1" }]],
+    env: [[{ version: "10.16.0.1" }, { version: "production" }]],
+    error: [[{ version: "10.16.0.1" }]],
+    stderr: { version: "10.16.0.1" },
+    version: "10.16.0.1",
+  });
+  const nestedStrictParsed = JSON.parse(
+    redactHostFingerprintText(nestedStrictVersionJson, { mode: "strict" }),
+  ) as Record<string, unknown>;
+  expect(nestedStrictParsed).toEqual({
+    token: [[{ version: "⟦redacted⟧" }]],
+    env: [[{ version: "⟦redacted⟧" }, { version: "production" }]],
+    error: [[{ version: "⟦redacted⟧" }]],
+    stderr: { version: "⟦redacted⟧" },
+    version: "10.16.0.1",
+  });
+  const nestedSourceParsed = JSON.parse(
+    redactHostFingerprintText(nestedStrictVersionJson, { mode: "source" }),
+  ) as Record<string, unknown>;
+  expect(nestedSourceParsed.error).toEqual([[{ version: "⟦redacted⟧" }]]);
+  expect(nestedSourceParsed.stderr).toEqual({ version: "⟦redacted⟧" });
+  expect(nestedSourceParsed.version).toBe("10.16.0.1");
+
+  // Outer credential ancestor must be retained when entering an inner strict error subtree in source mode.
+  const tokenWrappingError = JSON.stringify({
+    token: { error: { version: "192.0.2.1" } },
+  });
+  expect(JSON.parse(redactHostFingerprintText(tokenWrappingError, { mode: "source" }))).toEqual({
+    token: { error: { version: "⟦redacted⟧" } },
+  });
+});
+
+it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemptions, space/uppercase user paths, URL query @, bracketed mapped IPv6, and O(N) SCP scanning", () => {
+  const payload = [
+    "mixed_ula=[fd12:1:2:3:4:5:192.0.2.7] mixed_priv=[fd12:1:2:3:4:5:10.0.0.7] mixed_ll=[fe80::192.0.2.7]",
+    "mixed_doc=[2001:db8::192.0.2.7] mixed_doc_full=[2001:db8:1:2:3:4:192.0.2.7] mixed_doc_priv=[2001:db8::10.16.0.1]",
+    "pct_zone=[fe80::1%25fixture%2Dprivate-zone] mapped_pct=[::ffff:192.168.1.1%25fixture%2Dprivate-zone]",
+    "pct_dots=[fe80::1%25fixture%2Dzone..tail] mapped_dots=[::ffff:192.168.1.1%25fixture%2Dzone..tail]",
+    "HostName: 2abc: status",
+    "HostName: 192.0.2.999",
+    "HostName: sandbox-workstation",
+    "HostName: [2abc: status]",
+    "Host Name: 2001:db8::1",
+    "HostName: 192.0.2.10.",
+    "HostName: localhost.",
+    "HostName: sandbox.",
+    "    at runSpaceWsl (/mnt/c/Users/Fixture User/main.ts:19:4)",
+    "    at /mnt/c/Users/Fixture User/My Repo/my file.ts:19:4",
+    'quoted_apos="/mnt/c/Users/O\'Brien/fixture.ts"',
+    "/mnt/c/Users/fixture-user/main.ts loaded successfully",
+    "Opened /mnt/c/Users/Fixture User/main.ts in editor",
+    "See /Users/fixture-user/app.ts and check src/index.ts",
+    "    at runWinUpper (C:\\USERS\\Fixture User\\app\\main.ts:19:4)",
+    "    at runWinUrlUpper (FILE:///C:/USERS/fixture-user/work/app/main.ts:9:3)",
+    "query_url=wss://example.com?topic=fixture@public.example:item hash_url=https://example.com#section=fixture@public.example:item",
+    "url=https://example.com/path;scp=fixture@public.example:item",
+    "cred_url=wss://fixture-user@[fe80::1%25fixture%2Dprivate-zone]:443/ws?topic=a@b",
+    "scp=fixture-user@fixture-box.internal:org/repo.git",
+    "bracketed_mapped=wss://[::ffff:0808:0808]:8443/rpc bare_mapped=[::ffff:0808:0808]:8443 zero_right=[::0:ffff:0808:0808]:8443",
+  ].join("\n");
+
+  const strictOut = redactHostFingerprintText(payload, { mode: "strict" });
+  for (const leaked of [
+    "fd12:1:2:3:4:5:192.0.2.7",
+    "fd12:1:2:3:4:5",
+    "10.0.0.7",
+    "fe80::192.0.2.7",
+    "fixture%2Dprivate-zone",
+    "%2Dprivate-zone",
+    "..tail",
+    "2abc",
+    "192.0.2.999",
+    "sandbox-workstation",
+    "Fixture User",
+    "O'Brien",
+    "'Brien",
+    "/mnt/c/Users/",
+    "C:\\USERS\\",
+    "C:/USERS/",
+    "fixture-user",
+    "fixture-box.internal",
+    "::ffff:0808:0808",
+    "::0:ffff:0808:0808",
+  ]) {
+    expect(strictOut).not.toContain(leaked);
+  }
+  expect(strictOut).toContain("mixed_doc=[2001:db8::192.0.2.7]");
+  expect(strictOut).toContain("mixed_doc_full=[2001:db8:1:2:3:4:192.0.2.7]");
+  expect(strictOut).toContain("mixed_doc_priv=[2001:db8::10.16.0.1]");
+  expect(strictOut).toContain("HostName: ⟦redacted⟧: status");
+  expect(strictOut).toContain("HostName: ⟦redacted⟧\n");
+  expect(strictOut).toContain("Host Name: 2001:db8::1");
+  expect(strictOut).toContain("HostName: 192.0.2.10.");
+  expect(strictOut).toContain("HostName: localhost.");
+  expect(strictOut).toContain("HostName: sandbox.");
+  expect(strictOut).toContain("at runSpaceWsl (⟦redacted⟧:19:4)");
+  expect(strictOut).toContain("at ⟦redacted⟧:19:4");
+  expect(strictOut).toContain('quoted_apos="⟦redacted⟧"');
+  expect(strictOut).toContain("⟦redacted⟧ loaded successfully");
+  expect(strictOut).toContain("Opened ⟦redacted⟧ in editor");
+  expect(strictOut).toContain("See ⟦redacted⟧ and check src/index.ts");
+  expect(strictOut).toContain("at runWinUpper (⟦redacted⟧:19:4)");
+  expect(strictOut).toContain("at runWinUrlUpper (FILE:///⟦redacted⟧:9:3)");
+  expect(strictOut).toContain("query_url=wss://example.com?topic=fixture@public.example:item");
+  expect(strictOut).toContain("hash_url=https://example.com#section=fixture@public.example:item");
+  expect(strictOut).toContain("url=https://example.com/path;scp=⟦redacted⟧:item");
+  expect(strictOut).toContain("cred_url=wss://⟦redacted⟧/ws?topic=a@b");
+  expect(strictOut).toContain("scp=⟦redacted⟧:org/repo.git");
+
+  // Reversible strict mode must also redact SCP user@host when user was already bound-replaced.
+  const boundUserPolicy = workspacePolicy({ ...binding, runnerId: "fixture-scp-user" });
+  const reversibleScp = boundUserPolicy.redact("fixture-scp-user@public.example:repo", {
+    reversible: true,
+    mode: "strict",
+  });
+  expect(reversibleScp).not.toContain("@public.example");
+  expect(reversibleScp).toMatch(/^__WS_[0-9a-f]{36}__:repo$/);
+
+  for (const mode of ["source", "search"] as const) {
+    const out = redactHostFingerprintText(
+      "bracketed_mapped=wss://[::ffff:0808:0808]:8443/rpc bare_mapped=[::ffff:0808:0808]:8443 zero_right=[::0:ffff:0808:0808]:8443 doc_priv=[2001:db8::10.16.0.1]",
+      { mode },
+    );
+    expect(out).not.toContain("::ffff:0808:0808");
+    expect(out).not.toContain("::0:ffff:0808:0808");
+    expect(out).toBe(
+      "bracketed_mapped=wss://[⟦redacted⟧]:8443/rpc bare_mapped=[⟦redacted⟧]:8443 zero_right=[⟦redacted⟧]:8443 doc_priv=[2001:db8::10.16.0.1]",
+    );
+  }
+
+  // Linear-time SCP scan must stay O(N) on long repeated placeholders, `@`, and unmatched `⟧a@`.
+  const longPlaceholders = "⟦redacted⟧".repeat(20_000);
+  expect(redactHostFingerprintText(longPlaceholders, { mode: "strict" })).toBe(longPlaceholders);
+
+  const manyAtPlaceholders = "⟦redacted⟧@".repeat(2_000);
+  expect(redactHostFingerprintText(manyAtPlaceholders, { mode: "strict" })).toBe(
+    manyAtPlaceholders,
+  );
+
+  const unmatchedClosePlaceholders = "⟧a@ ".repeat(4_000);
+  expect(redactHostFingerprintText(unmatchedClosePlaceholders, { mode: "strict" })).toBe(
+    unmatchedClosePlaceholders,
+  );
 });
 
 it("redacts IPv6 ULA/link-local, IPv4-mapped IPv6, URLs with ports, hostnames, WSL/Windows paths, and error stacks", () => {
