@@ -4,6 +4,7 @@ import { Notice } from "../../components/ui/Notice";
 
 export function ComposerErrorNotice(props: {
   readonly message: string;
+  readonly action?: { readonly label: string; readonly onPress: () => void };
   readonly onDismiss: () => void;
 }) {
   const gt = useGT();
@@ -14,6 +15,7 @@ export function ComposerErrorNotice(props: {
         icon="exclamationmark.circle"
         iconTone="danger"
         floating
+        {...(props.action ? { action: props.action } : {})}
         onDismiss={props.onDismiss}
         dismissLabel={gt("Dismiss error")}
       />

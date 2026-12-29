@@ -188,7 +188,10 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
-import { nextProviderFocusNonce } from "../settings/providerAuthExpiry";
+import {
+  nextProviderFocusNonce,
+  resolveComposerAuthExpiryRecoveryKind,
+} from "../settings/providerAuthExpiry";
 import { openSettings } from "../settings/settings-navigation";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
@@ -474,6 +477,14 @@ function ThreadDetailBody(
     props.serverConfig?.providers,
     props.selectedThread,
   );
+  const openEffectiveProviderSettings = () => {
+    Keyboard.dismiss();
+    openSettings(navigation, "SettingsProviderAccounts", {
+      environmentId: props.environmentId,
+      ...(effectiveAuthProvider ? { instanceId: effectiveAuthProvider.instanceId } : {}),
+      focusNonce: nextProviderFocusNonce(),
+    });
+  };
   const openLinkedThread = useOpenLinkedThread();
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
@@ -556,6 +567,22 @@ function ThreadDetailBody(
     threadId: props.selectedThread.id,
   });
   const composerError = useAtomValue(threadComposerErrorsAtom)[selectedThreadKey]?.message ?? null;
+  const composerErrorRecoveryKind = resolveComposerAuthExpiryRecoveryKind({
+    composerError,
+    provider: effectiveAuthProvider,
+    managedPolicy: props.serverConfig?.managedPolicy,
+    canManageProviders,
+  });
+  const composerErrorRecoveryAction =
+    composerErrorRecoveryKind === null
+      ? undefined
+      : {
+          label:
+            composerErrorRecoveryKind === "reauthenticate"
+              ? gt("Re-authenticate")
+              : gt("Open provider settings"),
+          onPress: openEffectiveProviderSettings,
+        };
   const preferences = useAtomValue(mobilePreferencesAtom);
   const toolCallVisibility = AsyncResult.isSuccess(preferences)
     ? (preferences.value.toolCallVisibility ?? "showAll")
@@ -1863,16 +1890,7 @@ function ThreadDetailBody(
                       provider={effectiveAuthProvider}
                       managedPolicy={props.serverConfig?.managedPolicy}
                       canManageProviders={canManageProviders}
-                      onOpenProviders={() => {
-                        Keyboard.dismiss();
-                        openSettings(navigation, "SettingsProviderAccounts", {
-                          environmentId: props.environmentId,
-                          ...(effectiveAuthProvider
-                            ? { instanceId: effectiveAuthProvider.instanceId }
-                            : {}),
-                          focusNonce: nextProviderFocusNonce(),
-                        });
-                      }}
+                      onOpenProviders={openEffectiveProviderSettings}
                     />
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}
@@ -1914,6 +1932,9 @@ function ThreadDetailBody(
                       >
                         <ComposerErrorNotice
                           message={composerError}
+                          {...(composerErrorRecoveryAction
+                            ? { action: composerErrorRecoveryAction }
+                            : {})}
                           onDismiss={() => clearThreadComposerError(selectedThreadKey)}
                         />
                       </Animated.View>

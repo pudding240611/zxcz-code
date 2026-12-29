@@ -89,7 +89,38 @@ vi.mock("../../components/ui/AppActivityIndicator", () => ({
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }));
-vi.mock("../../components/ui/ControlPill", () => ({ ControlPill: () => null }));
+vi.mock("../../components/ui/ListRowLayout", () => ({
+  ListRowLayout: ({
+    title,
+    subtitle,
+    accessory,
+  }: {
+    readonly title?: ReactNode;
+    readonly subtitle?: ReactNode;
+    readonly accessory?: ReactNode;
+  }) => (
+    <div>
+      <div>{title}</div>
+      <div>{subtitle}</div>
+      <div>{accessory}</div>
+    </div>
+  ),
+}));
+vi.mock("../../components/ui/ControlPill", () => ({
+  ControlPill: ({
+    label,
+    disabled,
+    onPress,
+  }: {
+    readonly label: string;
+    readonly disabled?: boolean;
+    readonly onPress?: () => void;
+  }) => (
+    <button type="button" disabled={disabled} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
 vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn() }));
 vi.mock("../../components/ui/ListActionRow", () => ({
   ListActionRow: ({
@@ -106,7 +137,6 @@ vi.mock("../../components/ui/ListActionRow", () => ({
     </button>
   ),
 }));
-vi.mock("../../components/ui/ListRowLayout", () => ({ ListRowLayout: Children }));
 vi.mock("../../components/ui/Menu", () => ({ Menu: Children }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: Children }));
 vi.mock("../../state/environments", () => ({
@@ -115,7 +145,7 @@ vi.mock("../../state/environments", () => ({
 vi.mock("../../state/presentation", () => ({
   environmentPresentations: { providersByEnvironmentAtom: providersAtomToken },
 }));
-vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => null }));
+vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null, error: null }) }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
     providerAuthState: () => ({}),
@@ -134,8 +164,8 @@ vi.mock("../../state/session", () => ({
     new Set(targets.map((target) => target.environmentId)),
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
-vi.mock("../../state/use-remote-environment-registry", () => ({
-  useRemoteConnections: () => ({ onReconnectEnvironment: mocks.onReconnectEnvironment }),
+vi.mock("../connection/useRetryEnvironment", () => ({
+  useProviderDeepLinkRetryEnvironment: () => mocks.onReconnectEnvironment,
 }));
 vi.mock("../usage/LocalUsageEstimate", () => ({ LocalUsageEstimate: () => null }));
 vi.mock("../usage/UsageLimitsSection", () => ({ AccountLimits: () => null }));
@@ -432,5 +462,42 @@ describe("SettingsProviderAccountsRouteScreen", () => {
     expect(reconnectButton).toBeDefined();
     act(() => reconnectButton!.click());
     expect(mocks.onReconnectEnvironment).toHaveBeenCalledWith(envOffline);
+  });
+
+  it("keeps turned-off and uninstalled account rows visible with status text and without sign-in actions", () => {
+    const onlineTarget = makeOnlineTarget(envOnline, "Online Workstation");
+    const turnedOffCodex: ServerProvider = {
+      ...makeProvider(ProviderInstanceId.make("codex"), "Codex Off"),
+      enabled: false,
+      installed: true,
+      auth: { status: "unauthenticated" },
+      setup: { canAuthenticate: true, canInstall: false },
+    };
+    const uninstalledCodex: ServerProvider = {
+      ...makeProvider(ProviderInstanceId.make("codex_missing"), "Codex Missing"),
+      enabled: true,
+      installed: false,
+      auth: { status: "unauthenticated" },
+      setup: { canAuthenticate: true, canInstall: true },
+    };
+    mocks.availableTargets = [onlineTarget];
+    mocks.selectedTargets = [onlineTarget];
+    mocks.allEnvironments = [onlineTarget];
+    mocks.providersByEnvironment = new Map([[envOnline, [turnedOffCodex, uninstalledCodex]]]);
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+
+    act(() => root.render(<SettingsProviderAccountsRouteScreen />));
+    expect(container.textContent).toContain("Codex Off");
+    expect(container.textContent).toContain("Turned off");
+    expect(container.textContent).toContain("Codex Missing");
+    expect(container.textContent).toContain("Not installed");
+    expect(
+      [...container.querySelectorAll("button")].filter(
+        (button) => button.textContent === "Sign in" || button.textContent === "Re-authenticate",
+      ),
+    ).toHaveLength(0);
   });
 });

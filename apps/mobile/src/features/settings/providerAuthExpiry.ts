@@ -20,15 +20,19 @@ const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
   /\bgateway[\s]+timeout\b/i,
 ];
 
-const AUTH_EXPIRED_PATTERNS: ReadonlyArray<RegExp> = [
+const EXPLICIT_TOKEN_EXPIRY_PATTERNS: ReadonlyArray<RegExp> = [
   /refresh[\s_-]*token[\s_-]*(?:was[\s_-]*)?(?:revoked|expired|invalidated|reused|invalid)/i,
   /\binvalid_grant\b/i,
   /\binvalid_refresh_token\b/i,
   /\b(?:oauth[\s_-]*|access[\s_-]*|id[\s_-]*)?token[\s_-]*(?:has[\s_-]*)?expired\b/i,
   /\bsession[\s_-]*(?:has[\s_-]*)?expired\b/i,
   /\bauthentication_error\b/i,
-  /\b(?:http[\s]+)?401\b(?:\s+unauthorized)?/i,
   /\bauthentication[\s]+expired[\s]+or[\s]+was[\s]+revoked\b/i,
+];
+
+const AUTH_EXPIRED_PATTERNS: ReadonlyArray<RegExp> = [
+  ...EXPLICIT_TOKEN_EXPIRY_PATTERNS,
+  /\b(?:http[\s]+)?401\b(?:\s+unauthorized)?/i,
 ];
 
 const USAGE_PERMISSION_CONTEXT = /\b(?:usage|quota|billing|plan|permission|scope)\b/i;
@@ -68,6 +72,16 @@ export function isProviderAuthExpiredMessage(message: string | null | undefined)
   return /\bunauthorized\b/i.test(trimmed) && !USAGE_PERMISSION_CONTEXT.test(trimmed);
 }
 
+export function hasExplicitTokenExpiryMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const trimmed = message.trim();
+  if (trimmed.length === 0) return false;
+  if (NON_AUTH_HTTP_OR_GATEWAY_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return false;
+  }
+  return EXPLICIT_TOKEN_EXPIRY_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 export function isProviderReauthRequired(provider: ServerProvider | null | undefined): boolean {
   if (!provider || !provider.enabled || !provider.installed) return false;
   if (isProviderAuthExpiredMessage(provider.message)) return true;
@@ -77,14 +91,13 @@ export function isProviderReauthRequired(provider: ServerProvider | null | undef
   );
 }
 
-/** Whether a provider snapshot proves explicit authenticated readiness (safe to clear past expiry dismissals). */
+/** Whether a provider snapshot proves explicit authenticated readiness without token-expiry diagnostics. */
 export function isProviderAuthHealthy(provider: ServerProvider | null | undefined): boolean {
   if (!provider || !provider.enabled || !provider.installed) return false;
-  return (
-    provider.status === "ready" &&
-    provider.auth.status === "authenticated" &&
-    !isProviderReauthRequired(provider)
-  );
+  if (provider.status !== "ready" || provider.auth.status !== "authenticated") return false;
+  if (isProviderReauthRequired(provider)) return false;
+  if (hasExplicitTokenExpiryMessage(provider.usageLimits?.unavailable?.message)) return false;
+  return true;
 }
 
 /** Re-checks live supervisor state right before manual reconnect so an in-flight handshake or active session is never interrupted. */
@@ -228,7 +241,18 @@ export function requiresProviderSignInConfirmation(
   return input.signedIn || input.reauthRequired || Boolean(provider.auth.email?.trim());
 }
 
-/** Whether mobile can start an interactive in-app authentication flow for this provider. */
+/** Whether a provider declares an account row in Settings -> Providers (including disabled or uninstalled rows). */
+export function hasDeclaredMobileProviderAccountRow(
+  provider: ServerProvider | null | undefined,
+): boolean {
+  if (!provider) return false;
+  return (
+    provider.setup?.canAuthenticate === true ||
+    (provider.driver === "acpRegistry" && provider.installed)
+  );
+}
+
+/** Whether mobile can start an interactive in-app authentication flow for this provider right now. */
 export function canAuthenticateProviderInMobileApp(
   provider: ServerProvider | null | undefined,
 ): boolean {
@@ -245,11 +269,7 @@ export function hasMobileProviderAccountRow(
   if (!provider || !isManagedDriverAllowed(managedPolicy ?? undefined, provider.driver)) {
     return false;
   }
-  return (
-    canAuthenticateProviderInMobileApp(provider) ||
-    (provider.driver === "acpRegistry" && provider.installed) ||
-    provider.driver === "claudeAgent"
-  );
+  return hasDeclaredMobileProviderAccountRow(provider) || provider.driver === "claudeAgent";
 }
 
 /** Whether deep-linking to Settings -> Providers gives the user an actionable recovery path. */
@@ -261,6 +281,18 @@ export function hasMobileProviderRecoveryAction(
   if (canAuthenticateProviderInMobileApp(provider)) return true;
   if (provider.driver === "claudeAgent") return true;
   return Boolean(provider.setup?.documentationUrl);
+}
+
+export function resolveComposerAuthExpiryRecoveryKind(input: {
+  readonly composerError: string | null;
+  readonly provider: ServerProvider | null | undefined;
+  readonly managedPolicy?: ManagedPolicySummary | null;
+  readonly canManageProviders: boolean;
+}): "reauthenticate" | "open_settings" | null {
+  if (!input.canManageProviders || !input.provider || !input.composerError) return null;
+  if (!isProviderAuthExpiredMessage(input.composerError)) return null;
+  if (!hasMobileProviderRecoveryAction(input.provider, input.managedPolicy)) return null;
+  return canAuthenticateProviderInMobileApp(input.provider) ? "reauthenticate" : "open_settings";
 }
 
 export function resolveClaudeReauthGuidanceKind(

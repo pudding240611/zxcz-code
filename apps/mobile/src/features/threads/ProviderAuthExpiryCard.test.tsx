@@ -17,7 +17,7 @@ vi.mock("react-native", () => ({
     accessibilityLabel,
     onPress,
   }: {
-    children: ReactNode;
+    children?: ReactNode;
     accessibilityLabel?: string;
     onPress: () => void;
   }) => (
@@ -25,16 +25,24 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
-  View: ({ children, accessibilityRole }: { children: ReactNode; accessibilityRole?: string }) => (
+  View: ({ children, accessibilityRole }: { children?: ReactNode; accessibilityRole?: string }) => (
     <div role={accessibilityRole}>{children}</div>
   ),
+  AccessibilityInfo: { announceForAccessibility: vi.fn() },
+  Platform: { OS: "android" },
 }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/AppText", () => ({
-  AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
+  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+}));
+vi.mock("../../components/ui/GlassSurface", () => ({
+  GlassSurface: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
 }));
 
+import { resolveComposerAuthExpiryRecoveryKind } from "../settings/providerAuthExpiry";
+import { ComposerErrorNotice } from "./ComposerErrorNotice";
 import { ProviderAuthExpiryCard } from "./ProviderAuthExpiryCard";
+import { resolveThreadEffectiveProvider } from "./thread-provider-instance";
 import {
   resetProviderAuthExpiryDismissalsForTests,
   subscribeProviderAuthExpiryDismissalSync,
@@ -272,6 +280,36 @@ describe("ProviderAuthExpiryCard", () => {
     renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
     expect(container.textContent).toBe("");
 
+    // A ready+authenticated snapshot carrying explicit token-expiry usage evidence must NOT clear dismissals.
+    act(() => {
+      registry.set(
+        providersAtom,
+        new Map([
+          [
+            envA,
+            [
+              makeProvider({
+                status: "ready",
+                auth: { status: "authenticated" },
+                usageLimits: {
+                  checkedAt: "2026-12-28T00:05:00.000Z",
+                  windows: [],
+                  unavailable: { reason: "probeFailed", message: "OAuth token expired (401)" },
+                },
+              }),
+            ],
+          ],
+        ]),
+      );
+    });
+    act(() => {
+      registry.set(providersAtom, new Map([[envA, [expiredCodex]]]));
+    });
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toBe("");
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
+    expect(container.textContent).toBe("");
+
     // Switch away while (envA, codex) explicitly recovers to auth.status === "authenticated"
     // and then expires again with the EXACT same failure signature.
     renderCard(expiredClaude, { environmentId: envA, threadId: threadB });
@@ -293,5 +331,69 @@ describe("ProviderAuthExpiryCard", () => {
     expect(container.textContent).toBe("");
     renderCard(expiredCodex, { environmentId: envB, threadId: threadA });
     expect(container.textContent).toBe("");
+  });
+
+  it("offers direct re-authentication from ComposerErrorNotice for the handed-off runtime provider before snapshots update", () => {
+    const codexWorkId = ProviderInstanceId.make("codex_work");
+    const providers = [
+      makeProvider({
+        instanceId: claudeId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Claude",
+      }),
+      makeProvider({
+        instanceId: codexWorkId,
+        driver: ProviderDriverKind.make("codex"),
+        displayName: "Codex Work",
+        setup: { canAuthenticate: true, canInstall: false },
+      }),
+    ];
+    const effectiveProvider = resolveThreadEffectiveProvider(providers, {
+      modelSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: codexWorkId,
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-12-28T00:01:00.000Z",
+      },
+    });
+    expect(effectiveProvider?.instanceId).toBe(codexWorkId);
+
+    const recoveryKind = resolveComposerAuthExpiryRecoveryKind({
+      composerError: "Codex authentication expired or was revoked.",
+      provider: effectiveProvider,
+      canManageProviders: true,
+    });
+    expect(recoveryKind).toBe("reauthenticate");
+
+    const openedTargets: ProviderInstanceId[] = [];
+    const onDismiss = vi.fn();
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+
+    act(() =>
+      root.render(
+        <ComposerErrorNotice
+          message="Codex authentication expired or was revoked."
+          action={{
+            label: "Re-authenticate",
+            onPress: () => {
+              if (effectiveProvider) openedTargets.push(effectiveProvider.instanceId);
+            },
+          }}
+          onDismiss={onDismiss}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("Codex authentication expired or was revoked.");
+    const reauthButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Re-authenticate",
+    );
+    expect(reauthButton).toBeDefined();
+    act(() => reauthButton!.click());
+    expect(openedTargets).toEqual([codexWorkId]);
   });
 });

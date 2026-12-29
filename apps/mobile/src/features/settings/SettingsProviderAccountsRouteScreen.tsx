@@ -58,9 +58,9 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { useProviderDeepLinkRetryEnvironment } from "../connection/useRetryEnvironment";
 import { LocalUsageEstimate } from "../usage/LocalUsageEstimate";
 import { AccountLimits } from "../usage/UsageLimitsSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
@@ -69,8 +69,8 @@ import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import {
-  canAuthenticateProviderInMobileApp,
   canTriggerProviderDeepLinkReconnect,
+  hasDeclaredMobileProviderAccountRow,
   isProviderAuthExpiryPendingRefresh,
   isProviderReauthRequired,
   providerAuthEvidenceSignature,
@@ -108,7 +108,7 @@ export function SettingsProviderAccountsRouteScreen({
   const environmentMenu = useSettingsEnvironmentMenu();
   const { availableTargets, selectedTargets, filterChangeVersion } = useSettingsEnvironmentFilter();
   const { environments: allEnvironments } = useEnvironments();
-  const connections = useRemoteConnections();
+  const reconnectDeepLinkTarget = useProviderDeepLinkRetryEnvironment();
   const routeFocusKey = route?.params?.environmentId
     ? `${route.params.environmentId}:${route.params.instanceId ?? ""}:${route.params.focusNonce ?? ""}`
     : null;
@@ -170,7 +170,7 @@ export function SettingsProviderAccountsRouteScreen({
       const liveState = liveResult._tag === "Success" ? liveResult.value : null;
       if (!canTriggerProviderDeepLinkReconnect(liveState)) return;
     }
-    connections.onReconnectEnvironment(focusedEnvironmentId);
+    void reconnectDeepLinkTarget(focusedEnvironmentId);
   };
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
@@ -707,10 +707,7 @@ function managedProviders(
 }
 
 function canManageProvider(provider: ServerProvider) {
-  return (
-    canAuthenticateProviderInMobileApp(provider) ||
-    (provider.driver === "acpRegistry" && provider.installed)
-  );
+  return hasDeclaredMobileProviderAccountRow(provider);
 }
 
 function ProviderAccount({

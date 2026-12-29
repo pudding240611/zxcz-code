@@ -16,6 +16,7 @@ import {
   canAuthenticateProviderInMobileApp,
   canTriggerProviderDeepLinkReconnect,
   countProvidersRequiringReauth,
+  hasDeclaredMobileProviderAccountRow,
   hasMobileProviderAccountRow,
   hasMobileProviderRecoveryAction,
   isProviderAuthExpiredMessage,
@@ -26,6 +27,7 @@ import {
   providerAuthExpiryDetail,
   requiresProviderSignInConfirmation,
   resolveClaudeReauthGuidanceKind,
+  resolveComposerAuthExpiryRecoveryKind,
   resolveProviderDeepLinkTargetStatus,
 } from "./providerAuthExpiry";
 
@@ -259,6 +261,41 @@ describe("providerAuthExpiry", () => {
     expect(hasMobileProviderRecoveryAction(acpNoAuthNoDocs)).toBe(false);
     expect(hasMobileProviderRecoveryAction(acpNoAuthWithDocs)).toBe(true);
     expect(hasMobileProviderRecoveryAction(claude)).toBe(true);
+    // Disabled and uninstalled Codex rows stay visible in Settings -> Providers while disabling in-app auth.
+    const disabledCodex = { ...codex, enabled: false };
+    const uninstalledCodex = { ...codex, installed: false };
+    expect(hasDeclaredMobileProviderAccountRow(disabledCodex)).toBe(true);
+    expect(hasDeclaredMobileProviderAccountRow(uninstalledCodex)).toBe(true);
+    expect(canAuthenticateProviderInMobileApp(disabledCodex)).toBe(false);
+    expect(canAuthenticateProviderInMobileApp(uninstalledCodex)).toBe(false);
+    expect(
+      resolveComposerAuthExpiryRecoveryKind({
+        composerError: "OAuth token expired (401)",
+        provider: codex,
+        canManageProviders: true,
+      }),
+    ).toBe("reauthenticate");
+    expect(
+      resolveComposerAuthExpiryRecoveryKind({
+        composerError: "OAuth token expired (401)",
+        provider: claude,
+        canManageProviders: true,
+      }),
+    ).toBe("open_settings");
+    expect(
+      resolveComposerAuthExpiryRecoveryKind({
+        composerError: "HTTP 429 Too Many Requests",
+        provider: codex,
+        canManageProviders: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveComposerAuthExpiryRecoveryKind({
+        composerError: "OAuth token expired (401)",
+        provider: codex,
+        canManageProviders: false,
+      }),
+    ).toBeNull();
     expect(
       hasMobileProviderRecoveryAction(claude, {
         organization: "Acme",
@@ -367,6 +404,50 @@ describe("providerAuthExpiry", () => {
         }),
       ),
     ).toBe(false);
+    // Explicit token expiry/revocation in usage probe must NOT count as healthy recovery.
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: {
+            checkedAt: "2026-12-28T00:05:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed", message: "OAuth token expired (401)" },
+          },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: {
+            checkedAt: "2026-12-28T00:05:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed", message: "Refresh token was revoked." },
+          },
+        }),
+      ),
+    ).toBe(false);
+    // Non-auth quota scope errors still allow genuine authenticated recovery.
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "authenticated" },
+          usageLimits: {
+            checkedAt: "2026-12-28T00:05:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message: "Usage endpoint unauthorized for current plan scope",
+            },
+          },
+        }),
+      ),
+    ).toBe(true);
   });
 
   it("classifies unready deep-link target environments accurately and restricts reconnect actions", () => {

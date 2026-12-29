@@ -41,7 +41,11 @@ vi.mock("../../connection/runtime", async () => {
   };
 });
 
-import { useGuardedRetryEnvironment, useRetryEnvironment } from "./useRetryEnvironment";
+import {
+  useGuardedRetryEnvironment,
+  useProviderDeepLinkRetryEnvironment,
+  useRetryEnvironment,
+} from "./useRetryEnvironment";
 
 const environmentId = EnvironmentId.make("retry-environment");
 
@@ -206,6 +210,93 @@ describe("useRetryEnvironment", () => {
 
         liveState = { phase: "connected" } as unknown as SupervisorConnectionState;
         yield* Effect.promise(() => guardedRetry(environmentId));
+        expect(retryCount).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "re-checks live supervisor state inside retryProviderDeepLinkNow so queued retries skip in-flight handshakes while allowing offline retries",
+    () =>
+      Effect.gen(function* () {
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+        const target = new PrimaryConnectionTarget({
+          environmentId,
+          label: "Deep Link Retry",
+          httpBaseUrl: "https://retry.example.test",
+          wsBaseUrl: "wss://retry.example.test",
+        });
+        const entries = yield* SubscriptionRef.make<
+          ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
+        >(new Map([[environmentId, { target, profile: Option.none(), enabled: true }]]));
+        const firstRetryStarted = yield* Deferred.make<void>();
+        const releaseFirstRetry = yield* Deferred.make<void>();
+        let liveState = { phase: "offline" } as unknown as SupervisorConnectionState;
+        let retryCount = 0;
+
+        fixture.environment = {
+          entries,
+          state: () => Effect.sync(() => liveState),
+          retryNow: () =>
+            Effect.gen(function* () {
+              retryCount += 1;
+              if (retryCount === 1) {
+                yield* Deferred.succeed(firstRetryStarted, undefined);
+                yield* Deferred.await(releaseFirstRetry);
+              }
+            }),
+          setEnabled: (id, next) =>
+            SubscriptionRef.update(entries, (current) =>
+              new Map(current).set(id, { ...current.get(id)!, enabled: next }),
+            ),
+        };
+
+        const registry = AtomRegistry.make();
+        const root = createRoot(document.createElement("div"));
+        using _mounted = {
+          [Symbol.dispose]() {
+            act(() => root.unmount());
+            registry.dispose();
+          },
+        };
+        let deepLinkRetry!: ReturnType<typeof useProviderDeepLinkRetryEnvironment>;
+        function Probe() {
+          const value = useProviderDeepLinkRetryEnvironment();
+          useLayoutEffect(() => {
+            deepLinkRetry = value;
+          });
+          return null;
+        }
+
+        yield* Effect.promise(async () => {
+          await act(async () =>
+            root.render(
+              <RegistryContext value={registry}>
+                <Probe />
+              </RegistryContext>,
+            ),
+          );
+        });
+
+        // First retry executes when offline; second queued retry sees liveState become connecting and skips.
+        const firstPromise = deepLinkRetry(environmentId);
+        yield* Deferred.await(firstRetryStarted);
+
+        const secondPromise = deepLinkRetry(environmentId);
+        liveState = { phase: "connecting", attempt: 2 } as unknown as SupervisorConnectionState;
+        yield* Deferred.succeed(releaseFirstRetry, undefined);
+
+        yield* Effect.promise(() => Promise.all([firstPromise, secondPromise]));
+        expect(retryCount).toBe(1);
+
+        // Connected, approval-pending, and unsupported also skip at command execution time.
+        for (const blockedState of [
+          { phase: "connected" },
+          { phase: "backoff", lastFailure: { reason: "approval-pending" } },
+          { phase: "blocked", lastFailure: { reason: "unsupported" } },
+        ]) {
+          liveState = blockedState as unknown as SupervisorConnectionState;
+          yield* Effect.promise(() => deepLinkRetry(environmentId));
+        }
         expect(retryCount).toBe(1);
       }),
   );
