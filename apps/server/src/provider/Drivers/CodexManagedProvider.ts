@@ -244,11 +244,19 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
               const hasDirectSharing =
                 Option.isSome(current) &&
                 current.value.scopes.includes("chatgpt.tokens.use.direct");
-              yield* Ref.set(pendingCheckCommitRef, {
-                kind: "profile_result",
-                expectedProfileKey: requestProfileKey,
-                nextExpiredProfileKey: sameProfile ? nextExpiredProfileKey : null,
-              });
+              yield* Ref.set(
+                pendingCheckCommitRef,
+                currentKey !== null && hasDirectSharing
+                  ? {
+                      kind: "profile_result",
+                      expectedProfileKey: currentKey,
+                      nextExpiredProfileKey,
+                    }
+                  : {
+                      kind: "unauthenticated",
+                      expectedProfileKey: currentKey,
+                    },
+              );
               return {
                 ...base,
                 installed: true,
