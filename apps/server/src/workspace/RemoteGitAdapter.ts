@@ -3486,75 +3486,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
     const ignoreWhitespace = input.ignoreWhitespace === true;
 
     const requestedSourceKind = input.file?.sourceKind ?? input.sourceKind;
-    const readSubRepoWorkingTreeSnapshot = async (
-      client: ReadOnlyRemoteGitClient,
-      subRepo: string,
-    ): Promise<{ readonly sources: ReviewDiffPreviewSource[] }> => {
-      assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_workspace_changes");
-      // `read_workspace_changes` does not expose a frozen snapshot identity, so never defer patches
-      // on this sub-repo path (prevents unvalidated Phase 2 patch drift).
-      const wcOutput = await client.callTool("read_workspace_changes", {
-        sub_repo: subRepo,
-        include_diff: true,
-        max_hunks: 100,
-        max_hunk_lines: 240,
-      });
-      const parsed = parseReadWorkspaceChangesRecord(wcOutput);
-      if (parsed.nonGitProject) {
-        return { sources: [] };
-      }
-      const allowedPaths = pathsFilter ? new Set(pathsFilter) : undefined;
-      const matchesPaths = (path: string, oldPath: string | null) =>
-        allowedPaths === undefined ||
-        allowedPaths.has(path) ||
-        (oldPath !== null && allowedPaths.has(oldPath));
-      const rawStats: ReviewDiffFileStat[] = parsed.fileStats
-        .filter((file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath))
-        .map((file) => ({
-          path: file.path,
-          previousPath:
-            file.oldPath && file.oldPath !== file.path && isSafeRelativePath(file.oldPath)
-              ? file.oldPath
-              : null,
-          changeType: mapReviewChangeType(file),
-          additions: file.additions,
-          deletions: file.deletions,
-        }));
-      const rawDiffFiles = parsed.diffFiles.filter(
-        (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
-      );
-      const anyTruncated = parsed.filesTruncated || parsed.diffTruncated;
-      const wsAdjusted = ignoreWhitespace
-        ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
-        : { fileStats: rawStats, diffFiles: rawDiffFiles };
-      const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
-        client.redactDisplayText(text, "source"),
-      );
-      const synth = synthesizeUnifiedDiff(redactedDiffFiles);
-      const diffHash = hashReviewSource(synth.diff, wsAdjusted.fileStats);
-      return {
-        sources: [
-          {
-            id: "working-tree",
-            kind: "working-tree" as const,
-            title: "Uncommitted",
-            baseRef: "HEAD",
-            headRef: null,
-            diff: synth.diff,
-            files: wsAdjusted.fileStats,
-            diffHash,
-            truncated: anyTruncated || synth.truncated,
-          } satisfies ReviewDiffPreviewSource,
-        ],
-      };
-    };
-
     const SNAPSHOT_HASH_MARKER = "@snap:";
     const encodeDiffHashWithSnapshot = (
       baseHash: string,
       snapshotToken: string | undefined,
+      includeSnapshot = deferPatches,
     ): string => {
-      if (!deferPatches || snapshotToken === undefined) return baseHash;
+      if (!includeSnapshot || snapshotToken === undefined) return baseHash;
       return `${baseHash}${SNAPSHOT_HASH_MARKER}${Buffer.from(snapshotToken, "utf8").toString("base64url")}`;
     };
     const decodeSnapshotTokenFromCompletionToken = (
@@ -3587,6 +3525,95 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
       );
     }
+
+    const readSubRepoWorkingTreeSnapshot = async (
+      client: ReadOnlyRemoteGitClient,
+      subRepo: string,
+    ): Promise<{ readonly sources: ReviewDiffPreviewSource[] }> => {
+      assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_workspace_changes");
+      const wcOutput = await client.callTool("read_workspace_changes", {
+        sub_repo: subRepo,
+        include_diff: true,
+        max_hunks: 100,
+        max_hunk_lines: 240,
+      });
+      const parsed = parseReadWorkspaceChangesRecord(wcOutput);
+      if (parsed.nonGitProject) {
+        return { sources: [] };
+      }
+      // Compute full-subrepo snapshot fingerprint before path filtering so Phase 2 per-file reads
+      // reject drift even when a truncated Phase 1 list triggers lazy per-file fetches.
+      const subRepoSnapshotFingerprint = JSON.stringify([
+        "subrepo",
+        subRepo,
+        parsed.headCommit,
+        parsed.branch,
+        parsed.filesTruncated,
+        parsed.diffTruncated,
+        parsed.fileStats
+          .map((f) => [f.path, f.oldPath, f.status, f.additions, f.deletions])
+          .toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      ]);
+      if (input.file !== undefined) {
+        if (
+          clientSnapshotToken === undefined ||
+          clientSnapshotToken !== subRepoSnapshotFingerprint
+        ) {
+          throw makeUserGitError(
+            "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+          );
+        }
+      }
+      const allowedPaths = pathsFilter ? new Set(pathsFilter) : undefined;
+      const matchesPaths = (path: string, oldPath: string | null) =>
+        allowedPaths === undefined ||
+        allowedPaths.has(path) ||
+        (oldPath !== null && allowedPaths.has(oldPath));
+      const rawStats: ReviewDiffFileStat[] = parsed.fileStats
+        .filter((file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath))
+        .map((file) => ({
+          path: file.path,
+          previousPath:
+            file.oldPath && file.oldPath !== file.path && isSafeRelativePath(file.oldPath)
+              ? file.oldPath
+              : null,
+          changeType: mapReviewChangeType(file),
+          additions: file.additions,
+          deletions: file.deletions,
+        }));
+      const rawDiffFiles = parsed.diffFiles.filter(
+        (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
+      );
+      const anyTruncated = parsed.filesTruncated || parsed.diffTruncated;
+      const wsAdjusted = ignoreWhitespace
+        ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
+        : { fileStats: rawStats, diffFiles: rawDiffFiles };
+      const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
+        client.redactDisplayText(text, "source"),
+      );
+      const synth = synthesizeUnifiedDiff(redactedDiffFiles);
+      const truncated = anyTruncated || synth.truncated;
+      const diffHash = encodeDiffHashWithSnapshot(
+        hashReviewSource(synth.diff, wsAdjusted.fileStats),
+        subRepoSnapshotFingerprint,
+        deferPatches || truncated,
+      );
+      return {
+        sources: [
+          {
+            id: "working-tree",
+            kind: "working-tree" as const,
+            title: "Uncommitted",
+            baseRef: "HEAD",
+            headRef: null,
+            diff: synth.diff,
+            files: wsAdjusted.fileStats,
+            diffHash,
+            truncated,
+          } satisfies ReviewDiffPreviewSource,
+        ],
+      };
+    };
 
     const parseCombinedSnapshotToken = (
       rawToken: string | undefined,
@@ -3749,27 +3776,39 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
               );
             }
-          } else if (
-            firstPageSourceCore !== undefined &&
-            sourceCore !== undefined &&
-            sourceCore !== firstPageSourceCore
-          ) {
-            // Continuation pages omit `summary.branch`; verify `snapshot.source` fields did not drift.
-            throw makeUserGitError(
-              "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
-            );
+          } else {
+            // Continuation pages omit `summary.branch`; fail closed if snapshot_id or snapshot.source
+            // is missing or drifted relative to page 0.
+            if (expectedSnapshotToken !== undefined) {
+              if (
+                pinnedPageSnapshotId === undefined ||
+                parsed.snapshotId !== pinnedPageSnapshotId ||
+                firstPageSourceCore === undefined ||
+                sourceCore === undefined ||
+                sourceCore !== firstPageSourceCore
+              ) {
+                throw makeUserGitError(
+                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                );
+              }
+            } else {
+              if (
+                pinnedPageSnapshotId !== undefined &&
+                parsed.snapshotId !== pinnedPageSnapshotId
+              ) {
+                throw makeUserGitError(
+                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                );
+              }
+              if (firstPageSourceCore !== undefined && sourceCore !== firstPageSourceCore) {
+                throw makeUserGitError(
+                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                );
+              }
+            }
           }
-          // `snapshot_id` hashes projection args (`paths`, `max_hunk_lines`), so enforce it only
-          // across continuation pages of the same projection request.
           if (page === 0) {
             pinnedPageSnapshotId = parsed.snapshotId;
-          } else if (
-            pinnedPageSnapshotId !== undefined &&
-            parsed.snapshotId !== pinnedPageSnapshotId
-          ) {
-            throw makeUserGitError(
-              "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
-            );
           }
         }
         firstPage ??= parsed;
@@ -4049,7 +4088,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     headRef: headCommit,
                     diff: commitReview.diff,
                     files: commitReview.fileStats,
-                    diffHash: encodeDiffHashWithSnapshot(diffHash, commitReview.snapshotToken),
+                    diffHash: encodeDiffHashWithSnapshot(
+                      diffHash,
+                      commitReview.snapshotToken,
+                      deferPatches || commitReview.truncated,
+                    ),
                     truncated: commitReview.truncated,
                     ...(deferPatches ? { patchesDeferred: true } : {}),
                   } satisfies ReviewDiffPreviewSource,
@@ -4224,7 +4267,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 headRef: null,
                 diff: workspaceResult.diff,
                 files: workspaceResult.fileStats,
-                diffHash: encodeDiffHashWithSnapshot(diffHash, workspaceResult.snapshotToken),
+                diffHash: encodeDiffHashWithSnapshot(
+                  diffHash,
+                  workspaceResult.snapshotToken,
+                  deferPatches || workspaceResult.truncated,
+                ),
                 truncated: workspaceResult.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
               });
@@ -4301,7 +4348,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     : {}),
                   diff: workspaceResult.diff,
                   files: workspaceResult.fileStats,
-                  diffHash: encodeDiffHashWithSnapshot(diffHash, workspaceResult.snapshotToken),
+                  diffHash: encodeDiffHashWithSnapshot(
+                    diffHash,
+                    workspaceResult.snapshotToken,
+                    deferPatches || workspaceResult.truncated || logTruncatedWithoutBase,
+                  ),
                   truncated: workspaceResult.truncated || logTruncatedWithoutBase,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
                 });
@@ -4736,6 +4787,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                           br: branchDiff.snapshotToken ?? null,
                         })
                       : undefined,
+                    deferPatches ||
+                      branchDiff.truncated ||
+                      branchWorkspaceTruncated ||
+                      synthesized.truncated ||
+                      overlapTruncated,
                   ),
                   truncated:
                     branchDiff.truncated ||

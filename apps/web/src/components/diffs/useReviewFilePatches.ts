@@ -212,7 +212,9 @@ function reviewFileQueries({
                   ...(baseRef ? { baseRef } : {}),
                   ...(source.kind === "commit" ? { commitSha: source.id } : {}),
                   ...(source.mergeBase ? { mergeBase: source.mergeBase } : {}),
-                  ...(source.patchesDeferred ? { completionToken: source.diffHash } : {}),
+                  ...(source.patchesDeferred || source.truncated
+                    ? { completionToken: source.diffHash }
+                    : {}),
                   ignoreWhitespace,
                   file: {
                     path: file.path,

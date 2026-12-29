@@ -5455,6 +5455,86 @@ effectIt.effect(
           ),
         );
         expect(byteLenErr.detail).toContain("exceeds expansion preview byte limit");
+
+        // Sub-repo read_workspace_changes truncated Phase 1 encodes @snap: in diffHash;
+        // Phase 2 succeeds with matching token and fails closed after sub-repo state drifts.
+        let subRepoAdditions = 10;
+        const subRepoTransport = makeMcpFetch(
+          (tool) => {
+            if (tool === "read_workspace_changes") {
+              return {
+                output: {
+                  branch: "main",
+                  head: { commit: headSha },
+                  clean: false,
+                  files_truncated: false,
+                  hunks_truncated: true,
+                  files: [
+                    {
+                      path: "pkg/a.ts",
+                      status: "modified",
+                      kind: "tracked",
+                      additions: subRepoAdditions,
+                      deletions: 1,
+                    },
+                  ],
+                  diff: {
+                    files: [
+                      {
+                        path: "pkg/a.ts",
+                        status: "modified",
+                        hunks: [{ diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" }],
+                      },
+                    ],
+                    truncated: true,
+                  },
+                },
+              };
+            }
+            return { output: {} };
+          },
+          ["get_git_status", "read_workspace_changes"],
+          {
+            git_snapshot: true,
+            multi_repo: true,
+            sub_repo_git_tools: ["get_git_status", "read_workspace_changes"],
+          },
+        );
+        const subRepoCwd = `${fixture.placeholder}/packages/sub`;
+        const subPhase1 = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: subRepoCwd, sourceKind: "working-tree" },
+          { transport: subRepoTransport, enableReadCache: false },
+        );
+        const subToken = subPhase1?.sources[0]?.diffHash ?? "";
+        expect(subPhase1?.sources[0]?.truncated).toBe(true);
+        expect(subToken).toContain("@snap:");
+
+        const subPhase2Ok = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: subRepoCwd,
+            sourceKind: "working-tree",
+            completionToken: subToken,
+            file: { path: "pkg/a.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport: subRepoTransport, enableReadCache: false },
+        );
+        expect(subPhase2Ok?.sources[0]?.diff).toContain("+new");
+
+        subRepoAdditions = 25;
+        const subDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: subRepoCwd,
+              sourceKind: "working-tree",
+              completionToken: subToken,
+              file: { path: "pkg/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: subRepoTransport, enableReadCache: false },
+          ),
+        );
+        expect(subDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
