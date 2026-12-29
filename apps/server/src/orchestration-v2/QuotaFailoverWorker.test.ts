@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -266,11 +267,13 @@ describe("QuotaFailoverWorker reactive flow", () => {
             threadId,
             payload: failedRun,
           });
+          yield* TestClock.adjust("4 seconds");
           const second = yield* Queue.take(dispatched);
           assert.equal(second.type, "message.dispatch");
           if (second.type === "message.dispatch") {
             assert.equal(second.quotaFailoverOfRunId, rootRunId);
             assert.equal(second.modelSelection?.instanceId, aUltra);
+            assert.include(second.text, "Structured Handoff Checkpoint:");
           }
           assert.equal(yield* Ref.get(recorded), 2);
         }).pipe(Effect.provide(layer));
@@ -521,6 +524,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
         );
         yield* Effect.gen(function* () {
           yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+          yield* TestClock.adjust("4 seconds");
           const cmd = yield* Queue.take(dispatched);
           assert.equal(cmd.type, "message.dispatch");
           if (cmd.type === "message.dispatch") {
@@ -644,6 +648,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
         );
         yield* Effect.gen(function* () {
           yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+          yield* TestClock.adjust("4 seconds");
           const cmd = yield* Queue.take(dispatched);
           assert.equal(cmd.type, "message.dispatch");
           if (cmd.type === "message.dispatch") {
@@ -769,6 +774,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
       );
       yield* Effect.gen(function* () {
         yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun });
+        yield* TestClock.adjust("4 seconds");
         yield* Deferred.await(succeeded);
         assert.deepEqual(yield* Ref.get(attempts), [aUltra, aThird]);
       }).pipe(Effect.provide(layer));
@@ -1024,6 +1030,7 @@ describe("QuotaFailoverWorker reactive flow", () => {
         yield* Effect.gen(function* () {
           // 1. 429 on codex1 skips codex1Alias (same email identity) and dispatches a healthy other-owner account with same model & options.
           yield* Queue.offer(events, { type: "run.updated", threadId, payload: failedRun1 });
+          yield* TestClock.adjust("4 seconds");
           yield* Deferred.await(firstSwitchDone);
           const firstPick = (yield* Ref.get(dispatchedSelections))[0];
           assert.isTrue(firstPick?.instanceId === codex2 || firstPick?.instanceId === codex3);
@@ -1038,8 +1045,701 @@ describe("QuotaFailoverWorker reactive flow", () => {
             threadId: sentinelThreadId,
             payload: sentinelRun,
           });
+          yield* TestClock.adjust("4 seconds");
           yield* Deferred.await(hopCapHandled);
           assert.equal((yield* Ref.get(dispatchedSelections)).length, 1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "holds burst 429 (<=60s) on the same account to preserve Prompt Cache without blocking other threads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const threadA = ThreadId.make("thread:burst-a");
+        const threadB = ThreadId.make("thread:hard-b");
+        const runA = makeRun({
+          id: RunId.make("run:burst-a"),
+          threadId: threadA,
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const runB = makeRun({
+          id: RunId.make("run:hard-b"),
+          threadId: threadB,
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const burstFailure: OrchestrationV2ProviderFailure = {
+          class: "usage_limit",
+          code: "rate_limit_exceeded",
+          message: "HTTP 429 Too Many Requests; Retry-After: 15s",
+          retryable: true,
+        };
+        const recordFailureCalls = yield* Ref.make(0);
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: (reqThreadId) =>
+                  Effect.succeed(
+                    reqThreadId === threadA
+                      ? {
+                          thread: makeThread({ id: threadA, providerInstanceId: aPro }),
+                          runs: [runA],
+                          runtimeRequests: [],
+                          providerThreads: [],
+                          turnItems: [
+                            {
+                              type: "error",
+                              status: "failed",
+                              runId: runA.id,
+                              nodeId: runA.rootNodeId,
+                              ordinal: 1,
+                              updatedAt: now,
+                              id: "item:burst-a",
+                              failure: burstFailure,
+                            },
+                          ],
+                        }
+                      : {
+                          thread: makeThread({ id: threadB, providerInstanceId: aPro }),
+                          runs: [runB],
+                          runtimeRequests: [],
+                          providerThreads: [],
+                          turnItems: [
+                            {
+                              type: "error",
+                              status: "failed",
+                              runId: runB.id,
+                              nodeId: runB.rootNodeId,
+                              ordinal: 1,
+                              updatedAt: now,
+                              id: "item:hard-b",
+                              failure: usageLimitFailure,
+                            },
+                          ],
+                        },
+                  ) as never,
+              }),
+              ServerSettings.layerTest({
+                modelOrchestration: {
+                  enabled: true,
+                  autoAdaptEffort: true,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+              }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                recordFailure: () => Ref.update(recordFailureCalls, (n) => n + 1),
+                selectForModel: () =>
+                  Effect.succeedSome({
+                    modelSelection: { instanceId: aUltra, model: "claude-opus-5-5" },
+                    provider: {} as never,
+                    tier: 2,
+                    accountIdentity: { key: "antigravity:email:ultra", kind: "single" },
+                    reason: "failover",
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Thread A hits burst 429 (15s wait); Thread B hits hard 5h limit (1-3s jitter).
+          yield* Queue.offer(events, { type: "run.updated", threadId: threadA, payload: runA });
+          yield* Queue.offer(events, { type: "run.updated", threadId: threadB, payload: runB });
+
+          // After 4s, Thread B fails over to aUltra while Thread A is still waiting in place!
+          yield* TestClock.adjust("4 seconds");
+          const first = yield* Queue.take(dispatched);
+          assert.equal(first.type, "message.dispatch");
+          if (first.type === "message.dispatch") {
+            assert.equal(first.threadId, threadB);
+            assert.equal(first.modelSelection?.instanceId, aUltra);
+            assert.include(first.text, "Structured Handoff Checkpoint:");
+          }
+
+          // After another 15s, Thread A retries on the SAME account (aPro) without recording a quota cooldown.
+          yield* TestClock.adjust("15 seconds");
+          const second = yield* Queue.take(dispatched);
+          assert.equal(second.type, "message.dispatch");
+          if (second.type === "message.dispatch") {
+            assert.equal(second.threadId, threadA);
+            assert.equal(second.modelSelection?.instanceId, aPro);
+            assert.include(second.text, "Rate limit lifted");
+          }
+          assert.equal(yield* Ref.get(recordFailureCalls), 1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "switches to a plentiful native account at turn completion boundary when 5h usage reaches >=90% soft threshold",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const refreshedInstances = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const nowIso = DateTime.formatIso(now);
+        const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 4 }));
+        const providers: ReadonlyArray<ServerProvider> = [
+          {
+            instanceId: aPro,
+            driver: agyDriver,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated", email: "pro@example.com" },
+            checkedAt: nowIso,
+            models: [
+              { slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null },
+            ],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [
+                { id: "3p-5h", kind: "session", label: "3P", usedPercent: 92, resetsAt: resetIso },
+              ],
+            },
+          },
+          {
+            instanceId: aUltra,
+            driver: agyDriver,
+            enabled: true,
+            installed: true,
+            version: "1.0.0",
+            status: "ready",
+            auth: { status: "authenticated", email: "ultra@example.com" },
+            checkedAt: nowIso,
+            models: [
+              { slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null },
+            ],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              checkedAt: nowIso,
+              windows: [
+                { id: "3p-5h", kind: "session", label: "3P", usedPercent: 20, resetsAt: resetIso },
+              ],
+            },
+          },
+        ];
+        const completedRun = makeRun({
+          id: RunId.make("run:warm-boundary"),
+          status: "completed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const baseDeps = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+            refreshUsageLimits: (id) =>
+              id === undefined
+                ? Effect.void
+                : Ref.update(refreshedInstances, (list) => [...list, id]),
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([aPro, aUltra]),
+          }),
+          ServerSettings.layerTest({
+            autoResumeLimitedThreads: true,
+            providerInstances: {
+              [aPro]: { driver: agyDriver, enabled: true },
+              [aUltra]: { driver: agyDriver, enabled: true },
+            },
+          }),
+        );
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread({
+                      providerInstanceId: aPro,
+                      modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+                    }),
+                    runs: [completedRun],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    turnItems: [],
+                  } as never),
+              }),
+              QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+              baseDeps,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: completedRun });
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "thread.model-selection.set");
+          if (cmd.type === "thread.model-selection.set") {
+            assert.equal(cmd.modelSelection.instanceId, aUltra);
+            assert.equal(cmd.modelSelection.model, "claude-opus-5-5");
+          }
+          assert.deepEqual(yield* Ref.get(refreshedInstances), [aPro]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "does not let in-place burst retries consume MAX_HOT_FAILOVER_HOPS when a hard 5h limit follows",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const aThird = ProviderInstanceId.make("antigravity_c");
+        const aFourth = ProviderInstanceId.make("antigravity_d");
+        const runRoot = makeRun({
+          id: RunId.make("run:root"),
+          ordinal: 1,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:root"),
+        });
+        const burstRetry1 = makeRun({
+          id: RunId.make("run:burst1"),
+          ordinal: 2,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("burst-retry:run:root"),
+          quotaFailoverOfRunId: runRoot.id,
+        });
+        const burstRetry2 = makeRun({
+          id: RunId.make("run:burst2"),
+          ordinal: 3,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("burst-retry:run:burst1"),
+          quotaFailoverOfRunId: burstRetry1.id,
+        });
+        const crossHop1 = makeRun({
+          id: RunId.make("run:hop1"),
+          ordinal: 4,
+          status: "failed",
+          providerInstanceId: aUltra,
+          modelSelection: { instanceId: aUltra, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:hop1"),
+          quotaFailoverOfRunId: burstRetry2.id,
+        });
+        const crossHop2 = makeRun({
+          id: RunId.make("run:hop2"),
+          ordinal: 5,
+          status: "failed",
+          providerInstanceId: aThird,
+          modelSelection: { instanceId: aThird, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:hop2"),
+          quotaFailoverOfRunId: crossHop1.id,
+        });
+
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread({
+                      providerInstanceId: aThird,
+                      modelSelection: { instanceId: aThird, model: "claude-opus-5-5" },
+                    }),
+                    runs: [runRoot, burstRetry1, burstRetry2, crossHop1, crossHop2],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: crossHop2.id,
+                        nodeId: crossHop2.rootNodeId,
+                        ordinal: 1,
+                        updatedAt: now,
+                        id: "item:hop2",
+                        failure: {
+                          class: "usage_limit",
+                          code: "usage_limit",
+                          message: "5-hour usage limit reached",
+                          retryable: false,
+                          resetAt: DateTime.formatIso(DateTime.add(now, { hours: 4 })),
+                        },
+                      },
+                    ],
+                  } as never),
+              }),
+              ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                recordFailure: () => Effect.void,
+                selectForModel: () =>
+                  Effect.succeedSome({
+                    modelSelection: { instanceId: aFourth, model: "claude-opus-5-5" },
+                    provider: {} as never,
+                    tier: 2,
+                    accountIdentity: { key: "antigravity:email:d", kind: "single" },
+                    reason: "failover",
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // 2 in-place burst retries + 2 cross-account hops = only 2 cross hops so far (< MAX_HOT_FAILOVER_HOPS = 3).
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: crossHop2 });
+          yield* TestClock.adjust("4 seconds");
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "message.dispatch");
+          if (cmd.type === "message.dispatch") {
+            assert.equal(cmd.modelSelection?.instanceId, aFourth);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "warm turn-boundary switch skips a 94% candidate to pick a 20% candidate and respects manual user model changes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const aBusy = ProviderInstanceId.make("antigravity_busy");
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const nowIso = DateTime.formatIso(now);
+        const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 4 }));
+        const makeAgyProvider = (
+          instanceId: ProviderInstanceId,
+          email: string,
+          usedPercent: number,
+        ): ServerProvider => ({
+          instanceId,
+          driver: agyDriver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated", email },
+          checkedAt: nowIso,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: nowIso,
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent, resetsAt: resetIso },
+            ],
+          },
+        });
+        const providers: ReadonlyArray<ServerProvider> = [
+          makeAgyProvider(aPro, "pro@example.com", 92),
+          makeAgyProvider(aBusy, "busy@example.com", 94),
+          makeAgyProvider(aUltra, "ultra@example.com", 20),
+        ];
+        const currentSelectionRef = yield* Ref.make({
+          instanceId: aPro,
+          model: "claude-opus-5-5",
+        });
+        const simulateManualSwitchRef = yield* Ref.make(false);
+        const completedRun1 = makeRun({
+          id: RunId.make("run:warm-skip-busy"),
+          ordinal: 1,
+          status: "completed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const completedRun2 = makeRun({
+          id: RunId.make("run:warm-user-override"),
+          ordinal: 2,
+          status: "completed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const runsRef = yield* Ref.make([completedRun1]);
+        const baseDeps = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+            refreshUsageLimits: () =>
+              Effect.gen(function* () {
+                if (yield* Ref.get(simulateManualSwitchRef)) {
+                  yield* Ref.set(currentSelectionRef, {
+                    instanceId: aBusy,
+                    model: "claude-opus-5-5",
+                  });
+                }
+              }),
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([aPro, aBusy, aUltra]),
+          }),
+          ServerSettings.layerTest({
+            autoResumeLimitedThreads: true,
+            providerInstances: {
+              [aPro]: { driver: agyDriver, enabled: true, routingPriority: 1 },
+              // Give aBusy higher routingPriority so selectForModel returns it first (94% used),
+              // proving warm switch iterates past it to pick aUltra (20% used).
+              [aBusy]: { driver: agyDriver, enabled: true, routingPriority: 10 },
+              [aUltra]: { driver: agyDriver, enabled: true, routingPriority: 2 },
+            },
+          }),
+        );
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.gen(function* () {
+                    const sel = yield* Ref.get(currentSelectionRef);
+                    const runs = yield* Ref.get(runsRef);
+                    return {
+                      thread: makeThread({
+                        providerInstanceId: sel.instanceId,
+                        modelSelection: sel,
+                      }),
+                      runs,
+                      runtimeRequests: [],
+                      providerThreads: [],
+                      turnItems: [],
+                    } as never;
+                  }),
+              }),
+              QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+              baseDeps,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Case 1: aBusy is ranked first (priority 10, 94% used) -> skipped -> picks aUltra (20% used).
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: completedRun1 });
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "thread.model-selection.set");
+          if (cmd.type === "thread.model-selection.set") {
+            assert.equal(cmd.modelSelection.instanceId, aUltra);
+          }
+
+          // Case 2: user manually switches modelSelection during passive refresh -> warm switch must NOT overwrite.
+          yield* Ref.set(runsRef, [completedRun1, completedRun2]);
+          yield* Ref.set(simulateManualSwitchRef, true);
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: completedRun2 });
+          yield* TestClock.adjust("1 second");
+          assert.equal(yield* Queue.size(dispatched), 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "settles half-open probe lock through worker events when a failed run has no root error item",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const releasedProbes = yield* Queue.unbounded<{
+          readonly instanceId: ProviderInstanceId;
+          readonly runId?: string | undefined;
+        }>();
+        const probeRun = makeRun({
+          id: RunId.make("run:probe-no-error"),
+          ordinal: 1,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: () => Effect.succeed({} as never),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread({ providerInstanceId: aPro }),
+                    runs: [probeRun],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    // Intentionally empty turnItems -> handleFailedRun returns early on failure === null!
+                    turnItems: [],
+                  } as never),
+              }),
+              ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                releaseActiveTurn: () => Effect.void,
+                releaseHalfOpenProbe: (input) =>
+                  Queue.offer(releasedProbes, input).pipe(Effect.asVoid),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: probeRun });
+          const released = yield* Queue.take(releasedProbes);
+          assert.equal(released.instanceId, aPro);
+          assert.equal(released.runId, probeRun.id);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "caps consecutive non-usage_limit burst 429 in-place retries strictly at 2 and stops on the 3rd failure",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const burstTransportFailure: OrchestrationV2ProviderFailure = {
+          class: "transport_error",
+          code: "http_429",
+          message: "HTTP 429 Too Many Requests; Retry-After: 5s",
+          retryable: true,
+        };
+        const run0 = makeRun({
+          id: RunId.make("run:burst-t0"),
+          ordinal: 1,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:user-root"),
+        });
+        const run1 = makeRun({
+          id: RunId.make("run:burst-t1"),
+          ordinal: 2,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          // Non-usage_limit burst retry omits quotaFailoverOfRunId; lineage links via burst-retry userMessageId!
+          userMessageId: MessageId.make(`burst-retry:${threadId}:${run0.id}:1`),
+        });
+        const run2 = makeRun({
+          id: RunId.make("run:burst-t2"),
+          ordinal: 3,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make(`burst-retry:${threadId}:${run1.id}:2`),
+        });
+        const makeBurstErr = (run: OrchestrationV2Run) => ({
+          type: "error",
+          status: "failed",
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          ordinal: 1,
+          updatedAt: now,
+          id: `item:err:${run.id}`,
+          failure: burstTransportFailure,
+        });
+        const runsRef = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([run0]);
+        const itemsRef = yield* Ref.make<ReadonlyArray<unknown>>([makeBurstErr(run0)]);
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.gen(function* () {
+                    return {
+                      thread: makeThread({ providerInstanceId: aPro }),
+                      runs: yield* Ref.get(runsRef),
+                      runtimeRequests: [],
+                      providerThreads: [],
+                      turnItems: yield* Ref.get(itemsRef),
+                    } as never;
+                  }),
+              }),
+              ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                releaseActiveTurn: () => Effect.void,
+                releaseHalfOpenProbe: () => Effect.void,
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // 1st failure -> retries in place (attempt 1).
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: run0 });
+          yield* TestClock.adjust("7 seconds");
+          const retry1 = yield* Queue.take(dispatched);
+          assert.equal(retry1.type, "message.dispatch");
+
+          // 2nd failure -> retries in place (attempt 2).
+          yield* Ref.set(runsRef, [run0, run1]);
+          yield* Ref.set(itemsRef, [makeBurstErr(run0), makeBurstErr(run1)]);
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: run1 });
+          yield* TestClock.adjust("7 seconds");
+          const retry2 = yield* Queue.take(dispatched);
+          assert.equal(retry2.type, "message.dispatch");
+
+          // 3rd failure -> strictly capped at 2 retries, must NOT dispatch a 3rd retry!
+          yield* Ref.set(runsRef, [run0, run1, run2]);
+          yield* Ref.set(itemsRef, [makeBurstErr(run0), makeBurstErr(run1), makeBurstErr(run2)]);
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: run2 });
+          yield* TestClock.adjust("10 seconds");
+          assert.equal(yield* Queue.size(dispatched), 0);
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -343,10 +343,17 @@ it.effect.each([
         yield* TestClock.adjust("2 minutes");
         yield* sweep;
         const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
-        assert.deepEqual(
-          childAfter.messages.flatMap((message) => (message.role === "user" ? [message.text] : [])),
-          resumed ? ["Review the change", "Continue where you left off."] : ["Review the change"],
+        const userTexts = childAfter.messages.flatMap((message) =>
+          message.role === "user" ? [message.text] : [],
         );
+        if (resumed) {
+          assert.equal(userTexts.length, 2);
+          assert.equal(userTexts[0], "Review the change");
+          assert.include(userTexts[1], "Structured Handoff Checkpoint:");
+          assert.include(userTexts[1], "Goal: Review the change");
+        } else {
+          assert.deepEqual(userTexts, ["Review the change"]);
+        }
       }).pipe(Effect.provide(layerTest));
     }),
 );

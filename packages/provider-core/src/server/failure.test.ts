@@ -15,6 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import {
+  classifyProviderFailureForRouting,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -93,6 +94,103 @@ it("does not split a surrogate pair at the truncation boundary", () => {
   assert.equal(failure.message.length, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH - 1);
   assert.equal(failure.message.at(-1), "…");
   assert.notMatch(failure.message.slice(0, -1), /[\uD800-\uDBFF]$/u);
+});
+
+it("classifies burst 429, hard 5h/7d quota limits, revoked credentials, and transient 5xx cleanly", () => {
+  const nowMs = Date.parse("2026-12-28T12:00:00.000Z");
+
+  // Burst 429 with Retry-After <= 60s preserves same account to keep Prompt Cache.
+  assert.deepStrictEqual(
+    classifyProviderFailureForRouting(
+      {
+        class: "usage_limit",
+        code: "rate_limit_exceeded",
+        message: "HTTP 429 Too Many Requests; Retry-After: 15s",
+        retryable: true,
+        resetAt: null,
+      },
+      { nowMs },
+    ),
+    { kind: "burst_rate_limit", retryAfterMs: 15_000, preserveSameAccount: true },
+  );
+
+  // 5h hard quota limit even with short message is never treated as burst.
+  assert.deepStrictEqual(
+    classifyProviderFailureForRouting(
+      {
+        class: "usage_limit",
+        code: "usage_limit",
+        message: "5-hour usage limit reached; try again in 30s",
+        retryable: false,
+        resetAt: "2026-12-28T17:00:00.000Z",
+      },
+      { nowMs },
+    ),
+    { kind: "hard_quota_limit", resetAt: "2026-12-28T17:00:00.000Z", accountWide: false },
+  );
+
+  // 429 with Retry-After > 60s escalates to hard quota limit.
+  assert.deepStrictEqual(
+    classifyProviderFailureForRouting(
+      {
+        class: "usage_limit",
+        code: "rate_limit_exceeded",
+        message: "HTTP 429 Too Many Requests; retry after 120s",
+        retryable: true,
+        resetAt: "2026-12-28T12:02:00.000Z",
+      },
+      { nowMs },
+    ),
+    { kind: "hard_quota_limit", resetAt: "2026-12-28T12:02:00.000Z", accountWide: false },
+  );
+
+  // 401/403 revoked credentials cover all models on the account.
+  assert.deepStrictEqual(
+    classifyProviderFailureForRouting(
+      {
+        class: "permission_error",
+        code: "401",
+        message: "OAuth error: invalid_grant refresh token revoked",
+        retryable: false,
+      },
+      { nowMs },
+    ),
+    { kind: "auth_revoked", coversAllModels: true },
+  );
+
+  // Transient 5xx / 529 / timeout feeds the half-open circuit breaker.
+  for (const msg of [
+    "HTTP 529 Overloaded: upstream temporarily busy",
+    "HTTP 503 Service Unavailable",
+    "ETIMEDOUT waiting for upstream response",
+  ]) {
+    assert.deepStrictEqual(
+      classifyProviderFailureForRouting(
+        {
+          class: "provider_error",
+          code: null,
+          message: msg,
+          retryable: null,
+        },
+        { nowMs },
+      ),
+      { kind: "transient_server_error", retryable: true },
+    );
+  }
+
+  // 413 payload too large is non-routable.
+  assert.deepStrictEqual(
+    classifyProviderFailureForRouting(
+      {
+        class: "provider_error",
+        code: "413",
+        message: "413 Payload Too Large",
+        retryable: false,
+      },
+      { nowMs },
+    ),
+    { kind: "non_routable" },
+  );
 });
 
 it("does not expose arbitrary cause messages and preserves explicit messages", () => {
@@ -474,3 +572,69 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer)),
 );
+
+it("classifies short <=60s RESOURCE_EXHAUSTED/usage_limit failures as burst_rate_limit unless periodic window exhausted", () => {
+  const nowMs = Date.parse("2026-06-22T12:00:00.000Z");
+
+  const shortRetryAfter = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "RESOURCE_EXHAUSTED: temporary request rate exceeded",
+      retryable: true,
+    },
+    { nowMs, retryAfterMs: 15_000 },
+  );
+  assert.equal(shortRetryAfter.kind, "burst_rate_limit");
+  if (shortRetryAfter.kind === "burst_rate_limit") {
+    assert.equal(shortRetryAfter.retryAfterMs, 15_000);
+  }
+
+  const shortResetAt = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "usage_limit",
+      message: "Too many concurrent requests, try again shortly",
+      retryable: true,
+      resetAt: "2026-06-22T12:00:30.000Z",
+    },
+    { nowMs },
+  );
+  assert.equal(shortResetAt.kind, "burst_rate_limit");
+  if (shortResetAt.kind === "burst_rate_limit") {
+    assert.equal(shortResetAt.retryAfterMs, 30_000);
+  }
+
+  const periodicHardWindow = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "usage_limit",
+      message: "5-hour usage limit reached; resets soon",
+      retryable: false,
+    },
+    { nowMs, retryAfterMs: 15_000 },
+  );
+  assert.equal(periodicHardWindow.kind, "hard_quota_limit");
+
+  const dailyQuotaWithShortRetry = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "daily quota exceeded; Retry-After: 30s",
+      retryable: false,
+    },
+    { nowMs },
+  );
+  assert.equal(dailyQuotaWithShortRetry.kind, "hard_quota_limit");
+
+  const weeklyQuotaWithShortRetry = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "weekly quota exceeded; Retry-After: 20s",
+      retryable: false,
+    },
+    { nowMs },
+  );
+  assert.equal(weeklyQuotaWithShortRetry.kind, "hard_quota_limit");
+});

@@ -734,7 +734,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           environment: [{ name: "CODEX_HOME", value: codexHome, sensitive: false }],
           config: { ...CodexDriver.defaultConfig(), shadowHomePath: shadowHome },
         }).pipe(Effect.provideService(HostProcess.HomeDirectory, NodePath.join(tempDir, "user")));
-        expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${codexHome}`);
+        expect(instance.continuationIdentity.continuationKey).toBe(`codex:shadow:${shadowHome}`);
         expect(yield* fs.readLink(NodePath.join(shadowHome, "config.toml"))).toBe(
           NodePath.join(codexHome, "config.toml"),
         );

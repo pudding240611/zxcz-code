@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { extractCpaAuthFileHealth, makeCliproxyApi } from "./cliproxyApi.ts";
 
 const config = {
   kind: "cliproxy",
@@ -67,6 +67,11 @@ function fixture(
       quota_provider?: string;
       quota?: QuotaObservation;
       model_quotas?: Record<string, QuotaObservation>;
+      unavailable?: boolean;
+      status?: string;
+      next_retry_after?: string | number;
+      weight?: number;
+      recent_requests?: number;
     }>;
     upstream?: (request: RequestBody) => { status: number; body: unknown; delayMs?: number };
     cooldownStatus?: number;
@@ -1202,5 +1207,63 @@ describe("CLIProxyAPI built-in management API", () => {
         ],
       });
     }),
+  );
+
+  it.effect(
+    "leniently decodes optional CPA health fields (unavailable, status, next_retry_after, weight, recent_requests, passive signals)",
+    () =>
+      Effect.gen(function* () {
+        const futureRetry = "2099-01-02T00:00:00.000Z";
+        const health = extractCpaAuthFileHealth({
+          unavailable: true,
+          status: "cooldown",
+          next_retry_after: futureRetry,
+          weight: 2,
+          recent_requests: 17,
+        });
+        expect(health).toEqual({
+          unavailable: true,
+          status: "cooldown",
+          nextRetryAfter: futureRetry,
+          weight: 2,
+          recentRequests: 17,
+        });
+        expect(extractCpaAuthFileHealth({})).toEqual({ unavailable: false });
+
+        const test = fixture({
+          accounts: [
+            {
+              id: "cpa-cool.json",
+              auth_index: "c1",
+              provider: "antigravity",
+              unavailable: true,
+              status: "rate_limited",
+              next_retry_after: futureRetry,
+              weight: 1,
+              recent_requests: 9,
+              quota: {
+                observed_at: "2026-09-06T16:09:30Z",
+                signals: {
+                  session_remaining_percent: "60",
+                  plan: "Ultra",
+                },
+              },
+            },
+          ],
+        });
+        const api = yield* test.api;
+        const result = yield* api.readAccounts(config);
+        expect(result.accounts).toHaveLength(1);
+        expect(result.accounts[0]?.usageLimits.windows).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: "cpa_cooldown",
+              kind: "session",
+              usedPercent: 100,
+              resetsAt: futureRetry,
+            }),
+          ]),
+        );
+      }),
   );
 });
