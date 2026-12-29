@@ -32,7 +32,9 @@ import {
   quotaModeLabel,
 } from "@t3tools/shared/usageLimitsCopy";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
+import type { SupervisorConnectionState } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { cn } from "../../lib/cn";
@@ -48,6 +50,8 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { environmentCatalog } from "../../connection/catalog";
+import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironments } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
@@ -66,6 +70,7 @@ import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import {
   canAuthenticateProviderInMobileApp,
+  canTriggerProviderDeepLinkReconnect,
   isProviderAuthExpiryPendingRefresh,
   isProviderReauthRequired,
   providerAuthEvidenceSignature,
@@ -77,6 +82,9 @@ import {
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 const CORE_ROUTABLE_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
+const EMPTY_SUPERVISOR_STATE_ATOM = Atom.make<
+  AsyncResult.AsyncResult<SupervisorConnectionState, never>
+>(AsyncResult.initial());
 const REAUTH_REFRESH_SUPPRESSION_MS = 5_000;
 const ROUTING_PRIORITY_PRESETS: ReadonlyArray<{ readonly id: string; readonly value: number }> = [
   { id: "priority:50", value: 50 },
@@ -140,11 +148,30 @@ export function SettingsProviderAccountsRouteScreen({
     AuthProvidersManageScope,
   );
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
+  const focusedSupervisorState = useAtomValue(
+    focusedEnvironmentId !== undefined
+      ? environmentCatalog.stateAtom(focusedEnvironmentId)
+      : EMPTY_SUPERVISOR_STATE_ATOM,
+    (result) => (result._tag === "Success" ? result.value : null),
+  );
   const insets = useSafeAreaInsets();
   const unreadyEnvironmentLabel = focusedUnreadyEnvironment?.label ?? gt("Target environment");
   const unreadyTargetStatus = showingUnreadyDeepLinkTarget
-    ? resolveProviderDeepLinkTargetStatus(focusedUnreadyEnvironment ?? null, resolve)
+    ? resolveProviderDeepLinkTargetStatus(
+        focusedUnreadyEnvironment ?? null,
+        resolve,
+        focusedSupervisorState,
+      )
     : null;
+  const handleReconnectUnreadyTarget = () => {
+    if (focusedEnvironmentId === undefined) return;
+    if (focusedUnreadyEnvironment?.entry.enabled !== false) {
+      const liveResult = appAtomRegistry.get(environmentCatalog.stateAtom(focusedEnvironmentId));
+      const liveState = liveResult._tag === "Success" ? liveResult.value : null;
+      if (!canTriggerProviderDeepLinkReconnect(liveState)) return;
+    }
+    connections.onReconnectEnvironment(focusedEnvironmentId);
+  };
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
       <ScreenScrollView
@@ -170,7 +197,7 @@ export function SettingsProviderAccountsRouteScreen({
               <SettingsActionRow
                 icon="arrow.clockwise"
                 label={gt("Reconnect")}
-                onPress={() => connections.onReconnectEnvironment(focusedEnvironmentId)}
+                onPress={handleReconnectUnreadyTarget}
               />
             ) : null}
           </SettingsSection>

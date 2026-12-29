@@ -10,6 +10,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import type { ReactNode } from "react";
 import { act } from "react";
@@ -17,17 +18,20 @@ import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { EnvironmentPresentation } from "../../state/environments";
+import type { LiveSupervisorPhaseSnapshot } from "../threads/floating-working-status";
 import type { SettingsTarget } from "./settings-environment-filter";
 
-const { Children, mocks, providersAtomToken } = vi.hoisted(() => ({
+const { Children, mocks, providersAtomToken, supervisorAtomToken } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => children,
   providersAtomToken: Symbol("providersByEnvironmentAtom"),
+  supervisorAtomToken: Symbol("supervisorStateAtom"),
   mocks: {
     availableTargets: [] as SettingsTarget[],
     selectedTargets: [] as SettingsTarget[],
     filterChangeVersion: 0,
     allEnvironments: [] as EnvironmentPresentation[],
     providersByEnvironment: new Map<EnvironmentId, ReadonlyArray<ServerProvider>>(),
+    supervisorState: null as LiveSupervisorPhaseSnapshot | null,
     onReconnectEnvironment: vi.fn(),
   },
 }));
@@ -52,8 +56,28 @@ vi.mock("react-native", () => ({
   useWindowDimensions: () => ({ width: 390, height: 844 }),
 }));
 vi.mock("@effect/atom-react", () => ({
-  useAtomValue: (atom: unknown) =>
-    atom === providersAtomToken ? mocks.providersByEnvironment : true,
+  useAtomValue: (atom: unknown, selector?: (value: unknown) => unknown) => {
+    const raw =
+      atom === providersAtomToken
+        ? mocks.providersByEnvironment
+        : atom === supervisorAtomToken
+          ? mocks.supervisorState === null
+            ? AsyncResult.initial()
+            : AsyncResult.success(mocks.supervisorState)
+          : true;
+    return selector ? selector(raw) : raw;
+  },
+}));
+vi.mock("../../connection/catalog", () => ({
+  environmentCatalog: { stateAtom: () => supervisorAtomToken },
+}));
+vi.mock("../../state/atom-registry", () => ({
+  appAtomRegistry: {
+    get: (atom: unknown) =>
+      atom === supervisorAtomToken && mocks.supervisorState !== null
+        ? AsyncResult.success(mocks.supervisorState)
+        : AsyncResult.initial(),
+  },
 }));
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
@@ -226,6 +250,7 @@ beforeEach(() => {
   mocks.filterChangeVersion = 0;
   mocks.allEnvironments = [];
   mocks.providersByEnvironment = new Map();
+  mocks.supervisorState = null;
   mocks.onReconnectEnvironment.mockReset();
 });
 
@@ -358,14 +383,47 @@ describe("SettingsProviderAccountsRouteScreen", () => {
     expect(container.textContent).not.toContain("Offline");
     expect(container.querySelector("button")).toBeNull();
 
-    // Offline target: offers Reconnect and triggers reconnect for focused environment.
+    // Active retry handshake ("reconnecting" presentation backed by supervisor "connecting"):
+    // hides Reconnect and shows loading indicator.
+    mocks.supervisorState = { phase: "connecting" };
+    renderTarget(
+      makeEnvironment(envOffline, "Lab Mac", {
+        phase: "reconnecting",
+        error: "Network timeout",
+        traceId: null,
+      }),
+      4,
+    );
+    expect(container.querySelector('[data-testid="loading-indicator"]')).not.toBeNull();
+    expect(container.querySelector("button")).toBeNull();
+
+    // Backoff waiting: shows Reconnect, but click-time re-check aborts if a handshake started.
+    mocks.supervisorState = { phase: "backoff" };
+    renderTarget(
+      makeEnvironment(envOffline, "Lab Mac", {
+        phase: "reconnecting",
+        error: "Network timeout",
+        traceId: null,
+      }),
+      5,
+    );
+    const backoffReconnectButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Reconnect",
+    );
+    expect(backoffReconnectButton).toBeDefined();
+    mocks.supervisorState = { phase: "connecting" };
+    act(() => backoffReconnectButton!.click());
+    expect(mocks.onReconnectEnvironment).not.toHaveBeenCalled();
+
+    // Once back in backoff/offline, clicking Reconnect triggers reconnect for focused environment.
+    mocks.supervisorState = { phase: "offline" };
     renderTarget(
       makeEnvironment(envOffline, "Lab Mac", {
         phase: "offline",
         error: null,
         traceId: null,
       }),
-      4,
+      6,
     );
     expect(container.textContent).toContain("Offline");
     const reconnectButton = [...container.querySelectorAll("button")].find(

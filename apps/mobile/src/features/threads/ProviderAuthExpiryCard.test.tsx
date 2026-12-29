@@ -244,16 +244,35 @@ describe("ProviderAuthExpiryCard", () => {
     });
     expect(container.textContent).toBe("");
 
-    // threadB on envA still sees the alert (dismissal is scoped per thread).
+    // threadB on envA still sees the alert (dismissal is scoped per thread), then dismisses it too.
     renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
     expect(container.textContent).toContain("HTTP 401 Unauthorized");
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')?.click();
+    });
+    expect(container.textContent).toBe("");
 
     // Rendering a healthy snapshot directly must NOT mutate dismissals during render.
     renderCard(makeProvider(), { environmentId: envA, threadId: threadA });
     renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
     expect(container.textContent).toBe("");
 
-    // Switch away from threadA (mount threadB on unrelated provider) while (envA, codex) recovers
+    // A ready snapshot with auth.status === "unknown" must NOT clear dismissals on either thread.
+    act(() => {
+      registry.set(
+        providersAtom,
+        new Map([[envA, [makeProvider({ status: "ready", auth: { status: "unknown" } })]]]),
+      );
+    });
+    act(() => {
+      registry.set(providersAtom, new Map([[envA, [expiredCodex]]]));
+    });
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toBe("");
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
+    expect(container.textContent).toBe("");
+
+    // Switch away while (envA, codex) explicitly recovers to auth.status === "authenticated"
     // and then expires again with the EXACT same failure signature.
     renderCard(expiredClaude, { environmentId: envA, threadId: threadB });
     act(() => {
@@ -263,8 +282,10 @@ describe("ProviderAuthExpiryCard", () => {
       registry.set(providersAtom, new Map([[envA, [expiredCodex]]]));
     });
 
-    // Returning to threadA must re-prompt for (envA, codex) with the same failure signature.
+    // Returning to BOTH threadA and threadB must re-prompt for (envA, codex).
     renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toContain("HTTP 401 Unauthorized");
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
     expect(container.textContent).toContain("HTTP 401 Unauthorized");
 
     // Unrelated (envA, claudeAgent) and (envB, codex) dismissals remain intact.

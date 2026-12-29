@@ -14,6 +14,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { EnvironmentPresentation } from "../../state/environments";
 import {
   canAuthenticateProviderInMobileApp,
+  canTriggerProviderDeepLinkReconnect,
   countProvidersRequiringReauth,
   hasMobileProviderAccountRow,
   hasMobileProviderRecoveryAction,
@@ -331,7 +332,7 @@ describe("providerAuthExpiry", () => {
     ).toBe(1);
   });
 
-  it("identifies healthy provider recovery without treating errors or unauthenticated snapshots as healthy", () => {
+  it("identifies explicit authenticated recovery without treating unknown, errors, or unauthenticated snapshots as healthy", () => {
     expect(isProviderAuthHealthy(makeProvider())).toBe(true);
     expect(
       isProviderAuthHealthy(
@@ -340,7 +341,7 @@ describe("providerAuthExpiry", () => {
           auth: { status: "unknown" },
         }),
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isProviderAuthHealthy(
         makeProvider({
@@ -443,10 +444,12 @@ describe("providerAuthExpiry", () => {
       canReconnect: false,
     });
 
-    // Actively connecting.
+    // Actively connecting or an in-flight retry handshake (presentation "reconnecting", supervisor "connecting").
     expect(
       resolveProviderDeepLinkTargetStatus(
         makeEnv({ phase: "connecting", error: null, traceId: null }),
+        undefined,
+        { phase: "connecting" },
       ),
     ).toMatchObject({
       title: "Connecting...",
@@ -454,11 +457,37 @@ describe("providerAuthExpiry", () => {
       loading: true,
       canReconnect: false,
     });
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "reconnecting", error: "Temporary timeout", traceId: null }),
+        undefined,
+        { phase: "connecting" },
+      ),
+    ).toMatchObject({
+      title: "Failed to connect. Reconnecting...",
+      detail: "Failed to connect. Reconnecting... Reason: Temporary timeout",
+      loading: true,
+      canReconnect: false,
+    });
 
-    // Offline and connection error remain reconnectable.
+    // Backoff waiting, offline, and connection error remain reconnectable.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "reconnecting", error: "Temporary timeout", traceId: null }),
+        undefined,
+        { phase: "backoff" },
+      ),
+    ).toMatchObject({
+      title: "Failed to connect. Reconnecting...",
+      detail: "Failed to connect. Reconnecting... Reason: Temporary timeout",
+      loading: false,
+      canReconnect: true,
+    });
     expect(
       resolveProviderDeepLinkTargetStatus(
         makeEnv({ phase: "offline", error: null, traceId: null }),
+        undefined,
+        { phase: "offline" },
       ),
     ).toMatchObject({
       title: "Offline",
@@ -469,6 +498,8 @@ describe("providerAuthExpiry", () => {
     expect(
       resolveProviderDeepLinkTargetStatus(
         makeEnv({ phase: "error", error: "Host unreachable", traceId: null }),
+        undefined,
+        { phase: "blocked" },
       ),
     ).toMatchObject({
       title: "Connection failed",
@@ -476,5 +507,24 @@ describe("providerAuthExpiry", () => {
       loading: false,
       canReconnect: true,
     });
+
+    // Click-time live supervisor state guard blocks interrupting active handshakes or connected sessions.
+    expect(canTriggerProviderDeepLinkReconnect({ phase: "connecting" })).toBe(false);
+    expect(canTriggerProviderDeepLinkReconnect({ phase: "connected" })).toBe(false);
+    expect(
+      canTriggerProviderDeepLinkReconnect({
+        phase: "backoff",
+        lastFailure: { reason: "approval-pending" },
+      }),
+    ).toBe(false);
+    expect(
+      canTriggerProviderDeepLinkReconnect({
+        phase: "blocked",
+        lastFailure: { reason: "unsupported" },
+      }),
+    ).toBe(false);
+    expect(canTriggerProviderDeepLinkReconnect({ phase: "backoff" })).toBe(true);
+    expect(canTriggerProviderDeepLinkReconnect({ phase: "offline" })).toBe(true);
+    expect(canTriggerProviderDeepLinkReconnect({ phase: "blocked" })).toBe(true);
   });
 });

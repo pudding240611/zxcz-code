@@ -10,6 +10,7 @@ import { msg } from "gt-react-native";
 import { m, type MessageResolver } from "../../i18n/messages";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { environmentStatusText } from "../connection/environmentStatusText";
+import type { LiveSupervisorPhaseSnapshot } from "../threads/floating-working-status";
 
 const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:http[\s]+)?(?:403|429|5\d\d)\b/i,
@@ -76,14 +77,25 @@ export function isProviderReauthRequired(provider: ServerProvider | null | undef
   );
 }
 
-/** Whether a provider snapshot proves healthy authenticated readiness (safe to clear past expiry dismissals). */
+/** Whether a provider snapshot proves explicit authenticated readiness (safe to clear past expiry dismissals). */
 export function isProviderAuthHealthy(provider: ServerProvider | null | undefined): boolean {
   if (!provider || !provider.enabled || !provider.installed) return false;
   return (
     provider.status === "ready" &&
-    provider.auth.status !== "unauthenticated" &&
+    provider.auth.status === "authenticated" &&
     !isProviderReauthRequired(provider)
   );
+}
+
+/** Re-checks live supervisor state right before manual reconnect so an in-flight handshake or active session is never interrupted. */
+export function canTriggerProviderDeepLinkReconnect(
+  state: LiveSupervisorPhaseSnapshot | null | undefined,
+): boolean {
+  if (state === null || state === undefined) return true;
+  if (state.phase === "connecting" || state.phase === "connected") return false;
+  if (state.lastFailure?.reason === "approval-pending") return false;
+  if (state.lastFailure?.reason === "unsupported") return false;
+  return true;
 }
 
 export interface ProviderDeepLinkTargetStatus {
@@ -96,6 +108,7 @@ export interface ProviderDeepLinkTargetStatus {
 export function resolveProviderDeepLinkTargetStatus(
   environment: EnvironmentPresentation | null,
   resolve: MessageResolver = m,
+  supervisorState?: LiveSupervisorPhaseSnapshot | null,
 ): ProviderDeepLinkTargetStatus {
   if (environment === null) {
     return {
@@ -106,7 +119,7 @@ export function resolveProviderDeepLinkTargetStatus(
     };
   }
   const { connection, entry, label } = environment;
-  if (connection.phase === "connected") {
+  if (connection.phase === "connected" || supervisorState?.phase === "connected") {
     return {
       title: resolve(msg("Loading provider settings…")),
       detail: resolve(
@@ -118,7 +131,12 @@ export function resolveProviderDeepLinkTargetStatus(
       canReconnect: false,
     };
   }
-  if (connection.phase === "unsupported" || connection.awaitingApproval) {
+  if (
+    connection.phase === "unsupported" ||
+    connection.awaitingApproval ||
+    supervisorState?.lastFailure?.reason === "unsupported" ||
+    supervisorState?.lastFailure?.reason === "approval-pending"
+  ) {
     const title = connectionStatusTitle(connection, resolve);
     const statusText = environmentStatusText(connection, resolve);
     return {
@@ -140,10 +158,18 @@ export function resolveProviderDeepLinkTargetStatus(
       canReconnect: true,
     };
   }
-  if (connection.phase === "connecting") {
+  if (connection.phase === "connecting" || supervisorState?.phase === "connecting") {
+    const title =
+      connection.phase === "connecting"
+        ? environmentStatusText(connection, resolve)
+        : connectionStatusTitle(connection, resolve);
+    const statusText = environmentStatusText(connection, resolve);
     return {
-      title: environmentStatusText(connection, resolve),
-      detail: resolve(msg("Connecting to {environment}…", { environment: label })),
+      title,
+      detail:
+        connection.phase !== "connecting" && statusText !== title
+          ? statusText
+          : resolve(msg("Connecting to {environment}…", { environment: label })),
       loading: true,
       canReconnect: false,
     };

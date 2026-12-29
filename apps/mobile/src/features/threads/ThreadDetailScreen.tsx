@@ -21,6 +21,7 @@ import {
   useThreadShell,
 } from "../../state/entities";
 import { ProviderAuthExpiryCard } from "./ProviderAuthExpiryCard";
+import { resolveThreadEffectiveProvider } from "./thread-provider-instance";
 import { RemoteStopNoticeCard } from "./RemoteStopNoticeCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
@@ -468,6 +469,10 @@ function ThreadDetailBody(
   const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
   const selectedProvider = props.serverConfig?.providers.find(
     (provider) => provider.instanceId === props.selectedThread.modelSelection.instanceId,
+  );
+  const effectiveAuthProvider = resolveThreadEffectiveProvider(
+    props.serverConfig?.providers,
+    props.selectedThread,
   );
   const openLinkedThread = useOpenLinkedThread();
   const openInspector = useOpenThreadInspector();
@@ -1855,14 +1860,16 @@ function ThreadDetailBody(
                     <ProviderAuthExpiryCard
                       environmentId={props.environmentId}
                       threadId={props.selectedThread.id}
-                      provider={selectedProvider}
+                      provider={effectiveAuthProvider}
                       managedPolicy={props.serverConfig?.managedPolicy}
                       canManageProviders={canManageProviders}
                       onOpenProviders={() => {
                         Keyboard.dismiss();
                         openSettings(navigation, "SettingsProviderAccounts", {
                           environmentId: props.environmentId,
-                          ...(selectedProvider ? { instanceId: selectedProvider.instanceId } : {}),
+                          ...(effectiveAuthProvider
+                            ? { instanceId: effectiveAuthProvider.instanceId }
+                            : {}),
                           focusNonce: nextProviderFocusNonce(),
                         });
                       }}
