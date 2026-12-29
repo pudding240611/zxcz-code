@@ -32,7 +32,10 @@ import {
   MAX_REMOTE_FILE_PREVIEW_BYTES,
 } from "./RemoteGitAdapter.ts";
 import type { RemoteDiagEventInput, RemoteDiagSink } from "./RemoteDiagnostics.ts";
-import { invalidateRemoteGitCacheForProject } from "./RemoteGitCache.ts";
+import {
+  invalidateRemoteGitCacheForProject,
+  rememberRemoteReviewSnapshot,
+} from "./RemoteGitCache.ts";
 import { connectWorkspace } from "./RemotePolicy.ts";
 
 const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -5023,8 +5026,11 @@ effectIt.effect(
 
         // P2-1: Cross-stage hydration succeeds when runner generates distinct projection-dependent
         // `snapshot_id` values for stage 1 (sentinel) vs stage 2 (paths + max_hunk_lines) while
-        // `snapshot.source` matches, and fails closed when `snapshot.source` drifts or write invalidates cache.
+        // `snapshot.source` (including `frozen_tree` and `status_fingerprint`) matches, and fails
+        // closed when working-tree `frozen_tree`/`status_fingerprint` changes even with same branch+HEAD.
         let stageHeadCommit = headSha;
+        let stageFrozenTree = "c".repeat(40);
+        let stageStatusFingerprint = "fp_wt_v1";
         const driftTransport = makeMcpFetch((tool, args) => {
           if (tool === "review_changes") {
             const paths = args.paths as string[] | undefined;
@@ -5034,7 +5040,12 @@ effectIt.effect(
                 // Real runner hashes `paths` + `max_hunk_lines` into `snapshot_id`, so stage 1 & 2 differ.
                 snapshot: {
                   snapshot_id: isStage1 ? "snap_proj_stage1" : "snap_proj_stage2",
-                  source: { kind: "workspace", head_commit: stageHeadCommit },
+                  source: {
+                    kind: "workspace",
+                    head_commit: stageHeadCommit,
+                    frozen_tree: stageFrozenTree,
+                    status_fingerprint: stageStatusFingerprint,
+                  },
                 },
                 summary: { branch: "feat", head: { commit: stageHeadCommit } },
                 files: [
@@ -5070,7 +5081,7 @@ effectIt.effect(
           { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
           { transport: driftTransport, enableReadCache: false },
         );
-        // Same snapshot.source, different projection snapshot_id -> succeeds cleanly!
+        // Same snapshot.source (including frozen_tree & status_fingerprint), different projection snapshot_id -> succeeds!
         const sameSourceOk = yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
@@ -5081,7 +5092,24 @@ effectIt.effect(
         );
         expect(sameSourceOk?.sources[0]?.diff).toContain("+new");
 
-        // Underlying snapshot.source HEAD moves -> fails closed!
+        // Same branch + HEAD, but working-tree `frozen_tree`/`status_fingerprint` changed -> fails closed!
+        stageFrozenTree = "d".repeat(40);
+        stageStatusFingerprint = "fp_wt_v2";
+        const wtDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(wtDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // Underlying snapshot.source HEAD moves -> also fails closed!
         stageHeadCommit = baseSha;
         const driftErr = yield* Effect.flip(
           readRemoteDiffPreviewIfRemote(
@@ -5094,6 +5122,29 @@ effectIt.effect(
           ),
         );
         expect(driftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // Expired stage-1 baseline (TTL elapsed) fails closed instead of silently skipping drift check.
+        rememberRemoteReviewSnapshot({
+          transport: driftTransport,
+          mcpEndpoint: binding.mcpEndpoint,
+          remoteProject: binding.remoteProject,
+          targetKey: JSON.stringify(["", { kind: "workspace" }]),
+          fingerprint: "fp_expired",
+          ttlMs: 0,
+        });
+        const expiredErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(expiredErr.detail).toContain(
           "Remote workspace changed since the diff list was loaded",
         );
 

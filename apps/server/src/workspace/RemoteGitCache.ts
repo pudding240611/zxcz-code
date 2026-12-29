@@ -43,6 +43,7 @@ interface RemoteGitCacheBucket {
   readonly scopes: Map<string, ScopeState>;
   readonly entries: Map<string, CacheEntry>;
   readonly reviewSnapshots: Map<string, ReviewSnapshotEntry>;
+  readonly staleReviewSnapshotKeys: Set<string>;
   readonly inFlight: Map<string, Promise<unknown>>;
 }
 
@@ -54,6 +55,7 @@ function createBucket(): RemoteGitCacheBucket {
     scopes: new Map(),
     entries: new Map(),
     reviewSnapshots: new Map(),
+    staleReviewSnapshotKeys: new Set(),
     inFlight: new Map(),
   };
 }
@@ -132,9 +134,22 @@ function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void
 }
 
 type RememberedReviewSnapshotLookup =
-  | { readonly kind: "missing" }
+  | { readonly kind: "never_recorded" }
   | { readonly kind: "valid"; readonly fingerprint: string }
+  | { readonly kind: "expired" }
   | { readonly kind: "invalidated_by_write" };
+
+const MAX_STALE_REVIEW_SNAPSHOT_KEYS = 512;
+
+function markReviewSnapshotStale(bucket: RemoteGitCacheBucket, fullKey: string): void {
+  bucket.staleReviewSnapshotKeys.delete(fullKey);
+  bucket.staleReviewSnapshotKeys.add(fullKey);
+  while (bucket.staleReviewSnapshotKeys.size > MAX_STALE_REVIEW_SNAPSHOT_KEYS) {
+    const oldest = bucket.staleReviewSnapshotKeys.values().next().value;
+    if (oldest === undefined) break;
+    bucket.staleReviewSnapshotKeys.delete(oldest);
+  }
+}
 
 export function rememberRemoteReviewSnapshot(input: {
   readonly transport?: typeof fetch | undefined;
@@ -148,6 +163,7 @@ export function rememberRemoteReviewSnapshot(input: {
   const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
   const fullKey = `${scopeKey}\0${input.targetKey}`;
   const generation = getScopeGeneration(bucket, scopeKey);
+  bucket.staleReviewSnapshotKeys.delete(fullKey);
   bucket.reviewSnapshots.delete(fullKey);
   bucket.reviewSnapshots.set(fullKey, {
     scopeKey,
@@ -159,6 +175,7 @@ export function rememberRemoteReviewSnapshot(input: {
     const oldest = bucket.reviewSnapshots.keys().next().value;
     if (oldest === undefined) break;
     bucket.reviewSnapshots.delete(oldest);
+    markReviewSnapshotStale(bucket, oldest);
   }
 }
 
@@ -172,13 +189,18 @@ export function getRememberedRemoteReviewSnapshot(input: {
   const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
   const fullKey = `${scopeKey}\0${input.targetKey}`;
   const entry = bucket.reviewSnapshots.get(fullKey);
-  if (!entry) return { kind: "missing" };
+  if (!entry) {
+    return bucket.staleReviewSnapshotKeys.has(fullKey)
+      ? { kind: "expired" }
+      : { kind: "never_recorded" };
+  }
   if (entry.generation !== getScopeGeneration(bucket, scopeKey)) {
     return { kind: "invalidated_by_write" };
   }
   if (entry.expiresAt <= performance.now()) {
     bucket.reviewSnapshots.delete(fullKey);
-    return { kind: "missing" };
+    markReviewSnapshotStale(bucket, fullKey);
+    return { kind: "expired" };
   }
   return { kind: "valid", fingerprint: entry.snapshotId };
 }

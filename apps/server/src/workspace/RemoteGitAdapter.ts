@@ -314,6 +314,8 @@ interface ParsedReviewSnapshotSource {
   readonly requestedHead: string | null;
   readonly mergeBase: string | null;
   readonly headCommit: string | null;
+  readonly frozenTree: string | null;
+  readonly statusFingerprint: string | null;
 }
 
 interface ParsedReviewChanges {
@@ -724,6 +726,8 @@ function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): Pa
           requestedHead: normalizeHex(sourceObj.requested_head),
           mergeBase: normalizeHex(sourceObj.merge_base),
           headCommit: normalizeHex(sourceObj.head_commit),
+          frozenTree: sanitizeOptionalBoundedString(sourceObj.frozen_tree, 128),
+          statusFingerprint: sanitizeOptionalBoundedString(sourceObj.status_fingerprint, 256),
         }
       : undefined;
   const headObj = asJsonRecord(summaryObj?.head);
@@ -3574,14 +3578,17 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         if (src === undefined && parsed.headCommit === null && parsed.branch === null) {
           return undefined;
         }
-        // Projection-independent workspace source identity: differs only when underlying repo/HEAD/base
-        // changes, never because stage 1 vs stage 2 passed different `paths` or `max_hunk_lines`.
+        // Projection-independent workspace source identity (including working-tree frozen_tree &
+        // status_fingerprint): differs whenever repo/HEAD/working-tree changes, never because
+        // stage 1 vs stage 2 passed different `paths` or `max_hunk_lines`.
         return JSON.stringify([
           src?.kind ?? null,
           src?.requestedBase ?? null,
           src?.requestedHead ?? null,
           src?.mergeBase ?? null,
           src?.headCommit ?? parsed.headCommit,
+          src?.frozenTree ?? null,
+          src?.statusFingerprint ?? null,
           parsed.branch,
         ]);
       };
@@ -3595,8 +3602,8 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               remoteProject: ctx.binding.remoteProject,
               targetKey: snapshotTargetKey,
             })
-          : ({ kind: "missing" } as const);
-      if (stage1Baseline.kind === "invalidated_by_write") {
+          : ({ kind: "never_recorded" } as const);
+      if (stage1Baseline.kind === "invalidated_by_write" || stage1Baseline.kind === "expired") {
         throw makeUserGitError(
           "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
         );
