@@ -290,6 +290,7 @@ type ReserveAgentSendTaintResult =
   | {
       readonly ok: true;
       readonly state: TurnTaintState;
+      readonly commit: () => void;
       readonly rollback: () => void;
     }
   | { readonly ok: false; readonly reason: "capacity_exhausted" };
@@ -355,6 +356,7 @@ interface PendingAgentReservation {
   readonly reservedAtMs: number;
   readonly messageId: string;
   readonly createdMsgEntry: boolean;
+  inFlight: boolean;
 }
 
 /**
@@ -401,6 +403,9 @@ export function createTurnTaintGuard(options?: {
   const hasInFlightCalls = (bucket: ThreadTurnBucket): boolean => {
     for (const entry of bucket.nonces.values()) {
       if (entry.inFlightCount > 0) return true;
+    }
+    for (const reservation of bucket.pendingAgentReservations.values()) {
+      if (reservation.inFlight) return true;
     }
     return false;
   };
@@ -765,19 +770,34 @@ export function createTurnTaintGuard(options?: {
         reservedAtMs: now(),
         messageId: input.messageId,
         createdMsgEntry: !hadMsgEntry,
+        inFlight: true,
       });
       bucket.inheritedTaint = msgEntry;
-      let rolledBack = false;
+      let finalized = false;
       return {
         ok: true,
         state: snapshotEntry(msgEntry),
+        commit: () => {
+          if (finalized) return;
+          finalized = true;
+          const currentBucket = buckets.get(targetThreadId);
+          if (currentBucket === undefined) return;
+          const existing = currentBucket.pendingAgentReservations.get(reservationId);
+          if (existing !== undefined) {
+            existing.inFlight = false;
+            // Taint is already persisted in `taintedTurns` (messageId + activeTargetTurnKey)
+            // and `inheritedTaint`; release the pending reservation slot immediately.
+            currentBucket.pendingAgentReservations.delete(reservationId);
+          }
+        },
         rollback: () => {
-          if (rolledBack) return;
-          rolledBack = true;
+          if (finalized) return;
+          finalized = true;
           const currentBucket = buckets.get(targetThreadId);
           if (currentBucket === undefined) return;
           const removed = currentBucket.pendingAgentReservations.get(reservationId);
           if (removed === undefined) return;
+          removed.inFlight = false;
           currentBucket.pendingAgentReservations.delete(reservationId);
           if (removed.createdMsgEntry && msgEntry.taintCount === 1) {
             currentBucket.taintedTurns.delete(input.messageId);

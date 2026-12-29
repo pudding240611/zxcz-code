@@ -5205,6 +5205,28 @@ function frameUntrustedContentForModel(
     }
     if (item && typeof item === "object" && !Array.isArray(item)) {
       const recordItem = item as Record<string, unknown>;
+      if (budget !== undefined) {
+        const framedItem: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(recordItem)) {
+          if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+            framedItem._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+            break;
+          }
+          const safeKey =
+            key.length > budget.charsRemaining
+              ? `${key.slice(0, Math.max(1, budget.charsRemaining - 14))}...[truncated]`
+              : key;
+          budget.nodesRemaining -= 1;
+          budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
+          if (key === "text" && typeof value === "string") {
+            framedItem[safeKey] = frameBoundedUntrustedText(value, toolName, nonce, budget);
+          } else {
+            framedItem[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, 1, budget);
+          }
+        }
+        out.push(framedItem);
+        continue;
+      }
       if (typeof recordItem.text === "string") {
         out.push({
           ...recordItem,
@@ -5282,11 +5304,42 @@ function frameUntrustedErrorForModel(
       framed._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
       break;
     }
+    const safeKey =
+      key.length > budget.charsRemaining
+        ? `${key.slice(0, Math.max(1, budget.charsRemaining - 14))}...[truncated]`
+        : key;
     budget.nodesRemaining -= 1;
-    budget.charsRemaining = Math.max(0, budget.charsRemaining - key.length);
-    framed[key] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1, budget);
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
+    framed[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1, budget);
   }
   return framed;
+}
+
+function enforceHardErrorEnvelopeCap(
+  framed: Record<string, unknown>,
+  toolName: string,
+  nonce: string,
+): Record<string, unknown> {
+  try {
+    if (JSON.stringify(framed).length <= MAX_UNTRUSTED_ERROR_TOTAL_CHARS) {
+      return framed;
+    }
+  } catch {
+    // Fall through to deterministic bounded fallback envelope.
+  }
+  const fallbackPayload = serializeBoundedUntrustedFallback(
+    framed,
+    MAX_UNTRUSTED_ERROR_FALLBACK_CHARS,
+  );
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: wrapUntrustedRemoteText(fallbackPayload, toolName, nonce),
+      },
+    ],
+  };
 }
 
 function frameUntrustedModelResult(
@@ -5331,7 +5384,7 @@ function frameUntrustedModelResult(
       errorBudget,
     );
   }
-  return framed;
+  return isErrorResult ? enforceHardErrorEnvelopeCap(framed, toolName, frameNonce) : framed;
 }
 
 export function stripStructuredContentForModel(

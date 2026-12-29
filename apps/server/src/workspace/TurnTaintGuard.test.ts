@@ -242,10 +242,29 @@ describe("TurnTaintGuard", () => {
 
     expect(framed.error.numbers.length).toBeLessThan(260);
     expect(framed.content[0]?.text).toContain("...[truncated]");
-    expect(framed.content[0]?.text.length ?? 0).toBeLessThan(20_000);
+    expect(JSON.stringify(framed).length).toBeLessThanOrEqual(16_384);
+
+    // Oversized object key + non-text content fields (resource_link description/uri/_meta) must also stay <= 16,384 chars.
+    const hugeKey = "K".repeat(25_000);
+    const hugeErrorEnvelope = stripStructuredContentForModel(
+      {
+        isError: true,
+        error: { [hugeKey]: "boom" },
+        content: [
+          {
+            type: "resource_link",
+            uri: `file:///tmp/${"u".repeat(12_000)}`,
+            description: "D".repeat(20_000),
+            _meta: { blob: "M".repeat(20_000) },
+          },
+        ],
+      },
+      { toolName: "stop_job", nonce: "0123456789abcdef" },
+    );
+    expect(JSON.stringify(hugeErrorEnvelope).length).toBeLessThanOrEqual(16_384);
   });
 
-  it("rolls back failed agent reservations, clears superseded reservations on newer human turns, and caps per-thread pinned nonces", () => {
+  it("protects in-flight agent send reservations from concurrent human cleanup and recycles slots on commit (>8 sends)", () => {
     let clock = 5_000;
     const guard = createTurnTaintGuard({
       maxTrackedThreads: 4,
@@ -266,25 +285,38 @@ describe("TurnTaintGuard", () => {
     }
 
     clock = 10_000;
-    const kept = guard.reserveAgentSendTaint("thread-target", {
-      messageId: "msg-agent-ok",
+    const inflight = guard.reserveAgentSendTaint("thread-target", {
+      messageId: "msg-agent-inflight",
       sourceThreadId: "thread-src",
     });
-    expect(kept.ok).toBe(true);
-    // Older or equal human timestamp cannot clear the pending agent reservation.
+    expect(inflight.ok).toBe(true);
+    // While sendToThread is still in-flight, even a newer human timestamp MUST NOT clear the pending reservation.
     expect(
-      guard.isTainted("thread-target", "msg-human-old", {
+      guard.isTainted("thread-target", "msg-human-concurrent", {
         isHumanOrigin: true,
-        originCreatedAtMs: 9_999,
+        originCreatedAtMs: 10_500,
       }),
     ).toBe(true);
-    // Verified human message created strictly after reservation clears superseded agent taint.
+    if (inflight.ok) inflight.commit();
+    // After commit, the target messageId remains tainted, while a subsequent human turn starts clean.
+    expect(guard.isTainted("thread-target", "msg-agent-inflight")).toBe(true);
     expect(
-      guard.isTainted("thread-target", "msg-human-new", {
+      guard.isTainted("thread-target", "msg-human-after-commit", {
         isHumanOrigin: true,
-        originCreatedAtMs: 10_001,
+        originCreatedAtMs: 10_500,
       }),
     ).toBe(false);
+
+    // >8 sequential committed tainted thread_send calls must never exhaust pending reservation capacity.
+    for (let i = 0; i < 12; i += 1) {
+      const r = guard.reserveAgentSendTaint("thread-seq", {
+        messageId: `msg-seq-${i}`,
+        sourceThreadId: "thread-src",
+      });
+      expect(r.ok).toBe(true);
+      if (r.ok) r.commit();
+    }
+    expect(guard.isTainted("thread-seq", "msg-seq-11")).toBe(true);
 
     // Per-thread hard cap: 8 pinned in-flight nonces block a 9th concurrent allocation.
     const pins: Array<() => void> = [];
