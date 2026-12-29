@@ -13,8 +13,10 @@ import {
   type ProfileRoamingPushRefusalReason,
   type ProfileRoamingPushResult,
   type ProfileRoamingSaveInput,
+  ProfileRoamingSource,
   type ProfileRoamingState,
   type ProjectId,
+  RoamingEntrySlug,
   type RoamingMcpTemplate,
   type RoamingSkill,
   MAX_ROAMING_BUNDLE_JSON_BYTES,
@@ -45,6 +47,7 @@ import * as ServerConfig from "../config.ts";
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "../filePermissions.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { materializeRemoteProfileSkills } from "../workspace/RemoteProfileSkills.ts";
 import {
   assertRoamingBundleHygiene,
   inspectMcpTemplateHygiene,
@@ -68,8 +71,44 @@ const StoredRoamingManifest = Schema.Struct({
 });
 type StoredRoamingManifest = typeof StoredRoamingManifest.Type;
 
+// Lenient on-disk decoder so legacy bundles containing newly disallowed MCP URLs or
+// hygiene violations remain readable for inspection, quarantine, repair save, and clear.
+const LenientStoredRoamingSkill = Schema.Struct({
+  slug: RoamingEntrySlug,
+  title: Schema.String,
+  description: Schema.String,
+  content: Schema.String,
+  repositoryIdentity: Schema.optionalKey(Schema.String),
+});
+
+const LenientStoredRoamingMcpTemplate = Schema.Struct({
+  slug: RoamingEntrySlug,
+  name: Schema.String,
+  description: Schema.String,
+  transport: Schema.Literal("http"),
+  url: Schema.String,
+  requiredEnvVars: Schema.Array(Schema.String),
+  repositoryIdentity: Schema.optionalKey(Schema.String),
+});
+
+const LenientStoredRoamingBundle = Schema.Struct({
+  profile: EnvironmentProfileId,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  updatedAt: Schema.NullOr(Schema.DateTimeUtc),
+  source: Schema.NullOr(ProfileRoamingSource),
+  personalInstructions: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  skills: Schema.Array(LenientStoredRoamingSkill),
+  mcpTemplates: Schema.Array(LenientStoredRoamingMcpTemplate),
+});
+
+const StoredRoamingManifestOnDisk = Schema.Struct({
+  bundle: LenientStoredRoamingBundle,
+  activeSkillsDir: Schema.optionalKey(Schema.String),
+  sourceRevisions: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
+});
+
 const decodeStoredManifestJson = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.toCodecJson(StoredRoamingManifest)),
+  Schema.fromJsonString(Schema.toCodecJson(StoredRoamingManifestOnDisk)),
 );
 const encodeStoredManifestJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(StoredRoamingManifest)),
@@ -635,6 +674,7 @@ export const layer = Layer.effect(
             : Option.none();
           if (Option.isSome(stat) && stat.value.type === "Directory") {
             const verifiedSkills: Array<ProviderAdapterV2ProfileConfig["skills"][number]> = [];
+            const verifiedRoamingSkills: Array<RoamingSkill> = [];
             for (const skill of scopedSkills) {
               const skillPath = path.join(candidateDir, skill.slug, "SKILL.md");
               const safePath = yield* verifyNoSymlinkEscape(candidateDir, skillPath).pipe(
@@ -661,10 +701,28 @@ export const layer = Layer.effect(
                 description: skill.description,
                 skillPath,
               });
+              verifiedRoamingSkills.push(skill);
             }
             if (verifiedSkills.length > 0) {
-              skillsDir = candidateDir;
-              skills = verifiedSkills;
+              if (verifiedSkills.length < bundle.skills.length) {
+                const snapshot = yield* materializeRemoteProfileSkills({
+                  stateDir: config.stateDir,
+                  profileId: profile,
+                  ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
+                  skills: verifiedRoamingSkills,
+                }).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fs),
+                  Effect.provideService(Path.Path, path),
+                  Effect.option,
+                );
+                if (Option.isSome(snapshot) && snapshot.value !== undefined) {
+                  skillsDir = snapshot.value.skillsDir;
+                  skills = [...snapshot.value.skills];
+                }
+              } else {
+                skillsDir = candidateDir;
+                skills = verifiedSkills;
+              }
             }
           }
         }

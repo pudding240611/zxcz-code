@@ -1155,6 +1155,42 @@ describe("ClaudeAdapterV2 zxcz Code tool instructions", () => {
     });
     assert.equal((remoteOptions.systemPrompt as { readonly append?: string }).append, undefined);
     assert.notInclude(remoteOptions.additionalDirectories ?? [], profileConfig.skillsDir);
+
+    // Verified Hub immutable snapshot with empty mcpServers IS admitted for A+ remote workspaces.
+    const verifiedRemoteSnapshotDir =
+      "/tmp/state/profiles/roaming-skill-snapshots/work-all-0123456789abcdef/skills";
+    const verifiedRemoteProfile = {
+      profile: "work" as const,
+      revision: 3,
+      personalInstructions: "- Follow work compliance rules.",
+      skillsDir: verifiedRemoteSnapshotDir,
+      skills: [
+        {
+          slug: "work-audit",
+          title: "Work Audit",
+          description: "Verified remote skill",
+          skillPath: `${verifiedRemoteSnapshotDir}/work-audit/SKILL.md`,
+        },
+      ],
+      mcpServers: [],
+    };
+    const verifiedRemoteOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-profile-remote-verified",
+      resume: false,
+      cwd: "/tmp/.zxcz-remote/demo",
+      remoteWorkspace: true,
+      profileConfig: verifiedRemoteProfile,
+      mcpServers: remoteOverrides.mcpServers,
+      builtinMcpServerName: "workspace",
+    });
+    const verifiedRemoteAppend =
+      (verifiedRemoteOptions.systemPrompt as { readonly append?: string }).append ?? "";
+    assert.include(verifiedRemoteAppend, "<personal_instructions>");
+    assert.include(verifiedRemoteAppend, "Follow work compliance rules.");
+    assert.include(verifiedRemoteAppend, "<profile_skills>");
+    assert.include(verifiedRemoteAppend, "work-audit");
+    assert.include(verifiedRemoteOptions.additionalDirectories ?? [], verifiedRemoteSnapshotDir);
   });
 
   it("gives native subagents the device block only in a session with device access", async () => {

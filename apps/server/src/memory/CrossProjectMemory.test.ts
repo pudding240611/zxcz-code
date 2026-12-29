@@ -1142,6 +1142,66 @@ describe("CrossProjectMemory", () => {
             "homelab dotfiles",
           );
           assert.isEmpty(legacyPersonalAfterMigration);
+
+          // Repository-scoped isolation: rebinding projectId from repo-A to repo-B prevents
+          // repo-A memories (including pinned fallback) from leaking into repo-B, while legacy
+          // untagged memories remain backward-compatible readable.
+          const repoAPinned = yield* bank.save(
+            {
+              ...project,
+              kind: "preference",
+              title: "Payments ledger pin",
+              content: "Always double-check payments ledger idempotency.",
+              pinned: true,
+              topics: ["payments"],
+            },
+            "user",
+          );
+          // Internal __zxcz_repo:* tag is never exposed in user-visible topics.
+          assert.deepEqual(repoAPinned.memory.topics, ["payments"]);
+
+          // Save a legacy untagged project memory under work (no repositoryIdentity on otherId yet).
+          yield* bank.save(
+            {
+              ...other,
+              kind: "convention",
+              title: "Legacy untagged work note",
+              content: "Legacy untagged convention applies before repo scoping.",
+            },
+            "user",
+          );
+
+          // Rebind projectId from github.com/acme/payments to github.com/acme/billing.
+          yield* Ref.update(settingsRef, (prev) => ({
+            ...prev,
+            projectSettingsOverrides: {
+              ...prev.projectSettingsOverrides,
+              [projectId]: {
+                profileId: "work",
+                repositoryIdentity: "github.com/acme/billing",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+              [otherId]: {
+                profileId: "work",
+                repositoryIdentity: "github.com/acme/billing",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+            },
+          }));
+          const billingList = yield* bank.list({ ...project });
+          assert.isEmpty(billingList.memories);
+          const billingSearch = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-only" },
+            "payments ledger",
+          );
+          assert.isEmpty(billingSearch);
+          const billingDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-only" },
+            { query: "unrelated prompt", byteBudget: 2_048 },
+          );
+          assert.notInclude(billingDigest.text, "Payments ledger pin");
+          // Legacy untagged memory on otherId remains readable after adding repositoryIdentity.
+          const legacyReadable = yield* bank.list({ ...other });
+          assert.equal(legacyReadable.memories.length, 1);
+          assert.equal(legacyReadable.memories[0]?.title, "Legacy untagged work note");
         }).pipe(
           Effect.provide(
             CrossProjectMemory.layer.pipe(

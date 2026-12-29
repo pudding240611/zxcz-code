@@ -4814,9 +4814,11 @@ effectIt.effect(
         expect(openedPolicy?.profileConfig?.mcpServers).toEqual([]);
         expect(openedPolicy?.profileConfig?.skills).toHaveLength(1);
         const materializedSkillPath = openedPolicy!.profileConfig!.skills[0]!.skillPath;
-        expect(materializedSkillPath.startsWith(path.join(stateDir, "remote-homes", "codex"))).toBe(
-          true,
-        );
+        expect(
+          materializedSkillPath.startsWith(
+            path.join(stateDir, "profiles", "roaming-skill-snapshots"),
+          ),
+        ).toBe(true);
         expect(yield* fs.exists(materializedSkillPath)).toBe(true);
         const skillStat = yield* fs.lstat(materializedSkillPath);
         expect(skillStat.mode & 0o222).toBe(0);

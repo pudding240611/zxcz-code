@@ -47,13 +47,19 @@ const sessionId = AuthSessionId.make("profile-memory-owner");
 const withProfileMemory = <A, E, R>(
   program: (controls: {
     readonly setProfile: (profile: EnvironmentProfileId) => Effect.Effect<void>;
+    readonly setProjectProfileOverride: (
+      override: EnvironmentProfileId | undefined,
+    ) => Effect.Effect<void>;
     readonly setSettingsError: (fail: boolean) => Effect.Effect<void>;
   }) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
     const profileRef = yield* Ref.make<EnvironmentProfileId>(DEFAULT_ENVIRONMENT_PROFILE);
+    const projectProfileRef = yield* Ref.make<EnvironmentProfileId | undefined>(undefined);
     const failRef = yield* Ref.make(false);
     const setProfile = (profile: EnvironmentProfileId) => Ref.set(profileRef, profile);
+    const setProjectProfileOverride = (override: EnvironmentProfileId | undefined) =>
+      Ref.set(projectProfileRef, override);
     const setSettingsError = (fail: boolean) => Ref.set(failRef, fail);
 
     const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
@@ -66,9 +72,19 @@ const withProfileMemory = <A, E, R>(
           });
         }
         const profile = yield* Ref.get(profileRef);
+        const projectProfile = yield* Ref.get(projectProfileRef);
         return {
           ...DEFAULT_SERVER_SETTINGS,
           environmentProfile: { profile },
+          ...(projectProfile === undefined
+            ? {}
+            : {
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    profileId: projectProfile,
+                  } as (typeof DEFAULT_SERVER_SETTINGS)["projectSettingsOverrides"][ProjectId],
+                },
+              }),
         };
       }),
     });
@@ -109,7 +125,7 @@ const withProfileMemory = <A, E, R>(
       Layer.provideMerge(memoryLayer),
     );
 
-    return yield* program({ setProfile, setSettingsError }).pipe(
+    return yield* program({ setProfile, setProjectProfileOverride, setSettingsError }).pipe(
       Effect.provide(Layer.mergeAll(privateThreadsLayer, lessonsLayer)),
     );
   });
@@ -1087,6 +1103,148 @@ describe("CrossProjectMemory environment profile isolation", () => {
           assert.equal(personalAuditRow!.disposition, "new");
           assert.include(personalAuditRow!.evidence_json, "personal-audit-1");
           assert.notInclude(personalAuditRow!.evidence_json, "legacy-work-only");
+        }),
+      ),
+  );
+
+  it.effect(
+    "scopes private thread fences, MCP save/search, and workflow lessons to project profileId even when global profile is personal",
+    () =>
+      withProfileMemory(({ setProfile, setProjectProfileOverride }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+
+          yield* setProfile("personal");
+          yield* setProjectProfileOverride("work");
+
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          const now = DateTime.makeUnsafe("2026-12-10T00:00:00Z");
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES
+              (${threadId}, ${projectId}, 'Work Private', 'codex', 'full-access', 'default', '', '', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES
+              (${runId}, ${threadId}, 1, 'codex', 'running', '', json_object('activeAttemptId', ${attemptId}))
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+            VALUES
+              (${attemptId}, ${threadId}, ${runId}, 1, 'root', 'codex', 'provider-thread', 'running', '{}')
+          `;
+
+          // 1. Fence creation & run authorization bind to project's "work" profile, not global "personal".
+          yield* privateThreads.createFence(threadId, projectId, sessionId, now);
+          yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
+          const run = { threadId, projectId, runId, attemptId };
+          const auth = yield* privateThreads.authorizeRun(run, true);
+          assert.equal(auth.profile, "work");
+
+          // 2. Agent MCP save/search land 100% in "work" and never appear under "personal".
+          const saved = yield* bank.saveForAgent(
+            projectId,
+            threadId,
+            {
+              kind: "decision",
+              title: "Work MCP decision",
+              content: "Use work-only deployment approval pipeline.",
+            },
+            privateThreads.authorizeRun(run, true),
+          );
+          assert.equal(saved.outcome, "created");
+
+          const workHits = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-and-global", profile: auth.profile },
+            "deployment approval",
+          );
+          assert.equal(workHits.length, 1);
+          const personalHits = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-and-global", profile: "personal" },
+            "deployment approval",
+          );
+          assert.isEmpty(personalHits);
+
+          // 3. Workflow lesson extraction writes into project's "work" profile, not global "personal".
+          const submitted = yield* proposals.submit(
+            {
+              projectId,
+              title: "Verify work candidate",
+              body: "Proposal body",
+              evidence: [{ kind: "note", reference: "work-obs-1" }],
+            },
+            { kind: "workflow", identity: "owner" },
+          );
+          const triaged = yield* proposals.triage({
+            projectId,
+            proposalId: submitted.proposal.id,
+            expectedRevision: 1,
+            disposition: "accepted",
+          });
+          const prop = { id: submitted.proposal.id, revision: triaged.revision };
+          const owner = {
+            runId: "work-lesson-run-1",
+            workflow: "autonomous-iteration",
+            version: 1,
+          };
+          yield* proposals.claimNextAccepted(
+            {
+              projectId,
+              proposal: prop,
+              baseRevision: "0123456789abcdef0123456789abcdef01234567",
+            },
+            owner,
+          );
+          yield* proposals.finishClaim({ projectId, proposal: prop, outcome: "reverted" }, owner);
+          const obs = yield* lessons.recordLesson(
+            { projectId, proposal: prop, category: "verification-failed", failedCheckKey: "lint" },
+            owner,
+          );
+          assert.deepEqual(obs, { distinctDays: 1, promotedProposalId: null });
+          const workLessons = yield* bank.list(
+            { scope: "project", projectId, kind: "lesson" },
+            { profile: "work" },
+          );
+          assert.equal(workLessons.memories.length, 1);
+          const personalLessons = yield* bank.list(
+            { scope: "project", projectId, kind: "lesson" },
+            { profile: "personal" },
+          );
+          assert.isEmpty(personalLessons.memories);
+
+          // 4. Fail-closed when the project's effective profile drifts away from the thread's fence.
+          yield* setProjectProfileOverride("personal");
+          const contDrift = yield* privateThreads.checkContinuation(threadId).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(contDrift));
+          if (Result.isFailure(contDrift)) {
+            assert.equal(contDrift.failure.reason, "policy-tightened");
+          }
+          const authDrift = yield* privateThreads.authorizeRun(run, false).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(authDrift));
+          if (Result.isFailure(authDrift)) {
+            assert.equal(authDrift.failure.reason, "denied");
+          }
         }),
       ),
   );

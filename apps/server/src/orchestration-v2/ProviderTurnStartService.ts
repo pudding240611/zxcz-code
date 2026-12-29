@@ -1830,30 +1830,18 @@ export const layer: Layer.Layer<
                 });
               }
               materialized = materializedResult.success;
-            } else {
-              const clearedResult = yield* inWorkspace(
-                RemoteProfileSkills.clearRemoteProfileSkills({
-                  stateDir: config.stateDir,
-                  driver: remoteDriver,
-                  instanceId: run.providerInstanceId,
-                  projectId,
-                }),
-              ).pipe(Effect.result);
-              if (clearedResult._tag === "Failure") {
-                yield* Effect.logWarning("orchestration-v2.remote-profile-skills-clear-failed", {
-                  threadId,
-                  cause: clearedResult.failure,
-                });
-                return yield* settleStartFailure({
-                  signal: "profile-roaming-unavailable",
-                  title: "Environment profile unavailable",
-                  error: clearedResult.failure,
-                  message: clearedResult.failure.message,
-                });
-              }
             }
           }
           if (projectedConfig !== undefined) {
+            if (projectedConfig.mcpServers.length > 0) {
+              yield* Effect.logInfo("orchestration-v2.remote-profile-mcp-skipped", {
+                threadId,
+                projectId,
+                profile: projectedConfig.profile,
+                skippedMcpServerCount: projectedConfig.mcpServers.length,
+                reason: "remote_workspace_host_mcp_not_injected",
+              });
+            }
             const remoteSkills =
               materialized === undefined
                 ? []

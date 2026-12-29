@@ -244,8 +244,14 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  const currentProfile = memory.currentProfile.pipe(
-    Effect.mapError((cause) => new PrivateMemoryThreadError({ reason: "unavailable", cause })),
+  const profileForProject = Effect.fn("PrivateMemoryThreads.profileForProject")(
+    (projectId: ProjectId) =>
+      (Object.hasOwn(memory, "resolveProfile") && memory.resolveProfile !== undefined
+        ? memory.resolveProfile({ projectId })
+        : memory.currentProfile
+      ).pipe(
+        Effect.mapError((cause) => new PrivateMemoryThreadError({ reason: "unavailable", cause })),
+      ),
   );
 
   const scopes = Effect.fn("PrivateMemoryThreads.scopes")((sessionId: AuthSessionId) =>
@@ -267,7 +273,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new PrivateMemoryThreadError({ reason: "policy-changed" });
     }
-    const profile = yield* currentProfile;
+    const profile = yield* profileForProject(projectId);
     yield* sql`
       INSERT INTO cross_project_memory_private_threads (thread_id, project_id, profile, created_at, attachment_segment)
       VALUES (${threadId}, ${projectId}, ${profile}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
@@ -294,7 +300,7 @@ const make = Effect.gen(function* () {
   ) {
     const row = yield* fence(threadId);
     if (row === undefined) return false;
-    const activeProfile = yield* currentProfile;
+    const activeProfile = yield* profileForProject(row.projectId);
     if (
       row.profile !== activeProfile ||
       (row.combined === 1 &&
@@ -310,7 +316,7 @@ const make = Effect.gen(function* () {
   )(function* ({ threadId, runId, sessionId, at }) {
     const row = yield* fence(threadId);
     if (row === undefined || !canReadPrivateThreads(yield* scopes(sessionId))) return;
-    const activeProfile = yield* currentProfile;
+    const activeProfile = yield* profileForProject(row.projectId);
     if (row.profile !== activeProfile) return;
     if ((yield* policy(row.projectId)).effectiveRecallMode === "off") return;
     yield* sql`
@@ -365,7 +371,7 @@ const make = Effect.gen(function* () {
         AND t.deleted_at IS NULL AND t.archived_at IS NULL
     `;
     if (grant === undefined) return yield* denied();
-    const activeProfile = yield* currentProfile;
+    const activeProfile = yield* profileForProject(run.projectId);
     if (grant.profile !== activeProfile) return yield* denied();
     const current = yield* policy(run.projectId);
     if (

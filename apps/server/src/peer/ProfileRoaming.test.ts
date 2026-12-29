@@ -954,6 +954,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
         const host = yield* makeProfileRoamingHost({
           descriptor: hubDescriptor,
           initialProfile: "personal",
@@ -1145,6 +1146,12 @@ it.effect(
           "work-payments-only",
         ]);
         expect(workOtherRepo?.skills.map((s) => s.slug)).toEqual(["work-global"]);
+        // Filtered projection skillsDir must NEVER expose sibling-repo skills on disk (e.g. to Claude additionalDirectories).
+        expect(workOtherRepo?.skillsDir).toBeDefined();
+        expect(yield* fs.exists(path.join(workOtherRepo!.skillsDir!, "work-payments-only"))).toBe(
+          false,
+        );
+        expect(yield* fs.exists(path.join(workOtherRepo!.skillsDir!, "work-global"))).toBe(true);
         expect(personalBlog?.profile).toBe("personal");
         expect(personalBlog?.skills.map((s) => s.slug)).toEqual([
           "personal-global",
@@ -1154,6 +1161,82 @@ it.effect(
         expect(personalLegacyNoRepo?.profile).toBe("personal");
         expect(personalLegacyNoRepo?.skills.map((s) => s.slug)).toEqual(["personal-global"]);
         expect(yield* fs.exists(workPayments!.skills[0]!.skillPath)).toBe(true);
+
+        // 3. Legacy dirty on-disk bundle containing a newly blocked metadata MCP URL remains readable
+        // for inspection, quarantine in projection, repair via save, and wipe via clear.
+        const dirtyHost = yield* makeProfileRoamingHost({
+          descriptor: hubDescriptor,
+          initialProfile: "personal",
+        });
+        const dirtyBundleDir = path.join(dirtyHost.stateDir, "profiles", "personal", "roaming");
+        yield* fs.makeDirectory(dirtyBundleDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(dirtyBundleDir, "bundle.json"),
+          JSON.stringify({
+            bundle: {
+              profile: "personal",
+              revision: 4,
+              updatedAt: "2026-01-01T00:00:00.000Z",
+              source: null,
+              personalInstructions: "Keep diffs small.",
+              skills: [],
+              mcpTemplates: [
+                {
+                  slug: "legacy-imds",
+                  name: "Legacy IMDS",
+                  description: "",
+                  transport: "http",
+                  url: "https://169.254.169.254/latest/meta-data/",
+                  requiredEnvVars: [],
+                },
+                {
+                  slug: "safe-docs",
+                  name: "Safe Docs",
+                  description: "",
+                  transport: "http",
+                  url: "https://mcp.example.com/v1",
+                  requiredEnvVars: [],
+                },
+              ],
+            },
+          }),
+        );
+        const loadedDirty = yield* dirtyHost.roaming.get();
+        expect(loadedDirty.bundle.revision).toBe(4);
+        expect(loadedDirty.bundle.mcpTemplates.map((t) => t.slug)).toEqual([
+          "legacy-imds",
+          "safe-docs",
+        ]);
+        const dirtyReport = yield* dirtyHost.roaming.inspectHygiene();
+        expect(dirtyReport.ok).toBe(false);
+        expect(dirtyReport.violations.some((v) => v.code === "unsafe_mcp_url")).toBe(true);
+        // Active projection quarantines the blocked URL while keeping safe entries usable.
+        const dirtyProjection = yield* dirtyHost.roaming.getActiveProjection({});
+        expect(dirtyProjection?.mcpServers.map((s) => s.slug)).toEqual(["safe-docs"]);
+        // Repair save removing the blocked URL succeeds cleanly.
+        const repaired = yield* dirtyHost.roaming.save({
+          profile: "personal",
+          expectedRevision: 4,
+          personalInstructions: "Keep diffs small.",
+          skills: [],
+          mcpTemplates: [
+            {
+              slug: "safe-docs",
+              name: "Safe Docs",
+              description: "",
+              transport: "http",
+              url: "https://mcp.example.com/v1",
+              requiredEnvVars: [],
+            },
+          ],
+        });
+        expect(repaired.bundle.revision).toBe(5);
+        // Clear also works on dirty bundles.
+        const wiped = yield* dirtyHost.roaming.clear({
+          profile: "personal",
+          expectedRevision: 5,
+        });
+        expect(wiped.bundle.revision).toBe(6);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

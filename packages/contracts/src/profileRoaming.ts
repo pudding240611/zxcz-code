@@ -115,7 +115,23 @@ const isBlockedMetadataOrLinkLocalIpv6 = (hextets: ReadonlyArray<number>): boole
   if ((hextets[0]! & 0xffc0) === 0xfe80) return true;
   // AWS IPv6 IMDS fd00:ec2::/32 (including fd00:ec2::254)
   if (hextets[0] === 0xfd00 && hextets[1] === 0x0ec2) return true;
-  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or NAT64 well-known prefix (64:ff9b::/96)
+  // Oracle Cloud IPv6 IMDS fd00:c1::/32 (including fd00:c1::a9fe:a9fe)
+  if (hextets[0] === 0xfd00 && hextets[1] === 0x00c1) return true;
+  // GCP IPv6 metadata fd20:ce::/32 (including fd20:ce::254)
+  if (hextets[0] === 0xfd20 && hextets[1] === 0x00ce) return true;
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48) transition prefixes
+  if (
+    hextets[0] === 0x0064 &&
+    hextets[1] === 0xff9b &&
+    (hextets[2] === 0x0001 ||
+      (hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0))
+  ) {
+    return true;
+  }
+  // 6to4 (2002::/16) and Teredo (2001:0000::/32) transition prefixes can embed arbitrary IPv4 targets
+  if (hextets[0] === 0x2002) return true;
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) return true;
+  // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
   const isIpv4Mapped =
     hextets[0] === 0 &&
     hextets[1] === 0 &&
@@ -123,14 +139,7 @@ const isBlockedMetadataOrLinkLocalIpv6 = (hextets: ReadonlyArray<number>): boole
     hextets[3] === 0 &&
     hextets[4] === 0 &&
     (hextets[5] === 0xffff || hextets[5] === 0);
-  const isNat64 =
-    hextets[0] === 0x0064 &&
-    hextets[1] === 0xff9b &&
-    hextets[2] === 0 &&
-    hextets[3] === 0 &&
-    hextets[4] === 0 &&
-    hextets[5] === 0;
-  if (isIpv4Mapped || isNat64) {
+  if (isIpv4Mapped) {
     const hi = hextets[6]!;
     const lo = hextets[7]!;
     const embedded: readonly [number, number, number, number] = [

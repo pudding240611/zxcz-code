@@ -11,10 +11,12 @@ import {
   resolveBindingRepositoryIdentity,
 } from "./RemoteBinding.ts";
 import {
-  clearRemoteProfileSkills,
+  ROAMING_SKILL_SNAPSHOTS_DIR_NAME,
   computeSkillFilesDigest,
+  isImmutableRoamingSkillsSnapshotDir,
   materializeRemoteProfileSkills,
-  resolveRemoteShadowSkillsPaths,
+  resolveImmutableSkillSnapshotPaths,
+  sanitizeRemoteProfileConfig,
 } from "./RemoteProfileSkills.ts";
 
 const makeSkill = (overrides: Partial<RoamingSkill> = {}): RoamingSkill => ({
@@ -57,7 +59,7 @@ it("computes deterministic SHA-256 skill digests independent of input order and 
 });
 
 it.effect(
-  "materializes read-only verified skills into Hub shadow homes for codex, claude, and agy and clears stale copies",
+  "publishes immutable content-addressed read-only skill snapshots so concurrent dual-profile turns never overwrite each other",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -65,90 +67,76 @@ it.effect(
         const path = yield* Path.Path;
         const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-remote-skills-" });
 
-        // 1. Codex shadow home (<stateDir>/remote-homes/codex/<hash>/<project>/skills)
-        const codexResult = yield* materializeRemoteProfileSkills({
-          stateDir,
-          driver: "codex",
-          instanceId: "codex-default",
-          projectId: "proj-work-1",
-          profileId: "work",
-          repositoryIdentity: "https://github.com/Acme/Payments.git",
-          skills: [
-            makeSkill({ slug: "work-global", title: "Work Global" }),
-            makeSkill({
-              slug: "payments-only",
-              title: "Payments Only",
-              repositoryIdentity: "github.com/acme/payments",
+        // 1. Concurrent work and personal materializations publish to separate immutable snapshots.
+        const [workResult, personalResult] = yield* Effect.all(
+          [
+            materializeRemoteProfileSkills({
+              stateDir,
+              driver: "codex",
+              instanceId: "codex-default",
+              projectId: "proj-shared",
+              profileId: "work",
+              repositoryIdentity: "https://github.com/Acme/Payments.git",
+              skills: [
+                makeSkill({ slug: "work-global", title: "Work Global" }),
+                makeSkill({
+                  slug: "payments-only",
+                  title: "Payments Only",
+                  repositoryIdentity: "github.com/acme/payments",
+                }),
+                makeSkill({
+                  slug: "other-repo-skill",
+                  title: "Other Repo",
+                  repositoryIdentity: "github.com/acme/billing",
+                }),
+              ],
             }),
-            makeSkill({
-              slug: "other-repo-skill",
-              title: "Other Repo",
-              repositoryIdentity: "github.com/acme/billing",
+            materializeRemoteProfileSkills({
+              stateDir,
+              driver: "codex",
+              instanceId: "codex-default",
+              projectId: "proj-shared",
+              profileId: "personal",
+              skills: [makeSkill({ slug: "personal-only", title: "Personal Only" })],
             }),
           ],
-        });
+          { concurrency: "unbounded" },
+        );
 
-        expect(codexResult.skills.map((s) => s.slug)).toEqual(["payments-only", "work-global"]);
-        expect(codexResult.skillsDir.endsWith(path.join("proj-work-1", "skills"))).toBe(true);
-        const skillStat = yield* fs.lstat(codexResult.skills[0]!.skillPath);
-        expect(skillStat.mode & 0o222).toBe(0);
-        const manifestPath = path.join(codexResult.skillsDir, ".roaming-manifest.json");
+        expect(workResult.skills.map((s) => s.slug)).toEqual(["payments-only", "work-global"]);
+        expect(personalResult.skills.map((s) => s.slug)).toEqual(["personal-only"]);
+        expect(workResult.skillsDir).not.toBe(personalResult.skillsDir);
+        expect(isImmutableRoamingSkillsSnapshotDir(workResult.skillsDir)).toBe(true);
+        expect(isImmutableRoamingSkillsSnapshotDir(personalResult.skillsDir)).toBe(true);
+        expect(workResult.skillsDir).toContain(ROAMING_SKILL_SNAPSHOTS_DIR_NAME);
+
+        // Both snapshots remain intact and read-only simultaneously (zero clobbering).
+        const workSkillStat = yield* fs.lstat(workResult.skills[0]!.skillPath);
+        expect(workSkillStat.mode & 0o222).toBe(0);
+        expect(yield* fs.exists(workResult.skills[0]!.skillPath)).toBe(true);
+        expect(yield* fs.exists(personalResult.skills[0]!.skillPath)).toBe(true);
+
+        const manifestPath = path.join(workResult.skillsDir, ".roaming-manifest.json");
         const manifestStat = yield* fs.lstat(manifestPath);
         expect(manifestStat.mode & 0o222).toBe(0);
         const manifestRaw = yield* fs.readFileString(manifestPath);
         expect(JSON.parse(manifestRaw)).toMatchObject({
           profileId: "work",
           repositoryIdentity: "github.com/acme/payments",
-          digest: codexResult.digest,
+          digest: workResult.digest,
         });
 
-        // 2. Re-materializing over existing read-only directory clears stale copies cleanly.
-        const updatedResult = yield* materializeRemoteProfileSkills({
-          stateDir,
-          driver: "codex",
-          instanceId: "codex-default",
-          projectId: "proj-work-1",
-          profileId: "personal",
-          skills: [makeSkill({ slug: "personal-only", title: "Personal Only" })],
-        });
-        expect(updatedResult.skills.map((s) => s.slug)).toEqual(["personal-only"]);
-        expect(yield* fs.exists(path.join(codexResult.skillsDir, "work-global"))).toBe(false);
-        expect(yield* fs.exists(path.join(codexResult.skillsDir, "payments-only"))).toBe(false);
-
-        // 3. Claude shadow home (<stateDir>/remote-homes/claude/<hash>/<project>/skills)
-        const claudeResult = yield* materializeRemoteProfileSkills({
+        // 2. Identical re-materialization reuses the immutable snapshot idempotently.
+        const reused = yield* materializeRemoteProfileSkills({
           stateDir,
           driver: "claudeAgent",
           instanceId: "claude-default",
-          projectId: "proj-work-1",
-          profileId: "work",
-          skills: [makeSkill({ slug: "claude-check", title: "Claude Check" })],
+          projectId: "proj-shared",
+          profileId: "personal",
+          skills: [makeSkill({ slug: "personal-only", title: "Personal Only" })],
         });
-        expect(claudeResult.skillsDir.includes(path.join("remote-homes", "claude"))).toBe(true);
-        expect(yield* fs.exists(claudeResult.skills[0]!.skillPath)).toBe(true);
-
-        // 4. Antigravity cleanGeminiHome (<cleanGeminiHome>/config/skills)
-        const cleanGeminiHome = path.join(stateDir, "agy-clean-home");
-        const agyResult = yield* materializeRemoteProfileSkills({
-          stateDir,
-          driver: "antigravity",
-          instanceId: "agy-default",
-          projectId: "proj-work-1",
-          profileId: "work",
-          shadowHomeDir: cleanGeminiHome,
-          skills: [makeSkill({ slug: "agy-check", title: "Agy Check" })],
-        });
-        expect(agyResult.skillsDir).toBe(path.join(cleanGeminiHome, "config", "skills"));
-        expect(yield* fs.exists(agyResult.skills[0]!.skillPath)).toBe(true);
-
-        // 5. Clearing removes stale read-only entries cleanly.
-        yield* clearRemoteProfileSkills({
-          stateDir,
-          driver: "codex",
-          instanceId: "codex-default",
-          projectId: "proj-work-1",
-        });
-        expect(yield* fs.exists(path.join(codexResult.skillsDir, "personal-only"))).toBe(false);
+        expect(reused.skillsDir).toBe(personalResult.skillsDir);
+        expect(reused.digest).toBe(personalResult.digest);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -165,12 +153,11 @@ it.effect(
 
         // 1. Rejects .zxcz-remote placeholder paths outright.
         const placeholderRejection = yield* materializeRemoteProfileSkills({
-          stateDir,
+          stateDir: path.join(stateDir, ".zxcz-remote", "proj-1"),
           driver: "antigravity",
           instanceId: "agy-default",
           projectId: "proj-1",
           profileId: "work",
-          shadowHomeDir: path.join(stateDir, ".zxcz-remote", "proj-1"),
           skills: [makeSkill()],
         }).pipe(Effect.result);
         expect(placeholderRejection._tag).toBe("Failure");
@@ -178,19 +165,17 @@ it.effect(
           expect(placeholderRejection.failure.reason).toBe("placeholder_forbidden");
         }
 
-        // 2. Rejects symlinked skills directory without following or deleting outside files.
-        const { shadowHomeDir, skillsDir } = resolveRemoteShadowSkillsPaths(path, {
-          stateDir,
-          driver: "codex",
-          instanceId: "codex-symlink",
-          projectId: "proj-1",
+        // 2. Rejects symlinked snapshots root without following or deleting outside files.
+        const symlinkStateDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "zxcz-symlink-root-",
         });
-        yield* fs.makeDirectory(shadowHomeDir, { recursive: true });
+        const profilesDir = path.join(symlinkStateDir, "profiles");
+        yield* fs.makeDirectory(profilesDir, { recursive: true });
         yield* fs.writeFileString(path.join(outsideDir, "keep.txt"), "do-not-touch");
-        yield* fs.symlink(outsideDir, skillsDir);
+        yield* fs.symlink(outsideDir, path.join(profilesDir, ROAMING_SKILL_SNAPSHOTS_DIR_NAME));
 
         const symlinkRejection = yield* materializeRemoteProfileSkills({
-          stateDir,
+          stateDir: symlinkStateDir,
           driver: "codex",
           instanceId: "codex-symlink",
           projectId: "proj-1",
@@ -221,67 +206,86 @@ it.effect(
           expect(hygieneRejection.failure.reason).toBe("hygiene_rejected");
         }
 
-        // 4. Rejects parent directory symlink escape on both materialize and clear without touching outside files.
-        const parentSymlinkStateDir = yield* fs.makeTempDirectoryScoped({
-          prefix: "zxcz-parent-symlink-",
+        // 4. Rejects symlinked snapshot directory target without mutating outside files.
+        const targetSymlinkStateDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "zxcz-target-symlink-",
         });
-        const outsideTarget = yield* fs.makeTempDirectoryScoped({
-          prefix: "zxcz-parent-outside-",
+        const sampleSkill = makeSkill({ slug: "skill-link", title: "Skill Link" });
+        const expectedFirst = yield* materializeRemoteProfileSkills({
+          stateDir,
+          profileId: "work",
+          skills: [sampleSkill],
         });
-        const outsideSkillsDir = path.join(outsideTarget, "skills");
-        yield* fs.makeDirectory(outsideSkillsDir, { recursive: true });
-        yield* fs.writeFileString(path.join(outsideSkillsDir, "victim.txt"), "keep-me");
-        const { shadowHomeDir: linkedShadowHome } = resolveRemoteShadowSkillsPaths(path, {
-          stateDir: parentSymlinkStateDir,
-          driver: "codex",
-          instanceId: "codex-parent-link",
-          projectId: "proj-2",
+        const expectedPaths = resolveImmutableSkillSnapshotPaths(path, {
+          stateDir: targetSymlinkStateDir,
+          profileId: "work",
+          digest: expectedFirst.digest,
         });
-        yield* fs.makeDirectory(path.dirname(linkedShadowHome), { recursive: true });
-        yield* fs.symlink(outsideTarget, linkedShadowHome);
+        yield* fs.makeDirectory(expectedPaths.snapshotsRoot, { recursive: true });
+        yield* fs.symlink(outsideDir, expectedPaths.snapshotDir);
 
-        const clearParentEscape = yield* clearRemoteProfileSkills({
-          stateDir: parentSymlinkStateDir,
-          driver: "codex",
-          instanceId: "codex-parent-link",
-          projectId: "proj-2",
+        const targetSymlinkRejection = yield* materializeRemoteProfileSkills({
+          stateDir: targetSymlinkStateDir,
+          profileId: "work",
+          skills: [sampleSkill],
         }).pipe(Effect.result);
-        expect(clearParentEscape._tag).toBe("Failure");
-        if (clearParentEscape._tag === "Failure") {
-          expect(clearParentEscape.failure.reason).toBe("symlink_escape");
+        expect(targetSymlinkRejection._tag).toBe("Failure");
+        if (targetSymlinkRejection._tag === "Failure") {
+          expect(targetSymlinkRejection.failure.reason).toBe("symlink_escape");
         }
-        expect(yield* fs.readFileString(path.join(outsideSkillsDir, "victim.txt"))).toBe("keep-me");
-
-        // 5. Concurrent materializations on the same shadow home serialize atomically and preserve integrity.
-        const concurrentStateDir = yield* fs.makeTempDirectoryScoped({
-          prefix: "zxcz-concurrent-skills-",
-        });
-        const [r1, r2] = yield* Effect.all(
-          [
-            materializeRemoteProfileSkills({
-              stateDir: concurrentStateDir,
-              driver: "codex",
-              instanceId: "codex-concurrent",
-              projectId: "proj-c",
-              profileId: "work",
-              skills: [makeSkill({ slug: "skill-a", title: "Skill A" })],
-            }),
-            materializeRemoteProfileSkills({
-              stateDir: concurrentStateDir,
-              driver: "codex",
-              instanceId: "codex-concurrent",
-              projectId: "proj-c",
-              profileId: "work",
-              skills: [makeSkill({ slug: "skill-a", title: "Skill A" })],
-            }),
-          ],
-          { concurrency: "unbounded" },
-        );
-        expect(r1.digest).toBe(r2.digest);
-        expect(yield* fs.exists(r1.skills[0]!.skillPath)).toBe(true);
+        expect(yield* fs.readFileString(path.join(outsideDir, "keep.txt"))).toBe("do-not-touch");
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it("sanitizeRemoteProfileConfig admits only verified Hub immutable snapshots with zero host MCP servers", () => {
+  const validSnapshotDir =
+    "/tmp/state/profiles/roaming-skill-snapshots/work-all-0123456789abcdef/skills";
+  expect(isImmutableRoamingSkillsSnapshotDir(validSnapshotDir)).toBe(true);
+  expect(
+    isImmutableRoamingSkillsSnapshotDir("/tmp/state/profiles/personal/roaming/skills-v2-12345678"),
+  ).toBe(false);
+
+  // Raw host-local profileConfig with host skillsDir or host MCP servers is rejected fail-closed.
+  expect(
+    sanitizeRemoteProfileConfig({
+      profile: "personal",
+      revision: 2,
+      personalInstructions: "Host instructions",
+      skillsDir: "/tmp/state/profiles/personal/roaming/skills-v2-12345678",
+      skills: [
+        {
+          slug: "host-skill",
+          title: "Host Skill",
+          description: "",
+          skillPath: "/tmp/state/profiles/personal/roaming/skills-v2-12345678/host-skill/SKILL.md",
+        },
+      ],
+      mcpServers: [{ slug: "linear", name: "Linear", url: "https://mcp.linear.app/mcp" }],
+    }),
+  ).toBeUndefined();
+
+  // Verified immutable Hub snapshot with empty mcpServers is admitted cleanly.
+  const admitted = sanitizeRemoteProfileConfig({
+    profile: "work",
+    revision: 3,
+    personalInstructions: "Work instructions",
+    skillsDir: validSnapshotDir,
+    skills: [
+      {
+        slug: "work-skill",
+        title: "Work Skill",
+        description: "Safe",
+        skillPath: `${validSnapshotDir}/work-skill/SKILL.md`,
+      },
+    ],
+    mcpServers: [],
+  });
+  expect(admitted).toBeDefined();
+  expect(admitted?.skillsDir).toBe(validSnapshotDir);
+  expect(admitted?.mcpServers).toEqual([]);
+  expect(admitted?.personalInstructions).toBe("Work instructions");
+});
 
 it("normalizes optional profileId and repositoryIdentity on RemoteBinding with legacy fallback", () => {
   const legacyRaw = {

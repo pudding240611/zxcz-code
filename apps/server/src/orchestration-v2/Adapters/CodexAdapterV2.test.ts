@@ -476,6 +476,43 @@ describe("CodexAdapterV2 runtime policy", () => {
           hasT3Mcp: true,
         });
         assert.equal(remoteTurn.additionalContext, undefined);
+
+        // Verified Hub immutable snapshot with empty mcpServers IS injected into remote Codex turns.
+        const verifiedRemoteSnapshotDir =
+          "/tmp/state/profiles/roaming-skill-snapshots/work-all-0123456789abcdef/skills";
+        const verifiedRemoteTurn = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-codex-profile-remote-verified",
+          codexInput: [{ type: "text", text: "hi", text_elements: [] }],
+          runtimePolicy: {
+            ...CODEX_TEST_RUNTIME_POLICY,
+            remoteWorkspace: true,
+            profileConfig: {
+              profile: "work",
+              revision: 5,
+              personalInstructions: "- Follow work checklist.",
+              skillsDir: verifiedRemoteSnapshotDir,
+              skills: [
+                {
+                  slug: "work-sec-review",
+                  title: "Work Security Review",
+                  description: "Verified Hub snapshot skill",
+                  skillPath: `${verifiedRemoteSnapshotDir}/work-sec-review/SKILL.md`,
+                },
+              ],
+              mcpServers: [],
+            },
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+          hasT3Mcp: true,
+        });
+        assert.include(
+          verifiedRemoteTurn.additionalContext?.personal_instructions?.value ?? "",
+          "Follow work checklist.",
+        );
+        assert.include(
+          verifiedRemoteTurn.additionalContext?.profile_skills?.value ?? "",
+          "work-sec-review",
+        );
       }),
   );
 

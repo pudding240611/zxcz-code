@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 computes deterministic skill bundle and shadow-home digests.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 computes deterministic content-addressed skill snapshot digests.
 import * as NodeCrypto from "node:crypto";
 import {
   EnvironmentProfileId,
@@ -20,11 +20,12 @@ import {
 } from "../environment/RoamingHygiene.ts";
 import { isRemotePlaceholderPath } from "./RemoteBinding.ts";
 
-const SAFE_PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 const WRITABLE_DIR_MODE = 0o700;
 const WRITABLE_FILE_MODE = 0o600;
 const READONLY_FILE_MODE = 0o400;
 const ROAMING_MANIFEST_FILENAME = ".roaming-manifest.json";
+export const ROAMING_SKILL_SNAPSHOTS_DIR_NAME = "roaming-skill-snapshots";
+const SNAPSHOT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}-(?:all|[0-9a-f]{12})-[0-9a-f]{16}$/u;
 
 const RoamingSkillsManifest = Schema.Struct({
   version: Schema.Literal(1),
@@ -107,46 +108,107 @@ export const computeSkillFilesDigest = (input: {
 const sha256Utf8 = (content: string): string =>
   NodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
 
-const shadowSkillsLocks = new Map<string, Semaphore.Semaphore>();
+const snapshotLocks = new Map<string, Semaphore.Semaphore>();
 
-const getShadowSkillsLock = (skillsDir: string): Semaphore.Semaphore => {
-  let lock = shadowSkillsLocks.get(skillsDir);
+const getSnapshotLock = (key: string): Semaphore.Semaphore => {
+  let lock = snapshotLocks.get(key);
   if (lock === undefined) {
     lock = Semaphore.makeUnsafe(1);
-    shadowSkillsLocks.set(skillsDir, lock);
+    snapshotLocks.set(key, lock);
   }
   return lock;
 };
 
-/** Resolves the Hub-side isolated shadow home and skills directory for a remote workspace driver. */
-export const resolveRemoteShadowSkillsPaths = (
+/**
+ * Resolves the content-addressed immutable snapshot paths under Hub `stateDir`:
+ * `<stateDir>/profiles/roaming-skill-snapshots/<profileId>-<repoKey>-<digest16>/skills`.
+ */
+export const resolveImmutableSkillSnapshotPaths = (
   path: Path.Path,
   input: {
     readonly stateDir: string;
-    readonly driver: RemoteProfileSkillDriver;
-    readonly instanceId: string;
-    readonly projectId: string;
-    readonly shadowHomeDir?: string | undefined;
+    readonly profileId: EnvironmentProfileId;
+    readonly repositoryIdentity?: string | undefined;
+    readonly digest: string;
   },
 ): {
-  readonly shadowHomeDir: string;
+  readonly snapshotsRoot: string;
+  readonly snapshotKey: string;
+  readonly snapshotDir: string;
   readonly skillsDir: string;
   readonly rootGuardDir: string;
 } => {
-  const hash = NodeCrypto.createHash("sha256").update(input.instanceId).digest("hex").slice(0, 16);
-  const safeProject = SAFE_PROJECT_ID.test(input.projectId) ? input.projectId : "default";
-  const driverFolder = input.driver === "claudeAgent" ? "claude" : input.driver;
-  const shadowHomeDir =
-    input.shadowHomeDir !== undefined
-      ? path.resolve(input.shadowHomeDir)
-      : path.resolve(input.stateDir, "remote-homes", driverFolder, hash, safeProject);
-  const skillsDir =
-    input.driver === "antigravity"
-      ? path.join(shadowHomeDir, "config", "skills")
-      : path.join(shadowHomeDir, "skills");
-  const rootGuardDir =
-    input.shadowHomeDir !== undefined ? shadowHomeDir : path.resolve(input.stateDir);
-  return { shadowHomeDir, skillsDir, rootGuardDir };
+  const normalizedRepo = normalizeRepositoryIdentity(input.repositoryIdentity);
+  const repoKey = normalizedRepo === undefined ? "all" : sha256Utf8(normalizedRepo).slice(0, 12);
+  const snapshotKey = `${input.profileId}-${repoKey}-${input.digest.slice(0, 16)}`;
+  const rootGuardDir = path.resolve(input.stateDir);
+  const snapshotsRoot = path.join(rootGuardDir, "profiles", ROAMING_SKILL_SNAPSHOTS_DIR_NAME);
+  const snapshotDir = path.join(snapshotsRoot, snapshotKey);
+  const skillsDir = path.join(snapshotDir, "skills");
+  return { snapshotsRoot, snapshotKey, snapshotDir, skillsDir, rootGuardDir };
+};
+
+/**
+ * Returns true when `dir` points to a content-addressed Hub immutable skill snapshot directory
+ * (`.../profiles/roaming-skill-snapshots/<profile>-<repoKey>-<digest16>/skills`).
+ */
+export const isImmutableRoamingSkillsSnapshotDir = (dir: string | undefined): dir is string => {
+  if (typeof dir !== "string" || !dir.startsWith("/") || dir.includes("\0") || dir.includes("\\")) {
+    return false;
+  }
+  if (isRemotePlaceholderPath(dir)) return false;
+  const segments = dir.split("/").filter(Boolean);
+  if (segments.length < 4) return false;
+  if (segments.some((segment) => segment === "." || segment === "..")) return false;
+  const skillsLeaf = segments.at(-1);
+  const snapshotKey = segments.at(-2);
+  const snapshotsDir = segments.at(-3);
+  const profilesDir = segments.at(-4);
+  return (
+    skillsLeaf === "skills" &&
+    snapshotKey !== undefined &&
+    SNAPSHOT_KEY_PATTERN.test(snapshotKey) &&
+    snapshotsDir === ROAMING_SKILL_SNAPSHOTS_DIR_NAME &&
+    profilesDir === "profiles"
+  );
+};
+
+/**
+ * Validates that a `ProviderAdapterV2ProfileConfig` is safe to inject into an A+ remote workspace
+ * provider session: host-local MCP servers must be stripped (`mcpServers.length === 0`) and any
+ * referenced skills must live strictly inside a Hub-side immutable skill snapshot directory.
+ */
+export const sanitizeRemoteProfileConfig = (
+  profileConfig: ProviderAdapterV2ProfileConfig | undefined,
+): ProviderAdapterV2ProfileConfig | undefined => {
+  if (profileConfig === undefined) return undefined;
+  // Fail-closed: raw local profile projections carrying host MCP servers are never admitted remotely.
+  if (profileConfig.mcpServers.length > 0) return undefined;
+
+  const hasValidSkillsDir = isImmutableRoamingSkillsSnapshotDir(profileConfig.skillsDir);
+  const safeSkills = hasValidSkillsDir
+    ? profileConfig.skills.filter(
+        (skill) =>
+          !isRemotePlaceholderPath(skill.skillPath) &&
+          !skill.skillPath.includes("..") &&
+          !skill.skillPath.includes("\0") &&
+          !skill.skillPath.includes("\\") &&
+          skill.skillPath.startsWith(`${profileConfig.skillsDir}/`) &&
+          skill.skillPath.endsWith("/SKILL.md"),
+      )
+    : [];
+  const personalInstructions = profileConfig.personalInstructions?.trim();
+  const hasInstructions = personalInstructions !== undefined && personalInstructions.length > 0;
+  if (!hasInstructions && safeSkills.length === 0) return undefined;
+
+  return {
+    profile: profileConfig.profile,
+    revision: profileConfig.revision,
+    ...(hasInstructions ? { personalInstructions: profileConfig.personalInstructions } : {}),
+    ...(hasValidSkillsDir && safeSkills.length > 0 ? { skillsDir: profileConfig.skillsDir } : {}),
+    skills: safeSkills,
+    mcpServers: [],
+  };
 };
 
 const isNotFoundError = (cause: unknown): boolean =>
@@ -158,10 +220,6 @@ const isNotFoundError = (cause: unknown): boolean =>
   typeof (cause as { readonly reason?: { readonly _tag?: unknown } }).reason === "object" &&
   (cause as { readonly reason?: { readonly _tag?: unknown } }).reason?._tag === "NotFound";
 
-/**
- * Safely clears every entry inside `targetDir` without ever following a symbolic link.
- * Restores owner write permissions on existing read-only directories/files before removal.
- */
 const clearDirectoryWithoutFollowingSymlinks = Effect.fn(
   "RemoteProfileSkills.clearDirectoryWithoutFollowingSymlinks",
 )(function* (
@@ -200,16 +258,7 @@ const clearDirectoryWithoutFollowingSymlinks = Effect.fn(
       detail: "Remote shadow skills path is not a directory.",
     });
   }
-  yield* fs.chmod(targetDir, WRITABLE_DIR_MODE).pipe(
-    Effect.mapError(
-      (cause) =>
-        new RemoteProfileSkillsError({
-          reason: "io_error",
-          detail: "Could not unlock remote shadow skills directory for cleanup.",
-          cause,
-        }),
-    ),
-  );
+  yield* fs.chmod(targetDir, WRITABLE_DIR_MODE).pipe(Effect.ignore);
   const entries = yield* fs.readDirectory(targetDir).pipe(
     Effect.mapError(
       (cause) =>
@@ -235,43 +284,16 @@ const clearDirectoryWithoutFollowingSymlinks = Effect.fn(
     );
     if (childStat === undefined) continue;
     if (childStat.type === "SymbolicLink") {
-      yield* fs.remove(childPath, { force: true }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new RemoteProfileSkillsError({
-              reason: "io_error",
-              detail: "Could not remove unexpected symbolic link in remote shadow skills.",
-              cause,
-            }),
-        ),
-      );
+      yield* fs.remove(childPath, { force: true }).pipe(Effect.ignore);
       continue;
     }
     if (childStat.type === "Directory") {
       yield* clearDirectoryWithoutFollowingSymlinks(childPath, depth + 1);
-      yield* fs.remove(childPath, { recursive: true, force: true }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new RemoteProfileSkillsError({
-              reason: "io_error",
-              detail: "Could not remove stale remote shadow skill directory.",
-              cause,
-            }),
-        ),
-      );
+      yield* fs.remove(childPath, { recursive: true, force: true }).pipe(Effect.ignore);
       continue;
     }
     yield* fs.chmod(childPath, WRITABLE_FILE_MODE).pipe(Effect.ignore);
-    yield* fs.remove(childPath, { force: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new RemoteProfileSkillsError({
-            reason: "io_error",
-            detail: "Could not remove stale remote shadow skill file.",
-            cause,
-          }),
-      ),
-    );
+    yield* fs.remove(childPath, { force: true }).pipe(Effect.ignore);
   }
 });
 
@@ -329,16 +351,43 @@ const ensureSafeDirectoryChain = Effect.fn("RemoteProfileSkills.ensureSafeDirect
         }
         continue;
       }
-      yield* fs.makeDirectory(current, { mode: WRITABLE_DIR_MODE }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new RemoteProfileSkillsError({
-              reason: "io_error",
-              detail: "Could not create Hub remote shadow home directory.",
-              cause,
-            }),
-        ),
-      );
+      const mkdirResult = yield* fs
+        .makeDirectory(current, { mode: WRITABLE_DIR_MODE })
+        .pipe(Effect.result);
+      if (mkdirResult._tag === "Failure") {
+        const isAlreadyExists =
+          mkdirResult.failure._tag === "PlatformError" &&
+          mkdirResult.failure.reason._tag === "AlreadyExists";
+        if (!isAlreadyExists) {
+          return yield* new RemoteProfileSkillsError({
+            reason: "io_error",
+            detail: "Could not create Hub remote shadow home directory.",
+            cause: mkdirResult.failure,
+          });
+        }
+        const racedStat = yield* fs.lstat(current).pipe(
+          Effect.mapError(
+            (cause) =>
+              new RemoteProfileSkillsError({
+                reason: "io_error",
+                detail: "Could not re-inspect Hub remote shadow path segment.",
+                cause,
+              }),
+          ),
+        );
+        if (racedStat.type === "SymbolicLink") {
+          return yield* new RemoteProfileSkillsError({
+            reason: "symlink_escape",
+            detail: "Refusing to traverse symbolic link in Hub remote shadow home.",
+          });
+        }
+        if (racedStat.type !== "Directory") {
+          return yield* new RemoteProfileSkillsError({
+            reason: "io_error",
+            detail: "Expected directory in Hub remote shadow home path.",
+          });
+        }
+      }
     }
     const verified = yield* verifyNoSymlinkEscape(rootDir, targetDir).pipe(
       Effect.mapError(
@@ -391,13 +440,11 @@ const writeReadOnlyFileAtomically = Effect.fn("RemoteProfileSkills.writeReadOnly
 
 export interface MaterializeRemoteProfileSkillsInput {
   readonly stateDir: string;
-  readonly driver: RemoteProfileSkillDriver;
-  readonly instanceId: string;
-  readonly projectId: string;
+  readonly driver?: RemoteProfileSkillDriver | undefined;
+  readonly instanceId?: string | undefined;
+  readonly projectId?: string | undefined;
   readonly profileId: EnvironmentProfileId;
   readonly repositoryIdentity?: string | undefined;
-  /** Optional explicit Hub shadow home override (e.g. agy `cleanGeminiHome`). */
-  readonly shadowHomeDir?: string | undefined;
   readonly skills: ReadonlyArray<RoamingSkill>;
 }
 
@@ -412,7 +459,7 @@ export interface MaterializedRemoteProfileSkill {
 export interface MaterializedRemoteProfileSkills {
   readonly profileId: EnvironmentProfileId;
   readonly repositoryIdentity: string | undefined;
-  readonly shadowHomeDir: string;
+  readonly snapshotDir: string;
   readonly skillsDir: string;
   readonly digest: string;
   readonly fileDigests: Readonly<Record<string, string>>;
@@ -422,8 +469,9 @@ export interface MaterializedRemoteProfileSkills {
 
 /**
  * Verifies approved profile skills via offline `RoamingHygiene`, computes a deterministic SHA-256
- * bundle digest, clears stale copies, and materializes read-only skill files exclusively into the
- * Hub-side Shadow Home (never into `.zxcz-remote` placeholders or remote runners).
+ * bundle digest, and publishes an immutable content-addressed read-only snapshot under Hub
+ * `stateDir/profiles/roaming-skill-snapshots/<profile>-<repoKey>-<digest16>/skills`.
+ * Concurrent sessions with different profiles or revisions never overwrite each other's files.
  */
 export const materializeRemoteProfileSkills = Effect.fn(
   "RemoteProfileSkills.materializeRemoteProfileSkills",
@@ -436,13 +484,8 @@ export const materializeRemoteProfileSkills = Effect.fn(
 > {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const { shadowHomeDir, skillsDir, rootGuardDir } = resolveRemoteShadowSkillsPaths(path, input);
 
-  if (
-    isRemotePlaceholderPath(shadowHomeDir) ||
-    isRemotePlaceholderPath(skillsDir) ||
-    isRemotePlaceholderPath(input.stateDir)
-  ) {
+  if (isRemotePlaceholderPath(input.stateDir)) {
     return yield* new RemoteProfileSkillsError({
       reason: "placeholder_forbidden",
       detail: "Remote profile skills must never be materialized inside a .zxcz-remote placeholder.",
@@ -510,45 +553,55 @@ export const materializeRemoteProfileSkills = Effect.fn(
     renderedEntries.map((entry) => [entry.relativePath, entry.sha256]),
   );
 
-  const lock = getShadowSkillsLock(skillsDir);
+  const { snapshotsRoot, snapshotDir, skillsDir, rootGuardDir } =
+    resolveImmutableSkillSnapshotPaths(path, {
+      stateDir: input.stateDir,
+      profileId: input.profileId,
+      repositoryIdentity: normalizedRepo,
+      digest,
+    });
+
+  if (isRemotePlaceholderPath(snapshotDir) || isRemotePlaceholderPath(skillsDir)) {
+    return yield* new RemoteProfileSkillsError({
+      reason: "placeholder_forbidden",
+      detail: "Remote profile skills must never be materialized inside a .zxcz-remote placeholder.",
+    });
+  }
+
+  const verifyPublishedSnapshot = Effect.gen(function* () {
+    const verifiedDir = yield* verifyNoSymlinkEscape(rootGuardDir, skillsDir).pipe(Effect.option);
+    if (verifiedDir._tag === "None" || isRemotePlaceholderPath(verifiedDir.value)) {
+      return false;
+    }
+    const rawManifest = yield* fs
+      .readFileString(path.join(skillsDir, ROAMING_MANIFEST_FILENAME))
+      .pipe(Effect.option);
+    if (rawManifest._tag === "None") return false;
+    const parsed = decodeManifestJson(rawManifest.value);
+    if (parsed._tag === "None" || parsed.value.digest !== digest) return false;
+    for (const entry of renderedEntries) {
+      const skillPath = path.join(skillsDir, entry.skill.slug, "SKILL.md");
+      const verifiedSkill = yield* verifyNoSymlinkEscape(skillsDir, skillPath).pipe(Effect.option);
+      if (verifiedSkill._tag === "None") return false;
+      const diskContent = yield* fs.readFileString(skillPath).pipe(Effect.option);
+      if (diskContent._tag === "None" || sha256Utf8(diskContent.value) !== entry.sha256) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const lock = getSnapshotLock(snapshotDir);
   return yield* lock.withPermits(1)(
     Effect.gen(function* () {
-      const shadowParent = path.dirname(skillsDir);
-      yield* ensureSafeDirectoryChain(rootGuardDir, shadowParent);
+      yield* ensureSafeDirectoryChain(rootGuardDir, snapshotsRoot);
 
-      // Fast-path: if the existing skillsDir already holds this exact verified digest on disk,
-      // avoid churning files that a concurrent session may be reading.
-      const existingManifestPath = path.join(skillsDir, ROAMING_MANIFEST_FILENAME);
-      const existingMatches = yield* Effect.gen(function* () {
-        const verifiedExisting = yield* verifyNoSymlinkEscape(rootGuardDir, skillsDir).pipe(
-          Effect.option,
-        );
-        if (verifiedExisting._tag === "None" || isRemotePlaceholderPath(verifiedExisting.value)) {
-          return false;
-        }
-        const rawManifest = yield* fs.readFileString(existingManifestPath).pipe(Effect.option);
-        if (rawManifest._tag === "None") return false;
-        const parsed = decodeManifestJson(rawManifest.value);
-        if (parsed._tag === "None" || parsed.value.digest !== digest) return false;
-        for (const entry of renderedEntries) {
-          const existingSkillPath = path.join(skillsDir, entry.skill.slug, "SKILL.md");
-          const verifiedSkill = yield* verifyNoSymlinkEscape(skillsDir, existingSkillPath).pipe(
-            Effect.option,
-          );
-          if (verifiedSkill._tag === "None") return false;
-          const diskContent = yield* fs.readFileString(existingSkillPath).pipe(Effect.option);
-          if (diskContent._tag === "None" || sha256Utf8(diskContent.value) !== entry.sha256) {
-            return false;
-          }
-        }
-        return true;
-      });
-
-      if (existingMatches) {
+      // Fast-path: immutable snapshot already published and verified on disk.
+      if (yield* verifyPublishedSnapshot) {
         return {
           profileId: input.profileId,
           repositoryIdentity: normalizedRepo,
-          shadowHomeDir,
+          snapshotDir,
           skillsDir,
           digest,
           fileDigests,
@@ -563,15 +616,53 @@ export const materializeRemoteProfileSkills = Effect.fn(
         };
       }
 
-      // Stage the full snapshot into a sibling directory, verify SHA-256 digests, and atomically
-      // swap it into `skillsDir` so concurrent readers never observe half-written skill trees.
+      // Check that the target snapshotDir itself is not a planted symlink before publishing.
+      const existingStat = yield* fs.lstat(snapshotDir).pipe(
+        Effect.catchIf(isNotFoundError, () => Effect.undefined),
+        Effect.mapError(
+          (cause) =>
+            new RemoteProfileSkillsError({
+              reason: "io_error",
+              detail: "Could not inspect immutable skill snapshot directory.",
+              cause,
+            }),
+        ),
+      );
+      if (existingStat !== undefined) {
+        if (existingStat.type === "SymbolicLink") {
+          return yield* new RemoteProfileSkillsError({
+            reason: "symlink_escape",
+            detail: "Refusing to publish through a symbolic link at immutable skill snapshot path.",
+          });
+        }
+        // A corrupt/incomplete prior snapshot at the same content address is moved aside safely.
+        const corruptDir = path.join(
+          snapshotsRoot,
+          `.corrupt-${NodeCrypto.randomBytes(6).toString("hex")}`,
+        );
+        yield* fs.rename(snapshotDir, corruptDir).pipe(
+          Effect.mapError(
+            (cause) =>
+              new RemoteProfileSkillsError({
+                reason: "io_error",
+                detail: "Could not quarantine corrupt skill snapshot directory.",
+                cause,
+              }),
+          ),
+        );
+        yield* clearDirectoryWithoutFollowingSymlinks(corruptDir).pipe(
+          Effect.andThen(fs.remove(corruptDir, { recursive: true, force: true })),
+          Effect.ignore,
+        );
+      }
+
       const nonce = NodeCrypto.randomBytes(6).toString("hex");
-      const stagingDir = path.join(shadowParent, `.skills-stage-${nonce}`);
-      const backupDir = path.join(shadowParent, `.skills-old-${nonce}`);
-      let swapped = false;
+      const stageSnapshotDir = path.join(snapshotsRoot, `.stage-${nonce}`);
+      const stageSkillsDir = path.join(stageSnapshotDir, "skills");
+      let published = false;
 
       yield* Effect.gen(function* () {
-        yield* verifyNoSymlinkEscape(rootGuardDir, stagingDir).pipe(
+        yield* verifyNoSymlinkEscape(rootGuardDir, stageSnapshotDir).pipe(
           Effect.mapError(
             (cause) =>
               new RemoteProfileSkillsError({
@@ -581,31 +672,31 @@ export const materializeRemoteProfileSkills = Effect.fn(
               }),
           ),
         );
-        yield* fs.makeDirectory(stagingDir, { mode: WRITABLE_DIR_MODE }).pipe(
+        yield* fs.makeDirectory(stageSkillsDir, { recursive: true, mode: WRITABLE_DIR_MODE }).pipe(
           Effect.mapError(
             (cause) =>
               new RemoteProfileSkillsError({
                 reason: "io_error",
-                detail: "Could not create remote shadow skills staging directory.",
+                detail: "Could not create immutable skill snapshot staging directory.",
                 cause,
               }),
           ),
         );
 
         for (const entry of renderedEntries) {
-          const skillDir = path.join(stagingDir, entry.skill.slug);
+          const skillDir = path.join(stageSkillsDir, entry.skill.slug);
           const skillPath = path.join(skillDir, "SKILL.md");
           yield* fs.makeDirectory(skillDir, { mode: WRITABLE_DIR_MODE }).pipe(
             Effect.mapError(
               (cause) =>
                 new RemoteProfileSkillsError({
                   reason: "io_error",
-                  detail: `Could not create remote shadow directory for skill '${entry.skill.slug}'.`,
+                  detail: `Could not create staged directory for skill '${entry.skill.slug}'.`,
                   cause,
                 }),
             ),
           );
-          yield* verifyNoSymlinkEscape(stagingDir, skillPath).pipe(
+          yield* verifyNoSymlinkEscape(stageSkillsDir, skillPath).pipe(
             Effect.mapError(
               (cause) =>
                 new RemoteProfileSkillsError({
@@ -621,7 +712,7 @@ export const materializeRemoteProfileSkills = Effect.fn(
               (cause) =>
                 new RemoteProfileSkillsError({
                   reason: "io_error",
-                  detail: `Could not verify materialized skill '${entry.skill.slug}'.`,
+                  detail: `Could not verify staged skill '${entry.skill.slug}'.`,
                   cause,
                 }),
             ),
@@ -645,80 +736,36 @@ export const materializeRemoteProfileSkills = Effect.fn(
             (cause) =>
               new RemoteProfileSkillsError({
                 reason: "io_error",
-                detail: "Could not encode remote shadow skills manifest.",
+                detail: "Could not encode immutable skill snapshot manifest.",
                 cause,
               }),
           ),
         );
         yield* writeReadOnlyFileAtomically(
-          stagingDir,
-          path.join(stagingDir, ROAMING_MANIFEST_FILENAME),
+          stageSkillsDir,
+          path.join(stageSkillsDir, ROAMING_MANIFEST_FILENAME),
           `${encodedManifest}\n`,
         );
 
-        // Verify target skillsDir is not a symlink before swapping.
-        const targetStat = yield* fs.lstat(skillsDir).pipe(
-          Effect.catchIf(isNotFoundError, () => Effect.undefined),
-          Effect.mapError(
-            (cause) =>
-              new RemoteProfileSkillsError({
-                reason: "io_error",
-                detail: "Could not inspect remote shadow skills directory before swap.",
-                cause,
-              }),
-          ),
-        );
-        if (targetStat !== undefined) {
-          if (targetStat.type === "SymbolicLink") {
-            return yield* new RemoteProfileSkillsError({
-              reason: "symlink_escape",
-              detail: "Refusing to replace a symbolic link at remote shadow skills path.",
-            });
-          }
-          if (targetStat.type !== "Directory") {
-            return yield* new RemoteProfileSkillsError({
-              reason: "io_error",
-              detail: "Remote shadow skills path is not a directory.",
-            });
-          }
-          yield* fs.rename(skillsDir, backupDir).pipe(
-            Effect.mapError(
-              (cause) =>
-                new RemoteProfileSkillsError({
-                  reason: "io_error",
-                  detail: "Could not rotate previous remote shadow skills snapshot.",
-                  cause,
-                }),
-            ),
-          );
-        }
-
-        yield* fs.rename(stagingDir, skillsDir).pipe(
-          Effect.tapError(() =>
-            targetStat !== undefined
-              ? fs.rename(backupDir, skillsDir).pipe(Effect.ignore)
-              : Effect.void,
-          ),
-          Effect.mapError(
-            (cause) =>
-              new RemoteProfileSkillsError({
-                reason: "io_error",
-                detail: "Could not publish staged remote shadow skills snapshot.",
-                cause,
-              }),
-          ),
-        );
-        swapped = true;
-        if (targetStat !== undefined) {
-          yield* clearDirectoryWithoutFollowingSymlinks(backupDir).pipe(Effect.ignore);
-          yield* fs.remove(backupDir, { recursive: true, force: true }).pipe(Effect.ignore);
+        const renameResult = yield* fs.rename(stageSnapshotDir, snapshotDir).pipe(Effect.result);
+        if (renameResult._tag === "Success") {
+          published = true;
+        } else if (yield* verifyPublishedSnapshot) {
+          // Another process published the identical content-addressed snapshot concurrently.
+          published = false;
+        } else {
+          return yield* new RemoteProfileSkillsError({
+            reason: "io_error",
+            detail: "Could not publish immutable skill snapshot directory.",
+            cause: renameResult.failure,
+          });
         }
       }).pipe(
         Effect.onExit(() =>
-          swapped
+          published
             ? Effect.void
-            : clearDirectoryWithoutFollowingSymlinks(stagingDir).pipe(
-                Effect.andThen(fs.remove(stagingDir, { recursive: true, force: true })),
+            : clearDirectoryWithoutFollowingSymlinks(stageSnapshotDir).pipe(
+                Effect.andThen(fs.remove(stageSnapshotDir, { recursive: true, force: true })),
                 Effect.ignore,
               ),
         ),
@@ -727,7 +774,7 @@ export const materializeRemoteProfileSkills = Effect.fn(
       return {
         profileId: input.profileId,
         repositoryIdentity: normalizedRepo,
-        shadowHomeDir,
+        snapshotDir,
         skillsDir,
         digest,
         fileDigests,
@@ -744,82 +791,20 @@ export const materializeRemoteProfileSkills = Effect.fn(
   );
 });
 
-/** Clears any stale Hub-side shadow skills directory if it already exists, defending against symlinks. */
-export const clearRemoteProfileSkills = Effect.fn("RemoteProfileSkills.clearRemoteProfileSkills")(
-  function* (input: {
-    readonly stateDir: string;
-    readonly driver: RemoteProfileSkillDriver;
-    readonly instanceId: string;
-    readonly projectId: string;
-    readonly shadowHomeDir?: string | undefined;
-  }): Effect.fn.Return<void, RemoteProfileSkillsError, FileSystem.FileSystem | Path.Path> {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { shadowHomeDir, skillsDir, rootGuardDir } = resolveRemoteShadowSkillsPaths(path, input);
-    if (
-      isRemotePlaceholderPath(shadowHomeDir) ||
-      isRemotePlaceholderPath(skillsDir) ||
-      isRemotePlaceholderPath(input.stateDir)
-    ) {
-      return yield* new RemoteProfileSkillsError({
-        reason: "placeholder_forbidden",
-        detail: "Refusing to modify a .zxcz-remote placeholder path.",
-      });
-    }
-    const rootExists = yield* fs.exists(rootGuardDir).pipe(Effect.orElseSucceed(() => false));
-    if (!rootExists) return;
-    const lock = getShadowSkillsLock(skillsDir);
-    yield* lock.withPermits(1)(
-      Effect.gen(function* () {
-        // Validate the entire parent chain from rootGuardDir BEFORE inspecting or touching skillsDir.
-        const verifiedPath = yield* verifyNoSymlinkEscape(rootGuardDir, skillsDir).pipe(
-          Effect.mapError(
-            (cause) =>
-              new RemoteProfileSkillsError({
-                reason: "symlink_escape",
-                detail: cause.message,
-                cause,
-              }),
-          ),
-        );
-        if (isRemotePlaceholderPath(verifiedPath)) {
-          return yield* new RemoteProfileSkillsError({
-            reason: "placeholder_forbidden",
-            detail: "Remote shadow skills directory resolved inside a .zxcz-remote placeholder.",
-          });
-        }
-        const stat = yield* fs.lstat(skillsDir).pipe(
-          Effect.catchIf(isNotFoundError, () => Effect.undefined),
-          Effect.mapError(
-            (cause) =>
-              new RemoteProfileSkillsError({
-                reason: "io_error",
-                detail: "Could not inspect remote shadow skills directory.",
-                cause,
-              }),
-          ),
-        );
-        if (stat === undefined) return;
-        yield* clearDirectoryWithoutFollowingSymlinks(skillsDir);
-      }),
-    );
-  },
-);
-
 /**
  * Materializes skills referenced by an already-projected `ProviderAdapterV2ProfileConfig` into
- * the Hub-side Shadow Home, re-verifying source symlink containment and offline hygiene.
+ * a content-addressed immutable read-only Hub snapshot, re-verifying source symlink containment
+ * and offline hygiene.
  */
 export const materializeProjectedProfileSkills = Effect.fn(
   "RemoteProfileSkills.materializeProjectedProfileSkills",
 )(function* (input: {
   readonly stateDir: string;
-  readonly driver: RemoteProfileSkillDriver;
-  readonly instanceId: string;
-  readonly projectId: string;
+  readonly driver?: RemoteProfileSkillDriver | undefined;
+  readonly instanceId?: string | undefined;
+  readonly projectId?: string | undefined;
   readonly profileId: EnvironmentProfileId;
   readonly repositoryIdentity?: string | undefined;
-  readonly shadowHomeDir?: string | undefined;
   readonly profileConfig: ProviderAdapterV2ProfileConfig;
 }): Effect.fn.Return<
   MaterializedRemoteProfileSkills,
@@ -867,7 +852,6 @@ export const materializeProjectedProfileSkills = Effect.fn(
     projectId: input.projectId,
     profileId: input.profileId,
     repositoryIdentity: input.repositoryIdentity,
-    shadowHomeDir: input.shadowHomeDir,
     skills: loadedSkills,
   });
 });

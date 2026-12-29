@@ -248,7 +248,15 @@ import {
   remoteProjectIdFromPlaceholder,
   sanitizeRemoteProcessEnv,
 } from "../../workspace/RemoteProcessSandbox.ts";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  isImmutableRoamingSkillsSnapshotDir,
+  sanitizeRemoteProfileConfig,
+} from "../../workspace/RemoteProfileSkills.ts";
+import {
+  buildPersonalInstructionsBlock,
+  buildProfileSkillsBlock,
+  buildRuntimeInstructions,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -2013,6 +2021,10 @@ export const layerQueryRunner: Layer.Layer<
       const remoteConfigDir = environment.CLAUDE_CONFIG_DIR?.trim();
       const remoteWritablePaths =
         remoteConfigDir !== undefined && remoteConfigDir.length > 0 ? [remoteConfigDir] : [];
+      const remoteReadOnlyPaths =
+        input.remoteWorkspace === true
+          ? (queryOptions.additionalDirectories ?? []).filter(isImmutableRoamingSkillsSnapshotDir)
+          : [];
       const sandboxed =
         input.remoteWorkspace === true && canWrapExecutable
           ? yield* prepareRemoteSandboxCommand({
@@ -2020,6 +2032,7 @@ export const layerQueryRunner: Layer.Layer<
               args: [],
               cwd: queryOptions.cwd,
               env: queryOptions.env,
+              ...(remoteReadOnlyPaths.length > 0 ? { readOnlyPaths: remoteReadOnlyPaths } : {}),
               writablePaths: remoteWritablePaths,
               stateDir: input.stateDir,
             }).pipe(Effect.mapError((cause) => queryRunnerError(cause, "open")))
@@ -2122,6 +2135,7 @@ export const layerQueryRunner: Layer.Layer<
               args: spawnOptions.args,
               cwd: spawnOptions.cwd,
               env: spawnOptions.env,
+              ...(remoteReadOnlyPaths.length > 0 ? { readOnlyPaths: remoteReadOnlyPaths } : {}),
               writablePaths: remoteWritablePaths,
               stateDir: input.stateDir,
             }),
@@ -3083,12 +3097,9 @@ export function makeClaudeQueryOptions(input: {
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
-    systemPrompt: remoteWorkspace
-      ? {
-          type: "preset" as const,
-          preset: "claude_code" as const,
-        }
-      : {
+    systemPrompt: (() => {
+      if (!remoteWorkspace) {
+        return {
           type: "preset" as const,
           preset: "claude_code" as const,
           append: [
@@ -3111,7 +3122,21 @@ export function makeClaudeQueryOptions(input: {
                   (deviceInstructions ? `\n${deviceToolInstructions}\n` : "")),
             ...launchAppendSystemPrompt,
           ].join("\n\n"),
-        },
+        };
+      }
+      const remoteProfile = sanitizeRemoteProfileConfig(input.profileConfig);
+      const remoteProfileAppend = [
+        buildPersonalInstructionsBlock(remoteProfile),
+        buildProfileSkillsBlock(remoteProfile),
+      ]
+        .filter((block) => block.length > 0)
+        .join("\n\n");
+      return {
+        type: "preset" as const,
+        preset: "claude_code" as const,
+        ...(remoteProfileAppend.length > 0 ? { append: remoteProfileAppend } : {}),
+      };
+    })(),
     ...(deviceInstructions || input.onStop !== undefined
       ? {
           hooks: {
@@ -3131,10 +3156,14 @@ export function makeClaudeQueryOptions(input: {
       : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
+  const remoteProfile = remoteWorkspace
+    ? sanitizeRemoteProfileConfig(input.profileConfig)
+    : undefined;
   const additionalDirectories = remoteWorkspace
-    ? input.cwd === null
-      ? []
-      : [input.cwd]
+    ? [
+        ...(input.cwd === null ? [] : [input.cwd]),
+        ...(remoteProfile?.skillsDir === undefined ? [] : [remoteProfile.skillsDir]),
+      ]
     : [
         ...(input.cwd === null ? [] : [input.cwd]),
         ...(input.workspace?.extraRoots ?? []),
@@ -4639,7 +4668,8 @@ export function claudeEffectiveQueryPolicyKey(
     workspace,
     workspaceInstructions,
     resourceBudget,
-    profileConfig: remoteWorkspace === true ? undefined : profileConfig,
+    profileConfig:
+      remoteWorkspace === true ? sanitizeRemoteProfileConfig(profileConfig) : profileConfig,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -15353,6 +15383,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             mcpSession === undefined || mcpOverrides.mcpServers === undefined
               ? undefined
               : Object.keys(mcpOverrides.mcpServers)[0];
+          const remoteProfileConfig = remoteWorkspace
+            ? sanitizeRemoteProfileConfig(turnInput.runtimePolicy.profileConfig)
+            : undefined;
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             mcpOverrides,
@@ -15360,7 +15393,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             remoteWorkspace ? undefined : turnInput.runtimePolicy.workspaceInstructions,
             remoteWorkspace ? undefined : turnInput.runtimePolicy.resourceBudget,
             remoteWorkspace,
-            remoteWorkspace ? undefined : turnInput.runtimePolicy.profileConfig,
+            remoteWorkspace ? remoteProfileConfig : turnInput.runtimePolicy.profileConfig,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -15575,6 +15608,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             remoteClaudeHome === undefined
               ? adapterOptions.environment
               : { ...adapterOptions.environment, CLAUDE_CONFIG_DIR: remoteClaudeHome };
+          const effectiveProfileConfig = remoteWorkspace
+            ? remoteProfileConfig
+            : turnInput.runtimePolicy.profileConfig;
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15591,9 +15627,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(turnInput.runtimePolicy.workspaceInstructions === undefined
               ? {}
               : { workspaceInstructions: turnInput.runtimePolicy.workspaceInstructions }),
-            ...(remoteWorkspace || turnInput.runtimePolicy.profileConfig === undefined
+            ...(effectiveProfileConfig === undefined
               ? {}
-              : { profileConfig: turnInput.runtimePolicy.profileConfig }),
+              : { profileConfig: effectiveProfileConfig }),
             attachmentsDir,
             settings: adapterOptions.settings,
             // Delegated threads have no one typing, so they never ask for suggestions.

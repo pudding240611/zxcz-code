@@ -104,7 +104,10 @@ export const layer = Layer.effect(
           ? `${ruleSummary} (${normalizedCheck.slice(0, Math.max(1, 120 - ruleSummary.length - 3))})`
           : ruleSummary;
         const evidenceRef = `workflow-run/${encodeURIComponent(owner.runId)}`;
-        const profile = yield* memory.currentProfile;
+        const profile = yield* Object.hasOwn(memory, "resolveProfile") &&
+        memory.resolveProfile !== undefined
+          ? memory.resolveProfile({ projectId })
+          : memory.currentProfile;
         const [existing] = yield* sql<{
           classKey: string;
           profile: EnvironmentProfileId | null;
