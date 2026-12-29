@@ -779,6 +779,29 @@ describe("LiveRunWatchdogService", () => {
         }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
         assert.strictEqual(halfOpenHealth, "degraded_wl4");
 
+        // Cross-instance shared account_key: codex-b's healthy row is blocked by codex-a's
+        // active half_open probe lease on the same shared account_key.
+        yield* sql`
+          INSERT INTO quota_account_health (
+            entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
+            failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+            circuit_state, circuit_failure_count, circuit_opened_at_ms, circuit_half_open_until_ms, updated_at_ms
+          ) VALUES (
+            'acct-ho:codex-b', '*', 'codex-b', 'acct-ho', 'oauth', NULL,
+            ${nowMs - 120_000}, ${nowMs - 60_000}, 0, 'quota',
+            'closed', 0, NULL, NULL, ${nowMs}
+          )
+        `;
+        const sharedAccountHealth = yield* Effect.gen(function* () {
+          const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
+          return yield* probe.getPoolHealth({
+            threadId: ThreadId.make("thread-ho-shared"),
+            runId: RunId.make("run-ho-shared"),
+            providerInstanceId: ProviderInstanceId.make("codex-b"),
+          });
+        }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
+        assert.strictEqual(sharedAccountHealth, "degraded_wl4");
+
         // Verify Tier 2 onAborted skips hard stop and does not advance to Tier 3.
         const threadId = ThreadId.make("thread-wd-tier2-abort");
         const runId = RunId.make("run-wd-tier2-abort");
@@ -819,6 +842,66 @@ describe("LiveRunWatchdogService", () => {
           yield* TestClock.adjust("15 seconds");
           const s3 = yield* watchdog.sweep;
           assert.strictEqual(s3.stalledTerminalized, 0);
+          assert.strictEqual((yield* watchdog.listStallEpisodes(threadId)).length, 0);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "executes Tier 2 hard stop cleanly when async shouldAbort yields (simulating async SQLite worker)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+        const threadId = ThreadId.make("thread-wd-async-abort");
+        const runId = RunId.make("run-wd-async-abort");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-async-abort"),
+          providerSessionId: ProviderSessionId.make("ps-wd-async-abort"),
+          providerThreadId: ProviderThreadId.make("pt-wd-async-abort"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-async-abort"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const abortedRef = yield* Ref.make(false);
+        const interruptedRef = yield* Ref.make(false);
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: (input) =>
+                Effect.gen(function* () {
+                  // Simulate async SQLite worker yield inside shouldAbort.
+                  const aborted = yield* Effect.yieldNow.pipe(
+                    Effect.andThen(input.shouldAbort ?? Effect.succeed(false)),
+                  );
+                  if (aborted) {
+                    yield* Ref.set(abortedRef, true);
+                    input.onAborted?.();
+                    return;
+                  }
+                  yield* Ref.set(interruptedRef, true);
+                }),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.hardStopsSent, 1);
+          assert.isFalse(yield* Ref.get(abortedRef));
+          assert.isTrue(yield* Ref.get(interruptedRef));
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

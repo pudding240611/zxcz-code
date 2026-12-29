@@ -257,8 +257,9 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
         }
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
-        // Aggregate per distinct account_key, treating scope = '*' or empty failed_models_json as
-        // account-level blocks and ignoring stale open circuits whose cooldown/open window expired.
+        // Aggregate per distinct account_key on the target instance, also checking sibling
+        // instances that share the same non-empty account_key for active open circuits or
+        // half_open probe leases.
         return yield* sql<{
           readonly total_accounts: number;
           readonly blocked_accounts: number;
@@ -268,41 +269,49 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
             SUM(is_account_blocked) AS blocked_accounts
           FROM (
             SELECT
-              account_key,
+              target.account_key,
               MAX(
                 CASE
                   WHEN (
-                    scope = '*'
-                    OR failed_models_json IS NULL
-                    OR failed_models_json = ''
-                    OR failed_models_json = '[]'
+                    h.scope = '*'
+                    OR h.failed_models_json IS NULL
+                    OR h.failed_models_json = ''
+                    OR h.failed_models_json = '[]'
                   )
                   AND (
-                    cooldown_until_ms > ${nowMs}
+                    h.cooldown_until_ms > ${nowMs}
                     OR (
-                      circuit_state = 'open'
+                      h.circuit_state = 'open'
                       AND (
-                        (circuit_half_open_until_ms IS NOT NULL AND circuit_half_open_until_ms > ${nowMs})
+                        (h.circuit_half_open_until_ms IS NOT NULL AND h.circuit_half_open_until_ms > ${nowMs})
                         OR (
-                          circuit_half_open_until_ms IS NULL
-                          AND circuit_opened_at_ms IS NOT NULL
-                          AND circuit_opened_at_ms + 60000 > ${nowMs}
+                          h.circuit_half_open_until_ms IS NULL
+                          AND h.circuit_opened_at_ms IS NOT NULL
+                          AND h.circuit_opened_at_ms + 60000 > ${nowMs}
                         )
                       )
                     )
                     OR (
-                      circuit_state = 'half_open'
-                      AND circuit_half_open_until_ms IS NOT NULL
-                      AND circuit_half_open_until_ms > ${nowMs}
+                      h.circuit_state = 'half_open'
+                      AND h.circuit_half_open_until_ms IS NOT NULL
+                      AND h.circuit_half_open_until_ms > ${nowMs}
                     )
                   )
                   THEN 1
                   ELSE 0
                 END
               ) AS is_account_blocked
-            FROM quota_account_health
-            WHERE instance_id = ${input.providerInstanceId}
-            GROUP BY account_key
+            FROM (
+              SELECT DISTINCT account_key
+              FROM quota_account_health
+              WHERE instance_id = ${input.providerInstanceId}
+            ) AS target
+            INNER JOIN quota_account_health AS h
+              ON (
+                (target.account_key IS NOT NULL AND target.account_key != '' AND h.account_key = target.account_key)
+                OR (h.instance_id = ${input.providerInstanceId} AND h.account_key IS target.account_key)
+              )
+            GROUP BY target.account_key
           )
         `.pipe(
           Effect.map((rows) => {
@@ -607,7 +616,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       }
     }
 
-    // Final synchronous SQL guard right before dispatching hard stop.
+    // Final async SQL guard right before dispatching hard stop.
     if (yield* hasPendingHumanWaitForRun(current)) {
       return false;
     }
@@ -616,6 +625,26 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     const shouldAbortStop = hasPendingHumanWaitForRun(current);
     let abortedByGuard = false;
     let remoteStopConfirmed: boolean | null = null;
+    const tier2EpisodeId = `stall:${current.runId}`;
+    const loopCircuitTripped =
+      recentStallEpisodesCount + 1 >= thresholds.maxConsecutiveStallEpisodes;
+    const clearPrewrittenTier2Episode = sql`
+      DELETE FROM orchestration_v2_stall_episodes
+      WHERE episode_id = ${tier2EpisodeId}
+    `.pipe(Effect.ignore);
+
+    // Pre-write the Tier 2 stall episode before issuing the interrupt so a crash between
+    // run termination and post-stop bookkeeping cannot lose the 3-strike circuit count.
+    yield* recordStallEpisode({
+      threadId: current.threadId,
+      runId: current.runId,
+      stallReason,
+      stageReached: "hard_stopped",
+      remoteStopConfirmed: null,
+      loopCircuitTripped,
+      detail: stallReasonLabel(stallReason),
+      now,
+    });
 
     if (
       current.providerSessionId !== null &&
@@ -651,6 +680,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           Effect.orElseSucceed(() => false),
         );
       if (abortedByGuard || (yield* shouldAbortStop)) {
+        yield* clearPrewrittenTier2Episode;
         return false;
       }
       remoteStopConfirmed = confirmed;
@@ -694,6 +724,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             Effect.orElseSucceed(() => false),
           );
         if (abortedByGuard || (yield* shouldAbortStop)) {
+          yield* clearPrewrittenTier2Episode;
           return false;
         }
         // Only record remoteStopConfirmed = true when the route owner actually matched.
@@ -706,8 +737,8 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       }
     }
 
-    // If the run responded to Tier 2 interrupt and reached a terminal status, record the episode
-    // using the run's actual completion timestamp so 3-strike loop protection stays accurate.
+    // Reconcile the pre-written Tier 2 episode: finalize timestamp/remoteStopConfirmed if the run
+    // reached a terminal status, or remove it if the run remained active (Tier 3 will take over).
     const postStopRun = yield* projections
       .getRun(current.threadId, current.runId)
       .pipe(Effect.orElseSucceed(() => undefined));
@@ -718,18 +749,16 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
       postStopRun.status !== "running" &&
       postStopRun.status !== "waiting"
     ) {
-      const loopCircuitTripped =
-        recentStallEpisodesCount + 1 >= thresholds.maxConsecutiveStallEpisodes;
-      yield* recordStallEpisode({
-        threadId: current.threadId,
-        runId: current.runId,
-        stallReason,
-        stageReached: "hard_stopped",
-        remoteStopConfirmed,
-        loopCircuitTripped,
-        detail: stallReasonLabel(stallReason),
-        now: postStopRun.completedAt ?? now,
-      });
+      const terminalMs = DateTime.toEpochMillis(postStopRun.completedAt ?? now);
+      yield* sql`
+        UPDATE orchestration_v2_stall_episodes
+        SET
+          remote_stop_confirmed = ${remoteStopConfirmed === null ? null : remoteStopConfirmed ? 1 : 0},
+          detected_at_ms = ${terminalMs}
+        WHERE episode_id = ${tier2EpisodeId}
+      `.pipe(Effect.ignore);
+    } else {
+      yield* clearPrewrittenTier2Episode;
     }
 
     return true;
