@@ -9,6 +9,39 @@ const srcRoot = NodePath.join(mobileRoot, "src");
 
 const EXTERNAL_NATIVE_MODULES = new Set(["ExpoWidgets", "ExpoDevMenu"]);
 
+/**
+ * Shared (non-.ios/.android) files that intentionally gate their native lookup on a single
+ * platform. Every other shared or `.native` lookup is verified against BOTH iOS and Android.
+ */
+const SINGLE_PLATFORM_SHARED_FILES: Readonly<
+  Record<string, { readonly platform: "ios" | "android"; readonly guardPattern: RegExp }>
+> = {
+  "src/App.tsx": {
+    platform: "android",
+    guardPattern: /Platform\.OS\s*!==\s*"android"/,
+  },
+  "src/features/agent-awareness/androidNotifications.ts": {
+    platform: "android",
+    guardPattern: /Platform\.OS\s*===\s*"android"/,
+  },
+  "src/features/threads/useMessageTimeFormatter.ts": {
+    platform: "android",
+    guardPattern: /Platform\.OS\s*!==\s*"android"/,
+  },
+  "src/lib/protectedData.ts": {
+    platform: "ios",
+    guardPattern: /Platform\.OS\s*!==\s*"ios"/,
+  },
+  "src/lib/videoAudioSession.ts": {
+    platform: "ios",
+    guardPattern: /Platform\.OS\s*!==\s*"ios"/,
+  },
+  "src/native/NativeScrollViewMarker.tsx": {
+    platform: "ios",
+    guardPattern: /Platform\.OS\s*===\s*"ios"/,
+  },
+};
+
 function collectFiles(directory: string, predicate: (filePath: string) => boolean): string[] {
   const results: string[] = [];
   for (const entry of NodeFS.readdirSync(directory, { withFileTypes: true })) {
@@ -34,21 +67,51 @@ function extractDeclaredNames(source: string): string[] {
   return names;
 }
 
-function discoverDeclaredExpoModuleNames(): {
+/**
+ * Discovers only modules actually registered in each `expo-module.config.json`, so removing an
+ * entry from `apple.modules` or `android.modules` causes platform bridge verification to fail.
+ */
+function discoverRegisteredExpoModuleNames(): {
   readonly ios: Set<string>;
   readonly android: Set<string>;
 } {
   const ios = new Set<string>();
   const android = new Set<string>();
-  for (const file of collectFiles(modulesRoot, (path) => path.endsWith(".swift"))) {
-    for (const name of extractDeclaredNames(NodeFS.readFileSync(file, "utf8"))) ios.add(name);
+
+  for (const entry of NodeFS.readdirSync(modulesRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const moduleDir = NodePath.join(modulesRoot, entry.name);
+    const configPath = NodePath.join(moduleDir, "expo-module.config.json");
+    if (!NodeFS.existsSync(configPath)) continue;
+
+    const config = JSON.parse(NodeFS.readFileSync(configPath, "utf8")) as {
+      readonly apple?: { readonly modules?: ReadonlyArray<string> };
+      readonly android?: { readonly modules?: ReadonlyArray<string> };
+    };
+
+    const swiftSources = collectFiles(moduleDir, (path) => path.endsWith(".swift")).map((path) =>
+      NodeFS.readFileSync(path, "utf8"),
+    );
+    for (const className of config.apple?.modules ?? []) {
+      const pattern = new RegExp(`\\bclass\\s+${className}\\b`);
+      const ownerSource = swiftSources.find((source) => pattern.test(source));
+      if (!ownerSource) continue;
+      for (const name of extractDeclaredNames(ownerSource)) ios.add(name);
+    }
+
+    const kotlinSources = collectFiles(
+      moduleDir,
+      (path) => path.endsWith(".kt") && !path.includes(`${NodePath.sep}test${NodePath.sep}`),
+    ).map((path) => NodeFS.readFileSync(path, "utf8"));
+    for (const fqcn of config.android?.modules ?? []) {
+      const className = fqcn.split(".").at(-1)!;
+      const pattern = new RegExp(`\\bclass\\s+${className}\\b`);
+      const ownerSource = kotlinSources.find((source) => pattern.test(source));
+      if (!ownerSource) continue;
+      for (const name of extractDeclaredNames(ownerSource)) android.add(name);
+    }
   }
-  for (const file of collectFiles(
-    modulesRoot,
-    (path) => path.endsWith(".kt") && !path.includes(`${NodePath.sep}test${NodePath.sep}`),
-  )) {
-    for (const name of extractDeclaredNames(NodeFS.readFileSync(file, "utf8"))) android.add(name);
-  }
+
   return { ios, android };
 }
 
@@ -60,33 +123,25 @@ function extractStringConstants(source: string): Map<string, string> {
   return constants;
 }
 
-function expectedPlatformsForLookup(
-  file: string,
+function expectedPlatformsForFile(
+  relativePath: string,
   source: string,
-  matchIndex: number,
 ): "ios" | "android" | "both" {
-  if (/\.ios\.(?:ts|tsx)$/.test(file)) return "ios";
-  if (/\.android\.(?:ts|tsx)$/.test(file)) return "android";
-
-  const contextBefore = source.slice(Math.max(0, matchIndex - 240), matchIndex);
-  if (/Platform\.OS\s*===\s*"android"\s*(?:\?|&&|\)\s*\{)/.test(contextBefore)) {
-    return "android";
-  }
-  if (/Platform\.OS\s*!==\s*"ios"\s*\)\s*return\b/.test(contextBefore)) {
-    return "ios";
-  }
-  if (/Platform\.OS\s*===\s*"ios"\s*(?:\?|&&|\)\s*\{)/.test(contextBefore)) {
-    return "ios";
-  }
-  if (/Platform\.OS\s*!==\s*"android"\s*\)\s*return\b/.test(contextBefore)) {
-    return "android";
+  if (/\.ios\.(?:ts|tsx)$/.test(relativePath)) return "ios";
+  if (/\.android\.(?:ts|tsx)$/.test(relativePath)) return "android";
+  const singlePlatform = SINGLE_PLATFORM_SHARED_FILES[relativePath];
+  if (singlePlatform) {
+    expect(source, `${relativePath} must keep its Platform.OS guard`).toMatch(
+      singlePlatform.guardPattern,
+    );
+    return singlePlatform.platform;
   }
   return "both";
 }
 
 describe("mobile native module bridge contracts", () => {
-  it("resolves every local Expo module lookup in src/ against the required platform declarations", () => {
-    const declared = discoverDeclaredExpoModuleNames();
+  it("resolves every local Expo module lookup in src/ against registered per-platform manifests", () => {
+    const registered = discoverRegisteredExpoModuleNames();
     const tsSources = collectFiles(
       srcRoot,
       (file) => /\.(?:ts|tsx)$/.test(file) && !/\.test\.(?:ts|tsx)$/.test(file),
@@ -99,45 +154,34 @@ describe("mobile native module bridge contracts", () => {
     const dualChecked = new Set<string>();
 
     for (const file of tsSources) {
+      const relativePath = NodePath.relative(mobileRoot, file).split(NodePath.sep).join("/");
       const source = NodeFS.readFileSync(file, "utf8");
       const constants = extractStringConstants(source);
+      const expected = expectedPlatformsForFile(relativePath, source);
 
       for (const match of source.matchAll(
         /require(?:Optional)?Native(?:Module|View)(?:<[\s\S]*?>)?\(\s*(?:"([^"]+)"|([A-Za-z_$][A-Za-z0-9_$]*))/g,
       )) {
         const moduleName = match[1] ?? (match[2] ? constants.get(match[2]) : undefined);
         if (!moduleName || EXTERNAL_NATIVE_MODULES.has(moduleName)) continue;
-        const expected = expectedPlatformsForLookup(file, source, match.index ?? 0);
 
         if (expected === "both") {
           dualChecked.add(moduleName);
-          if (!declared.ios.has(moduleName)) {
-            missing.push({
-              file: NodePath.relative(mobileRoot, file),
-              platform: "ios",
-              moduleName,
-            });
+          if (!registered.ios.has(moduleName)) {
+            missing.push({ file: relativePath, platform: "ios", moduleName });
           }
-          if (!declared.android.has(moduleName)) {
-            missing.push({
-              file: NodePath.relative(mobileRoot, file),
-              platform: "android",
-              moduleName,
-            });
+          if (!registered.android.has(moduleName)) {
+            missing.push({ file: relativePath, platform: "android", moduleName });
           }
-        } else if (expected === "ios" && !declared.ios.has(moduleName)) {
-          missing.push({ file: NodePath.relative(mobileRoot, file), platform: "ios", moduleName });
-        } else if (expected === "android" && !declared.android.has(moduleName)) {
-          missing.push({
-            file: NodePath.relative(mobileRoot, file),
-            platform: "android",
-            moduleName,
-          });
+        } else if (expected === "ios" && !registered.ios.has(moduleName)) {
+          missing.push({ file: relativePath, platform: "ios", moduleName });
+        } else if (expected === "android" && !registered.android.has(moduleName)) {
+          missing.push({ file: relativePath, platform: "android", moduleName });
         }
       }
     }
 
-    // Verify both constant-bound and dual-platform .native lookups are strictly checked on both OSes.
+    // Verify constant-bound and dual-platform .native lookups are strictly checked on both OSes.
     expect(dualChecked.has("T3ComposerEditor")).toBe(true);
     expect(dualChecked.has("T3KeyboardCommands")).toBe(true);
     expect(dualChecked.has("T3WebSocket")).toBe(true);
@@ -167,12 +211,17 @@ describe("mobile native module bridge contracts", () => {
       }
 
       const swiftFiles = collectFiles(moduleDir, (file) => file.endsWith(".swift"));
-      const swiftCorpus = swiftFiles.map((file) => NodeFS.readFileSync(file, "utf8")).join("\n");
-      for (const symbol of [
-        ...(config.apple?.modules ?? []),
-        ...(config.apple?.appDelegateSubscribers ?? []),
-      ]) {
-        expect(swiftCorpus, `${moduleDir} missing Swift class ${symbol}`).toMatch(
+      const swiftSources = swiftFiles.map((file) => NodeFS.readFileSync(file, "utf8"));
+      const swiftCorpus = swiftSources.join("\n");
+      const registeredIosNames = new Set<string>();
+      for (const symbol of config.apple?.modules ?? []) {
+        const pattern = new RegExp(`\\bclass\\s+${symbol}\\b`);
+        const owner = swiftSources.find((source) => pattern.test(source));
+        expect(owner, `${moduleDir} missing Swift class ${symbol}`).toBeDefined();
+        for (const name of extractDeclaredNames(owner!)) registeredIosNames.add(name);
+      }
+      for (const symbol of config.apple?.appDelegateSubscribers ?? []) {
+        expect(swiftCorpus, `${moduleDir} missing Swift subscriber ${symbol}`).toMatch(
           new RegExp(`\\bclass\\s+${symbol}\\b`),
         );
       }
@@ -181,22 +230,21 @@ describe("mobile native module bridge contracts", () => {
         moduleDir,
         (file) => file.endsWith(".kt") && !file.includes(`${NodePath.sep}test${NodePath.sep}`),
       );
-      const kotlinCorpus = kotlinFiles.map((file) => NodeFS.readFileSync(file, "utf8")).join("\n");
+      const kotlinSources = kotlinFiles.map((file) => NodeFS.readFileSync(file, "utf8"));
+      const registeredAndroidNames = new Set<string>();
       for (const fqcn of config.android?.modules ?? []) {
         const className = fqcn.split(".").at(-1)!;
-        expect(kotlinCorpus, `${moduleDir} missing Kotlin class ${className}`).toMatch(
-          new RegExp(`\\bclass\\s+${className}\\b`),
-        );
+        const pattern = new RegExp(`\\bclass\\s+${className}\\b`);
+        const owner = kotlinSources.find((source) => pattern.test(source));
+        expect(owner, `${moduleDir} missing Kotlin class ${className}`).toBeDefined();
+        for (const name of extractDeclaredNames(owner!)) registeredAndroidNames.add(name);
       }
 
-      // Cross-platform modules must expose every Swift module name on Android as well.
       if (config.platforms?.includes("apple") && config.platforms?.includes("android")) {
-        const iosNames = new Set(extractDeclaredNames(swiftCorpus));
-        const androidNames = new Set(extractDeclaredNames(kotlinCorpus));
-        for (const name of iosNames) {
+        for (const name of registeredIosNames) {
           expect(
-            androidNames.has(name),
-            `${moduleDir} declares Swift module ${name} without Android counterpart`,
+            registeredAndroidNames.has(name),
+            `${moduleDir} registers Swift module ${name} without Android manifest registration`,
           ).toBe(true);
         }
       }

@@ -892,6 +892,26 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
         .build()
     )
 
+    // Trigger in-place migration before receive() overwrites lastUpdate or seenAlerts.
+    AgentNotifications.expire(context, 0L)
+    val migratedBeforeReceive = context.getSharedPreferences(
+      "zxcz-agent-notifications",
+      android.content.Context.MODE_PRIVATE
+    )
+    assertEquals("device", migratedBeforeReceive.getString("deviceId", null))
+    assertTrue(migratedBeforeReceive.getBoolean("hideNotificationContent", false))
+    assertEquals(2, migratedBeforeReceive.getInt("legacyVersion", 0))
+    assertEquals(1234L, migratedBeforeReceive.getLong("lastUpdate", 0L))
+    assertEquals(
+      setOf("prior-alert"),
+      migratedBeforeReceive.getStringSet("seenAlerts", emptySet())
+    )
+    val legacy = context.getSharedPreferences(
+      "t3-agent-notifications",
+      android.content.Context.MODE_PRIVATE
+    )
+    assertTrue(legacy.all.isEmpty())
+
     AgentNotifications.receive(context, update("prior-alert", true))
     assertTrue(manager.activeNotifications.none { it.tag == "zxcz-agent-alert" })
     AgentNotifications.receive(context, update("legacy-upgrade", true))
@@ -900,19 +920,6 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
     assertEquals("zxcz Code", alert.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
     assertTrue(manager.activeNotifications.none { it.tag == "t3-agent-activity" })
     assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-activity" })
-    val migrated = context.getSharedPreferences(
-      "zxcz-agent-notifications",
-      android.content.Context.MODE_PRIVATE
-    )
-    assertEquals("device", migrated.getString("deviceId", null))
-    assertTrue(migrated.getBoolean("hideNotificationContent", false))
-    assertEquals(2, migrated.getInt("legacyVersion", 0))
-    assertTrue(migrated.getLong("lastUpdate", 0L) >= 1234L)
-    val legacy = context.getSharedPreferences(
-      "t3-agent-notifications",
-      android.content.Context.MODE_PRIVATE
-    )
-    assertTrue(legacy.all.isEmpty())
   }
 
   @Test
@@ -988,7 +995,33 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
 
     AgentNotifications.receive(context, update("new-grouped-alert", false))
 
-    assertTrue(manager.activeNotifications.none { it.tag == "t3-agent-alert-summary:$group" })
-    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert-summary:$group" })
+    assertEquals(1, manager.activeNotifications.count { it.tag == "t3-agent-alert" })
+    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert" })
+    val summaries = manager.activeNotifications.filter {
+      it.tag == "t3-agent-alert-summary:$group" || it.tag == "zxcz-agent-alert-summary:$group"
+    }
+    assertEquals(1, summaries.size)
+    assertEquals("t3-agent-alert-summary:$group", summaries.single().tag)
+
+    // Missing alert_group keeps the legacy fallback group key so pre- and post-upgrade alerts merge.
+    val fallbackGroup = "t3-agent-alert"
+    manager.notify(
+      "t3-agent-alert",
+      "legacy-fallback".hashCode(),
+      NotificationCompat.Builder(context, "agent-alerts")
+        .setSmallIcon(R.drawable.agent_activity_mark)
+        .setContentTitle("Fallback thread")
+        .setContentText("Done: Legacy fallback")
+        .setGroup(fallbackGroup)
+        .build()
+    )
+    AgentNotifications.receive(
+      context,
+      update("new-fallback-alert", false) - "alert_group"
+    )
+    assertEquals(
+      1,
+      manager.activeNotifications.count { it.tag == "zxcz-agent-alert-summary:$fallbackGroup" }
+    )
   }
 }

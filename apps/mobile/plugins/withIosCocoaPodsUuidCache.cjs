@@ -5,6 +5,8 @@ const { withDangerousMod } = require("expo/config-plugins");
 
 const MARKER = "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration";
 const LEGACY_MARKER = "# t3code: repair cached CocoaPods UUID allocation before SPM integration";
+const LOG_PREFIX = 'Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator';
+const LEGACY_LOG_PREFIX = 'Pod::UI.puts "T3Code: reset CocoaPods UUID allocator';
 const UUID_REPAIR = `${MARKER}
     pods_project = installer.pods_project
     existing_uuids = pods_project.objects.map(&:uuid)
@@ -23,11 +25,8 @@ const UUID_REPAIR = `${MARKER}
     pods_project.instance_variable_set(:@generated_uuids, Array.new(next_index))
     pods_project.instance_variable_set(:@available_uuids, [])
     pods_project.generate_available_uuid_list(1_000)
-    Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"
+    ${LOG_PREFIX} at #{next_index} (#{existing_uuids.length} existing objects)"
 `;
-const LEGACY_UUID_REPAIR_BLOCK = new RegExp(
-  `${LEGACY_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?Pod::UI\\.puts "T3Code: reset CocoaPods UUID allocator[^"\\n]*"\\n?`,
-);
 
 module.exports = function withIosCocoaPodsUuidCache(config) {
   return withDangerousMod(config, [
@@ -41,13 +40,11 @@ module.exports = function withIosCocoaPodsUuidCache(config) {
       }
 
       if (podfile.includes(LEGACY_MARKER)) {
-        if (LEGACY_UUID_REPAIR_BLOCK.test(podfile)) {
-          fs.writeFileSync(
-            podfilePath,
-            podfile.replace(LEGACY_UUID_REPAIR_BLOCK, UUID_REPAIR),
-            "utf8",
-          );
-        }
+        // Migrate marker and log prefix in place without stripping custom user Ruby lines.
+        const migrated = podfile
+          .replace(LEGACY_MARKER, MARKER)
+          .replace(LEGACY_LOG_PREFIX, LOG_PREFIX);
+        fs.writeFileSync(podfilePath, migrated, "utf8");
         return nextConfig;
       }
 

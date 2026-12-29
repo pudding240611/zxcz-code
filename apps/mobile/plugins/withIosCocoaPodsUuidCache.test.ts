@@ -40,12 +40,14 @@ describe("withIosCocoaPodsUuidCache", () => {
     expect(await runPlugin(patched)).toBe(patched);
   });
 
-  it("migrates a legacy t3code-patched Podfile in place to a single zxcz-code block", async () => {
+  it("migrates legacy marker and log lines in place while preserving custom Ruby lines", async () => {
     const legacy = [
       "target 'zxczCode' do",
       "  post_install do |installer|",
       "# t3code: repair cached CocoaPods UUID allocation before SPM integration",
       "    pods_project = installer.pods_project",
+      "    # custom hook added inside the block",
+      "    puts 'custom_hook'",
       '    Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"',
       "    puts 'ok'",
       "  end",
@@ -61,7 +63,12 @@ describe("withIosCocoaPodsUuidCache", () => {
         /# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration/g,
       ),
     ).toHaveLength(1);
-    expect(migrated).toContain("    puts 'ok'\n");
+    expect(migrated).toContain(
+      "    # custom hook added inside the block\n    puts 'custom_hook'\n",
+    );
+    expect(migrated).toContain(
+      '    Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"\n',
+    );
     expect(await runPlugin(migrated)).toBe(migrated);
   });
 });

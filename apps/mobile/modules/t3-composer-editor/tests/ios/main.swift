@@ -280,6 +280,24 @@ private final class ImmediateImageProvider: NSItemProvider {
   }
 }
 
+private let pasteTempRoot = FileManager.default.temporaryDirectory
+private let newPasteDir = pasteTempRoot.appendingPathComponent("zxcz-composer-paste", isDirectory: true)
+private let legacyPasteDir = pasteTempRoot.appendingPathComponent("t3-composer-paste", isDirectory: true)
+private let stalePasteFileNew = newPasteDir.appendingPathComponent("stale-new.png")
+private let freshPasteFileNew = newPasteDir.appendingPathComponent("fresh-new.png")
+private let stalePasteFileLegacy = legacyPasteDir.appendingPathComponent("stale-legacy.png")
+private let freshPasteFileLegacy = legacyPasteDir.appendingPathComponent("fresh-legacy.png")
+for dir in [newPasteDir, legacyPasteDir] {
+  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+}
+private let expiredMtime = Date(timeIntervalSinceNow: -2 * 60 * 60)
+for file in [stalePasteFileNew, freshPasteFileNew, stalePasteFileLegacy, freshPasteFileLegacy] {
+  try? Data([0x89, 0x50]).write(to: file)
+}
+for stale in [stalePasteFileNew, stalePasteFileLegacy] {
+  try? FileManager.default.setAttributes([.modificationDate: expiredMtime], ofItemAtPath: stale.path)
+}
+
 private let pasteEditor = ComposerTextView()
 private let pasteProvider = ImmediateImageProvider(image: image)
 private var pastedImages: [[String]] = []
@@ -352,6 +370,16 @@ DispatchQueue.main.async {
     return
   }
   try? FileManager.default.removeItem(at: url)
+  check(
+    url.deletingLastPathComponent().lastPathComponent == "zxcz-composer-paste",
+    "New pasted images must be written into zxcz-composer-paste: \(url.path)"
+  )
+  check(!FileManager.default.fileExists(atPath: stalePasteFileNew.path), "Stale files in zxcz-composer-paste must be removed")
+  check(!FileManager.default.fileExists(atPath: stalePasteFileLegacy.path), "Stale files in legacy t3-composer-paste must be removed")
+  check(FileManager.default.fileExists(atPath: freshPasteFileNew.path), "Fresh files in zxcz-composer-paste must be kept")
+  check(FileManager.default.fileExists(atPath: freshPasteFileLegacy.path), "Fresh files in legacy t3-composer-paste must be kept")
+  try? FileManager.default.removeItem(at: freshPasteFileNew)
+  try? FileManager.default.removeItem(at: freshPasteFileLegacy)
   check(decoded.cgImage?.width == image.cgImage?.width &&
         decoded.cgImage?.height == image.cgImage?.height && data == image.pngData(),
         "The attachment must contain the pasted image's pixels")

@@ -51,6 +51,7 @@ object AgentNotifications {
   private const val LEGACY_ACTIVITY_TAG = "t3-agent-activity"
   private const val ALERT_TAG = "zxcz-agent-alert"
   private const val LEGACY_ALERT_TAG = "t3-agent-alert"
+  private const val DEFAULT_ALERT_GROUP = LEGACY_ALERT_TAG
   private const val ACTIVITY_ID = 73001
   private const val MAX_MESSAGE_AGE_MS = 10 * 60 * 1000L
   private const val RUNNING_LIFETIME_MS = 2 * 60 * 60 * 1000L
@@ -251,7 +252,7 @@ object AgentNotifications {
     // Grouped alerts list up to five 120-character thread titles.
     val body = if (hideContent) "A thread has an update" else data["alert_body"].orEmpty().take(608)
     val id = alertId.hashCode()
-    val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: ALERT_TAG
+    val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: DEFAULT_ALERT_GROUP
     val notification = base(context, ALERT_CHANNEL)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -284,8 +285,13 @@ object AgentNotifications {
         .setAutoCancel(true)
         .setContentIntent(contentIntent(context, scheme, data["alert_path"], 0))
         .build()
-      manager(context).cancel("$LEGACY_ALERT_TAG-summary:$group", 0)
-      manager(context).notify("$ALERT_TAG-summary:$group", 0, summary)
+      val existingSummary = manager(context).activeNotifications.firstOrNull {
+        (it.tag == "$ALERT_TAG-summary:$group" || it.tag == "$LEGACY_ALERT_TAG-summary:$group") &&
+          it.notification.group == group
+      }
+      val summaryTag = existingSummary?.tag ?: "$ALERT_TAG-summary:$group"
+      val summaryId = existingSummary?.id ?: 0
+      manager(context).notify(summaryTag, summaryId, summary)
     }
   }
 
