@@ -233,10 +233,18 @@ final class ClientStore {
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
     private(set) var primaryError: String? {
-        didSet { syncBoundAuthErrorState(secondary: false) }
+        didSet {
+            if primaryError == nil {
+                primaryAuthErrorState = nil
+            }
+        }
     }
     private(set) var secondaryError: String? {
-        didSet { syncBoundAuthErrorState(secondary: true) }
+        didSet {
+            if secondaryError == nil {
+                secondaryAuthErrorState = nil
+            }
+        }
     }
     private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
     private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
@@ -246,7 +254,11 @@ final class ClientStore {
     private(set) var olderSecondaryHistoryError: String?
     private var inFlightOlderHistoryKey: String?
     private var inFlightSecondaryOlderHistoryKey: String?
-    private var pendingThreadErrors: [ComposerDraftState.Origin: String] = [:]
+    private struct PendingThreadError: Equatable {
+        let message: String
+        let originProviderInstanceId: String?
+    }
+    private var pendingThreadErrors: [ComposerDraftState.Origin: PendingThreadError] = [:]
     private struct PendingModelSwitch: Equatable {
         let id: UUID
         let providerInstanceId: String
@@ -406,10 +418,15 @@ final class ClientStore {
         providers.filter(\.isReauthRequired)
     }
 
-    func provider(forThread thread: FfiThreadDetailViewModel?) -> FfiProviderEntry? {
+    func resolvedProviderInstanceId(forThread thread: FfiThreadDetailViewModel?) -> String? {
         guard let thread else { return nil }
         let candidateId = thread.modelSelection?.instanceId ?? thread.providerInstanceId
         guard let candidateId, !candidateId.isEmpty else { return nil }
+        return candidateId
+    }
+
+    func provider(forThread thread: FfiThreadDetailViewModel?) -> FfiProviderEntry? {
+        guard let candidateId = resolvedProviderInstanceId(forThread: thread) else { return nil }
         return providers.first(where: { $0.instanceId == candidateId })
     }
 
@@ -948,7 +965,12 @@ final class ClientStore {
                 self.isLoadingOlderHistory = false
                 self.olderHistoryError = nil
                 self.inFlightOlderHistoryKey = nil
-                self.primaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                let pending = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                self.setPaneError(
+                    pending?.message,
+                    secondary: false,
+                    originProviderInstanceId: pending?.originProviderInstanceId
+                )
                 let core = self.core
                 let result = await Self.background {
                     try core.openPreparedThread(open: open)
@@ -1068,7 +1090,12 @@ final class ClientStore {
                 self.isLoadingOlderSecondaryHistory = false
                 self.olderSecondaryHistoryError = nil
                 self.inFlightSecondaryOlderHistoryKey = nil
-                self.secondaryError = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                let pending = origin.flatMap { self.pendingThreadErrors.removeValue(forKey: $0) }
+                self.setPaneError(
+                    pending?.message,
+                    secondary: true,
+                    originProviderInstanceId: pending?.originProviderInstanceId
+                )
                 let core = self.core
                 let result = await Self.background { try core.openPreparedThread(open: open) }
                 guard self.connectionGeneration == generation else { return }
@@ -2031,29 +2058,41 @@ final class ClientStore {
         }
     }
 
-    private func syncBoundAuthErrorState(secondary: Bool) {
-        let message = secondary ? secondaryError : primaryError
+    private func setPaneError(
+        _ message: String?,
+        secondary: Bool,
+        originProviderInstanceId: String? = nil
+    ) {
         guard let message else {
-            if secondary { secondaryAuthErrorState = nil } else { primaryAuthErrorState = nil }
+            if secondary {
+                secondaryAuthErrorState = nil
+                secondaryError = nil
+            } else {
+                primaryAuthErrorState = nil
+                primaryError = nil
+            }
             return
         }
         let targetThread = secondary ? secondaryThread : activeThread
         let currentVisitId = targetThread?.visitId
-        let existing = secondary ? secondaryAuthErrorState : primaryAuthErrorState
-        if let existing, existing.errorText == message, existing.visitId == currentVisitId {
-            return
-        }
-        let origin = provider(forThread: targetThread)
-        let captured = BoundPaneAuthErrorState.capture(
-            paneError: message,
-            visitId: currentVisitId,
-            originProviderInstanceId: origin?.instanceId,
-            originIsExplicitAuthFailure: origin?.isExplicitAuthFailureState ?? false
-        )
+        let captured: BoundPaneAuthErrorState? = {
+            guard let originId = originProviderInstanceId, !originId.isEmpty else {
+                return nil
+            }
+            let origin = providers.first(where: { $0.instanceId == originId })
+            return BoundPaneAuthErrorState.capture(
+                paneError: message,
+                visitId: currentVisitId,
+                originProviderInstanceId: originId,
+                originIsExplicitAuthFailure: origin?.isExplicitAuthFailureState ?? false
+            )
+        }()
         if secondary {
             secondaryAuthErrorState = captured
+            secondaryError = message
         } else {
             primaryAuthErrorState = captured
+            primaryError = message
         }
     }
 
@@ -2096,20 +2135,28 @@ final class ClientStore {
         }
     }
 
-    func showPaneError(_ message: String, secondary: Bool) {
-        if secondary { secondaryError = message } else { primaryError = message }
+    func showPaneError(_ message: String, secondary: Bool, originProviderInstanceId: String? = nil) {
+        setPaneError(message, secondary: secondary, originProviderInstanceId: originProviderInstanceId)
     }
 
-    func reportThreadError(_ message: String, for origin: ComposerDraftState.Origin, secondary: Bool) {
+    func reportThreadError(
+        _ message: String,
+        for origin: ComposerDraftState.Origin,
+        secondary: Bool,
+        originProviderInstanceId: String? = nil
+    ) {
         guard activeProfile?.environmentId == origin.environment else { return }
         if composer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
-            showPaneError(message, secondary: false)
+            showPaneError(message, secondary: false, originProviderInstanceId: originProviderInstanceId)
         } else if secondaryComposer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
-            showPaneError(message, secondary: true)
+            showPaneError(message, secondary: true, originProviderInstanceId: originProviderInstanceId)
         } else {
-            pendingThreadErrors[origin] = message
+            pendingThreadErrors[origin] = PendingThreadError(
+                message: message,
+                originProviderInstanceId: originProviderInstanceId
+            )
         }
     }
 
@@ -2168,6 +2215,7 @@ final class ClientStore {
         let submission = reserved.submission
         let pendingSave = reserved.pendingSave
         let steerRunId = thread.steerableRunId
+        let requestProviderInstanceId = resolvedProviderInstanceId(forThread: thread)
         let generation = connectionGeneration
         let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
 
@@ -2213,7 +2261,12 @@ final class ClientStore {
             case .failure(let error):
                 _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 if self.connectionGeneration == generation {
-                    self.reportThreadError(Self.friendlyError(error), for: visit.origin, secondary: secondary)
+                    self.reportThreadError(
+                        Self.friendlyError(error),
+                        for: visit.origin,
+                        secondary: secondary,
+                        originProviderInstanceId: requestProviderInstanceId
+                    )
                 }
                 return
             }
@@ -2252,7 +2305,12 @@ final class ClientStore {
             case .failure(let error):
                 _ = self.finishSubmission(submission, cleared: false, secondary: secondary)
                 if self.connectionGeneration == generation {
-                    self.reportThreadError(Self.friendlyError(error), for: visit.origin, secondary: secondary)
+                    self.reportThreadError(
+                        Self.friendlyError(error),
+                        for: visit.origin,
+                        secondary: secondary,
+                        originProviderInstanceId: requestProviderInstanceId
+                    )
                 }
             }
         }
@@ -2379,15 +2437,29 @@ final class ClientStore {
         }
         let capturedSecondaryVisit = secondaryVisitId
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
+        let requestProviderInstanceId: String? = {
+            let targetThread = secondary ? secondaryThread : activeThread
+            guard let targetThread, threadId == nil || targetThread.threadId == threadId else { return nil }
+            return resolvedProviderInstanceId(forThread: targetThread)
+        }()
         let reportFailure: (Error) -> Void = { error in
             onFailureOrStale?()
             let friendly = Self.friendlyError(error)
             if sidebarAction, let threadId {
                 self.reportSidebarThreadError(friendly, threadId: threadId)
             } else if let origin {
-                self.reportThreadError(friendly, for: origin, secondary: secondary)
+                self.reportThreadError(
+                    friendly,
+                    for: origin,
+                    secondary: secondary,
+                    originProviderInstanceId: requestProviderInstanceId
+                )
             } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
-                self.showPaneError(friendly, secondary: secondary)
+                self.showPaneError(
+                    friendly,
+                    secondary: secondary,
+                    originProviderInstanceId: requestProviderInstanceId
+                )
             }
         }
         do {
@@ -2565,8 +2637,8 @@ final class ClientStore {
             if Self.isTransientTransportMessage(diffError) { diffError = nil }
             if Self.isTransientTransportMessage(secondaryDiffError) { secondaryDiffError = nil }
             if Self.isTransientTransportMessage(serverSettingsError) { serverSettingsError = nil }
-            pendingThreadErrors = pendingThreadErrors.filter { origin, message in
-                !(origin.environment == environment && Self.isTransientTransportMessage(message))
+            pendingThreadErrors = pendingThreadErrors.filter { origin, pending in
+                !(origin.environment == environment && Self.isTransientTransportMessage(pending.message))
             }
             if activeProfile?.environmentId == environment {
                 if !hasLoadedServerSettingsForActiveProfile, !isLoadingServerSettings {

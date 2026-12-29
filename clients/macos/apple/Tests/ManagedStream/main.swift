@@ -17,6 +17,15 @@ private final class FakeStreamTransport: ManagedStreamTransport, @unchecked Send
     private(set) var openedIds: [UInt64] = []
     private(set) var closedIds: [UInt64] = []
     private var callbacks: [UInt64: (@Sendable (String) -> Void, @Sendable (String?) -> Void)] = [:]
+    private let openedStream = AsyncStream<UInt64>.makeStream()
+
+    func waitUntilOpened(_ id: UInt64) async {
+        let alreadyOpened = lock.withLock { openedIds.contains(id) }
+        if alreadyOpened { return }
+        for await openedId in openedStream.stream {
+            if openedId == id { return }
+        }
+    }
 
     func blockNextOpen() -> OpenGate {
         let gate = OpenGate()
@@ -51,6 +60,7 @@ private final class FakeStreamTransport: ManagedStreamTransport, @unchecked Send
             openedIds.append(streamId)
             callbacks[streamId] = (onEvent, onClosed)
         }
+        openedStream.continuation.yield(streamId)
     }
 
     func closeStream(streamId: UInt64) {
@@ -140,11 +150,17 @@ private func runTests() async {
     do {
         let transport = FakeStreamTransport()
         let controller = ManagedStreamController()
-        controller.start(transport: transport, environmentId: "env-1", method: "provider.auth.subscribe") { _ in }
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let closedSignal = AsyncStream<Void>.makeStream()
+        controller.start(
+            transport: transport,
+            environmentId: "env-1",
+            method: "provider.auth.subscribe",
+            onClosed: { _ in closedSignal.continuation.yield(()) }
+        ) { _ in }
         precondition(controller.activeStreamId == 100)
+        await transport.waitUntilOpened(100)
         transport.close(100, reason: nil)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        for await _ in closedSignal.stream { break }
         precondition(controller.activeStreamId == nil)
         precondition(controller.errorMsg == "Stream closed before receiving initial status.", "expected default error on pre-snapshot reasonless close, got \(controller.errorMsg ?? "nil")")
     }

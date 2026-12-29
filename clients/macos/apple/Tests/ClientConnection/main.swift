@@ -80,7 +80,9 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
     }
     func setRpcGate(_ gate: Gate?) { recordsLock.withLock { rpcGate = gate } }
     func setActionGate(_ gate: Gate?) { recordsLock.withLock { actionGate = gate } }
+    private var sendError: Error?
     func setSendGate(_ gate: Gate?) { recordsLock.withLock { sendGate = gate } }
+    func setSendError(_ error: Error?) { recordsLock.withLock { sendError = error } }
     func setDispatchGate(_ gate: Gate?) { recordsLock.withLock { dispatchGate = gate } }
     var preparedWrites = 0, commits = 0
     var reserved: [String?] = []
@@ -441,6 +443,9 @@ private final class Core: ZxczClientCore, @unchecked Sendable {
         }
         gate1?.hold()
         gate2?.hold()
+        if let err = recordsLock.withLock({ sendError }) {
+            throw err
+        }
         return recordsLock.withLock {
             recordedSentMessages.append((env: msg.environment, thread: msg.thread, text: msg.text, steerRunId: msg.steerRunId))
             let clears = nextSendClearsDraft
@@ -2891,7 +2896,11 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
 
     // Store-owned frozen auth error origin survives model switches and clears only on true origin recovery.
-    store.showPaneError("HTTP 401 unauthorized: refresh token expired", secondary: false)
+    store.showPaneError(
+        "HTTP 401 unauthorized: refresh token expired",
+        secondary: false,
+        originProviderInstanceId: "codex"
+    )
     precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex")
     precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
 
@@ -2929,6 +2938,83 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.providersRequiringReauth.isEmpty)
     precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
     precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
+
+    // Scenario A: Async send captures requestProviderInstanceId at send start; switching model mid-flight
+    // must keep the 401 error bound to the originating provider ("codex"), never rebinding to "claudeAgent".
+    let claudeProvider = FfiProviderEntry(
+        instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", enabled: true,
+        installed: true, version: "1.0.0", status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: false, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    let sendVisit = store.composer.visit!
+    store.editDraft("hello from codex", on: sendVisit)
+    let asyncGate = Gate()
+    core.setSendGate(asyncGate)
+    core.setSendError(NSError(domain: "Fixture", code: 401, userInfo: [NSLocalizedDescriptionKey: "HTTP 401 unauthorized"]))
+    let inFlightSend = store.sendCurrentMessage(on: sendVisit)!
+    await asyncGate.waitUntilStarted()
+    // Simulate user switching thread model to claudeAgent before codex's 401 returns.
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 2,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "claudeAgent", modelLabel: "claude-sonnet",
+        modelSelection: .init(instanceId: "claudeAgent", provider: "claudeAgent", model: "claude-sonnet", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+    core.setSendGate(nil)
+    asyncGate.finish()
+    await inFlightSend.value
+    core.setSendError(nil)
+    precondition(store.primaryError?.contains("401") == true)
+    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex", "mid-flight model switch must preserve codex as error origin")
+    store.clearPrimaryError()
+
+    // Scenario B: Offline pending thread error preserves originProviderInstanceId across leaving and reopening the thread
+    // even before the reopened thread snapshot arrives.
+    let t1Origin = ComposerDraftState.Origin(environment: "A", thread: "t1")
+    obs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live, snapshotSequence: 2, generation: 2,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 2)
+        ],
+        threads: [
+            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+            .init(id: "t2", projectId: "p1", title: "T2", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectThread("t2")?.value
+    store.reportThreadError("HTTP 401 unauthorized: session expired", for: t1Origin, secondary: false, originProviderInstanceId: "codex")
+    await store.selectThread("t1")?.value
+    precondition(store.primaryError?.contains("401") == true)
+    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex", "pending thread error must preserve originProviderInstanceId before snapshot loads")
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError == nil && store.primaryAuthErrorState == nil, "recovering frozen origin provider must clear reopened pending auth error")
+
+    // Scenario C: Unknown-origin 401 error stays visible and is never deduplicated or auto-cleared by provider updates.
+    store.showPaneError("HTTP 401 unauthorized", secondary: false)
+    precondition(store.primaryError == "HTTP 401 unauthorized" && store.primaryAuthErrorState == nil)
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError == "HTTP 401 unauthorized")
+    store.clearPrimaryError()
 
     // Read-only session disables provider auth with a visible reason.
     obs.onSessionPermissionsUpdated(permissions: ["orchestration:read"])

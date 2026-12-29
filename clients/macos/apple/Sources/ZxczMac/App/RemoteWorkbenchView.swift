@@ -229,7 +229,7 @@ private struct WorkspaceSessionPane: View {
                     if let frozen = paneAuthErrorState, frozen.errorText == error {
                         return store.providers.first(where: { $0.instanceId == frozen.originProviderInstanceId })
                     }
-                    return threadProvider
+                    return nil
                 }()
                 let unrecoveredThreadProvider: FfiProviderEntry? = {
                     guard errorMatchesAuthExpiry,

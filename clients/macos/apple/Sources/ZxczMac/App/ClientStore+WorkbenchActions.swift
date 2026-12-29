@@ -667,6 +667,10 @@ extension ClientStore {
         let threadId = origin.thread
         let text = session.draft.text
         let sendImages = session.images
+        let targetThread = secondary ? secondaryThread : activeThread
+        let requestProviderInstanceId = (targetThread?.threadId == threadId)
+            ? resolvedProviderInstanceId(forThread: targetThread)
+            : nil
         let generation = connectionGeneration
         return Task {
             guard self.connectionGeneration == generation,
@@ -697,7 +701,12 @@ extension ClientStore {
                 if self.connectionGeneration == generation,
                    self.activeProfile?.environmentId == environmentId,
                    !(error is CancellationError) {
-                    self.reportThreadError(error.localizedDescription, for: origin, secondary: secondary)
+                    self.reportThreadError(
+                        error.localizedDescription,
+                        for: origin,
+                        secondary: secondary,
+                        originProviderInstanceId: requestProviderInstanceId
+                    )
                 }
             }
         }
