@@ -937,7 +937,10 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
 
     var failNextCommit = true
     val wrapped = object : android.content.ContextWrapper(context) {
-      override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences {
+      override fun getSharedPreferences(
+        name: String?,
+        mode: Int
+      ): android.content.SharedPreferences {
         val delegate = super.getSharedPreferences(name, mode)
         if (name != "zxcz-agent-notifications") return delegate
         return object : android.content.SharedPreferences by delegate {
@@ -1003,7 +1006,7 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
     assertEquals(1, summaries.size)
     assertEquals("t3-agent-alert-summary:$group", summaries.single().tag)
 
-    // Missing alert_group keeps the legacy fallback group key so pre- and post-upgrade alerts merge.
+    // Missing alert_group keeps the legacy fallback group so pre- and post-upgrade alerts merge.
     val fallbackGroup = "t3-agent-alert"
     manager.notify(
       "t3-agent-alert",

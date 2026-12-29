@@ -388,7 +388,12 @@ object AgentNotifications {
     )
     val hideContent = prefs.getBoolean("hideNotificationContent", false)
     val presentation = ActivityPresentation(render.data, render.active, hideContent)
-    val openThread = contentIntent(context, render.scheme, render.data["activity_path"], ACTIVITY_ID)
+    val openThread = contentIntent(
+      context,
+      render.scheme,
+      render.data["activity_path"],
+      ACTIVITY_ID
+    )
     // Retained results still need Android's ongoing flag to remain promoted.
     val ongoing = render.active || Build.VERSION.SDK_INT >= 36
     val builder = base(context, ACTIVITY_CHANNEL)
