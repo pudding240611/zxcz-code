@@ -1,17 +1,27 @@
 import AppKit
 import SwiftUI
 
+private struct UncheckedMonitorToken: @unchecked Sendable {
+    let value: Any
+}
+
 @MainActor
 private final class PromptKeyMonitorBox {
-    private var monitor: Any?
-    var handler: ((NSEvent) -> NSEvent?)?
+    nonisolated(unsafe) private var monitor: Any?
+    var handler: ((PromptKeyInput) -> Bool)?
 
     func installIfNeeded() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.handler?(event) ?? event
+            let input = PromptKeyInput(
+                keyCode: event.keyCode,
+                hasModifiers: !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers
+            )
+            let consumed = MainActor.assumeIsolated {
+                self?.handler?(input) ?? false
             }
+            return consumed ? nil : event
         }
     }
 
@@ -25,7 +35,14 @@ private final class PromptKeyMonitorBox {
 
     deinit {
         if let monitor {
-            NSEvent.removeMonitor(monitor)
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(monitor)
+            } else {
+                let boxed = UncheckedMonitorToken(value: monitor)
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(boxed.value)
+                }
+            }
         }
     }
 }
@@ -163,10 +180,7 @@ struct ApprovalBannerView: View {
             y: 5
         )
         .onAppear {
-            if !isApproval && canRespond {
-                keyMonitor.installIfNeeded()
-                updateKeyMonitorHandler()
-            }
+            syncKeyMonitorLifecycle()
         }
         .onDisappear {
             keyMonitor.remove()
@@ -176,6 +190,10 @@ struct ApprovalBannerView: View {
             isSubmitting = false
             hoveredOptionIndex = nil
             form.reset(questions: Self.questionSpecs(for: request))
+            syncKeyMonitorLifecycle()
+        }
+        .onChange(of: canRespond) { _, _ in
+            syncKeyMonitorLifecycle()
         }
         .onChange(of: request.questions) { _, _ in
             form.syncQuestions(Self.questionSpecs(for: request))
@@ -567,43 +585,43 @@ struct ApprovalBannerView: View {
         }
     }
 
+    private func syncKeyMonitorLifecycle() {
+        if !isApproval && canRespond {
+            keyMonitor.installIfNeeded()
+            updateKeyMonitorHandler()
+        } else {
+            keyMonitor.remove()
+        }
+    }
+
     private func updateKeyMonitorHandler() {
-        keyMonitor.handler = { event in
-            guard !isApproval, canRespond, controlsEnabled else { return event }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard mods.isEmpty else { return event }
-            // Never intercept keys while typing inside an editable text view (composer or custom answer field).
-            if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
-                return event
-            }
-
-            // Return / Numpad Enter: advance to next step or confirm/submit.
-            if event.keyCode == 36 || event.keyCode == 76 {
-                if !form.isLastQuestion && form.canGoNext {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        form.goNext()
-                    }
-                    return nil
+        keyMonitor.handler = { input in
+            let isEditingText = (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable == true
+            let action = form.resolvePromptKey(
+                input,
+                isApproval: isApproval,
+                canRespond: canRespond,
+                controlsEnabled: controlsEnabled,
+                isEditingText: isEditingText
+            )
+            switch action {
+            case .none:
+                return false
+            case .goNext:
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    form.goNext()
                 }
-                if form.canSubmit {
-                    submitUserInput()
-                    return nil
+                return true
+            case .submit:
+                submitUserInput()
+                return true
+            case .selectOption(let index):
+                guard let active = form.activeQuestion, index >= 0, index < active.options.count else {
+                    return false
                 }
-                return event
+                selectOption(active.options[index].wireValue, for: active)
+                return true
             }
-
-            // Number keys 1..9 quick-select an option on the active question.
-            if let chars = event.charactersIgnoringModifiers,
-               chars.count == 1,
-               let digit = Int(chars),
-               digit >= 1, digit <= 9,
-               let active = form.activeQuestion,
-               digit <= active.options.count {
-                selectOption(active.options[digit - 1].wireValue, for: active)
-                return nil
-            }
-
-            return event
         }
     }
 

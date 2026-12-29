@@ -152,4 +152,28 @@ var singleForm = UserInputFormState(questions: [regionQuestion])
 precondition(singleForm.selectOptionAndAdvanceIfAppropriate("eu-west-1", for: "region") == .stayed)
 precondition(singleForm.canSubmit && singleForm.builtAnswers?["region"] == .text("eu-west-1"))
 
+// Sendable prompt key resolution (number selection, Enter next/submit, modifier/editor guards).
+let key1 = PromptKeyInput(keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1")
+let key2 = PromptKeyInput(keyCode: 19, hasModifiers: false, charactersIgnoringModifiers: "2")
+let key9 = PromptKeyInput(keyCode: 25, hasModifiers: false, charactersIgnoringModifiers: "9")
+let enterKey = PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r")
+let numpadEnter = PromptKeyInput(keyCode: 76, hasModifiers: false, charactersIgnoringModifiers: "\r")
+let cmd1 = PromptKeyInput(keyCode: 18, hasModifiers: true, charactersIgnoringModifiers: "1")
+
+var keyForm = UserInputFormState(questions: questions)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .selectOption(index: 0))
+precondition(keyForm.resolvePromptKey(key2, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .selectOption(index: 1))
+precondition(keyForm.resolvePromptKey(key9, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(cmd1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: true) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: true, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: false, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+
+keyForm.toggleOption("us-east-1", for: "region")
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
+precondition(keyForm.resolvePromptKey(numpadEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
+keyForm.selectQuestion(at: 2)
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .submit)
+
 print("User input answer state tests passed.")

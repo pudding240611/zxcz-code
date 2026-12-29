@@ -323,3 +323,55 @@ struct UserInputFormState: Equatable, Sendable {
         fallbackFreeText = ""
     }
 }
+
+/// Sendable key-event snapshot extracted on the AppKit event loop before entering `@MainActor`,
+/// avoiding non-`Sendable` `NSEvent` captures across Swift 6 actor boundaries.
+struct PromptKeyInput: Equatable, Sendable {
+    let keyCode: UInt16
+    let hasModifiers: Bool
+    let charactersIgnoringModifiers: String?
+}
+
+enum PromptKeyAction: Equatable, Sendable {
+    case none
+    case goNext
+    case submit
+    case selectOption(index: Int)
+}
+
+extension UserInputFormState {
+    func resolvePromptKey(
+        _ input: PromptKeyInput,
+        isApproval: Bool,
+        canRespond: Bool,
+        controlsEnabled: Bool,
+        isEditingText: Bool
+    ) -> PromptKeyAction {
+        guard !isApproval, canRespond, controlsEnabled, !input.hasModifiers, !isEditingText else {
+            return .none
+        }
+
+        // Return / Numpad Enter: advance to next step or confirm/submit.
+        if input.keyCode == 36 || input.keyCode == 76 {
+            if !isLastQuestion && canGoNext {
+                return .goNext
+            }
+            if canSubmit {
+                return .submit
+            }
+            return .none
+        }
+
+        // Number keys 1..9 quick-select an option on the active question.
+        if let chars = input.charactersIgnoringModifiers,
+           chars.count == 1,
+           let digit = Int(chars),
+           digit >= 1, digit <= 9,
+           let active = activeQuestion,
+           digit <= active.options.count {
+            return .selectOption(index: digit - 1)
+        }
+
+        return .none
+    }
+}

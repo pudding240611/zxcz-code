@@ -80,6 +80,71 @@ extension FfiThreadModelSelection {
 }
 
 extension FfiProviderEntry {
+    var isReauthRequired: Bool {
+        ProviderAuthHealth.isReauthRequired(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var authMethodLabel: String? {
+        ProviderAuthHealth.authMethodLabel(authType: authType, authLabel: authLabel)
+    }
+
+    var reauthDetailMessage: String? {
+        ProviderAuthHealth.detailMessage(
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            reauthRequired: isReauthRequired
+        )
+    }
+
+    var authStatusKind: ProviderAuthStatusKind {
+        ProviderAuthHealth.statusKind(
+            driver: driver,
+            enabled: enabled,
+            installed: installed,
+            status: status,
+            authStatus: authStatus,
+            authType: authType,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    var authStatusSummary: ProviderAuthSummary {
+        ProviderAuthHealth.summary(
+            driver: driver,
+            enabled: enabled,
+            installed: installed,
+            status: status,
+            authStatus: authStatus,
+            authType: authType,
+            authLabel: authLabel,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            canAuthenticate: canAuthenticate,
+            canInstall: canInstall,
+            canLogout: canLogout
+        )
+    }
+
+    var threadAuthNotice: ThreadProviderAuthNotice? {
+        ProviderAuthHealth.threadAuthNotice(
+            instanceId: instanceId,
+            displayName: displayName,
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage,
+            canAuthenticate: canAuthenticate
+        )
+    }
+
     var descriptor: ProviderCatalogDescriptor {
         ProviderCatalogDescriptor(
             instanceId: instanceId,

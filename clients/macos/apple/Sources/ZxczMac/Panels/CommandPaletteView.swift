@@ -27,7 +27,27 @@ struct CommandPaletteView: View {
 
     private var actions: [ResultItem] {
         let activeThreadId = store.actionableSelectedThreadId
-        var list: [ResultItem] = [
+        var list: [ResultItem] = []
+        for provider in store.providersRequiringReauth {
+            let instanceId = provider.instanceId
+            list.append(
+                ResultItem(
+                    id: .command("reauth-provider-\(instanceId)"),
+                    title: "Re-authenticate \(provider.displayName)",
+                    subtitle: "Authentication expired",
+                    icon: "person.badge.key.fill"
+                ) {
+                    dismiss()
+                    store.requestProviderSettings(focusInstanceId: instanceId, autoStartAuth: true)
+                    openSettings()
+                    NotificationCenter.default.post(
+                        name: Notification.Name("zxcz.openSettingsSection"),
+                        object: SettingsSection.serverProviders.rawValue
+                    )
+                }
+            )
+        }
+        list.append(
             ResultItem(
                 id: .command("new-thread"),
                 title: "New Thread",
@@ -37,8 +57,24 @@ struct CommandPaletteView: View {
             ) {
                 dismiss()
                 store.showNewThreadSheet = true
-            },
-        ]
+            }
+        )
+        list.append(
+            ResultItem(
+                id: .command("provider-settings"),
+                title: "Open Provider Settings",
+                subtitle: "Providers · Sign-In · Quotas",
+                icon: "cpu"
+            ) {
+                dismiss()
+                store.requestProviderSettings(focusInstanceId: nil, autoStartAuth: false)
+                openSettings()
+                NotificationCenter.default.post(
+                    name: Notification.Name("zxcz.openSettingsSection"),
+                    object: SettingsSection.serverProviders.rawValue
+                )
+            }
+        )
         if let activeThreadId {
             list.append(
                 ResultItem(

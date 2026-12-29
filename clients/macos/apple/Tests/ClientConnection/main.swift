@@ -548,7 +548,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
         branch: nil, worktreePath: nil, latestRunOutputChars: 0, telemetry: emptyTurnTelemetry,
         rows: [], pendingRequests: [request], subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil)
     let config = FfiProviderEntry(instanceId: "p", driver: "test", displayName: "A provider", enabled: true,
-                                  installed: true, version: nil, status: "", authStatus: "unknown", authEmail: nil,
+                                  installed: true, version: nil, status: "", message: nil,
+                                  authStatus: "unknown", authType: nil, authLabel: nil, authEmail: nil,
+                                  usageUnavailableMessage: nil,
                                   canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
                                   supportsPlanMode: false, models: [])
     let quota = FfiQuotaAccount(sourceLabel: "A quota", accountId: "a", driver: "test", email: nil, plan: nil, windows: [])
@@ -2167,7 +2169,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Antigravity thread starting at Auto (no options) picks up catalog reasoningOptionId ("thought_level").
     let agyProvider = FfiProviderEntry(
         instanceId: "agy-1", driver: "antigravity", displayName: "Antigravity", enabled: true,
-        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
         canAuthenticate: true, canLogout: true, canInstall: false, isDefault: false,
         supportsPlanMode: true,
         models: [
@@ -2294,7 +2298,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // Canonical modelSelection lacking a provider hint preserves its explicit instanceId when missing from the catalog.
     let codexPersonal = FfiProviderEntry(
         instanceId: "codex-personal", driver: "codex", displayName: "Codex Personal", enabled: true,
-        installed: true, version: nil, status: "ready", authStatus: "authenticated", authEmail: nil,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "authenticated", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
         canAuthenticate: true, canLogout: true, canInstall: true, isDefault: false,
         supportsPlanMode: true, models: [.init(slug: "gpt-5", name: "GPT-5", reasoningOptionId: nil, reasoningOptions: [], excludedReasoningOptionIds: [])]
     )
@@ -2366,7 +2372,9 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     // ACP mode descriptor with id "variant" is excluded from effort reading and writing, preserving the mode option.
     let acpModeProvider = FfiProviderEntry(
         instanceId: "acp-1", driver: "acp", displayName: "ACP Agent", enabled: true,
-        installed: true, version: nil, status: "ready", authStatus: "unknown", authEmail: nil,
+        installed: true, version: nil, status: "ready", message: nil,
+        authStatus: "unknown", authType: nil, authLabel: nil, authEmail: nil,
+        usageUnavailableMessage: nil,
         canAuthenticate: false, canLogout: false, canInstall: false, isDefault: false,
         supportsPlanMode: false,
         models: [
@@ -2808,6 +2816,103 @@ private func seed(_ id: String, in vault: LoginKeychainStore, url: String = "htt
     precondition(store.resolvedMenuBindingsById["view.toggleTerminal"]?.displayShortcut == "⌘J", "disconnect must restore default menu shortcuts")
 }
 
+@MainActor
+private func checkProviderAuthExpiryAndRecovery() async throws {
+    let core = Core(noPointer: .init())
+    let harness = MemoryKeychain()
+    let vault = harness.store
+    let a = try seed("A", in: vault)
+    let settingsHold = Gate()
+    core.settingsByEnv = ["A": #"{}"#]
+    core.settingsGate = settingsHold
+    let store = try ClientStore(core: core, credentials: vault, autoConnectFirstProfile: false)
+    store.connectProfile(a)
+    let obs = core.observers.last!
+    obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    obs.onSessionPermissionsUpdated(permissions: ["providers:manage"])
+    await drainObserver()
+
+    // Direct provider auth operations work on a live connection with `providers:manage` even before Settings JSON loads.
+    precondition(store.canOperateServerProviders && store.providerOperateDisabledReason == nil)
+    precondition(!store.canManageServerProviders)
+    core.settingsGate = nil
+    settingsHold.finish()
+
+    let expiredCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true,
+        installed: true, version: "0.105.0", status: "error",
+        message: "OAuth refresh token was revoked. Sign in again.",
+        authStatus: "unauthenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: "HTTP 401 unauthorized",
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [expiredCodex], quotaAccounts: [])
+    obs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live,
+        snapshotSequence: 1,
+        generation: 1,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 1)
+        ],
+        threads: [
+            .init(
+                id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil
+            ),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectThread("t1")?.value
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil
+    ))
+    await drainObserver()
+
+    precondition(store.providersRequiringReauth.map(\.instanceId) == ["codex"])
+    let threadProvider = store.provider(forThread: store.activeThread)
+    precondition(threadProvider?.instanceId == "codex" && threadProvider?.isReauthRequired == true)
+    precondition(threadProvider?.threadAuthNotice?.kind == .reauthRequired)
+
+    // Requesting provider settings records focus target and clears cleanly on disconnect.
+    store.requestProviderSettings(focusInstanceId: "codex", autoStartAuth: true)
+    precondition(store.pendingSettingsSection == "serverProviders")
+    precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthAutoStart)
+
+    // Recovery snapshot clears reauth state even if usageLimits still carries a stale 401 message.
+    let recoveredCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true,
+        installed: true, version: "0.105.0", status: "ready", message: nil,
+        authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: "HTTP 401 unauthorized",
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [recoveredCodex], quotaAccounts: [])
+    await drainObserver()
+
+    precondition(store.providersRequiringReauth.isEmpty)
+    precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
+    precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
+
+    // Read-only session disables provider auth with a visible reason.
+    obs.onSessionPermissionsUpdated(permissions: ["orchestration:read"])
+    await drainObserver()
+    precondition(!store.canOperateServerProviders)
+    precondition(store.providerOperateDisabledReason?.contains("providers:manage") == true)
+
+    store.disconnect()
+    precondition(store.pendingProviderAuthInstanceId == nil && !store.pendingProviderAuthAutoStart)
+}
+
 try await check()
 try await checkPairing()
 try await checkDualSessions()
@@ -2819,4 +2924,5 @@ try await checkDraftDebounceAndLifecycleFlush()
 try await checkSendSelectionAndFailureRaces()
 try await checkStaleFailurePreservesNewerDraftAndGatesSwitchCommands()
 try await checkComposerStateRichSendAndErrorSurfacing()
-print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state and durable pairing ownership checks passed.")
+try await checkProviderAuthExpiryAndRecovery()
+print("Native connection, selection, settings, worktree, rich-send, thread-delta, user-input, draft-flush, composer-state, provider-auth-expiry and durable pairing ownership checks passed.")

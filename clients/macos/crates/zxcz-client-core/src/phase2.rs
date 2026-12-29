@@ -112,7 +112,7 @@ impl From<ProviderModelView> for FfiProviderModel {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiProviderEntry {
     pub instance_id: String,
     pub driver: String,
@@ -121,8 +121,12 @@ pub struct FfiProviderEntry {
     pub installed: bool,
     pub version: Option<String>,
     pub status: String,
+    pub message: Option<String>,
     pub auth_status: String,
+    pub auth_type: Option<String>,
+    pub auth_label: Option<String>,
     pub auth_email: Option<String>,
+    pub usage_unavailable_message: Option<String>,
     pub can_authenticate: bool,
     pub can_logout: bool,
     pub can_install: bool,
@@ -141,8 +145,12 @@ impl From<ProviderCatalogEntry> for FfiProviderEntry {
             installed: p.installed,
             version: p.version,
             status: p.status,
+            message: p.message,
             auth_status: p.auth_status,
+            auth_type: p.auth_type,
+            auth_label: p.auth_label,
             auth_email: p.auth_email,
+            usage_unavailable_message: p.usage_unavailable_message,
             can_authenticate: p.can_authenticate,
             can_logout: p.can_logout,
             can_install: p.can_install,

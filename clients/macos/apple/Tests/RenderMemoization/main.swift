@@ -136,4 +136,94 @@ private func checkRunSpeedBaselineOnExistingRun() {
 checkSidebarGroupingCache()
 checkServerSettingsCache()
 checkRunSpeedBaselineOnExistingRun()
-print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline) passed.")
+// Provider auth expiry & re-authentication detection (#468 parity)
+precondition(ProviderAuthHealth.isAuthExpiredMessage("OAuth refresh token was revoked"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("invalid_grant: refresh token expired"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("HTTP 401 unauthorized"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("authentication_error: token has expired"))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("Session expired. Sign in again."))
+precondition(ProviderAuthHealth.isAuthExpiredMessage("Unauthorized request"))
+
+// Non-auth HTTP/gateway errors and quota-scoped unauthorized must NOT trigger false expiry.
+precondition(!ProviderAuthHealth.isAuthExpiredMessage(nil))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("   "))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 403 Forbidden: unauthorized"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 429 rate limited: invalid_grant"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("HTTP 503 service unavailable"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("502 Bad Gateway"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("Unauthorized to read usage quota for this plan"))
+precondition(!ProviderAuthHealth.isAuthExpiredMessage("Network timeout ECONNRESET"))
+
+// Reauth precedence, usage-only expiry, and reverse recovery.
+precondition(
+    ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: "OAuth token expired", usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "unauthenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
+    )
+)
+// Recovery: once authStatus returns to "authenticated" and message clears, stale usageUnavailableMessage must NOT keep reauth stuck.
+precondition(
+    !ProviderAuthHealth.isReauthRequired(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
+    )
+)
+precondition(
+    !ProviderAuthHealth.isReauthRequired(
+        enabled: false, installed: true, authStatus: "unauthenticated",
+        message: "HTTP 401 unauthorized", usageUnavailableMessage: nil
+    )
+)
+precondition(!ProviderAuthHealth.isSignedIn(authStatus: "authenticated", reauthRequired: true))
+precondition(ProviderAuthHealth.isSignedIn(authStatus: "authenticated", reauthRequired: false))
+precondition(ProviderAuthHealth.isSignedIn(authStatus: "unknown", reauthRequired: false, authFlowPhase: "succeeded"))
+
+let expiredSummary = ProviderAuthHealth.summary(
+    driver: "codex", enabled: true, installed: true, status: "warning",
+    authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+    message: "Refresh token was revoked", usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: true, canLogout: true
+)
+precondition(expiredSummary.statusKind == .error)
+precondition(expiredSummary.reauthRequired && expiredSummary.needsSignIn && !expiredSummary.isSignedIn)
+precondition(expiredSummary.actionTitle == "Re-authenticate")
+precondition(expiredSummary.headline == "Re-authentication required · ChatGPT Plus")
+
+let recoveredSummary = ProviderAuthHealth.summary(
+    driver: "codex", enabled: true, installed: true, status: "ready",
+    authStatus: "authenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+    message: nil, usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: true, canLogout: true
+)
+precondition(recoveredSummary.statusKind == .ready)
+precondition(!recoveredSummary.reauthRequired && !recoveredSummary.needsSignIn && recoveredSummary.isSignedIn)
+precondition(recoveredSummary.actionTitle == "Setup")
+
+let agyUnchecked = ProviderAuthHealth.summary(
+    driver: "antigravity", enabled: true, installed: true, status: "warning",
+    authStatus: "unknown", authType: "oauth-personal", authLabel: nil,
+    message: nil, usageUnavailableMessage: nil,
+    canAuthenticate: true, canInstall: false, canLogout: true
+)
+precondition(agyUnchecked.statusKind == .neutral && agyUnchecked.headline == "Installed · Sign-in not checked")
+
+let notice = ProviderAuthHealth.threadAuthNotice(
+    instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+    authStatus: "unauthenticated", message: "HTTP 401 unauthorized", usageUnavailableMessage: nil,
+    canAuthenticate: true
+)
+precondition(notice?.kind == .reauthRequired && notice?.canAuthenticate == true)
+let clearedNotice = ProviderAuthHealth.threadAuthNotice(
+    instanceId: "codex", displayName: "Codex", enabled: true, installed: true,
+    authStatus: "authenticated", message: nil, usageUnavailableMessage: "HTTP 401 unauthorized",
+    canAuthenticate: true
+)
+precondition(clearedNotice == nil)
+
+print("Render memoization tests (sidebar grouping, settings decode cache, run speed baseline, provider auth health) passed.")

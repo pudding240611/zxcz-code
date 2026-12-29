@@ -150,12 +150,18 @@ private struct WorkspaceSessionPane: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    private struct ActiveProviderAuthSheet: Identifiable {
+        let provider: FfiProviderEntry
+        let autoStartAuth: Bool
+        var id: String { provider.instanceId }
+    }
     @State private var composerHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
     @State private var isThreadDropTargeted: Bool = false
@@ -174,6 +180,8 @@ private struct WorkspaceSessionPane: View {
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
     @State private var showModelPopover: Bool = false
+    @State private var activeProviderAuthSheet: ActiveProviderAuthSheet? = nil
+    @State private var dismissedProviderNotices: [String: String] = [:]
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
@@ -204,15 +212,51 @@ private struct WorkspaceSessionPane: View {
             }
             let paneError = isPrimary ? store.primaryError : store.secondaryError
             if let error = paneError {
+                let errorMatchesAuthExpiry = ProviderAuthHealth.isAuthExpiredMessage(error)
+                let threadProvider = store.provider(forThread: thread)
+                let unrecoveredThreadProvider: FfiProviderEntry? = {
+                    guard errorMatchesAuthExpiry,
+                          let candidate = threadProvider,
+                          candidate.isReauthRequired || (candidate.enabled && candidate.installed && candidate.authStatus == "unauthenticated")
+                    else {
+                        return nil
+                    }
+                    return candidate
+                }()
+                let showOpenProvidersFallback = errorMatchesAuthExpiry
+                    && unrecoveredThreadProvider == nil
+                    && !store.providersRequiringReauth.isEmpty
                 HStack(spacing: AppSpacing.sm) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(theme.statusWarning)
+                        .foregroundStyle(unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning)
                     Text(error)
                         .font(AppTypography.caption)
                         .foregroundStyle(theme.textPrimary.opacity(0.92))
                         .lineLimit(2)
                     Spacer()
+                    if let target = unrecoveredThreadProvider {
+                        if target.canAuthenticate && store.canOperateServerProviders {
+                            Button("Re-authenticate") {
+                                activeProviderAuthSheet = ActiveProviderAuthSheet(provider: target, autoStartAuth: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.statusDanger)
+                            .controlSize(.mini)
+                        } else {
+                            Button("Open Providers") {
+                                openProviderSettings(focusInstanceId: target.instanceId, autoStartAuth: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    } else if showOpenProvidersFallback {
+                        Button("Open Providers") {
+                            openProviderSettings(focusInstanceId: nil, autoStartAuth: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                     Button {
                         if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
                     } label: {
@@ -226,10 +270,15 @@ private struct WorkspaceSessionPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, AppSpacing.lg)
                 .padding(.vertical, 7)
-                .background(theme.statusWarning.opacity(0.08))
+                .background((unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning).opacity(0.08))
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(theme.statusWarning.opacity(0.18)).frame(height: 0.75)
+                    Rectangle().fill((unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning).opacity(0.20)).frame(height: 0.75)
                 }
+            }
+            if let threadProvider = store.provider(forThread: thread),
+               let notice = threadProvider.threadAuthNotice,
+               dismissedProviderNotices[notice.instanceId] != notice.dismissSignature {
+                providerAuthBanner(notice: notice, provider: threadProvider)
             }
             if let thread, let visit = draft.visit {
                 sessionBody(thread, visit: visit)
@@ -343,6 +392,17 @@ private struct WorkspaceSessionPane: View {
             slashCommandsTask = nil
             providerSlashCommands = []
             loadedSlashCommands = false
+            dismissedProviderNotices.removeAll()
+            activeProviderAuthSheet = nil
+        }
+        .onChange(of: store.providers.compactMap { $0.threadAuthNotice?.dismissSignature }) { _, _ in
+            let activeSignatures = Dictionary(uniqueKeysWithValues: store.providers.compactMap { provider -> (String, String)? in
+                guard let notice = provider.threadAuthNotice else { return nil }
+                return (notice.instanceId, notice.dismissSignature)
+            })
+            dismissedProviderNotices = dismissedProviderNotices.filter { key, sig in
+                activeSignatures[key] == sig
+            }
         }
         .onChange(of: canAct) { _, value in
             if value, surface == .changes, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
@@ -816,7 +876,7 @@ private struct WorkspaceSessionPane: View {
             .disabled(!canAct)
             .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                 TwoColumnModelPickerPopover(
-                    providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
+                    providers: store.providers.filter { $0.enabled && (!$0.models.isEmpty || $0.threadAuthNotice != nil) },
                     currentProviderInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
                     currentModelLabel: thread.modelSelection?.model ?? thread.modelLabel,
                     isTurnRunning: thread.activeRunId != nil,
@@ -824,6 +884,17 @@ private struct WorkspaceSessionPane: View {
                     allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
                     onRefreshProviders: { store.refreshServerProviders() },
                     onRefreshUsageLimits: { store.refreshUsageLimits(force: false) },
+                    onAuthenticateProvider: { provider in
+                        showModelPopover = false
+                        if provider.canAuthenticate && store.canOperateServerProviders {
+                            activeProviderAuthSheet = ActiveProviderAuthSheet(
+                                provider: provider,
+                                autoStartAuth: provider.isReauthRequired
+                            )
+                        } else {
+                            openProviderSettings(focusInstanceId: provider.instanceId, autoStartAuth: false)
+                        }
+                    },
                     onSelect: { provider, model in
                         showModelPopover = false
                         guard owns(visit), canAct else { return }
@@ -1150,6 +1221,89 @@ private struct WorkspaceSessionPane: View {
             if let tid = threadId {
                 ThreadFamilySheet(threadId: tid, isSecondary: !isPrimary).environment(store)
             }
+        }
+        .sheet(item: $activeProviderAuthSheet) { item in
+            ProviderAuthSheet(provider: item.provider, autoStartAuth: item.autoStartAuth)
+                .environment(store)
+        }
+    }
+
+    private func openProviderSettings(focusInstanceId: String?, autoStartAuth: Bool) {
+        store.requestProviderSettings(focusInstanceId: focusInstanceId, autoStartAuth: autoStartAuth)
+        openSettings()
+        NotificationCenter.default.post(
+            name: Notification.Name("zxcz.openSettingsSection"),
+            object: SettingsSection.serverProviders.rawValue
+        )
+    }
+
+    @ViewBuilder
+    private func providerAuthBanner(notice: ThreadProviderAuthNotice, provider: FfiProviderEntry) -> some View {
+        let isExpired = notice.kind == .reauthRequired
+        let accentColor = isExpired ? theme.statusDanger : theme.statusWarning
+        let titleColor = isExpired ? theme.statusDangerText : theme.statusWarningText
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(accentColor)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(notice.headline)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                if let detail = notice.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(AppTypography.caption)
+                        .foregroundStyle(theme.textPrimary.opacity(0.88))
+                        .lineLimit(2)
+                }
+            }
+            .help(notice.detail ?? notice.headline)
+            Spacer(minLength: 8)
+            if notice.canAuthenticate && store.canOperateServerProviders {
+                Button(isExpired ? "Re-authenticate" : "Sign In") {
+                    activeProviderAuthSheet = ActiveProviderAuthSheet(
+                        provider: provider,
+                        autoStartAuth: isExpired
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isExpired ? theme.statusDanger : theme.accent)
+                .controlSize(.mini)
+            } else {
+                Button("Open Providers") {
+                    openProviderSettings(focusInstanceId: provider.instanceId, autoStartAuth: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help(store.providerOperateDisabledReason ?? "Inspect provider authentication in Settings")
+            }
+            Button {
+                store.refreshServerProviders()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+            .disabled(store.isRefreshingProviders)
+            .help("Refresh provider status")
+            Button {
+                dismissedProviderNotices[notice.instanceId] = notice.dismissSignature
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+            .help("Dismiss notice")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, 7)
+        .background(accentColor.opacity(isExpired ? 0.10 : 0.08))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(accentColor.opacity(0.22)).frame(height: 0.75)
         }
     }
 

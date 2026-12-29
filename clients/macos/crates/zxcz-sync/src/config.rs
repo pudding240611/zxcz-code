@@ -28,8 +28,16 @@ pub struct ProviderCatalogEntry {
     pub installed: bool,
     pub version: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
     pub auth_status: String,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub auth_label: Option<String>,
     pub auth_email: Option<String>,
+    #[serde(default)]
+    pub usage_unavailable_message: Option<String>,
     pub can_authenticate: bool,
     pub can_logout: bool,
     pub can_install: bool,
@@ -224,14 +232,40 @@ impl ServerConfigStore {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let message = p
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let auth = p.get("auth");
                 let auth_status = auth
                     .and_then(|a| a.get("status"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let auth_type = auth
+                    .and_then(|a| a.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let auth_label = auth
+                    .and_then(|a| a.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let auth_email = auth
                     .and_then(|a| a.get("email").or_else(|| a.get("label")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let usage_unavailable_message = p
+                    .get("usageLimits")
+                    .and_then(|u| u.get("unavailable"))
+                    .and_then(|u| u.get("message"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -291,8 +325,12 @@ impl ServerConfigStore {
                     installed,
                     version,
                     status,
+                    message,
                     auth_status,
+                    auth_type,
+                    auth_label,
                     auth_email,
+                    usage_unavailable_message,
                     can_authenticate,
                     can_logout,
                     can_install,
@@ -1049,6 +1087,100 @@ mod tests {
         assert!(after[0].installed);
         assert!(after[0].can_install && after[0].can_authenticate);
         assert_eq!(after[0].auth_status, "unauthenticated");
+    }
+
+    #[test]
+    fn providers_extract_auth_expiry_diagnostics_and_clear_message_on_recovery_delta() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.25"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "error",
+                            "message": "OAuth refresh token was revoked. Sign in again.",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": {
+                                "status": "unauthenticated",
+                                "type": "chatgpt",
+                                "label": "ChatGPT Plus",
+                                "email": "dev@example.com",
+                                "canLogout": true
+                            },
+                            "usageLimits": {
+                                "unavailable": {
+                                    "message": "HTTP 401 unauthorized"
+                                }
+                            },
+                            "models": []
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        let before = store.providers();
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            before[0].message.as_deref(),
+            Some("OAuth refresh token was revoked. Sign in again.")
+        );
+        assert_eq!(before[0].auth_type.as_deref(), Some("chatgpt"));
+        assert_eq!(before[0].auth_label.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(
+            before[0].usage_unavailable_message.as_deref(),
+            Some("HTTP 401 unauthorized")
+        );
+
+        // Recovery delta clears `message` and restores `authenticated`.
+        let recovery_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [
+                    {
+                        "instanceId": "codex",
+                        "driver": "codex",
+                        "displayName": "Codex",
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "auth": {
+                            "status": "authenticated",
+                            "type": "chatgpt",
+                            "label": "ChatGPT Plus",
+                            "email": "dev@example.com",
+                            "canLogout": true
+                        },
+                        "usageLimits": {
+                            "windows": []
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(recovery_raw).unwrap()));
+        let after = store.providers();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "ready");
+        assert_eq!(after[0].auth_status, "authenticated");
+        assert_eq!(after[0].message, None);
+        assert_eq!(after[0].usage_unavailable_message, None);
     }
 
     #[test]

@@ -362,6 +362,8 @@ final class ClientStore {
     }
 
     var pendingSettingsSection: String?
+    var pendingProviderAuthInstanceId: String?
+    var pendingProviderAuthAutoStart: Bool = false
 
     var canEditServerSettings: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && canWriteServerSettings
@@ -369,6 +371,45 @@ final class ClientStore {
 
     var canManageServerProviders: Bool {
         isLiveConnection && hasLoadedServerSettingsForActiveProfile && !isLoadingServerSettings && (sessionPermissions?.contains("providers:manage") == true)
+    }
+
+    /// Direct provider auth/install RPCs only require a live connection and `providers:manage`,
+    /// so thread-level re-authentication works even before opening Settings.
+    var canOperateServerProviders: Bool {
+        isLiveConnection && (sessionPermissions?.contains("providers:manage") == true)
+    }
+
+    var providerOperateDisabledReason: String? {
+        if activeProfile == nil {
+            return "Connect to a paired server to manage provider authentication."
+        }
+        if !isLiveConnection {
+            return "Waiting for a live connection before authenticating providers."
+        }
+        if sessionPermissions == nil {
+            return "Checking session permissions…"
+        }
+        if sessionPermissions?.contains("providers:manage") != true {
+            return "Read-only session: authenticating providers requires the providers:manage permission."
+        }
+        return nil
+    }
+
+    var providersRequiringReauth: [FfiProviderEntry] {
+        providers.filter(\.isReauthRequired)
+    }
+
+    func provider(forThread thread: FfiThreadDetailViewModel?) -> FfiProviderEntry? {
+        guard let thread else { return nil }
+        let candidateId = thread.modelSelection?.instanceId ?? thread.providerInstanceId
+        guard let candidateId, !candidateId.isEmpty else { return nil }
+        return providers.first(where: { $0.instanceId == candidateId })
+    }
+
+    func requestProviderSettings(focusInstanceId: String? = nil, autoStartAuth: Bool = false) {
+        pendingSettingsSection = "serverProviders"
+        pendingProviderAuthInstanceId = focusInstanceId
+        pendingProviderAuthAutoStart = focusInstanceId != nil && autoStartAuth
     }
 
     var serverSettingsWriteDisabledReason: String? {
@@ -592,6 +633,8 @@ final class ClientStore {
         }
         providers = []
         quotaAccounts = []
+        pendingProviderAuthInstanceId = nil
+        pendingProviderAuthAutoStart = false
         serverKeybindings = []
         let defaultBindings = MenuShortcutResolver.resolve(serverRules: [])
         resolvedMenuBindings = defaultBindings
