@@ -3563,10 +3563,16 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           ],
           profileId: "prof-exhausted",
         });
+        const reviewModel = {
+          slug: "gpt-5-review-only",
+          name: "Review Only",
+          isCustom: false,
+          capabilities: null,
+        };
         const reviewAccount = makeProvider({
           id: "codex_review_obs",
           driver: codexDriver,
-          models: [model],
+          models: [reviewModel],
           windows: [
             {
               id: "primary",
@@ -3621,7 +3627,7 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             primaryOrchestrator: { instanceId: softAccount.instanceId, model: "gpt-6.2-sol" },
             roleBindings: {
               review: {
-                primary: { instanceId: reviewAccount.instanceId, model: "gpt-6.2-sol" },
+                primary: { instanceId: reviewAccount.instanceId, model: reviewModel.slug },
                 fallbacks: [],
               },
             },
@@ -3747,7 +3753,31 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           const agyObs = snap2.accounts.find((a) => a.driverKind === agyDriver);
           const softNoTargetObs = snap2.accounts.find((a) => a.slotId === "codex#1");
           assert.notInclude([...(agyObs?.skipReasons ?? [])], "quota_exhausted");
+          assert.deepEqual(agyObs?.fiveHourWindow, { remainingPercent: 90, resetsAt });
           assert.notInclude([...(softNoTargetObs?.skipReasons ?? [])], "soft_threshold_handoff");
+
+          // A reviewer-bound instance that still serves the primary model is NOT review_isolated
+          // because primary routing can still fall back to it when the primary account exhausts.
+          const sharedModelReviewer = makeProvider({
+            id: "codex_review_obs",
+            driver: codexDriver,
+            models: [model, reviewModel],
+            windows: [
+              {
+                id: "primary",
+                label: "5h window",
+                kind: "session",
+                usedPercent: 15,
+                windowDurationMins: 300,
+                resetsAt,
+              },
+            ],
+            profileId: "prof-review-shared",
+          });
+          yield* Ref.set(providersRef, [softAccount, sharedModelReviewer]);
+          const snap3 = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const sharedReviewerObs = snap3.accounts.find((a) => a.slotId === "codex#2");
+          assert.notInclude([...(sharedReviewerObs?.skipReasons ?? [])], "review_isolated");
         }).pipe(Effect.provide(layer));
       }),
   );
