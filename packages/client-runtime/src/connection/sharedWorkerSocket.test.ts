@@ -373,6 +373,97 @@ describe("SharedWorkerSocket", () => {
         expect(upstreams).toHaveLength(4);
         expect(yield* hub.activeUpstreamCount).toBe(4);
 
+        // Repeated query keys must preserve value order because servers read searchParams.get(key).
+        const [dup1Client, dup1Hub] = makePortPair();
+        const [dup2Client, dup2Hub] = makePortPair();
+        yield* hub.attachPort("dup-1", dup1Hub);
+        yield* hub.attachPort("dup-2", dup2Hub);
+        dup1Client.postMessage({
+          type: "attach",
+          clientToken: "d1",
+          channelKey: "ignored",
+          url: "wss://env-d.example/ws?orchestrationProtocol=bad&orchestrationProtocol=good",
+        });
+        dup2Client.postMessage({
+          type: "attach",
+          clientToken: "d2",
+          channelKey: "ignored",
+          url: "wss://env-d.example/ws?orchestrationProtocol=good&orchestrationProtocol=bad",
+        });
+        expect(upstreams).toHaveLength(6);
+        expect(yield* hub.activeUpstreamCount).toBe(6);
+
+        // Two logical sockets sharing one physical MessagePort: heartbeat_timeout on one must NOT
+        // close the shared MessagePort while the sibling socket is still active.
+        const [sharedClient1, sharedHub1] = makePortPair();
+        const [sharedClient2, sharedHub2] = makePortPair();
+        let closedPort1Count = 0;
+        const trackedSharedClient1: SharedSocketPortLike = {
+          ...sharedClient1,
+          close: () => {
+            closedPort1Count += 1;
+          },
+        };
+        yield* hub.attachPort("multi-port-1", sharedHub1);
+        yield* hub.attachPort("multi-port-2", sharedHub2);
+        const multiPorts: Array<SharedSocketPortLike> = [trackedSharedClient1, sharedClient2];
+        let multiConnectCalls = 0;
+        const { webSocketConstructor: multiCtor } = makeSharedWorkerWebSocketConstructor({
+          fallbackConstructor: () => {
+            throw new Error("fallback should not be called");
+          },
+          connectPort: () => {
+            multiConnectCalls += 1;
+            return multiPorts.shift() ?? null;
+          },
+        });
+        const logicalA = multiCtor("wss://env-multi-a.example/ws");
+        const logicalB = multiCtor("wss://env-multi-b.example/ws");
+        upstreams[6]!.open();
+        upstreams[7]!.open();
+        expect(logicalA.readyState).toBe(1);
+        expect(logicalB.readyState).toBe(1);
+        expect(multiConnectCalls).toBe(1);
+
+        // Evict only logicalA via heartbeat_timeout on its connectionId.
+        const connAId = yield* hub.leaderForChannel("wss://env-multi-a.example/ws");
+        expect(connAId).toBeTruthy();
+        sharedHub1.postMessage({
+          type: "close",
+          connectionId: connAId!,
+          channelKey: "wss://env-multi-a.example/ws",
+          code: 4000,
+          reason: "heartbeat_timeout",
+        });
+        expect(logicalA.readyState).toBe(3);
+        expect(logicalB.readyState).toBe(1);
+        expect(closedPort1Count).toBe(0);
+
+        // Sibling logicalB still receives messages over the intact shared MessagePort.
+        const receivedByB: Array<unknown> = [];
+        logicalB.addEventListener("message", (event) => {
+          receivedByB.push((event as { readonly data: unknown }).data);
+        });
+        upstreams[7]!.deliver('{"_tag":"Pong"}');
+        expect(receivedByB).toEqual(['{"_tag":"Pong"}']);
+
+        // Once logicalB also times out (no remaining logical sockets on port1), port1 is closed
+        // and the next socket transparently acquires port2.
+        const connBId = yield* hub.leaderForChannel("wss://env-multi-b.example/ws");
+        sharedHub1.postMessage({
+          type: "close",
+          connectionId: connBId!,
+          channelKey: "wss://env-multi-b.example/ws",
+          code: 4000,
+          reason: "heartbeat_timeout",
+        });
+        expect(logicalB.readyState).toBe(3);
+        expect(closedPort1Count).toBe(1);
+
+        const logicalC = multiCtor("wss://env-multi-a.example/ws");
+        expect(multiConnectCalls).toBe(2);
+        expect(logicalC.readyState).toBe(1);
+
         // pagehide transitions local proxy to CLOSED, invalidates the closed MessagePort,
         // and subsequent reconnects acquire a fresh MessagePort from connectPort().
         const [tabClient1, tabHub1] = makePortPair();

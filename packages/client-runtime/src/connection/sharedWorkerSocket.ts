@@ -162,12 +162,25 @@ export function isShareableSocketUrl(
 function canonicalChannelKey(url: string): string {
   try {
     const parsed = new URL(url);
-    const params = [...parsed.searchParams.entries()].sort(
-      ([keyA, valA], [keyB, valB]) => keyA.localeCompare(keyB) || valA.localeCompare(valB),
-    );
-    const query = params
-      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-      .join("&");
+    const grouped = new Map<string, Array<string>>();
+    for (const [k, v] of parsed.searchParams.entries()) {
+      let values = grouped.get(k);
+      if (values === undefined) {
+        values = [];
+        grouped.set(k, values);
+      }
+      // Preserve value order per repeated key because servers read searchParams.get(key) (first value).
+      values.push(v);
+    }
+    const sortedKeys = [...grouped.keys()].sort((a, b) => a.localeCompare(b));
+    const parts: Array<string> = [];
+    for (const key of sortedKeys) {
+      const encodedKey = encodeURIComponent(key);
+      for (const value of grouped.get(key)!) {
+        parts.push(`${encodedKey}=${encodeURIComponent(value)}`);
+      }
+    }
+    const query = parts.join("&");
     return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}`;
   } catch {
     return url;
@@ -754,10 +767,34 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     };
   }
 
-  const invalidatePort = (target: SharedSocketPortLike) => {
+  const liveSocketsByPort = new Map<SharedSocketPortLike, Set<string>>();
+
+  const registerLogicalSocket = (target: SharedSocketPortLike, token: string) => {
+    let set = liveSocketsByPort.get(target);
+    if (set === undefined) {
+      set = new Set();
+      liveSocketsByPort.set(target, set);
+    }
+    set.add(token);
+  };
+
+  const unregisterLogicalSocket = (target: SharedSocketPortLike, token: string) => {
+    const set = liveSocketsByPort.get(target);
+    if (set === undefined) return;
+    set.delete(token);
+    if (set.size === 0) {
+      liveSocketsByPort.delete(target);
+    }
+  };
+
+  const invalidatePort = (target: SharedSocketPortLike, force = false) => {
+    if (!force && (liveSocketsByPort.get(target)?.size ?? 0) > 0) {
+      return;
+    }
     if (activePort === target) {
       activePort = null;
     }
+    liveSocketsByPort.delete(target);
     try {
       target.close?.();
     } catch {
@@ -797,6 +834,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
       ? options.channelKeyForUrl(url)
       : canonicalChannelKey(url);
     const clientToken = `tok-${++nextClientTokenSeq}`;
+    registerLogicalSocket(port, clientToken);
     const listeners = new Map<string, Set<(event: unknown) => void>>();
     let connectionId: string | null = null;
     let readyState = 0; // CONNECTING
@@ -827,7 +865,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
           // Ignore teardown errors on page unload.
         }
       }
-      invalidatePort(port);
+      invalidatePort(port, true);
       emit("close", {
         type: "close",
         code: 1001,
@@ -838,6 +876,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
     const cleanup = () => {
       ackTimeoutFiber.interruptUnsafe();
+      unregisterLogicalSocket(port, clientToken);
       port.removeEventListener("message", onPortMessage);
       if (lifecycleTarget !== null) {
         lifecycleTarget.removeEventListener("pagehide", onPageHide);
@@ -848,7 +887,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     const switchToDirectFallback = () => {
       if (closed || connectionId !== null || fallbackSocket !== null) return;
       cleanup();
-      invalidatePort(port);
+      invalidatePort(port, true);
       const direct = options.fallbackConstructor(url, protocols);
       fallbackSocket = direct;
       direct.addEventListener("open", (event) => {
@@ -955,7 +994,7 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     } catch {
       closed = true;
       cleanup();
-      invalidatePort(port);
+      invalidatePort(port, true);
       return options.fallbackConstructor(url, protocols);
     }
 
