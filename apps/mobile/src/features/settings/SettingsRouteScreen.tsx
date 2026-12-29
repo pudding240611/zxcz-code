@@ -1,6 +1,8 @@
+import { useAtomValue } from "@effect/atom-react";
 import { dispatchCopy } from "@t3tools/client-runtime/state/dispatch-console";
 import { memoryCopy } from "@t3tools/client-runtime/state/memory";
 import { AuthMemoryReadScope } from "@t3tools/contracts";
+import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentsWithScope } from "../../state/session";
 import {
   navigationCustomizationAvailable,
@@ -35,6 +37,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import type { SettingsPageTarget } from "./components/settings-page-targets";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import { countProvidersRequiringReauth } from "./providerAuthExpiry";
 import { filterSettingsSections } from "./settings-search";
 import { usePaneRole } from "../../components/ui/Pane";
 import { useGT, useMessages } from "gt-react-native";
@@ -242,6 +245,16 @@ function useSettingsIndexSections(): SettingsListSection[] {
   const gt = useGT();
   const messages = useMessages();
   const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
+  const expiredProviderCount = selectedTargets.reduce(
+    (total, target) =>
+      total +
+      countProvidersRequiringReauth(
+        providersByEnvironment.get(target.environmentId) ?? [],
+        target.serverConfig.managedPolicy,
+      ),
+    0,
+  );
   const memoryReaders = useEnvironmentsWithScope(selectedTargets, AuthMemoryReadScope);
   const hasMemory = selectedTargets.some(
     (target) =>
@@ -289,7 +302,16 @@ function useSettingsIndexSections(): SettingsListSection[] {
     {
       title: gt("Agents"),
       rows: [
-        serverPage("SettingsProviderAccounts", "person.crop.circle", gt("Providers")),
+        page("SettingsProviderAccounts", "person.crop.circle", gt("Providers"), {
+          disabled: noServerTargets,
+          ...(expiredProviderCount > 0
+            ? {
+                value: gt("{count, plural, one {{count} expired} other {{count} expired}}", {
+                  count: expiredProviderCount,
+                }),
+              }
+            : {}),
+        }),
         serverPage("SettingsThreads", "text.bubble", gt("Threads")),
         page("SettingsScheduledTasks", "clock", gt("Scheduled tasks")),
       ],

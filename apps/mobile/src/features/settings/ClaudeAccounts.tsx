@@ -28,6 +28,7 @@ import {
   planClaudeAccountSave,
   type ClaudeAccountDraft,
 } from "./claude-accounts";
+import { isProviderReauthRequired, providerAuthExpiryDetail } from "./providerAuthExpiry";
 import type { SettingsTarget } from "./settings-environment-filter";
 
 function useProviderInstanceMutation(environment: SettingsTarget) {
@@ -67,9 +68,11 @@ function useProviderInstanceMutation(environment: SettingsTarget) {
 export function ClaudeAccount({
   environment,
   provider,
+  highlighted = false,
 }: {
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
+  readonly highlighted?: boolean;
 }) {
   const gt = useGT();
   const [editing, setEditing] = useState(false);
@@ -77,15 +80,19 @@ export function ClaudeAccount({
   const instance = environment.serverConfig.settings.providerInstances[provider.instanceId];
   const configDir = claudeConfigDir(instance);
   const name = provider.displayName ?? "Claude";
+  const reauthRequired = isProviderReauthRequired(provider);
+  const expiryDetail = providerAuthExpiryDetail(provider);
   const status = !provider.enabled
     ? gt("Turned off")
-    : provider.auth.status === "authenticated"
-      ? gt("Signed in")
-      : provider.auth.status === "unauthenticated"
-        ? gt("Not signed in")
-        : !provider.installed
-          ? gt("Not installed")
-          : null;
+    : reauthRequired
+      ? gt("Re-authentication required")
+      : provider.auth.status === "authenticated"
+        ? gt("Signed in")
+        : provider.auth.status === "unauthenticated"
+          ? gt("Not signed in")
+          : !provider.installed
+            ? gt("Not installed")
+            : null;
   const removable =
     provider.instanceId !== DEFAULT_CLAUDE_INSTANCE_ID &&
     !isManagedSettingPath(
@@ -125,15 +132,40 @@ export function ClaudeAccount({
     );
   }
   return (
-    <View className="border-t border-border-subtle">
+    <View
+      className={
+        highlighted
+          ? "border-t border-border-subtle bg-danger-foreground/5"
+          : "border-t border-border-subtle"
+      }
+    >
       <View className="min-h-16 flex-row items-center gap-3 px-4 py-3">
         <View className="min-w-0 shrink grow gap-0.5">
           <Text textRole="body" className="text-foreground" numberOfLines={1}>
             {name}
           </Text>
-          <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
+          <Text
+            textRole="footnote"
+            className={reauthRequired ? "text-danger-foreground" : "text-foreground-muted"}
+            numberOfLines={2}
+          >
             {[status, configDir || gt("Default config folder")].filter(Boolean).join(" · ")}
           </Text>
+          {reauthRequired ? (
+            <>
+              {expiryDetail ? (
+                <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
+                  {expiryDetail}
+                </Text>
+              ) : null}
+              <Text textRole="footnote" className="text-foreground-muted">
+                {gt("Sign in again with the {cli} in this config folder on {environment}.", {
+                  cli: "Claude CLI",
+                  environment: environment.label,
+                })}
+              </Text>
+            </>
+          ) : null}
         </View>
         {editing ? null : (
           <Menu

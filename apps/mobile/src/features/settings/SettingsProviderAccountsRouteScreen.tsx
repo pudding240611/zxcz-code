@@ -16,8 +16,10 @@ import {
   providerSupportsUsageHistory,
   resolveProviderBillingKind,
   resolveProviderQuotaMode,
+  type EnvironmentId,
   type ProviderAuthResponse,
   type ProviderBillingKind,
+  type ProviderInstanceId,
   type ServerProvider,
   type UsageLimitSourceId,
 } from "@t3tools/contracts";
@@ -33,6 +35,7 @@ import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
+import { cn } from "../../lib/cn";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useNowMinuteMs } from "../../lib/clock";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -59,6 +62,12 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
+import {
+  canAuthenticateProviderInMobileApp,
+  isProviderAuthExpiryPendingRefresh,
+  isProviderReauthRequired,
+  providerAuthExpiryDetail,
+} from "./providerAuthExpiry";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 const CORE_ROUTABLE_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
@@ -68,11 +77,35 @@ const ROUTING_PRIORITY_PRESETS: ReadonlyArray<{ readonly id: string; readonly va
   { id: "priority:-50", value: -50 },
 ];
 
-export function SettingsProviderAccountsRouteScreen() {
+export function SettingsProviderAccountsRouteScreen({
+  route,
+}: {
+  route?: {
+    readonly params?: {
+      readonly environmentId?: EnvironmentId;
+      readonly instanceId?: ProviderInstanceId;
+    };
+  };
+} = {}) {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
-  const { selectedTargets } = useSettingsEnvironmentFilter();
-  const permittedEnvironments = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
+  const { availableTargets, selectedTargets } = useSettingsEnvironmentFilter();
+  const focusedEnvironmentId = route?.params?.environmentId;
+  const focusedInstanceId = route?.params?.instanceId;
+  const focusedTarget =
+    focusedEnvironmentId === undefined
+      ? undefined
+      : availableTargets.find((entry) => entry.environmentId === focusedEnvironmentId);
+  const displayedTargets = focusedTarget
+    ? [
+        focusedTarget,
+        ...selectedTargets.filter((entry) => entry.environmentId !== focusedTarget.environmentId),
+      ]
+    : selectedTargets;
+  const permittedEnvironments = useEnvironmentsWithScope(
+    displayedTargets,
+    AuthProvidersManageScope,
+  );
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
   return (
@@ -83,12 +116,12 @@ export function SettingsProviderAccountsRouteScreen() {
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        {selectedTargets.length === 0 ? (
+        {displayedTargets.length === 0 ? (
           <Text className="text-foreground-muted">
             <T>Select a connected environment.</T>
           </Text>
         ) : (
-          selectedTargets.map((environment) => (
+          displayedTargets.map((environment) => (
             <SettingsSection key={environment.environmentId} title={environment.label}>
               {!permittedEnvironments.has(environment.environmentId) ? (
                 <View className="gap-1 p-4">
@@ -106,6 +139,11 @@ export function SettingsProviderAccountsRouteScreen() {
                 <EnvironmentProviders
                   environment={environment}
                   providers={managedProviders(environment, providersByEnvironment)}
+                  focusedInstanceId={
+                    environment.environmentId === focusedEnvironmentId
+                      ? focusedInstanceId
+                      : undefined
+                  }
                 />
               )}
             </SettingsSection>
@@ -119,14 +157,25 @@ export function SettingsProviderAccountsRouteScreen() {
 function EnvironmentProviders({
   environment,
   providers,
+  focusedInstanceId,
 }: {
   readonly environment: SettingsTarget;
   readonly providers: ReadonlyArray<ServerProvider>;
+  readonly focusedInstanceId?: ProviderInstanceId | undefined;
 }) {
-  const accounts = providers.filter(canManageProvider);
+  const prioritizeFocused = (list: ReadonlyArray<ServerProvider>) =>
+    focusedInstanceId === undefined
+      ? list
+      : [
+          ...list.filter((provider) => provider.instanceId === focusedInstanceId),
+          ...list.filter((provider) => provider.instanceId !== focusedInstanceId),
+        ];
+  const accounts = prioritizeFocused(providers.filter(canManageProvider));
   // Claude has no in-app sign-in; each account is its own instance on a signed-in config folder.
-  const claudeAccounts = providers.filter(
-    (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
+  const claudeAccounts = prioritizeFocused(
+    providers.filter(
+      (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
+    ),
   );
   const canAddClaude = isManagedDriverAllowed(
     environment.serverConfig.managedPolicy,
@@ -140,6 +189,7 @@ function EnvironmentProviders({
           environment={environment}
           provider={provider}
           divider={index > 0}
+          highlighted={provider.instanceId === focusedInstanceId}
         />
       ))}
       {accounts.length === 0 ? (
@@ -148,7 +198,12 @@ function EnvironmentProviders({
         </Text>
       ) : null}
       {claudeAccounts.map((provider) => (
-        <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
+        <ClaudeAccount
+          key={provider.instanceId}
+          environment={environment}
+          provider={provider}
+          highlighted={provider.instanceId === focusedInstanceId}
+        />
       ))}
       {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
       {providers
@@ -567,19 +622,19 @@ function managedProviders(
 }
 
 function canManageProvider(provider: ServerProvider) {
-  return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
-  );
+  return canAuthenticateProviderInMobileApp(provider);
 }
 
 function ProviderAccount({
   environment,
   provider,
   divider,
+  highlighted = false,
 }: {
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
   readonly divider: boolean;
+  readonly highlighted?: boolean;
 }) {
   const gt = useGT();
   const environmentId = environment.environmentId;
@@ -602,15 +657,25 @@ function ProviderAccount({
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState({ id: "", values: {} as Record<string, string> });
+  const [authStartedAtCheckedAt, setAuthStartedAtCheckedAt] = useState<string | null>(null);
   const state = auth.data;
   const interaction = state?.interaction;
   const draftId = `${state?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
   const active =
     state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
+  const pendingRefreshAfterReauth = isProviderAuthExpiryPendingRefresh({
+    authPhase: state?.phase,
+    authStartedAtCheckedAt,
+    providerCheckedAt: provider.checkedAt,
+  });
+  const reauthRequired = !pendingRefreshAfterReauth && isProviderReauthRequired(provider);
+  const expiryDetail = providerAuthExpiryDetail(provider);
   const signedIn =
     provider.auth.status === "authenticated" ||
+    pendingRefreshAfterReauth ||
     (provider.auth.status === "unknown" && state?.phase === "succeeded");
+  const effectiveSignedIn = !reauthRequired && signedIn;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -680,7 +745,10 @@ function ProviderAccount({
     );
   }
   const name = provider.displayName ?? provider.driver;
-  const email = signedIn && !active && provider.enabled ? provider.auth.email?.trim() : undefined;
+  const email =
+    !active && provider.enabled && (signedIn || reauthRequired)
+      ? provider.auth.email?.trim()
+      : undefined;
   const methods = state?.methods ?? [];
   // The status line says why a provider that is missing or turned off can't sign in.
   const canSignIn =
@@ -697,22 +765,26 @@ function ProviderAccount({
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  const showingReauthState =
+    reauthRequired && !active && state?.phase !== "failed" && state?.phase !== "cancelled";
   const status =
     active || state?.phase === "failed" || state?.phase === "cancelled"
       ? state.message
       : !provider.enabled
         ? gt("Turned off")
-        : signedIn
-          ? gt("Signed in")
-          : isDiscovering
-            ? gt("Discovering sign-in methods…")
-            : needsExternalSetup
-              ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-              : !provider.installed
-                ? gt("Not installed")
-                : usesCredentials
-                  ? gt("Connect to load models")
-                  : gt("Not signed in");
+        : reauthRequired
+          ? gt("Re-authentication required")
+          : signedIn
+            ? gt("Signed in")
+            : isDiscovering
+              ? gt("Discovering sign-in methods…")
+              : needsExternalSetup
+                ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
+                : !provider.installed
+                  ? gt("Not installed")
+                  : usesCredentials
+                    ? gt("Connect to load models")
+                    : gt("Not signed in");
   // A provider with several sign-in methods picks one from a menu on the same control.
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
@@ -734,9 +806,11 @@ function ProviderAccount({
       ]
     : [];
   function startSignIn(methodId?: string) {
-    const begin = () =>
+    const begin = () => {
+      setAuthStartedAtCheckedAt(provider.checkedAt);
       void run(() => start(methodId ? { environmentId, input: { instanceId, methodId } } : target));
-    if (signedIn && provider.driver === "codex") {
+    };
+    if ((signedIn || reauthRequired) && provider.driver === "codex") {
       Dialog.alert(
         gt("Change Codex account?"),
         gt(
@@ -838,7 +912,7 @@ function ProviderAccount({
         void run(() => cancel({ environmentId, input: { instanceId, flowId: state.flowId! } }));
       }}
     />
-  ) : signedIn && !active && accountActions.length > 0 ? (
+  ) : effectiveSignedIn && !active && accountActions.length > 0 ? (
     <Menu
       accessible
       accessibilityRole="button"
@@ -852,36 +926,53 @@ function ProviderAccount({
         accessibilityLabel={gt("{provider} account options", { provider: name })}
       />
     </Menu>
-  ) : canSignIn && !signedIn && methodActions.length > 1 && !signInDisabled ? (
+  ) : canSignIn && !effectiveSignedIn && methodActions.length > 1 && !signInDisabled ? (
     <Menu
       accessible
       accessibilityRole="button"
-      accessibilityLabel={gt("Sign in to {provider}", { provider: name })}
+      accessibilityLabel={
+        reauthRequired
+          ? gt("Re-authenticate {provider}", { provider: name })
+          : gt("Sign in to {provider}", { provider: name })
+      }
       title={gt("Sign in with")}
       actions={[...methodActions, ...removeActions]}
       onPressAction={({ nativeEvent }) => onMenuAction(nativeEvent.event)}
     >
       <ControlPill
         variant="primary"
-        label={gt("Sign in")}
-        accessibilityLabel={gt("Sign in to {provider}", { provider: name })}
+        label={reauthRequired ? gt("Re-authenticate") : gt("Sign in")}
+        accessibilityLabel={
+          reauthRequired
+            ? gt("Re-authenticate {provider}", { provider: name })
+            : gt("Sign in to {provider}", { provider: name })
+        }
       />
     </Menu>
-  ) : canSignIn && !signedIn ? (
+  ) : canSignIn && !effectiveSignedIn ? (
     <ControlPill
       variant="primary"
-      label={usesCredentials ? gt("Connect") : gt("Sign in")}
+      label={
+        reauthRequired ? gt("Re-authenticate") : usesCredentials ? gt("Connect") : gt("Sign in")
+      }
       accessibilityLabel={
-        usesCredentials
-          ? gt("Connect to {provider}", { provider: name })
-          : gt("Sign in to {provider}", { provider: name })
+        reauthRequired
+          ? gt("Re-authenticate {provider}", { provider: name })
+          : usesCredentials
+            ? gt("Connect to {provider}", { provider: name })
+            : gt("Sign in to {provider}", { provider: name })
       }
       disabled={signInDisabled}
       onPress={() => startSignIn()}
     />
   ) : null;
   return (
-    <View className={divider ? "border-t border-border-subtle" : undefined}>
+    <View
+      className={cn(
+        divider && "border-t border-border-subtle",
+        highlighted && "bg-danger-foreground/5",
+      )}
+    >
       <View
         className={
           stacked
@@ -889,7 +980,18 @@ function ProviderAccount({
             : "min-h-16 flex-row items-center gap-3 px-4 py-3"
         }
       >
-        <ProviderAccountSummary key={email} name={name} status={status} email={email} />
+        <ProviderAccountSummary
+          key={email}
+          name={name}
+          status={status}
+          email={email}
+          tone={showingReauthState ? "danger" : "default"}
+          detail={
+            showingReauthState
+              ? (expiryDetail ?? gt("Session expired or revoked. Sign in again."))
+              : null
+          }
+        />
         {trailing}
       </View>
       {url ? (
@@ -1006,10 +1108,14 @@ function ProviderAccountSummary({
   name,
   status,
   email,
+  tone = "default",
+  detail,
 }: {
   readonly name: string;
   readonly status: string | null | undefined;
   readonly email: string | undefined;
+  readonly tone?: "default" | "danger";
+  readonly detail?: string | null;
 }) {
   const gt = useGT();
   const [revealed, setRevealed] = useState(false);
@@ -1018,16 +1124,25 @@ function ProviderAccountSummary({
       <Text textRole="body" className="text-foreground" numberOfLines={1}>
         {name}
       </Text>
-      <Text accessibilityLiveRegion="polite" textRole="footnote" className="text-foreground-muted">
+      <Text
+        accessibilityLiveRegion="polite"
+        textRole="footnote"
+        className={tone === "danger" ? "text-danger-foreground" : "text-foreground-muted"}
+      >
         {email ? `${status} · ${revealed ? email : "••••••@••••••"}` : status}
       </Text>
+      {detail ? (
+        <Text textRole="footnote" className="text-foreground-muted" numberOfLines={3}>
+          {detail}
+        </Text>
+      ) : null}
     </>
   );
   if (!email) {
     return (
       <View
         accessible
-        accessibilityLabel={[name, status].filter(Boolean).join(", ")}
+        accessibilityLabel={[name, status, detail].filter(Boolean).join(", ")}
         className="min-w-0 shrink grow gap-0.5"
       >
         {content}
@@ -1037,7 +1152,9 @@ function ProviderAccountSummary({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[name, status, revealed ? email : null].filter(Boolean).join(", ")}
+      accessibilityLabel={[name, status, revealed ? email : null, detail]
+        .filter(Boolean)
+        .join(", ")}
       accessibilityHint={revealed ? gt("Hides the account email") : gt("Reveals the account email")}
       onPress={() => setRevealed((value) => !value)}
       className="min-w-0 shrink grow gap-0.5"
