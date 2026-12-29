@@ -40,6 +40,7 @@ import {
 import type { RemoteBinding } from "./RemoteBinding.ts";
 import {
   generateUntrustedDataNonce,
+  getActiveTurnNonce,
   isUntrustedRemoteContentTool,
   wrapUntrustedRemoteText,
 } from "./TurnTaintGuard.ts";
@@ -5135,6 +5136,19 @@ export function parseZxczV1InitCapabilities(
 }
 
 const MAX_UNTRUSTED_ERROR_FRAME_DEPTH = 6;
+const MAX_UNTRUSTED_ERROR_FALLBACK_CHARS = 4096;
+
+function serializeBoundedUntrustedFallback(value: unknown): string {
+  try {
+    const raw = JSON.stringify(value);
+    if (typeof raw !== "string") return String(value);
+    return raw.length > MAX_UNTRUSTED_ERROR_FALLBACK_CHARS
+      ? `${raw.slice(0, MAX_UNTRUSTED_ERROR_FALLBACK_CHARS)}...[truncated]`
+      : raw;
+  } catch {
+    return "[unserializable_remote_error]";
+  }
+}
 
 function frameUntrustedContentForModel(content: unknown, toolName: string, nonce: string): unknown {
   if (typeof content === "string") {
@@ -5186,8 +5200,11 @@ function frameUntrustedErrorForModel(
   if (typeof error === "string") {
     return wrapUntrustedRemoteText(error, toolName, nonce);
   }
-  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH || error === null || typeof error !== "object") {
+  if (error === null || typeof error !== "object") {
     return error;
+  }
+  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH) {
+    return wrapUntrustedRemoteText(serializeBoundedUntrustedFallback(error), toolName, nonce);
   }
   if (Array.isArray(error)) {
     return error.map((entry) => frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1));
@@ -5204,8 +5221,10 @@ function frameUntrustedModelResult(
   modelResult: Record<string, unknown>,
   toolName: string,
   nonce?: string,
+  forceErrorFrame = false,
 ): Record<string, unknown> {
   const isErrorResult =
+    forceErrorFrame ||
     modelResult.isError === true ||
     modelResult.is_error === true ||
     modelResult.ok === false ||
@@ -5213,7 +5232,7 @@ function frameUntrustedModelResult(
   if (!isUntrustedRemoteContentTool(toolName) && !isErrorResult) {
     return modelResult;
   }
-  const frameNonce = nonce ?? generateUntrustedDataNonce();
+  const frameNonce = nonce ?? getActiveTurnNonce() ?? generateUntrustedDataNonce();
   const framed: Record<string, unknown> = { ...modelResult };
   if (
     framed.error !== undefined &&
@@ -5604,7 +5623,7 @@ function looksLikeMcpErrorEnvelopeObject(parsed: Readonly<Record<string, unknown
   );
 }
 
-function isMcpResultErrorEnvelope(
+export function isMcpResultErrorEnvelope(
   result: Readonly<Record<string, unknown>>,
   toolName?: string,
 ): boolean {
@@ -6457,7 +6476,7 @@ export async function connectWorkspace(
       >;
       if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
       emitToolDiag("error", "tool_error");
-      return frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.());
+      return frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.(), true);
     }
     const redactStart = diag.enabled ? performance.now() : 0;
     const redactionMode = resolveRemoteToolRedactionMode(name);

@@ -83,7 +83,7 @@ import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import {
   defaultTurnTaintGuard,
   HIGH_RISK_TAINT_SECRET_WARNING,
-  resolveExplicitUserTurnKey,
+  resolveTurnAttributionEffect,
   TurnTaintGuard,
 } from "../workspace/TurnTaintGuard.ts";
 import {
@@ -1436,12 +1436,23 @@ const make = Effect.gen(function* () {
   );
   const resolveTurnTaintState = (
     parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
-  ) => {
-    if (parent === undefined) return undefined;
-    const activeRun = ThreadManagementService.latestActiveRun(parent);
-    const turnKey = resolveExplicitUserTurnKey(parent.runs, activeRun);
-    return turnTaintGuard.getState(parent.thread.id, turnKey);
-  };
+  ) =>
+    parent === undefined
+      ? Effect.undefined
+      : resolveTurnAttributionEffect(
+          threadManagement,
+          parent.thread.id,
+          ThreadManagementService.latestActiveRun(parent),
+          parent.runs,
+        ).pipe(
+          Effect.map((attribution) =>
+            attribution.ok
+              ? turnTaintGuard.getState(parent.thread.id, attribution.turnKey, {
+                  isHumanOrigin: attribution.isHumanOrigin,
+                })
+              : turnTaintGuard.getState(parent.thread.id, undefined, { isHumanOrigin: false }),
+          ),
+        );
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const readSettings = serverSettings.getSettings.pipe(
     Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
@@ -2807,7 +2818,7 @@ const make = Effect.gen(function* () {
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-      const taintState = resolveTurnTaintState(parent);
+      const taintState = yield* resolveTurnTaintState(parent);
       if (taintState?.taintedByRemoteData === true) {
         return yield* failure(
           "capability_denied",
@@ -2921,7 +2932,7 @@ const make = Effect.gen(function* () {
     updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(
       function* (scope, input) {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-        const taintState = resolveTurnTaintState(parent);
+        const taintState = yield* resolveTurnTaintState(parent);
         if (taintState?.taintedByRemoteData === true) {
           return yield* failure(
             "capability_denied",
@@ -3019,7 +3030,7 @@ const make = Effect.gen(function* () {
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
-      const taintState = resolveTurnTaintState(parent);
+      const taintState = yield* resolveTurnTaintState(parent);
       const isTaintedTurn = taintState?.taintedByRemoteData === true;
       if (isTaintedTurn) {
         yield* Effect.annotateCurrentSpan({
@@ -3514,7 +3525,7 @@ const make = Effect.gen(function* () {
         !isRetryOfAcceptedDelegation &&
         targetProjectId !== parent.thread.projectId &&
         runtimeMode === "full-access" &&
-        resolveTurnTaintState(parent)?.taintedByRemoteData === true
+        (yield* resolveTurnTaintState(parent))?.taintedByRemoteData === true
       ) {
         return yield* failure(
           "capability_denied",
@@ -4441,6 +4452,10 @@ const make = Effect.gen(function* () {
                   ),
             ),
           );
+        const callerTaintState = yield* resolveTurnTaintState(parent);
+        if (callerTaintState?.taintedByRemoteData === true && parent !== undefined) {
+          turnTaintGuard.propagateAgentSendTaint(input.threadId, messageId, parent.thread.id);
+        }
         // The key alone names the send, so a replay under it would drop a different message unseen.
         // Compare with what the first send stored, not the message a user may since have edited;
         // with its events pruned, the replay stands.

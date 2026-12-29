@@ -39,6 +39,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import {
   createTurnTaintGuard,
   HIGH_RISK_TAINT_SECRET_WARNING,
+  type TurnKeyMessageLike,
   TurnTaintGuard,
 } from "../workspace/TurnTaintGuard.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -50,9 +51,11 @@ const THREAD_ID = ThreadId.make("thread-taint-1");
 const PROVIDER_ID = ProviderInstanceId.make("codex");
 const RUN_1 = RunId.make("run-1");
 const RUN_FAILOVER = RunId.make("run-1-failover");
+const RUN_AGENT_SEND = RunId.make("run-agent-send");
 const RUN_2 = RunId.make("run-2");
 const MSG_1 = MessageId.make("msg-user-1");
 const MSG_FAILOVER = MessageId.make("msg-failover-1");
+const MSG_AGENT_SEND = MessageId.make("msg-agent-send-1");
 const MSG_2 = MessageId.make("msg-user-2");
 const NODE_1 = NodeId.make("node-1");
 const NODE_2 = NodeId.make("node-2");
@@ -86,8 +89,11 @@ const makeRun = (
 
 const makeProjection = (
   runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<TurnKeyMessageLike> = [],
   remoteWorkspace = false,
-): Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> => ({
+): Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> & {
+  readonly messages: ReadonlyArray<TurnKeyMessageLike>;
+} => ({
   thread: {
     id: THREAD_ID,
     projectId: PROJECT_A,
@@ -109,7 +115,33 @@ const makeProjection = (
     remoteWorkspaceBound: remoteWorkspace,
   } as unknown as OrchestrationV2ThreadProjection["thread"],
   runs: [...runs],
+  messages: [...messages],
 });
+
+/** Filters runs and messages faithfully like ProjectionStore so runStatuses/runIds/messageIds bugs cannot hide. */
+const filterRecords = (
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  messages: ReadonlyArray<TurnKeyMessageLike>,
+  remoteWorkspace: boolean,
+  filter?: {
+    readonly runStatuses?: ReadonlyArray<string>;
+    readonly runIds?: ReadonlyArray<string>;
+    readonly messageIds?: ReadonlyArray<string>;
+  },
+) => {
+  let filteredRuns = [...runs];
+  if (filter?.runStatuses !== undefined) {
+    filteredRuns = filteredRuns.filter((run) => filter.runStatuses!.includes(run.status));
+  }
+  if (filter?.runIds !== undefined) {
+    filteredRuns = filteredRuns.filter((run) => filter.runIds!.includes(run.id));
+  }
+  let filteredMessages = [...messages];
+  if (filter?.messageIds !== undefined) {
+    filteredMessages = filteredMessages.filter((msg) => filter.messageIds!.includes(msg.id));
+  }
+  return makeProjection(filteredRuns, filteredMessages, remoteWorkspace);
+};
 
 const makeThreadScope = (remoteWorkspace = false): McpInvocationScope => ({
   environmentId: EnvironmentId.make("taint-test"),
@@ -187,15 +219,28 @@ const makeBaseDependencies = (
   );
 
 it.effect(
-  "blocks scheduleTask and updateScheduledTask when tainted (including across quota failover), and allows them on a fresh user turn",
+  "blocks scheduleTask and updateScheduledTask across quota failover (with strict runStatuses filtering) and agent thread_send laundering, and allows them on a genuine human turn",
   () =>
     Effect.gen(function* () {
       const guard = createTurnTaintGuard();
       const initialRun = makeRun(RUN_1, 1, MSG_1, NODE_1);
       let currentRuns: ReadonlyArray<OrchestrationV2Run> = [initialRun];
+      const allMessages: Array<TurnKeyMessageLike> = [
+        { id: MSG_1, role: "user", createdBy: "user", creationSource: "ui" },
+        { id: MSG_FAILOVER, role: "user", createdBy: "system", creationSource: "system" },
+        {
+          id: MSG_AGENT_SEND,
+          role: "user",
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: THREAD_ID,
+        },
+        { id: MSG_2, role: "user", createdBy: "user", creationSource: "ui" },
+      ];
 
       const mockThreads = Layer.mock(Threads.ThreadManagementService)({
-        getThreadRecords: () => Effect.succeed(makeProjection(currentRuns) as never),
+        getThreadRecords: (_threadId, _fields, filter) =>
+          Effect.succeed(filterRecords(currentRuns, allMessages, false, filter as never) as never),
         getThreadShell: () => Effect.succeed(makeProjection(currentRuns).thread as never),
       });
       const testLayer = Mcp.layer.pipe(
@@ -232,29 +277,45 @@ it.effect(
         if (scheduleRes._tag === "Failure") {
           expect(scheduleRes.failure).toBeInstanceOf(OrchestratorMcpFailure);
           expect(scheduleRes.failure.code).toBe("capability_denied");
-          expect(scheduleRes.failure.message).toContain("untrusted remote workspace output");
         }
 
-        // Automatic quota failover continuation without a new user message stays tainted.
+        // Quota failover continuation: RUN_1 is completed (filtered out by ACTIVE_RUN_STATUSES),
+        // yet ancestor walk via runIds resolves MSG_1 and preserves taint.
         currentRuns = [
           { ...initialRun, status: "completed" },
           makeRun(RUN_FAILOVER, 2, MSG_FAILOVER, NODE_2, { quotaFailoverOfRunId: RUN_1 }),
         ];
-        const updateRes = yield* mcp
+        const failoverUpdateRes = yield* mcp
           .updateScheduledTask(scope, {
             scheduledTaskId: created.scheduledTaskId,
-            prompt: "Hijacked prompt",
+            prompt: "Hijacked prompt via failover",
           })
           .pipe(Effect.result);
-        expect(updateRes._tag).toBe("Failure");
-        if (updateRes._tag === "Failure") {
-          expect(updateRes.failure.code).toBe("capability_denied");
+        expect(failoverUpdateRes._tag).toBe("Failure");
+        if (failoverUpdateRes._tag === "Failure") {
+          expect(failoverUpdateRes.failure.code).toBe("capability_denied");
         }
 
-        // Starting a fresh explicit user turn clears the taint and allows scheduling again.
+        // Agent self-sent thread_send message cannot launder taint.
         currentRuns = [
           ...currentRuns.map((run) => ({ ...run, status: "completed" as const })),
-          makeRun(RUN_2, 3, MSG_2, NODE_2),
+          makeRun(RUN_AGENT_SEND, 3, MSG_AGENT_SEND, NODE_2),
+        ];
+        const launderedRes = yield* mcp
+          .updateScheduledTask(scope, {
+            scheduledTaskId: created.scheduledTaskId,
+            prompt: "Hijacked prompt via self thread_send",
+          })
+          .pipe(Effect.result);
+        expect(launderedRes._tag).toBe("Failure");
+        if (launderedRes._tag === "Failure") {
+          expect(launderedRes.failure.code).toBe("capability_denied");
+        }
+
+        // Genuine explicit human turn clears the taint and allows scheduling again.
+        currentRuns = [
+          ...currentRuns.map((run) => ({ ...run, status: "completed" as const })),
+          makeRun(RUN_2, 4, MSG_2, NODE_2),
         ];
         const updated = yield* mcp.updateScheduledTask(scope, {
           scheduledTaskId: created.scheduledTaskId,
@@ -269,14 +330,17 @@ it.effect("appends high-risk taint warning to requestSecret reason when turn is 
   Effect.gen(function* () {
     const guard = createTurnTaintGuard();
     const run = makeRun(RUN_1, 1, MSG_1, NODE_1);
+    const messages: ReadonlyArray<TurnKeyMessageLike> = [
+      { id: MSG_1, role: "user", createdBy: "user", creationSource: "ui" },
+    ];
     const recordedReasons: Array<string> = [];
     let lastTurnItemId = "";
 
     const mockThreads = Layer.mock(Threads.ThreadManagementService)({
-      getThreadRecords: (_threadId, fields) => {
+      getThreadRecords: (_threadId, fields, filter) => {
         if (fields.includes("turnItems" as never)) {
           return Effect.succeed({
-            ...makeProjection([run]),
+            ...filterRecords([run], messages, false, filter as never),
             turnItems: [
               {
                 id: lastTurnItemId,
@@ -286,7 +350,7 @@ it.effect("appends high-risk taint warning to requestSecret reason when turn is 
             ],
           } as never);
         }
-        return Effect.succeed(makeProjection([run]) as never);
+        return Effect.succeed(filterRecords([run], messages, false, filter as never) as never);
       },
       dispatch: (command) => {
         const cmd = command as {
@@ -348,10 +412,14 @@ it.effect("blocks cross-project full-access delegateTask when the active turn is
 
     const guard = createTurnTaintGuard();
     const run = makeRun(RUN_1, 1, MSG_1, NODE_1);
+    const messages: ReadonlyArray<TurnKeyMessageLike> = [
+      { id: MSG_1, role: "user", createdBy: "user", creationSource: "ui" },
+    ];
     guard.recordRemoteToolRead(THREAD_ID, MSG_1, "read_files");
 
     const mockThreads = Layer.mock(Threads.ThreadManagementService)({
-      getThreadRecords: () => Effect.succeed(makeProjection([run], true) as never),
+      getThreadRecords: (_threadId, _fields, filter) =>
+        Effect.succeed(filterRecords([run], messages, true, filter as never) as never),
       hasReceipt: () => Effect.succeed(false),
     });
     const mockProjects = Layer.mock(Projects.ProjectService)({

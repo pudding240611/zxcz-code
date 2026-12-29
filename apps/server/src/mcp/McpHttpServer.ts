@@ -106,12 +106,17 @@ import {
   RemoteRoutes,
   unavailable,
 } from "../workspace/RemoteBinding.ts";
-import { isRemoteWriteTool, REMOTE_ORCHESTRATION_TOOL_SET } from "../workspace/RemotePolicy.ts";
+import {
+  isMcpResultErrorEnvelope,
+  isRemoteWriteTool,
+  REMOTE_ORCHESTRATION_TOOL_SET,
+} from "../workspace/RemotePolicy.ts";
 import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 import {
   defaultTurnTaintGuard,
   isUntrustedRemoteContentTool,
-  resolveExplicitUserTurnKey,
+  resolveTurnAttributionEffect,
+  runWithTurnNonce,
   TurnTaintGuard,
 } from "../workspace/TurnTaintGuard.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -794,8 +799,8 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           );
         }
       }
-      // Capture the originating turn key before awaiting the remote call so a late
-      // response cannot be attributed to a subsequent explicit user turn.
+      // Capture the originating turn key and per-turn nonce before awaiting the remote call so a
+      // late response cannot be attributed to a subsequent explicit user turn.
       const preCallParams =
         message.method === "tools/call" &&
         Predicate.isObject(message.params) &&
@@ -804,25 +809,37 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           : undefined;
       const calledToolName =
         typeof preCallParams?.name === "string" ? preCallParams.name : undefined;
-      const preCallTurnKey =
+      const preCallAttribution =
         calledToolName !== undefined && admitted.thread !== undefined && Option.isSome(threads)
           ? yield* threads.value
               .getThreadRecords(admitted.thread.threadId, ["runs"], {
+                runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
                 messageRoles: [],
                 turnItemTypes: [],
               })
               .pipe(
-                Effect.map((records) =>
-                  resolveExplicitUserTurnKey(
-                    records.runs,
+                Effect.flatMap((records) =>
+                  resolveTurnAttributionEffect(
+                    threads.value,
+                    admitted.thread!.threadId,
                     ThreadManagementService.latestActiveRun(records),
+                    records.runs,
                   ),
                 ),
-                Effect.orElseSucceed(() => undefined),
+                Effect.orElseSucceed(() => ({ ok: false, reason: "lookup_failed" }) as const),
               )
           : undefined;
+      const preCallTurnKey =
+        preCallAttribution?.ok === true ? preCallAttribution.turnKey : undefined;
+      const turnNonce =
+        calledToolName !== undefined && admitted.thread !== undefined
+          ? turnTaintGuard.getOrCreateTurnNonce(admitted.thread.threadId, preCallTurnKey)
+          : undefined;
       const result = yield* Effect.tryPromise({
-        try: () => remote.handle(message),
+        try: () =>
+          turnNonce !== undefined
+            ? runWithTurnNonce(turnNonce, () => remote.handle(message))
+            : remote.handle(message),
         catch: unavailable,
       }).pipe(Effect.option);
       if (calledToolName !== undefined && Option.isSome(result) && admitted.thread !== undefined) {
@@ -831,17 +848,45 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
             ? (result.value as Record<string, unknown>)
             : undefined;
         const resultIsError =
-          resultRecord?.isError === true ||
-          resultRecord?.is_error === true ||
-          resultRecord?.ok === false ||
-          resultRecord?.success === false;
+          resultRecord !== undefined && isMcpResultErrorEnvelope(resultRecord, calledToolName);
         if (isUntrustedRemoteContentTool(calledToolName) || resultIsError) {
-          turnTaintGuard.recordRemoteToolRead(
+          if (preCallAttribution !== undefined && !preCallAttribution.ok) {
+            turnTaintGuard.markThreadConservativelyTainted(
+              admitted.thread.threadId,
+              calledToolName,
+            );
+            return HttpServerResponse.jsonUnsafe(
+              {
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message:
+                    "Remote workspace output blocked: unable to attribute active turn for taint tracking.",
+                },
+              },
+              { headers: { "cache-control": "no-store" } },
+            );
+          }
+          const recorded = turnTaintGuard.recordRemoteToolRead(
             admitted.thread.threadId,
             preCallTurnKey,
             calledToolName,
             { forceTaint: resultIsError },
           );
+          if (!recorded.ok) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message: "Remote workspace output blocked: turn taint guard capacity exhausted.",
+                },
+              },
+              { headers: { "cache-control": "no-store" } },
+            );
+          }
         }
       }
       if (message.method === "tools/list" && Option.isSome(result) && mcpServer !== undefined) {
