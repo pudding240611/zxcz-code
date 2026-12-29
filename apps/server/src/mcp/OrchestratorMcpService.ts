@@ -81,6 +81,12 @@ import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests
 import { exhaustedUsageWindow, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
 import {
+  defaultTurnTaintGuard,
+  HIGH_RISK_TAINT_SECRET_WARNING,
+  resolveExplicitUserTurnKey,
+  TurnTaintGuard,
+} from "../workspace/TurnTaintGuard.ts";
+import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
@@ -1424,6 +1430,18 @@ const make = Effect.gen(function* () {
   const quotaRouting = Option.getOrUndefined(
     yield* Effect.serviceOption(QuotaRoutingService.QuotaRoutingService),
   );
+  const turnTaintGuard = Option.getOrElse(
+    yield* Effect.serviceOption(TurnTaintGuard),
+    () => defaultTurnTaintGuard,
+  );
+  const resolveTurnTaintState = (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
+  ) => {
+    if (parent === undefined) return undefined;
+    const activeRun = ThreadManagementService.latestActiveRun(parent);
+    const turnKey = resolveExplicitUserTurnKey(parent.runs, activeRun);
+    return turnTaintGuard.getState(parent.thread.id, turnKey);
+  };
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const readSettings = serverSettings.getSettings.pipe(
     Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
@@ -2789,6 +2807,13 @@ const make = Effect.gen(function* () {
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+      const taintState = resolveTurnTaintState(parent);
+      if (taintState?.taintedByRemoteData === true) {
+        return yield* failure(
+          "capability_denied",
+          "Cannot create or update a persistent scheduled task during a turn that has read untrusted remote workspace output. Ask the user to confirm in a fresh turn.",
+        );
+      }
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
       yield* assertLiveCallerForOtherProject(scope, parent, projectId);
       const project = yield* requireProject(projectId);
@@ -2896,6 +2921,13 @@ const make = Effect.gen(function* () {
     updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(
       function* (scope, input) {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+        const taintState = resolveTurnTaintState(parent);
+        if (taintState?.taintedByRemoteData === true) {
+          return yield* failure(
+            "capability_denied",
+            "Cannot create or update a persistent scheduled task during a turn that has read untrusted remote workspace output. Ask the user to confirm in a fresh turn.",
+          );
+        }
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
         if (
@@ -2987,6 +3019,17 @@ const make = Effect.gen(function* () {
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
+      const taintState = resolveTurnTaintState(parent);
+      const isTaintedTurn = taintState?.taintedByRemoteData === true;
+      if (isTaintedTurn) {
+        yield* Effect.annotateCurrentSpan({
+          "secret_request.tainted_by_remote_data": true,
+          "secret_request.taint_tools": taintState.taintedTools.join(","),
+        });
+      }
+      const effectiveReason = isTaintedTurn
+        ? `${HIGH_RISK_TAINT_SECRET_WARNING} ${input.reason}`
+        : input.reason;
       const threadId = threadScope.thread.threadId;
       const run = ThreadManagementService.latestActiveRun(parent);
       if (
@@ -3049,7 +3092,7 @@ const make = Effect.gen(function* () {
             nodeId,
             turnItemId,
             label: input.label,
-            reason: input.reason,
+            reason: effectiveReason,
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
             ...(delivery === "file" ? { delivery: "file" as const } : {}),
@@ -3467,6 +3510,17 @@ const make = Effect.gen(function* () {
         input.runtimeMode,
         target,
       );
+      if (
+        !isRetryOfAcceptedDelegation &&
+        targetProjectId !== parent.thread.projectId &&
+        runtimeMode === "full-access" &&
+        resolveTurnTaintState(parent)?.taintedByRemoteData === true
+      ) {
+        return yield* failure(
+          "capability_denied",
+          'Cross-project full-access delegation is blocked during a turn that has read untrusted remote workspace output. Re-run with runtimeMode: "approval-required" for explicit human confirmation, or ask the user in a fresh turn.',
+        );
+      }
       const interactionMode = yield* resolveInteractionMode(
         parent.thread.interactionMode,
         input.interactionMode,

@@ -38,6 +38,11 @@ import {
   rewriteReadRevisionArgument,
 } from "./RemoteRevision.ts";
 import type { RemoteBinding } from "./RemoteBinding.ts";
+import {
+  generateUntrustedDataNonce,
+  isUntrustedRemoteContentTool,
+  wrapUntrustedRemoteText,
+} from "./TurnTaintGuard.ts";
 
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const IPV4_CORE = `(?:${IPV4_OCTET}\\.){3}${IPV4_OCTET}`;
@@ -4885,6 +4890,7 @@ export interface ConnectWorkspaceOptions {
   readonly executeRecoveryGraceMs?: number | undefined;
   readonly projectId?: string | undefined;
   readonly diag?: RemoteDiagSink | undefined;
+  readonly resolveTurnNonce?: (() => string | undefined) | undefined;
 }
 
 export const ZXCZ_MCP_HEADERS = {
@@ -5128,8 +5134,107 @@ export function parseZxczV1InitCapabilities(
   };
 }
 
-function stripStructuredContentForModel(
+const MAX_UNTRUSTED_ERROR_FRAME_DEPTH = 6;
+
+function frameUntrustedContentForModel(content: unknown, toolName: string, nonce: string): unknown {
+  if (typeof content === "string") {
+    return wrapUntrustedRemoteText(content, toolName, nonce);
+  }
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  return content.map((item) => {
+    if (typeof item === "string") {
+      return wrapUntrustedRemoteText(item, toolName, nonce);
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const recordItem = item as Record<string, unknown>;
+      if (typeof recordItem.text === "string") {
+        return {
+          ...recordItem,
+          text: wrapUntrustedRemoteText(recordItem.text, toolName, nonce),
+        };
+      }
+      if (
+        recordItem.type === "resource" &&
+        recordItem.resource &&
+        typeof recordItem.resource === "object" &&
+        !Array.isArray(recordItem.resource)
+      ) {
+        const resourceRecord = recordItem.resource as Record<string, unknown>;
+        if (typeof resourceRecord.text === "string") {
+          return {
+            ...recordItem,
+            resource: {
+              ...resourceRecord,
+              text: wrapUntrustedRemoteText(resourceRecord.text, toolName, nonce),
+            },
+          };
+        }
+      }
+    }
+    return item;
+  });
+}
+
+function frameUntrustedErrorForModel(
+  error: unknown,
+  toolName: string,
+  nonce: string,
+  depth = 0,
+): unknown {
+  if (typeof error === "string") {
+    return wrapUntrustedRemoteText(error, toolName, nonce);
+  }
+  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH || error === null || typeof error !== "object") {
+    return error;
+  }
+  if (Array.isArray(error)) {
+    return error.map((entry) => frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1));
+  }
+  const recordError = error as Record<string, unknown>;
+  const framed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(recordError)) {
+    framed[key] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1);
+  }
+  return framed;
+}
+
+function frameUntrustedModelResult(
+  modelResult: Record<string, unknown>,
+  toolName: string,
+  nonce?: string,
+): Record<string, unknown> {
+  const isErrorResult =
+    modelResult.isError === true ||
+    modelResult.is_error === true ||
+    modelResult.ok === false ||
+    modelResult.success === false;
+  if (!isUntrustedRemoteContentTool(toolName) && !isErrorResult) {
+    return modelResult;
+  }
+  const frameNonce = nonce ?? generateUntrustedDataNonce();
+  const framed: Record<string, unknown> = { ...modelResult };
+  if (
+    framed.error !== undefined &&
+    framed.error !== null &&
+    framed.error !== false &&
+    framed.error !== ""
+  ) {
+    framed.error = frameUntrustedErrorForModel(framed.error, toolName, frameNonce);
+  }
+  if (Object.hasOwn(framed, "content")) {
+    framed.content = frameUntrustedContentForModel(framed.content, toolName, frameNonce);
+  }
+  return framed;
+}
+
+export function stripStructuredContentForModel(
   result: Readonly<Record<string, unknown>>,
+  options?: {
+    readonly toolName?: string | undefined;
+    readonly nonce?: string | undefined;
+  },
 ): Record<string, unknown> {
   const modelResult: Record<string, unknown> = {};
   if (result.isError === true) modelResult.isError = true;
@@ -5147,7 +5252,9 @@ function stripStructuredContentForModel(
   if (Object.hasOwn(result, "content")) {
     modelResult.content = result.content;
   }
-  return modelResult;
+  return options?.toolName !== undefined
+    ? frameUntrustedModelResult(modelResult, options.toolName, options.nonce)
+    : modelResult;
 }
 
 function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
@@ -6344,20 +6451,25 @@ export async function connectWorkspace(
         return deny();
       }
       const redactStart = diag.enabled ? performance.now() : 0;
-      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" });
+      const redacted = policy.redact(modelResult, { reversible: false, mode: "strict" }) as Record<
+        string,
+        unknown
+      >;
       if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
       emitToolDiag("error", "tool_error");
-      return redacted;
+      return frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.());
     }
     const redactStart = diag.enabled ? performance.now() : 0;
     const redactionMode = resolveRemoteToolRedactionMode(name);
     const redacted = policy.redact(modelResult, {
       reversible: redactionMode === "source",
       mode: redactionMode,
-    });
+    }) as Record<string, unknown>;
     if (diag.enabled) redactionMs = Math.max(0, performance.now() - redactStart);
     emitToolDiag("ok");
-    return redacted;
+    return failOnToolError
+      ? redacted
+      : frameUntrustedModelResult(redacted, name, options?.resolveTurnNonce?.());
   };
   const initialProbe = selectBindingProbe(toolInjectProject);
   if (!initialProbe) return deny();

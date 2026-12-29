@@ -108,6 +108,12 @@ import {
 } from "../workspace/RemoteBinding.ts";
 import { isRemoteWriteTool, REMOTE_ORCHESTRATION_TOOL_SET } from "../workspace/RemotePolicy.ts";
 import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
+import {
+  defaultTurnTaintGuard,
+  isUntrustedRemoteContentTool,
+  resolveExplicitUserTurnKey,
+  TurnTaintGuard,
+} from "../workspace/TurnTaintGuard.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -417,6 +423,10 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const pathService = yield* Effect.serviceOption(Path.Path);
   const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+  const turnTaintGuard = Option.getOrElse(
+    yield* Effect.serviceOption(TurnTaintGuard),
+    () => defaultTurnTaintGuard,
+  );
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const privateMemory = yield* Effect.serviceOption(PrivateMemoryThreads.PrivateMemoryThreads);
   const providerSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
@@ -784,10 +794,56 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           );
         }
       }
+      // Capture the originating turn key before awaiting the remote call so a late
+      // response cannot be attributed to a subsequent explicit user turn.
+      const preCallParams =
+        message.method === "tools/call" &&
+        Predicate.isObject(message.params) &&
+        !Array.isArray(message.params)
+          ? (message.params as Record<string, unknown>)
+          : undefined;
+      const calledToolName =
+        typeof preCallParams?.name === "string" ? preCallParams.name : undefined;
+      const preCallTurnKey =
+        calledToolName !== undefined && admitted.thread !== undefined && Option.isSome(threads)
+          ? yield* threads.value
+              .getThreadRecords(admitted.thread.threadId, ["runs"], {
+                messageRoles: [],
+                turnItemTypes: [],
+              })
+              .pipe(
+                Effect.map((records) =>
+                  resolveExplicitUserTurnKey(
+                    records.runs,
+                    ThreadManagementService.latestActiveRun(records),
+                  ),
+                ),
+                Effect.orElseSucceed(() => undefined),
+              )
+          : undefined;
       const result = yield* Effect.tryPromise({
         try: () => remote.handle(message),
         catch: unavailable,
       }).pipe(Effect.option);
+      if (calledToolName !== undefined && Option.isSome(result) && admitted.thread !== undefined) {
+        const resultRecord =
+          Predicate.isObject(result.value) && !Array.isArray(result.value)
+            ? (result.value as Record<string, unknown>)
+            : undefined;
+        const resultIsError =
+          resultRecord?.isError === true ||
+          resultRecord?.is_error === true ||
+          resultRecord?.ok === false ||
+          resultRecord?.success === false;
+        if (isUntrustedRemoteContentTool(calledToolName) || resultIsError) {
+          turnTaintGuard.recordRemoteToolRead(
+            admitted.thread.threadId,
+            preCallTurnKey,
+            calledToolName,
+            { forceTaint: resultIsError },
+          );
+        }
+      }
       if (message.method === "tools/list" && Option.isSome(result) && mcpServer !== undefined) {
         const remotePayload =
           Predicate.isObject(result.value) && !Array.isArray(result.value)
