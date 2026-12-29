@@ -142,8 +142,19 @@ pub struct ThreadMetadata {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub relationship_to_parent: Option<String>,
+    #[serde(default)]
+    pub provider_error: Option<ThreadProviderError>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
+}
+
+/// Authoritative provider-scoped runtime error surfaced from `OrchestrationV2ProviderSession`
+/// when the thread's latest provider session is in `status == "error"` with a non-empty `lastError`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadProviderError {
+    pub provider_instance_id: String,
+    pub message: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +236,8 @@ pub struct ThreadDetailViewModel {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub relationship_to_parent: Option<String>,
+    #[serde(default)]
+    pub provider_error: Option<ThreadProviderError>,
     pub has_more_history: bool,
     pub history_cursor: Option<String>,
 }
@@ -252,6 +265,7 @@ impl ThreadDetailViewModel {
             remote_stop_status: self.remote_stop_status.clone(),
             parent_thread_id: self.parent_thread_id.clone(),
             relationship_to_parent: self.relationship_to_parent.clone(),
+            provider_error: self.provider_error.clone(),
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -284,6 +298,7 @@ impl ThreadDetailViewModel {
             self.remote_stop_status = meta.remote_stop_status.clone();
             self.parent_thread_id = meta.parent_thread_id.clone();
             self.relationship_to_parent = meta.relationship_to_parent.clone();
+            self.provider_error = meta.provider_error.clone();
             self.has_more_history = meta.has_more_history;
             self.history_cursor = meta.history_cursor.clone();
         }
@@ -1223,6 +1238,7 @@ impl ThreadStore {
                 remote_stop_status: None,
                 parent_thread_id: None,
                 relationship_to_parent: None,
+                provider_error: None,
                 has_more_history: self.has_more_history,
                 history_cursor: self.history_cursor.clone(),
             };
@@ -1447,6 +1463,31 @@ impl ThreadStore {
                     .map(|_| "subagent".to_string())
             });
 
+        let provider_error = proj
+            .provider_sessions
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (str_field(s, "updatedAt").unwrap_or(""), idx, s))
+            .max_by(|(a_ts, a_idx, _), (b_ts, b_idx, _)| {
+                a_ts.cmp(b_ts).then_with(|| a_idx.cmp(b_idx))
+            })
+            .and_then(|(updated_at, _, session)| {
+                if str_field(session, "status") != Some("error") {
+                    return None;
+                }
+                let provider_instance_id = str_field(session, "providerInstanceId")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let message = str_field(session, "lastError")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(ThreadProviderError {
+                    provider_instance_id: provider_instance_id.to_string(),
+                    message: message.to_string(),
+                    updated_at: updated_at.to_string(),
+                })
+            });
+
         ThreadMetadata {
             title,
             status: self.status.clone(),
@@ -1468,6 +1509,7 @@ impl ThreadStore {
             remote_stop_status,
             parent_thread_id,
             relationship_to_parent,
+            provider_error,
             has_more_history: self.has_more_history,
             history_cursor: self.history_cursor.clone(),
         }
@@ -1511,6 +1553,7 @@ impl ThreadStore {
             remote_stop_status: meta.remote_stop_status,
             parent_thread_id: meta.parent_thread_id,
             relationship_to_parent: meta.relationship_to_parent,
+            provider_error: meta.provider_error,
             has_more_history: meta.has_more_history,
             history_cursor: meta.history_cursor,
         }
@@ -4101,6 +4144,75 @@ mod tests {
         let status2 = vm2.remote_stop_status.expect("confirmed status");
         assert_eq!(status2.state, "remote_terminal_confirmed");
         assert_eq!(status2.needs_attention, Some(false));
+    }
+
+    #[test]
+    fn provider_session_error_surfaces_authoritative_provider_id_and_clears_on_recovery() {
+        let mut store = ThreadStore::new("t-err");
+        let snapshot_raw = serde_json::value::RawValue::from_string(
+            serde_json::to_string(&empty_projection("t-err")).unwrap(),
+        )
+        .unwrap();
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: snapshot_raw,
+                has_more_history: false,
+                history_cursor: None,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+        assert!(store.view_model().provider_error.is_none());
+
+        // Authoritative provider session enters error state with 401 message.
+        let attached = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event: DomainEvent {
+                    event_type: "provider-session.updated".to_string(),
+                    thread_id: "t-err".to_string(),
+                    occurred_at: "2026-12-28T20:01:00Z".to_string(),
+                    payload: json!({
+                        "id": "ps-1",
+                        "driver": "codex",
+                        "providerInstanceId": "codex",
+                        "status": "error",
+                        "lastError": "HTTP 401 unauthorized: refresh token expired",
+                        "updatedAt": "2026-12-28T20:01:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(attached.changed);
+        let err = store
+            .view_model()
+            .provider_error
+            .expect("provider_error should be surfaced");
+        assert_eq!(err.provider_instance_id, "codex");
+        assert_eq!(err.message, "HTTP 401 unauthorized: refresh token expired");
+        assert_eq!(err.updated_at, "2026-12-28T20:01:00Z");
+
+        // A newer healthy session clears provider_error.
+        let recovered = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 3,
+                event: DomainEvent {
+                    event_type: "provider-session.updated".to_string(),
+                    thread_id: "t-err".to_string(),
+                    occurred_at: "2026-12-28T20:02:00Z".to_string(),
+                    payload: json!({
+                        "id": "ps-1",
+                        "driver": "codex",
+                        "providerInstanceId": "codex",
+                        "status": "ready",
+                        "lastError": null,
+                        "updatedAt": "2026-12-28T20:02:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(recovered.changed);
+        assert!(store.view_model().provider_error.is_none());
     }
 
     #[test]

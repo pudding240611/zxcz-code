@@ -2896,14 +2896,35 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: true, autoStartAuth: true)
     precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
 
-    // Store-owned frozen auth error origin survives model switches and clears only on true origin recovery.
-    store.showPaneError(
-        "HTTP 401 unauthorized: refresh token expired",
-        secondary: false,
-        originProviderInstanceId: "codex"
+    // Production path: authoritative server `providerError` on a live thread snapshot binds
+    // `originProviderInstanceId`, deduplicates against the matching provider auth notice,
+    // survives unrelated deltas without re-surfacing after recovery, and auto-clears only on true recovery.
+    let authoritativeAuthErr = FfiThreadProviderError(
+        providerInstanceId: "codex",
+        message: "HTTP 401 unauthorized: refresh token expired",
+        updatedAt: "2026-12-28T20:01:00Z"
     )
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 2,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(store.primaryError == authoritativeAuthErr.message)
     precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex")
     precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
+    precondition(
+        ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+            paneError: store.primaryError,
+            paneErrorOriginProviderId: store.primaryAuthErrorState?.originProviderInstanceId,
+            threadProviderNotice: store.provider(forThread: store.activeThread)?.threadAuthNotice
+        ),
+        "authoritative providerError must deduplicate with the matching visible provider auth notice"
+    )
 
     // Disabling codex resets the failure flag so re-enabling codex without true auth recovery does not auto-clear.
     let disabledCodex = FfiProviderEntry(
@@ -2939,6 +2960,24 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.providersRequiringReauth.isEmpty)
     precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
     precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
+
+    // Subsequent unrelated delta carrying the same already-surfaced providerError must not re-surface it.
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1 renamed", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: authoritativeAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "already-recovered providerError must not re-surface on unrelated deltas")
 
     // Scenario A: Client send errors without an authoritative server provider ID stay unbound (originProviderInstanceId == nil),
     // so mid-flight model switches or environment HTTP 401s are never misattributed or silently auto-cleared.

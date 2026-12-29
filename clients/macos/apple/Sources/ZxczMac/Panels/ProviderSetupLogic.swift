@@ -447,3 +447,34 @@ enum ProviderAuthReauthPolicy {
         )
     }
 }
+
+/// Authoritative state holder for `ProviderAuthSheet` backed strictly by live
+/// `provider.auth.subscribe` snapshots. Mutation RPC responses (`start`, `cancel`,
+/// `respond`, `complete`, `logout`, `removeMethod`) never overwrite `snapshot`, preventing
+/// a late mutation response from clobbering a newer live subscription update.
+struct ProviderAuthStreamState: Equatable {
+    private(set) var snapshot: ProviderAuthStateModel?
+    private(set) var isLiveStreamReady: Bool = false
+
+    var liveSnapshot: ProviderAuthStateModel? {
+        isLiveStreamReady ? snapshot : nil
+    }
+
+    var hasActiveFlow: Bool {
+        liveSnapshot?.isActive == true
+    }
+
+    mutating func applySubscriptionSnapshot(_ next: ProviderAuthStateModel) {
+        snapshot = next
+        isLiveStreamReady = true
+    }
+
+    mutating func invalidate() {
+        snapshot = nil
+        isLiveStreamReady = false
+    }
+
+    func canSignOut(isSignedIn: Bool, canLogout: Bool) -> Bool {
+        isSignedIn && canLogout && liveSnapshot != nil && !hasActiveFlow
+    }
+}

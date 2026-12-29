@@ -241,4 +241,28 @@ let freshClaudeConfirm = ProviderAuthReauthPolicy.confirmationPrompt(
 )
 expect(freshClaudeConfirm == nil, "fresh unauthenticated Claude without email needs no interruption confirmation")
 
-print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, and re-auth confirmation checks passed.")
+// 8. Authoritative subscription-only ProviderAuthStreamState & Sign-Out gating
+do {
+    var streamState = ProviderAuthStreamState()
+    expect(streamState.liveSnapshot == nil && !streamState.canSignOut(isSignedIn: true, canLogout: true), "unready auth stream must block sign-out")
+
+    let idleSnap = ProviderAuthStateModel(
+        instanceId: "codex", phase: "idle", flowId: nil, authorizationUrl: nil,
+        expiresAt: nil, message: nil, methods: managedCodexMethods, interaction: nil, credentialOwner: "server"
+    )
+    streamState.applySubscriptionSnapshot(idleSnap)
+    expect(streamState.liveSnapshot == idleSnap && !streamState.hasActiveFlow, "idle live snapshot should mark stream ready")
+    expect(streamState.canSignOut(isSignedIn: true, canLogout: true), "ready idle stream should allow sign-out")
+
+    let activeFlowB = ProviderAuthStateModel(
+        instanceId: "codex", phase: "waiting", flowId: "flow-b", authorizationUrl: "https://example.com/auth",
+        expiresAt: nil, message: nil, methods: managedCodexMethods, interaction: nil, credentialOwner: "server"
+    )
+    streamState.applySubscriptionSnapshot(activeFlowB)
+    expect(streamState.hasActiveFlow && !streamState.canSignOut(isSignedIn: true, canLogout: true), "active flow from live subscription must block sign-out")
+
+    streamState.invalidate()
+    expect(streamState.liveSnapshot == nil && !streamState.hasActiveFlow && !streamState.canSignOut(isSignedIn: true, canLogout: true), "invalidated stream must keep sign-out blocked until fresh snapshot arrives")
+}
+
+print("ProviderSetup slug validation, mutation payloads, auth/install decoding, visibility, stream authority, and re-auth confirmation checks passed.")

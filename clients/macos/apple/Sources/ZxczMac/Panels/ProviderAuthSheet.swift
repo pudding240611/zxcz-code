@@ -12,7 +12,7 @@ struct ProviderAuthSheet: View {
     @State private var installStream = ManagedStreamController()
     @State private var authStream = ManagedStreamController()
     @State private var installState: ProviderInstallStateModel?
-    @State private var authState: ProviderAuthStateModel?
+    @State private var authStreamState = ProviderAuthStreamState()
     @State private var selectedMethodId: String = ""
     @State private var callbackUrlInput: String = ""
     @State private var terminalInput: String = ""
@@ -47,10 +47,10 @@ struct ProviderAuthSheet: View {
         return false
     }
     private var isAuthStateReady: Bool {
-        authState != nil && authStream.isLiveReady
+        authStreamState.liveSnapshot != nil && authStream.isLiveReady
     }
     private var liveAuthState: ProviderAuthStateModel? {
-        isAuthStateReady ? authState : nil
+        isAuthStateReady ? authStreamState.liveSnapshot : nil
     }
 
     var body: some View {
@@ -115,7 +115,7 @@ struct ProviderAuthSheet: View {
                         installSection
                     }
 
-                    if liveProvider.canAuthenticate || liveProvider.canLogout || authState != nil || authStream.errorMsg != nil {
+                    if liveProvider.canAuthenticate || liveProvider.canLogout || authStreamState.snapshot != nil || authStream.errorMsg != nil {
                         authSection
                     }
                 }
@@ -169,7 +169,7 @@ struct ProviderAuthSheet: View {
             } else {
                 installStream.stop()
                 authStream.stop()
-                authState = nil
+                authStreamState.invalidate()
                 confirmLogout = false
                 pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
@@ -409,7 +409,7 @@ struct ProviderAuthSheet: View {
                         .controlSize(.small)
                         .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                 } else {
-                    if isSignedIn && liveProvider.canLogout && isAuthStateReady && !active {
+                    if authStream.isLiveReady && authStreamState.canSignOut(isSignedIn: isSignedIn, canLogout: liveProvider.canLogout) {
                         Button("Sign Out", role: .destructive) { confirmLogout = true }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -770,13 +770,13 @@ struct ProviderAuthSheet: View {
               store.canOperateServerProviders,
               (liveProvider.canAuthenticate || liveProvider.canLogout) else {
             authStream.stop()
-            authState = nil
+            authStreamState.invalidate()
             confirmLogout = false
             pendingConfirmation = nil
             pendingConfirmedMethodId = nil
             return
         }
-        authState = nil
+        authStreamState.invalidate()
         confirmLogout = false
         pendingConfirmation = nil
         pendingConfirmedMethodId = nil
@@ -792,7 +792,7 @@ struct ProviderAuthSheet: View {
             onClosed: { _ in
                 guard boundConnectionGeneration == store.connectionGeneration,
                       boundEnvironmentId == store.activeProfile?.environmentId else { return }
-                authState = nil
+                authStreamState.invalidate()
                 confirmLogout = false
                 pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
@@ -801,8 +801,8 @@ struct ProviderAuthSheet: View {
             guard boundConnectionGeneration == store.connectionGeneration,
                   boundEnvironmentId == store.activeProfile?.environmentId else { return }
             if let next = ProviderAuthStateModel.from(jsonString: raw) {
-                let prevPhase = authState?.phase
-                authState = next
+                let prevPhase = authStreamState.snapshot?.phase
+                authStreamState.applySubscriptionSnapshot(next)
                 if next.isActive {
                     confirmLogout = false
                 }
@@ -882,14 +882,14 @@ struct ProviderAuthSheet: View {
         }
     }
 
+    // Live `provider.auth.subscribe` is the sole authoritative source for `authStreamState`;
+    // mutation RPC responses must not overwrite it so late responses cannot clobber newer flows.
     private func startAuth(methodId: String?) {
         guard isAuthStateReady else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthStart(environmentId: env, instanceId: instanceId, methodId: methodId)
-        }) { raw in
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func respondAuth(flowId: String, interactionId: String, response: [String: Any]) {
@@ -908,9 +908,7 @@ struct ProviderAuthSheet: View {
                 interactionId: interactionId,
                 responseJson: responseJson
             )
-        }) { raw in
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func completeAuth(flowId: String, callbackUrl: String) {
@@ -925,9 +923,8 @@ struct ProviderAuthSheet: View {
                 flowId: flowId,
                 callbackUrl: trimmed
             )
-        }) { raw in
+        }) { _ in
             callbackUrlInput = ""
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
             store.refreshServerProviders()
         }
     }
@@ -937,18 +934,18 @@ struct ProviderAuthSheet: View {
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthCancel(environmentId: env, instanceId: instanceId, flowId: flowId)
-        }) { raw in
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
-        }
+        }) { _ in }
     }
 
     private func performLogout() {
-        guard let readyAuthState = liveAuthState, !readyAuthState.isActive else { return }
+        guard authStream.isLiveReady,
+              authStreamState.canSignOut(isSignedIn: isSignedIn, canLogout: liveProvider.canLogout) else {
+            return
+        }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthLogout(environmentId: env, instanceId: instanceId)
-        }) { raw in
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }) { _ in
             store.refreshServerProviders()
         }
     }
@@ -958,8 +955,7 @@ struct ProviderAuthSheet: View {
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthRemoveMethod(environmentId: env, instanceId: instanceId, methodId: methodId)
-        }) { raw in
-            if authStream.isLiveReady, let next = ProviderAuthStateModel.from(dict: raw) { authState = next }
+        }) { _ in
             store.refreshServerProviders()
         }
     }

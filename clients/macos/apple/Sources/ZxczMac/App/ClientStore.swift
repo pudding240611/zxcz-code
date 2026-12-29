@@ -248,6 +248,12 @@ final class ClientStore {
     }
     private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
     private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
+    private struct SurfacedProviderError: Equatable {
+        let visitId: UInt64
+        let error: FfiThreadProviderError
+    }
+    @ObservationIgnored private var primarySurfacedProviderError: SurfacedProviderError?
+    @ObservationIgnored private var secondarySurfacedProviderError: SurfacedProviderError?
     private(set) var isLoadingOlderHistory = false
     private(set) var isLoadingOlderSecondaryHistory = false
     private(set) var olderHistoryError: String?
@@ -2742,6 +2748,41 @@ final class ClientStore {
         }
     }
 
+    private func syncAuthoritativeProviderError(
+        for thread: FfiThreadDetailViewModel,
+        environmentId: String,
+        secondary: Bool
+    ) {
+        guard thread.status == .live else { return }
+        let previous = secondary ? secondarySurfacedProviderError : primarySurfacedProviderError
+        let previousForVisit = (previous?.visitId == thread.visitId) ? previous?.error : nil
+        let next = thread.providerError
+        guard next != previousForVisit else { return }
+        let updated = next.map { SurfacedProviderError(visitId: thread.visitId, error: $0) }
+        if secondary {
+            secondarySurfacedProviderError = updated
+        } else {
+            primarySurfacedProviderError = updated
+        }
+        if let next {
+            let origin = ComposerDraftState.Origin(environment: environmentId, thread: thread.threadId)
+            reportThreadError(
+                next.message,
+                for: origin,
+                secondary: secondary,
+                originProviderInstanceId: next.providerInstanceId
+            )
+        } else if let prev = previousForVisit {
+            let currentError = secondary ? secondaryError : primaryError
+            let currentState = secondary ? secondaryAuthErrorState : primaryAuthErrorState
+            if currentError == prev.message,
+               currentState == nil || currentState?.originProviderInstanceId == prev.providerInstanceId
+            {
+                setPaneError(nil, secondary: secondary)
+            }
+        }
+    }
+
     fileprivate func handleThreadUpdated(_ view: FfiThreadDetailViewModel, environmentId: String) {
         guard activeProfile?.environmentId == environmentId else { return }
         var metadataOnly = view
@@ -2760,6 +2801,7 @@ final class ClientStore {
             if view.status == .live, Self.isTransientTransportMessage(primaryError) {
                 primaryError = nil
             }
+            syncAuthoritativeProviderError(for: metadataOnly, environmentId: environmentId, secondary: false)
         } else if view.threadId == secondaryThreadId, view.visitId == secondaryVisitId {
             let origin = ComposerDraftState.Origin(environment: environmentId, thread: view.threadId)
             reconcilePendingModelSwitch(
@@ -2774,6 +2816,7 @@ final class ClientStore {
             if view.status == .live, Self.isTransientTransportMessage(secondaryError) {
                 secondaryError = nil
             }
+            syncAuthoritativeProviderError(for: metadataOnly, environmentId: environmentId, secondary: true)
         }
     }
 
@@ -2794,6 +2837,7 @@ final class ClientStore {
                 if Self.structuralMetadataChanged(from: structuralActiveThread, to: current) {
                     structuralActiveThread = current
                 }
+                syncAuthoritativeProviderError(for: current, environmentId: environmentId, secondary: false)
             }
             activeThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2813,6 +2857,7 @@ final class ClientStore {
                 if Self.structuralMetadataChanged(from: structuralSecondaryThread, to: current) {
                     structuralSecondaryThread = current
                 }
+                syncAuthoritativeProviderError(for: current, environmentId: environmentId, secondary: true)
             }
             secondaryThreadRows.apply(
                 removedItemIds: delta.removedItemIds,
@@ -2846,6 +2891,7 @@ final class ClientStore {
             || previous.remoteStopStatus != next.remoteStopStatus
             || previous.parentThreadId != next.parentThreadId
             || previous.relationshipToParent != next.relationshipToParent
+            || previous.providerError != next.providerError
             || previous.hasMoreHistory != next.hasMoreHistory
             || previous.historyCursor != next.historyCursor
     }
@@ -2871,6 +2917,7 @@ final class ClientStore {
         thread.remoteStopStatus = meta.remoteStopStatus
         thread.parentThreadId = meta.parentThreadId
         thread.relationshipToParent = meta.relationshipToParent
+        thread.providerError = meta.providerError
         thread.hasMoreHistory = meta.hasMoreHistory
         thread.historyCursor = meta.historyCursor
     }
