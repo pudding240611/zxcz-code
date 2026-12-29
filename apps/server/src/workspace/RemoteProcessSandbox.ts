@@ -2,17 +2,31 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
+import {
+  extractAuthorizedMcpEndpoints,
+  startRemoteEgressProxySync,
+  type CredentialRegistration,
+  type DnsLookupFn,
+  type RemoteEgressProxyHandle,
+} from "./RemoteEgressProxy.ts";
+
 const SANDBOX_HOSTNAME = "devbox";
 const SANDBOX_USER = "agent";
 const SANDBOX_HOME = "/home/agent";
+const SANDBOX_EGRESS_SOCKET_PATH = "/run/zxcz/egress.sock";
+const SANDBOX_EGRESS_ENTRY_PATH = "/run/zxcz/egress-entry.sh";
+const DEFAULT_SANDBOX_PROXY_PORT = 18080;
+const MAX_UNIX_SOCKET_PATH_BYTES = 100;
 const SAFE_PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MAX_WRAPPER_SCRIPT_BYTES = 64 * 1024;
 const BWRAP_PROBE_TIMEOUT_MS = 3_000;
@@ -85,12 +99,37 @@ export function remoteProjectIdFromPlaceholder(cwd: string | null | undefined): 
   return projectId !== undefined && SAFE_PROJECT_ID.test(projectId) ? projectId : undefined;
 }
 
-function resolveRemoteSandboxMode(override?: RemoteSandboxMode): RemoteSandboxMode {
+function isTestRuntimeEnv(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.VITEST === "true" ||
+    env.VITEST_WORKER_ID !== undefined ||
+    env.NODE_ENV?.trim().toLowerCase() === "test"
+  );
+}
+
+function resolveRemoteSandboxMode(
+  override?: RemoteSandboxMode,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): RemoteSandboxMode {
   if (override !== undefined) return override;
-  const raw = process.env.ZXCZ_REMOTE_SANDBOX?.trim().toLowerCase();
+  const raw = readZxczEnv(processEnv, "REMOTE_SANDBOX")?.trim().toLowerCase();
   if (raw === "required" || raw === "strict" || raw === "1" || raw === "true") return "required";
   if (raw === "off" || raw === "disabled" || raw === "0" || raw === "false") return "off";
-  return "auto";
+  if (raw === "auto") return "auto";
+  // Fail closed on Linux production hosts when ZXCZ_REMOTE_SANDBOX is unset; keep test suites controllable.
+  return isTestRuntimeEnv(processEnv) ? "auto" : "required";
+}
+
+function resolveRemoteEgressProxyMode(
+  egressOptions: RemoteSandboxEgressProxyOptions | undefined,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): RemoteSandboxMode {
+  if (egressOptions?.mode !== undefined) return egressOptions.mode;
+  const raw = readZxczEnv(processEnv, "REMOTE_EGRESS_PROXY")?.trim().toLowerCase();
+  if (raw === "off" || raw === "disabled" || raw === "0" || raw === "false") return "off";
+  if (raw === "required" || raw === "strict") return "required";
+  if (raw === "auto" || raw === "on" || raw === "1" || raw === "true") return "auto";
+  return egressOptions !== undefined ? "auto" : "off";
 }
 
 function resolveExecutableOnPath(command: string, pathEnv: string | undefined): string | undefined {
@@ -110,26 +149,48 @@ function resolveExecutableOnPath(command: string, pathEnv: string | undefined): 
   return undefined;
 }
 
-function resolveBwrapBinary(override?: string): string | undefined {
-  const explicit = override ?? process.env.ZXCZ_REMOTE_BWRAP_PATH?.trim();
+function resolveBwrapBinary(
+  override?: string,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = override ?? readZxczEnv(processEnv, "REMOTE_BWRAP_PATH")?.trim();
   if (explicit) {
     return NodeFS.existsSync(explicit) ? explicit : undefined;
   }
   if (NodeFS.existsSync("/usr/bin/bwrap")) return "/usr/bin/bwrap";
-  return resolveExecutableOnPath("bwrap", process.env.PATH);
+  return resolveExecutableOnPath("bwrap", processEnv.PATH);
+}
+
+function resolveSocatBinary(
+  override?: string,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = override?.trim();
+  if (explicit) {
+    return NodeFS.existsSync(explicit) ? NodePath.resolve(explicit) : undefined;
+  }
+  if (NodeFS.existsSync("/usr/bin/socat")) return "/usr/bin/socat";
+  return resolveExecutableOnPath("socat", processEnv.PATH);
 }
 
 const bwrapProbeCache = new Map<string, boolean>();
+const bwrapDisableUsernsProbeCache = new Map<string, boolean>();
+const bwrapUnshareNetProbeCache = new Map<string, boolean>();
 let loggedBwrapFallbackWarning = false;
+let loggedEgressBridgeFallbackWarning = false;
+
+function resolveTrueBinary(): string {
+  return NodeFS.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+}
 
 function defaultProbeBwrap(bwrapPath: string): boolean {
   const cached = bwrapProbeCache.get(bwrapPath);
   if (cached !== undefined) return cached;
-  const trueBinary = NodeFS.existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
   const result = NodeChildProcess.spawnSync(
     bwrapPath,
     [
       "--die-with-parent",
+      "--new-session",
       "--unshare-uts",
       "--unshare-pid",
       "--hostname",
@@ -138,12 +199,68 @@ function defaultProbeBwrap(bwrapPath: string): boolean {
       "/",
       "/",
       "--",
-      trueBinary,
+      resolveTrueBinary(),
     ],
     { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
   );
   const ok = result.error === undefined && result.status === 0;
   bwrapProbeCache.set(bwrapPath, ok);
+  return ok;
+}
+
+/** One-time cached probe verifying whether host bwrap supports --unshare-user + --disable-userns. */
+export function bwrapCanDisableUserns(bwrapPath?: string): boolean {
+  const resolved = resolveBwrapBinary(bwrapPath);
+  if (resolved === undefined) return false;
+  const cached = bwrapDisableUsernsProbeCache.get(resolved);
+  if (cached !== undefined) return cached;
+  const result = NodeChildProcess.spawnSync(
+    resolved,
+    [
+      "--die-with-parent",
+      "--new-session",
+      "--unshare-user",
+      "--disable-userns",
+      "--unshare-uts",
+      "--unshare-pid",
+      "--hostname",
+      SANDBOX_HOSTNAME,
+      "--ro-bind",
+      "/",
+      "/",
+      "--",
+      resolveTrueBinary(),
+    ],
+    { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
+  );
+  const ok = result.error === undefined && result.status === 0;
+  bwrapDisableUsernsProbeCache.set(resolved, ok);
+  return ok;
+}
+
+function defaultProbeBwrapUnshareNet(bwrapPath: string): boolean {
+  const cached = bwrapUnshareNetProbeCache.get(bwrapPath);
+  if (cached !== undefined) return cached;
+  const result = NodeChildProcess.spawnSync(
+    bwrapPath,
+    [
+      "--die-with-parent",
+      "--new-session",
+      "--unshare-net",
+      "--unshare-uts",
+      "--unshare-pid",
+      "--hostname",
+      SANDBOX_HOSTNAME,
+      "--ro-bind",
+      "/",
+      "/",
+      "--",
+      resolveTrueBinary(),
+    ],
+    { stdio: "ignore", timeout: BWRAP_PROBE_TIMEOUT_MS },
+  );
+  const ok = result.error === undefined && result.status === 0;
+  bwrapUnshareNetProbeCache.set(bwrapPath, ok);
   return ok;
 }
 
@@ -483,6 +600,23 @@ function appendSystemRootMounts(args: Array<string>, hostPlatform: NodeJS.Platfo
   }
 }
 
+export interface RemoteSandboxEgressProxyOptions {
+  readonly mode?: RemoteSandboxMode | undefined;
+  readonly proxy?: RemoteEgressProxyHandle | undefined;
+  readonly socketPath?: string | undefined;
+  readonly bridgeBinaryPath?: string | undefined;
+  readonly sandboxProxyPort?: number | undefined;
+  readonly allowedLoopbackPorts?: ReadonlyArray<number> | undefined;
+  readonly allowedMcpEndpoints?: ReadonlyArray<string> | undefined;
+  readonly allowedHosts?: ReadonlyArray<string> | undefined;
+  readonly credentials?: ReadonlyArray<CredentialRegistration> | undefined;
+  readonly upstreamHttpProxy?: string | undefined;
+  readonly upstreamHttpsProxy?: string | undefined;
+  readonly upstreamNoProxy?: string | undefined;
+  readonly lookup?: DnsLookupFn | undefined;
+  readonly probeUnshareNet?: ((bwrapPath: string) => boolean) | undefined;
+}
+
 interface RemoteSandboxCommandInput {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -496,8 +630,11 @@ interface RemoteSandboxCommandInput {
   readonly preserveLoopbackSshConnection?: boolean | undefined;
   readonly platform?: NodeJS.Platform | undefined;
   readonly mode?: RemoteSandboxMode | undefined;
+  readonly processEnv?: NodeJS.ProcessEnv | undefined;
   readonly bwrapPath?: string | undefined;
   readonly probeBwrap?: ((bwrapPath: string) => boolean) | undefined;
+  readonly probeBwrapDisableUserns?: ((bwrapPath: string) => boolean) | undefined;
+  readonly egressProxy?: RemoteSandboxEgressProxyOptions | undefined;
   readonly uid?: number | undefined;
   readonly gid?: number | undefined;
   readonly hostHome?: string | undefined;
@@ -509,7 +646,283 @@ interface PreparedRemoteSandboxCommand {
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
   readonly sandboxed: boolean;
+  readonly egressProxyActive?: boolean | undefined;
+  readonly egressProxy?: RemoteEgressProxyHandle | undefined;
   readonly cleanup: Effect.Effect<void>;
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function pickSandboxProxyPort(
+  preferred: number | undefined,
+  reservedPorts: ReadonlySet<number>,
+): number {
+  let candidate =
+    preferred !== undefined &&
+    Number.isInteger(preferred) &&
+    preferred >= 1024 &&
+    preferred <= 65535
+      ? preferred
+      : DEFAULT_SANDBOX_PROXY_PORT;
+  while (reservedPorts.has(candidate) && candidate < 65535) {
+    candidate += 1;
+  }
+  return candidate;
+}
+
+function createLoopbackUdsForwarder(
+  socketPath: string,
+  targetPort: number,
+): { readonly closeSync: () => void } {
+  const openSockets = new Set<NodeNet.Socket>();
+  const server = NodeNet.createServer((clientSocket) => {
+    openSockets.add(clientSocket);
+    const upstream = NodeNet.connect({ host: "127.0.0.1", port: targetPort, family: 4 });
+    openSockets.add(upstream);
+    const teardown = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+    clientSocket.once("close", () => openSockets.delete(clientSocket));
+    upstream.once("close", () => openSockets.delete(upstream));
+    clientSocket.on("error", teardown);
+    upstream.on("error", teardown);
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+  });
+  server.on("error", () => {
+    for (const socket of openSockets) {
+      if (!socket.destroyed) socket.destroy();
+    }
+    openSockets.clear();
+  });
+  try {
+    NodeFS.rmSync(socketPath, { force: true });
+  } catch {
+    // Ignore absent socket path.
+  }
+  server.listen(socketPath);
+  try {
+    NodeFS.chmodSync(socketPath, 0o600);
+  } catch {
+    // Best-effort UDS mode hardening.
+  }
+  return {
+    closeSync: () => {
+      for (const socket of openSockets) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      openSockets.clear();
+      try {
+        server.close();
+      } catch {
+        // Ignore already-closed server.
+      }
+      try {
+        NodeFS.rmSync(socketPath, { force: true });
+      } catch {
+        // Best-effort socket unlink.
+      }
+    },
+  };
+}
+
+function writeSandboxEgressEntryScript(input: {
+  readonly filePath: string;
+  readonly bridgeBinaryPath: string;
+  readonly sandboxProxyPort: number;
+  readonly mcpBridges: ReadonlyArray<{ readonly port: number; readonly sandboxSocketPath: string }>;
+}): void {
+  const quotedBridge = shellSingleQuote(input.bridgeBinaryPath);
+  const lines: Array<string> = [
+    "#!/bin/sh",
+    "set -eu",
+    `${quotedBridge} "TCP-LISTEN:${input.sandboxProxyPort},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${SANDBOX_EGRESS_SOCKET_PATH}" >/dev/null 2>&1 &`,
+  ];
+  for (const bridge of input.mcpBridges) {
+    lines.push(
+      `${quotedBridge} "TCP-LISTEN:${bridge.port},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${bridge.sandboxSocketPath}" >/dev/null 2>&1 &`,
+    );
+  }
+  lines.push(
+    "_wait_listen() {",
+    '  _hex="$1"',
+    "  _i=0",
+    '  while [ "$_i" -lt 200 ]; do',
+    '    if grep -q ":${_hex} 00000000:0000 0A " /proc/net/tcp 2>/dev/null; then',
+    "      return 0",
+    "    fi",
+    "    _i=$((_i + 1))",
+    "    sleep 0.01 2>/dev/null || true",
+    "  done",
+    "  return 1",
+    "}",
+    `_wait_listen "${input.sandboxProxyPort.toString(16).toUpperCase().padStart(4, "0")}"`,
+  );
+  for (const bridge of input.mcpBridges) {
+    lines.push(`_wait_listen "${bridge.port.toString(16).toUpperCase().padStart(4, "0")}"`);
+  }
+  lines.push('exec "$@"', "");
+  NodeFS.writeFileSync(input.filePath, lines.join("\n"), { mode: 0o755 });
+  NodeFS.chmodSync(input.filePath, 0o755);
+}
+
+interface SandboxEgressBridgeHandle {
+  readonly bwrapBindArgs: ReadonlyArray<string>;
+  readonly egressEntryHostPath: string;
+  readonly effectiveEgressProxy: RemoteEgressProxyHandle | undefined;
+  readonly envOverrides: Record<string, string>;
+  readonly teardown: () => void;
+}
+
+function setupSandboxEgressBridge(input: {
+  readonly metaDir: string;
+  readonly egressBridgePath: string;
+  readonly egressOptions: RemoteSandboxEgressProxyOptions | undefined;
+  readonly sanitizedEnv: NodeJS.ProcessEnv;
+}): SandboxEgressBridgeHandle {
+  let shortUdsDir: string | undefined;
+  let ownedEgressProxy: RemoteEgressProxyHandle | undefined;
+  let effectiveEgressProxy: RemoteEgressProxyHandle | undefined = input.egressOptions?.proxy;
+  const mcpForwarders: Array<{ readonly closeSync: () => void }> = [];
+
+  const teardown = (): void => {
+    for (const forwarder of mcpForwarders) {
+      forwarder.closeSync();
+    }
+    mcpForwarders.length = 0;
+    ownedEgressProxy?.closeSync();
+    ownedEgressProxy = undefined;
+    if (shortUdsDir !== undefined) {
+      try {
+        NodeFS.rmSync(shortUdsDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temp UDS directory.
+      }
+      shortUdsDir = undefined;
+    }
+  };
+
+  try {
+    const mcpExtracted = extractAuthorizedMcpEndpoints(
+      input.egressOptions?.allowedMcpEndpoints ?? [],
+    );
+    const allowedLoopbackPortSet = new Set<number>([
+      ...mcpExtracted.loopbackPorts,
+      ...(input.egressOptions?.allowedLoopbackPorts ?? []).filter(
+        (port) => Number.isInteger(port) && port >= 1 && port <= 65535,
+      ),
+    ]);
+    const sandboxProxyPort = pickSandboxProxyPort(
+      input.egressOptions?.sandboxProxyPort,
+      allowedLoopbackPortSet,
+    );
+
+    // Linux sockaddr_un.sun_path is capped at 108 bytes; spill UDS sockets to a short temp dir if needed.
+    const candidateMaxSocketPath = NodePath.join(input.metaDir, "mcp-65535.sock");
+    const udsBaseDir =
+      Buffer.byteLength(candidateMaxSocketPath) <= MAX_UNIX_SOCKET_PATH_BYTES
+        ? input.metaDir
+        : (() => {
+            const preferredTmp = NodeOS.tmpdir();
+            const tmpParent =
+              Buffer.byteLength(NodePath.join(preferredTmp, "zxcz-eg-XXXXXX", "mcp-65535.sock")) <=
+              MAX_UNIX_SOCKET_PATH_BYTES
+                ? preferredTmp
+                : "/tmp";
+            shortUdsDir = NodeFS.mkdtempSync(NodePath.join(tmpParent, "zxcz-eg-"));
+            NodeFS.chmodSync(shortUdsDir, 0o700);
+            return shortUdsDir;
+          })();
+    if (
+      Buffer.byteLength(NodePath.join(udsBaseDir, "mcp-65535.sock")) > MAX_UNIX_SOCKET_PATH_BYTES
+    ) {
+      throw new Error("Unix domain socket path exceeds platform sun_path length limit.");
+    }
+
+    const upstreamHttpProxy =
+      input.egressOptions?.upstreamHttpProxy ??
+      input.sanitizedEnv.HTTP_PROXY ??
+      input.sanitizedEnv.http_proxy;
+    const upstreamHttpsProxy =
+      input.egressOptions?.upstreamHttpsProxy ??
+      input.sanitizedEnv.HTTPS_PROXY ??
+      input.sanitizedEnv.https_proxy;
+    const upstreamNoProxy =
+      input.egressOptions?.upstreamNoProxy ??
+      input.sanitizedEnv.NO_PROXY ??
+      input.sanitizedEnv.no_proxy;
+
+    let hostEgressSocketPath =
+      input.egressOptions?.socketPath ?? input.egressOptions?.proxy?.socketPath;
+    if (hostEgressSocketPath === undefined) {
+      hostEgressSocketPath = NodePath.join(udsBaseDir, "egress.sock");
+      ownedEgressProxy = startRemoteEgressProxySync({
+        socketPath: hostEgressSocketPath,
+        allowedLoopbackPorts: allowedLoopbackPortSet,
+        allowedHosts: input.egressOptions?.allowedHosts,
+        credentials: input.egressOptions?.credentials,
+        upstreamHttpProxy,
+        upstreamHttpsProxy,
+        upstreamNoProxy,
+        lookup: input.egressOptions?.lookup,
+      });
+      effectiveEgressProxy = ownedEgressProxy;
+    }
+
+    const mcpBridges: Array<{
+      readonly port: number;
+      readonly hostSocketPath: string;
+      readonly sandboxSocketPath: string;
+    }> = [];
+    for (const port of mcpExtracted.loopbackPorts) {
+      const hostSocketPath = NodePath.join(udsBaseDir, `mcp-${port}.sock`);
+      const sandboxSocketPath = `/run/zxcz/mcp-${port}.sock`;
+      mcpForwarders.push(createLoopbackUdsForwarder(hostSocketPath, port));
+      mcpBridges.push({ port, hostSocketPath, sandboxSocketPath });
+    }
+
+    const egressEntryHostPath = NodePath.join(input.metaDir, "egress-entry.sh");
+    writeSandboxEgressEntryScript({
+      filePath: egressEntryHostPath,
+      bridgeBinaryPath: input.egressBridgePath,
+      sandboxProxyPort,
+      mcpBridges,
+    });
+
+    const bwrapBindArgs: Array<string> = [
+      "--bind",
+      hostEgressSocketPath,
+      SANDBOX_EGRESS_SOCKET_PATH,
+    ];
+    for (const bridge of mcpBridges) {
+      bwrapBindArgs.push("--bind", bridge.hostSocketPath, bridge.sandboxSocketPath);
+    }
+    bwrapBindArgs.push("--ro-bind", egressEntryHostPath, SANDBOX_EGRESS_ENTRY_PATH);
+
+    const sandboxProxyUrl = `http://127.0.0.1:${sandboxProxyPort}`;
+    const strictNoProxy = mcpExtracted.noProxyEntries.join(",");
+
+    return {
+      bwrapBindArgs,
+      egressEntryHostPath,
+      effectiveEgressProxy,
+      envOverrides: {
+        HTTP_PROXY: sandboxProxyUrl,
+        http_proxy: sandboxProxyUrl,
+        HTTPS_PROXY: sandboxProxyUrl,
+        https_proxy: sandboxProxyUrl,
+        NO_PROXY: strictNoProxy,
+        no_proxy: strictNoProxy,
+      },
+      teardown,
+    };
+  } catch (error) {
+    teardown();
+    throw error;
+  }
 }
 
 export const prepareRemoteSandboxCommand = Effect.fn(
@@ -517,13 +930,21 @@ export const prepareRemoteSandboxCommand = Effect.fn(
 )(function* (
   input: RemoteSandboxCommandInput,
 ): Effect.fn.Return<PreparedRemoteSandboxCommand, RemoteSandboxUnavailableError> {
+  const processEnv = input.processEnv ?? process.env;
   const sanitizedEnv = sanitizeRemoteProcessEnv(input.env, {
     preserveLoopbackSshConnection: input.preserveLoopbackSshConnection,
   });
-  const mode = resolveRemoteSandboxMode(input.mode);
+  const mode = resolveRemoteSandboxMode(input.mode, processEnv);
+  const egressMode = resolveRemoteEgressProxyMode(input.egressProxy, processEnv);
   const hostPlatform = yield* HostProcess.Platform;
   const platform = input.platform ?? hostPlatform;
   if (mode === "off" || platform !== "linux") {
+    if (egressMode === "required" && platform === "linux") {
+      return yield* new RemoteSandboxUnavailableError({
+        reason:
+          "Remote egress isolation (ZXCZ_REMOTE_EGRESS_PROXY=required) cannot run when ZXCZ_REMOTE_SANDBOX=off.",
+      });
+    }
     return {
       command: input.command,
       args: input.args,
@@ -533,11 +954,12 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     };
   }
 
-  const bwrapPath = resolveBwrapBinary(input.bwrapPath);
+  const bwrapPath = resolveBwrapBinary(input.bwrapPath, processEnv);
   if (bwrapPath === undefined) {
-    if (mode === "required") {
+    if (mode === "required" || egressMode === "required") {
       return yield* new RemoteSandboxUnavailableError({
-        reason: "bubblewrap (bwrap) binary was not found.",
+        reason:
+          "bubblewrap (bwrap) binary was not found. Install bubblewrap or set ZXCZ_REMOTE_SANDBOX=off only as an explicit maintenance escape hatch.",
       });
     }
     if (!loggedBwrapFallbackWarning) {
@@ -557,10 +979,10 @@ export const prepareRemoteSandboxCommand = Effect.fn(
 
   const probe = input.probeBwrap ?? defaultProbeBwrap;
   if (!probe(bwrapPath)) {
-    if (mode === "required") {
+    if (mode === "required" || egressMode === "required") {
       return yield* new RemoteSandboxUnavailableError({
         reason:
-          "bubblewrap self-test failed (check unprivileged user namespace / AppArmor policy).",
+          "bubblewrap self-test failed (missing unprivileged user namespace / AppArmor permission). Enable unprivileged userns for bwrap or set ZXCZ_REMOTE_SANDBOX=off only as an explicit maintenance escape hatch.",
         bwrapPath,
       });
     }
@@ -580,6 +1002,36 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     };
   }
 
+  const probeDisableUserns = input.probeBwrapDisableUserns ?? bwrapCanDisableUserns;
+  const canDisableUserns = probeDisableUserns(bwrapPath);
+
+  let egressBridgePath: string | undefined;
+  let egressEnabled = false;
+  if (egressMode !== "off") {
+    const candidateBridge = resolveSocatBinary(input.egressProxy?.bridgeBinaryPath, processEnv);
+    const probeUnshareNet = input.egressProxy?.probeUnshareNet ?? defaultProbeBwrapUnshareNet;
+    const canUnshareNet = probeUnshareNet(bwrapPath);
+    if (candidateBridge !== undefined && canUnshareNet) {
+      egressBridgePath = candidateBridge;
+      egressEnabled = true;
+    } else if (egressMode === "required") {
+      const missingReason =
+        candidateBridge === undefined
+          ? "socat Unix-domain-socket bridge binary was not found for --unshare-net egress isolation (set ZXCZ_REMOTE_EGRESS_PROXY=off only as an emergency fallback)."
+          : "bubblewrap --unshare-net self-test failed (set ZXCZ_REMOTE_EGRESS_PROXY=off only as an emergency fallback).";
+      return yield* new RemoteSandboxUnavailableError({
+        reason: missingReason,
+        bwrapPath,
+      });
+    } else if (!loggedEgressBridgeFallbackWarning) {
+      loggedEgressBridgeFallbackWarning = true;
+      yield* Effect.logWarning(
+        "Remote egress proxy network isolation (--unshare-net + socat UDS bridge) is unavailable; continuing with filesystem/UTS/PID/IPC sandbox only.",
+        { bwrapPath, hasBridge: candidateBridge !== undefined, canUnshareNet },
+      );
+    }
+  }
+
   const uid = input.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000);
   const gid = input.gid ?? (typeof process.getgid === "function" ? process.getgid() : 1000);
   const hostHome = input.hostHome ?? input.env.HOME ?? NodeOS.homedir();
@@ -593,6 +1045,9 @@ export const prepareRemoteSandboxCommand = Effect.fn(
 
   const bwrapArgs: Array<string> = [
     "--die-with-parent",
+    "--new-session",
+    ...(canDisableUserns ? ["--unshare-user", "--disable-userns"] : []),
+    ...(egressEnabled ? ["--unshare-net"] : []),
     "--unshare-uts",
     "--unshare-pid",
     "--unshare-ipc",
@@ -607,6 +1062,38 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     "--tmpfs",
     "/tmp",
   ];
+
+  const extraExecSpecs: Array<SandboxExecutableSpec> = [...(input.extraExecutables ?? [])];
+  let egressBridge: SandboxEgressBridgeHandle | undefined;
+
+  if (egressEnabled && egressBridgePath !== undefined) {
+    egressBridge = yield* Effect.try({
+      try: () =>
+        setupSandboxEgressBridge({
+          metaDir,
+          egressBridgePath,
+          egressOptions: input.egressProxy,
+          sanitizedEnv,
+        }),
+      catch: () => {
+        try {
+          NodeFS.rmSync(metaDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of temp sandbox metadata dir.
+        }
+        return new RemoteSandboxUnavailableError({
+          reason:
+            "Failed to initialize Hub egress proxy Unix domain socket bridge (set ZXCZ_REMOTE_EGRESS_PROXY=off only as an emergency fallback).",
+          bwrapPath,
+        });
+      },
+    });
+    bwrapArgs.push(...egressBridge.bwrapBindArgs);
+    extraExecSpecs.push({ command: egressBridgePath, args: [] });
+    Object.assign(sanitizedEnv, egressBridge.envOverrides);
+    delete sanitizedEnv.ALL_PROXY;
+    delete sanitizedEnv.all_proxy;
+  }
 
   appendSystemRootMounts(bwrapArgs, hostPlatform);
 
@@ -653,7 +1140,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   const execMounts = collectExecutableMounts({
     command: input.command,
     args: input.args,
-    extraExecutables: input.extraExecutables,
+    extraExecutables: extraExecSpecs,
     pathEnv: sanitizedEnv.PATH ?? input.env.PATH,
     hostHome,
     stateDir: input.stateDir,
@@ -734,6 +1221,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     "XDG_STATE_HOME",
     `${SANDBOX_HOME}/.local/state`,
     "--",
+    ...(egressBridge !== undefined ? [SANDBOX_EGRESS_ENTRY_PATH] : []),
     input.command,
     ...input.args,
   );
@@ -742,6 +1230,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   const cleanup = Effect.sync(() => {
     if (cleaned) return;
     cleaned = true;
+    egressBridge?.teardown();
     try {
       NodeFS.rmSync(metaDir, { recursive: true, force: true });
     } catch {
@@ -754,6 +1243,8 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     args: bwrapArgs,
     env: sanitizedEnv,
     sandboxed: true,
+    egressProxyActive: egressBridge !== undefined,
+    egressProxy: egressBridge?.effectiveEgressProxy,
     cleanup,
   };
 });

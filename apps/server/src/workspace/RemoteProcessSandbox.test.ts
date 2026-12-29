@@ -1,13 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { it as effectIt } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect, it } from "vite-plus/test";
 
+import { createCredentialPlaceholder } from "./RemoteEgressProxy.ts";
 import {
+  bwrapCanDisableUserns,
   prepareRemoteClaudeHome,
   prepareRemoteCodexHome,
   prepareRemoteSandboxCommand,
@@ -176,6 +181,9 @@ effectIt.effect(
         expect(prepared.sandboxed).toBe(true);
         expect(prepared.command).toBe(fakeBwrap);
         expect(prepared.args).toContain("--die-with-parent");
+        expect(prepared.args).toContain("--new-session");
+        expect(prepared.args).toContain("--unshare-user");
+        expect(prepared.args).toContain("--disable-userns");
         expect(prepared.args).toContain("--unshare-uts");
         expect(prepared.args).toContain("--unshare-pid");
         expect(prepared.args).toContain("--unshare-ipc");
@@ -527,4 +535,353 @@ effectIt.effect(
         NodeFS.rmSync(root, { recursive: true, force: true });
       }
     }),
+);
+
+it("caches bwrapCanDisableUserns probe results per bwrap binary path", () => {
+  const root = makeTempDir("zxcz-bwrap-userns-cache-");
+  try {
+    const countFile = NodePath.join(root, "count");
+    const fakeYes = NodePath.join(root, "bwrap-yes");
+    const fakeNo = NodePath.join(root, "bwrap-no");
+    NodeFS.writeFileSync(
+      fakeYes,
+      `#!/bin/sh\necho x >> "${countFile}"\nfor a in "$@"; do\n  if [ "$a" = "--disable-userns" ]; then exit 0; fi\ndone\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    NodeFS.writeFileSync(fakeNo, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+    expect(bwrapCanDisableUserns(fakeYes)).toBe(true);
+    expect(bwrapCanDisableUserns(fakeYes)).toBe(true);
+    expect(NodeFS.readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(bwrapCanDisableUserns(fakeNo)).toBe(false);
+    expect(bwrapCanDisableUserns(fakeNo)).toBe(false);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+effectIt.effect(
+  "defaults to fail-closed on Linux outside test env, supports explicit off escape hatch, and omits --disable-userns when unsupported",
+  () =>
+    Effect.gen(function* () {
+      const prodEnv: NodeJS.ProcessEnv = { NODE_ENV: "production" };
+      const missingInProd = yield* Effect.result(
+        prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: {},
+          platform: "linux",
+          processEnv: prodEnv,
+          bwrapPath: "/nonexistent/bwrap",
+        }),
+      );
+      expect(missingInProd._tag).toBe("Failure");
+      if (missingInProd._tag === "Failure") {
+        expect(missingInProd.failure._tag).toBe("RemoteSandboxUnavailableError");
+        expect(missingInProd.failure.message).toContain("bwrap");
+        expect(missingInProd.failure.message).toContain("ZXCZ_REMOTE_SANDBOX=off");
+      }
+
+      const root = makeTempDir("zxcz-sandbox-fail-closed-");
+      try {
+        const fakeBwrap = NodePath.join(root, "bwrap");
+        NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+        const probeFailInProd = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            platform: "linux",
+            processEnv: prodEnv,
+            bwrapPath: fakeBwrap,
+            probeBwrap: () => false,
+          }),
+        );
+        expect(probeFailInProd._tag).toBe("Failure");
+        if (probeFailInProd._tag === "Failure") {
+          expect(probeFailInProd.failure.message).toContain("user namespace");
+        }
+
+        const explicitOffInProd = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: { USER: "realuser" },
+          platform: "linux",
+          processEnv: { NODE_ENV: "production", ZXCZ_REMOTE_SANDBOX: "off" },
+          bwrapPath: "/nonexistent/bwrap",
+        });
+        expect(explicitOffInProd.sandboxed).toBe(false);
+        expect(explicitOffInProd.env.USER).toBeUndefined();
+
+        const autoInTestEnv = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: { USER: "realuser" },
+          platform: "linux",
+          processEnv: { NODE_ENV: "test" },
+          bwrapPath: "/nonexistent/bwrap",
+        });
+        expect(autoInTestEnv.sandboxed).toBe(false);
+
+        const withoutDisableUserns = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: {},
+          sandboxTempParent: root,
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          probeBwrapDisableUserns: () => false,
+          resolvConfPath: "",
+        });
+        expect(withoutDisableUserns.sandboxed).toBe(true);
+        expect(withoutDisableUserns.args).toContain("--new-session");
+        expect(withoutDisableUserns.args).not.toContain("--disable-userns");
+        expect(withoutDisableUserns.args).not.toContain("--unshare-user");
+        yield* withoutDisableUserns.cleanup;
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);
+
+effectIt.effect(
+  "wires --unshare-net UDS bridge, narrows NO_PROXY to authorized MCP endpoints, and respects ZXCZ_REMOTE_EGRESS_PROXY=off",
+  () =>
+    Effect.gen(function* () {
+      const root = makeTempDir("zxcz-sandbox-egress-wire-");
+      try {
+        const fakeBwrap = NodePath.join(root, "bwrap");
+        const fakeSocat = NodePath.join(root, "socat");
+        NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        NodeFS.writeFileSync(fakeSocat, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+        const prepared = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: ["--flag"],
+          env: {
+            HTTP_PROXY: "http://127.0.0.1:41910",
+            HTTPS_PROXY: "http://127.0.0.1:41910",
+            ALL_PROXY: "socks5://127.0.0.1:41910",
+            NO_PROXY: "*,169.254.169.254,192.0.0.192,127.0.0.1",
+          },
+          sandboxTempParent: root,
+          platform: "linux",
+          mode: "required",
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          probeBwrapDisableUserns: () => true,
+          resolvConfPath: "",
+          egressProxy: {
+            bridgeBinaryPath: fakeSocat,
+            probeUnshareNet: () => true,
+            sandboxProxyPort: 18443,
+            allowedMcpEndpoints: ["http://127.0.0.1:43123/mcp"],
+          },
+        });
+
+        expect(prepared.sandboxed).toBe(true);
+        expect(prepared.egressProxyActive).toBe(true);
+        expect(prepared.args).toContain("--unshare-net");
+        expect(prepared.args).toContain("--new-session");
+        expect(prepared.args).toContain("--disable-userns");
+
+        const rwBinds = collectArgPairs(prepared.args, "--bind");
+        const egressBind = rwBinds.find(([, dst]) => dst === "/run/zxcz/egress.sock");
+        const mcpBind = rwBinds.find(([, dst]) => dst === "/run/zxcz/mcp-43123.sock");
+        expect(egressBind).toBeDefined();
+        expect(mcpBind).toBeDefined();
+        expect(NodeFS.existsSync(egressBind![0])).toBe(true);
+        expect(NodeFS.existsSync(mcpBind![0])).toBe(true);
+
+        expect(prepared.env.HTTP_PROXY).toBe("http://127.0.0.1:18443");
+        expect(prepared.env.HTTPS_PROXY).toBe("http://127.0.0.1:18443");
+        expect(prepared.env.ALL_PROXY).toBeUndefined();
+        expect(prepared.env.NO_PROXY).toBe("127.0.0.1:43123,localhost:43123");
+        expect(prepared.env.NO_PROXY).not.toContain("*");
+        expect(prepared.env.NO_PROXY).not.toContain("169.254.169.254");
+        expect(prepared.env.NO_PROXY).not.toContain("192.0.0.192");
+
+        const sepIdx = prepared.args.indexOf("--");
+        expect(prepared.args.slice(sepIdx + 1)).toEqual([
+          "/run/zxcz/egress-entry.sh",
+          "/usr/bin/true",
+          "--flag",
+        ]);
+
+        yield* prepared.cleanup;
+        expect(NodeFS.existsSync(egressBind![0])).toBe(false);
+        expect(NodeFS.existsSync(mcpBind![0])).toBe(false);
+
+        const emergencyOff = yield* prepareRemoteSandboxCommand({
+          command: "/usr/bin/true",
+          args: [],
+          env: { HTTP_PROXY: "http://127.0.0.1:41910" },
+          sandboxTempParent: root,
+          platform: "linux",
+          mode: "required",
+          processEnv: { ZXCZ_REMOTE_EGRESS_PROXY: "off" },
+          bwrapPath: fakeBwrap,
+          probeBwrap: () => true,
+          probeBwrapDisableUserns: () => true,
+          resolvConfPath: "",
+          egressProxy: {
+            bridgeBinaryPath: fakeSocat,
+            probeUnshareNet: () => true,
+            allowedMcpEndpoints: ["http://127.0.0.1:43123/mcp"],
+          },
+        });
+        expect(emergencyOff.egressProxyActive).toBe(false);
+        expect(emergencyOff.args).not.toContain("--unshare-net");
+        expect(emergencyOff.env.HTTP_PROXY).toBe("http://127.0.0.1:41910");
+        yield* emergencyOff.cleanup;
+
+        const requiredMissingBridge = yield* Effect.result(
+          prepareRemoteSandboxCommand({
+            command: "/usr/bin/true",
+            args: [],
+            env: {},
+            sandboxTempParent: root,
+            platform: "linux",
+            mode: "required",
+            bwrapPath: fakeBwrap,
+            probeBwrap: () => true,
+            probeBwrapDisableUserns: () => true,
+            resolvConfPath: "",
+            egressProxy: {
+              mode: "required",
+              bridgeBinaryPath: "/nonexistent/socat",
+              probeUnshareNet: () => true,
+            },
+          }),
+        );
+        expect(requiredMissingBridge._tag).toBe("Failure");
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+);
+
+effectIt.live(
+  "isolates network namespace end-to-end on Linux with real bwrap + UDS egress proxy when available",
+  () =>
+    Effect.gen(function* () {
+      const hostPlatform = yield* HostProcess.Platform;
+      if (
+        hostPlatform !== "linux" ||
+        !NodeFS.existsSync("/usr/bin/bwrap") ||
+        !NodeFS.existsSync("/usr/bin/socat") ||
+        !NodeFS.existsSync("/usr/bin/curl") ||
+        !bwrapCanDisableUserns("/usr/bin/bwrap")
+      ) {
+        return;
+      }
+
+      const receivedAuthHeaders: Array<string | undefined> = [];
+      const mockUpstream = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const server = NodeHttp.createServer((req, res) => {
+            receivedAuthHeaders.push(req.headers.authorization);
+            res.writeHead(200, { "content-type": "text/plain" });
+            res.end("ok-from-mcp-or-upstream");
+          });
+          await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+          return server;
+        }),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const upstreamPort = (mockUpstream.address() as { port: number }).port;
+
+      const forbiddenHostServer = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const server = NodeHttp.createServer((_req, res) => {
+            res.writeHead(200);
+            res.end("should-never-reach");
+          });
+          await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+          return server;
+        }),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const forbiddenPort = (forbiddenHostServer.address() as { port: number }).port;
+
+      const placeholder = createCredentialPlaceholder("test");
+      const root = yield* Effect.acquireRelease(
+        Effect.sync(() => makeTempDir("zxcz-bwrap-live-net-")),
+        (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+      );
+
+      const prepared = yield* wrapRemoteSandboxCommand({
+        command: "/usr/bin/sh",
+        args: [
+          "-c",
+          [
+            `/usr/bin/curl -sS -i --noproxy "" -H "Authorization: Bearer ${placeholder}" "http://127.0.0.1:${upstreamPort}/mcp"`,
+            `printf '\\n---SEP---\\n'`,
+            `/usr/bin/curl -sS -i "http://192.0.0.192/opc/v2/instance/"`,
+            `printf '\\n---SEP---\\n'`,
+            `/usr/bin/curl -sS -i "http://127.0.0.1:${upstreamPort}/mcp"`,
+            `printf '\\n---SEP---\\n'`,
+            `/usr/bin/curl -sS -i "http://127.0.0.1:${forbiddenPort}/secret"`,
+          ].join("\n"),
+        ],
+        env: { PATH: "/usr/bin:/bin" },
+        sandboxTempParent: root,
+        platform: "linux",
+        mode: "required",
+        egressProxy: {
+          mode: "required",
+          sandboxProxyPort: 18444,
+          allowedMcpEndpoints: [`http://127.0.0.1:${upstreamPort}/mcp`],
+          credentials: [
+            {
+              placeholder,
+              realValue: "sk-real-e2e-value",
+              allowedHosts: ["127.0.0.1"],
+              placement: "authorization-bearer",
+            },
+          ],
+        },
+      });
+
+      const output = yield* Effect.promise(
+        () =>
+          new Promise<{ code: number | null; stdout: string; stderr: string }>(
+            (resolve, reject) => {
+              const child = NodeChildProcess.spawn(prepared.command, [...prepared.args], {
+                env: prepared.env,
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              let stdout = "";
+              let stderr = "";
+              child.stdout.on("data", (chunk: Buffer) => {
+                stdout += chunk.toString("utf8");
+              });
+              child.stderr.on("data", (chunk: Buffer) => {
+                stderr += chunk.toString("utf8");
+              });
+              child.on("error", reject);
+              child.on("close", (code) => resolve({ code, stdout, stderr }));
+            },
+          ),
+      );
+
+      expect(output.code).toBe(0);
+      const [proxiedMcp = "", oracleMeta = "", directMcp = "", forbiddenResp = ""] =
+        output.stdout.split("\n---SEP---\n");
+      expect(proxiedMcp).toContain("200 OK");
+      expect(proxiedMcp).toContain("ok-from-mcp-or-upstream");
+      expect(receivedAuthHeaders[0]).toBe("Bearer sk-real-e2e-value");
+      expect(oracleMeta).toContain("403 Forbidden");
+      expect(oracleMeta).toContain("oracle-cloud-metadata-ipv4");
+      expect(directMcp).toContain("200 OK");
+      expect(directMcp).toContain("ok-from-mcp-or-upstream");
+      expect(receivedAuthHeaders).toHaveLength(2);
+      expect(forbiddenResp).toContain("403 Forbidden");
+      expect(forbiddenResp).toContain("loopback-port-not-allowed");
+    }).pipe(Effect.scoped),
 );
