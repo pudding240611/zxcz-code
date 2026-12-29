@@ -378,3 +378,20 @@ enum DiffFileTreeBuilder {
         return total
     }
 }
+
+enum DiffFileListNavigation {
+    /// Returns the adjacent file ID when moving up or down in a flat diff file list,
+    /// clamping at the first and last entries and selecting first/last when nothing is selected.
+    static func adjacentFileID<ID: Equatable>(
+        in fileIDs: [ID],
+        selectedID: ID?,
+        movingUp: Bool
+    ) -> ID? {
+        guard !fileIDs.isEmpty else { return nil }
+        guard let selectedID, let idx = fileIDs.firstIndex(of: selectedID) else {
+            return movingUp ? fileIDs.last : fileIDs.first
+        }
+        let nextIndex = movingUp ? max(0, idx - 1) : min(fileIDs.count - 1, idx + 1)
+        return fileIDs[nextIndex]
+    }
+}

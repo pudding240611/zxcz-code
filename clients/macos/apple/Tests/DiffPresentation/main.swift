@@ -71,4 +71,20 @@ do {
     check(collapsed.count == 2, "Collapsed folder hides its 2 nested files")
 }
 
+// 4. Flat diff file list keyboard navigation boundaries.
+do {
+    let empty: [String] = []
+    check(DiffFileListNavigation.adjacentFileID(in: empty, selectedID: nil, movingUp: false) == nil, "Empty list returns nil")
+    check(DiffFileListNavigation.adjacentFileID(in: empty, selectedID: "a", movingUp: true) == nil, "Empty list with stale selection returns nil")
+
+    let ids = ["a", "b", "c"]
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: nil, movingUp: false) == "a", "Down with no selection picks first")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: nil, movingUp: true) == "c", "Up with no selection picks last")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: "missing", movingUp: false) == "a", "Down with missing selection picks first")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: "a", movingUp: false) == "b", "Down moves from a to b")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: "b", movingUp: true) == "a", "Up moves from b to a")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: "a", movingUp: true) == "a", "Up clamps at first item")
+    check(DiffFileListNavigation.adjacentFileID(in: ids, selectedID: "c", movingUp: false) == "c", "Down clamps at last item")
+}
+
 print("DiffPresentation tests passed.")

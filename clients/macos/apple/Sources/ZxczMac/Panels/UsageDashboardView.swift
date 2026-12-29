@@ -56,9 +56,10 @@ struct UsageDashboardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: AppSpacing.md) {
                 Label("Usage & Quotas", systemImage: "chart.bar.xaxis")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(AppTypography.windowTitle)
+                    .foregroundStyle(theme.textPrimary)
                 Spacer()
                 Picker("Window", selection: $window) {
                     ForEach(WindowOption.allCases) { opt in
@@ -80,22 +81,29 @@ struct UsageDashboardView: View {
                 .disabled(isLoading && store.isRefreshingQuotaLimits)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .frame(height: 44)
             .background(theme.bgHeader)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if let errorMsg {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            Text(errorMsg).font(.callout)
+                        HStack(spacing: AppSpacing.sm) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(theme.statusWarning)
+                            Text(errorMsg)
+                                .font(AppTypography.callout)
+                                .foregroundStyle(theme.statusWarningText)
                             Spacer()
                             Button("Retry") { loadUsage(awaitRefresh: false) }.controlSize(.small)
                         }
-                        .padding(12)
-                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(AppSpacing.md)
+                        .background(theme.statusWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                                .strokeBorder(theme.statusWarning.opacity(0.24), lineWidth: 0.75)
+                        )
                     }
 
                     // Summary KPI Cards
@@ -156,10 +164,10 @@ struct UsageDashboardView: View {
                                     store.refreshUsageLimits(force: true)
                                 } label: {
                                     Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(theme.textSecondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(QuietIconButtonStyle(size: 24, cornerRadius: AppRadius.sm))
                                 .disabled(store.isRefreshingQuotaLimits)
                                 .help("Refresh provider & CPA quotas")
                             }
@@ -260,8 +268,8 @@ struct UsageDashboardView: View {
                                             Text(row.model)
                                                 .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                                             Text(row.provider)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
+                                                .font(AppTypography.micro)
+                                                .foregroundStyle(theme.textSecondary)
                                         }
                                         Spacer()
                                         Text("\(row.sessions) sess")
@@ -310,16 +318,20 @@ struct UsageDashboardView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: icon).foregroundStyle(tint).font(.system(size: 12))
-                Text(title).font(.caption).foregroundStyle(.secondary)
+                Text(title).font(AppTypography.caption).foregroundStyle(theme.textSecondary)
             }
             Text(value)
-                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                .foregroundStyle(theme.textPrimary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.borderSubtle, lineWidth: 0.7))
+        .padding(14)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .strokeBorder(theme.subtleBorder, lineWidth: 0.75)
+        )
     }
 
     private func loadUsage(awaitRefresh: Bool) {

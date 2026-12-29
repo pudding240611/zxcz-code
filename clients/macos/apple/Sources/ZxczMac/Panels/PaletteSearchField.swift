@@ -5,12 +5,13 @@ struct PaletteSearchField: NSViewRepresentable {
     @Binding var text: String
     var move: (Bool) -> Void
     var submit: () -> Void
+    var onCommandSubmit: (() -> Void)? = nil
     var cancel: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    func makeNSView(context: Context) -> NSTextField {
-        let field = FocusedField()
+    func makeNSView(context: Context) -> PaletteNSTextField {
+        let field = PaletteNSTextField()
         field.isBezeled = false
         field.isBordered = false
         field.drawsBackground = false
@@ -19,12 +20,14 @@ struct PaletteSearchField: NSViewRepresentable {
         field.setAccessibilityLabel("Search commands and threads")
         field.setAccessibilityHelp("Use the Up and Down arrows to choose a result, then press Return.")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.onCommandSubmit = onCommandSubmit
         field.delegate = context.coordinator
         return field
     }
 
-    func updateNSView(_ field: NSTextField, context: Context) {
+    func updateNSView(_ field: PaletteNSTextField, context: Context) {
         context.coordinator.parent = self
+        field.onCommandSubmit = onCommandSubmit
         let editor = field.currentEditor() as? NSTextView
         if editor?.hasMarkedText() != true, (editor?.string ?? field.stringValue) != text {
             field.stringValue = text
@@ -66,7 +69,16 @@ struct PaletteSearchField: NSViewRepresentable {
             guard !textView.hasMarkedText() else { return false }
             if let key, key.type == .keyDown {
                 if key.timestamp == compositionKeyTime { return false }
-                if !key.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+                let mods = key.modifierFlags.intersection([.command, .control, .option, .shift])
+                if !mods.isEmpty {
+                    if selector == #selector(NSStandardKeyBindingResponding.insertNewline(_:)),
+                       mods == .command,
+                       let onCommandSubmit = parent.onCommandSubmit {
+                        if key.isARepeat != true { onCommandSubmit() }
+                        return true
+                    }
+                    return false
+                }
             }
             switch selector {
             case #selector(NSStandardKeyBindingResponding.moveUp(_:)): parent.move(false)
@@ -80,10 +92,29 @@ struct PaletteSearchField: NSViewRepresentable {
         }
     }
 
-    private final class FocusedField: NSTextField {
+    final class PaletteNSTextField: NSTextField {
+        var onCommandSubmit: (() -> Void)?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             window?.makeFirstResponder(self)
+        }
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard let onCommandSubmit,
+                  let editor = currentEditor() as? NSTextView,
+                  window?.firstResponder === editor,
+                  event.type == .keyDown,
+                  event.keyCode == 36 || event.keyCode == 76,
+                  event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                  !editor.hasMarkedText()
+            else {
+                return super.performKeyEquivalent(with: event)
+            }
+            if !event.isARepeat {
+                onCommandSubmit()
+            }
+            return true
         }
     }
 }

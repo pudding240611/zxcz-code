@@ -71,10 +71,12 @@ struct QuickSwitcherView: View {
 
     var body: some View {
         let items = combinedItems
+        let quickShortcut = store.resolvedMenuBindingsById["go.quickSwitcher"]?.displayShortcut
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
                 PaletteSearchField(
                     text: $query,
                     move: { down in
@@ -85,24 +87,36 @@ struct QuickSwitcherView: View {
                     submit: {
                         guard !items.isEmpty else { return }
                         let idx = min(max(selectedIndex, 0), items.count - 1)
-                        open(items[idx], inSplit: NSEvent.modifierFlags.contains(.command))
+                        open(items[idx], inSplit: false)
+                    },
+                    onCommandSubmit: {
+                        guard !items.isEmpty else { return }
+                        let idx = min(max(selectedIndex, 0), items.count - 1)
+                        open(items[idx], inSplit: true)
                     },
                     cancel: { dismiss() }
                 )
                 if isSearchingServer {
                     ProgressView().controlSize(.small)
                 }
-                Text("⌘P")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 4))
+                if let quickShortcut, !quickShortcut.isEmpty {
+                    Text(quickShortcut)
+                        .font(AppTypography.monoCaption)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 0.75)
+                        )
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.vertical, 12)
+            .background(theme.surface)
 
-            Divider()
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
 
             if items.isEmpty {
                 ContentUnavailableView(
@@ -114,7 +128,7 @@ struct QuickSwitcherView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        LazyVStack(spacing: AppSpacing.xxs) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
                                 let isSelected = idx == min(selectedIndex, items.count - 1)
                                 Button {
@@ -122,27 +136,27 @@ struct QuickSwitcherView: View {
                                 } label: {
                                     HStack(alignment: .top, spacing: 10) {
                                         Circle()
-                                            .fill(item.isLiveRun ? theme.accent : Color.secondary.opacity(0.35))
+                                            .fill(item.isLiveRun ? theme.statusRunning : theme.textQuaternary)
                                             .frame(width: 7, height: 7)
                                             .padding(.top, 5)
                                         VStack(alignment: .leading, spacing: 3) {
                                             HStack(spacing: 6) {
                                                 Text(item.title)
-                                                    .font(.system(size: 13, weight: .semibold))
-                                                    .foregroundStyle(.primary)
+                                                    .font(isSelected ? AppTypography.rowTitleActive : AppTypography.rowTitle)
+                                                    .foregroundStyle(theme.textPrimary)
                                                     .lineLimit(1)
                                                 if !item.projectTitle.isEmpty {
                                                     Text(item.projectTitle)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                        .padding(.horizontal, 5)
-                                                        .padding(.vertical, 1)
+                                                        .font(AppTypography.micro)
+                                                        .foregroundStyle(theme.textSecondary)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 1.5)
                                                         .background(theme.bgSubtle, in: Capsule())
                                                 }
                                                 if let branch = item.branch, !branch.isEmpty {
                                                     Text(branch)
-                                                        .font(.caption2.monospaced())
-                                                        .foregroundStyle(.tertiary)
+                                                        .font(AppTypography.monoCaption)
+                                                        .foregroundStyle(theme.textSecondary)
                                                         .lineLimit(1)
                                                 }
                                             }
@@ -150,15 +164,18 @@ struct QuickSwitcherView: View {
                                                 HStack(spacing: 5) {
                                                     if let source = item.source {
                                                         Text(source == "user" ? "You" : "AI")
-                                                            .font(.system(size: 9.5, weight: .semibold))
-                                                            .foregroundStyle(source == "user" ? theme.accent : Color.secondary)
-                                                            .padding(.horizontal, 4)
+                                                            .font(AppTypography.microSemibold)
+                                                            .foregroundStyle(source == "user" ? theme.accentText : theme.textSecondary)
+                                                            .padding(.horizontal, 5)
                                                             .padding(.vertical, 1)
-                                                            .background(theme.bgSubtle, in: RoundedRectangle(cornerRadius: 3))
+                                                            .background(
+                                                                source == "user" ? theme.accentSoft : theme.bgSubtle,
+                                                                in: RoundedRectangle(cornerRadius: AppRadius.xs, style: .continuous)
+                                                            )
                                                     }
                                                     Text(snippet.replacingOccurrences(of: "\n", with: " "))
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
+                                                        .font(AppTypography.caption)
+                                                        .foregroundStyle(theme.textSecondary)
                                                         .lineLimit(1)
                                                 }
                                             }
@@ -166,32 +183,40 @@ struct QuickSwitcherView: View {
                                         Spacer(minLength: 4)
                                         if isSelected {
                                             Text("↩")
-                                                .font(.caption.monospaced())
-                                                .foregroundStyle(.tertiary)
+                                                .font(AppTypography.monoCaption)
+                                                .foregroundStyle(theme.textSecondary)
                                         }
                                     }
-                                    .padding(.horizontal, 12)
+                                    .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
-                                    .background(
-                                        isSelected ? theme.accent.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    )
-                                    .contentShape(Rectangle())
+                                    .interactiveRowBackground(isSelected: isSelected, cornerRadius: AppRadius.md)
                                 }
                                 .buttonStyle(.plain)
                                 .id(idx)
                             }
                         }
-                        .padding(6)
+                        .padding(8)
                     }
                     .onChange(of: selectedIndex) { _, newIdx in
                         proxy.scrollTo(newIdx, anchor: .center)
                     }
                 }
             }
+
+            Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+
+            HStack(spacing: 12) {
+                Text("↑↓ Navigate · ↩ Open · ⌘↩ Open in Split · Esc Close")
+                    .font(AppTypography.micro)
+                    .foregroundStyle(theme.textSecondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(theme.surface)
         }
-        .frame(width: 580, height: 400)
-        .background(theme.bgSurface)
+        .frame(width: 580, height: 424)
+        .background(theme.canvas)
         .onChange(of: query) { _, newQuery in
             selectedIndex = 0
             scheduleServerSearch(for: newQuery)

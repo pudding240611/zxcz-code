@@ -155,7 +155,7 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider().opacity(0.6)
+            Rectangle().fill(theme.hairlineBorder).frame(width: 0.75)
             detail
         }
         .frame(minWidth: 780, minHeight: 560)
@@ -330,21 +330,17 @@ struct SettingsView: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: item.icon)
-                    .font(.system(size: 12))
-                    .foregroundStyle(active ? theme.accent : .secondary)
+                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? theme.accentText : theme.textSecondary)
                     .frame(width: 16)
                 Text(item.title)
-                    .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                    .foregroundStyle(active ? .primary : .secondary)
+                    .font(active ? AppTypography.rowTitleActive : AppTypography.rowTitle)
+                    .foregroundStyle(active ? theme.textPrimary : theme.textSecondary)
                 Spacer()
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(active ? theme.bgSubtle : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .padding(.vertical, 6.5)
+            .interactiveRowBackground(isSelected: active, cornerRadius: AppRadius.md)
         }
         .buttonStyle(.plain)
     }
@@ -356,15 +352,23 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if let err = store.serverSettingsError, SettingsSection.serverSections.contains(selection) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text(err).font(.caption).lineLimit(2)
+                    HStack(spacing: AppSpacing.sm) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(theme.statusWarning)
+                        Text(err)
+                            .font(AppTypography.caption)
+                            .foregroundStyle(theme.statusWarningText)
+                            .lineLimit(2)
                         Spacer()
                         Button("Retry") { store.loadServerSettings() }
                             .controlSize(.small)
                     }
                     .padding(10)
-                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .background(theme.statusWarning.opacity(0.11), in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                            .strokeBorder(theme.statusWarning.opacity(0.24), lineWidth: 0.75)
+                    )
                 }
 
                 if SettingsSection.serverSections.contains(selection),
@@ -2066,8 +2070,13 @@ struct SettingsView: View {
                                             .font(.system(size: 10, weight: .medium))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
-                                            .background(theme.accent.opacity(0.15), in: Capsule())
-                                            .foregroundStyle(theme.accent)
+                                            .background(
+                                                store.isLiveConnection
+                                                    ? theme.statusSuccess.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                                                    : theme.accentSoft,
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(store.isLiveConnection ? theme.statusSuccessText : theme.accentText)
                                     }
                                 }
                                 Text(profile.url)
@@ -2182,15 +2191,15 @@ struct SettingsView: View {
     }
 
     private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             content()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(theme.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, 13)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(theme.borderSubtle, lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: AppRadius.lg, style: .continuous)
+                .strokeBorder(theme.subtleBorder, lineWidth: 0.75)
         )
     }
 
