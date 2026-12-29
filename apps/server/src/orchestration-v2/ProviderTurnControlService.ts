@@ -155,6 +155,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
     readonly interruptedAttemptId: RunAttemptId;
+    readonly routeOwnerRunId?: RunId | undefined;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   readonly stopRemoteWorkspace?: (input: {
     readonly threadId: ThreadId;
@@ -1012,7 +1013,16 @@ export const layer: Layer.Layer<
           const loaded = yield* load({ ...input, operation: "restart" });
           const remoteStop =
             sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
-              ? yield* RemoteBinding.prepareRemoteStopEffect(sessions.remoteRoutes, input.threadId)
+              ? input.routeOwnerRunId !== undefined
+                ? yield* RemoteBinding.prepareRemoteStopIfOwnedEffect(
+                    sessions.remoteRoutes,
+                    input.threadId,
+                    (ownerRunId) => ownerRunId === input.routeOwnerRunId,
+                  )
+                : yield* RemoteBinding.prepareRemoteStopEffect(
+                    sessions.remoteRoutes,
+                    input.threadId,
+                  )
               : undefined;
           if (remoteStop && !remoteStop.confirmed) {
             if (Option.isSome(loaded.session)) {

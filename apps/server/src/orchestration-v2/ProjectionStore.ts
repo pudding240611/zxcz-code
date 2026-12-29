@@ -54,9 +54,6 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   GuestShareId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
 } from "@t3tools/contracts";
 import {
   IDLE_COMPACTION_TEXT,
@@ -90,6 +87,10 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
 } from "@t3tools/contracts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import {
@@ -651,6 +652,22 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface ProjectionLiveRunWatchdogCandidate {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly runStatus: "preparing" | "starting" | "running";
+  readonly rootNodeId: NodeId | null;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly activeAttemptId: RunAttemptId | null;
+  readonly providerSessionId: ProviderSessionId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly startedAtMs: number;
+  readonly hasFirstProgressEvent: boolean;
+  readonly lastProgressAtMs: number;
+  readonly awaitingHuman: boolean;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -974,6 +991,10 @@ export interface ProjectionStoreV2Shape {
   readonly getCheckpointContext: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionCheckpointContext, ProjectionStoreV2Error>;
+  readonly listLiveRunWatchdogCandidates?: () => Effect.Effect<
+    ReadonlyArray<ProjectionLiveRunWatchdogCandidate>,
+    ProjectionStoreV2Error
+  >;
   /**
    * Every nondeleted thread for restore checks, active first in shell order, plus full shells
    * of the other threads whose stored worktree path equals `worktreePath` exactly.
@@ -10645,6 +10666,148 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
 
+    const listLiveRunWatchdogCandidates = Effect.fn(
+      "ProjectionStore.listLiveRunWatchdogCandidates",
+    )(function* () {
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly run_id: string;
+        readonly run_status: string;
+        readonly requested_at: string;
+        readonly run_provider_thread_id: string | null;
+        readonly root_node_id: string | null;
+        readonly provider_instance_id: string | null;
+        readonly active_attempt_id: string | null;
+        readonly started_at: string | null;
+        readonly attempt_provider_thread_id: string | null;
+        readonly attempt_provider_turn_id: string | null;
+        readonly provider_session_id: string | null;
+        readonly latest_item_updated_at: string | null;
+        readonly latest_assistant_message_updated_at: string | null;
+        readonly has_provider_turn: number;
+        readonly has_pending_runtime_request: number;
+        readonly has_pending_secret_request: number;
+      }>`
+          SELECT
+            r.thread_id,
+            r.run_id,
+            r.status AS run_status,
+            r.requested_at,
+            r.provider_thread_id AS run_provider_thread_id,
+            json_extract(r.payload_json, '$.rootNodeId') AS root_node_id,
+            json_extract(r.payload_json, '$.providerInstanceId') AS provider_instance_id,
+            json_extract(r.payload_json, '$.activeAttemptId') AS active_attempt_id,
+            json_extract(r.payload_json, '$.startedAt') AS started_at,
+            a.provider_thread_id AS attempt_provider_thread_id,
+            a.provider_turn_id AS attempt_provider_turn_id,
+            pt.provider_session_id AS provider_session_id,
+            (
+              SELECT MAX(ti.updated_at)
+              FROM orchestration_v2_projection_turn_items ti
+              WHERE ti.run_id = r.run_id
+                AND ti.type != 'user_message'
+                AND (a.provider_turn_id IS NULL OR ti.provider_turn_id IS NULL OR ti.provider_turn_id = a.provider_turn_id)
+            ) AS latest_item_updated_at,
+            (
+              SELECT MAX(m.updated_at)
+              FROM orchestration_v2_projection_messages m
+              WHERE m.run_id = r.run_id AND m.role = 'assistant'
+            ) AS latest_assistant_message_updated_at,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_provider_turns turn
+              WHERE turn.thread_id = r.thread_id
+                AND turn.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+            ) AS has_provider_turn,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runtime_requests rr
+              WHERE rr.thread_id = r.thread_id
+                AND rr.status = 'pending'
+                AND (
+                  a.provider_turn_id IS NULL
+                  OR rr.provider_turn_id IS NULL
+                  OR rr.provider_turn_id = a.provider_turn_id
+                )
+            ) AS has_pending_runtime_request,
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_turn_items secret_ti
+              WHERE secret_ti.run_id = r.run_id
+                AND secret_ti.type = 'secret_request'
+                AND secret_ti.status IN ('pending', 'waiting')
+                AND (
+                  NOT json_valid(secret_ti.payload_json)
+                  OR json_extract(secret_ti.payload_json, '$.secretStatus') IS NULL
+                  OR json_extract(secret_ti.payload_json, '$.secretStatus') = 'pending'
+                )
+                AND (
+                  a.provider_turn_id IS NULL
+                  OR secret_ti.provider_turn_id IS NULL
+                  OR secret_ti.provider_turn_id = a.provider_turn_id
+                )
+            ) AS has_pending_secret_request
+          FROM orchestration_v2_projection_runs r
+          INNER JOIN orchestration_v2_projection_threads t
+            ON t.thread_id = r.thread_id AND t.deleted_at IS NULL
+          LEFT JOIN orchestration_v2_projection_run_attempts a
+            ON a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+          LEFT JOIN orchestration_v2_projection_provider_threads pt
+            ON pt.provider_thread_id = COALESCE(a.provider_thread_id, r.provider_thread_id)
+          WHERE r.status IN ('preparing', 'starting', 'running')
+          ORDER BY r.requested_at ASC, r.run_id ASC
+        `;
+      const parseEpochMs = (iso: string | null): number | null => {
+        if (iso === null) return null;
+        const parsed = Date.parse(iso);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      return rows.flatMap((row): ReadonlyArray<ProjectionLiveRunWatchdogCandidate> => {
+        if (
+          row.run_status !== "preparing" &&
+          row.run_status !== "starting" &&
+          row.run_status !== "running"
+        ) {
+          return [];
+        }
+        const startedAtMs = parseEpochMs(row.started_at) ?? parseEpochMs(row.requested_at) ?? 0;
+        const latestItemMs = parseEpochMs(row.latest_item_updated_at);
+        const latestAssistantMs = parseEpochMs(row.latest_assistant_message_updated_at);
+        const lastProgressAtMs = Math.max(startedAtMs, latestItemMs ?? 0, latestAssistantMs ?? 0);
+        const providerThreadIdRaw = row.attempt_provider_thread_id ?? row.run_provider_thread_id;
+        return [
+          {
+            threadId: ThreadId.make(row.thread_id),
+            runId: RunId.make(row.run_id),
+            runStatus: row.run_status,
+            rootNodeId: row.root_node_id === null ? null : NodeId.make(row.root_node_id),
+            providerInstanceId:
+              row.provider_instance_id === null
+                ? null
+                : ProviderInstanceId.make(row.provider_instance_id),
+            activeAttemptId:
+              row.active_attempt_id === null ? null : RunAttemptId.make(row.active_attempt_id),
+            providerSessionId:
+              row.provider_session_id === null
+                ? null
+                : ProviderSessionId.make(row.provider_session_id),
+            providerThreadId:
+              providerThreadIdRaw === null ? null : ProviderThreadId.make(providerThreadIdRaw),
+            providerTurnId:
+              row.attempt_provider_turn_id === null
+                ? null
+                : ProviderTurnId.make(row.attempt_provider_turn_id),
+            startedAtMs,
+            hasFirstProgressEvent:
+              row.has_provider_turn === 1 || latestItemMs !== null || latestAssistantMs !== null,
+            lastProgressAtMs,
+            awaitingHuman:
+              row.has_pending_runtime_request === 1 || row.has_pending_secret_request === 1,
+          },
+        ];
+      });
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getRestoreIsolationThreads = Effect.fn("ProjectionStore.getRestoreIsolationThreads")(
       function* (threadId: ThreadId, worktreePath: string) {
         const audience = yield* PrivateThreadAudience;
@@ -10730,6 +10893,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),
       getCheckpointContext: readOnReader(getCheckpointContext),
+      listLiveRunWatchdogCandidates: readOnReader(listLiveRunWatchdogCandidates),
       getRestoreIsolationThreads: readOnReader(getRestoreIsolationThreads),
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),

@@ -1,0 +1,570 @@
+import { assert, describe, it } from "@effect/vitest";
+import {
+  NodeId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as EventSink from "./EventSink.ts";
+import * as LiveRunWatchdogService from "./LiveRunWatchdogService.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
+import {
+  DEFAULT_RUN_WATCHDOG_THRESHOLDS,
+  type RemoteJobProbeState,
+  type RunWatchdogThresholds,
+  type UpstreamPoolHealth,
+} from "./RunWatchdogPolicy.ts";
+
+const TEST_THRESHOLDS: RunWatchdogThresholds = {
+  ...DEFAULT_RUN_WATCHDOG_THRESHOLDS,
+  startupTimeoutMs: 60_000,
+  idleTimeoutMs: 120_000,
+  maxRuntimeMs: 600_000,
+  softProbeGraceMs: 30_000,
+  hardStopGraceMs: 15_000,
+  remoteJobLeaseStepMs: 60_000,
+  remoteJobMaxHoldMs: 120_000,
+  maxConsecutiveStallEpisodes: 3,
+  stallEpisodeWindowMs: 600_000,
+};
+
+const BASE_TIME_ISO = "2026-10-05T12:00:00.000Z";
+
+function seedRunningThread(input: {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly providerTurnId: ProviderTurnId;
+  readonly startedAtIso: string;
+  readonly withFirstProgress?: boolean;
+  readonly pendingRuntimeRequestId?: RuntimeRequestId;
+}) {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const nodeId = NodeId.make(`node:${input.runId}`);
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const threadPayload = JSON.stringify({
+      id: input.threadId,
+      projectId: "project-watchdog",
+      title: "Watchdog test thread",
+      defaultProvider: "codex",
+      providerInstanceId,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: input.startedAtIso,
+      updatedAt: input.startedAtIso,
+      archivedAt: null,
+      deletedAt: null,
+      lineage: { rootThreadId: input.threadId },
+    });
+    const runPayload = JSON.stringify({
+      id: input.runId,
+      threadId: input.threadId,
+      ordinal: 1,
+      status: "running",
+      providerInstanceId,
+      modelSelection: {
+        provider: "codex",
+        providerInstanceId,
+        model: "gpt-6.2-sol",
+      },
+      rootNodeId: nodeId,
+      userMessageId: `msg:${input.runId}`,
+      providerThreadId: input.providerThreadId,
+      activeAttemptId: input.attemptId,
+      requestedAt: input.startedAtIso,
+      startedAt: input.startedAtIso,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const attemptPayload = JSON.stringify({
+      id: input.attemptId,
+      threadId: input.threadId,
+      runId: input.runId,
+      attemptOrdinal: 1,
+      rootNodeId: nodeId,
+      provider: "codex",
+      providerInstanceId,
+      providerThreadId: input.providerThreadId,
+      providerTurnId: input.providerTurnId,
+      status: "running",
+      startedAt: input.startedAtIso,
+      completedAt: null,
+    });
+    const providerThreadPayload = JSON.stringify({
+      id: input.providerThreadId,
+      appThreadId: input.threadId,
+      ownerNodeId: nodeId,
+      driver: "codex",
+      providerInstanceId,
+      providerSessionId: input.providerSessionId,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "active",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: input.startedAtIso,
+      updatedAt: input.startedAtIso,
+    });
+
+    yield* sql`
+      INSERT OR REPLACE INTO orchestration_v2_projection_threads (
+        thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+        active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+      ) VALUES (
+        ${input.threadId}, 'project-watchdog', 'Watchdog test thread', 'codex', 'full-access', 'default',
+        ${input.providerThreadId}, ${input.startedAtIso}, ${input.startedAtIso}, NULL, NULL, ${threadPayload}
+      )
+    `;
+    yield* sql`
+      INSERT OR REPLACE INTO orchestration_v2_projection_runs (
+        run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json
+      ) VALUES (
+        ${input.runId}, ${input.threadId}, 1, 'codex', ${input.providerThreadId}, 'running',
+        ${input.startedAtIso}, NULL, ${runPayload}
+      )
+    `;
+    yield* sql`
+      INSERT OR REPLACE INTO orchestration_v2_projection_run_attempts (
+        attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
+        provider_thread_id, provider_turn_id, status, payload_json
+      ) VALUES (
+        ${input.attemptId}, ${input.threadId}, ${input.runId}, 1, ${nodeId}, 'codex',
+        ${input.providerThreadId}, ${input.providerTurnId}, 'running', ${attemptPayload}
+      )
+    `;
+    yield* sql`
+      INSERT OR REPLACE INTO orchestration_v2_projection_provider_threads (
+        provider_thread_id, thread_id, owner_node_id, provider, provider_session_id,
+        status, first_run_ordinal, last_run_ordinal, updated_at, payload_json
+      ) VALUES (
+        ${input.providerThreadId}, ${input.threadId}, ${nodeId}, 'codex', ${input.providerSessionId},
+        'active', 1, 1, ${input.startedAtIso}, ${providerThreadPayload}
+      )
+    `;
+
+    if (input.withFirstProgress !== false) {
+      const turnPayload = JSON.stringify({
+        id: input.providerTurnId,
+        providerThreadId: input.providerThreadId,
+        nodeId,
+        runAttemptId: input.attemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "running",
+        startedAt: input.startedAtIso,
+        completedAt: null,
+      });
+      yield* sql`
+        INSERT OR REPLACE INTO orchestration_v2_projection_provider_turns (
+          provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id,
+          ordinal, status, started_at, completed_at, payload_json
+        ) VALUES (
+          ${input.providerTurnId}, ${input.threadId}, ${input.providerThreadId}, ${nodeId}, ${input.attemptId},
+          1, 'running', ${input.startedAtIso}, NULL, ${turnPayload}
+        )
+      `;
+    }
+
+    if (input.pendingRuntimeRequestId !== undefined) {
+      yield* sql`
+        INSERT OR REPLACE INTO orchestration_v2_projection_runtime_requests (
+          runtime_request_id, thread_id, node_id, provider_turn_id, kind, status,
+          created_at, resolved_at, payload_json
+        ) VALUES (
+          ${input.pendingRuntimeRequestId}, ${input.threadId}, ${nodeId}, ${input.providerTurnId},
+          'approval', 'pending', ${input.startedAtIso}, NULL, '{}'
+        )
+      `;
+    }
+  });
+}
+
+describe("LiveRunWatchdogService", () => {
+  it.effect(
+    "escalates stalled run through in-place soft_probe -> hard_stop -> stalled_terminal using TestClock",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+
+        const threadId = ThreadId.make("thread-wd-1");
+        const runId = RunId.make("run-wd-1");
+        const attemptId = RunAttemptId.make("attempt-wd-1");
+        const providerSessionId = ProviderSessionId.make("ps-wd-1");
+        const providerThreadId = ProviderThreadId.make("pt-wd-1");
+        const providerTurnId = ProviderTurnId.make("pturn-wd-1");
+
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId,
+          providerSessionId,
+          providerThreadId,
+          providerTurnId,
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const steeredMessages = yield* Ref.make<Array<string>>([]);
+        const hardStops = yield* Ref.make<
+          Array<{ readonly turnId: string; readonly ownerRunId: string }>
+        >([]);
+        const writtenEventTypes = yield* Ref.make<Array<string>>([]);
+
+        const watchdogLayer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: (input) =>
+                Ref.update(writtenEventTypes, (curr) => [
+                  ...curr,
+                  ...input.events.map((event) => event.type),
+                ]).pipe(Effect.as({ committed: true, storedEvents: [] })),
+              writeWithEffects: (input) =>
+                Ref.update(writtenEventTypes, (curr) => [
+                  ...curr,
+                  ...input.events.map((event) => event.type),
+                ]).pipe(Effect.as([])),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              get: (sessionId) =>
+                sessionId === providerSessionId
+                  ? Effect.succeedSome({
+                      steerTurn: (input: { readonly message: { readonly messageId: string } }) =>
+                        Ref.update(steeredMessages, (curr) => [
+                          ...curr,
+                          String(input.message.messageId),
+                        ]),
+                    } as never)
+                  : Effect.succeedNone,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: (input) =>
+                Ref.update(hardStops, (curr) => [
+                  ...curr,
+                  {
+                    turnId: String(input.providerTurnId),
+                    ownerRunId: String(input.routeOwnerRunId ?? ""),
+                  },
+                ]),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+
+          yield* TestClock.adjust("60 seconds");
+          const s0 = yield* watchdog.sweep;
+          assert.strictEqual(s0.scannedRuns, 1);
+          assert.strictEqual(s0.softProbesSent, 0);
+
+          // At 120s: in-place steer soft_probe dispatched without opening a new turn.
+          yield* TestClock.adjust("60 seconds");
+          const s1 = yield* watchdog.sweep;
+          assert.strictEqual(s1.softProbesSent, 1);
+          assert.deepStrictEqual(yield* Ref.get(steeredMessages), [`watchdog-soft-probe:${runId}`]);
+
+          // At 150s (+30s softProbeGraceMs): hard_stop with routeOwnerRunId.
+          yield* TestClock.adjust("30 seconds");
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.hardStopsSent, 1);
+          assert.deepStrictEqual(yield* Ref.get(hardStops), [
+            { turnId: providerTurnId, ownerRunId: runId },
+          ]);
+
+          // At 165s (+15s hardStopGraceMs): stalled_terminal recorded in SQLite and EventSink.
+          yield* TestClock.adjust("15 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.stalledTerminalized, 1);
+          assert.deepStrictEqual(yield* Ref.get(writtenEventTypes), [
+            "turn-item.updated",
+            "run.updated",
+          ]);
+
+          const episodes = yield* watchdog.listStallEpisodes(threadId, { unresolvedOnly: true });
+          assert.strictEqual(episodes.length, 1);
+          assert.strictEqual(episodes[0]?.runId, runId);
+          assert.strictEqual(episodes[0]?.stallReason, "idle_timeout");
+          assert.strictEqual(episodes[0]?.remoteStopConfirmed, true);
+          assert.strictEqual(episodes[0]?.loopCircuitTripped, false);
+
+          yield* watchdog.resolveStallEpisode(episodes[0]!.episodeId);
+          const unresolvedAfter = yield* watchdog.listStallEpisodes(threadId, {
+            unresolvedOnly: true,
+          });
+          assert.strictEqual(unresolvedAfter.length, 0);
+        }).pipe(Effect.provide(watchdogLayer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "does not record StallEpisode or mark stalled_terminal when conditional event write is rejected",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+
+        const threadId = ThreadId.make("thread-wd-race");
+        const runId = RunId.make("run-wd-race");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-race"),
+          providerSessionId: ProviderSessionId.make("ps-wd-race"),
+          providerThreadId: ProviderThreadId.make("pt-wd-race"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-race"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const watchdogLayer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: () => Effect.succeed({ committed: false, storedEvents: [] }),
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("15 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.stalledTerminalized, 0);
+          assert.strictEqual((yield* watchdog.listStallEpisodes(threadId)).length, 0);
+        }).pipe(Effect.provide(watchdogLayer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "pauses timers on awaiting_human, extends bounded remote lease, and pauses hard_stop on WL4",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+
+        const sql = yield* SqlClient.SqlClient;
+        const threadHuman = ThreadId.make("thread-wd-human");
+        const runHuman = RunId.make("run-wd-human");
+        const threadRemote = ThreadId.make("thread-wd-remote");
+        const runRemote = RunId.make("run-wd-remote");
+
+        yield* seedRunningThread({
+          threadId: threadHuman,
+          runId: runHuman,
+          attemptId: RunAttemptId.make("attempt-wd-human"),
+          providerSessionId: ProviderSessionId.make("ps-wd-human"),
+          providerThreadId: ProviderThreadId.make("pt-wd-human"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-human"),
+          startedAtIso: BASE_TIME_ISO,
+          pendingRuntimeRequestId: RuntimeRequestId.make("req-wd-human"),
+        });
+
+        yield* seedRunningThread({
+          threadId: threadRemote,
+          runId: runRemote,
+          attemptId: RunAttemptId.make("attempt-wd-remote"),
+          providerSessionId: ProviderSessionId.make("ps-wd-remote"),
+          providerThreadId: ProviderThreadId.make("pt-wd-remote"),
+          providerTurnId: ProviderTurnId.make("pturn-wd-remote"),
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const remoteStateRef = yield* Ref.make<RemoteJobProbeState>("active");
+        const upstreamHealthRef = yield* Ref.make<UpstreamPoolHealth>("degraded_wl4");
+        const hardStops = yield* Ref.make(0);
+
+        const watchdogLayer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
+              writeWithEffects: () => Effect.succeed([]),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: () => Ref.update(hardStops, (n) => n + 1),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(LiveRunWatchdogService.RemoteActiveJobProbe, {
+              getRemoteJobState: ({ threadId }) =>
+                threadId === threadRemote ? Ref.get(remoteStateRef) : Effect.succeed("inactive"),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(LiveRunWatchdogService.UpstreamHealthProbe, {
+              getPoolHealth: () => Ref.get(upstreamHealthRef),
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+
+          yield* TestClock.adjust("120 seconds");
+          const s1 = yield* watchdog.sweep;
+          assert.strictEqual(s1.pausedByAwaitingHuman, 1);
+          assert.strictEqual(s1.extendedRemoteHolds, 1);
+          assert.strictEqual(s1.softProbesSent, 0);
+
+          yield* Ref.set(remoteStateRef, "inactive");
+          yield* TestClock.adjust("60 seconds");
+          const s2 = yield* watchdog.sweep;
+          assert.strictEqual(s2.pausedByAwaitingHuman, 1);
+          assert.strictEqual(s2.softProbesSent, 1);
+
+          yield* TestClock.adjust("30 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.pausedByUpstreamWl4, 1);
+          assert.strictEqual(s3.hardStopsSent, 0);
+          assert.strictEqual(yield* Ref.get(hardStops), 0);
+
+          yield* Ref.set(upstreamHealthRef, "healthy");
+          const s4 = yield* watchdog.sweep;
+          assert.strictEqual(s4.hardStopsSent, 1);
+          assert.strictEqual(yield* Ref.get(hardStops), 1);
+
+          assert.strictEqual((yield* watchdog.listStallEpisodes(threadHuman)).length, 0);
+
+          yield* sql`
+            UPDATE orchestration_v2_projection_runtime_requests
+            SET status = 'resolved'
+            WHERE thread_id = ${threadHuman}
+          `;
+          const s5 = yield* watchdog.sweep;
+          assert.strictEqual(s5.pausedByAwaitingHuman, 0);
+          assert.strictEqual(s5.softProbesSent, 0);
+        }).pipe(Effect.provide(watchdogLayer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("persists StallEpisodes across service restarts and trips loop circuit breaker", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+      yield* runMigrations();
+
+      const threadId = ThreadId.make("thread-wd-loop");
+      const baseLayer = Layer.mergeAll(
+        ProjectionStore.layer,
+        Layer.mock(EventSink.EventSinkV2)({
+          writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
+          writeWithEffects: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+          interruptAndAwaitTerminal: () => Effect.void,
+        }),
+      );
+
+      for (let i = 1; i <= 3; i += 1) {
+        const now = yield* DateTime.now;
+        const startedIso = DateTime.formatIso(now);
+        const runId = RunId.make(`run-wd-loop-${i}`);
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make(`attempt-wd-loop-${i}`),
+          providerSessionId: ProviderSessionId.make(`ps-wd-loop-${i}`),
+          providerThreadId: ProviderThreadId.make(`pt-wd-loop-${i}`),
+          providerTurnId: ProviderTurnId.make(`pturn-wd-loop-${i}`),
+          startedAtIso: startedIso,
+        });
+
+        const freshWatchdogLayer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(baseLayer),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("15 seconds");
+          const finalSweep = yield* watchdog.sweep;
+          assert.strictEqual(finalSweep.stalledTerminalized, 1);
+          assert.strictEqual(yield* watchdog.isLoopCircuitTripped(threadId), i >= 3);
+        }).pipe(Effect.provide(freshWatchdogLayer));
+      }
+
+      const verifyLayer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+        Layer.provide(baseLayer),
+      );
+      yield* Effect.gen(function* () {
+        const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+        const episodes = yield* watchdog.listStallEpisodes(threadId);
+        assert.strictEqual(episodes.length, 3);
+        assert.strictEqual(episodes[0]?.loopCircuitTripped, true);
+        assert.strictEqual(yield* watchdog.isLoopCircuitTripped(threadId), true);
+      }).pipe(Effect.provide(verifyLayer));
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("SQL upstream health probe detects WL4 pool-wide open circuit or cooldown", () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse(BASE_TIME_ISO);
+      yield* TestClock.setTime(nowMs);
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+
+      yield* sql`
+        INSERT INTO quota_account_health (
+          entity_key, scope, instance_id, account_key, account_kind,
+          failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
+          circuit_state, circuit_failure_count, updated_at_ms
+        ) VALUES (
+          'acct-1', 'default', 'codex', 'acct-1', 'oauth',
+          ${nowMs}, ${nowMs + 60_000}, 3, 'quota',
+          'open', 3, ${nowMs}
+        )
+      `;
+
+      const health = yield* Effect.gen(function* () {
+        const probe = yield* LiveRunWatchdogService.UpstreamHealthProbe;
+        return yield* probe.getPoolHealth({
+          threadId: ThreadId.make("thread-wl4"),
+          runId: RunId.make("run-wl4"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        });
+      }).pipe(Effect.provide(LiveRunWatchdogService.layerUpstreamHealthProbeFromSql));
+
+      assert.strictEqual(health, "degraded_wl4");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+});

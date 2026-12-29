@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -221,6 +222,22 @@ export const make = Effect.gen(function* () {
     ProviderSessionManager.ProviderSessionManagerV2,
   );
   const mcpSessionRegistry = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
+  const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const isStallLoopCircuitTripped = Effect.fn(
+    "ProviderRuntimeRecoveryService.isStallLoopCircuitTripped",
+  )(function* (threadId: ThreadId) {
+    if (Option.isNone(sqlOpt)) return false;
+    const rows = yield* sqlOpt.value<{ readonly tripped: number }>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM orchestration_v2_stall_episodes
+        WHERE thread_id = ${threadId}
+          AND loop_circuit_tripped = 1
+          AND resolved_at IS NULL
+      ) AS tripped
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly tripped: number }>));
+    return rows[0]?.tripped === 1;
+  });
   const remoteRoutes =
     (Option.isSome(providerSessions) &&
     providerSessions.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes
@@ -1129,13 +1146,26 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
+      let continuationRun =
         continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
             )
           : undefined;
+      if (
+        continuationRun !== undefined &&
+        (yield* isStallLoopCircuitTripped(projection.thread.id))
+      ) {
+        yield* Effect.logWarning(
+          "Provider runtime recovery skipped automatic continuation because the stall loop circuit breaker is tripped",
+          {
+            threadId: projection.thread.id,
+            runId: continuationRun.id,
+          },
+        );
+        continuationRun = undefined;
+      }
       let processLossCount = 1;
       let waitingRuns: ReturnType<typeof restartQueue> = {};
       if (continuationRun && !isSettledRun(continuationRun)) {
@@ -1367,6 +1397,16 @@ export const make = Effect.gen(function* () {
             yield* DateTime.now,
           );
           if (!run) return;
+          if (yield* isStallLoopCircuitTripped(threadId)) {
+            yield* Effect.logWarning(
+              "Provider runtime shutdown skipped automatic continuation because the stall loop circuit breaker is tripped",
+              {
+                threadId,
+                runId: run.id,
+              },
+            );
+            return;
+          }
           const waitingRuns = isSettledRun(run)
             ? {}
             : restartQueue(
