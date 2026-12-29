@@ -4,8 +4,13 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   type ProviderInstanceId,
+  type ThreadId,
 } from "@t3tools/contracts";
+import { classifyProviderFailureForRouting } from "@t3tools/provider-core/server/failure";
+import { buildQuotaContinuationPrompt } from "@t3tools/provider-core/server/handoffBudget";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
   latestExecutedRun,
@@ -17,23 +22,39 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AutoResetCreditService from "../usage/AutoResetCreditService.ts";
 import * as QuotaRoutingService from "../usage/QuotaRoutingService.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
 import { quotaThreadBlocked } from "./usageLimitRecovery.ts";
 
 export const MAX_HOT_FAILOVER_HOPS = 3;
+const MAX_TOTAL_FAILOVER_ATTEMPTS = 8;
 const MAX_DISPATCH_ATTEMPTS = 3;
+const MAX_BURST_RETRIES_PER_RUN = 2;
+const MAX_TRANSIENT_RETRIES_PER_RUN = 2;
+export const FAILOVER_JITTER_MIN_MS = 1_000;
+export const FAILOVER_JITTER_MAX_MS = 3_000;
+const PASSIVE_REFRESH_TIMEOUT_MS = 5_000;
+const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
+  "completed",
+  "failed",
+  "interrupted",
+  "cancelled",
+  "rolled_back",
+]);
+const NATIVE_MULTI_ACCOUNT_DRIVERS = new Set(["codex", "claudeAgent", "antigravity"]);
 
 interface FailoverEligibilityContext {
   readonly failedRun: OrchestrationV2Run;
@@ -44,13 +65,33 @@ interface FailoverEligibilityContext {
   readonly autoFailoverEnabled: boolean;
 }
 
+export function computeNaturalFailoverJitterMs(
+  threadId: string,
+  runId: string,
+  minMs = FAILOVER_JITTER_MIN_MS,
+  maxMs = FAILOVER_JITTER_MAX_MS,
+): number {
+  if (maxMs <= minMs) return Math.max(0, minMs);
+  let hash = 2166136261;
+  const seed = `${threadId}\0${runId}`;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const span = maxMs - minMs + 1;
+  return minMs + ((hash >>> 0) % span);
+}
+
 export function shouldAttemptQuotaFailover(input: FailoverEligibilityContext): boolean {
   const { failedRun, failure, runs, thread, isBalanceRelay, autoFailoverEnabled } = input;
   if (failedRun.status !== "failed") return false;
   if (latestExecutedRun(runs)?.id !== failedRun.id) return false;
+  const classification = classifyProviderFailureForRouting(failure, { isBalanceRelay });
   const eligibleFailure =
-    failure.class === "usage_limit" ||
-    (isBalanceRelay && QuotaRoutingService.isRelayBalanceExhaustedFailure(failure));
+    classification.kind === "hard_quota_limit" ||
+    classification.kind === "burst_rate_limit" ||
+    classification.kind === "auth_revoked" ||
+    classification.kind === "transient_server_error";
   if (!eligibleFailure) return false;
   if (!autoFailoverEnabled) return false;
   if (thread.limitRecovery?.cancelled === true) return false;
@@ -91,8 +132,14 @@ function failoverRootRunId(
 export function computeFailoverLineage(
   failedRun: OrchestrationV2Run,
   runs: ReadonlyArray<OrchestrationV2Run>,
+  options?: {
+    readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+    readonly nowMs?: number | undefined;
+  },
 ): {
   readonly failoverHops: number;
+  readonly totalFailoverRuns: number;
+  readonly sameAccountBurstRetries: number;
   readonly triedInstanceIds: ReadonlySet<ProviderInstanceId>;
   readonly sameModelTriedInstanceIds: ReadonlySet<ProviderInstanceId>;
   readonly triedRouteKeys: ReadonlySet<string>;
@@ -100,7 +147,23 @@ export function computeFailoverLineage(
   const runsById = new Map(runs.map((run) => [run.id, run]));
   const rootRunId = failoverRootRunId(failedRun, runsById);
   const lineageRuns = runs.filter((run) => failoverRootRunId(run, runsById) === rootRunId);
-  const failoverHops = lineageRuns.filter((run) => run.quotaFailoverOfRunId !== undefined).length;
+  const failoverRuns = lineageRuns.filter((run) => run.quotaFailoverOfRunId !== undefined);
+  let failoverHops = 0;
+  let sameAccountBurstRetries = 0;
+  for (const run of failoverRuns) {
+    // Revoked credentials do not consume healthy hot-failover hops.
+    if (options?.turnItems !== undefined && run.status === "failed") {
+      const runFailure = latestRootProviderFailure(run, options.turnItems);
+      if (
+        runFailure !== null &&
+        classifyProviderFailureForRouting(runFailure, { nowMs: options.nowMs }).kind ===
+          "auth_revoked"
+      ) {
+        continue;
+      }
+    }
+    failoverHops += 1;
+  }
   const triedInstanceIds = new Set<ProviderInstanceId>(
     lineageRuns.map((run) => run.providerInstanceId),
   );
@@ -112,7 +175,14 @@ export function computeFailoverLineage(
   const triedRouteKeys = new Set<string>(
     lineageRuns.map((run) => `${run.providerInstanceId}\0${run.modelSelection.model}`),
   );
-  return { failoverHops, triedInstanceIds, sameModelTriedInstanceIds, triedRouteKeys };
+  return {
+    failoverHops,
+    totalFailoverRuns: failoverRuns.length,
+    sameAccountBurstRetries,
+    triedInstanceIds,
+    sameModelTriedInstanceIds,
+    triedRouteKeys,
+  };
 }
 
 export const layer = Layer.effectDiscard(
@@ -138,6 +208,48 @@ export const layer = Layer.effectDiscard(
 
     if (Option.isNone(quotaRoutingOption)) return;
     const quotaRouting = quotaRoutingOption.value;
+    const workerScope = yield* Effect.scope;
+
+    const threadLocks = new Map<ThreadId, Semaphore.Semaphore>();
+    const inFlightTerminalRuns = new Set<string>();
+    const burstRetryCountByRootRun = new Map<string, number>();
+    const transientRetryCountByRootRun = new Map<string, number>();
+    const nonQuotaFailoverCountByThread = new Map<ThreadId, number>();
+
+    const incrementBoundedCounter = (map: Map<string, number>, key: string) => {
+      const next = (map.get(key) ?? 0) + 1;
+      map.delete(key);
+      map.set(key, next);
+      if (map.size > 256) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      return next;
+    };
+
+    const getThreadLock = (threadId: ThreadId) => {
+      let lock = threadLocks.get(threadId);
+      if (lock === undefined) {
+        lock = Semaphore.makeUnsafe(1);
+        threadLocks.set(threadId, lock);
+      }
+      return lock;
+    };
+
+    const callQuotaMethod = <A>(fn: (() => Effect.Effect<A>) | undefined, fallback: A) =>
+      fn === undefined
+        ? Effect.succeed(fallback)
+        : Effect.suspend(fn).pipe(Effect.catchDefect(() => Effect.succeed(fallback)));
+
+    const passiveRefreshUsage = (instanceId: ProviderInstanceId) =>
+      Option.isSome(providerRegistryOption) &&
+      typeof providerRegistryOption.value.refreshUsageLimits === "function"
+        ? Effect.suspend(() => providerRegistryOption.value.refreshUsageLimits(instanceId)).pipe(
+            Effect.timeoutOption(PASSIVE_REFRESH_TIMEOUT_MS),
+            Effect.catchDefect(() => Effect.void),
+            Effect.ignore,
+          )
+        : Effect.void;
 
     const isRemoteWorkspace = Effect.fnUntraced(function* (
       threadId: OrchestrationV2AppThread["id"],
@@ -182,6 +294,151 @@ export const layer = Layer.effectDiscard(
       return false;
     });
 
+    const handleCompletedRun = Effect.fn("QuotaFailoverWorker.handleCompletedRun")(function* (
+      threadId: OrchestrationV2AppThread["id"],
+      completedRunId: OrchestrationV2Run["id"],
+      instanceId: ProviderInstanceId,
+      startedAtMs?: number | undefined,
+    ) {
+      nonQuotaFailoverCountByThread.delete(threadId);
+      yield* callQuotaMethod(
+        () => quotaRouting.recordSuccess({ instanceId, startedAtMs }),
+        undefined,
+      );
+
+      // Passive piggyback refresh after a turn completes.
+      yield* passiveRefreshUsage(instanceId);
+
+      if (Option.isNone(providerRegistryOption)) return;
+      const providers = yield* providerRegistryOption.value.getProviders.pipe(
+        Effect.catchDefect(() => Effect.succeed([] as const)),
+      );
+      const currentProvider = providers.find((candidate) => candidate.instanceId === instanceId);
+      if (
+        currentProvider === undefined ||
+        !NATIVE_MULTI_ACCOUNT_DRIVERS.has(currentProvider.driver)
+      ) {
+        return;
+      }
+
+      const projection = yield* projections
+        .getThreadRecords(threadId, ["runs", "turnItems", "runtimeRequests"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (projection === null) return;
+      const completedRun = projection.runs.find((candidate) => candidate.id === completedRunId);
+      if (completedRun === undefined || completedRun.status !== "completed") return;
+      if (latestExecutedRun(projection.runs)?.id !== completedRun.id) return;
+      if (
+        projection.thread.archivedAt !== null ||
+        projection.thread.limitRecovery?.cancelled === true ||
+        projection.thread.workflowRun !== undefined ||
+        projection.runs.some(
+          (candidate) => candidate.status === "queued" || candidate.status === "running",
+        )
+      ) {
+        return;
+      }
+      // Do not overwrite if the user already changed modelSelection while the refresh ran.
+      if (!modelSelectionsEqual(projection.thread.modelSelection, completedRun.modelSelection)) {
+        return;
+      }
+
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      if (
+        !QuotaRoutingService.isSessionAtSoftThreshold(
+          currentProvider,
+          completedRun.modelSelection.model,
+          nowMs,
+        )
+      ) {
+        return;
+      }
+
+      const settings = yield* serverSettings.getSettings;
+      const autoFailoverEnabled =
+        resolveProjectAutoResumeLimitedThreads(
+          settings,
+          projection.thread.projectId,
+          serverSettings.managedPolicy,
+        ) || settings.modelOrchestration.enabled;
+      if (!autoFailoverEnabled) return;
+
+      const sources = Option.isSome(usageLimitSourcesOption)
+        ? yield* usageLimitSourcesOption.value.current.pipe(
+            Effect.catchDefect(() => Effect.succeed([] as const)),
+          )
+        : [];
+      const currentIdentity = QuotaRoutingService.resolveProviderAccountIdentity(
+        currentProvider,
+        sources,
+      );
+      const excludeAccountKeys = new Set<string>(
+        currentIdentity.kind === "single" ? [currentIdentity.key] : [],
+      );
+      const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
+      const nextRoute = yield* quotaRouting.selectForModel({
+        model: completedRun.modelSelection.model,
+        sourceDriver: currentProvider.driver,
+        driverKind: currentProvider.driver,
+        sourceOptions: completedRun.modelSelection.options,
+        projectId: projection.thread.projectId,
+        runtimeMode: projection.thread.runtimeMode,
+        remoteWorkspace,
+        allowBalanceRelay: false,
+        excludeInstanceIds: new Set<ProviderInstanceId>([instanceId]),
+        excludeAccountKeys,
+        reserveProbe: false,
+        nowMs,
+      });
+      if (Option.isNone(nextRoute)) return;
+      const candidateProvider = nextRoute.value.provider;
+      if (
+        !QuotaRoutingService.hasPlentifulSessionHeadroom(
+          candidateProvider,
+          nextRoute.value.modelSelection.model,
+          nowMs,
+        )
+      ) {
+        return;
+      }
+
+      // Re-verify thread selection is still idle and unchanged right before switching for next turn.
+      const recheck = yield* projections
+        .getThreadRecords(threadId, ["runs"])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (
+        recheck === null ||
+        latestExecutedRun(recheck.runs)?.id !== completedRun.id ||
+        recheck.runs.some(
+          (candidate) => candidate.status === "queued" || candidate.status === "running",
+        ) ||
+        !modelSelectionsEqual(recheck.thread.modelSelection, completedRun.modelSelection)
+      ) {
+        return;
+      }
+
+      const switchCommandId = CommandId.make(
+        `warm-boundary-switch:${threadId}:${completedRun.id}:${nextRoute.value.modelSelection.instanceId}`,
+      );
+      yield* orchestrator
+        .dispatch({
+          type: "thread.model-selection.set",
+          commandId: switchCommandId,
+          threadId,
+          modelSelection: nextRoute.value.modelSelection,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("quota-failover.warm-boundary-switch-failed", {
+              threadId,
+              runId: completedRun.id,
+              targetInstanceId: nextRoute.value.modelSelection.instanceId,
+              cause,
+            }),
+          ),
+        );
+    });
+
     const handleFailedRun = Effect.fn("QuotaFailoverWorker.handleFailedRun")(function* (
       threadId: OrchestrationV2AppThread["id"],
       failedRunId: OrchestrationV2Run["id"],
@@ -207,11 +464,14 @@ export const layer = Layer.effectDiscard(
           settings.providerInstances[failedRun.providerInstanceId],
           failedDriver,
         ) === "balance_relay";
-      const relayExhausted =
-        isBalanceRelay && QuotaRoutingService.isRelayBalanceExhaustedFailure(failure);
-      if (failure.class !== "usage_limit" && !relayExhausted) return;
 
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const classification = classifyProviderFailureForRouting(failure, {
+        nowMs,
+        isBalanceRelay,
+      });
+      if (classification.kind === "non_routable") return;
+
       const failedAtMs = failedRun.completedAt
         ? DateTime.toEpochMillis(failedRun.completedAt)
         : nowMs;
@@ -219,22 +479,173 @@ export const layer = Layer.effectDiscard(
         ? DateTime.toEpochMillis(failedRun.startedAt)
         : DateTime.toEpochMillis(failedRun.requestedAt);
 
-      // Always cool down the exhausted source so new launches and delegations skip it.
-      yield* quotaRouting.recordFailure({
-        instanceId: failedRun.providerInstanceId,
-        model: failedRun.modelSelection.model,
-        resetAt: failure.class === "usage_limit" ? (failure.resetAt ?? null) : null,
-        failedAtMs,
-        startedAtMs,
-        accountWide: relayExhausted && failure.class !== "usage_limit",
-      });
-
       const autoFailoverEnabled =
         resolveProjectAutoResumeLimitedThreads(
           settings,
           projection.thread.projectId,
           serverSettings.managedPolicy,
         ) || settings.modelOrchestration.enabled;
+
+      const canStillResumeAfterSleep = Effect.fnUntraced(function* () {
+        const latest = yield* projections
+          .getThreadRecords(threadId, ["runs", "turnItems", "runtimeRequests"])
+          .pipe(Effect.orElseSucceed(() => null));
+        if (latest === null) return null;
+        const currentRun = latest.runs.find((candidate) => candidate.id === failedRunId);
+        if (currentRun === undefined || currentRun.status !== "failed") return null;
+        if (latestExecutedRun(latest.runs)?.id !== currentRun.id) return null;
+        if (latest.thread.limitRecovery?.cancelled === true) return null;
+        if (latest.runs.some((candidate) => candidate.status === "queued")) return null;
+        const wakeNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if (quotaThreadBlocked(latest, currentRun, wakeNowMs)) return null;
+        return latest;
+      });
+
+      const runsById = new Map(projection.runs.map((run) => [run.id, run]));
+      const rootRunId = failoverRootRunId(failedRun, runsById);
+      const boundedTurnItems = turnItemsSinceContextBoundary({
+        runs: projection.runs,
+        turnItems: projection.turnItems,
+      }).turnItems;
+
+      // 1. Burst 429 (Retry-After <= 60s, not a 5h/7d window): wait in place to preserve Prompt Cache.
+      if (classification.kind === "burst_rate_limit") {
+        const canAttempt =
+          shouldAttemptQuotaFailover({
+            failedRun,
+            failure,
+            runs: projection.runs,
+            thread: projection.thread,
+            isBalanceRelay,
+            autoFailoverEnabled,
+          }) && !quotaThreadBlocked(projection, failedRun, nowMs);
+        const burstRetries = burstRetryCountByRootRun.get(rootRunId) ?? 0;
+        if (!canAttempt || burstRetries >= MAX_BURST_RETRIES_PER_RUN) return;
+        const nextBurstRetry = incrementBoundedCounter(burstRetryCountByRootRun, rootRunId);
+        const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id, 100, 500);
+        yield* Effect.sleep(`${classification.retryAfterMs + jitterMs} millis`);
+        const latestProjection = yield* canStillResumeAfterSleep();
+        if (latestProjection === null) return;
+        const id = `burst-retry:${threadId}:${failedRun.id}:${nextBurstRetry}`;
+        yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            messageId: MessageId.make(id),
+            threadId,
+            ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
+            ...(failure.class === "usage_limit" ? { quotaFailoverOfRunId: failedRun.id } : {}),
+            modelSelection: failedRun.modelSelection,
+            text: "Rate limit lifted; continue the current turn.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("quota-failover.burst-retry-failed", {
+                threadId,
+                runId: failedRun.id,
+                cause,
+              }),
+            ),
+          );
+        return;
+      }
+
+      // 2. Transient 5xx / 529 / timeout: feed half-open circuit breaker; retry in place while closed, failover when open.
+      if (classification.kind === "transient_server_error") {
+        const circuitStatus = yield* callQuotaMethod(
+          () =>
+            quotaRouting.recordTransientFailure({
+              instanceId: failedRun.providerInstanceId,
+              failedAtMs,
+            }),
+          {
+            state: "closed" as const,
+            failureCount: 1,
+            cooldownUntilMs: 0,
+            halfOpenProbeInFlight: false,
+          },
+        );
+        const canAttempt =
+          shouldAttemptQuotaFailover({
+            failedRun,
+            failure,
+            runs: projection.runs,
+            thread: projection.thread,
+            isBalanceRelay,
+            autoFailoverEnabled,
+          }) && !quotaThreadBlocked(projection, failedRun, nowMs);
+        if (!canAttempt) return;
+        if (circuitStatus.state === "closed") {
+          const transientRetries = transientRetryCountByRootRun.get(rootRunId) ?? 0;
+          if (
+            transientRetries >= MAX_TRANSIENT_RETRIES_PER_RUN ||
+            failedRun.outputSchema !== undefined
+          ) {
+            return;
+          }
+          const nextTransientRetry = incrementBoundedCounter(
+            transientRetryCountByRootRun,
+            rootRunId,
+          );
+          yield* Effect.sleep(`${1_500 * Math.max(1, circuitStatus.failureCount)} millis`);
+          const latestProjection = yield* canStillResumeAfterSleep();
+          if (latestProjection === null) return;
+          const id = `transient-retry:${threadId}:${failedRun.id}:${nextTransientRetry}`;
+          yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(id),
+              messageId: MessageId.make(id),
+              threadId,
+              ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
+              modelSelection: failedRun.modelSelection,
+              text: "Transient server error recovered; continue the current turn.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("quota-failover.transient-retry-failed", {
+                  threadId,
+                  runId: failedRun.id,
+                  cause,
+                }),
+              ),
+            );
+          return;
+        }
+        // Circuit is now open: fall through to cross-account failover below.
+      } else if (classification.kind === "auth_revoked") {
+        // 3. Revoked/expired credentials cover all models on this account.
+        yield* quotaRouting.recordFailure({
+          instanceId: failedRun.providerInstanceId,
+          model: failedRun.modelSelection.model,
+          resetAt: null,
+          failedAtMs,
+          startedAtMs,
+          accountWide: true,
+          failureKind: "auth",
+        });
+      } else {
+        // 4. Hard 5h / 7d usage limit or exhausted balance relay.
+        yield* Effect.forkIn(passiveRefreshUsage(failedRun.providerInstanceId), workerScope);
+        yield* quotaRouting.recordFailure({
+          instanceId: failedRun.providerInstanceId,
+          model: failedRun.modelSelection.model,
+          resetAt: failure.class === "usage_limit" ? (failure.resetAt ?? null) : null,
+          failedAtMs,
+          startedAtMs,
+          accountWide: classification.accountWide,
+          failureKind: "quota",
+        });
+      }
+
       const canAttemptAutoFailover =
         shouldAttemptQuotaFailover({
           failedRun,
@@ -244,15 +655,35 @@ export const layer = Layer.effectDiscard(
           isBalanceRelay,
           autoFailoverEnabled,
         }) && !quotaThreadBlocked(projection, failedRun, nowMs);
-      const { failoverHops, sameModelTriedInstanceIds, triedRouteKeys } = computeFailoverLineage(
-        failedRun,
-        projection.runs,
-      );
-      const canResumeFailedRun = canAttemptAutoFailover && failoverHops < MAX_HOT_FAILOVER_HOPS;
+      const { failoverHops, totalFailoverRuns, sameModelTriedInstanceIds, triedRouteKeys } =
+        computeFailoverLineage(failedRun, projection.runs, {
+          turnItems: projection.turnItems,
+          nowMs,
+        });
+      const useQuotaFailoverLink =
+        failure.class === "usage_limit" ||
+        (isBalanceRelay && QuotaRoutingService.isRelayBalanceExhaustedFailure(failure));
+      const nonQuotaHops = nonQuotaFailoverCountByThread.get(threadId) ?? 0;
+      const canResumeFailedRun =
+        canAttemptAutoFailover &&
+        failoverHops < MAX_HOT_FAILOVER_HOPS &&
+        totalFailoverRuns < MAX_TOTAL_FAILOVER_ATTEMPTS &&
+        (useQuotaFailoverLink ||
+          (nonQuotaHops < MAX_HOT_FAILOVER_HOPS && failedRun.outputSchema === undefined));
+
+      const continuationText = buildQuotaContinuationPrompt({
+        items: boundedTurnItems,
+        reason: failure.message,
+      });
 
       // Try opted-in reset-credit redemption even when auto-failover is off so exhausted pools recover;
       // only auto-dispatch a resume turn when auto-failover eligibility, thread state, and hop caps allow it.
-      if (failure.class === "usage_limit" && !isBalanceRelay && Option.isSome(autoResetOption)) {
+      if (
+        classification.kind === "hard_quota_limit" &&
+        failure.class === "usage_limit" &&
+        !isBalanceRelay &&
+        Option.isSome(autoResetOption)
+      ) {
         const redeemed = yield* autoResetOption.value
           .tryRedeemForFailure({
             instanceId: failedRun.providerInstanceId,
@@ -272,7 +703,7 @@ export const layer = Layer.effectDiscard(
               threadId,
               quotaFailoverOfRunId: failedRun.id,
               modelSelection: failedRun.modelSelection,
-              text: "Continue where you left off.",
+              text: continuationText,
               attachments: [],
               dispatchMode: { type: "start_immediately" },
               createdBy: "agent",
@@ -293,6 +724,14 @@ export const layer = Layer.effectDiscard(
 
       if (!canResumeFailedRun) {
         return;
+      }
+
+      // Natural 1-3s jitter before cross-account failover to avoid synchronized thundering herds.
+      const jitterMs = computeNaturalFailoverJitterMs(threadId, failedRun.id);
+      if (jitterMs > 0) {
+        yield* Effect.sleep(`${jitterMs} millis`);
+        const latestAfterJitter = yield* canStillResumeAfterSleep();
+        if (latestAfterJitter === null) return;
       }
 
       const triedAccountKeys = new Set<string>();
@@ -319,16 +758,22 @@ export const layer = Layer.effectDiscard(
             commandId: CommandId.make(id),
             messageId: MessageId.make(id),
             threadId,
-            quotaFailoverOfRunId: failedRun.id,
+            ...(failedRun.taskRole === undefined ? {} : { taskRole: failedRun.taskRole }),
+            ...(useQuotaFailoverLink ? { quotaFailoverOfRunId: failedRun.id } : {}),
             modelSelection: target,
-            text: "Continue where you left off.",
+            text: continuationText,
             attachments: [],
             dispatchMode: { type: "start_immediately" },
             createdBy: "agent",
             creationSource: "server",
           })
           .pipe(Effect.result);
-        if (result._tag === "Success") return true;
+        if (result._tag === "Success") {
+          if (!useQuotaFailoverLink) {
+            nonQuotaFailoverCountByThread.set(threadId, nonQuotaHops + 1);
+          }
+          return true;
+        }
         yield* Effect.logWarning(eventName, {
           threadId,
           runId: failedRun.id,
@@ -339,6 +784,7 @@ export const layer = Layer.effectDiscard(
         return false;
       });
 
+      const routeNowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const attemptedRouteKeys = new Set<string>(triedRouteKeys);
       let dispatchAttempts = 0;
 
@@ -354,7 +800,7 @@ export const layer = Layer.effectDiscard(
           allowBalanceRelay: settings.modelOrchestration.enabled,
           excludeInstanceIds: sameModelExcludedInstances,
           excludeAccountKeys: triedAccountKeys,
-          nowMs,
+          nowMs: routeNowMs,
         });
         if (Option.isNone(nextRoute)) break;
         const target = nextRoute.value.modelSelection;
@@ -398,7 +844,7 @@ export const layer = Layer.effectDiscard(
             remoteWorkspace,
             allowBalanceRelay: true,
             excludeInstanceIds: rejectedForEntry,
-            nowMs,
+            nowMs: routeNowMs,
           });
           if (Option.isNone(nextRoute)) break;
           const target = nextRoute.value.modelSelection;
@@ -418,20 +864,83 @@ export const layer = Layer.effectDiscard(
       }
     });
 
+    const scheduleForThread = Effect.fn("QuotaFailoverWorker.scheduleForThread")(function* <E>(
+      threadId: ThreadId,
+      runKey: string,
+      task: Effect.Effect<void, E>,
+    ) {
+      if (inFlightTerminalRuns.has(runKey)) return;
+      inFlightTerminalRuns.add(runKey);
+      const lock = getThreadLock(threadId);
+      yield* lock
+        .withPermits(1)(task)
+        .pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              inFlightTerminalRuns.delete(runKey);
+            }),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("quota-failover.handler-failed", {
+              threadId,
+              cause,
+            }),
+          ),
+          Effect.forkIn(workerScope),
+        );
+    });
+
     yield* orchestrator.streamDomainEvents.pipe(
-      Stream.filter((event) => event.type === "run.updated" && event.payload.status === "failed"),
-      Stream.runForEach((event) =>
-        event.type === "run.updated"
-          ? handleFailedRun(event.threadId, event.payload.id).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("quota-failover.handler-failed", {
-                  threadId: event.threadId,
-                  cause,
-                }),
+      Stream.filter((event) => event.type === "run.created" || event.type === "run.updated"),
+      Stream.runForEach((event) => {
+        if (event.type !== "run.created" && event.type !== "run.updated") return Effect.void;
+        const run = event.payload;
+        if (run.status === "running") {
+          return callQuotaMethod(
+            () =>
+              quotaRouting.registerActiveTurn({
+                instanceId: run.providerInstanceId,
+                runId: run.id,
+              }),
+            undefined,
+          );
+        }
+        if (!TERMINAL_RUN_STATUSES.has(run.status)) return Effect.void;
+        const release = callQuotaMethod(
+          () =>
+            quotaRouting.releaseActiveTurn({
+              instanceId: run.providerInstanceId,
+              runId: run.id,
+            }),
+          undefined,
+        );
+        if (run.status === "failed") {
+          return release.pipe(
+            Effect.andThen(
+              scheduleForThread(
+                event.threadId,
+                `failed:${run.id}`,
+                handleFailedRun(event.threadId, run.id),
               ),
-            )
-          : Effect.void,
-      ),
+            ),
+          );
+        }
+        if (run.status === "completed") {
+          const startedAtMs = run.startedAt
+            ? DateTime.toEpochMillis(run.startedAt)
+            : DateTime.toEpochMillis(run.requestedAt);
+          return release.pipe(
+            Effect.andThen(
+              scheduleForThread(
+                event.threadId,
+                `completed:${run.id}`,
+                handleCompletedRun(event.threadId, run.id, run.providerInstanceId, startedAtMs),
+              ),
+            ),
+          );
+        }
+        return release;
+      }),
       Effect.forkScoped,
     );
   }),

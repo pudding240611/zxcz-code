@@ -1,4 +1,5 @@
 import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/contracts";
+import { buildQuotaContinuationPrompt } from "@t3tools/provider-core/server/handoffBudget";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +12,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
   quotaWakeMs,
@@ -26,6 +28,7 @@ export function limitRecoveryCommand(
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  continuationText?: string,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
@@ -95,7 +98,7 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Continue where you left off.",
+    text: continuationText ?? "Continue where you left off.",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "agent",
@@ -164,7 +167,28 @@ const makeSweep = Effect.gen(function* () {
             limitRecovery: command.limitRecovery,
           });
         } else {
-          yield* threads.dispatch(command);
+          let dispatchCommand = command;
+          if (command.type === "message.dispatch") {
+            const record = yield* projections
+              .getThreadRecords(thread.id, ["runs", "turnItems"])
+              .pipe(Effect.orElseSucceed(() => null));
+            if (record !== null) {
+              const boundedItems = turnItemsSinceContextBoundary({
+                runs: record.runs,
+                turnItems: record.turnItems,
+              }).turnItems;
+              if (boundedItems.length > 0) {
+                dispatchCommand = {
+                  ...command,
+                  text: buildQuotaContinuationPrompt({
+                    items: boundedItems,
+                    reason: "Usage limit reset window elapsed; resuming thread.",
+                  }),
+                };
+              }
+            }
+          }
+          yield* threads.dispatch(dispatchCommand);
         }
       }).pipe(
         Effect.catchCause((cause) =>

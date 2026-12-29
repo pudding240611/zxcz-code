@@ -70,7 +70,8 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
     mode: "authOverlay",
     sharedHomePath,
     effectiveHomePath,
-    continuationKey: `codex:home:${sharedHomePath}`,
+    // Isolate each shadow account so cross-account switches always start a clean session via create_with_handoff.
+    continuationKey: `codex:shadow:${effectiveHomePath}`,
   };
 });
 

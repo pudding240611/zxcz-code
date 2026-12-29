@@ -222,6 +222,7 @@ describe("runMigrations", () => {
         [132, "EffectOutboxLeaseExpiryIndex"],
         [133, "DeletedThreadIndex"],
         [134, "ProjectionBackgroundQueryIndexes"],
+        [135, "QuotaAccountHealth"],
       ]);
       const outboxIndexes = yield* sql<{ readonly name: string }>`
         SELECT name FROM sqlite_master
@@ -254,7 +255,8 @@ describe("runMigrations", () => {
         assert.isEmpty(yield* sql`SELECT 1 FROM ${sql(table)}`);
       }
       assert.deepEqual(yield* runMigrations(), []);
-      assert.deepEqual((yield* history).at(-1), [134, "ProjectionBackgroundQueryIndexes"]);
+      assert.deepEqual((yield* history).at(-1), [135, "QuotaAccountHealth"]);
+      assert.isEmpty(yield* sql`SELECT 1 FROM quota_account_health`);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -270,7 +272,10 @@ describe("runMigrations", () => {
           'full-access', 'default', '2026-10-05T12:00:00.000Z', '2026-10-05T12:00:00.000Z',
           '{broken')
       `;
-      assert.deepEqual(yield* runMigrations(), [[134, "ProjectionBackgroundQueryIndexes"]]);
+      assert.deepEqual(yield* runMigrations(), [
+        [134, "ProjectionBackgroundQueryIndexes"],
+        [135, "QuotaAccountHealth"],
+      ]);
       assert.deepEqual(yield* sql`SELECT payload_json FROM orchestration_v2_projection_threads`, [
         { payload_json: "{broken" },
       ]);

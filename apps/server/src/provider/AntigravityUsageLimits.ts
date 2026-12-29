@@ -43,7 +43,7 @@ import {
 import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 
 const MINIMUM_CLI_VERSION = "1.5.22";
-const REFRESH_INTERVAL_MS = 5 * 60_000;
+const ON_DEMAND_COOLDOWN_MS = 30_000;
 const OAUTH_TOKEN_FILE = "antigravity-oauth-token";
 
 const DIAGNOSTIC_MESSAGES = {
@@ -291,7 +291,13 @@ export const sweepAntigravityUsageProfiles = Effect.fn("AntigravityUsageLimits.s
   },
 );
 
-export type AntigravityUsageLimits = Effect.Success<ReturnType<typeof makeAntigravityUsageLimits>>;
+export type AntigravityUsageLimits = Pick<
+  Effect.Success<ReturnType<typeof makeAntigravityUsageLimits>>,
+  "get" | "changes" | "refresh" | "clear"
+> & {
+  readonly refreshPassive?: Effect.Effect<void>;
+  readonly refreshOnDemand?: (options?: { readonly force?: boolean }) => Effect.Effect<void>;
+};
 
 export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make")(
   function* (input: {
@@ -320,6 +326,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
     let accountRevision = 0;
     let lastAttemptAt: number | undefined;
     let lastCredential: string | undefined;
+    let lastBackgroundCredential: string | undefined;
 
     const remove = (target: string, recursive = false) =>
       fs.remove(target, { recursive, force: true }).pipe(
@@ -356,6 +363,7 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
             yield* FiberHandle.clear(pending);
             lastAttemptAt = undefined;
             lastCredential = undefined;
+            lastBackgroundCredential = undefined;
           }),
         ),
       );
@@ -482,14 +490,33 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
         )
       : read();
 
-    const refresh = Effect.fn("AntigravityUsageLimits.refresh")(function* (background: boolean) {
+    const refresh = Effect.fn("AntigravityUsageLimits.refresh")(function* (
+      background: boolean,
+      options?: { readonly force?: boolean },
+    ) {
       const fiber = yield* lock.withPermit(
         Effect.gen(function* () {
           if (!(yield* input.quotaAllowed)) return undefined;
           const current = yield* FiberHandle.get(pending);
           if (Option.isSome(current)) return current.value;
           const now = yield* Clock.currentTimeMillis;
-          if (lastAttemptAt !== undefined && now - lastAttemptAt < REFRESH_INTERVAL_MS) {
+          if (background && options?.force !== true) {
+            // Stop periodic background polling for idle accounts: probe at most once per credential generation.
+            const credential = yield* managedCredential;
+            const currentIdentity = credential === undefined ? "" : credentialIdentity(credential);
+            if (
+              lastAttemptAt !== undefined &&
+              (lastBackgroundCredential === currentIdentity ||
+                (lastCredential !== undefined && lastCredential === currentIdentity))
+            ) {
+              return undefined;
+            }
+            lastBackgroundCredential = currentIdentity;
+          } else if (
+            options?.force !== true &&
+            lastAttemptAt !== undefined &&
+            now - lastAttemptAt < ON_DEMAND_COOLDOWN_MS
+          ) {
             return undefined;
           }
           const revision = accountRevision;
@@ -517,9 +544,6 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
                         probed,
                       }),
                   quotaDiagnostics: {
-                    nextAttemptAt: DateTime.formatIso(
-                      DateTime.makeUnsafe(now + REFRESH_INTERVAL_MS),
-                    ),
                     ...(lastSuccessAt === undefined ? {} : { lastSuccessAt }),
                     ...(failureStatus === undefined ? {} : { failureStatus }),
                   },
@@ -541,6 +565,8 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
       ),
       changes: SubscriptionRef.changes(snapshot),
       refresh,
+      refreshPassive: refresh(false),
+      refreshOnDemand: (options?: { readonly force?: boolean }) => refresh(false, options),
       clear: clear(),
     };
   },

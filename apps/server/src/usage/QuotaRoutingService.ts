@@ -42,8 +42,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import {
+  makeQuotaAccountHealthStore,
+  type QuotaAccountHealthRecord,
+  type QuotaCircuitState,
+  type QuotaHealthFailureKind,
+} from "../persistence/QuotaAccountHealthStore.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -55,6 +62,17 @@ const DEFAULT_MAX_AGE_MS = 15 * MINUTE_MS;
 const EXPIRING_CREDIT_TIER1_MS = 48 * HOUR_MS;
 const FAST_RESET_TIER2_MS = 24 * HOUR_MS;
 const SESSION_NEAR_LIMIT_PERCENT = 90;
+export const SESSION_SOFT_THRESHOLD_PERCENT = 90;
+export const SESSION_PLENTIFUL_MAX_USED_PERCENT = 80;
+export const DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT = 2;
+export const CIRCUIT_FAILURE_THRESHOLD = 3;
+export const CIRCUIT_FAILURE_WINDOW_MS = 2 * MINUTE_MS;
+export const CIRCUIT_OPEN_DURATION_MS = 60_000;
+export const CIRCUIT_HALF_OPEN_PROBE_LEASE_MS = 30_000;
+const CIRCUIT_HEALTH_SCOPE = "__circuit__";
+const LAZY_REFRESH_COOLDOWN_MS = 30_000;
+const LAZY_REFRESH_TIMEOUT_MS = 2_500;
+const MAX_LAZY_REFRESH_CANDIDATES = 3;
 const LONG_WINDOW_AHEAD_MARGIN_PERCENT = 15;
 const TIER2_ACTIVE_URGENCY_THRESHOLD = 1.05;
 const RECENT_ASSIGNMENT_WINDOW_MS = 5 * MINUTE_MS;
@@ -89,6 +107,9 @@ interface CooldownEntry {
   readonly instanceId: ProviderInstanceId;
   readonly accountIdentity: ProviderAccountIdentity;
   readonly authProfileId?: string | undefined;
+  readonly tokenFingerprint?: string | undefined;
+  readonly failureKind?: QuotaHealthFailureKind | undefined;
+  readonly resetAt?: string | null | undefined;
   readonly clearedWorkspaces?: ReadonlySet<string> | undefined;
   readonly clearedInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly scope: string;
@@ -98,6 +119,26 @@ interface CooldownEntry {
   readonly failedAtMs: number;
   readonly cooldownUntilMs: number;
   readonly consecutiveFailures: number;
+}
+
+interface CircuitBreakerEntry {
+  readonly instanceId: ProviderInstanceId;
+  readonly accountIdentity: ProviderAccountIdentity;
+  readonly tokenFingerprint?: string | undefined;
+  readonly state: QuotaCircuitState;
+  readonly failureCount: number;
+  readonly windowStartedAtMs: number;
+  readonly openedAtMs?: number | undefined;
+  readonly cooldownUntilMs: number;
+  readonly halfOpenProbeLeaseUntilMs?: number | undefined;
+  readonly updatedAtMs: number;
+}
+
+export interface CircuitBreakerStatus {
+  readonly state: QuotaCircuitState;
+  readonly failureCount: number;
+  readonly cooldownUntilMs: number;
+  readonly halfOpenProbeInFlight: boolean;
 }
 
 type RoutingSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides"> &
@@ -151,6 +192,7 @@ interface SelectForModelInput {
   readonly allowBalanceRelay?: boolean | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
+  readonly reserveProbe?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
@@ -203,6 +245,7 @@ interface RecordFailureInput {
   readonly failedAtMs?: number | undefined;
   readonly startedAtMs?: number | undefined;
   readonly accountWide?: boolean | undefined;
+  readonly failureKind?: QuotaHealthFailureKind | undefined;
 }
 
 interface ClearCooldownInput {
@@ -913,8 +956,97 @@ function assessProviderQuota(
   return assessLimitsReading(provider.usageLimits, provider.driver, model, nowMs, maxAgeMs);
 }
 
+function resolveProviderTokenFingerprint(provider: ServerProvider | undefined): string | undefined {
+  if (!provider) return undefined;
+  return (
+    provider.usageLimits?.credentialFingerprint?.trim() ||
+    provider.auth.profileId?.trim() ||
+    undefined
+  );
+}
+
+/**
+ * True when the provider's applicable 5h (`session`) window for `model` has reached the soft
+ * threshold (default 90%) without being exhausted yet, so a warm switch at turn boundary is safe.
+ */
+export function isSessionAtSoftThreshold(
+  provider: ServerProvider,
+  model: string,
+  nowMs: number,
+  thresholdPercent = SESSION_SOFT_THRESHOLD_PERCENT,
+  maxAgeMs = DEFAULT_MAX_AGE_MS,
+): boolean {
+  const limits = provider.usageLimits;
+  if (!limits || limits.unavailable !== undefined) return false;
+  const checkedAtMs = Date.parse(limits.checkedAt);
+  if (
+    !Number.isFinite(checkedAtMs) ||
+    checkedAtMs < nowMs - maxAgeMs ||
+    checkedAtMs > nowMs + MINUTE_MS
+  ) {
+    return false;
+  }
+  const windows = applicableWindows(limits, provider.driver, model);
+  return windows.some((window) => {
+    if (window.kind !== "session") return false;
+    const resetMs = Date.parse(window.resetsAt ?? "");
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) return false;
+    return window.usedPercent >= thresholdPercent && window.usedPercent < 100;
+  });
+}
+
+/**
+ * True when a candidate native account has plentiful 5h session headroom (< 80% used) for `model`.
+ */
+export function hasPlentifulSessionHeadroom(
+  provider: ServerProvider,
+  model: string,
+  nowMs: number,
+  maxUsedPercent = SESSION_PLENTIFUL_MAX_USED_PERCENT,
+  maxAgeMs = DEFAULT_MAX_AGE_MS,
+): boolean {
+  const limits = provider.usageLimits;
+  if (!limits || limits.unavailable !== undefined) return false;
+  const checkedAtMs = Date.parse(limits.checkedAt);
+  if (
+    !Number.isFinite(checkedAtMs) ||
+    checkedAtMs < nowMs - maxAgeMs ||
+    checkedAtMs > nowMs + MINUTE_MS
+  ) {
+    return false;
+  }
+  const windows = applicableWindows(limits, provider.driver, model);
+  if (windows.length === 0) return false;
+  return windows.every((window) => {
+    const resetMs = Date.parse(window.resetsAt ?? "");
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) return true;
+    if (window.kind === "session") return window.usedPercent < maxUsedPercent;
+    return window.usedPercent < 100;
+  });
+}
+
 function cooldownKey(entityKey: string, scope: string): string {
   return `${entityKey}\0${scope}`;
+}
+
+function splitCooldownKey(key: string): readonly [entityKey: string, scope: string] {
+  const sep = key.lastIndexOf("\0");
+  return sep === -1 ? [key, "*"] : [key.slice(0, sep), key.slice(sep + 1)];
+}
+
+function isCircuitBlocking(circuit: CircuitBreakerEntry | undefined, nowMs: number): boolean {
+  if (!circuit || circuit.state === "closed") return false;
+  if (circuit.state === "open") {
+    if (nowMs < circuit.cooldownUntilMs) return true;
+    // Open cooldown elapsed: allow a single half-open probe unless one is already in flight.
+    return (
+      circuit.halfOpenProbeLeaseUntilMs !== undefined && nowMs < circuit.halfOpenProbeLeaseUntilMs
+    );
+  }
+  // half_open: only one probe in flight at a time.
+  return (
+    circuit.halfOpenProbeLeaseUntilMs !== undefined && nowMs < circuit.halfOpenProbeLeaseUntilMs
+  );
 }
 
 function applicableWindowsForScope(
@@ -966,6 +1098,7 @@ function cooldownClearedByFreshProbeForScope(
   maxAgeMs: number,
   maxCheckedAtMs = nowMs + MINUTE_MS,
 ): boolean {
+  if (entry.failureKind === "auth") return false;
   const httpQuota = assessHttpRelayQuota(
     provider,
     sources,
@@ -1009,6 +1142,7 @@ function cooldownClearedByFreshProbe(
   nowMs: number,
   maxAgeMs: number,
 ): boolean {
+  if (entry.failureKind === "auth") return false;
   const httpQuota = assessHttpRelayQuota(provider, sources, settings, nowMs, maxAgeMs);
   if (httpQuota !== null) {
     return (
@@ -1333,7 +1467,16 @@ function isStaleInstanceCooldownForIdentity(
   entry: CooldownEntry,
   identity: ProviderAccountIdentity,
   currentProfileId: string | undefined,
+  currentTokenFingerprint?: string | undefined,
 ): boolean {
+  if (
+    entry.failureKind === "auth" &&
+    entry.tokenFingerprint !== undefined &&
+    currentTokenFingerprint !== undefined &&
+    entry.tokenFingerprint !== currentTokenFingerprint
+  ) {
+    return true;
+  }
   if (!key.startsWith(instancePrefix)) return false;
   if (isConfirmedAccountSwitch(entry.accountIdentity, identity)) return true;
   return (
@@ -1423,6 +1566,7 @@ function activeCooldownFor(
   const scope = modelCooldownScope(provider.driver, canonicalModelId(provider.driver, model));
   const instancePrefix = `instance:${provider.instanceId}\0`;
   const currentProfileId = provider.auth.profileId?.trim() || undefined;
+  const currentTokenFingerprint = resolveProviderTokenFingerprint(provider);
   const parsedIdentity =
     identity.kind === "single" ? parseSingleAccountIdentityKey(identity.key) : undefined;
   const accountKeys = accountCooldownKeysForIdentity(identity);
@@ -1454,7 +1598,14 @@ function activeCooldownFor(
     const entry = cooldowns.get(key);
     if (!entry || entry.cooldownUntilMs <= nowMs) continue;
     if (
-      isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity, currentProfileId)
+      isStaleInstanceCooldownForIdentity(
+        key,
+        instancePrefix,
+        entry,
+        identity,
+        currentProfileId,
+        currentTokenFingerprint,
+      )
     ) {
       continue;
     }
@@ -1485,6 +1636,10 @@ export function rankQuotaCandidates(input: {
   readonly settings: RoutingSettings;
   readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
   readonly cooldowns: ReadonlyMap<string, CooldownEntry>;
+  readonly circuits?: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry> | undefined;
+  readonly activeTurnCounts?: ReadonlyMap<ProviderInstanceId, number> | undefined;
+  readonly activeTurnCountsByAccount?: ReadonlyMap<string, number> | undefined;
+  readonly maxConcurrentTurnsPerAccount?: number | undefined;
   readonly nowMs: number;
   readonly projectId: ProjectId | null;
   readonly sourceDriver?: ProviderDriverKind | undefined;
@@ -1501,6 +1656,7 @@ export function rankQuotaCandidates(input: {
   readonly allowBalanceRelay?: boolean | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
+  readonly reserveProbe?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
 }): ReadonlyArray<RankedQuotaCandidate> {
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
@@ -1564,6 +1720,23 @@ export function rankQuotaCandidates(input: {
 
     const identity = resolveProviderAccountIdentity(provider, input.sources);
     if (identity.kind === "single" && input.excludeAccountKeys?.has(identity.key)) continue;
+    const maxConcurrentTurns =
+      input.maxConcurrentTurnsPerAccount ?? DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT;
+    const activeTurnCount = Math.max(
+      input.activeTurnCounts?.get(provider.instanceId) ?? 0,
+      identity.kind === "single" ? (input.activeTurnCountsByAccount?.get(identity.key) ?? 0) : 0,
+    );
+    if (
+      identity.kind === "single" &&
+      billingKind !== "balance_relay" &&
+      maxConcurrentTurns > 0 &&
+      activeTurnCount >= maxConcurrentTurns
+    ) {
+      continue;
+    }
+    if (isCircuitBlocking(input.circuits?.get(provider.instanceId), input.nowMs)) {
+      continue;
+    }
     if (
       activeCooldownFor(
         input.cooldowns,
@@ -1721,6 +1894,27 @@ export class QuotaRoutingService extends Context.Service<
     ) => Effect.Effect<Option.Option<QuotaRouteSelection>>;
     readonly isInstanceHealthyForModel: (input: IsInstanceHealthyInput) => Effect.Effect<boolean>;
     readonly recordFailure: (input: RecordFailureInput) => Effect.Effect<void>;
+    readonly recordTransientFailure: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly failedAtMs?: number | undefined;
+    }) => Effect.Effect<CircuitBreakerStatus>;
+    readonly recordSuccess: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly startedAtMs?: number | undefined;
+    }) => Effect.Effect<void>;
+    readonly getCircuitState: (
+      instanceId: ProviderInstanceId,
+      nowMs?: number,
+    ) => Effect.Effect<CircuitBreakerStatus>;
+    readonly registerActiveTurn: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly runId: string;
+    }) => Effect.Effect<void>;
+    readonly releaseActiveTurn: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly runId: string;
+    }) => Effect.Effect<void>;
+    readonly getActiveTurnCount: (instanceId: ProviderInstanceId) => Effect.Effect<number>;
     readonly clearCooldown: (input: ClearCooldownInput) => Effect.Effect<void>;
     readonly getCooldownStatus: (
       instanceId: ProviderInstanceId,
@@ -1737,7 +1931,284 @@ const make = Effect.gen(function* () {
   const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
   const serverSettings = yield* ServerSettingsService.ServerSettingsService;
   const adapterRegistry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
-  const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(new Map());
+  const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const healthStore = Option.isSome(sqlOption)
+    ? makeQuotaAccountHealthStore(sqlOption.value)
+    : undefined;
+
+  const initialCooldowns = new Map<string, CooldownEntry>();
+  const initialCircuits = new Map<ProviderInstanceId, CircuitBreakerEntry>();
+  if (healthStore !== undefined) {
+    const bootNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const persisted = yield* healthStore.loadAll(bootNowMs);
+    for (const row of persisted) {
+      if (row.scope === CIRCUIT_HEALTH_SCOPE || row.failureKind === "circuit") {
+        initialCircuits.set(row.instanceId, {
+          instanceId: row.instanceId,
+          accountIdentity: { key: row.accountKey, kind: row.accountKind },
+          ...(row.tokenFingerprint === undefined ? {} : { tokenFingerprint: row.tokenFingerprint }),
+          state: row.circuitState,
+          failureCount: row.circuitFailureCount,
+          windowStartedAtMs: row.circuitWindowStartedAtMs ?? row.failedAtMs,
+          ...(row.circuitOpenedAtMs === undefined ? {} : { openedAtMs: row.circuitOpenedAtMs }),
+          cooldownUntilMs: row.cooldownUntilMs,
+          ...(row.circuitHalfOpenUntilMs === undefined
+            ? {}
+            : { halfOpenProbeLeaseUntilMs: row.circuitHalfOpenUntilMs }),
+          updatedAtMs: row.updatedAtMs,
+        });
+      } else {
+        initialCooldowns.set(cooldownKey(row.entityKey, row.scope), {
+          instanceId: row.instanceId,
+          accountIdentity: { key: row.accountKey, kind: row.accountKind },
+          ...(row.authProfileId === undefined ? {} : { authProfileId: row.authProfileId }),
+          ...(row.tokenFingerprint === undefined ? {} : { tokenFingerprint: row.tokenFingerprint }),
+          failureKind: row.failureKind,
+          ...(row.resetAt === undefined ? {} : { resetAt: row.resetAt }),
+          ...(row.clearedWorkspaces === undefined
+            ? {}
+            : { clearedWorkspaces: new Set(row.clearedWorkspaces) }),
+          ...(row.clearedInstanceIds === undefined
+            ? {}
+            : { clearedInstanceIds: new Set(row.clearedInstanceIds) }),
+          scope: row.scope,
+          ...(row.failedModels === undefined ? {} : { failedModels: row.failedModels }),
+          ...(row.sourceId === undefined ? {} : { sourceId: row.sourceId }),
+          ...(row.sourceEndpoint === undefined ? {} : { sourceEndpoint: row.sourceEndpoint }),
+          failedAtMs: row.failedAtMs,
+          cooldownUntilMs: row.cooldownUntilMs,
+          consecutiveFailures: row.consecutiveFailures,
+        });
+      }
+    }
+  }
+
+  const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(initialCooldowns);
+  const circuitsRef =
+    yield* Ref.make<ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>>(initialCircuits);
+  const activeTurnsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ReadonlySet<string>>>(
+    new Map(),
+  );
+  const lastLazyRefreshAtRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
+  const persistLock = yield* Semaphore.make(1);
+
+  const serializeHealthSnapshot = (
+    cooldowns: ReadonlyMap<string, CooldownEntry>,
+    circuits: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>,
+    nowMs: number,
+  ): ReadonlyArray<QuotaAccountHealthRecord> => {
+    const records: Array<QuotaAccountHealthRecord> = [];
+    for (const [key, entry] of cooldowns) {
+      const [entityKey, scope] = splitCooldownKey(key);
+      records.push({
+        entityKey,
+        scope,
+        instanceId: entry.instanceId,
+        accountKey: entry.accountIdentity.key,
+        accountKind: entry.accountIdentity.kind,
+        ...(entry.authProfileId === undefined ? {} : { authProfileId: entry.authProfileId }),
+        ...(entry.tokenFingerprint === undefined
+          ? {}
+          : { tokenFingerprint: entry.tokenFingerprint }),
+        ...(entry.failedModels === undefined ? {} : { failedModels: entry.failedModels }),
+        ...(entry.clearedWorkspaces === undefined
+          ? {}
+          : { clearedWorkspaces: [...entry.clearedWorkspaces] }),
+        ...(entry.clearedInstanceIds === undefined
+          ? {}
+          : { clearedInstanceIds: [...entry.clearedInstanceIds] }),
+        ...(entry.sourceId === undefined ? {} : { sourceId: entry.sourceId }),
+        ...(entry.sourceEndpoint === undefined ? {} : { sourceEndpoint: entry.sourceEndpoint }),
+        failedAtMs: entry.failedAtMs,
+        cooldownUntilMs: entry.cooldownUntilMs,
+        resetAt: entry.resetAt ?? null,
+        consecutiveFailures: entry.consecutiveFailures,
+        failureKind: entry.failureKind ?? "quota",
+        circuitState: "closed",
+        circuitFailureCount: 0,
+        updatedAtMs: nowMs,
+      });
+    }
+    for (const circuit of circuits.values()) {
+      if (circuit.state === "closed" && circuit.failureCount === 0) continue;
+      records.push({
+        entityKey: `instance:${circuit.instanceId}`,
+        scope: CIRCUIT_HEALTH_SCOPE,
+        instanceId: circuit.instanceId,
+        accountKey: circuit.accountIdentity.key,
+        accountKind: circuit.accountIdentity.kind,
+        ...(circuit.tokenFingerprint === undefined
+          ? {}
+          : { tokenFingerprint: circuit.tokenFingerprint }),
+        failedAtMs: circuit.windowStartedAtMs,
+        cooldownUntilMs: circuit.cooldownUntilMs,
+        resetAt: null,
+        consecutiveFailures: circuit.failureCount,
+        failureKind: "circuit",
+        circuitState: circuit.state,
+        circuitFailureCount: circuit.failureCount,
+        circuitWindowStartedAtMs: circuit.windowStartedAtMs,
+        ...(circuit.openedAtMs === undefined ? {} : { circuitOpenedAtMs: circuit.openedAtMs }),
+        ...(circuit.halfOpenProbeLeaseUntilMs === undefined
+          ? {}
+          : { circuitHalfOpenUntilMs: circuit.halfOpenProbeLeaseUntilMs }),
+        updatedAtMs: circuit.updatedAtMs,
+      });
+    }
+    return records;
+  };
+
+  const persistHealth = (nowMs: number) =>
+    healthStore === undefined
+      ? Effect.void
+      : persistLock.withPermits(1)(
+          Effect.gen(function* () {
+            const cooldowns = yield* Ref.get(cooldownsRef);
+            const circuits = yield* Ref.get(circuitsRef);
+            yield* healthStore.replaceAll(serializeHealthSnapshot(cooldowns, circuits, nowMs));
+          }),
+        );
+
+  const snapshotActiveTurnCounts = (
+    providers: ReadonlyArray<ServerProvider>,
+    sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  ) =>
+    Effect.map(Ref.get(activeTurnsRef), (activeMap) => {
+      const countsByInstance = new Map<ProviderInstanceId, number>();
+      const runsByAccount = new Map<string, Set<string>>();
+      const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
+      for (const provider of providers) {
+        identityByInstance.set(
+          provider.instanceId,
+          resolveProviderAccountIdentity(provider, sources),
+        );
+      }
+      for (const [instanceId, runs] of activeMap) {
+        if (runs.size === 0) continue;
+        countsByInstance.set(instanceId, runs.size);
+        const identity = identityByInstance.get(instanceId);
+        if (identity?.kind === "single") {
+          let accountRuns = runsByAccount.get(identity.key);
+          if (accountRuns === undefined) {
+            accountRuns = new Set<string>();
+            runsByAccount.set(identity.key, accountRuns);
+          }
+          for (const runId of runs) accountRuns.add(runId);
+        }
+      }
+      const countsByAccount = new Map<string, number>();
+      for (const [accountKey, runs] of runsByAccount) {
+        countsByAccount.set(accountKey, runs.size);
+      }
+      return { activeTurnCounts: countsByInstance, activeTurnCountsByAccount: countsByAccount };
+    });
+
+  const claimHalfOpenProbeIfNeeded = (instanceId: ProviderInstanceId, nowMs: number) =>
+    Ref.modify(circuitsRef, (current) => {
+      const entry = current.get(instanceId);
+      if (!entry || entry.state === "closed") return [false, current] as const;
+      if (entry.state === "open" && nowMs < entry.cooldownUntilMs) return [false, current] as const;
+      const next = new Map(current);
+      next.set(instanceId, {
+        ...entry,
+        state: "half_open",
+        halfOpenProbeLeaseUntilMs: nowMs + CIRCUIT_HALF_OPEN_PROBE_LEASE_MS,
+        updatedAtMs: nowMs,
+      });
+      return [true, next] as const;
+    });
+
+  const lazyRefreshStaleCandidates = Effect.fn("QuotaRoutingService.lazyRefreshStaleCandidates")(
+    function* (input: {
+      readonly models: ReadonlyArray<string>;
+      readonly providers: ReadonlyArray<ServerProvider>;
+      readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
+      readonly settings: RoutingSettings;
+      readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
+      readonly nowMs: number;
+      readonly maxAgeMs: number;
+      readonly projectId: ProjectId | null;
+      readonly driverKind?: ProviderDriverKind | undefined;
+      readonly remoteWorkspace?: boolean | undefined;
+      readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+    }) {
+      const refreshUsageLimits = providerRegistry.refreshUsageLimits;
+      if (typeof refreshUsageLimits !== "function") return false;
+      const lastAttemptMap = yield* Ref.get(lastLazyRefreshAtRef);
+      const staleCandidates: Array<ProviderInstanceId> = [];
+      for (const provider of input.providers) {
+        if (staleCandidates.length >= MAX_LAZY_REFRESH_CANDIDATES) break;
+        if (
+          provider.quotaMode === "off" ||
+          provider.quotaMode === "local_estimate" ||
+          provider.quotaMode === "linked_source"
+        ) {
+          continue;
+        }
+        if (input.driverKind !== undefined && provider.driver !== input.driverKind) continue;
+        if (input.remoteWorkspace === true && !REMOTE_SUPPORTED_DRIVERS.has(provider.driver)) {
+          continue;
+        }
+        if (input.excludeInstanceIds?.has(provider.instanceId)) continue;
+        if (
+          !provider.enabled ||
+          !provider.installed ||
+          !isProviderAvailable(provider) ||
+          provider.status === "error" ||
+          provider.status === "disabled" ||
+          provider.auth.status === "unauthenticated" ||
+          !input.orchestrationCapableInstanceIds.has(provider.instanceId) ||
+          !resolveProjectProviderInstanceEnabled(
+            input.settings,
+            input.projectId,
+            provider.instanceId,
+          )
+        ) {
+          continue;
+        }
+        const instanceConfig = Object.hasOwn(input.settings.providerInstances, provider.instanceId)
+          ? input.settings.providerInstances[provider.instanceId]
+          : undefined;
+        const customModels =
+          instanceConfig?.config !== null &&
+          typeof instanceConfig?.config === "object" &&
+          !Array.isArray(instanceConfig.config)
+            ? (instanceConfig.config as { readonly customModels?: unknown }).customModels
+            : undefined;
+        const matchesAnyModel = input.models.some(
+          (model) => resolveProviderModelForCanonical(provider, model, customModels) !== undefined,
+        );
+        if (!matchesAnyModel) continue;
+        const limits = provider.usageLimits;
+        const checkedAtMs = limits ? Date.parse(limits.checkedAt) : Number.NaN;
+        const isStale =
+          !limits || !Number.isFinite(checkedAtMs) || checkedAtMs < input.nowMs - input.maxAgeMs;
+        if (!isStale) continue;
+        const lastAttempt = lastAttemptMap.get(provider.instanceId);
+        if (lastAttempt !== undefined && input.nowMs - lastAttempt < LAZY_REFRESH_COOLDOWN_MS) {
+          continue;
+        }
+        staleCandidates.push(provider.instanceId);
+      }
+      if (staleCandidates.length === 0) return false;
+      yield* Ref.update(lastLazyRefreshAtRef, (current) => {
+        const next = new Map(current);
+        for (const id of staleCandidates) next.set(id, input.nowMs);
+        return next;
+      });
+      yield* Effect.forEach(
+        staleCandidates,
+        (instanceId) =>
+          Effect.suspend(() => refreshUsageLimits(instanceId)).pipe(
+            Effect.timeoutOption(LAZY_REFRESH_TIMEOUT_MS),
+            Effect.catchDefect(() => Effect.void),
+            Effect.ignore,
+          ),
+        { concurrency: MAX_LAZY_REFRESH_CANDIDATES, discard: true },
+      );
+      return true;
+    },
+  );
   const observedWorkspacesRef = yield* Ref.make<
     ReadonlyMap<ProviderInstanceId, ObservedInstanceWorkspace>
   >(new Map());
@@ -1809,10 +2280,62 @@ const make = Effect.gen(function* () {
       return [nextEvidence, nextEvidence.byInstance] as const;
     });
     if (freshProviders.length > 0) {
-      yield* Ref.update(
-        cooldownsRef,
-        (current) => promoteEnrichedCooldowns(current, evidence) ?? current,
-      );
+      const fingerprintByInstance = new Map<ProviderInstanceId, string>();
+      const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
+      for (const provider of freshProviders) {
+        const fp = resolveProviderTokenFingerprint(provider);
+        if (fp !== undefined) fingerprintByInstance.set(provider.instanceId, fp);
+        identityByInstance.set(
+          provider.instanceId,
+          resolveProviderAccountIdentity(provider, sources),
+        );
+      }
+      const clearedByFingerprint = yield* Ref.modify(cooldownsRef, (current) => {
+        let next = promoteEnrichedCooldowns(current, evidence);
+        let clearedAny = false;
+        const source = next ?? current;
+        for (const [key, entry] of source) {
+          if (entry.failureKind !== "auth") continue;
+          const currentFp = fingerprintByInstance.get(entry.instanceId);
+          if (
+            currentFp === undefined ||
+            entry.tokenFingerprint === undefined ||
+            currentFp === entry.tokenFingerprint
+          ) {
+            continue;
+          }
+          const isOwnInstanceKey = key.startsWith(`instance:${entry.instanceId}\0`);
+          const currentIdentity = identityByInstance.get(entry.instanceId);
+          const sameAccountReauth =
+            currentIdentity !== undefined &&
+            sameVerifiedAccount(entry.accountIdentity, currentIdentity);
+          // Only clear instance-scoped auth keys or same-account re-auth keys; never wipe a sibling alias's shared auth lock.
+          if (isOwnInstanceKey || sameAccountReauth) {
+            next ??= new Map(source);
+            next.delete(key);
+            clearedAny = true;
+          }
+        }
+        return [clearedAny, next ?? current] as const;
+      });
+      const clearedCircuitByFingerprint = yield* Ref.modify(circuitsRef, (current) => {
+        let next: Map<ProviderInstanceId, CircuitBreakerEntry> | null = null;
+        for (const [instanceId, entry] of current) {
+          const currentFp = fingerprintByInstance.get(instanceId);
+          if (
+            currentFp !== undefined &&
+            entry.tokenFingerprint !== undefined &&
+            currentFp !== entry.tokenFingerprint
+          ) {
+            next ??= new Map(current);
+            next.delete(instanceId);
+          }
+        }
+        return [next !== null, next ?? current] as const;
+      });
+      if (clearedByFingerprint || clearedCircuitByFingerprint) {
+        yield* persistHealth(nowMs);
+      }
     }
     return evidence;
   });
@@ -1903,12 +2426,32 @@ const make = Effect.gen(function* () {
   const selectForModel: QuotaRoutingService["Service"]["selectForModel"] = Effect.fn(
     "QuotaRoutingService.selectForModel",
   )(function* (input) {
-    const ctx = yield* loadContext(input);
+    let ctx = yield* loadContext(input);
+    if (input.providers === undefined) {
+      const refreshed = yield* lazyRefreshStaleCandidates({
+        models: [input.model],
+        providers: ctx.providers,
+        sources: ctx.sources,
+        settings: ctx.settings,
+        orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+        nowMs: ctx.nowMs,
+        maxAgeMs: input.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
+        projectId: input.projectId,
+        driverKind: input.driverKind,
+        remoteWorkspace: input.remoteWorkspace,
+        excludeInstanceIds: input.excludeInstanceIds,
+      });
+      if (refreshed) {
+        ctx = yield* loadContext(input);
+      }
+    }
     const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
     const result = yield* selectionLock.withPermits(1)(
       Effect.gen(function* () {
         const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
         const cooldowns = yield* Ref.get(cooldownsRef);
+        const circuits = yield* Ref.get(circuitsRef);
+        const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
         const ledger = yield* Ref.get(assignmentLedgerRef);
         const balancing = snapshotBalancingState(ledger, nowMs);
         const ranked = rankQuotaCandidates({
@@ -1919,11 +2462,21 @@ const make = Effect.gen(function* () {
           nowMs,
           ...balancing,
           cooldowns,
+          circuits,
+          ...activeTurns,
         });
         const winner = ranked[0];
         if (!winner) {
-          return { pick: Option.none<QuotaRouteSelection>(), candidateCount: 0 };
+          return {
+            pick: Option.none<QuotaRouteSelection>(),
+            candidateCount: 0,
+            claimedProbe: false,
+          };
         }
+        const claimedProbe =
+          input.reserveProbe === false
+            ? false
+            : yield* claimHalfOpenProbeIfNeeded(winner.provider.instanceId, nowMs);
         if (input.balanceAccounts !== false) {
           yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, nowMs);
         }
@@ -1944,9 +2497,13 @@ const make = Effect.gen(function* () {
             reason: winner.reason,
           }),
           candidateCount: ranked.length,
+          claimedProbe,
         };
       }),
     );
+    if (result.claimedProbe) {
+      yield* persistHealth(ctx.nowMs);
+    }
     if (Option.isNone(result.pick)) {
       yield* Effect.logDebug("Quota route unavailable").pipe(
         Effect.annotateLogs({
@@ -1972,7 +2529,23 @@ const make = Effect.gen(function* () {
     "QuotaRoutingService.selectForChain",
   )(function* (input) {
     if (input.chain.length === 0) return Option.none();
-    const ctx = yield* loadContext(input);
+    let ctx = yield* loadContext(input);
+    if (input.providers === undefined) {
+      const refreshed = yield* lazyRefreshStaleCandidates({
+        models: input.chain.map((entry) => entry.model),
+        providers: ctx.providers,
+        sources: ctx.sources,
+        settings: ctx.settings,
+        orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+        nowMs: ctx.nowMs,
+        maxAgeMs: input.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
+        projectId: input.projectId,
+        remoteWorkspace: input.remoteWorkspace,
+      });
+      if (refreshed) {
+        ctx = yield* loadContext(input);
+      }
+    }
     const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
     const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     const allowBalanceRelay = input.allowBalanceRelay ?? true;
@@ -1985,6 +2558,11 @@ const make = Effect.gen(function* () {
 
     const resolveChainCandidates = (
       cooldowns: ReadonlyMap<string, CooldownEntry>,
+      circuits: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>,
+      activeTurns: {
+        readonly activeTurnCounts: ReadonlyMap<ProviderInstanceId, number>;
+        readonly activeTurnCountsByAccount: ReadonlyMap<string, number>;
+      },
       ledger: AssignmentLedger,
       nowMs: number,
       evidence: WorkspaceEvidence,
@@ -2032,6 +2610,8 @@ const make = Effect.gen(function* () {
           nowMs,
           ...balancing,
           cooldowns,
+          circuits,
+          ...activeTurns,
         });
 
         const buildDirectEmptyCatalog = (): QuotaRouteSelection | null => {
@@ -2180,13 +2760,26 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
           const cooldowns = yield* Ref.get(cooldownsRef);
+          const circuits = yield* Ref.get(circuitsRef);
+          const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
           const ledger = yield* Ref.get(assignmentLedgerRef);
-          const candidates = resolveChainCandidates(cooldowns, ledger, nowMs, evidence);
+          const candidates = resolveChainCandidates(
+            cooldowns,
+            circuits,
+            activeTurns,
+            ledger,
+            nowMs,
+            evidence,
+          );
           for (const candidate of candidates) {
             const key = candidateValidationKey(candidate.selection.modelSelection);
             const cachedValid = validate ? validationCache.get(key) : true;
             if (cachedValid === false) continue;
             if (cachedValid === true) {
+              const claimedProbe = yield* claimHalfOpenProbeIfNeeded(
+                candidate.selection.provider.instanceId,
+                nowMs,
+              );
               if (input.balanceAccounts !== false) {
                 yield* recordAssignment(
                   candidate.selection.provider.instanceId,
@@ -2194,7 +2787,7 @@ const make = Effect.gen(function* () {
                   nowMs,
                 );
               }
-              return { _tag: "committed" as const, candidate };
+              return { _tag: "committed" as const, candidate, claimedProbe };
             }
             if (validationsPerformed >= MAX_VALIDATION_CALLS) {
               return { _tag: "exhausted" as const };
@@ -2206,6 +2799,9 @@ const make = Effect.gen(function* () {
       );
 
       if (outcome._tag === "committed") {
+        if (outcome.claimedProbe) {
+          yield* persistHealth(ctx.nowMs);
+        }
         yield* Effect.logDebug("Quota route selected").pipe(
           Effect.annotateLogs({
             operation: "selectForChain",
@@ -2245,6 +2841,8 @@ const make = Effect.gen(function* () {
       const ctx = yield* loadContext(input);
       const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
       const cooldowns = yield* Ref.get(cooldownsRef);
+      const circuits = yield* Ref.get(circuitsRef);
+      const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
       const candidates = rankQuotaCandidates({
         model: input.model,
         providers: ctx.providers.filter((p) => p.instanceId === input.instanceId),
@@ -2254,6 +2852,8 @@ const make = Effect.gen(function* () {
         settings: ctx.settings,
         orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
         cooldowns,
+        circuits,
+        ...activeTurns,
         nowMs: ctx.nowMs,
         projectId: input.projectId,
         ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
@@ -2275,6 +2875,8 @@ const make = Effect.gen(function* () {
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${input.instanceId}`, kind: "single" as const };
     const currentProfileId = provider?.auth.profileId?.trim() || undefined;
+    const currentTokenFingerprint = resolveProviderTokenFingerprint(provider);
+    const failureKind: QuotaHealthFailureKind = input.failureKind ?? "quota";
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const failedAtMs = input.failedAtMs ?? nowMs;
     const evidence = yield* observeProviders(providers, sources, failedAtMs);
@@ -2428,6 +3030,11 @@ const make = Effect.gen(function* () {
           instanceId: input.instanceId,
           accountIdentity: identity,
           ...(currentProfileId === undefined ? {} : { authProfileId: currentProfileId }),
+          ...(currentTokenFingerprint === undefined
+            ? {}
+            : { tokenFingerprint: currentTokenFingerprint }),
+          failureKind,
+          ...(input.resetAt === undefined ? {} : { resetAt: input.resetAt }),
           scope,
           ...(mergedFailedModels.length > 0 ? { failedModels: mergedFailedModels } : {}),
           ...(sourceId === undefined ? {} : { sourceId }),
@@ -2439,6 +3046,8 @@ const make = Effect.gen(function* () {
       }
       return next;
     });
+
+    yield* persistHealth(failedAtMs);
 
     yield* Effect.logInfo("Quota cooldown recorded").pipe(
       Effect.annotateLogs({
@@ -2639,6 +3248,7 @@ const make = Effect.gen(function* () {
       return [removed, mutated ? next : current] as const;
     });
     if (removedCount > 0) {
+      yield* persistHealth(nowMs);
       yield* Effect.logInfo("Quota cooldown cleared").pipe(
         Effect.annotateLogs({
           clearedCount: removedCount,
@@ -2930,11 +3540,155 @@ const make = Effect.gen(function* () {
       };
     });
 
+  const recordTransientFailure: QuotaRoutingService["Service"]["recordTransientFailure"] =
+    Effect.fn("QuotaRoutingService.recordTransientFailure")(function* (input) {
+      const providers = yield* providerRegistry.getProviders;
+      const sources = yield* usageLimitSources.current;
+      const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
+      const identity = provider
+        ? resolveProviderAccountIdentity(provider, sources)
+        : { key: `instance:${input.instanceId}`, kind: "single" as const };
+      const tokenFingerprint = resolveProviderTokenFingerprint(provider);
+      const nowMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+      const status = yield* Ref.modify(circuitsRef, (current) => {
+        const next = new Map(current);
+        const prev = next.get(input.instanceId);
+        let entry: CircuitBreakerEntry;
+        if (
+          prev &&
+          (prev.state === "half_open" || (prev.state === "open" && nowMs >= prev.cooldownUntilMs))
+        ) {
+          // Half-open probe failed: re-open circuit immediately.
+          entry = {
+            instanceId: input.instanceId,
+            accountIdentity: identity,
+            ...(tokenFingerprint === undefined ? {} : { tokenFingerprint }),
+            state: "open",
+            failureCount: Math.max(CIRCUIT_FAILURE_THRESHOLD, prev.failureCount + 1),
+            windowStartedAtMs: nowMs,
+            openedAtMs: nowMs,
+            cooldownUntilMs: nowMs + CIRCUIT_OPEN_DURATION_MS,
+            updatedAtMs: nowMs,
+          };
+        } else {
+          const withinWindow =
+            prev !== undefined && nowMs - prev.windowStartedAtMs <= CIRCUIT_FAILURE_WINDOW_MS;
+          const failureCount = withinWindow ? prev.failureCount + 1 : 1;
+          const windowStartedAtMs = withinWindow ? prev.windowStartedAtMs : nowMs;
+          const opened = failureCount >= CIRCUIT_FAILURE_THRESHOLD;
+          entry = {
+            instanceId: input.instanceId,
+            accountIdentity: identity,
+            ...(tokenFingerprint === undefined ? {} : { tokenFingerprint }),
+            state: opened ? "open" : "closed",
+            failureCount,
+            windowStartedAtMs,
+            ...(opened ? { openedAtMs: nowMs } : {}),
+            cooldownUntilMs: opened ? nowMs + CIRCUIT_OPEN_DURATION_MS : 0,
+            updatedAtMs: nowMs,
+          };
+        }
+        next.set(input.instanceId, entry);
+        return [
+          {
+            state: entry.state,
+            failureCount: entry.failureCount,
+            cooldownUntilMs: entry.cooldownUntilMs,
+            halfOpenProbeInFlight: false,
+          } satisfies CircuitBreakerStatus,
+          next,
+        ] as const;
+      });
+      yield* persistHealth(nowMs);
+      return status;
+    });
+
+  const recordSuccess: QuotaRoutingService["Service"]["recordSuccess"] = Effect.fn(
+    "QuotaRoutingService.recordSuccess",
+  )(function* (input) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const changed = yield* Ref.modify(circuitsRef, (current) => {
+      const entry = current.get(input.instanceId);
+      if (!entry) return [false, current] as const;
+      // Ignore completions from concurrent runs that started before the circuit tripped open.
+      if (
+        input.startedAtMs !== undefined &&
+        entry.openedAtMs !== undefined &&
+        input.startedAtMs < entry.openedAtMs
+      ) {
+        return [false, current] as const;
+      }
+      const next = new Map(current);
+      next.delete(input.instanceId);
+      return [true, next] as const;
+    });
+    if (changed) {
+      yield* persistHealth(nowMs);
+    }
+  });
+
+  const getCircuitState: QuotaRoutingService["Service"]["getCircuitState"] = Effect.fn(
+    "QuotaRoutingService.getCircuitState",
+  )(function* (instanceId, explicitNowMs) {
+    const nowMs = explicitNowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const entry = (yield* Ref.get(circuitsRef)).get(instanceId);
+    if (!entry) {
+      return {
+        state: "closed",
+        failureCount: 0,
+        cooldownUntilMs: 0,
+        halfOpenProbeInFlight: false,
+      };
+    }
+    const effectiveState: QuotaCircuitState =
+      entry.state === "open" && nowMs >= entry.cooldownUntilMs ? "half_open" : entry.state;
+    return {
+      state: effectiveState,
+      failureCount: entry.failureCount,
+      cooldownUntilMs: entry.cooldownUntilMs,
+      halfOpenProbeInFlight:
+        entry.halfOpenProbeLeaseUntilMs !== undefined && nowMs < entry.halfOpenProbeLeaseUntilMs,
+    };
+  });
+
+  const registerActiveTurn: QuotaRoutingService["Service"]["registerActiveTurn"] = (input) =>
+    Ref.update(activeTurnsRef, (current) => {
+      const next = new Map(current);
+      const set = new Set(next.get(input.instanceId));
+      set.add(input.runId);
+      next.set(input.instanceId, set);
+      return next;
+    });
+
+  const releaseActiveTurn: QuotaRoutingService["Service"]["releaseActiveTurn"] = (input) =>
+    Ref.update(activeTurnsRef, (current) => {
+      const existing = current.get(input.instanceId);
+      if (!existing || !existing.has(input.runId)) return current;
+      const next = new Map(current);
+      const updated = new Set(existing);
+      updated.delete(input.runId);
+      if (updated.size === 0) {
+        next.delete(input.instanceId);
+      } else {
+        next.set(input.instanceId, updated);
+      }
+      return next;
+    });
+
+  const getActiveTurnCount: QuotaRoutingService["Service"]["getActiveTurnCount"] = (instanceId) =>
+    Ref.get(activeTurnsRef).pipe(Effect.map((current) => current.get(instanceId)?.size ?? 0));
+
   return QuotaRoutingService.of({
     selectForModel,
     selectForChain,
     isInstanceHealthyForModel,
     recordFailure,
+    recordTransientFailure,
+    recordSuccess,
+    getCircuitState,
+    registerActiveTurn,
+    releaseActiveTurn,
+    getActiveTurnCount,
     clearCooldown,
     getCooldownStatus,
     getObservabilitySnapshot,

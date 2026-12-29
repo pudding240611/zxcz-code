@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import {
+  buildStructuredHandoffCheckpoint,
   DEFAULT_HANDOFF_TOKEN_CAP,
   handoffTokenCapConfig,
   handoffByteCap,
@@ -23,6 +24,7 @@ import {
   historicalMessage,
   limitCommandOutput,
   renderHistory,
+  sanitizeItemsForCrossAccountHandoff,
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -549,12 +551,22 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           ),
         );
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
-      const coverage = handoffCoverage({
+      const sanitizedItems = sanitizeItemsForCrossAccountHandoff(input.items);
+      const baseCoverage = handoffCoverage({
         ...input,
+        items: sanitizedItems,
         threadId: input.sourceThreadId ?? input.threadId,
       });
+      const checkpoint =
+        input.items.length > 0
+          ? buildStructuredHandoffCheckpoint({
+              items: input.items,
+              maxBytes: 1_500,
+            })
+          : "";
+      const coverage = checkpoint ? `${baseCoverage}\n\n${checkpoint}` : baseCoverage;
       const selected = selectHistory({
-        messages: input.items.flatMap((item) => {
+        messages: sanitizedItems.flatMap((item) => {
           const message = historicalMessage(limitCommandOutput(item));
           return message === null
             ? []

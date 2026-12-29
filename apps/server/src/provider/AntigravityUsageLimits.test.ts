@@ -579,4 +579,47 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         expect(fpOther).not.toBe(fpA);
       }),
   );
+
+  it.effect(
+    "stops 5-minute periodic background polling for idle accounts while supporting passive and on-demand refresh",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* makeFixture();
+        const usage = yield* fixture.create;
+
+        // Initial explicit refresh populates snapshot.
+        yield* usage.refresh(false);
+        expect(yield* Ref.get(fixture.launches)).toBe(1);
+        expect((yield* usage.get)?.quotaDiagnostics?.nextAttemptAt).toBeUndefined();
+
+        // Repeated periodic background health checks over 1 hour must not poll an idle account.
+        for (const step of ["5 minutes", "10 minutes", "45 minutes"] as const) {
+          yield* TestClock.adjust(step);
+          yield* usage.refresh(true);
+        }
+        expect(yield* Ref.get(fixture.launches)).toBe(1);
+
+        // Passive/on-demand refresh works after the short anti-thrash cooldown (30s).
+        yield* usage.refreshPassive;
+        expect(yield* Ref.get(fixture.launches)).toBe(2);
+
+        // Within 30s, passive refresh is coalesced unless forced.
+        yield* TestClock.adjust("10 seconds");
+        yield* usage.refreshPassive;
+        expect(yield* Ref.get(fixture.launches)).toBe(2);
+        yield* usage.refreshOnDemand({ force: true });
+        expect(yield* Ref.get(fixture.launches)).toBe(3);
+
+        // A credential change (after clear on re-auth/switch) allows one fresh background probe.
+        yield* Queue.takeAll(fixture.started);
+        yield* usage.clear;
+        yield* fs.writeFileString(fixture.tokenPath, "fixture-account-rotated");
+        yield* TestClock.adjust("1 minute");
+        yield* usage.refresh(true);
+        const rotated = yield* Queue.take(fixture.started);
+        expect(rotated.copiedCredential).toBe("fixture-account-rotated");
+        expect(yield* Ref.get(fixture.launches)).toBe(4);
+      }),
+  );
 });

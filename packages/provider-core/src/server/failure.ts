@@ -517,3 +517,152 @@ export function makeProviderRetryTurnItem(input: {
     retry: input.retry,
   };
 }
+
+export const BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS = 60_000;
+const DEFAULT_BURST_RATE_LIMIT_DELAY_MS = 5_000;
+
+export type ProviderRoutingFailureClassification =
+  | {
+      readonly kind: "burst_rate_limit";
+      readonly retryAfterMs: number;
+      readonly preserveSameAccount: true;
+    }
+  | {
+      readonly kind: "auth_revoked";
+      readonly coversAllModels: true;
+    }
+  | {
+      readonly kind: "hard_quota_limit";
+      readonly resetAt: string | null;
+      readonly accountWide: boolean;
+    }
+  | {
+      readonly kind: "transient_server_error";
+      readonly retryable: true;
+    }
+  | {
+      readonly kind: "non_routable";
+    };
+
+const HARD_QUOTA_WINDOW_PATTERN =
+  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+limit|usage\s+limit|quota\s+(?:exhausted|exceeded|limit)|plan\s+limit|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
+
+const BURST_RATE_LIMIT_PATTERN =
+  /\b(?:429|too\s+many\s+requests|rate[_ -]?limit(?:ed|_exceeded)?|tokens?\s+per\s+min(?:ute)?|requests?\s+per\s+min(?:ute)?|\btpm\b|\brpm\b|burst\s+limit|concurrency\s+limit)\b/iu;
+
+const AUTH_REVOKED_PATTERN =
+  /\b(?:401\b|unauthorized|invalid[_ ]grant|token\s+(?:expired|revoked)|authentication\s+(?:expired|revoked|failed)|re-?authenticate|invalid[_ ]api[_ ]key|api[_ ]key\s+(?:revoked|expired|invalid)|account\s+(?:suspended|disabled|banned)|oauth\s+error)\b/iu;
+
+const AUTH_FORBIDDEN_CREDENTIAL_PATTERN =
+  /\b403\b.*(?:forbidden|revoked|suspended|disabled|account|credential|auth|token|permission|access\s+denied)/iu;
+
+const TRANSIENT_SERVER_ERROR_PATTERN =
+  /\b(?:500|502|503|504|529)\b|\b(?:overloaded|service\s+unavailable|bad\s+gateway|gateway\s+timeout|internal\s+server\s+error|upstream\s+(?:timeout|error|unavailable)|etimedout|econnreset|econnrefused|socket\s+hang\s+up|stream\s+closed\s+unexpectedly|timed?\s*out)\b/iu;
+
+const RETRY_AFTER_DURATION_PATTERN =
+  /\b(?:retry[- ]?after|try\s+again\s+in|wait(?:\s+for)?|reset(?:s)?\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?)?\b/iu;
+
+export function parseRetryAfterMs(
+  failure: Pick<OrchestrationV2ProviderFailure, "message" | "resetAt">,
+  nowMs?: number | undefined,
+): number | null {
+  if (failure.resetAt != null && nowMs !== undefined) {
+    const resetMs = Date.parse(failure.resetAt);
+    if (Number.isFinite(resetMs)) {
+      const delta = resetMs - nowMs;
+      if (delta > 0) return Math.round(delta);
+    }
+  }
+  const match = RETRY_AFTER_DURATION_PATTERN.exec(failure.message);
+  if (!match?.[1]) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = (match[2] ?? "s").toLowerCase();
+  if (unit.startsWith("ms") || unit.startsWith("milli")) {
+    return Math.round(amount);
+  }
+  if (unit === "m" || unit.startsWith("min")) {
+    return Math.round(amount * 60_000);
+  }
+  return Math.round(amount * 1_000);
+}
+
+/** Classifies provider failures into burst-429, hard-quota, auth-revoked, transient-5xx, or non-routable. */
+export function classifyProviderFailureForRouting(
+  failure: Pick<
+    OrchestrationV2ProviderFailure,
+    "class" | "code" | "message" | "retryable" | "resetAt"
+  >,
+  options?: {
+    readonly nowMs?: number | undefined;
+    readonly isBalanceRelay?: boolean | undefined;
+  },
+): ProviderRoutingFailureClassification {
+  const nowMs = options?.nowMs;
+  const combined = `${failure.code ?? ""} ${failure.message}`;
+  const isHardWindow = HARD_QUOTA_WINDOW_PATTERN.test(combined);
+  const retryAfterMs = parseRetryAfterMs(failure, nowMs);
+
+  // Explicit 413 payload-too-large or validation errors are never routable.
+  if (
+    failure.class === "validation_error" ||
+    REQUEST_TOO_LARGE_STATUS.test(failure.message) ||
+    REQUEST_TOO_LARGE_REASON.test(failure.message)
+  ) {
+    return { kind: "non_routable" };
+  }
+
+  // Burst 429: short Retry-After (<= 60s) and NOT a 5h/7d/weekly/plan exhaustion.
+  if (!isHardWindow && BURST_RATE_LIMIT_PATTERN.test(combined)) {
+    if (retryAfterMs !== null) {
+      if (retryAfterMs <= BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
+        return {
+          kind: "burst_rate_limit",
+          retryAfterMs: Math.max(1_000, retryAfterMs),
+          preserveSameAccount: true,
+        };
+      }
+      return {
+        kind: "hard_quota_limit",
+        resetAt: failure.resetAt ?? null,
+        accountWide: false,
+      };
+    }
+    if (failure.class !== "usage_limit") {
+      return {
+        kind: "burst_rate_limit",
+        retryAfterMs: DEFAULT_BURST_RATE_LIMIT_DELAY_MS,
+        preserveSameAccount: true,
+      };
+    }
+  }
+
+  // Hard 5h/7d usage limit or exhausted balance relay.
+  if (
+    failure.class === "usage_limit" ||
+    (options?.isBalanceRelay === true &&
+      (/\b402\b|insufficient[_ ](?:balance|funds|quota|credit)/iu.test(combined) || isHardWindow))
+  ) {
+    return {
+      kind: "hard_quota_limit",
+      resetAt: failure.resetAt ?? null,
+      accountWide: options?.isBalanceRelay === true && failure.class !== "usage_limit",
+    };
+  }
+
+  // Revoked or expired credentials cover all models on the account.
+  if (AUTH_REVOKED_PATTERN.test(combined) || AUTH_FORBIDDEN_CREDENTIAL_PATTERN.test(combined)) {
+    return { kind: "auth_revoked", coversAllModels: true };
+  }
+
+  // Transient 5xx / 529 / timeouts feed the half-open circuit breaker.
+  if (
+    failure.class === "transport_error" ||
+    TRANSIENT_SERVER_ERROR_PATTERN.test(combined) ||
+    failure.retryable === true
+  ) {
+    return { kind: "transient_server_error", retryable: true };
+  }
+
+  return { kind: "non_routable" };
+}

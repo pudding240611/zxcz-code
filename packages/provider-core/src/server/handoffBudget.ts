@@ -349,3 +349,267 @@ export function handoffCoverage(input: {
     `Recover an omitted item only when the request needs it, with thread_read({threadId:"${input.threadId}",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.`,
   ].join("\n");
 }
+
+const THINKING_BLOCK_PATTERN =
+  /<(?:thinking|thought|antthinking|redacted_thinking)\b[^>]*>[\s\S]*?(?:<\/(?:thinking|thought|antthinking|redacted_thinking)>|$)/giu;
+const CONSTRAINT_LINE_PATTERN =
+  /\b(?:must|never|do\s+not|don't|only|avoid|keep|without|strictly|forbidden|no\s+longer)\b|(?:必须|严禁|不要|禁止|仅允许|不得|避免)/iu;
+const DECISION_LINE_PATTERN =
+  /\b(?:decided|decision|chose|choosing|switched\s+to|using|root\s+cause|fixed\s+by|because)\b|(?:决定|采用|改用|根因|修复)/iu;
+
+const ORPHAN_TOOL_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
+  "dynamic_tool",
+  "command_execution",
+  "file_search",
+  "web_search",
+  "subagent",
+]);
+
+const INCOMPLETE_ITEM_STATUSES = new Set<OrchestrationV2TurnItem["status"]>(["pending", "running"]);
+
+export function stripCrossAccountReasoningMetadata(text: string): string {
+  if (!THINKING_BLOCK_PATTERN.test(text)) return text;
+  THINKING_BLOCK_PATTERN.lastIndex = 0;
+  return text
+    .replace(THINKING_BLOCK_PATTERN, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Removes items that cannot safely cross account or provider boundaries:
+ * - native reasoning items and inline `<thinking>` / `<thought>` blocks;
+ * - orphan incomplete tool calls left pending/running when a turn was interrupted.
+ */
+export function sanitizeItemsForCrossAccountHandoff(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+): ReadonlyArray<OrchestrationV2TurnItem> {
+  const sanitized: Array<OrchestrationV2TurnItem> = [];
+  for (const item of items) {
+    if (item.type === "reasoning") continue;
+    if (ORPHAN_TOOL_ITEM_TYPES.has(item.type) && INCOMPLETE_ITEM_STATUSES.has(item.status)) {
+      continue;
+    }
+    if (item.type === "assistant_message") {
+      const cleaned = stripCrossAccountReasoningMetadata(item.text);
+      if (cleaned.length === 0) continue;
+      sanitized.push(cleaned === item.text ? item : { ...item, text: cleaned });
+      continue;
+    }
+    sanitized.push(item);
+  }
+  return sanitized;
+}
+
+function compactCheckpointLine(text: string, maxChars = 180): string {
+  const singleLine = stripCrossAccountReasoningMetadata(text).replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxChars) return singleLine;
+  let end = Math.max(0, maxChars - 1);
+  const codeUnit = singleLine.charCodeAt(end - 1);
+  if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) end -= 1;
+  return `${singleLine.slice(0, end)}…`;
+}
+
+function dedupeCapped(lines: ReadonlyArray<string>, limit: number): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const out: Array<string> = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+const DEFAULT_CHECKPOINT_MAX_BYTES = 2_200;
+
+/**
+ * Builds a deterministic 6-section structured handoff checkpoint from event-store turn items:
+ * Goal / Constraints / Progress (Done, In Progress, Blocked) / Modified Files / Key Decisions & Errors / Next Steps.
+ */
+export function buildStructuredHandoffCheckpoint(input: {
+  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly reason?: string | undefined;
+  readonly maxBytes?: number | undefined;
+}): string {
+  const maxBytes = Math.max(512, input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES);
+  const userMessages = input.items.filter(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
+      item.type === "user_message" && item.text.trim().length > 0,
+  );
+  const assistantMessages = input.items.filter(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
+      item.type === "assistant_message" && stripCrossAccountReasoningMetadata(item.text).length > 0,
+  );
+
+  // 1. Goal
+  const firstUser = userMessages[0];
+  const latestUser = userMessages.at(-1);
+  const goals = dedupeCapped(
+    [
+      ...(firstUser ? [compactCheckpointLine(firstUser.text, 200)] : []),
+      ...(latestUser && latestUser !== firstUser
+        ? [`Latest request: ${compactCheckpointLine(latestUser.text, 180)}`]
+        : []),
+    ],
+    2,
+  );
+
+  // 2. Constraints
+  const constraintCandidates: Array<string> = [];
+  for (const msg of userMessages) {
+    for (const rawLine of msg.text.split(/\r?\n/u)) {
+      const cleaned = rawLine.replace(/^[-*•\d.)\s]+/u, "").trim();
+      if (cleaned.length >= 8 && CONSTRAINT_LINE_PATTERN.test(cleaned)) {
+        constraintCandidates.push(compactCheckpointLine(cleaned, 160));
+      }
+    }
+  }
+  const constraints = dedupeCapped(constraintCandidates, 4);
+
+  // 3. Progress (Done, In Progress, Blocked)
+  const doneCandidates: Array<string> = [];
+  const inProgressCandidates: Array<string> = [];
+  const blockedCandidates: Array<string> = [];
+  for (const item of input.items) {
+    if (item.type === "command_execution") {
+      if (item.status === "completed" && item.exitCode === 0) {
+        doneCandidates.push(`Ran \`${compactCheckpointLine(item.input, 90)}\` (exit 0)`);
+      } else if (INCOMPLETE_ITEM_STATUSES.has(item.status)) {
+        inProgressCandidates.push(
+          `Interrupted command: \`${compactCheckpointLine(item.input, 90)}\``,
+        );
+      }
+    } else if (item.type === "dynamic_tool" && INCOMPLETE_ITEM_STATUSES.has(item.status)) {
+      inProgressCandidates.push(`Interrupted tool call: ${item.toolName ?? "unknown"}`);
+    } else if (item.type === "error") {
+      blockedCandidates.push(compactCheckpointLine(item.failure.message, 160));
+    } else if (item.type === "proposed_plan") {
+      doneCandidates.push(`Plan drafted: ${compactCheckpointLine(item.markdown, 140)}`);
+    }
+  }
+  const latestCompletedAssistant = assistantMessages.findLast(
+    (item) => item.status === "completed",
+  );
+  if (latestCompletedAssistant) {
+    doneCandidates.push(compactCheckpointLine(latestCompletedAssistant.text, 180));
+  }
+  const latestIncompleteAssistant = assistantMessages.findLast((item) =>
+    INCOMPLETE_ITEM_STATUSES.has(item.status),
+  );
+  if (latestIncompleteAssistant) {
+    inProgressCandidates.push(compactCheckpointLine(latestIncompleteAssistant.text, 160));
+  }
+  if (input.reason) {
+    blockedCandidates.push(compactCheckpointLine(input.reason, 160));
+  }
+  const done = dedupeCapped(doneCandidates.toReversed(), 3);
+  const inProgress = dedupeCapped(inProgressCandidates.toReversed(), 2);
+  const blocked = dedupeCapped(blockedCandidates.toReversed(), 2);
+
+  // 4. Modified Files
+  const modifiedFileCandidates: Array<string> = [];
+  for (const item of input.items.toReversed()) {
+    if (item.type === "file_change") {
+      if (item.changes && item.changes.length > 0) {
+        for (const change of item.changes) modifiedFileCandidates.push(change.path);
+      } else if (item.fileName) {
+        modifiedFileCandidates.push(item.fileName);
+      }
+    } else if (item.type === "checkpoint") {
+      for (const file of item.files) {
+        if (typeof file.path === "string") modifiedFileCandidates.push(file.path);
+      }
+    }
+  }
+  const modifiedFiles = dedupeCapped(modifiedFileCandidates, 12);
+
+  // 5. Key Decisions & Errors
+  const decisionCandidates: Array<string> = [];
+  for (const msg of assistantMessages.toReversed()) {
+    for (const rawLine of stripCrossAccountReasoningMetadata(msg.text).split(/\r?\n/u)) {
+      const cleaned = rawLine.replace(/^[-*•\d.)\s]+/u, "").trim();
+      if (cleaned.length >= 12 && DECISION_LINE_PATTERN.test(cleaned)) {
+        decisionCandidates.push(compactCheckpointLine(cleaned, 160));
+      }
+    }
+  }
+  for (const item of input.items.toReversed()) {
+    if (
+      item.type === "command_execution" &&
+      item.exitCode !== undefined &&
+      item.exitCode !== null &&
+      item.exitCode !== 0
+    ) {
+      decisionCandidates.push(
+        `Command failed (exit ${item.exitCode}): \`${compactCheckpointLine(item.input, 90)}\``,
+      );
+    } else if (item.type === "error") {
+      decisionCandidates.push(`Error: ${compactCheckpointLine(item.failure.message, 150)}`);
+    }
+  }
+  const decisionsAndErrors = dedupeCapped(decisionCandidates, 4);
+
+  // 6. Next Steps
+  const nextSteps = dedupeCapped(
+    [
+      ...(inProgress.length > 0
+        ? [
+            `Resume interrupted work (${inProgress[0]}), verifying state before repeating mutations.`,
+          ]
+        : []),
+      ...(latestUser
+        ? [`Continue fulfilling the latest request: ${compactCheckpointLine(latestUser.text, 160)}`]
+        : ["Verify current workspace state and continue the active task."]),
+    ],
+    2,
+  );
+
+  const header = "Structured Handoff Checkpoint:";
+  const goalLine = `Goal: ${goals.length > 0 ? goals.join(" | ") : "Continue the current thread task."}`;
+  let constraintsLine = `Constraints: ${constraints.length > 0 ? constraints.join("; ") : "None explicitly stated."}`;
+  let progressLine = `Progress: Done: ${done.length > 0 ? done.join("; ") : "None recorded yet."} | In Progress: ${inProgress.length > 0 ? inProgress.join("; ") : "Active task."} | Blocked: ${blocked.length > 0 ? blocked.join("; ") : "None."}`;
+  let filesLine = `Modified Files: ${modifiedFiles.length > 0 ? modifiedFiles.join(", ") : "None recorded."}`;
+  let decisionsLine = `Key Decisions & Errors: ${decisionsAndErrors.length > 0 ? decisionsAndErrors.join("; ") : "None recorded."}`;
+  const nextStepsLine = `Next Steps: ${nextSteps.join(" ")}`;
+
+  const renderSections = () =>
+    [header, goalLine, constraintsLine, progressLine, filesLine, decisionsLine, nextStepsLine].join(
+      "\n",
+    );
+  let rendered = renderSections();
+  if (Buffer.byteLength(rendered) <= maxBytes) {
+    return rendered;
+  }
+  // Shrink middle sections first so Goal and Next Steps stay intact within the byte budget.
+  for (const cap of [120, 80, 48] as const) {
+    decisionsLine = `Key Decisions & Errors: ${compactCheckpointLine(decisionsLine.slice("Key Decisions & Errors: ".length), cap)}`;
+    progressLine = `Progress: ${compactCheckpointLine(progressLine.slice("Progress: ".length), cap)}`;
+    filesLine = `Modified Files: ${compactCheckpointLine(filesLine.slice("Modified Files: ".length), cap)}`;
+    constraintsLine = `Constraints: ${compactCheckpointLine(constraintsLine.slice("Constraints: ".length), cap)}`;
+    rendered = renderSections();
+    if (Buffer.byteLength(rendered) <= maxBytes) return rendered;
+  }
+  while (Buffer.byteLength(rendered) > maxBytes && rendered.length > 64) {
+    let nextLen = Math.max(64, Math.floor(rendered.length * 0.85));
+    const codeUnit = rendered.charCodeAt(nextLen - 1);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) nextLen -= 1;
+    rendered = `${rendered.slice(0, nextLen)}…`;
+  }
+  return rendered;
+}
+
+export function buildQuotaContinuationPrompt(input: {
+  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly reason?: string | undefined;
+  readonly maxBytes?: number | undefined;
+}): string {
+  const checkpoint = buildStructuredHandoffCheckpoint({
+    items: input.items,
+    reason: input.reason,
+    maxBytes: input.maxBytes ?? 2_000,
+  });
+  return `Resume the task from this structured handoff checkpoint. Verify workspace state before repeating any state-changing command.\n\n${checkpoint}`;
+}
