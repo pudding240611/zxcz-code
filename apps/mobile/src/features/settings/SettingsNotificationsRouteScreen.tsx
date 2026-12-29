@@ -209,7 +209,7 @@ function NotificationPrivacySetting({ disabled = false }: { readonly disabled?: 
       Dialog.alert(
         gt("Couldn't update notification privacy"),
         gt("Reconnect to {product} and try again to update push notifications.", {
-          product: "T3 Connect",
+          product: "zxcz Connect",
         }),
       );
     }
@@ -331,7 +331,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
           gt("Couldn't finish enabling notifications"),
           gt(
             "Notification access was granted, but this device could not be registered with {product}. Notifications will start once registration succeeds.",
-            { product: "T3 Connect" },
+            { product: "zxcz Connect" },
           ),
         );
       }
@@ -362,9 +362,9 @@ function ConfiguredSettingsNotificationsRouteScreen() {
 
   const promptSignIn = () => {
     Dialog.alert(
-      gt("Sign in to {product}", { product: "T3 Connect" }),
+      gt("Sign in to {product}", { product: "zxcz Connect" }),
       gt("Live Activity updates require {product} so relay can deliver updates to this device.", {
-        product: "T3 Connect",
+        product: "zxcz Connect",
       }),
       [
         { text: gt("Cancel"), style: "cancel" },
@@ -490,7 +490,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         gt("Couldn't finish enabling activity updates"),
         gt(
           "This device could not be registered with {product}, so activity updates won't appear yet. They'll start once registration succeeds.",
-          { product: "T3 Connect" },
+          { product: "zxcz Connect" },
         ),
       );
     }

@@ -48,6 +48,7 @@ it("uses only the configured fork project for over-the-air updates", async () =>
 });
 
 it("configures single-App-ID SideStore metadata for iOS Personal Team builds", async () => {
+  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", undefined);
   vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM", "1");
   vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID", "de.zxcz.code");
   vi.stubEnv("ZXCZ_MOBILE_UPDATES_ENABLED", "0");
@@ -61,4 +62,35 @@ it("configures single-App-ID SideStore metadata for iOS Personal Team builds", a
     "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json",
   );
   expect(config.updates?.enabled).toBe(false);
+  expect(
+    config.plugins?.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+    ),
+  ).toBe(false);
+  expect(config.plugins).toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
+});
+
+it.each([undefined, "", "   "])(
+  "omits @clerk/expo and adds Android packaging compat when EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY=%j",
+  async (value) => {
+    vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", value);
+    const config = await loadConfig("production");
+    expect(
+      config.plugins?.some((plugin) =>
+        Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+      ),
+    ).toBe(false);
+    expect(config.plugins).toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
+  },
+);
+
+it("includes @clerk/expo and omits the compat plugin when EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY is set", async () => {
+  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", "pk_test_example");
+  const config = await loadConfig("production");
+  expect(
+    config.plugins?.some((plugin) =>
+      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+    ),
+  ).toBe(true);
+  expect(config.plugins).not.toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
 });
