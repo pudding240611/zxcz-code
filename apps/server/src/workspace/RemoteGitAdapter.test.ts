@@ -5021,15 +5021,22 @@ effectIt.effect(
         expect(ranged?.oldContents).not.toContain("blob_line_199_");
         expect(ranged?.oldContents).not.toContain("blob_line_206_");
 
-        // P2-1: Stage-1 snapshot_id mismatch on stage-2 fails closed instead of mixing two snapshots.
-        let snapshotVersion = "snap_v1";
+        // P2-1: Cross-stage hydration succeeds when runner generates distinct projection-dependent
+        // `snapshot_id` values for stage 1 (sentinel) vs stage 2 (paths + max_hunk_lines) while
+        // `snapshot.source` matches, and fails closed when `snapshot.source` drifts or write invalidates cache.
+        let stageHeadCommit = headSha;
         const driftTransport = makeMcpFetch((tool, args) => {
           if (tool === "review_changes") {
             const paths = args.paths as string[] | undefined;
+            const isStage1 = Boolean(paths?.includes("__zxcz_stat_only__"));
             return {
               output: {
-                snapshot: { snapshot_id: snapshotVersion },
-                summary: { branch: "feat", head: { commit: headSha } },
+                // Real runner hashes `paths` + `max_hunk_lines` into `snapshot_id`, so stage 1 & 2 differ.
+                snapshot: {
+                  snapshot_id: isStage1 ? "snap_proj_stage1" : "snap_proj_stage2",
+                  source: { kind: "workspace", head_commit: stageHeadCommit },
+                },
+                summary: { branch: "feat", head: { commit: stageHeadCommit } },
                 files: [
                   {
                     path: "src/a.ts",
@@ -5040,7 +5047,7 @@ effectIt.effect(
                   },
                 ],
                 diff: {
-                  files: paths?.includes("__zxcz_stat_only__")
+                  files: isStage1
                     ? []
                     : [
                         {
@@ -5063,7 +5070,19 @@ effectIt.effect(
           { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
           { transport: driftTransport, enableReadCache: false },
         );
-        snapshotVersion = "snap_v2";
+        // Same snapshot.source, different projection snapshot_id -> succeeds cleanly!
+        const sameSourceOk = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        expect(sameSourceOk?.sources[0]?.diff).toContain("+new");
+
+        // Underlying snapshot.source HEAD moves -> fails closed!
+        stageHeadCommit = baseSha;
         const driftErr = yield* Effect.flip(
           readRemoteDiffPreviewIfRemote(
             {

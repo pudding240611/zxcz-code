@@ -127,19 +127,21 @@ function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void
       bucket.entries.delete(key);
     }
   }
-  for (const [key, entry] of bucket.reviewSnapshots) {
-    if (entry.scopeKey === scopeKey) {
-      bucket.reviewSnapshots.delete(key);
-    }
-  }
+  // Keep reviewSnapshots entries so getRememberedRemoteReviewSnapshot can detect write-induced
+  // generation mismatch and fail closed instead of silently bypassing stage-2 drift checks.
 }
+
+export type RememberedReviewSnapshotLookup =
+  | { readonly kind: "missing" }
+  | { readonly kind: "valid"; readonly fingerprint: string }
+  | { readonly kind: "invalidated_by_write" };
 
 export function rememberRemoteReviewSnapshot(input: {
   readonly transport?: typeof fetch | undefined;
   readonly mcpEndpoint: string;
   readonly remoteProject: string;
   readonly targetKey: string;
-  readonly snapshotId: string;
+  readonly fingerprint: string;
   readonly ttlMs?: number | undefined;
 }): void {
   const bucket = getCacheBucket(input.transport);
@@ -150,7 +152,7 @@ export function rememberRemoteReviewSnapshot(input: {
   bucket.reviewSnapshots.set(fullKey, {
     scopeKey,
     generation,
-    snapshotId: input.snapshotId,
+    snapshotId: input.fingerprint,
     expiresAt: performance.now() + (input.ttlMs ?? DEFAULT_REVIEW_SNAPSHOT_TTL_MS),
   });
   while (bucket.reviewSnapshots.size > MAX_REVIEW_SNAPSHOT_ENTRIES) {
@@ -165,20 +167,20 @@ export function getRememberedRemoteReviewSnapshot(input: {
   readonly mcpEndpoint: string;
   readonly remoteProject: string;
   readonly targetKey: string;
-}): string | undefined {
+}): RememberedReviewSnapshotLookup {
   const bucket = getCacheBucket(input.transport);
   const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
   const fullKey = `${scopeKey}\0${input.targetKey}`;
   const entry = bucket.reviewSnapshots.get(fullKey);
-  if (!entry) return undefined;
-  if (
-    entry.expiresAt <= performance.now() ||
-    entry.generation !== getScopeGeneration(bucket, scopeKey)
-  ) {
-    bucket.reviewSnapshots.delete(fullKey);
-    return undefined;
+  if (!entry) return { kind: "missing" };
+  if (entry.generation !== getScopeGeneration(bucket, scopeKey)) {
+    return { kind: "invalidated_by_write" };
   }
-  return entry.snapshotId;
+  if (entry.expiresAt <= performance.now()) {
+    bucket.reviewSnapshots.delete(fullKey);
+    return { kind: "missing" };
+  }
+  return { kind: "valid", fingerprint: entry.snapshotId };
 }
 
 export function clearRememberedRemoteReviewSnapshot(input: {

@@ -1859,7 +1859,9 @@ export function createRemoteJobTracker(input: {
             );
             const waitSecs =
               probeMode === "nonblocking" ? 0 : Math.min(observeOnly ? 2 : 3, maxSafeWaitSecs);
-            const wakeOn = batch.length > 1 ? "any_terminal" : "all_terminal";
+            // Runner ObserveJobsWakeOn accepts "change" | "meaningful_change" | "terminal" | "all_terminal";
+            // "terminal" wakes as soon as any observed job reaches a terminal state.
+            const wakeOn = batch.length > 1 ? "terminal" : "all_terminal";
             const observeEpoch = currentExecuteEpoch;
             observePollCount += 1;
             try {
@@ -2008,14 +2010,28 @@ export function createRemoteJobTracker(input: {
             }
             if (batchOutcome.kind === "failed") {
               if (batch.length > 1) {
-                // Degrade a failed multi-item observe batch to per-job probes so one bad job does not poison healthy peers.
+                // Degrade a failed multi-item observe batch to per-job nonblocking probes first so
+                // already-terminal peers settle immediately before waiting on any remaining active job.
+                const activeAfterDegrade: string[] = [];
                 for (const jobId of batch) {
                   if (rawRemainingMs() <= 0) break;
-                  const singleOutcome = await observeBatchOnce([jobId], "wait");
+                  const singleOutcome = await observeBatchOnce([jobId], "nonblocking");
                   if (singleOutcome.kind === "superseded") {
                     return { hasStopTool: true, newlyDiscoveredIds: [] };
                   }
                   if (singleOutcome.kind === "failed") {
+                    markJobContradicted(jobId, reconcileId);
+                  } else if (singleOutcome.kind === "ok" && singleOutcome.activeIds.length > 0) {
+                    activeAfterDegrade.push(jobId);
+                  }
+                }
+                for (const jobId of activeAfterDegrade) {
+                  if (rawRemainingMs() <= OBSERVE_RPC_HEADROOM_MS) break;
+                  const waitOutcome = await observeBatchOnce([jobId], "wait");
+                  if (waitOutcome.kind === "superseded") {
+                    return { hasStopTool: true, newlyDiscoveredIds: [] };
+                  }
+                  if (waitOutcome.kind === "failed") {
                     markJobContradicted(jobId, reconcileId);
                   }
                 }

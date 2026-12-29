@@ -702,7 +702,7 @@ it("batches observe_jobs in groups of 8 and isolates per-item and whole-batch no
   expect(observeCalls[0]).toEqual({
     ids: ["wc_job_fast_1", "wc_job_slow", "wc_job_fast_2"],
     waitSecs: 0,
-    wakeOn: "any_terminal",
+    wakeOn: "terminal",
   });
   expect(observeCalls[1]?.ids).toEqual(["wc_job_slow"]);
   expect(Number(observeCalls[1]?.waitSecs)).toBeGreaterThanOrEqual(1);
