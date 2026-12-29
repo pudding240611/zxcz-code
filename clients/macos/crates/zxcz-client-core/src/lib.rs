@@ -824,6 +824,7 @@ impl From<QueuedRunSummary> for FfiQueuedRunSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiThreadProviderError {
+    pub event_key: String,
     pub provider_instance_id: String,
     pub message: String,
     pub updated_at: String,
@@ -832,6 +833,7 @@ pub struct FfiThreadProviderError {
 impl From<zxcz_sync::ThreadProviderError> for FfiThreadProviderError {
     fn from(e: zxcz_sync::ThreadProviderError) -> Self {
         Self {
+            event_key: e.event_key,
             provider_instance_id: e.provider_instance_id,
             message: e.message,
             updated_at: e.updated_at,

@@ -2896,10 +2896,12 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: true, autoStartAuth: true)
     precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
 
-    // Production path: authoritative server `providerError` on a live thread snapshot binds
-    // `originProviderInstanceId`, deduplicates against the matching provider auth notice,
-    // survives unrelated deltas without re-surfacing after recovery, and auto-clears only on true recovery.
+    // Production path: authoritative server `providerError` (from failed run + error turn item or
+    // provider session error) binds `originProviderInstanceId`, deduplicates against the matching
+    // provider auth notice, is NOT prematurely cleared when projection drops to nil while unrecovered,
+    // auto-clears only on confirmed origin recovery, and stays suppressed across close + reopen.
     let authoritativeAuthErr = FfiThreadProviderError(
+        eventKey: "run-error:run-1:item-err-1:2026-12-28T20:01:00Z",
         providerInstanceId: "codex",
         message: "HTTP 401 unauthorized: refresh token expired",
         updatedAt: "2026-12-28T20:01:00Z"
@@ -2924,6 +2926,28 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
             threadProviderNotice: store.provider(forThread: store.activeThread)?.threadAuthNotice
         ),
         "authoritative providerError must deduplicate with the matching visible provider auth notice"
+    )
+
+    // Session detach / projection providerError becoming nil while codex is STILL unrecovered must NOT clear the error.
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(
+        store.primaryError == authoritativeAuthErr.message
+            && store.primaryAuthErrorState?.originProviderInstanceId == "codex",
+        "projection providerError becoming nil must not clear an unrecovered auth error"
     )
 
     // Disabling codex resets the failure flag so re-enabling codex without true auth recovery does not auto-clear.
@@ -2961,12 +2985,12 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
     precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
 
-    // Subsequent unrelated delta carrying the same already-surfaced providerError must not re-surface it.
+    // Subsequent unrelated delta carrying the same already-recovered providerError must not re-surface it.
     obs.onThreadDelta(delta: .init(
         visitId: store.selectedVisitId!,
         threadId: "t1",
         metadata: .init(
-            title: "T1 renamed", status: .live, sequence: 3, activeRunId: nil, activeRunStatus: nil,
+            title: "T1 renamed", status: .live, sequence: 4, activeRunId: nil, activeRunStatus: nil,
             providerInstanceId: "codex", modelLabel: "gpt-5",
             modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
             runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
@@ -2978,6 +3002,85 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     ))
     await drainObserver()
     precondition(store.primaryError == nil, "already-recovered providerError must not re-surface on unrelated deltas")
+
+    // Leaving and reopening the same thread (new visitId) with the historical recovered error must NOT re-surface it,
+    // while a brand-new error eventKey surfaces normally; and an unbound HTTP 401 with identical text is never cleared by projection.
+    obs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live, snapshotSequence: 2, generation: 2,
+        projects: [
+            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 2)
+        ],
+        threads: [
+            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+            .init(id: "t2", projectId: "p1", title: "T2", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await store.selectThread("t2")?.value
+    await store.selectThread("t1")?.value
+    obs.onThreadUpdated(view: .init(
+        visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 5,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "historical recovered providerError must stay suppressed after closing and reopening thread")
+
+    // A brand-new failure eventKey on the reopened thread surfaces normally.
+    let newerAuthErr = FfiThreadProviderError(
+        eventKey: "run-error:run-2:item-err-2:2026-12-28T20:05:00Z",
+        providerInstanceId: "codex",
+        message: "HTTP 401 unauthorized: refresh token expired",
+        updatedAt: "2026-12-28T20:05:00Z"
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 6, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: newerAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState?.originProviderInstanceId == "codex")
+
+    // An unbound environment HTTP 401 with identical text must NOT be cleared when projection providerError drops to nil.
+    store.showPaneError(newerAuthErr.message, secondary: false, originProviderInstanceId: nil)
+    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState == nil)
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 7, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState == nil, "unbound env 401 must never be cleared by projection")
+    store.clearPrimaryError()
 
     // Scenario A: Client send errors without an authoritative server provider ID stay unbound (originProviderInstanceId == nil),
     // so mid-flight model switches or environment HTTP 401s are never misattributed or silently auto-cleared.
@@ -3024,24 +3127,6 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     // Scenario B: Offline pending thread error preserves originProviderInstanceId across leaving and reopening the thread
     // even before the reopened thread snapshot arrives.
     let t1Origin = ComposerDraftState.Origin(environment: "A", thread: "t1")
-    obs.onSidebarUpdated(view: FfiSidebarViewModel(
-        status: .live, snapshotSequence: 2, generation: 2,
-        projects: [
-            FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 2)
-        ],
-        threads: [
-            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
-                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
-                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
-            .init(id: "t2", projectId: "p1", title: "T2", status: "idle", isLiveRun: false,
-                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
-                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
-                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
-        ],
-        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
-    ))
-    await drainObserver()
     await store.selectThread("t2")?.value
     store.reportThreadError("HTTP 401 unauthorized: session expired", for: t1Origin, secondary: false, originProviderInstanceId: "codex")
     await store.selectThread("t1")?.value

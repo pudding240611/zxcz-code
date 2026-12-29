@@ -248,12 +248,18 @@ final class ClientStore {
     }
     private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
     private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
-    private struct SurfacedProviderError: Equatable {
-        let visitId: UInt64
-        let error: FfiThreadProviderError
+    private struct ThreadProviderErrorFingerprint: Hashable {
+        let environmentId: String
+        let threadId: String
+        let eventKey: String
     }
-    @ObservationIgnored private var primarySurfacedProviderError: SurfacedProviderError?
-    @ObservationIgnored private var secondarySurfacedProviderError: SurfacedProviderError?
+    private struct ActiveProjectedProviderError: Equatable {
+        let fingerprint: ThreadProviderErrorFingerprint
+        let originProviderInstanceId: String
+    }
+    @ObservationIgnored private var primaryActiveProjectedProviderError: ActiveProjectedProviderError?
+    @ObservationIgnored private var secondaryActiveProjectedProviderError: ActiveProjectedProviderError?
+    @ObservationIgnored private var consumedProviderErrors: Set<ThreadProviderErrorFingerprint> = []
     private(set) var isLoadingOlderHistory = false
     private(set) var isLoadingOlderSecondaryHistory = false
     private(set) var olderHistoryError: String?
@@ -2067,14 +2073,17 @@ final class ClientStore {
     private func setPaneError(
         _ message: String?,
         secondary: Bool,
-        originProviderInstanceId: String? = nil
+        originProviderInstanceId: String? = nil,
+        projectedProviderError: ActiveProjectedProviderError? = nil
     ) {
         guard let message else {
             if secondary {
                 secondaryAuthErrorState = nil
+                secondaryActiveProjectedProviderError = nil
                 secondaryError = nil
             } else {
                 primaryAuthErrorState = nil
+                primaryActiveProjectedProviderError = nil
                 primaryError = nil
             }
             return
@@ -2095,9 +2104,11 @@ final class ClientStore {
         }()
         if secondary {
             secondaryAuthErrorState = captured
+            secondaryActiveProjectedProviderError = projectedProviderError
             secondaryError = message
         } else {
             primaryAuthErrorState = captured
+            primaryActiveProjectedProviderError = projectedProviderError
             primaryError = message
         }
     }
@@ -2114,6 +2125,12 @@ final class ClientStore {
                     isExplicitAuthFailure: origin.isExplicitAuthFailureState,
                     isHealthyAuthenticated: origin.isHealthyAuthenticated
                 ) {
+                    if let active = primaryActiveProjectedProviderError,
+                       active.originProviderInstanceId == state.originProviderInstanceId
+                    {
+                        consumedProviderErrors.insert(active.fingerprint)
+                    }
+                    primaryActiveProjectedProviderError = nil
                     primaryAuthErrorState = nil
                     primaryError = nil
                 } else {
@@ -2132,6 +2149,12 @@ final class ClientStore {
                     isExplicitAuthFailure: origin.isExplicitAuthFailureState,
                     isHealthyAuthenticated: origin.isHealthyAuthenticated
                 ) {
+                    if let active = secondaryActiveProjectedProviderError,
+                       active.originProviderInstanceId == state.originProviderInstanceId
+                    {
+                        consumedProviderErrors.insert(active.fingerprint)
+                    }
+                    secondaryActiveProjectedProviderError = nil
                     secondaryAuthErrorState = nil
                     secondaryError = nil
                 } else {
@@ -2167,10 +2190,18 @@ final class ClientStore {
     }
 
     func clearPrimaryError() {
+        if let active = primaryActiveProjectedProviderError {
+            consumedProviderErrors.insert(active.fingerprint)
+            primaryActiveProjectedProviderError = nil
+        }
         primaryError = nil
     }
 
     func clearSecondaryError() {
+        if let active = secondaryActiveProjectedProviderError {
+            consumedProviderErrors.insert(active.fingerprint)
+            secondaryActiveProjectedProviderError = nil
+        }
         secondaryError = nil
     }
 
@@ -2753,33 +2784,41 @@ final class ClientStore {
         environmentId: String,
         secondary: Bool
     ) {
-        guard thread.status == .live else { return }
-        let previous = secondary ? secondarySurfacedProviderError : primarySurfacedProviderError
-        let previousForVisit = (previous?.visitId == thread.visitId) ? previous?.error : nil
-        let next = thread.providerError
-        guard next != previousForVisit else { return }
-        let updated = next.map { SurfacedProviderError(visitId: thread.visitId, error: $0) }
-        if secondary {
-            secondarySurfacedProviderError = updated
-        } else {
-            primarySurfacedProviderError = updated
-        }
-        if let next {
-            let origin = ComposerDraftState.Origin(environment: environmentId, thread: thread.threadId)
-            reportThreadError(
+        // Projection updates only surface new authoritative provider errors; they never clear
+        // unbound environment errors (originProviderInstanceId == nil) or unrecovered auth errors.
+        guard thread.status == .live, let next = thread.providerError else { return }
+        let resolvedEventKey = next.eventKey.isEmpty
+            ? "\(next.providerInstanceId)|\(next.updatedAt)|\(next.message)"
+            : next.eventKey
+        let fingerprint = ThreadProviderErrorFingerprint(
+            environmentId: environmentId,
+            threadId: thread.threadId,
+            eventKey: resolvedEventKey
+        )
+        guard !consumedProviderErrors.contains(fingerprint) else { return }
+        let currentActive = secondary ? secondaryActiveProjectedProviderError : primaryActiveProjectedProviderError
+        if currentActive?.fingerprint == fingerprint { return }
+        let origin = ComposerDraftState.Origin(environment: environmentId, thread: thread.threadId)
+        let activeProjected = ActiveProjectedProviderError(
+            fingerprint: fingerprint,
+            originProviderInstanceId: next.providerInstanceId
+        )
+        if composer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            setPaneError(
                 next.message,
-                for: origin,
-                secondary: secondary,
-                originProviderInstanceId: next.providerInstanceId
+                secondary: false,
+                originProviderInstanceId: next.providerInstanceId,
+                projectedProviderError: activeProjected
             )
-        } else if let prev = previousForVisit {
-            let currentError = secondary ? secondaryError : primaryError
-            let currentState = secondary ? secondaryAuthErrorState : primaryAuthErrorState
-            if currentError == prev.message,
-               currentState == nil || currentState?.originProviderInstanceId == prev.providerInstanceId
-            {
-                setPaneError(nil, secondary: secondary)
-            }
+        } else if secondaryComposer.visit?.origin == origin {
+            pendingThreadErrors.removeValue(forKey: origin)
+            setPaneError(
+                next.message,
+                secondary: true,
+                originProviderInstanceId: next.providerInstanceId,
+                projectedProviderError: activeProjected
+            )
         }
     }
 

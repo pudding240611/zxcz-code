@@ -149,9 +149,11 @@ pub struct ThreadMetadata {
 }
 
 /// Authoritative provider-scoped runtime error surfaced from `OrchestrationV2ProviderSession`
-/// when the thread's latest provider session is in `status == "error"` with a non-empty `lastError`.
+/// (or a failed `OrchestrationV2Run` paired with its `type: "error"` turn item).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadProviderError {
+    #[serde(default)]
+    pub event_key: String,
     pub provider_instance_id: String,
     pub message: String,
     pub updated_at: String,
@@ -1463,30 +1465,7 @@ impl ThreadStore {
                     .map(|_| "subagent".to_string())
             });
 
-        let provider_error = proj
-            .provider_sessions
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| (str_field(s, "updatedAt").unwrap_or(""), idx, s))
-            .max_by(|(a_ts, a_idx, _), (b_ts, b_idx, _)| {
-                a_ts.cmp(b_ts).then_with(|| a_idx.cmp(b_idx))
-            })
-            .and_then(|(updated_at, _, session)| {
-                if str_field(session, "status") != Some("error") {
-                    return None;
-                }
-                let provider_instance_id = str_field(session, "providerInstanceId")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                let message = str_field(session, "lastError")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                Some(ThreadProviderError {
-                    provider_instance_id: provider_instance_id.to_string(),
-                    message: message.to_string(),
-                    updated_at: updated_at.to_string(),
-                })
-            });
+        let provider_error = extract_thread_provider_error(proj);
 
         ThreadMetadata {
             title,
@@ -1558,6 +1537,107 @@ impl ThreadStore {
             history_cursor: meta.history_cursor,
         }
     }
+}
+
+/// Extracts an authoritative provider-scoped runtime error for the thread:
+/// 1. Latest `provider_sessions` entry if its `status == "error"` with non-empty `lastError`.
+/// 2. Fallback to the latest executed `runs` entry if it failed (`"failed"` / `"error"`) and has
+///    a matching `type == "error"` turn item with a non-empty `failure.message` (covering turn-start
+///    auth failures where `ProviderTurnStartService` emits `run.updated` + `turn-item.updated`
+///    without attaching a `provider_sessions` error).
+fn extract_thread_provider_error(proj: &ThreadProjection) -> Option<ThreadProviderError> {
+    let session_error = proj
+        .provider_sessions
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (str_field(s, "updatedAt").unwrap_or(""), idx, s))
+        .max_by(|(a_ts, a_idx, _), (b_ts, b_idx, _)| {
+            a_ts.cmp(b_ts).then_with(|| a_idx.cmp(b_idx))
+        })
+        .and_then(|(updated_at, _, session)| {
+            if str_field(session, "status") != Some("error") {
+                return None;
+            }
+            let provider_instance_id = str_field(session, "providerInstanceId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let message = str_field(session, "lastError")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let session_id = str_field(session, "id").unwrap_or("");
+            Some(ThreadProviderError {
+                event_key: format!("session:{session_id}:{updated_at}"),
+                provider_instance_id: provider_instance_id.to_string(),
+                message: message.to_string(),
+                updated_at: updated_at.to_string(),
+            })
+        });
+    if session_error.is_some() {
+        return session_error;
+    }
+
+    let latest_run = proj
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !matches!(str_field(r, "status"), Some("queued" | "rolled_back")))
+        .max_by(|(a_idx, a), (b_idx, b)| {
+            let a_ord = a.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+            let b_ord = b.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+            a_ord.cmp(&b_ord).then_with(|| a_idx.cmp(b_idx))
+        })
+        .map(|(_, r)| r)?;
+
+    if !matches!(str_field(latest_run, "status"), Some("failed" | "error")) {
+        return None;
+    }
+
+    let run_id = str_field(latest_run, "id")?;
+    let provider_instance_id = str_field(latest_run, "providerInstanceId")
+        .or_else(|| {
+            latest_run
+                .get("modelSelection")
+                .and_then(|ms| str_field(ms, "instanceId").or_else(|| str_field(ms, "provider")))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let item_iter = proj
+        .turn_items
+        .iter()
+        .chain(proj.visible_turn_items.iter().map(|v| &v.item));
+
+    let error_item = item_iter
+        .enumerate()
+        .filter(|(_, item)| {
+            str_field(item, "type") == Some("error") && str_field(item, "runId") == Some(run_id)
+        })
+        .filter_map(|(idx, item)| {
+            let message = item
+                .get("failure")
+                .and_then(|f| str_field(f, "message"))
+                .or_else(|| str_field(item, "message"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let updated_at = str_field(item, "updatedAt")
+                .or_else(|| str_field(item, "createdAt"))
+                .or_else(|| str_field(latest_run, "completedAt"))
+                .or_else(|| str_field(latest_run, "startedAt"))
+                .or_else(|| str_field(latest_run, "requestedAt"))
+                .unwrap_or("");
+            let item_id = str_field(item, "id").unwrap_or("");
+            Some((updated_at, idx, item_id, message))
+        })
+        .max_by(|(a_ts, a_idx, _, _), (b_ts, b_idx, _, _)| {
+            a_ts.cmp(b_ts).then_with(|| a_idx.cmp(b_idx))
+        })?;
+
+    Some(ThreadProviderError {
+        event_key: format!("run-error:{run_id}:{}:{}", error_item.2, error_item.0),
+        provider_instance_id: provider_instance_id.to_string(),
+        message: error_item.3.to_string(),
+        updated_at: error_item.0.to_string(),
+    })
 }
 
 /// Port of `getUserQueuedThreadRuns` + `deriveThreadQueueWorkflowState` in
@@ -4188,6 +4268,7 @@ mod tests {
             .view_model()
             .provider_error
             .expect("provider_error should be surfaced");
+        assert_eq!(err.event_key, "session:ps-1:2026-12-28T20:01:00Z");
         assert_eq!(err.provider_instance_id, "codex");
         assert_eq!(err.message, "HTTP 401 unauthorized: refresh token expired");
         assert_eq!(err.updated_at, "2026-12-28T20:01:00Z");
@@ -4212,6 +4293,102 @@ mod tests {
             })
             .unwrap();
         assert!(recovered.changed);
+        assert!(store.view_model().provider_error.is_none());
+    }
+
+    #[test]
+    fn failed_run_and_error_turn_item_surface_authoritative_provider_id_without_provider_session_error() {
+        let mut store = ThreadStore::new("t-turn-fail");
+        let snapshot_raw = serde_json::value::RawValue::from_string(
+            serde_json::to_string(&empty_projection("t-turn-fail")).unwrap(),
+        )
+        .unwrap();
+        store
+            .apply_stream_item(ThreadStreamItem::Snapshot {
+                snapshot_sequence: 1,
+                projection: snapshot_raw,
+                has_more_history: false,
+                history_cursor: None,
+                latest_local_turn_ordinal: None,
+            })
+            .unwrap();
+
+        // ProviderTurnStartService failure emits run.updated (failed) + turn-item.updated (type: "error")
+        // without creating a provider_sessions error entry.
+        store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 2,
+                event: DomainEvent {
+                    event_type: "run.updated".to_string(),
+                    thread_id: "t-turn-fail".to_string(),
+                    occurred_at: "2026-12-28T20:10:00Z".to_string(),
+                    payload: json!({
+                        "id": "run-1",
+                        "threadId": "t-turn-fail",
+                        "ordinal": 1,
+                        "providerInstanceId": "codex",
+                        "status": "failed",
+                        "requestedAt": "2026-12-28T20:09:58Z",
+                        "completedAt": "2026-12-28T20:10:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        let err_outcome = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 3,
+                event: DomainEvent {
+                    event_type: "turn-item.updated".to_string(),
+                    thread_id: "t-turn-fail".to_string(),
+                    occurred_at: "2026-12-28T20:10:01Z".to_string(),
+                    payload: json!({
+                        "id": "item-err-1",
+                        "threadId": "t-turn-fail",
+                        "runId": "run-1",
+                        "type": "error",
+                        "ordinal": 1,
+                        "failure": {
+                            "class": "auth",
+                            "message": "HTTP 401 unauthorized: session expired",
+                            "code": "401",
+                            "retryable": false
+                        },
+                        "createdAt": "2026-12-28T20:10:01Z",
+                        "updatedAt": "2026-12-28T20:10:01Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(err_outcome.changed);
+        let err = store
+            .view_model()
+            .provider_error
+            .expect("failed run + error turn item should project authoritative provider_error");
+        assert_eq!(err.event_key, "run-error:run-1:item-err-1:2026-12-28T20:10:01Z");
+        assert_eq!(err.provider_instance_id, "codex");
+        assert_eq!(err.message, "HTTP 401 unauthorized: session expired");
+
+        // A later completed run clears the projected run error.
+        let next_run = store
+            .apply_stream_item(ThreadStreamItem::Event {
+                sequence: 4,
+                event: DomainEvent {
+                    event_type: "run.updated".to_string(),
+                    thread_id: "t-turn-fail".to_string(),
+                    occurred_at: "2026-12-28T20:12:00Z".to_string(),
+                    payload: json!({
+                        "id": "run-2",
+                        "threadId": "t-turn-fail",
+                        "ordinal": 2,
+                        "providerInstanceId": "codex",
+                        "status": "completed",
+                        "requestedAt": "2026-12-28T20:11:50Z",
+                        "completedAt": "2026-12-28T20:12:00Z"
+                    }),
+                },
+            })
+            .unwrap();
+        assert!(next_run.changed);
         assert!(store.view_model().provider_error.is_none());
     }
 
