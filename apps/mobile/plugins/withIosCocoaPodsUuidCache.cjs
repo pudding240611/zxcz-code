@@ -5,8 +5,10 @@ const { withDangerousMod } = require("expo/config-plugins");
 
 const MARKER = "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration";
 const LEGACY_MARKER = "# t3code: repair cached CocoaPods UUID allocation before SPM integration";
-const LOG_PREFIX = 'Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator';
-const LEGACY_LOG_PREFIX = 'Pod::UI.puts "T3Code: reset CocoaPods UUID allocator';
+const LOG_LINE =
+  'Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
+const LEGACY_LOG_LINE =
+  'Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
 const UUID_REPAIR = `${MARKER}
     pods_project = installer.pods_project
     existing_uuids = pods_project.objects.map(&:uuid)
@@ -25,7 +27,7 @@ const UUID_REPAIR = `${MARKER}
     pods_project.instance_variable_set(:@generated_uuids, Array.new(next_index))
     pods_project.instance_variable_set(:@available_uuids, [])
     pods_project.generate_available_uuid_list(1_000)
-    ${LOG_PREFIX} at #{next_index} (#{existing_uuids.length} existing objects)"
+    ${LOG_LINE}
 `;
 
 module.exports = function withIosCocoaPodsUuidCache(config) {
@@ -39,12 +41,16 @@ module.exports = function withIosCocoaPodsUuidCache(config) {
         return nextConfig;
       }
 
-      if (podfile.includes(LEGACY_MARKER)) {
-        // Migrate marker and log prefix in place without stripping custom user Ruby lines.
-        const migrated = podfile
-          .replace(LEGACY_MARKER, MARKER)
-          .replace(LEGACY_LOG_PREFIX, LOG_PREFIX);
-        fs.writeFileSync(podfilePath, migrated, "utf8");
+      const legacyStart = podfile.indexOf(LEGACY_MARKER);
+      if (legacyStart !== -1) {
+        // Anchor migration inside the legacy block so custom Ruby outside it is never modified.
+        const before = podfile.slice(0, legacyStart);
+        const afterMarker = podfile.slice(legacyStart + LEGACY_MARKER.length);
+        const blockEndMatch = /\n {2}end\b/.exec(afterMarker);
+        const blockEnd = blockEndMatch ? blockEndMatch.index : afterMarker.length;
+        const migratedBlockBody = afterMarker.slice(0, blockEnd).replace(LEGACY_LOG_LINE, LOG_LINE);
+        const tail = afterMarker.slice(blockEnd);
+        fs.writeFileSync(podfilePath, `${before}${MARKER}${migratedBlockBody}${tail}`, "utf8");
         return nextConfig;
       }
 

@@ -71,4 +71,31 @@ describe("withIosCocoaPodsUuidCache", () => {
     );
     expect(await runPlugin(migrated)).toBe(migrated);
   });
+
+  it("replaces only the generated log line inside the legacy block and leaves matching text outside untouched", async () => {
+    const customBefore =
+      '  Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)" # user note';
+    const legacy = [
+      "target 'zxczCode' do",
+      customBefore,
+      "  post_install do |installer|",
+      "# t3code: repair cached CocoaPods UUID allocation before SPM integration",
+      "    pods_project = installer.pods_project",
+      '    Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"',
+      "    puts 'ok'",
+      "  end",
+      "end",
+      "",
+    ].join("\n");
+
+    const migrated = await runPlugin(legacy);
+    expect(migrated).toContain(`${customBefore}\n`);
+    expect(migrated).toContain(
+      "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration\n",
+    );
+    expect(migrated).toContain(
+      '    Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"\n',
+    );
+    expect(await runPlugin(migrated)).toBe(migrated);
+  });
 });
