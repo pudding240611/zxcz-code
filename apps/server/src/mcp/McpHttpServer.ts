@@ -833,90 +833,112 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           : undefined;
       const preCallTurnKey =
         preCallAttribution?.ok === true ? preCallAttribution.turnKey : undefined;
-      const pinnedNonce =
-        calledToolName !== undefined &&
-        admitted.thread !== undefined &&
-        preCallTurnKey !== undefined
-          ? turnTaintGuard.acquireTurnNonce(admitted.thread.threadId, preCallTurnKey)
-          : undefined;
-      if (pinnedNonce !== undefined && !pinnedNonce.ok) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            jsonrpc: "2.0",
-            id,
-            error: {
-              code: -32000,
-              message: "Remote workspace output blocked: turn taint guard capacity exhausted.",
-            },
-          },
-          { headers: { "cache-control": "no-store" } },
-        );
-      }
-      const result = yield* Effect.tryPromise({
-        try: () =>
-          pinnedNonce?.ok === true
-            ? runWithTurnNonce(pinnedNonce.nonce, () => remote.handle(message))
-            : remote.handle(message),
-        catch: unavailable,
-      }).pipe(Effect.option);
-      try {
-        if (
+      const remoteOutcome = yield* Effect.acquireUseRelease(
+        Effect.sync(() =>
           calledToolName !== undefined &&
-          Option.isSome(result) &&
-          admitted.thread !== undefined
-        ) {
-          const resultRecord =
-            Predicate.isObject(result.value) && !Array.isArray(result.value)
-              ? (result.value as Record<string, unknown>)
-              : undefined;
-          const resultIsError =
-            resultRecord !== undefined && isMcpResultErrorEnvelope(resultRecord, calledToolName);
-          if (isUntrustedRemoteContentTool(calledToolName) || resultIsError) {
-            if (preCallAttribution === undefined || !preCallAttribution.ok) {
-              turnTaintGuard.markThreadConservativelyTainted(
-                admitted.thread.threadId,
-                calledToolName,
-              );
-              return HttpServerResponse.jsonUnsafe(
-                {
-                  jsonrpc: "2.0",
-                  id,
-                  error: {
-                    code: -32000,
-                    message:
-                      "Remote workspace output blocked: unable to attribute active turn for taint tracking.",
+          admitted.thread !== undefined &&
+          preCallTurnKey !== undefined
+            ? turnTaintGuard.acquireTurnNonce(admitted.thread.threadId, preCallTurnKey)
+            : undefined,
+        ),
+        (pinnedNonce) =>
+          Effect.gen(function* () {
+            if (pinnedNonce !== undefined && !pinnedNonce.ok) {
+              return {
+                _tag: "blocked" as const,
+                response: HttpServerResponse.jsonUnsafe(
+                  {
+                    jsonrpc: "2.0",
+                    id,
+                    error: {
+                      code: -32000,
+                      message:
+                        "Remote workspace output blocked: turn taint guard capacity exhausted.",
+                    },
                   },
-                },
-                { headers: { "cache-control": "no-store" } },
-              );
+                  { headers: { "cache-control": "no-store" } },
+                ),
+              };
             }
-            const recorded = turnTaintGuard.recordRemoteToolRead(
-              admitted.thread.threadId,
-              preCallTurnKey,
-              calledToolName,
-              { forceTaint: resultIsError },
-            );
-            if (!recorded.ok) {
-              return HttpServerResponse.jsonUnsafe(
-                {
-                  jsonrpc: "2.0",
-                  id,
-                  error: {
-                    code: -32000,
-                    message:
-                      "Remote workspace output blocked: turn taint guard capacity exhausted.",
-                  },
-                },
-                { headers: { "cache-control": "no-store" } },
-              );
+            const result = yield* Effect.tryPromise({
+              try: () =>
+                pinnedNonce?.ok === true
+                  ? runWithTurnNonce(pinnedNonce.nonce, () => remote.handle(message))
+                  : remote.handle(message),
+              catch: unavailable,
+            }).pipe(Effect.option);
+            if (
+              calledToolName !== undefined &&
+              Option.isSome(result) &&
+              admitted.thread !== undefined
+            ) {
+              const resultRecord =
+                Predicate.isObject(result.value) && !Array.isArray(result.value)
+                  ? (result.value as Record<string, unknown>)
+                  : undefined;
+              const resultIsError =
+                resultRecord !== undefined &&
+                isMcpResultErrorEnvelope(resultRecord, calledToolName);
+              if (isUntrustedRemoteContentTool(calledToolName) || resultIsError) {
+                if (preCallAttribution === undefined || !preCallAttribution.ok) {
+                  turnTaintGuard.markThreadConservativelyTainted(
+                    admitted.thread.threadId,
+                    calledToolName,
+                  );
+                  return {
+                    _tag: "blocked" as const,
+                    response: HttpServerResponse.jsonUnsafe(
+                      {
+                        jsonrpc: "2.0",
+                        id,
+                        error: {
+                          code: -32000,
+                          message:
+                            "Remote workspace output blocked: unable to attribute active turn for taint tracking.",
+                        },
+                      },
+                      { headers: { "cache-control": "no-store" } },
+                    ),
+                  };
+                }
+                const recorded = turnTaintGuard.recordRemoteToolRead(
+                  admitted.thread.threadId,
+                  preCallTurnKey,
+                  calledToolName,
+                  { forceTaint: resultIsError },
+                );
+                if (!recorded.ok) {
+                  return {
+                    _tag: "blocked" as const,
+                    response: HttpServerResponse.jsonUnsafe(
+                      {
+                        jsonrpc: "2.0",
+                        id,
+                        error: {
+                          code: -32000,
+                          message:
+                            "Remote workspace output blocked: turn taint guard capacity exhausted.",
+                        },
+                      },
+                      { headers: { "cache-control": "no-store" } },
+                    ),
+                  };
+                }
+              }
             }
-          }
-        }
-      } finally {
-        if (pinnedNonce?.ok === true) {
-          pinnedNonce.release();
-        }
+            return { _tag: "result" as const, result };
+          }),
+        (pinnedNonce) =>
+          Effect.sync(() => {
+            if (pinnedNonce?.ok === true) {
+              pinnedNonce.release();
+            }
+          }),
+      );
+      if (remoteOutcome._tag === "blocked") {
+        return remoteOutcome.response;
       }
+      const result = remoteOutcome.result;
       if (message.method === "tools/list" && Option.isSome(result) && mcpServer !== undefined) {
         const remotePayload =
           Predicate.isObject(result.value) && !Array.isArray(result.value)

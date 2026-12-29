@@ -1449,6 +1449,7 @@ const make = Effect.gen(function* () {
             attribution.ok
               ? turnTaintGuard.getState(parent.thread.id, attribution.turnKey, {
                   isHumanOrigin: attribution.isHumanOrigin,
+                  originCreatedAtMs: attribution.originCreatedAtMs,
                 })
               : turnTaintGuard.getState(parent.thread.id, undefined, { isHumanOrigin: false }),
           ),
@@ -4417,6 +4418,7 @@ const make = Effect.gen(function* () {
           operation: "thread-send",
         });
         const callerTaintState = yield* resolveTurnTaintState(parent);
+        let rollbackAgentTaint: (() => void) | undefined;
         if (callerTaintState?.taintedByRemoteData === true && parent !== undefined) {
           const targetActiveTurnKey = yield* threadManagement
             .getThreadRecords(input.threadId, ["runs"], {
@@ -4447,6 +4449,7 @@ const make = Effect.gen(function* () {
               "Cannot dispatch thread_send from a tainted turn because turn taint guard capacity is exhausted.",
             );
           }
+          rollbackAgentTaint = reserved.rollback;
         }
         const result = yield* threadManagement
           .sendToThread({
@@ -4475,6 +4478,11 @@ const make = Effect.gen(function* () {
             creationSource: "mcp",
           })
           .pipe(
+            Effect.onError(() =>
+              Effect.sync(() => {
+                rollbackAgentTaint?.();
+              }),
+            ),
             Effect.mapError((error) =>
               isThreadManagementError(error)
                 ? threadManagementFailure(error)

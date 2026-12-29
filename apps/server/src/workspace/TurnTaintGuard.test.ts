@@ -1,3 +1,7 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { describe, expect, it } from "vite-plus/test";
 
 import { stripStructuredContentForModel } from "./RemotePolicy.ts";
@@ -217,4 +221,113 @@ describe("TurnTaintGuard", () => {
     // Genuine human turn on thread-1 starts clean once no calls are in flight.
     expect(guard.isTainted("thread-1", "msg-human-2", { isHumanOrigin: true })).toBe(false);
   });
+
+  it("bounds error response framing across scalar leaves, object keys, and error content blocks", () => {
+    const oversizedErrorContent = "E".repeat(40_000);
+    const wideScalars = Array.from({ length: 500 }, (_, i) => i);
+    const framed = stripStructuredContentForModel(
+      {
+        isError: true,
+        error: {
+          numbers: wideScalars,
+          message: "X".repeat(20_000),
+        },
+        content: [{ type: "text", text: oversizedErrorContent }],
+      },
+      { toolName: "stop_job", nonce: "0123456789abcdef" },
+    ) as {
+      error: { numbers: Array<unknown>; message?: string; _truncated?: string };
+      content: Array<{ text: string }>;
+    };
+
+    expect(framed.error.numbers.length).toBeLessThan(260);
+    expect(framed.content[0]?.text).toContain("...[truncated]");
+    expect(framed.content[0]?.text.length ?? 0).toBeLessThan(20_000);
+  });
+
+  it("rolls back failed agent reservations, clears superseded reservations on newer human turns, and caps per-thread pinned nonces", () => {
+    let clock = 5_000;
+    const guard = createTurnTaintGuard({
+      maxTrackedThreads: 4,
+      now: () => clock,
+    });
+
+    const reserved = guard.reserveAgentSendTaint("thread-target", {
+      messageId: "msg-agent-fail",
+      activeTargetTurnKey: "msg-live",
+      sourceThreadId: "thread-src",
+    });
+    expect(reserved.ok).toBe(true);
+    if (reserved.ok) {
+      expect(guard.isTainted("thread-target", "msg-live")).toBe(true);
+      reserved.rollback();
+      expect(guard.isTainted("thread-target", "msg-live")).toBe(false);
+      expect(guard.isTainted("thread-target", "msg-agent-fail")).toBe(false);
+    }
+
+    clock = 10_000;
+    const kept = guard.reserveAgentSendTaint("thread-target", {
+      messageId: "msg-agent-ok",
+      sourceThreadId: "thread-src",
+    });
+    expect(kept.ok).toBe(true);
+    // Older or equal human timestamp cannot clear the pending agent reservation.
+    expect(
+      guard.isTainted("thread-target", "msg-human-old", {
+        isHumanOrigin: true,
+        originCreatedAtMs: 9_999,
+      }),
+    ).toBe(true);
+    // Verified human message created strictly after reservation clears superseded agent taint.
+    expect(
+      guard.isTainted("thread-target", "msg-human-new", {
+        isHumanOrigin: true,
+        originCreatedAtMs: 10_001,
+      }),
+    ).toBe(false);
+
+    // Per-thread hard cap: 8 pinned in-flight nonces block a 9th concurrent allocation.
+    const pins: Array<() => void> = [];
+    for (let i = 0; i < 8; i += 1) {
+      const p = guard.acquireTurnNonce("thread-cap", `turn-${i}`);
+      expect(p.ok).toBe(true);
+      if (p.ok) pins.push(p.release);
+    }
+    expect(guard.acquireTurnNonce("thread-cap", "turn-overflow")).toEqual({
+      ok: false,
+      reason: "capacity_exhausted",
+    });
+    for (const release of pins) release();
+    const afterRelease = guard.acquireTurnNonce("thread-cap", "turn-overflow");
+    expect(afterRelease.ok).toBe(true);
+    if (afterRelease.ok) afterRelease.release();
+  });
+
+  effectIt.effect("releases pinned in-flight nonce when an Effect fiber is interrupted", () =>
+    Effect.gen(function* () {
+      const guard = createTurnTaintGuard({ maxTrackedThreads: 1 });
+      const started = yield* Deferred.make<void>();
+      const fiber = yield* Effect.forkChild(
+        Effect.acquireUseRelease(
+          Effect.sync(() => guard.acquireTurnNonce("thread-interrupt", "turn-1")),
+          () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+          (pinned) =>
+            Effect.sync(() => {
+              if (pinned.ok) pinned.release();
+            }),
+        ),
+      );
+      yield* Deferred.await(started);
+      // While fiber is active, the single slot is pinned so another thread fails closed.
+      expect(guard.acquireTurnNonce("thread-other", "turn-1")).toEqual({
+        ok: false,
+        reason: "capacity_exhausted",
+      });
+      yield* Fiber.interrupt(fiber);
+      // After interruption, inFlightCount returns to 0 and the clean bucket can be evicted.
+      const acquired = guard.acquireTurnNonce("thread-other", "turn-1");
+      expect(acquired.ok).toBe(true);
+      if (acquired.ok) acquired.release();
+    }),
+  );
 });
