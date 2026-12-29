@@ -73,6 +73,27 @@ export function ProviderWizardAuthenticationStep({
                   <Button disabled size="sm" variant="outline">
                     <T>Sign in</T>
                   </Button>
+                ) : query.error ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button size="sm" variant="outline" onClick={() => query.refresh()}>
+                      <T>Retry</T>
+                    </Button>
+                    {provider?.setup?.documentationUrl ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        render={
+                          <a
+                            href={provider.setup.documentationUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                          />
+                        }
+                      >
+                        <T>Open docs</T>
+                      </Button>
+                    ) : null}
+                  </div>
                 ) : provider?.setup?.documentationUrl ? (
                   <Button
                     size="sm"

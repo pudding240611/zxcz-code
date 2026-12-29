@@ -1310,4 +1310,151 @@ describe("makeManagedServerProvider", () => {
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "clears stale expired usageLimits and quotaDiagnostics immediately when same-account re-authentication succeeds",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let reauthenticated = false;
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.sync(() =>
+              reauthenticated
+                ? {
+                    ...refreshedSnapshot,
+                    status: "ready" as const,
+                    auth: {
+                      status: "authenticated" as const,
+                      email: "user@example.com",
+                      label: "Plus",
+                    },
+                  }
+                : {
+                    ...refreshedSnapshot,
+                    status: "error" as const,
+                    auth: {
+                      status: "unauthenticated" as const,
+                      email: "user@example.com",
+                      label: "Plus",
+                    },
+                    message:
+                      "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                    usageLimits: {
+                      checkedAt: "2026-04-10T00:06:00.000Z",
+                      windows: [],
+                      unavailable: {
+                        reason: "probeFailed" as const,
+                        message: "HTTP 401 Unauthorized: refresh token was revoked",
+                      },
+                    },
+                  },
+            ),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          const expired = yield* provider.getSnapshot;
+          assert.strictEqual(expired.status, "error");
+          assert.strictEqual(expired.auth.status, "unauthenticated");
+          assert.strictEqual(expired.quotaDiagnostics?.failureStatus, "probeFailed");
+
+          reauthenticated = true;
+          yield* provider.refresh;
+          const recovered = yield* provider.getSnapshot;
+          assert.strictEqual(recovered.status, "ready");
+          assert.strictEqual(recovered.auth.status, "authenticated");
+          assert.strictEqual(recovered.message, undefined);
+          assert.strictEqual(recovered.usageLimits, undefined);
+          assert.strictEqual(recovered.quotaDiagnostics, undefined);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "commitCheckedSnapshot can discard or retry stale probes without publishing stale credentials",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let probes = 0;
+          const allowProbes = yield* Deferred.make<void>();
+          const published = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Deferred.await(allowProbes).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  probes += 1;
+                  if (probes === 1) {
+                    return {
+                      ...refreshedSnapshot,
+                      auth: { status: "authenticated" as const, email: "stale@example.com" },
+                    };
+                  }
+                  if (probes === 2) {
+                    return {
+                      ...refreshedSnapshot,
+                      auth: { status: "unauthenticated" as const },
+                      status: "warning" as const,
+                    };
+                  }
+                  return {
+                    ...refreshedSnapshot,
+                    auth: {
+                      status: "authenticated" as const,
+                      email: "stale-discard@example.com",
+                    },
+                  };
+                }),
+              ),
+            ),
+            commitCheckedSnapshot: (probed, commit) => {
+              if (probed.auth.email === "stale@example.com") {
+                return Effect.succeed({ _tag: "retry" as const });
+              }
+              if (probed.auth.email === "stale-discard@example.com") {
+                return Effect.succeed({ _tag: "discarded" as const });
+              }
+              return commit.pipe(Effect.map((value) => ({ _tag: "committed" as const, value })));
+            },
+            refreshOnInterval: false,
+          });
+          const firstPublished = yield* Deferred.make<ServerProvider>();
+          yield* provider.streamChanges.pipe(
+            Stream.runForEach((snap) =>
+              Ref.update(published, (all) => [...all, snap]).pipe(
+                Effect.andThen(Deferred.succeed(firstPublished, snap)),
+                Effect.asVoid,
+              ),
+            ),
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(allowProbes, undefined);
+          const first = yield* Deferred.await(firstPublished);
+          assert.strictEqual(first.auth.status, "unauthenticated");
+          assert.strictEqual(probes, 2);
+
+          // A discarded probe must not overwrite or publish over the current unauthenticated snapshot.
+          const afterDiscard = yield* provider.refresh;
+          assert.strictEqual(afterDiscard.auth.status, "unauthenticated");
+          assert.strictEqual(probes, 3);
+          const allPublished = yield* Ref.get(published);
+          assert.isFalse(
+            allPublished.some(
+              (snap) =>
+                snap.auth.email === "stale@example.com" ||
+                snap.auth.email === "stale-discard@example.com",
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

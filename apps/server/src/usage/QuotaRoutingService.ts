@@ -88,6 +88,9 @@ interface ProviderAccountIdentity {
 interface CooldownEntry {
   readonly instanceId: ProviderInstanceId;
   readonly accountIdentity: ProviderAccountIdentity;
+  readonly authProfileId?: string | undefined;
+  readonly clearedWorkspaces?: ReadonlySet<string> | undefined;
+  readonly clearedInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly scope: string;
   readonly failedModels?: ReadonlyArray<string> | undefined;
   readonly sourceId?: UsageLimitSourceId | undefined;
@@ -198,6 +201,7 @@ interface RecordFailureInput {
   readonly scope?: string | undefined;
   readonly resetAt?: string | null | undefined;
   readonly failedAtMs?: number | undefined;
+  readonly startedAtMs?: number | undefined;
   readonly accountWide?: boolean | undefined;
 }
 
@@ -446,6 +450,13 @@ export function resolveProviderAccountIdentity(
   if (fingerprint) {
     return {
       key: `${provider.driver}:fp:${fingerprint}`,
+      kind: "single",
+    };
+  }
+  const profileId = provider.auth.profileId?.trim();
+  if (profileId) {
+    return {
+      key: `${provider.driver}:profile:${profileId}`,
       kind: "single",
     };
   }
@@ -1025,6 +1036,379 @@ function cooldownClearedByFreshProbe(
   });
 }
 
+type ParsedSingleAccountIdentity =
+  | {
+      readonly kind: "email";
+      readonly driver: string;
+      readonly email: string;
+      readonly workspaceId: string;
+    }
+  | { readonly kind: "fp"; readonly driver: string; readonly fingerprint: string }
+  | { readonly kind: "profile"; readonly driver: string; readonly profileId: string }
+  | { readonly kind: "fallback" };
+
+function parseSingleAccountIdentityKey(key: string): ParsedSingleAccountIdentity {
+  const firstColon = key.indexOf(":");
+  if (firstColon <= 0) return { kind: "fallback" };
+  const driver = key.slice(0, firstColon);
+  if (driver === "instance" || driver === "cpa-pool") return { kind: "fallback" };
+  const rest = key.slice(firstColon + 1);
+  if (rest.startsWith("email:")) {
+    const afterKind = rest.slice("email:".length);
+    const workspaceSep = afterKind.indexOf(":");
+    if (workspaceSep > 0) {
+      return {
+        kind: "email",
+        driver,
+        email: afterKind.slice(0, workspaceSep),
+        workspaceId: afterKind.slice(workspaceSep + 1),
+      };
+    }
+  }
+  if (rest.startsWith("fp:")) {
+    return {
+      kind: "fp",
+      driver,
+      fingerprint: rest.slice("fp:".length),
+    };
+  }
+  if (rest.startsWith("profile:")) {
+    return {
+      kind: "profile",
+      driver,
+      profileId: rest.slice("profile:".length),
+    };
+  }
+  return { kind: "fallback" };
+}
+
+interface ObservedInstanceWorkspace {
+  readonly driver: string;
+  readonly email: string;
+  readonly workspaceId: string;
+}
+
+interface WorkspaceEvidence {
+  readonly byInstance: ReadonlyMap<ProviderInstanceId, ObservedInstanceWorkspace>;
+  readonly distinctByDriverEmail: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly currentIdentitiesByInstance: ReadonlyMap<
+    ProviderInstanceId,
+    { readonly identity: ProviderAccountIdentity; readonly profileId: string | undefined }
+  >;
+}
+
+function buildWorkspaceEvidence(
+  providers: ReadonlyArray<ServerProvider>,
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  observed?: ReadonlyMap<ProviderInstanceId, ObservedInstanceWorkspace>,
+): WorkspaceEvidence {
+  const byInstance = new Map<ProviderInstanceId, ObservedInstanceWorkspace>(observed);
+  const currentIdentitiesByInstance = new Map<
+    ProviderInstanceId,
+    { readonly identity: ProviderAccountIdentity; readonly profileId: string | undefined }
+  >();
+  for (const provider of providers) {
+    const identity = resolveProviderAccountIdentity(provider, sources);
+    const profileId = provider.auth.profileId?.trim() || undefined;
+    currentIdentitiesByInstance.set(provider.instanceId, { identity, profileId });
+    const parsed =
+      identity.kind === "single" ? parseSingleAccountIdentityKey(identity.key) : undefined;
+    if (parsed?.kind === "email") {
+      if (parsed.workspaceId !== "") {
+        byInstance.set(provider.instanceId, {
+          driver: parsed.driver,
+          email: parsed.email,
+          workspaceId: parsed.workspaceId,
+        });
+      } else {
+        const prev = byInstance.get(provider.instanceId);
+        if (prev !== undefined && (prev.driver !== parsed.driver || prev.email !== parsed.email)) {
+          byInstance.delete(provider.instanceId);
+        }
+      }
+    } else {
+      byInstance.delete(provider.instanceId);
+    }
+  }
+  const distinctByDriverEmail = new Map<string, Set<string>>();
+  for (const entry of byInstance.values()) {
+    const key = `${entry.driver}:${entry.email}`;
+    let set = distinctByDriverEmail.get(key);
+    if (set === undefined) {
+      set = new Set<string>();
+      distinctByDriverEmail.set(key, set);
+    }
+    set.add(entry.workspaceId);
+  }
+  return { byInstance, distinctByDriverEmail, currentIdentitiesByInstance };
+}
+
+function resolveEntryEffectiveWorkspace(
+  entry: CooldownEntry,
+  evidence: WorkspaceEvidence,
+): string | undefined {
+  if (entry.accountIdentity.kind !== "single") return undefined;
+  const parsed = parseSingleAccountIdentityKey(entry.accountIdentity.key);
+  if (parsed.kind !== "email") return undefined;
+  if (parsed.workspaceId !== "") return parsed.workspaceId;
+  const owner = evidence.byInstance.get(entry.instanceId);
+  if (
+    owner !== undefined &&
+    owner.driver === parsed.driver &&
+    owner.email === parsed.email &&
+    owner.workspaceId !== ""
+  ) {
+    return owner.workspaceId;
+  }
+  return "";
+}
+
+function doesUnenrichedEmailEntryApplyToWorkspace(
+  entry: CooldownEntry,
+  driver: string,
+  email: string,
+  targetWorkspaceId: string,
+  targetInstanceId: ProviderInstanceId | undefined,
+  evidence: WorkspaceEvidence,
+): boolean {
+  if (targetInstanceId !== undefined && targetInstanceId === entry.instanceId) {
+    return true;
+  }
+  const ownerWs = resolveEntryEffectiveWorkspace(entry, evidence) ?? "";
+  if (ownerWs !== "") {
+    if (targetWorkspaceId === "") return false;
+    return ownerWs === targetWorkspaceId;
+  }
+  const distinct = evidence.distinctByDriverEmail.get(`${driver}:${email}`);
+  if (distinct !== undefined && distinct.size > 1) return false;
+  if (targetWorkspaceId !== "" && entry.clearedWorkspaces?.has(targetWorkspaceId)) return false;
+  if (targetInstanceId !== undefined && entry.clearedInstanceIds?.has(targetInstanceId)) {
+    return false;
+  }
+  return true;
+}
+
+function mergeCooldownEntries(existing: CooldownEntry, incoming: CooldownEntry): CooldownEntry {
+  const mergedModels = [
+    ...new Set([...(existing.failedModels ?? []), ...(incoming.failedModels ?? [])]),
+  ];
+  return {
+    ...existing,
+    ...(mergedModels.length > 0 ? { failedModels: mergedModels } : {}),
+    failedAtMs: Math.max(existing.failedAtMs, incoming.failedAtMs),
+    cooldownUntilMs: Math.max(existing.cooldownUntilMs, incoming.cooldownUntilMs),
+    consecutiveFailures: Math.max(existing.consecutiveFailures, incoming.consecutiveFailures),
+  };
+}
+
+function promoteEnrichedCooldowns(
+  current: ReadonlyMap<string, CooldownEntry>,
+  evidence: WorkspaceEvidence,
+): Map<string, CooldownEntry> | null {
+  let next: Map<string, CooldownEntry> | null = null;
+  for (const [key, entry] of current) {
+    if (entry.accountIdentity.kind !== "single") continue;
+    const parsed = parseSingleAccountIdentityKey(entry.accountIdentity.key);
+    const isOwnInstanceKey = key === cooldownKey(`instance:${entry.instanceId}`, entry.scope);
+    const isOwnAccountKey = key === cooldownKey(entry.accountIdentity.key, entry.scope);
+    if (
+      parsed.kind === "email" &&
+      parsed.workspaceId === "" &&
+      (isOwnInstanceKey || isOwnAccountKey)
+    ) {
+      const ownerWs = resolveEntryEffectiveWorkspace(entry, evidence) ?? "";
+      if (ownerWs === "") continue;
+      next ??= new Map(current);
+      const promotedIdentity: ProviderAccountIdentity = {
+        key: `${parsed.driver}:email:${parsed.email}:${ownerWs}`,
+        kind: "single",
+      };
+      const promotedKey = cooldownKey(promotedIdentity.key, entry.scope);
+      const { clearedWorkspaces: _cleared, clearedInstanceIds: _clearedIds, ...rest } = entry;
+      const promotedEntry: CooldownEntry = { ...rest, accountIdentity: promotedIdentity };
+      if (entry.clearedWorkspaces?.has(ownerWs)) {
+        next.delete(key);
+        continue;
+      }
+      if (isOwnAccountKey) {
+        next.delete(key);
+      } else {
+        next.set(key, promotedEntry);
+      }
+      const existing = next.get(promotedKey);
+      next.set(
+        promotedKey,
+        existing ? mergeCooldownEntries(existing, promotedEntry) : promotedEntry,
+      );
+    } else if (parsed.kind === "profile" && isOwnAccountKey) {
+      const owner = evidence.currentIdentitiesByInstance.get(entry.instanceId);
+      if (
+        owner === undefined ||
+        owner.identity.kind !== "single" ||
+        owner.profileId !== parsed.profileId
+      ) {
+        continue;
+      }
+      const ownerParsed = parseSingleAccountIdentityKey(owner.identity.key);
+      if (ownerParsed.kind !== "fp" || ownerParsed.driver !== parsed.driver) continue;
+      next ??= new Map(current);
+      next.delete(key);
+      const promotedKey = cooldownKey(owner.identity.key, entry.scope);
+      const promotedEntry: CooldownEntry = { ...entry, accountIdentity: owner.identity };
+      const existing = next.get(promotedKey);
+      next.set(
+        promotedKey,
+        existing ? mergeCooldownEntries(existing, promotedEntry) : promotedEntry,
+      );
+    }
+  }
+  return next;
+}
+
+function accountCooldownKeysForIdentity(identity: ProviderAccountIdentity): ReadonlyArray<string> {
+  if (identity.kind !== "single") return [identity.key];
+  const parsed = parseSingleAccountIdentityKey(identity.key);
+  if (parsed.kind === "email" && parsed.workspaceId !== "") {
+    return [identity.key, `${parsed.driver}:email:${parsed.email}:`];
+  }
+  return [identity.key];
+}
+
+function parseAntigravityProfileMintedAtMs(profileId: string | undefined): number | undefined {
+  const trimmed = profileId?.trim();
+  if (!trimmed) return undefined;
+  const match = /^agy-(\d+)-/.exec(trimmed);
+  if (!match) return undefined;
+  const ms = Number(match[1]);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function sameVerifiedAccount(
+  previous: ProviderAccountIdentity,
+  current: ProviderAccountIdentity,
+): boolean {
+  if (previous.kind !== "single" || current.kind !== "single") return false;
+  if (previous.key === current.key) return true;
+  const prev = parseSingleAccountIdentityKey(previous.key);
+  const curr = parseSingleAccountIdentityKey(current.key);
+  if (prev.kind === "email" && curr.kind === "email") {
+    return (
+      prev.driver === curr.driver &&
+      prev.email === curr.email &&
+      (prev.workspaceId === "" || curr.workspaceId === "" || prev.workspaceId === curr.workspaceId)
+    );
+  }
+  if (prev.kind === "fp" && curr.kind === "fp") {
+    return prev.driver === curr.driver && prev.fingerprint === curr.fingerprint;
+  }
+  return false;
+}
+
+function isConfirmedAccountSwitch(
+  previous: ProviderAccountIdentity,
+  current: ProviderAccountIdentity,
+): boolean {
+  if (previous.kind !== "single" || current.kind !== "single") return false;
+  if (previous.key === current.key) return false;
+  const prev = parseSingleAccountIdentityKey(previous.key);
+  const curr = parseSingleAccountIdentityKey(current.key);
+  if (prev.kind === "email" && curr.kind === "email") {
+    if (prev.driver !== curr.driver || prev.email !== curr.email) return true;
+    return (
+      prev.workspaceId !== "" && curr.workspaceId !== "" && prev.workspaceId !== curr.workspaceId
+    );
+  }
+  if (prev.kind === "fp" && curr.kind === "fp") {
+    return prev.driver !== curr.driver || prev.fingerprint !== curr.fingerprint;
+  }
+  if (prev.kind === "profile" && curr.kind === "profile") {
+    return prev.driver !== curr.driver || prev.profileId !== curr.profileId;
+  }
+  return false;
+}
+
+function isStaleInstanceCooldownForIdentity(
+  key: string,
+  instancePrefix: string,
+  entry: CooldownEntry,
+  identity: ProviderAccountIdentity,
+  currentProfileId: string | undefined,
+): boolean {
+  if (!key.startsWith(instancePrefix)) return false;
+  if (isConfirmedAccountSwitch(entry.accountIdentity, identity)) return true;
+  return (
+    entry.authProfileId !== undefined &&
+    currentProfileId !== undefined &&
+    entry.authProfileId !== currentProfileId &&
+    !sameVerifiedAccount(entry.accountIdentity, identity)
+  );
+}
+
+function doesAccountCooldownEntryApplyToProvider(
+  key: string,
+  entry: CooldownEntry,
+  provider: ServerProvider,
+  identity: ProviderAccountIdentity,
+  evidence: WorkspaceEvidence,
+): boolean {
+  if (identity.kind !== "single") {
+    return key.startsWith(`${identity.key}\0`);
+  }
+  const parsed = parseSingleAccountIdentityKey(identity.key);
+  if (key.startsWith(`${identity.key}\0`)) {
+    if (parsed.kind === "email" && parsed.workspaceId === "") {
+      return doesUnenrichedEmailEntryApplyToWorkspace(
+        entry,
+        parsed.driver,
+        parsed.email,
+        "",
+        provider.instanceId,
+        evidence,
+      );
+    }
+    return true;
+  }
+  if (parsed.kind === "email") {
+    const unenrichedAccountKey = `${parsed.driver}:email:${parsed.email}:`;
+    const isUnenrichedSiblingInstanceEntry =
+      key.startsWith("instance:") &&
+      entry.instanceId !== provider.instanceId &&
+      entry.accountIdentity.kind === "single" &&
+      entry.accountIdentity.key === unenrichedAccountKey;
+    const isUnenrichedAliasKey =
+      parsed.workspaceId !== "" && key.startsWith(`${unenrichedAccountKey}\0`);
+    if (isUnenrichedSiblingInstanceEntry || isUnenrichedAliasKey) {
+      return doesUnenrichedEmailEntryApplyToWorkspace(
+        entry,
+        parsed.driver,
+        parsed.email,
+        parsed.workspaceId,
+        provider.instanceId,
+        evidence,
+      );
+    }
+    if (parsed.workspaceId === "") {
+      // An un-enriched sibling on the same (driver, email) still inherits an enriched workspace
+      // cooldown when no second conflicting workspace exists for that email.
+      const entryParsed =
+        entry.accountIdentity.kind === "single"
+          ? parseSingleAccountIdentityKey(entry.accountIdentity.key)
+          : undefined;
+      if (
+        entryParsed?.kind === "email" &&
+        entryParsed.driver === parsed.driver &&
+        entryParsed.email === parsed.email &&
+        entryParsed.workspaceId !== "" &&
+        key.startsWith(`${entry.accountIdentity.key}\0`)
+      ) {
+        const distinct = evidence.distinctByDriverEmail.get(`${parsed.driver}:${parsed.email}`);
+        return distinct === undefined || distinct.size <= 1;
+      }
+    }
+  }
+  return false;
+}
+
 function activeCooldownFor(
   cooldowns: ReadonlyMap<string, CooldownEntry>,
   provider: ServerProvider,
@@ -1034,18 +1418,52 @@ function activeCooldownFor(
   model: string,
   nowMs: number,
   maxAgeMs: number,
+  evidence: WorkspaceEvidence,
 ): CooldownEntry | undefined {
   const scope = modelCooldownScope(provider.driver, canonicalModelId(provider.driver, model));
-  const lookupKeys = [
+  const instancePrefix = `instance:${provider.instanceId}\0`;
+  const currentProfileId = provider.auth.profileId?.trim() || undefined;
+  const parsedIdentity =
+    identity.kind === "single" ? parseSingleAccountIdentityKey(identity.key) : undefined;
+  const accountKeys = accountCooldownKeysForIdentity(identity);
+  const lookupKeys = new Set<string>([
     cooldownKey(`instance:${provider.instanceId}`, "*"),
     cooldownKey(`instance:${provider.instanceId}`, scope),
-    cooldownKey(identity.key, "*"),
-    cooldownKey(identity.key, scope),
-  ];
+    ...accountKeys.flatMap((accountKey) => [
+      cooldownKey(accountKey, "*"),
+      cooldownKey(accountKey, scope),
+    ]),
+  ]);
+  if (parsedIdentity?.kind === "email") {
+    const emailPrefix = `${parsedIdentity.driver}:email:${parsedIdentity.email}:`;
+    for (const [key, entry] of cooldowns) {
+      if (entry.scope !== "*" && entry.scope !== scope) continue;
+      if (
+        (parsedIdentity.workspaceId === "" && key.startsWith(emailPrefix)) ||
+        (key.startsWith("instance:") &&
+          entry.instanceId !== provider.instanceId &&
+          entry.accountIdentity.kind === "single" &&
+          entry.accountIdentity.key === emailPrefix)
+      ) {
+        lookupKeys.add(key);
+      }
+    }
+  }
   let latest: CooldownEntry | undefined;
   for (const key of lookupKeys) {
     const entry = cooldowns.get(key);
     if (!entry || entry.cooldownUntilMs <= nowMs) continue;
+    if (
+      isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity, currentProfileId)
+    ) {
+      continue;
+    }
+    if (
+      !key.startsWith(instancePrefix) &&
+      !doesAccountCooldownEntryApplyToProvider(key, entry, provider, identity, evidence)
+    ) {
+      continue;
+    }
     if (cooldownClearedByFreshProbe(entry, provider, sources, settings, model, nowMs, maxAgeMs)) {
       continue;
     }
@@ -1059,6 +1477,10 @@ function activeCooldownFor(
 export function rankQuotaCandidates(input: {
   readonly model: string;
   readonly providers: ReadonlyArray<ServerProvider>;
+  readonly allProviders?: ReadonlyArray<ServerProvider> | undefined;
+  readonly observedWorkspaces?:
+    | ReadonlyMap<ProviderInstanceId, ObservedInstanceWorkspace>
+    | undefined;
   readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
   readonly settings: RoutingSettings;
   readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
@@ -1084,6 +1506,11 @@ export function rankQuotaCandidates(input: {
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const allowBalanceRelay = input.allowBalanceRelay ?? true;
   const balanceAccounts = input.balanceAccounts ?? true;
+  const evidence = buildWorkspaceEvidence(
+    input.allProviders ?? input.providers,
+    input.sources,
+    input.observedWorkspaces,
+  );
   const pressureOrder = { available: 0, unknown: 1, ahead: 2, "near-limit": 3 } as const;
   const ranked: Array<
     RankedQuotaCandidate & {
@@ -1147,6 +1574,7 @@ export function rankQuotaCandidates(input: {
         resolvedModel.slug,
         input.nowMs,
         maxAgeMs,
+        evidence,
       ) !== undefined
     ) {
       continue;
@@ -1310,6 +1738,84 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettingsService.ServerSettingsService;
   const adapterRegistry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(new Map());
+  const observedWorkspacesRef = yield* Ref.make<
+    ReadonlyMap<ProviderInstanceId, ObservedInstanceWorkspace>
+  >(new Map());
+  interface ObservedInstanceSession {
+    readonly identity: ProviderAccountIdentity;
+    readonly profileId: string | undefined;
+    readonly lastObservedAtMs: number;
+    /** Provable lower bound on the last account switch (the last time the previous account was observed). */
+    readonly previousAccountObservedAtMs: number | undefined;
+  }
+  const instanceSessionStateRef = yield* Ref.make<
+    ReadonlyMap<ProviderInstanceId, ObservedInstanceSession>
+  >(new Map());
+
+  const observeProviders = Effect.fn("QuotaRoutingService.observeProviders")(function* (
+    providers: ReadonlyArray<ServerProvider>,
+    sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+    nowMs: number,
+  ) {
+    const freshProviders = yield* Ref.modify(instanceSessionStateRef, (current) => {
+      let next: Map<ProviderInstanceId, ObservedInstanceSession> | null = null;
+      const accepted: Array<ServerProvider> = [];
+      for (const provider of providers) {
+        const identity = resolveProviderAccountIdentity(provider, sources);
+        const profileId = provider.auth.profileId?.trim() || undefined;
+        const prev = current.get(provider.instanceId);
+        if (prev === undefined) {
+          accepted.push(provider);
+          next ??= new Map(current);
+          next.set(provider.instanceId, {
+            identity,
+            profileId,
+            lastObservedAtMs: nowMs,
+            previousAccountObservedAtMs: undefined,
+          });
+          continue;
+        }
+        if (nowMs < prev.lastObservedAtMs) {
+          continue;
+        }
+        accepted.push(provider);
+        const switched =
+          isConfirmedAccountSwitch(prev.identity, identity) ||
+          (prev.profileId !== undefined &&
+            profileId !== undefined &&
+            prev.profileId !== profileId &&
+            !sameVerifiedAccount(prev.identity, identity));
+        if (
+          switched ||
+          prev.identity.key !== identity.key ||
+          prev.profileId !== profileId ||
+          nowMs > prev.lastObservedAtMs
+        ) {
+          next ??= new Map(current);
+          next.set(provider.instanceId, {
+            identity,
+            profileId,
+            lastObservedAtMs: Math.max(prev.lastObservedAtMs, nowMs),
+            previousAccountObservedAtMs: switched
+              ? prev.lastObservedAtMs
+              : prev.previousAccountObservedAtMs,
+          });
+        }
+      }
+      return [accepted, next ?? current] as const;
+    });
+    const evidence = yield* Ref.modify(observedWorkspacesRef, (current) => {
+      const nextEvidence = buildWorkspaceEvidence(freshProviders, sources, current);
+      return [nextEvidence, nextEvidence.byInstance] as const;
+    });
+    if (freshProviders.length > 0) {
+      yield* Ref.update(
+        cooldownsRef,
+        (current) => promoteEnrichedCooldowns(current, evidence) ?? current,
+      );
+    }
+    return evidence;
+  });
   // Serialize ledger reads and assignment recording so parallel subagent fan-out spreads across accounts.
   const selectionLock = yield* Semaphore.make(1);
   interface AssignmentLedger {
@@ -1384,19 +1890,21 @@ const make = Effect.gen(function* () {
     readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
     readonly nowMs?: number | undefined;
   }) {
+    const observedAtMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
     const providers = input.providers ?? (yield* providerRegistry.getProviders);
     const sources = input.sources ?? (yield* usageLimitSources.current);
     const settings = input.settings ?? (yield* serverSettings.getSettings.pipe(Effect.orDie));
     const orchestrationCapableInstanceIds =
       input.orchestrationCapableInstanceIds ?? new Set(yield* adapterRegistry.list());
     const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-    return { providers, sources, settings, orchestrationCapableInstanceIds, nowMs };
+    return { providers, sources, settings, orchestrationCapableInstanceIds, nowMs, observedAtMs };
   });
 
   const selectForModel: QuotaRoutingService["Service"]["selectForModel"] = Effect.fn(
     "QuotaRoutingService.selectForModel",
   )(function* (input) {
     const ctx = yield* loadContext(input);
+    const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
     const result = yield* selectionLock.withPermits(1)(
       Effect.gen(function* () {
         const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
@@ -1406,6 +1914,8 @@ const make = Effect.gen(function* () {
         const ranked = rankQuotaCandidates({
           ...input,
           ...ctx,
+          allProviders: ctx.providers,
+          observedWorkspaces: evidence.byInstance,
           nowMs,
           ...balancing,
           cooldowns,
@@ -1463,6 +1973,7 @@ const make = Effect.gen(function* () {
   )(function* (input) {
     if (input.chain.length === 0) return Option.none();
     const ctx = yield* loadContext(input);
+    const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
     const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     const allowBalanceRelay = input.allowBalanceRelay ?? true;
     const validate = input.validateCandidate;
@@ -1476,6 +1987,7 @@ const make = Effect.gen(function* () {
       cooldowns: ReadonlyMap<string, CooldownEntry>,
       ledger: AssignmentLedger,
       nowMs: number,
+      evidence: WorkspaceEvidence,
     ): ReadonlyArray<{
       readonly chainIndex: number;
       readonly candidateCount: number;
@@ -1515,6 +2027,8 @@ const make = Effect.gen(function* () {
           allowBalanceRelay,
           maxAgeMs,
           ...ctx,
+          allProviders: ctx.providers,
+          observedWorkspaces: evidence.byInstance,
           nowMs,
           ...balancing,
           cooldowns,
@@ -1571,6 +2085,7 @@ const make = Effect.gen(function* () {
               entry.model,
               nowMs,
               maxAgeMs,
+              evidence,
             ) !== undefined
           ) {
             return null;
@@ -1657,14 +2172,16 @@ const make = Effect.gen(function* () {
       return ordered;
     };
 
-    const MAX_COMMIT_ATTEMPTS = 8;
-    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
+    const MAX_VALIDATION_CALLS = 64;
+    const MAX_TOTAL_PASSES = MAX_VALIDATION_CALLS * 2 + 4;
+    let validationsPerformed = 0;
+    for (let pass = 0; pass < MAX_TOTAL_PASSES; pass += 1) {
       const outcome = yield* selectionLock.withPermits(1)(
         Effect.gen(function* () {
           const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
           const cooldowns = yield* Ref.get(cooldownsRef);
           const ledger = yield* Ref.get(assignmentLedgerRef);
-          const candidates = resolveChainCandidates(cooldowns, ledger, nowMs);
+          const candidates = resolveChainCandidates(cooldowns, ledger, nowMs, evidence);
           for (const candidate of candidates) {
             const key = candidateValidationKey(candidate.selection.modelSelection);
             const cachedValid = validate ? validationCache.get(key) : true;
@@ -1678,6 +2195,9 @@ const make = Effect.gen(function* () {
                 );
               }
               return { _tag: "committed" as const, candidate };
+            }
+            if (validationsPerformed >= MAX_VALIDATION_CALLS) {
+              return { _tag: "exhausted" as const };
             }
             return { _tag: "needs_validation" as const, candidate, key };
           }
@@ -1702,6 +2222,7 @@ const make = Effect.gen(function* () {
       if (outcome._tag === "exhausted") {
         break;
       }
+      validationsPerformed += 1;
       const valid = yield* validate!(
         outcome.candidate.selection.modelSelection,
         outcome.candidate.selection.provider,
@@ -1722,10 +2243,13 @@ const make = Effect.gen(function* () {
   const isInstanceHealthyForModel: QuotaRoutingService["Service"]["isInstanceHealthyForModel"] =
     Effect.fn("QuotaRoutingService.isInstanceHealthyForModel")(function* (input) {
       const ctx = yield* loadContext(input);
+      const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
       const cooldowns = yield* Ref.get(cooldownsRef);
       const candidates = rankQuotaCandidates({
         model: input.model,
         providers: ctx.providers.filter((p) => p.instanceId === input.instanceId),
+        allProviders: ctx.providers,
+        observedWorkspaces: evidence.byInstance,
         sources: ctx.sources,
         settings: ctx.settings,
         orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
@@ -1750,7 +2274,35 @@ const make = Effect.gen(function* () {
     const identity = provider
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${input.instanceId}`, kind: "single" as const };
-    const failedAtMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const currentProfileId = provider?.auth.profileId?.trim() || undefined;
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const failedAtMs = input.failedAtMs ?? nowMs;
+    const evidence = yield* observeProviders(providers, sources, failedAtMs);
+    const effectiveRunStartMs = input.startedAtMs ?? failedAtMs;
+    const mintedAtMs = parseAntigravityProfileMintedAtMs(currentProfileId);
+    const previousAccountObservedAtMs = (yield* Ref.get(instanceSessionStateRef)).get(
+      input.instanceId,
+    )?.previousAccountObservedAtMs;
+    // When mintedAtMs is present, it is the exact credential-activation boundary. Otherwise, only
+    // reject runs provably started while the previous account was still observed active.
+    const predatesCurrentSession =
+      mintedAtMs !== undefined
+        ? effectiveRunStartMs < mintedAtMs
+        : previousAccountObservedAtMs !== undefined &&
+          input.startedAtMs !== undefined &&
+          input.startedAtMs <= previousAccountObservedAtMs;
+    if (predatesCurrentSession) {
+      yield* Effect.logInfo("Ignoring stale quota failure predating current account session").pipe(
+        Effect.annotateLogs({
+          instanceId: input.instanceId,
+          failedAtMs,
+          ...(input.startedAtMs === undefined ? {} : { startedAtMs: input.startedAtMs }),
+          ...(mintedAtMs === undefined ? {} : { mintedAtMs }),
+          ...(previousAccountObservedAtMs === undefined ? {} : { previousAccountObservedAtMs }),
+        }),
+      );
+      return;
+    }
     const canonicalFailedModel =
       input.model !== undefined
         ? provider
@@ -1776,21 +2328,63 @@ const make = Effect.gen(function* () {
     let loggedResetFromRecovery = false;
 
     yield* Ref.update(cooldownsRef, (current) => {
-      const next = new Map(current);
+      const next = promoteEnrichedCooldowns(current, evidence) ?? new Map(current);
       for (const [existingKey, existing] of next) {
         if (failedAtMs >= existing.cooldownUntilMs + COOLDOWN_ESCALATION_RESET_MS) {
           next.delete(existingKey);
         }
       }
-      // Deduplicate when identity falls back to `instance:<id>` so a single 429 never increments twice.
-      const keys = [
-        ...new Set([
-          cooldownKey(`instance:${input.instanceId}`, scope),
-          cooldownKey(identity.key, scope),
-        ]),
-      ];
+      // Deduplicate when identity falls back to `instance:<id>`, and keep un-enriched email
+      // cooldowns keyed per source instance so two un-enriched workspaces never overwrite each other.
+      const instancePrefix = `instance:${input.instanceId}\0`;
+      const parsedIdentity =
+        identity.kind === "single" ? parseSingleAccountIdentityKey(identity.key) : undefined;
+      const isUnenrichedEmail =
+        parsedIdentity?.kind === "email" && parsedIdentity.workspaceId === "";
+      const keys = isUnenrichedEmail
+        ? [cooldownKey(`instance:${input.instanceId}`, scope)]
+        : [
+            ...new Set([
+              cooldownKey(`instance:${input.instanceId}`, scope),
+              cooldownKey(identity.key, scope),
+            ]),
+          ];
       for (const key of keys) {
-        const previous = next.get(key);
+        let rawPrevious = next.get(key);
+        if (
+          rawPrevious === undefined &&
+          !key.startsWith(instancePrefix) &&
+          provider !== undefined &&
+          parsedIdentity?.kind === "email" &&
+          parsedIdentity.workspaceId !== ""
+        ) {
+          for (const [candidateKey, candidateEntry] of next) {
+            if (candidateEntry.scope !== scope) continue;
+            if (
+              doesAccountCooldownEntryApplyToProvider(
+                candidateKey,
+                candidateEntry,
+                provider,
+                identity,
+                evidence,
+              )
+            ) {
+              rawPrevious = candidateEntry;
+              break;
+            }
+          }
+        }
+        const previous =
+          rawPrevious !== undefined &&
+          isStaleInstanceCooldownForIdentity(
+            key,
+            instancePrefix,
+            rawPrevious,
+            identity,
+            currentProfileId,
+          )
+            ? undefined
+            : rawPrevious;
         const recoveredBeforeFailure =
           previous !== undefined &&
           failedAtMs > previous.failedAtMs &&
@@ -1833,6 +2427,7 @@ const make = Effect.gen(function* () {
         next.set(key, {
           instanceId: input.instanceId,
           accountIdentity: identity,
+          ...(currentProfileId === undefined ? {} : { authProfileId: currentProfileId }),
           scope,
           ...(mergedFailedModels.length > 0 ? { failedModels: mergedFailedModels } : {}),
           ...(sourceId === undefined ? {} : { sourceId }),
@@ -1859,18 +2454,148 @@ const make = Effect.gen(function* () {
   const clearCooldown: QuotaRoutingService["Service"]["clearCooldown"] = Effect.fn(
     "QuotaRoutingService.clearCooldown",
   )(function* (input) {
-    const sources = input.sourceId !== undefined ? yield* usageLimitSources.current : [];
+    const needsProviders = input.instanceId !== undefined || input.accountKey !== undefined;
+    const sources =
+      input.sourceId !== undefined || needsProviders ? yield* usageLimitSources.current : [];
     const targetEndpoint =
       input.sourceId !== undefined
         ? sources.find((source) => source.id === input.sourceId)?.endpoint
         : undefined;
+    const providers = needsProviders ? yield* providerRegistry.getProviders : [];
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const evidence = needsProviders
+      ? yield* observeProviders(providers, sources, nowMs)
+      : buildWorkspaceEvidence([], sources);
+    const provider =
+      input.instanceId !== undefined
+        ? providers.find((candidate) => candidate.instanceId === input.instanceId)
+        : undefined;
+    const resolvedIdentity =
+      provider !== undefined ? resolveProviderAccountIdentity(provider, sources) : undefined;
+    const currentProfileId = provider?.auth.profileId?.trim() || undefined;
+    const instancePrefix =
+      input.instanceId !== undefined ? `instance:${input.instanceId}\0` : undefined;
+    const parsedResolvedIdentity =
+      resolvedIdentity?.kind === "single"
+        ? parseSingleAccountIdentityKey(resolvedIdentity.key)
+        : undefined;
+    const parsedAccountFilter =
+      input.accountKey !== undefined && !input.accountKey.startsWith("cpa-pool:")
+        ? parseSingleAccountIdentityKey(input.accountKey)
+        : undefined;
+
     const removedCount = yield* Ref.modify(cooldownsRef, (current) => {
       if (current.size === 0) return [0, current] as const;
-      const next = new Map(current);
+      const promoted = promoteEnrichedCooldowns(current, evidence);
+      const next = promoted ?? new Map(current);
       let removed = 0;
+      let mutated = promoted !== null;
+
+      const handleWorkspaceAliasClear = (
+        key: string,
+        entry: CooldownEntry,
+        driver: string,
+        email: string,
+        targetWorkspaceId: string,
+        targetInstanceId: ProviderInstanceId | undefined,
+      ): boolean => {
+        const unenrichedAccountKey = `${driver}:email:${email}:`;
+        const isUnenrichedSiblingInstance =
+          key.startsWith("instance:") &&
+          entry.accountIdentity.kind === "single" &&
+          entry.accountIdentity.key === unenrichedAccountKey &&
+          entry.instanceId !== targetInstanceId;
+        const isUnenrichedSharedKey = key.startsWith(`${unenrichedAccountKey}\0`);
+        if (!isUnenrichedSiblingInstance && !isUnenrichedSharedKey) return false;
+        const ownerWs = resolveEntryEffectiveWorkspace(entry, evidence) ?? "";
+        if (ownerWs !== "") {
+          if (ownerWs === targetWorkspaceId && targetWorkspaceId !== "") {
+            next.delete(key);
+            removed += 1;
+            mutated = true;
+            return true;
+          }
+          return false;
+        }
+        if (targetInstanceId !== undefined && entry.instanceId === targetInstanceId) {
+          next.delete(key);
+          removed += 1;
+          mutated = true;
+          return true;
+        }
+        if (
+          doesUnenrichedEmailEntryApplyToWorkspace(
+            entry,
+            driver,
+            email,
+            targetWorkspaceId,
+            targetInstanceId,
+            evidence,
+          )
+        ) {
+          // Record scoped clear without deleting another instance's un-enriched entry globally.
+          if (targetWorkspaceId !== "") {
+            const clearedWorkspaces = new Set(entry.clearedWorkspaces);
+            clearedWorkspaces.add(targetWorkspaceId);
+            next.set(key, { ...entry, clearedWorkspaces });
+          } else if (targetInstanceId !== undefined) {
+            const clearedInstanceIds = new Set(entry.clearedInstanceIds);
+            clearedInstanceIds.add(targetInstanceId);
+            next.set(key, { ...entry, clearedInstanceIds });
+          } else {
+            return false;
+          }
+          removed += 1;
+          mutated = true;
+          return true;
+        }
+        return false;
+      };
+
       for (const [key, entry] of next) {
-        const matchesInstance =
-          input.instanceId !== undefined && entry.instanceId === input.instanceId;
+        if (input.instanceId !== undefined) {
+          const isSameInstanceOwnedKey =
+            entry.instanceId === input.instanceId &&
+            (key.startsWith(instancePrefix!) ||
+              resolvedIdentity === undefined ||
+              (!isConfirmedAccountSwitch(entry.accountIdentity, resolvedIdentity) &&
+                !(
+                  entry.authProfileId !== undefined &&
+                  currentProfileId !== undefined &&
+                  entry.authProfileId !== currentProfileId &&
+                  !sameVerifiedAccount(entry.accountIdentity, resolvedIdentity)
+                )));
+          if (isSameInstanceOwnedKey) {
+            next.delete(key);
+            removed += 1;
+            mutated = true;
+            continue;
+          }
+          if (
+            resolvedIdentity !== undefined &&
+            key.startsWith(`${resolvedIdentity.key}\0`) &&
+            !(parsedResolvedIdentity?.kind === "email" && parsedResolvedIdentity.workspaceId === "")
+          ) {
+            next.delete(key);
+            removed += 1;
+            mutated = true;
+            continue;
+          }
+          if (
+            parsedResolvedIdentity?.kind === "email" &&
+            handleWorkspaceAliasClear(
+              key,
+              entry,
+              parsedResolvedIdentity.driver,
+              parsedResolvedIdentity.email,
+              parsedResolvedIdentity.workspaceId,
+              input.instanceId,
+            )
+          ) {
+            continue;
+          }
+        }
+
         const matchesSource =
           input.sourceId !== undefined &&
           (entry.sourceId === input.sourceId ||
@@ -1878,14 +2603,40 @@ const make = Effect.gen(function* () {
             (targetEndpoint !== undefined &&
               (entry.sourceEndpoint === targetEndpoint ||
                 entry.accountIdentity.key === `cpa-pool:${targetEndpoint}`)));
-        const matchesAccount =
-          input.accountKey !== undefined && entry.accountIdentity.key === input.accountKey;
-        if (matchesInstance || matchesSource || matchesAccount) {
+        if (matchesSource) {
           next.delete(key);
           removed += 1;
+          mutated = true;
+          continue;
+        }
+
+        if (input.accountKey !== undefined) {
+          if (
+            entry.accountIdentity.key === input.accountKey ||
+            key.startsWith(`${input.accountKey}\0`)
+          ) {
+            next.delete(key);
+            removed += 1;
+            mutated = true;
+            continue;
+          }
+          if (
+            parsedAccountFilter?.kind === "email" &&
+            parsedAccountFilter.workspaceId !== "" &&
+            handleWorkspaceAliasClear(
+              key,
+              entry,
+              parsedAccountFilter.driver,
+              parsedAccountFilter.email,
+              parsedAccountFilter.workspaceId,
+              undefined,
+            )
+          ) {
+            continue;
+          }
         }
       }
-      return [removed, removed > 0 ? next : current] as const;
+      return [removed, mutated ? next : current] as const;
     });
     if (removedCount > 0) {
       yield* Effect.logInfo("Quota cooldown cleared").pipe(
@@ -1906,20 +2657,41 @@ const make = Effect.gen(function* () {
     const providers = yield* providerRegistry.getProviders;
     const sources = yield* usageLimitSources.current;
     const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const evidence = yield* observeProviders(providers, sources, nowMs);
     const provider = providers.find((candidate) => candidate.instanceId === instanceId);
     const identity = provider
       ? resolveProviderAccountIdentity(provider, sources)
       : { key: `instance:${instanceId}`, kind: "single" as const };
+    const currentProfileId = provider?.auth.profileId?.trim() || undefined;
     const instancePrefix = `instance:${instanceId}\0`;
-    const identityPrefix = `${identity.key}\0`;
+    const parsedIdentity =
+      identity.kind === "single" ? parseSingleAccountIdentityKey(identity.key) : undefined;
 
-    // Match the exact key prefixes activeCooldownFor consults, and prune probe-confirmed recoveries.
+    // Match the exact key rules activeCooldownFor consults, and prune probe-confirmed recoveries.
     const active = yield* Ref.modify(cooldownsRef, (current) => {
+      const promoted = promoteEnrichedCooldowns(current, evidence);
+      const source = promoted ?? current;
       const activeMap = new Map<string, number>();
-      let next: Map<string, CooldownEntry> | null = null;
-      for (const [key, entry] of current) {
-        if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
+      let next: Map<string, CooldownEntry> | null = promoted;
+      for (const [key, entry] of source) {
+        const isInstanceKey = key.startsWith(instancePrefix);
+        if (
+          !isInstanceKey &&
+          !(provider !== undefined
+            ? doesAccountCooldownEntryApplyToProvider(key, entry, provider, identity, evidence)
+            : key.startsWith(`${identity.key}\0`))
+        ) {
+          continue;
+        }
         if (entry.cooldownUntilMs <= nowMs) continue;
+        const isAliasKey = !isInstanceKey && !key.startsWith(`${identity.key}\0`);
+        if (
+          isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity, currentProfileId)
+        ) {
+          next ??= new Map(source);
+          next.delete(key);
+          continue;
+        }
         if (
           provider !== undefined &&
           cooldownClearedByFreshProbeForScope(
@@ -1931,8 +2703,21 @@ const make = Effect.gen(function* () {
             DEFAULT_MAX_AGE_MS,
           )
         ) {
-          next ??= new Map(current);
-          next.delete(key);
+          if (!isAliasKey) {
+            next ??= new Map(source);
+            next.delete(key);
+          } else if (parsedIdentity?.kind === "email") {
+            next ??= new Map(source);
+            if (parsedIdentity.workspaceId !== "") {
+              const clearedWorkspaces = new Set(entry.clearedWorkspaces);
+              clearedWorkspaces.add(parsedIdentity.workspaceId);
+              next.set(key, { ...entry, clearedWorkspaces });
+            } else {
+              const clearedInstanceIds = new Set(entry.clearedInstanceIds);
+              clearedInstanceIds.add(instanceId);
+              next.set(key, { ...entry, clearedInstanceIds });
+            }
+          }
           continue;
         }
         activeMap.set(
@@ -2017,6 +2802,9 @@ const make = Effect.gen(function* () {
       }
 
       // Diagnostic reads stay strictly read-only so observing status never mutates shared cooldown state.
+      const observedWorkspaces = yield* Ref.get(observedWorkspacesRef);
+      const evidence = buildWorkspaceEvidence(providers, sources, observedWorkspaces);
+      const effectiveCooldowns = promoteEnrichedCooldowns(cooldowns, evidence) ?? cooldowns;
       const driverOrdinals = new Map<string, number>();
       const accounts: Array<QuotaRoutingAccountSnapshot> = routableProviders.map((provider) => {
         const ordinal = (driverOrdinals.get(provider.driver) ?? 0) + 1;
@@ -2029,8 +2817,8 @@ const make = Effect.gen(function* () {
         const billingKind = resolveProviderBillingKind(instanceConfig, provider.driver);
         const routingPriority = instanceConfig?.routingPriority ?? null;
         const identity = resolveProviderAccountIdentity(provider, sources);
+        const currentProfileId = provider.auth.profileId?.trim() || undefined;
         const instancePrefix = `instance:${provider.instanceId}\0`;
-        const identityPrefix = `${identity.key}\0`;
 
         const scopeMap = new Map<
           QuotaRoutingCooldownScope,
@@ -2040,19 +2828,32 @@ const make = Effect.gen(function* () {
             consecutiveFailures: number;
           }
         >();
-        for (const [key, entry] of cooldowns) {
-          if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
+        for (const [key, entry] of effectiveCooldowns) {
+          const isInstanceKey = key.startsWith(instancePrefix);
+          if (
+            !isInstanceKey &&
+            !doesAccountCooldownEntryApplyToProvider(key, entry, provider, identity, evidence)
+          ) {
+            continue;
+          }
           if (entry.cooldownUntilMs <= nowMs) continue;
           if (
-            provider.enabled &&
-            cooldownClearedByFreshProbeForScope(
+            isStaleInstanceCooldownForIdentity(
+              key,
+              instancePrefix,
               entry,
-              provider,
-              sources,
-              settings,
-              nowMs,
-              DEFAULT_MAX_AGE_MS,
-            )
+              identity,
+              currentProfileId,
+            ) ||
+            (provider.enabled &&
+              cooldownClearedByFreshProbeForScope(
+                entry,
+                provider,
+                sources,
+                settings,
+                nowMs,
+                DEFAULT_MAX_AGE_MS,
+              ))
           ) {
             continue;
           }

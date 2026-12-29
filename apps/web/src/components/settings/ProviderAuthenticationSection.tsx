@@ -56,20 +56,52 @@ export function ProviderAuthenticationSection({
   const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, commands);
   const [methodId, setMethodId] = useState("");
   const [draft, setDraft] = useState({ id: "", values: {} as Record<string, string> });
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{
+    readonly version: number;
+    readonly message: string;
+  } | null>(null);
   const [pending, setPending] = useState(false);
   const pendingRef = useRef(false);
   const terminalQueue = useRef<ProviderAuthRespondInput[]>([]);
   const terminalSending = useRef(false);
   const auth = query.data;
   const interaction = auth?.interaction;
-  const active =
-    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
   const reauthRequired = isProviderReauthRequired(provider);
   const signedIn =
     !reauthRequired &&
     (provider.auth.status === "authenticated" ||
       (provider.auth.status === "unknown" && auth?.phase === "succeeded"));
+  const active =
+    auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
+  const errorResetKey = [
+    environmentId,
+    instanceId,
+    provider.auth.email?.trim() ?? "",
+    provider.auth.profileId?.trim() ?? "",
+    provider.auth.workspaceId?.trim() ?? "",
+    provider.auth.label?.trim() ?? "",
+    auth?.flowId ?? "",
+    auth?.phase ?? "",
+    signedIn ? "1" : "0",
+    reauthRequired ? "1" : "0",
+  ].join("\0");
+  const [errorEpoch, setErrorEpoch] = useState({ key: errorResetKey, version: 0 });
+  const currentErrorVersion =
+    errorEpoch.key === errorResetKey ? errorEpoch.version : errorEpoch.version + 1;
+  if (errorEpoch.key !== errorResetKey) {
+    setErrorEpoch({ key: errorResetKey, version: currentErrorVersion });
+    if (errorState !== null) setErrorState(null);
+  }
+  const error =
+    errorState !== null && errorState.version === currentErrorVersion ? errorState.message : null;
+  const reportError = (version: number, message: string) =>
+    setErrorState((previous) =>
+      previous !== null && previous.version > version ? previous : { version, message },
+    );
+  const clearErrorForVersion = (version: number) =>
+    setErrorState((previous) =>
+      previous !== null && previous.version > version ? previous : null,
+    );
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -129,23 +161,25 @@ export function ProviderAuthenticationSection({
 
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
+    const actionVersion = currentErrorVersion;
     pendingRef.current = true;
     setPending(true);
-    setError(null);
+    clearErrorForVersion(actionVersion);
     let succeeded = false;
     try {
       const result = await command();
       if (result._tag === "Success") succeeded = true;
       else if (!isAtomCommandInterrupted(result)) {
         const failure = squashAtomCommandFailure(result);
-        setError(
+        reportError(
+          actionVersion,
           failure instanceof Error
             ? (thrownErrorMessage(failure, m) ?? failure.message)
             : gt("Provider sign-in failed. Try again."),
         );
       }
     } catch {
-      setError(gt("Provider sign-in failed. Try again."));
+      reportError(actionVersion, gt("Provider sign-in failed. Try again."));
     }
     pendingRef.current = false;
     setPending(false);
@@ -164,8 +198,12 @@ export function ProviderAuthenticationSection({
 
   async function openBrowser() {
     if (!url || readOnly) return;
+    const actionVersion = currentErrorVersion;
     if (!isWebUrl(url)) {
-      setError(gt("This sign-in link is not a web address, so it was not opened."));
+      reportError(
+        actionVersion,
+        gt("This sign-in link is not a web address, so it was not opened."),
+      );
       return;
     }
     const requiresConsent = interaction?.type === "browser" && interaction.requiresConsent;
@@ -179,10 +217,13 @@ export function ProviderAuthenticationSection({
       }
       if (pending) pending.location.href = url;
       else await ensureLocalApi().shell.openExternal(url);
-      setError(null);
+      clearErrorForVersion(actionVersion);
     } catch {
       pending?.close();
-      setError(gt("Could not open the sign-in page. Copy the link and open it in your browser."));
+      reportError(
+        actionVersion,
+        gt("Could not open the sign-in page. Copy the link and open it in your browser."),
+      );
     }
   }
 
@@ -264,6 +305,7 @@ export function ProviderAuthenticationSection({
                       variant="ghost-muted"
                       disabled={disabled}
                       onClick={() => {
+                        const actionVersion = currentErrorVersion;
                         // Copy during the click to retain clipboard activation; consent must still be
                         // recorded before use.
                         const copied = writeTextToClipboard(url, {
@@ -279,7 +321,9 @@ export function ProviderAuthenticationSection({
                           await copied;
                           if (interaction?.type === "browser" && interaction.requiresConsent)
                             await send({ type: "browser", action: "accept" });
-                        })().catch(() => setError(gt("Could not copy the sign-in link.")));
+                        })().catch(() =>
+                          reportError(actionVersion, gt("Could not copy the sign-in link.")),
+                        );
                       }}
                     >
                       <CopyIcon />
@@ -459,6 +503,7 @@ export function ProviderAuthenticationSection({
                         });
                       }
                       if (terminalSending.current) return;
+                      const actionVersion = currentErrorVersion;
                       terminalSending.current = true;
                       void (async () => {
                         while (terminalQueue.current.length > 0) {
@@ -467,14 +512,20 @@ export function ProviderAuthenticationSection({
                           if (result._tag !== "Success") {
                             terminalQueue.current = [];
                             if (!isAtomCommandInterrupted(result))
-                              setError(gt("The provider sign-in terminal is no longer available."));
+                              reportError(
+                                actionVersion,
+                                gt("The provider sign-in terminal is no longer available."),
+                              );
                             break;
                           }
                         }
                       })()
                         .catch(() => {
                           terminalQueue.current = [];
-                          setError(gt("Could not send input to the provider sign-in terminal."));
+                          reportError(
+                            actionVersion,
+                            gt("Could not send input to the provider sign-in terminal."),
+                          );
                         })
                         .finally(() => {
                           terminalSending.current = false;
@@ -586,9 +637,22 @@ export function ProviderAuthenticationSection({
               </form>
             ) : null}
             {error || query.error ? (
-              <p role="alert" className="py-2 text-xs text-destructive">
-                {error ?? query.error}
-              </p>
+              <div className="grid gap-2 py-2">
+                <p role="alert" className="text-xs text-destructive">
+                  {error ?? query.error}
+                </p>
+                {query.error ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="w-fit"
+                    onClick={() => query.refresh()}
+                  >
+                    <T>Retry</T>
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </>
         ) : null}

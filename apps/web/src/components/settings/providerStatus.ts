@@ -51,7 +51,7 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
 }
 
 const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
-  /\b(?:http[\s]+)?(?:403|5\d\d)\b/i,
+  /\b(?:http[\s]+)?(?:403|429|5\d\d)\b/i,
   /\bforbidden\b/i,
   /\bservice[\s]+unavailable\b/i,
   /\bbad[\s]+gateway\b/i,
