@@ -588,16 +588,17 @@ describe("LiveRunWatchdogService", () => {
         yield* runMigrations();
         const sql = yield* SqlClient.SqlClient;
 
-        // Account-level open circuit + expired model-level row on the same account_key.
+        // Account-level open circuit under scope='*' with non-empty failed_models_json +
+        // expired model-level row on the same account_key.
         yield* sql`
           INSERT INTO quota_account_health (
             entity_key, scope, instance_id, account_key, account_kind, failed_models_json,
             failed_at_ms, cooldown_until_ms, consecutive_failures, failure_kind,
-            circuit_state, circuit_failure_count, updated_at_ms
+            circuit_state, circuit_failure_count, circuit_opened_at_ms, circuit_half_open_until_ms, updated_at_ms
           ) VALUES (
-            'acct-1:account', 'default', 'codex', 'acct-1', 'oauth', NULL,
+            'acct-1:account', '*', 'codex', 'acct-1', 'oauth', '["gpt-6.2-sol"]',
             ${nowMs}, ${nowMs + 60_000}, 3, 'quota',
-            'open', 3, ${nowMs}
+            'open', 3, ${nowMs}, ${nowMs + 60_000}, ${nowMs}
           )
         `;
         yield* sql`
@@ -676,6 +677,73 @@ describe("LiveRunWatchdogService", () => {
           const episodes = yield* watchdog.listStallEpisodes(threadId);
           assert.strictEqual(episodes.length, 1);
           assert.strictEqual(episodes[0]?.stageReached, "hard_stopped");
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "aborts Tier 3 commit via EventSink onlyIf guard when approval arrives concurrently",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME_ISO));
+        yield* runMigrations();
+        const sql = yield* SqlClient.SqlClient;
+
+        const threadId = ThreadId.make("thread-wd-late-approval");
+        const runId = RunId.make("run-wd-late-approval");
+        const providerTurnId = ProviderTurnId.make("pturn-wd-late-approval");
+        yield* seedRunningThread({
+          threadId,
+          runId,
+          attemptId: RunAttemptId.make("attempt-wd-late-approval"),
+          providerSessionId: ProviderSessionId.make("ps-wd-late-approval"),
+          providerThreadId: ProviderThreadId.make("pt-wd-late-approval"),
+          providerTurnId,
+          startedAtIso: BASE_TIME_ISO,
+        });
+
+        const publishedCount = yield* Ref.make(0);
+        const layer = LiveRunWatchdogService.layerWithThresholds(TEST_THRESHOLDS).pipe(
+          Layer.provide(ProjectionStore.layer),
+          Layer.provide(
+            Layer.mock(EventSink.EventSinkV2)({
+              writeWithEffects: (input) =>
+                Effect.gen(function* () {
+                  // Inject a late-arriving approval right before EventSink evaluates onlyIf.
+                  yield* sql`
+                  INSERT OR REPLACE INTO orchestration_v2_projection_runtime_requests (
+                    runtime_request_id, thread_id, node_id, provider_turn_id, kind, status,
+                    created_at, resolved_at, payload_json
+                  ) VALUES (
+                    'req-late-1', ${threadId}, ${NodeId.make(`node:${runId}`)}, ${providerTurnId},
+                    'command_execution', 'pending', ${BASE_TIME_ISO}, NULL, '{}'
+                  )
+                `.pipe(Effect.orDie);
+                  const allowed = input.onlyIf === undefined ? true : yield* input.onlyIf;
+                  if (!allowed) return [];
+                  yield* Ref.update(publishedCount, (n) => n + input.events.length);
+                  return input.events.map((event) => ({ sequence: 1, event })) as never;
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({
+              interruptAndAwaitTerminal: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* LiveRunWatchdogService.LiveRunWatchdogService;
+          yield* TestClock.adjust("120 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("30 seconds");
+          yield* watchdog.sweep;
+          yield* TestClock.adjust("15 seconds");
+          const s3 = yield* watchdog.sweep;
+          assert.strictEqual(s3.stalledTerminalized, 0);
+          assert.strictEqual(yield* Ref.get(publishedCount), 0);
+          assert.strictEqual((yield* watchdog.listStallEpisodes(threadId)).length, 0);
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

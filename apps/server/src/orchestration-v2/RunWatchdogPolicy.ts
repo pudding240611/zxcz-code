@@ -38,7 +38,7 @@ export interface LiveRunWatchdogSnapshot {
   readonly activeAttemptId?: RunAttemptId | null | undefined;
   readonly runStatus: "preparing" | "starting" | "running";
   readonly startedAtMs: number;
-  readonly attemptStartedAtMs?: number | undefined;
+  readonly attemptStartedAtMs?: number | null | undefined;
   readonly hasFirstProgressEvent: boolean;
   readonly lastProgressAtMs: number;
   readonly awaitingHuman: boolean;
@@ -49,6 +49,7 @@ export interface LiveRunWatchdogSnapshot {
 export interface RunWatchdogTrackState {
   readonly runId: RunId;
   readonly trackedAttemptId: RunAttemptId | null;
+  readonly trackedAttemptObservedAtMs: number;
   readonly stage: WatchdogStage;
   readonly pausedDurationMs: number;
   readonly awaitingHumanSinceMs: number | null;
@@ -100,10 +101,12 @@ export interface RunWatchdogDecision {
 function initialRunWatchdogTrackState(
   runId: RunId,
   trackedAttemptId: RunAttemptId | null,
+  observedAtMs: number,
 ): RunWatchdogTrackState {
   return {
     runId,
     trackedAttemptId,
+    trackedAttemptObservedAtMs: observedAtMs,
     stage: "monitoring",
     pausedDurationMs: 0,
     awaitingHumanSinceMs: null,
@@ -119,13 +122,24 @@ function initialRunWatchdogTrackState(
 
 function detectStallReason(input: {
   readonly snapshot: LiveRunWatchdogSnapshot;
+  readonly trackedAttemptObservedAtMs: number;
   readonly pausedDurationMs: number;
   readonly lastResumedFromHumanAtMs: number | null;
   readonly nowMs: number;
   readonly thresholds: RunWatchdogThresholds;
 }): StallReason | null {
-  const { snapshot, pausedDurationMs, lastResumedFromHumanAtMs, nowMs, thresholds } = input;
-  const attemptStartedAtMs = snapshot.attemptStartedAtMs ?? snapshot.startedAtMs;
+  const {
+    snapshot,
+    trackedAttemptObservedAtMs,
+    pausedDurationMs,
+    lastResumedFromHumanAtMs,
+    nowMs,
+    thresholds,
+  } = input;
+  const attemptStartedAtMs =
+    snapshot.attemptStartedAtMs === undefined
+      ? snapshot.startedAtMs
+      : (snapshot.attemptStartedAtMs ?? trackedAttemptObservedAtMs);
   const totalActiveRuntimeMs = Math.max(0, nowMs - snapshot.startedAtMs - pausedDurationMs);
   if (totalActiveRuntimeMs >= thresholds.maxRuntimeMs) {
     return "max_runtime_exceeded";
@@ -213,7 +227,7 @@ export function evaluateRunWatchdog(input: {
   let state =
     input.trackState !== undefined && input.trackState.trackedAttemptId === currentAttemptId
       ? input.trackState
-      : initialRunWatchdogTrackState(snapshot.runId, currentAttemptId);
+      : initialRunWatchdogTrackState(snapshot.runId, currentAttemptId, nowMs);
 
   if (state.stage === "stalled_terminal") {
     return { nextState: state, action: { type: "noop", reason: "already_terminal" } };
@@ -315,6 +329,7 @@ export function evaluateRunWatchdog(input: {
 
   const stallReason = detectStallReason({
     snapshot,
+    trackedAttemptObservedAtMs: state.trackedAttemptObservedAtMs,
     pausedDurationMs: state.pausedDurationMs,
     lastResumedFromHumanAtMs: state.lastResumedFromHumanAtMs,
     nowMs,

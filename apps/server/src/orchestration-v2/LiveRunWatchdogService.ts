@@ -189,6 +189,35 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
         if (ownerRunId !== undefined && ownerRunId !== null && ownerRunId !== input.runId) {
           return "inactive" as const;
         }
+        const liveProxy = remoteRoutes.get(input.threadId);
+        if (
+          liveProxy !== null &&
+          liveProxy !== undefined &&
+          typeof liveProxy.exportPendingState === "function"
+        ) {
+          const pendingStateResult = yield* Effect.try({
+            try: () => liveProxy.exportPendingState!(),
+            catch: () => "error" as const,
+          }).pipe(Effect.orElseSucceed(() => "error" as const));
+          if (pendingStateResult === "error") {
+            return "unknown" as const;
+          }
+          if (
+            pendingStateResult.activeJobIds.length > 0 ||
+            (pendingStateResult.pendingExecutions?.length ?? 0) > 0 ||
+            pendingStateResult.hasInFlightExecute === true ||
+            pendingStateResult.hasInFlightMutation === true
+          ) {
+            return "active" as const;
+          }
+          if (
+            pendingStateResult.uncertainExecute === true ||
+            pendingStateResult.uncertainMutation === true ||
+            (pendingStateResult.contradictedJobIds?.length ?? 0) > 0
+          ) {
+            return "unknown" as const;
+          }
+        }
         const localActiveJob = yield* sql<{ readonly active_job: number }>`
           SELECT EXISTS (
             SELECT 1
@@ -208,14 +237,7 @@ export const layerRemoteActiveJobProbeFromSessions = Layer.effect(
         if (localActiveJob === true) {
           return "active" as const;
         }
-        // When a remote route is live/pending-stop for this run but no local tool item proves
-        // runner-side quiet jobs have finished, treat as "unknown" so bounded lease protects it.
-        const liveProxy = remoteRoutes.get(input.threadId);
-        if (
-          localActiveJob === null ||
-          hasPendingStop ||
-          (liveProxy !== null && liveProxy !== undefined)
-        ) {
+        if (localActiveJob === null || hasPendingStop) {
           return "unknown" as const;
         }
         return "inactive" as const;
@@ -235,8 +257,8 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
         }
         const now = yield* DateTime.now;
         const nowMs = DateTime.toEpochMillis(now);
-        // Aggregate per distinct account_key so an expired model-level row on the same account
-        // cannot mask an active account-level open circuit or cooldown.
+        // Aggregate per distinct account_key, treating scope = '*' or empty failed_models_json as
+        // account-level blocks and ignoring stale open circuits whose cooldown/open window expired.
         return yield* sql<{
           readonly total_accounts: number;
           readonly blocked_accounts: number;
@@ -250,7 +272,8 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
               MAX(
                 CASE
                   WHEN (
-                    failed_models_json IS NULL
+                    scope = '*'
+                    OR failed_models_json IS NULL
                     OR failed_models_json = ''
                     OR failed_models_json = '[]'
                   )
@@ -259,8 +282,12 @@ export const layerUpstreamHealthProbeFromSql = Layer.effect(
                     OR (
                       circuit_state = 'open'
                       AND (
-                        circuit_half_open_until_ms IS NULL
-                        OR circuit_half_open_until_ms > ${nowMs}
+                        (circuit_half_open_until_ms IS NOT NULL AND circuit_half_open_until_ms > ${nowMs})
+                        OR (
+                          circuit_half_open_until_ms IS NULL
+                          AND circuit_opened_at_ms IS NOT NULL
+                          AND circuit_opened_at_ms + 60000 > ${nowMs}
+                        )
                       )
                     )
                   )
@@ -345,7 +372,19 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
               )
           )
         ) AS waiting
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly waiting: number }>));
+      `.pipe(
+        // Fail safe on SQL read errors: never treat a failed guard check as "not waiting".
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("orchestration-v2.watchdog.human-wait-check-failed", {
+              threadId: candidate.threadId,
+              runId: candidate.runId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as([{ waiting: 1 } as const])),
+        ),
+        Effect.orElseSucceed(() => [{ waiting: 1 } as const]),
+      );
       return rows[0]?.waiting === 1;
     },
   );
@@ -569,6 +608,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     }
 
     const turnControl = turnControlOpt.value;
+    const shouldAbortStop = hasPendingHumanWaitForRun(current);
     let remoteStopConfirmed: boolean | null = null;
 
     if (
@@ -585,6 +625,7 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           providerTurnId: current.providerTurnId,
           interruptedAttemptId: current.activeAttemptId,
           routeOwnerRunId: current.runId,
+          shouldAbort: shouldAbortStop,
         })
         .pipe(
           Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
@@ -600,6 +641,9 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           ),
           Effect.orElseSucceed(() => false),
         );
+      if (yield* shouldAbortStop) {
+        return false;
+      }
       remoteStopConfirmed = confirmed;
       yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
         new Map(map).set(current.runId, confirmed),
@@ -610,13 +654,18 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
         remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
         remoteRoutes.getStopTargetOwnerRunId(current.threadId) === current.runId;
       if (explicitOwnerMatch) {
-        const confirmed = yield* turnControl
+        let matchedOwner: boolean | null = null;
+        const completed = yield* turnControl
           .stopRemoteWorkspace({
             threadId: current.threadId,
             targetRunId: current.runId,
             routeOwnerRunId: current.runId,
             warnRunId: current.runId,
             strictOwnerMatch: true,
+            shouldAbort: shouldAbortStop,
+            onOutcome: (outcome) => {
+              matchedOwner = outcome.matchedOwner;
+            },
           })
           .pipe(
             Effect.timeoutOption(EXTERNAL_ACTION_TIMEOUT),
@@ -632,10 +681,16 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
             ),
             Effect.orElseSucceed(() => false),
           );
-        remoteStopConfirmed = confirmed;
-        yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
-          new Map(map).set(current.runId, confirmed),
-        );
+        if (yield* shouldAbortStop) {
+          return false;
+        }
+        // Only record remoteStopConfirmed = true when the route owner actually matched.
+        if (matchedOwner === true) {
+          remoteStopConfirmed = completed;
+          yield* Ref.update(remoteStopConfirmedByRunRef, (map) =>
+            new Map(map).set(current.runId, completed),
+          );
+        }
       }
     }
 
@@ -765,71 +820,74 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
           Effect.orElseSucceed(() => null),
         );
 
-      if (childRecords !== null) {
-        for (const attempt of childRecords.attempts) {
-          if (
-            attempt.runId === storedRun.id &&
-            (attempt.status === "pending" || attempt.status === "running")
-          ) {
-            events.push({
-              id: EventId.make(`event:watchdog-stalled-attempt:${attempt.id}:${nowMs}`),
-              type: "run-attempt.updated",
-              threadId: input.candidate.threadId,
-              runId: storedRun.id,
-              nodeId: attempt.rootNodeId,
-              providerInstanceId: storedRun.providerInstanceId,
-              occurredAt: input.now,
-              payload: {
-                ...attempt,
-                status: "failed",
-                completedAt: input.now,
-              },
-            });
-          }
+      if (childRecords === null) {
+        // Defer terminalization rather than committing a failed run with dangling running children.
+        return false;
+      }
+
+      for (const attempt of childRecords.attempts) {
+        if (
+          attempt.runId === storedRun.id &&
+          (attempt.status === "pending" || attempt.status === "running")
+        ) {
+          events.push({
+            id: EventId.make(`event:watchdog-stalled-attempt:${attempt.id}:${nowMs}`),
+            type: "run-attempt.updated",
+            threadId: input.candidate.threadId,
+            runId: storedRun.id,
+            nodeId: attempt.rootNodeId,
+            providerInstanceId: storedRun.providerInstanceId,
+            occurredAt: input.now,
+            payload: {
+              ...attempt,
+              status: "failed",
+              completedAt: input.now,
+            },
+          });
         }
-        for (const node of childRecords.nodes) {
-          if (
-            node.runId === storedRun.id &&
-            (node.id === storedRun.rootNodeId || node.rootNodeId === storedRun.rootNodeId) &&
-            (node.status === "pending" || node.status === "running" || node.status === "waiting")
-          ) {
-            events.push({
-              id: EventId.make(`event:watchdog-stalled-node:${node.id}:${nowMs}`),
-              type: "node.updated",
-              threadId: input.candidate.threadId,
-              runId: storedRun.id,
-              nodeId: node.id,
-              providerInstanceId: storedRun.providerInstanceId,
-              occurredAt: input.now,
-              payload: {
-                ...node,
-                status: "failed",
-                completedAt: input.now,
-              },
-            });
-          }
+      }
+      for (const node of childRecords.nodes) {
+        if (
+          node.runId === storedRun.id &&
+          (node.id === storedRun.rootNodeId || node.rootNodeId === storedRun.rootNodeId) &&
+          (node.status === "pending" || node.status === "running" || node.status === "waiting")
+        ) {
+          events.push({
+            id: EventId.make(`event:watchdog-stalled-node:${node.id}:${nowMs}`),
+            type: "node.updated",
+            threadId: input.candidate.threadId,
+            runId: storedRun.id,
+            nodeId: node.id,
+            providerInstanceId: storedRun.providerInstanceId,
+            occurredAt: input.now,
+            payload: {
+              ...node,
+              status: "failed",
+              completedAt: input.now,
+            },
+          });
         }
-        for (const turn of childRecords.providerTurns) {
-          if (
-            turn.runAttemptId !== null &&
-            turn.runAttemptId === storedRun.activeAttemptId &&
-            (turn.status === "pending" || turn.status === "running")
-          ) {
-            events.push({
-              id: EventId.make(`event:watchdog-stalled-turn:${turn.id}:${nowMs}`),
-              type: "provider-turn.updated",
-              threadId: input.candidate.threadId,
-              runId: storedRun.id,
-              nodeId: turn.nodeId,
-              providerInstanceId: storedRun.providerInstanceId,
-              occurredAt: input.now,
-              payload: {
-                ...turn,
-                status: "failed",
-                completedAt: input.now,
-              },
-            });
-          }
+      }
+      for (const turn of childRecords.providerTurns) {
+        if (
+          turn.runAttemptId !== null &&
+          turn.runAttemptId === storedRun.activeAttemptId &&
+          (turn.status === "pending" || turn.status === "running")
+        ) {
+          events.push({
+            id: EventId.make(`event:watchdog-stalled-turn:${turn.id}:${nowMs}`),
+            type: "provider-turn.updated",
+            threadId: input.candidate.threadId,
+            runId: storedRun.id,
+            nodeId: turn.nodeId,
+            providerInstanceId: storedRun.providerInstanceId,
+            occurredAt: input.now,
+            payload: {
+              ...turn,
+              status: "failed",
+              completedAt: input.now,
+            },
+          });
         }
       }
 
@@ -902,10 +960,65 @@ const makeLiveRunWatchdog = Effect.fn("LiveRunWatchdogService.make")(function* (
     },
   );
 
+  // Reconcile any watchdog-terminalized failed run whose StallEpisode row was lost to a crash
+  // between EventSink commit and recordStallEpisode.
+  const reconcileMissingStallEpisodes = Effect.fn(
+    "LiveRunWatchdogService.reconcileMissingStallEpisodes",
+  )(function* (now: DateTime.Utc) {
+    const nowMs = DateTime.toEpochMillis(now);
+    const createdAt = DateTime.formatIso(now);
+    const missing = yield* sql<{
+      readonly thread_id: string;
+      readonly run_id: string;
+      readonly detail: string | null;
+    }>`
+      SELECT ti.thread_id, ti.run_id,
+        json_extract(ti.payload_json, '$.failure.message') AS detail
+      FROM orchestration_v2_projection_turn_items ti
+      INNER JOIN orchestration_v2_projection_runs r
+        ON r.run_id = ti.run_id AND r.status = 'failed'
+      LEFT JOIN orchestration_v2_stall_episodes ep
+        ON ep.run_id = ti.run_id
+      WHERE ti.type = 'error'
+        AND ti.status = 'failed'
+        AND json_valid(ti.payload_json)
+        AND json_extract(ti.payload_json, '$.failure.code') = 'stalled_terminal'
+        AND ep.run_id IS NULL
+      LIMIT 32
+    `.pipe(
+      Effect.orElseSucceed(
+        () =>
+          [] as ReadonlyArray<{
+            readonly thread_id: string;
+            readonly run_id: string;
+            readonly detail: string | null;
+          }>,
+      ),
+    );
+    for (const row of missing) {
+      const threadId = ThreadId.make(row.thread_id);
+      const runId = RunId.make(row.run_id);
+      const recent = yield* countRecentStallEpisodes(threadId, nowMs).pipe(
+        Effect.orElseSucceed(() => 0),
+      );
+      yield* sql`
+        INSERT OR IGNORE INTO orchestration_v2_stall_episodes (
+          episode_id, thread_id, run_id, stall_reason, stage_reached,
+          remote_stop_confirmed, loop_circuit_tripped, detail, detected_at_ms, created_at, resolved_at
+        ) VALUES (
+          ${`stall:${runId}`}, ${threadId}, ${runId}, 'idle_timeout', 'stalled_terminal',
+          NULL, ${recent + 1 >= thresholds.maxConsecutiveStallEpisodes ? 1 : 0},
+          ${row.detail ?? "Run stalled (reconciled)."}, ${nowMs}, ${createdAt}, NULL
+        )
+      `.pipe(Effect.orElseSucceed(() => undefined));
+    }
+  });
+
   const sweep = Effect.fn("LiveRunWatchdogService.sweep", { attributes: routineSpan })(
     function* () {
       const now = yield* DateTime.now;
       const nowMs = DateTime.toEpochMillis(now);
+      yield* reconcileMissingStallEpisodes(now);
       const candidates =
         projections.listLiveRunWatchdogCandidates === undefined
           ? []
