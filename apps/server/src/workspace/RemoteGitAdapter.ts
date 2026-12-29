@@ -51,11 +51,14 @@ import {
   type RemoteDiagSink,
 } from "./RemoteDiagnostics.ts";
 import {
+  clearRememberedRemoteReviewSnapshot,
   encodeCacheNullableString,
   encodeCacheOptionalBoolean,
   encodeCacheOptionalString,
+  getRememberedRemoteReviewSnapshot,
   invalidateRemoteGitCacheForProject,
   isDefaultRemoteTransport,
+  rememberRemoteReviewSnapshot,
   runCachedRemoteGitRead,
 } from "./RemoteGitCache.ts";
 import {
@@ -3567,6 +3570,17 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       let accumulatedHunkBytes = 0;
       let anyTruncated = false;
       let hasMoreRemaining = false;
+      const snapshotTargetKey = JSON.stringify([ctx.subRepo ?? "", scope]);
+      const expectedSnapshotId =
+        !effectiveDeferPatches && effectiveFilter !== undefined
+          ? getRememberedRemoteReviewSnapshot({
+              transport: options?.transport,
+              mcpEndpoint: ctx.binding.mcpEndpoint,
+              remoteProject: ctx.binding.remoteProject,
+              targetKey: snapshotTargetKey,
+            })
+          : undefined;
+      let pinnedPageSnapshotId: string | undefined;
 
       for (let page = 0; page < MAX_REVIEW_PAGINATION_SAFETY_PAGES; page += 1) {
         const pagePaths =
@@ -3583,6 +3597,41 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           ...(continuation !== null ? { continuation } : {}),
         });
         const parsed = parseReviewChangesRecord(output);
+        if (parsed.snapshotId !== undefined) {
+          if (effectiveDeferPatches) {
+            rememberRemoteReviewSnapshot({
+              transport: options?.transport,
+              mcpEndpoint: ctx.binding.mcpEndpoint,
+              remoteProject: ctx.binding.remoteProject,
+              targetKey: snapshotTargetKey,
+              snapshotId: parsed.snapshotId,
+            });
+          } else {
+            if (expectedSnapshotId !== undefined && parsed.snapshotId !== expectedSnapshotId) {
+              clearRememberedRemoteReviewSnapshot({
+                transport: options?.transport,
+                mcpEndpoint: ctx.binding.mcpEndpoint,
+                remoteProject: ctx.binding.remoteProject,
+                targetKey: snapshotTargetKey,
+              });
+              throw makeUserGitError(
+                "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+              );
+            }
+            if (pinnedPageSnapshotId !== undefined && parsed.snapshotId !== pinnedPageSnapshotId) {
+              clearRememberedRemoteReviewSnapshot({
+                transport: options?.transport,
+                mcpEndpoint: ctx.binding.mcpEndpoint,
+                remoteProject: ctx.binding.remoteProject,
+                targetKey: snapshotTargetKey,
+              });
+              throw makeUserGitError(
+                "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+              );
+            }
+            pinnedPageSnapshotId = parsed.snapshotId;
+          }
+        }
         firstPage ??= parsed;
         for (const stat of parsed.files) {
           const safeStatOldPath =
@@ -4630,22 +4679,41 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               return text.endsWith("\n") ? count : count + 1;
             };
 
+            const extractResolvedBlobCommit = (
+              record: Readonly<Record<string, unknown>>,
+            ): string | null => {
+              if (typeof record.commit !== "string") return null;
+              const normalized = record.commit.trim().toLowerCase();
+              return HEX_COMMIT_PATTERN.test(normalized) ? normalized : null;
+            };
+
+            const extractOptionalNonNegativeInt = (value: unknown): number | null =>
+              typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
             const readBlobRangeChunked = async (
               commit: string,
               filePath: string,
               rangeStart: number,
               rangeEnd?: number,
+              initialPinnedCommit?: string | null,
+              initialExpectedByteLength?: number | null,
             ): Promise<string> => {
               const chunks: string[] = [];
               let totalBytes = 0;
               let cursor = rangeStart;
+              let pinnedCommit: string | null =
+                initialPinnedCommit ??
+                (HEX_COMMIT_PATTERN.test(commit.toLowerCase()) ? commit.toLowerCase() : null);
+              let expectedFileByteLength: number | null = initialExpectedByteLength ?? null;
+              const isWholeFileRead = rangeStart === 1 && rangeEnd === undefined;
+
               for (let step = 0; step < MAX_EXPAND_FILE_CHUNKS; step += 1) {
                 const endLine =
                   rangeEnd !== undefined
                     ? Math.min(rangeEnd, cursor + EXPAND_FILE_CHUNK_LINES - 1)
                     : cursor + EXPAND_FILE_CHUNK_LINES - 1;
                 const chunkOut = await client.readGitBlob({
-                  commit,
+                  commit: pinnedCommit ?? commit,
                   path: filePath,
                   startLine: cursor,
                   endLine,
@@ -4655,24 +4723,30 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                 if (typeof chunkOut.text !== "string") {
                   throw new Error("Remote git blob response missing text.");
                 }
-                const returnedStart =
-                  typeof chunkOut.start_line === "number" &&
-                  Number.isSafeInteger(chunkOut.start_line) &&
-                  chunkOut.start_line >= 0
-                    ? chunkOut.start_line
-                    : null;
-                const returnedEnd =
-                  typeof chunkOut.end_line === "number" &&
-                  Number.isSafeInteger(chunkOut.end_line) &&
-                  chunkOut.end_line >= 0
-                    ? chunkOut.end_line
-                    : null;
-                const totalLines =
-                  typeof chunkOut.total_lines === "number" &&
-                  Number.isSafeInteger(chunkOut.total_lines) &&
-                  chunkOut.total_lines >= 0
-                    ? chunkOut.total_lines
-                    : null;
+                const responseCommit = extractResolvedBlobCommit(chunkOut);
+                if (responseCommit !== null) {
+                  if (pinnedCommit !== null && responseCommit !== pinnedCommit) {
+                    throw makeUserGitError(
+                      "Remote git commit changed while reading file contents. Refresh and try again.",
+                    );
+                  }
+                  pinnedCommit = responseCommit;
+                }
+                const responseByteLength = extractOptionalNonNegativeInt(chunkOut.byte_length);
+                if (responseByteLength !== null) {
+                  if (
+                    expectedFileByteLength !== null &&
+                    responseByteLength !== expectedFileByteLength
+                  ) {
+                    throw makeUserGitError(
+                      "Remote git commit changed while reading file contents. Refresh and try again.",
+                    );
+                  }
+                  expectedFileByteLength = responseByteLength;
+                }
+                const returnedStart = extractOptionalNonNegativeInt(chunkOut.start_line);
+                const returnedEnd = extractOptionalNonNegativeInt(chunkOut.end_line);
+                const totalLines = extractOptionalNonNegativeInt(chunkOut.total_lines);
                 // Legacy runners/mocks that omit range metadata and report truncated=true cannot be chunked safely.
                 if (returnedStart === null && returnedEnd === null) {
                   if (chunkOut.truncated === true) {
@@ -4685,15 +4759,21 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                   }
                   return sliceLinesIfRequested(chunkOut.text);
                 }
+                if (returnedStart !== null && returnedStart > 0 && returnedStart !== cursor) {
+                  throw makeUserGitError(
+                    "Remote file chunk offset mismatch while reading file contents.",
+                  );
+                }
                 const chunkBytes = Buffer.byteLength(chunkOut.text, "utf8");
-                // Runner truncates a single >180 KiB line mid-line (UTF-8 boundary <= 4 bytes below cap)
-                // while still advancing actual_end to that line; fail closed instead of splicing a partial line.
+                // Detect mid-line byte truncation regardless of runner byte ceiling (80 KiB hex fallback or 180 KiB cap):
+                // a non-final single-line chunk that does not end with '\n' was cut mid-line by the runner.
                 if (
                   returnedStart !== null &&
+                  returnedEnd !== null &&
                   returnedStart === returnedEnd &&
                   chunkOut.truncated === true &&
                   !chunkOut.text.endsWith("\n") &&
-                  chunkBytes >= RUNNER_MAX_BLOB_BYTES - 4
+                  (totalLines === null || returnedEnd < totalLines)
                 ) {
                   throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
                 }
@@ -4709,6 +4789,16 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                       ? Math.min(rangeEnd, totalLines)
                       : rangeEnd
                     : totalLines;
+                const finishChunked = (): string => {
+                  if (
+                    isWholeFileRead &&
+                    expectedFileByteLength !== null &&
+                    totalBytes !== expectedFileByteLength
+                  ) {
+                    throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                  }
+                  return chunks.join("");
+                };
                 if (returnedEnd === null || returnedEnd === 0) {
                   if (
                     chunkOut.truncated === true &&
@@ -4717,20 +4807,20 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                   ) {
                     throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
                   }
-                  return chunks.join("");
+                  return finishChunked();
                 }
                 if (returnedEnd < cursor) {
                   throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
                 }
                 if (effectiveGoal !== null && returnedEnd >= effectiveGoal) {
-                  return chunks.join("");
+                  return finishChunked();
                 }
                 if (
                   effectiveGoal === null &&
                   chunkOut.truncated !== true &&
                   returnedEnd < endLine
                 ) {
-                  return chunks.join("");
+                  return finishChunked();
                 }
                 cursor = returnedEnd + 1;
               }
@@ -4764,17 +4854,29 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               if (typeof firstBlob.text !== "string") {
                 throw new Error("Remote git blob response missing text.");
               }
+              const firstByteLength = extractOptionalNonNegativeInt(firstBlob.byte_length);
               if (firstBlob.truncated !== true) {
+                const actualBytes = Buffer.byteLength(firstBlob.text, "utf8");
                 if (
-                  Buffer.byteLength(firstBlob.text, "utf8") > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES
+                  actualBytes > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES ||
+                  (firstByteLength !== null && actualBytes !== firstByteLength)
                 ) {
                   throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
                 }
                 return client.redactDisplayText(firstBlob.text, "source");
               }
 
-              // Runner clamped full blob at 180 KiB: hydrate via bounded line ranges up to memory guard.
-              const fullText = await readBlobRangeChunked(commit, filePath, 1);
+              // Runner clamped full blob (80 KiB hex fallback or 180 KiB cap): pin the resolved immutable
+              // commit SHA from the probe response so subsequent chunks never mix two commits.
+              const pinnedCommit = extractResolvedBlobCommit(firstBlob);
+              const fullText = await readBlobRangeChunked(
+                pinnedCommit ?? commit,
+                filePath,
+                1,
+                undefined,
+                pinnedCommit,
+                firstByteLength,
+              );
               return client.redactDisplayText(fullText, "source");
             };
 

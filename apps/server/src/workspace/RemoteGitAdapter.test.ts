@@ -4721,7 +4721,7 @@ effectIt.effect(
           if (paths?.includes("src/loop.ts")) {
             return {
               output: {
-                snapshot: { snapshot_id: "snap_loop_001" },
+                snapshot: { snapshot_id: "snap_frozen_001" },
                 summary: { branch: "feat", head: { commit: headSha } },
                 files: [
                   {
@@ -5020,6 +5020,231 @@ effectIt.effect(
         expect(ranged?.oldContents).toContain("blob_line_205_");
         expect(ranged?.oldContents).not.toContain("blob_line_199_");
         expect(ranged?.oldContents).not.toContain("blob_line_206_");
+
+        // P2-1: Stage-1 snapshot_id mismatch on stage-2 fails closed instead of mixing two snapshots.
+        let snapshotVersion = "snap_v1";
+        const driftTransport = makeMcpFetch((tool, args) => {
+          if (tool === "review_changes") {
+            const paths = args.paths as string[] | undefined;
+            return {
+              output: {
+                snapshot: { snapshot_id: snapshotVersion },
+                summary: { branch: "feat", head: { commit: headSha } },
+                files: [
+                  {
+                    path: "src/a.ts",
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ],
+                diff: {
+                  files: paths?.includes("__zxcz_stat_only__")
+                    ? []
+                    : [
+                        {
+                          path: "src/a.ts",
+                          status: "modified",
+                          hunks: [
+                            { diff: "@@ -1,1 +1,1 @@\n-old\n+new", header: "@@ -1,1 +1,1 @@" },
+                          ],
+                        },
+                      ],
+                  has_more: false,
+                  truncated: false,
+                },
+              },
+            };
+          }
+          return { output: {} };
+        });
+        yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        snapshotVersion = "snap_v2";
+        const driftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(driftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // P2-2 & P2-3: read_git_blob pins resolved HEAD SHA across chunks, rejects commit drift,
+        // detects 80 KiB mid-line truncation, and validates whole-file byte_length.
+        const seenPinnedCommits: string[] = [];
+        const pinnedTransport = makeMcpFetch((tool, args) => {
+          if (tool === "read_git_blob") {
+            seenPinnedCommits.push(String(args.commit));
+            if (args.path === "src/pin-ok.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              const endLine = typeof args.end_line === "number" ? args.end_line : undefined;
+              if (startLine === undefined || endLine === undefined) {
+                return {
+                  output: {
+                    commit: headSha,
+                    text: "x",
+                    truncated: true,
+                    total_lines: 2,
+                    byte_length: 12,
+                  },
+                };
+              }
+              return {
+                output: {
+                  commit: headSha,
+                  text: "line1\nline2\n",
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 2,
+                  total_lines: 2,
+                  byte_length: 12,
+                },
+              };
+            }
+            if (args.path === "src/commit-drift.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return {
+                  output: { commit: headSha, text: "x", truncated: true, total_lines: 500 },
+                };
+              }
+              return {
+                output: {
+                  commit: baseSha,
+                  text: "drifted\n",
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 1,
+                },
+              };
+            }
+            if (args.path === "src/hex-80k-long-line.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return { output: { commit: headSha, text: "x", truncated: true, total_lines: 2 } };
+              }
+              // 80 KiB single-line cut without trailing '\n' on non-final line 1.
+              return {
+                output: {
+                  commit: headSha,
+                  text: "a".repeat(80 * 1024),
+                  truncated: true,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 2,
+                },
+              };
+            }
+            if (args.path === "src/byte-len-mismatch.ts") {
+              const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+              if (startLine === undefined) {
+                return {
+                  output: {
+                    commit: headSha,
+                    text: "x",
+                    truncated: true,
+                    total_lines: 1,
+                    byte_length: 90_000,
+                  },
+                };
+              }
+              return {
+                output: {
+                  commit: headSha,
+                  text: "a".repeat(80_000),
+                  truncated: false,
+                  start_line: 1,
+                  end_line: 1,
+                  total_lines: 1,
+                  byte_length: 90_000,
+                },
+              };
+            }
+          }
+          if (tool === "read_files") {
+            return {
+              output: {
+                items: [
+                  { index: 0, path: "ok", success: true, output: { text: "ok", has_more: false } },
+                ],
+              },
+            };
+          }
+          return { output: {} };
+        });
+
+        const pinnedOk = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/pin-ok.ts",
+            newPath: "src/pin-ok.ts",
+          },
+          { transport: pinnedTransport },
+        );
+        expect(pinnedOk?.oldContents).toBe("line1\nline2\n");
+        expect(seenPinnedCommits).toEqual(["HEAD", headSha]);
+
+        const commitDriftErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/commit-drift.ts",
+              newPath: "src/commit-drift.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(commitDriftErr.detail).toContain("Remote git commit changed");
+
+        const hex80kErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/hex-80k-long-line.ts",
+              newPath: "src/hex-80k-long-line.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(hex80kErr.detail).toContain("exceeds expansion preview byte limit");
+
+        const byteLenErr = yield* Effect.flip(
+          readRemoteDiffFileContentsIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              changeType: "change",
+              baseRef: "HEAD",
+              headRef: null,
+              oldPath: "src/byte-len-mismatch.ts",
+              newPath: "src/byte-len-mismatch.ts",
+            },
+            { transport: pinnedTransport },
+          ),
+        );
+        expect(byteLenErr.detail).toContain("exceeds expansion preview byte limit");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

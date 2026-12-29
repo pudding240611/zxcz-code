@@ -657,4 +657,54 @@ it("batches observe_jobs in groups of 8 and isolates per-item and whole-batch no
   expect(truncRes.confirmed).toBe(true);
   expect(truncRes.stoppedJobIds).toEqual(eightBudgetJobs);
   expect(truncatedBatches.map((b) => b.length)).toEqual([8, 3]);
+
+  // Multi-item batches harvest terminal peers with wait_secs=0 first and only wait on active peers
+  // with headroom below the client RPC timeout.
+  const observeCalls: Array<{ ids: string[]; waitSecs: unknown; wakeOn: unknown }> = [];
+  const waitTracker = createRemoteJobTracker({
+    binding: WRITE,
+    rawToolNames: ALL_TOOLS,
+    sendControl: async (method, raw) => {
+      const { name = method, arguments: args = {} } = (raw ?? {}) as {
+        name?: string;
+        arguments?: Obj;
+      };
+      if (name === "observe_jobs") {
+        const ids = ((args.items as Array<{ job_id: string }>) ?? []).map((i) => i.job_id);
+        observeCalls.push({ ids, waitSecs: args.wait_secs, wakeOn: args.wake_on });
+        return sc({
+          items: ids.map((job_id) => ({
+            job_id,
+            success: true,
+            output: {
+              job_id,
+              lifecycle: job_id === "wc_job_slow" && args.wait_secs === 0 ? "running" : "completed",
+              terminal: !(job_id === "wc_job_slow" && args.wait_secs === 0),
+              server_recovery_state: "none",
+            },
+          })),
+        });
+      }
+      if (name === "list_jobs") {
+        return sc({ jobs: [], count: 0, matched_count: 0, truncated: false });
+      }
+      throw new Error(`Unexpected call: ${name}`);
+    },
+    redactIrreversible: (t) => t,
+    stopTimeoutMs: 5_000,
+    executeRecoveryGraceMs: 2_000,
+    mutationRecoveryGraceMs: 2_000,
+  });
+  adoptOwned(waitTracker, ["wc_job_fast_1", "wc_job_slow", "wc_job_fast_2"]);
+  const waitRes = await waitTracker.reconcilePendingWork();
+  expect(waitRes.confirmed).toBe(true);
+  expect(waitRes.stoppedJobIds).toEqual(["wc_job_fast_1", "wc_job_fast_2", "wc_job_slow"]);
+  expect(observeCalls[0]).toEqual({
+    ids: ["wc_job_fast_1", "wc_job_slow", "wc_job_fast_2"],
+    waitSecs: 0,
+    wakeOn: "any_terminal",
+  });
+  expect(observeCalls[1]?.ids).toEqual(["wc_job_slow"]);
+  expect(Number(observeCalls[1]?.waitSecs)).toBeGreaterThanOrEqual(1);
+  expect(Number(observeCalls[1]?.waitSecs)).toBeLessThanOrEqual(3);
 });

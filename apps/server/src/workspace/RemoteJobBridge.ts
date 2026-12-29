@@ -1836,15 +1836,30 @@ export function createRemoteJobTracker(input: {
         if (pendingObserveIds.length > 0 && !input.rawToolNames.has("observe_jobs")) {
           observeUnavailable = true;
         } else {
+          const OBSERVE_RPC_HEADROOM_MS = 1_500;
           const observeBatchOnce = async (
             batch: ReadonlyArray<string>,
+            probeMode: "nonblocking" | "wait",
           ): Promise<
-            | { readonly kind: "ok"; readonly omittedIds: ReadonlyArray<string> }
+            | {
+                readonly kind: "ok";
+                readonly omittedIds: ReadonlyArray<string>;
+                readonly activeIds: ReadonlyArray<string>;
+              }
             | { readonly kind: "superseded" | "transient" | "failed" }
           > => {
             const budget = rawRemainingMs();
             if (budget <= 0) return { kind: "transient" };
-            const waitSecs = Math.max(1, Math.min(observeOnly ? 2 : 5, Math.ceil(budget / 1_000)));
+            const rpcTimeoutMs = Math.min(5_000, budget);
+            // Leave at least 1500ms headroom below the client RPC timeout so network/serialization
+            // latency never causes the client to time out before the runner returns terminal peers.
+            const maxSafeWaitSecs = Math.max(
+              0,
+              Math.floor((rpcTimeoutMs - OBSERVE_RPC_HEADROOM_MS) / 1_000),
+            );
+            const waitSecs =
+              probeMode === "nonblocking" ? 0 : Math.min(observeOnly ? 2 : 3, maxSafeWaitSecs);
+            const wakeOn = batch.length > 1 ? "any_terminal" : "all_terminal";
             const observeEpoch = currentExecuteEpoch;
             observePollCount += 1;
             try {
@@ -1859,10 +1874,10 @@ export function createRemoteJobTracker(input: {
                   arguments: {
                     items: batch.map((jobId) => ({ job_id: jobId })),
                     wait_secs: waitSecs,
-                    wake_on: "all_terminal",
+                    wake_on: wakeOn,
                   },
                 },
-                Math.min(5_000, budget),
+                rpcTimeoutMs,
                 stopControlOptions,
               );
               if (isSupersededReconcile()) {
@@ -1902,6 +1917,7 @@ export function createRemoteJobTracker(input: {
                 if (rec && id) itemByJobId.set(id, rec);
               }
               const omittedIds: string[] = [];
+              const activeIds: string[] = [];
               for (const jobId of batch) {
                 const item = itemByJobId.get(jobId);
                 if (!item && outputTruncated) {
@@ -1928,11 +1944,12 @@ export function createRemoteJobTracker(input: {
                   }
                   setJobActive(jobId, reconcileId);
                   observedActiveIds.add(jobId);
+                  activeIds.push(jobId);
                 } else {
                   markJobContradicted(jobId, reconcileId);
                 }
               }
-              return { kind: "ok", omittedIds };
+              return { kind: "ok", omittedIds, activeIds };
             } catch (err) {
               if (isSupersededReconcile()) {
                 return { kind: "superseded" };
@@ -1944,33 +1961,48 @@ export function createRemoteJobTracker(input: {
             }
           };
 
-          const queue: Array<ReadonlyArray<string>> = [];
+          const queue: Array<{
+            readonly ids: ReadonlyArray<string>;
+            readonly mode: "nonblocking" | "wait";
+          }> = [];
           for (let offset = 0; offset < pendingObserveIds.length; offset += OBSERVE_BATCH_SIZE) {
-            queue.push(pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE));
+            const ids = pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
+            // Multi-item batches harvest already-terminal peers with wait_secs=0 first so one
+            // long-running job never delays or times out sibling confirmations.
+            queue.push({ ids, mode: ids.length > 1 ? "nonblocking" : "wait" });
           }
           for (let qIndex = 0; qIndex < queue.length; qIndex += 1) {
             if (rawRemainingMs() <= 0) break;
-            const batch = queue[qIndex]!;
-            const batchOutcome = await observeBatchOnce(batch);
+            const { ids: batch, mode } = queue[qIndex]!;
+            const batchOutcome = await observeBatchOnce(batch, mode);
             if (batchOutcome.kind === "superseded") {
               return { hasStopTool: true, newlyDiscoveredIds: [] };
             }
-            if (batchOutcome.kind === "ok" && batchOutcome.omittedIds.length > 0) {
-              // Runner truncated batch output due to response byte budget: re-probe omitted jobs
-              // without poisoning healthy peers, leaving them unconfirmed if time budget runs out.
-              if (batchOutcome.omittedIds.length < batch.length) {
-                queue.push(batchOutcome.omittedIds);
-              } else {
-                for (const jobId of batchOutcome.omittedIds) {
-                  if (rawRemainingMs() <= 0) break;
-                  const singleOutcome = await observeBatchOnce([jobId]);
-                  if (singleOutcome.kind === "superseded") {
-                    return { hasStopTool: true, newlyDiscoveredIds: [] };
-                  }
-                  if (singleOutcome.kind === "failed") {
-                    markJobContradicted(jobId, reconcileId);
+            if (batchOutcome.kind === "ok") {
+              if (batchOutcome.omittedIds.length > 0) {
+                // Runner truncated batch output due to response byte budget: re-probe omitted jobs
+                // without poisoning healthy peers, leaving them unconfirmed if time budget runs out.
+                if (batchOutcome.omittedIds.length < batch.length) {
+                  queue.push({ ids: batchOutcome.omittedIds, mode });
+                } else {
+                  for (const jobId of batchOutcome.omittedIds) {
+                    if (rawRemainingMs() <= 0) break;
+                    const singleOutcome = await observeBatchOnce([jobId], "wait");
+                    if (singleOutcome.kind === "superseded") {
+                      return { hasStopTool: true, newlyDiscoveredIds: [] };
+                    }
+                    if (singleOutcome.kind === "failed") {
+                      markJobContradicted(jobId, reconcileId);
+                    }
                   }
                 }
+              }
+              if (
+                mode === "nonblocking" &&
+                batchOutcome.activeIds.length > 0 &&
+                rawRemainingMs() > OBSERVE_RPC_HEADROOM_MS
+              ) {
+                queue.push({ ids: batchOutcome.activeIds, mode: "wait" });
               }
               continue;
             }
@@ -1979,7 +2011,7 @@ export function createRemoteJobTracker(input: {
                 // Degrade a failed multi-item observe batch to per-job probes so one bad job does not poison healthy peers.
                 for (const jobId of batch) {
                   if (rawRemainingMs() <= 0) break;
-                  const singleOutcome = await observeBatchOnce([jobId]);
+                  const singleOutcome = await observeBatchOnce([jobId], "wait");
                   if (singleOutcome.kind === "superseded") {
                     return { hasStopTool: true, newlyDiscoveredIds: [] };
                   }

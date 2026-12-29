@@ -3,6 +3,8 @@ const DEFAULT_ERROR_BACKOFF_BASE_MS = 2_000;
 const DEFAULT_ERROR_BACKOFF_MAX_MS = 15_000;
 const DEFAULT_ERROR_BACKOFF_RESET_MS = 60_000;
 const MAX_CACHE_ENTRIES = 64;
+const MAX_REVIEW_SNAPSHOT_ENTRIES = 128;
+const DEFAULT_REVIEW_SNAPSHOT_TTL_MS = 60_000;
 const MAX_SCOPE_ENTRIES = 256;
 const MAX_BACKOFF_ENTRIES_PER_SCOPE = 16;
 const MAX_STALE_READ_RETRIES = 4;
@@ -27,12 +29,20 @@ interface CacheEntry {
   readonly expiresAt: number;
 }
 
+interface ReviewSnapshotEntry {
+  readonly scopeKey: string;
+  readonly generation: number;
+  readonly snapshotId: string;
+  readonly expiresAt: number;
+}
+
 interface RemoteGitCacheBucket {
   nextGeneration: number;
   nextRequestSeq: number;
   evictedGenerationFloor: number;
   readonly scopes: Map<string, ScopeState>;
   readonly entries: Map<string, CacheEntry>;
+  readonly reviewSnapshots: Map<string, ReviewSnapshotEntry>;
   readonly inFlight: Map<string, Promise<unknown>>;
 }
 
@@ -43,6 +53,7 @@ function createBucket(): RemoteGitCacheBucket {
     evictedGenerationFloor: 0,
     scopes: new Map(),
     entries: new Map(),
+    reviewSnapshots: new Map(),
     inFlight: new Map(),
   };
 }
@@ -116,6 +127,69 @@ function purgeScopeEntries(bucket: RemoteGitCacheBucket, scopeKey: string): void
       bucket.entries.delete(key);
     }
   }
+  for (const [key, entry] of bucket.reviewSnapshots) {
+    if (entry.scopeKey === scopeKey) {
+      bucket.reviewSnapshots.delete(key);
+    }
+  }
+}
+
+export function rememberRemoteReviewSnapshot(input: {
+  readonly transport?: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly targetKey: string;
+  readonly snapshotId: string;
+  readonly ttlMs?: number | undefined;
+}): void {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const fullKey = `${scopeKey}\0${input.targetKey}`;
+  const generation = getScopeGeneration(bucket, scopeKey);
+  bucket.reviewSnapshots.delete(fullKey);
+  bucket.reviewSnapshots.set(fullKey, {
+    scopeKey,
+    generation,
+    snapshotId: input.snapshotId,
+    expiresAt: performance.now() + (input.ttlMs ?? DEFAULT_REVIEW_SNAPSHOT_TTL_MS),
+  });
+  while (bucket.reviewSnapshots.size > MAX_REVIEW_SNAPSHOT_ENTRIES) {
+    const oldest = bucket.reviewSnapshots.keys().next().value;
+    if (oldest === undefined) break;
+    bucket.reviewSnapshots.delete(oldest);
+  }
+}
+
+export function getRememberedRemoteReviewSnapshot(input: {
+  readonly transport?: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly targetKey: string;
+}): string | undefined {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  const fullKey = `${scopeKey}\0${input.targetKey}`;
+  const entry = bucket.reviewSnapshots.get(fullKey);
+  if (!entry) return undefined;
+  if (
+    entry.expiresAt <= performance.now() ||
+    entry.generation !== getScopeGeneration(bucket, scopeKey)
+  ) {
+    bucket.reviewSnapshots.delete(fullKey);
+    return undefined;
+  }
+  return entry.snapshotId;
+}
+
+export function clearRememberedRemoteReviewSnapshot(input: {
+  readonly transport?: typeof fetch | undefined;
+  readonly mcpEndpoint: string;
+  readonly remoteProject: string;
+  readonly targetKey: string;
+}): void {
+  const bucket = getCacheBucket(input.transport);
+  const scopeKey = makeScopeKey(input.mcpEndpoint, input.remoteProject);
+  bucket.reviewSnapshots.delete(`${scopeKey}\0${input.targetKey}`);
 }
 
 function bumpScopeGeneration(bucket: RemoteGitCacheBucket, scopeKey: string): ScopeState {
