@@ -1,7 +1,11 @@
 import { ProviderDriverKind, type CodexSettings } from "@t3tools/contracts";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
@@ -49,6 +53,100 @@ function resolveHomePath(path: Path.Path, home: string, value: string | undefine
   return path.resolve(expanded);
 }
 
+function extractJwtStableAccountId(token: string): string | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  const decoded = Base64Url.decodeString(parts[1]);
+  if (!Result.isSuccess(decoded)) return undefined;
+  try {
+    const payload: unknown = JSON.parse(decoded.success);
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+    const record = payload as Record<string, unknown>;
+    const authClaim = record["https://api.openai.com/auth"];
+    if (typeof authClaim === "object" && authClaim !== null && !Array.isArray(authClaim)) {
+      const chatgptAccountId = (authClaim as Record<string, unknown>).chatgpt_account_id;
+      if (typeof chatgptAccountId === "string" && chatgptAccountId.trim().length > 0) {
+        return `acct:${chatgptAccountId.trim()}`;
+      }
+      const chatgptUserId = (authClaim as Record<string, unknown>).chatgpt_user_id;
+      if (typeof chatgptUserId === "string" && chatgptUserId.trim().length > 0) {
+        return `user:${chatgptUserId.trim()}`;
+      }
+    }
+    for (const key of ["chatgpt_account_id", "account_id", "user_id", "sub"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        return `${key}:${value.trim()}`;
+      }
+    }
+    if (typeof record.email === "string" && record.email.trim().length > 0) {
+      return `email:${record.email.trim().toLowerCase()}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractStableCodexAuthIdentifier(rawAuthJson: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawAuthJson);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    const tokens =
+      typeof record.tokens === "object" && record.tokens !== null && !Array.isArray(record.tokens)
+        ? (record.tokens as Record<string, unknown>)
+        : undefined;
+    for (const candidate of [tokens?.account_id, record.account_id]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        return `acct:${candidate.trim()}`;
+      }
+    }
+    for (const jwt of [tokens?.id_token, record.id_token]) {
+      if (typeof jwt === "string" && jwt.trim().length > 0) {
+        const claim = extractJwtStableAccountId(jwt.trim());
+        if (claim !== undefined) return claim;
+      }
+    }
+    if (typeof record.email === "string" && record.email.trim().length > 0) {
+      return `email:${record.email.trim().toLowerCase()}`;
+    }
+    if (typeof record.OPENAI_API_KEY === "string" && record.OPENAI_API_KEY.trim().length > 0) {
+      return `apikey:${record.OPENAI_API_KEY.trim()}`;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+const readCodexAccountDigest = Effect.fn("CodexHomeLayout.readAccountDigest")(function* (
+  homePath: string,
+): Effect.fn.Return<string | undefined, never, Path.Path> {
+  const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(fsOption)) return undefined;
+  const path = yield* Path.Path;
+  const raw = yield* fsOption.value
+    .readFileString(path.join(homePath, "auth.json"))
+    .pipe(Effect.orElseSucceed(() => undefined));
+  if (raw === undefined) return undefined;
+  const stableId = extractStableCodexAuthIdentifier(raw);
+  if (stableId === undefined) return undefined;
+  const digest = yield* Effect.tryPromise({
+    try: async () => {
+      const bytes = new Uint8Array(
+        await globalThis.crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`codex-account\0${stableId}`),
+        ),
+      );
+      return Hex.encode(bytes).slice(0, 16);
+    },
+    catch: () => "digest_failed" as const,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  return digest;
+});
+
 export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(function* (
   config: CodexSettings,
 ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
@@ -57,21 +155,29 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   const sharedHomePath = resolveHomePath(path, home, config.homePath);
   const shadowHomePath = config.shadowHomePath.trim();
   if (shadowHomePath.length === 0) {
+    const acctDigest = yield* readCodexAccountDigest(sharedHomePath);
     return {
       mode: "direct",
       sharedHomePath,
       effectiveHomePath: config.homePath.trim().length > 0 ? sharedHomePath : undefined,
-      continuationKey: `codex:home:${sharedHomePath}`,
+      continuationKey:
+        acctDigest === undefined
+          ? `codex:home:${sharedHomePath}`
+          : `codex:home:${sharedHomePath}:acct:${acctDigest}`,
     };
   }
 
   const effectiveHomePath = path.resolve(expandHomePath(shadowHomePath, home));
+  const acctDigest = yield* readCodexAccountDigest(effectiveHomePath);
   return {
     mode: "authOverlay",
     sharedHomePath,
     effectiveHomePath,
-    // Isolate each shadow account so cross-account switches always start a clean session via create_with_handoff.
-    continuationKey: `codex:shadow:${effectiveHomePath}`,
+    // Isolate each shadow home and logged-in account so cross-account switches always start a clean session via create_with_handoff.
+    continuationKey:
+      acctDigest === undefined
+        ? `codex:shadow:${effectiveHomePath}`
+        : `codex:shadow:${effectiveHomePath}:acct:${acctDigest}`,
   };
 });
 

@@ -172,6 +172,93 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           }
         }),
     );
+
+    it.effect(
+      "keeps continuationKey stable across token refreshes for the same account but changes it when another account logs in",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowHome = yield* makeTempDir("t3code-codex-shadow-relogin-");
+          const authPath = path.join(shadowHome, "auth.json");
+          const settings = decodeCodexSettings({
+            homePath: sharedHome,
+            shadowHomePath: shadowHome,
+          });
+
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_alpha_001",
+                access_token: "access-token-v1",
+                refresh_token: "refresh-token-v1",
+              },
+            }),
+          );
+          const layoutBeforeRefresh = yield* resolveCodexHomeLayout(settings);
+          expect(layoutBeforeRefresh.continuationKey).toMatch(
+            new RegExp(
+              `^codex:shadow:${shadowHome.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}:acct:[0-9a-f]{16}$`,
+            ),
+          );
+
+          // Same account after OAuth token rotation must keep the exact same continuationKey.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_alpha_001",
+                access_token: "access-token-v2-rotated",
+                refresh_token: "refresh-token-v2-rotated",
+              },
+            }),
+          );
+          const layoutAfterRefresh = yield* resolveCodexHomeLayout(settings);
+          expect(layoutAfterRefresh.continuationKey).toBe(layoutBeforeRefresh.continuationKey);
+
+          // Logging into a different account in the same shadow directory must change continuationKey and force handoff.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "acct_beta_002",
+                access_token: "access-token-beta",
+                refresh_token: "refresh-token-beta",
+              },
+            }),
+          );
+          const layoutOtherAccount = yield* resolveCodexHomeLayout(settings);
+          expect(layoutOtherAccount.continuationKey).not.toBe(layoutBeforeRefresh.continuationKey);
+
+          const transition = decideProviderSessionTransition({
+            current: {
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(layoutBeforeRefresh),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-shadow"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+            target: {
+              available: true,
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(layoutOtherAccount),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-shadow"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+          });
+          expect(transition).toEqual({ type: "create_with_handoff" });
+        }),
+    );
   });
 
   describe("materializeCodexShadowHome", () => {

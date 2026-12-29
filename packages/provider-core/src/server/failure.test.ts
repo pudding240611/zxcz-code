@@ -572,3 +572,47 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer)),
 );
+
+it("classifies short <=60s RESOURCE_EXHAUSTED/usage_limit failures as burst_rate_limit unless periodic window exhausted", () => {
+  const nowMs = Date.parse("2026-06-22T12:00:00.000Z");
+
+  const shortRetryAfter = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "RESOURCE_EXHAUSTED: temporary request rate exceeded",
+      retryable: true,
+    },
+    { nowMs, retryAfterMs: 15_000 },
+  );
+  assert.equal(shortRetryAfter.kind, "burst_rate_limit");
+  if (shortRetryAfter.kind === "burst_rate_limit") {
+    assert.equal(shortRetryAfter.retryAfterMs, 15_000);
+  }
+
+  const shortResetAt = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "usage_limit",
+      message: "Too many concurrent requests, try again shortly",
+      retryable: true,
+      resetAt: "2026-06-22T12:00:30.000Z",
+    },
+    { nowMs },
+  );
+  assert.equal(shortResetAt.kind, "burst_rate_limit");
+  if (shortResetAt.kind === "burst_rate_limit") {
+    assert.equal(shortResetAt.retryAfterMs, 30_000);
+  }
+
+  const periodicHardWindow = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "usage_limit",
+      message: "5-hour usage limit reached; resets soon",
+      retryable: false,
+    },
+    { nowMs, retryAfterMs: 15_000 },
+  );
+  assert.equal(periodicHardWindow.kind, "hard_quota_limit");
+});

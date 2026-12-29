@@ -151,6 +151,23 @@ export function computeFailoverLineage(
   let failoverHops = 0;
   let sameAccountBurstRetries = 0;
   for (const run of failoverRuns) {
+    const parent =
+      run.quotaFailoverOfRunId !== undefined ? runsById.get(run.quotaFailoverOfRunId) : undefined;
+    // Same-instance in-place burst retries preserve Prompt Cache and never consume cross-account hops.
+    if (parent !== undefined && parent.providerInstanceId === run.providerInstanceId) {
+      const parentFailure =
+        options?.turnItems !== undefined
+          ? latestRootProviderFailure(parent, options.turnItems)
+          : null;
+      const parentIsBurst =
+        parentFailure !== null &&
+        classifyProviderFailureForRouting(parentFailure, { nowMs: options?.nowMs }).kind ===
+          "burst_rate_limit";
+      if (String(run.userMessageId).startsWith("burst-retry:") || parentIsBurst) {
+        sameAccountBurstRetries += 1;
+        continue;
+      }
+    }
     // Revoked credentials do not consume healthy hot-failover hops.
     if (options?.turnItems !== undefined && run.status === "failed") {
       const runFailure = latestRootProviderFailure(run, options.turnItems);
@@ -302,7 +319,7 @@ export const layer = Layer.effectDiscard(
     ) {
       nonQuotaFailoverCountByThread.delete(threadId);
       yield* callQuotaMethod(
-        () => quotaRouting.recordSuccess({ instanceId, startedAtMs }),
+        () => quotaRouting.recordSuccess({ instanceId, runId: completedRunId, startedAtMs }),
         undefined,
       );
 
@@ -376,31 +393,40 @@ export const layer = Layer.effectDiscard(
         currentIdentity.kind === "single" ? [currentIdentity.key] : [],
       );
       const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
-      const nextRoute = yield* quotaRouting.selectForModel({
-        model: completedRun.modelSelection.model,
-        sourceDriver: currentProvider.driver,
-        driverKind: currentProvider.driver,
-        sourceOptions: completedRun.modelSelection.options,
-        projectId: projection.thread.projectId,
-        runtimeMode: projection.thread.runtimeMode,
-        remoteWorkspace,
-        allowBalanceRelay: false,
-        excludeInstanceIds: new Set<ProviderInstanceId>([instanceId]),
-        excludeAccountKeys,
-        reserveProbe: false,
-        nowMs,
-      });
-      if (Option.isNone(nextRoute)) return;
-      const candidateProvider = nextRoute.value.provider;
-      if (
-        !QuotaRoutingService.hasPlentifulSessionHeadroom(
-          candidateProvider,
-          nextRoute.value.modelSelection.model,
+      // Scan all healthy same-model/same-bucket native candidates until finding one with plentiful (<80%) headroom.
+      const warmExcludedInstances = new Set<ProviderInstanceId>([instanceId]);
+      let chosenWarmSelection: OrchestrationV2Run["modelSelection"] | undefined;
+      for (let scan = 0; scan < 16; scan += 1) {
+        const nextRoute = yield* quotaRouting.selectForModel({
+          model: completedRun.modelSelection.model,
+          sourceDriver: currentProvider.driver,
+          driverKind: currentProvider.driver,
+          sourceOptions: completedRun.modelSelection.options,
+          projectId: projection.thread.projectId,
+          runtimeMode: projection.thread.runtimeMode,
+          remoteWorkspace,
+          allowBalanceRelay: false,
+          excludeInstanceIds: warmExcludedInstances,
+          excludeAccountKeys,
+          reserveProbe: false,
+          reserveConcurrency: false,
           nowMs,
-        )
-      ) {
-        return;
+        });
+        if (Option.isNone(nextRoute)) break;
+        const candidateProvider = nextRoute.value.provider;
+        if (
+          QuotaRoutingService.hasPlentifulSessionHeadroom(
+            candidateProvider,
+            nextRoute.value.modelSelection.model,
+            nowMs,
+          )
+        ) {
+          chosenWarmSelection = nextRoute.value.modelSelection;
+          break;
+        }
+        warmExcludedInstances.add(candidateProvider.instanceId);
       }
+      if (chosenWarmSelection === undefined) return;
 
       // Re-verify thread selection is still idle and unchanged right before switching for next turn.
       const recheck = yield* projections
@@ -418,21 +444,21 @@ export const layer = Layer.effectDiscard(
       }
 
       const switchCommandId = CommandId.make(
-        `warm-boundary-switch:${threadId}:${completedRun.id}:${nextRoute.value.modelSelection.instanceId}`,
+        `warm-boundary-switch:${threadId}:${completedRun.id}:${chosenWarmSelection.instanceId}`,
       );
       yield* orchestrator
         .dispatch({
           type: "thread.model-selection.set",
           commandId: switchCommandId,
           threadId,
-          modelSelection: nextRoute.value.modelSelection,
+          modelSelection: chosenWarmSelection,
         })
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("quota-failover.warm-boundary-switch-failed", {
               threadId,
               runId: completedRun.id,
-              targetInstanceId: nextRoute.value.modelSelection.instanceId,
+              targetInstanceId: chosenWarmSelection.instanceId,
               cause,
             }),
           ),
@@ -470,6 +496,17 @@ export const layer = Layer.effectDiscard(
         nowMs,
         isBalanceRelay,
       });
+      if (classification.kind !== "transient_server_error") {
+        // Non-5xx failures settle any active half-open probe lease back to half_open so another request can probe.
+        yield* callQuotaMethod(
+          () =>
+            quotaRouting.releaseHalfOpenProbe({
+              instanceId: failedRun.providerInstanceId,
+              runId: failedRun.id,
+            }),
+          undefined,
+        );
+      }
       if (classification.kind === "non_routable") return;
 
       const failedAtMs = failedRun.completedAt
@@ -561,6 +598,8 @@ export const layer = Layer.effectDiscard(
             quotaRouting.recordTransientFailure({
               instanceId: failedRun.providerInstanceId,
               failedAtMs,
+              startedAtMs,
+              runId: failedRun.id,
             }),
           {
             state: "closed" as const,
@@ -939,7 +978,19 @@ export const layer = Layer.effectDiscard(
             ),
           );
         }
-        return release;
+        // Cancelled / interrupted / rolled_back runs release any active half-open probe lease cleanly.
+        return release.pipe(
+          Effect.andThen(
+            callQuotaMethod(
+              () =>
+                quotaRouting.releaseHalfOpenProbe({
+                  instanceId: run.providerInstanceId,
+                  runId: run.id,
+                }),
+              undefined,
+            ),
+          ),
+        );
       }),
       Effect.forkScoped,
     );

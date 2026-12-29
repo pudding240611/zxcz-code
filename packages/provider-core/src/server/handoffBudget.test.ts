@@ -147,4 +147,71 @@ describe("structured cross-account handoff", () => {
     expect(prompt).toContain("Structured Handoff Checkpoint:");
     expect(prompt).not.toBe("Continue where you left off.");
   });
+
+  it("preserves all 6 section headings and Next Steps under tight UTF-8 byte budgets with long Chinese text", () => {
+    const chineseItems: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...base("zh-u1", 1),
+        type: "user_message",
+        messageId: MessageId.make("msg:zh-u1"),
+        text: "请完成三家原生多账号五小时限额切号、持久化健康冷却表、突发四二九原地保缓存与结构化交接单的全部核心改造并补齐完整集成测试。",
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        attachments: [],
+      },
+      {
+        ...base("zh-u2", 2),
+        type: "user_message",
+        messageId: MessageId.make("msg:zh-u2"),
+        text: "严禁触碰工作区隔离目录与无关模块，必须遵守所有文件边界要求，不能回退历史修复，且必须通过全部门禁校验与静态分析。",
+        createdBy: "user",
+        creationSource: "web",
+        inputIntent: "turn_start",
+        attachments: [],
+      },
+      {
+        ...base("zh-a1", 3),
+        type: "assistant_message",
+        messageId: MessageId.make("msg:zh-a1"),
+        text: "我们决定将半开探针租约绑定到具体运行实例并在全部终态精确释放，同时在长中文紧预算下按段落预留字节防止截断下一步计划。",
+        streaming: false,
+      },
+      {
+        ...base("zh-f1", 4),
+        type: "file_change",
+        fileName: "packages/provider-core/src/server/handoffBudget.ts",
+        changes: [
+          { path: "packages/provider-core/src/server/handoffBudget.ts", operation: "edit" },
+          { path: "apps/server/src/usage/QuotaRoutingService.ts", operation: "edit" },
+        ],
+      },
+      {
+        ...base("zh-c1", 5),
+        type: "command_execution",
+        input: "vp test run --maxWorkers 1 packages/provider-core/src/server/handoffBudget.test.ts",
+        exitCode: 0,
+        output: "passed",
+      },
+    ];
+
+    for (const maxBytes of [300, 420]) {
+      const checkpoint = buildStructuredHandoffCheckpoint({
+        items: chineseItems,
+        reason: "5h 配额窗口耗尽，准备无感切换到备用原生账号并继续未完成任务",
+        maxBytes,
+      });
+      expect(Buffer.byteLength(checkpoint, "utf8")).toBeLessThanOrEqual(maxBytes);
+      expect(Buffer.from(checkpoint, "utf8").toString("utf8")).toBe(checkpoint);
+      expect(checkpoint).toContain("Goal:");
+      expect(checkpoint).toContain("Constraints:");
+      expect(checkpoint).toContain("Progress:");
+      expect(checkpoint).toContain("Modified Files:");
+      expect(checkpoint).toContain("Key Decisions & Errors:");
+      expect(checkpoint).toContain("Next Steps:");
+      const nextStepsLine = checkpoint.split("\n").find((line) => line.startsWith("Next Steps:"));
+      expect(nextStepsLine).toBeDefined();
+      expect(nextStepsLine!.slice("Next Steps:".length).trim().length).toBeGreaterThan(0);
+    }
+  });
 });

@@ -3171,4 +3171,335 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "atomically reserves pending concurrency slots during parallel selectForModel bursts and releases them on cancel or TTL",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const onlyA = makeProvider({
+          id: "codex_only",
+          driver: codexDriver,
+          email: "solo@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const settings = {
+          providerInstances: {
+            [onlyA.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([onlyA]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([onlyA.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 3 concurrent selections against a single account (cap 2) -> only 2 succeed.
+          const picks = yield* Effect.all(
+            [
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+              router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.equal(picks.filter(Option.isSome).length, 2);
+          assert.equal(picks.filter(Option.isNone).length, 1);
+
+          // Promoting the 2 pending slots to active turns does not double-count them; releasing one frees a slot.
+          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p2" });
+          assert.isTrue(
+            Option.isNone(
+              yield* router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ),
+          );
+          yield* router.releaseActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          const afterRelease = yield* router.selectForModel({
+            model: "gpt-6.2-sol",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(afterRelease));
+
+          // Cancelling an unstarted pending reservation immediately frees its slot.
+          yield* router.releaseActiveTurn({
+            instanceId: onlyA.instanceId,
+            runId: "run:never-started",
+          });
+          const afterCancelPending = yield* router.selectForModel({
+            model: "gpt-6.2-sol",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW,
+          });
+          assert.isTrue(Option.isSome(afterCancelPending));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aligns circuit breaker across sibling aliases, holds half-open probe while running, releases on cancel, and skips cooled/open accounts in lazy refresh",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const refreshed = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
+        const alias1 = makeProvider({
+          id: "claude_alias_1",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          checkedAtOffsetHours: -2,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const alias2 = makeProvider({
+          id: "claude_alias_2",
+          driver: claudeDriver,
+          email: "shared@example.com",
+          checkedAtOffsetHours: 0,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 15, resetsAt: iso(5) },
+          ],
+        });
+        const healthyB = makeProvider({
+          id: "claude_healthy_b",
+          driver: claudeDriver,
+          email: "healthy@example.com",
+          checkedAtOffsetHours: -2,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "five_hour", kind: "session", label: "5h", usedPercent: 40, resetsAt: iso(5) },
+          ],
+        });
+        const settings = {
+          providerInstances: {
+            [alias1.instanceId]: { driver: claudeDriver, enabled: true },
+            [alias2.instanceId]: { driver: claudeDriver, enabled: true },
+            [healthyB.instanceId]: { driver: claudeDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([alias1, alias2, healthyB]),
+                refreshUsageLimits: (id) =>
+                  id === undefined ? Effect.void : Ref.update(refreshed, (list) => [...list, id]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([alias1.instanceId, alias2.instanceId, healthyB.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // 3x 5xx on alias1 opens circuit for BOTH alias1 and alias2 (same underlying account).
+          yield* router.recordTransientFailure({ instanceId: alias1.instanceId, failedAtMs: NOW });
+          yield* router.recordTransientFailure({
+            instanceId: alias1.instanceId,
+            failedAtMs: NOW + 1_000,
+          });
+          yield* router.recordTransientFailure({
+            instanceId: alias1.instanceId,
+            failedAtMs: NOW + 2_000,
+          });
+          assert.equal(
+            (yield* router.getCircuitState(alias2.instanceId, NOW + 3_000)).state,
+            "open",
+          );
+
+          // While open, selectForModel skips both aliases AND lazy refresh skips open alias1 (refreshes only healthyB).
+          const duringOpen = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: NOW + 3_000,
+          });
+          assert.equal(
+            Option.getOrThrow(duringOpen).modelSelection.instanceId,
+            healthyB.instanceId,
+          );
+          assert.deepEqual(yield* Ref.get(refreshed), [healthyB.instanceId]);
+
+          // After open cooldown, one sibling alias claims the single half-open probe; registering it as running holds exclusivity past 30s.
+          const afterOpen = NOW + 2_000 + QuotaRoutingService.CIRCUIT_OPEN_DURATION_MS + 1_000;
+          const probe = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen,
+          });
+          const probeInstanceId = Option.getOrThrow(probe).modelSelection.instanceId;
+          assert.isTrue(
+            probeInstanceId === alias1.instanceId || probeInstanceId === alias2.instanceId,
+          );
+          yield* router.registerActiveTurn({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+
+          // Even 40s later (> 20s startup lease), neither alias1 nor alias2 admits a second concurrent probe.
+          const whileLongProbeRunning = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen + 40_000,
+          });
+          assert.equal(
+            Option.getOrThrow(whileLongProbeRunning).modelSelection.instanceId,
+            healthyB.instanceId,
+          );
+
+          // Cancelling the probe releases the probe lock while staying half_open so the next request can probe.
+          yield* router.releaseActiveTurn({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+          yield* router.releaseHalfOpenProbe({
+            instanceId: probeInstanceId,
+            runId: "run:long-probe",
+          });
+          const stateAfterCancel = yield* router.getCircuitState(
+            probeInstanceId,
+            afterOpen + 41_000,
+          );
+          assert.equal(stateAfterCancel.state, "half_open");
+          assert.isFalse(stateAfterCancel.halfOpenProbeInFlight);
+
+          const retryProbe = yield* router.selectForModel({
+            model: "claude-opus-5-5",
+            projectId,
+            balanceAccounts: false,
+            nowMs: afterOpen + 42_000,
+          });
+          const retryInstanceId = Option.getOrThrow(retryProbe).modelSelection.instanceId;
+          assert.isTrue(
+            retryInstanceId === alias1.instanceId || retryInstanceId === alias2.instanceId,
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "ignores late transient 5xx failures whose run started before an account switch on the same instance",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const beforeSwitch = makeProvider({
+          id: "codex_relogin",
+          driver: codexDriver,
+          email: "old-account@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const afterSwitch = makeProvider({
+          id: "codex_relogin",
+          driver: codexDriver,
+          email: "new-account@example.com",
+          models: [{ slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null }],
+          windows: [
+            { id: "primary", kind: "session", label: "5h", usedPercent: 10, resetsAt: iso(5) },
+          ],
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([beforeSwitch]);
+        const settings = {
+          providerInstances: {
+            [beforeSwitch.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([beforeSwitch.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // Observe old account at NOW.
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: beforeSwitch.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW,
+            }),
+          );
+          // Switch to new account at NOW + 10s.
+          yield* Ref.set(providersRef, [afterSwitch]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: afterSwitch.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 10_000,
+            }),
+          );
+          // Late 5xx from a run started at NOW - 1s (before the switch) must be ignored.
+          const status = yield* router.recordTransientFailure({
+            instanceId: afterSwitch.instanceId,
+            startedAtMs: NOW - 1_000,
+            failedAtMs: NOW + 15_000,
+          });
+          assert.equal(status.state, "closed");
+          assert.equal(status.failureCount, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

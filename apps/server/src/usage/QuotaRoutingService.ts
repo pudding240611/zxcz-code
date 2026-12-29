@@ -68,7 +68,8 @@ const DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT = 2;
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_FAILURE_WINDOW_MS = 2 * MINUTE_MS;
 export const CIRCUIT_OPEN_DURATION_MS = 60_000;
-const CIRCUIT_HALF_OPEN_PROBE_LEASE_MS = 30_000;
+const CIRCUIT_HALF_OPEN_PROBE_LEASE_MS = 20_000;
+const PENDING_TURN_RESERVATION_TTL_MS = 20_000;
 const CIRCUIT_HEALTH_SCOPE = "__circuit__";
 const LAZY_REFRESH_COOLDOWN_MS = 30_000;
 const LAZY_REFRESH_TIMEOUT_MS = 2_500;
@@ -122,6 +123,7 @@ interface CooldownEntry {
 }
 
 interface CircuitBreakerEntry {
+  readonly circuitKey: string;
   readonly instanceId: ProviderInstanceId;
   readonly accountIdentity: ProviderAccountIdentity;
   readonly tokenFingerprint?: string | undefined;
@@ -131,7 +133,14 @@ interface CircuitBreakerEntry {
   readonly openedAtMs?: number | undefined;
   readonly cooldownUntilMs: number;
   readonly halfOpenProbeLeaseUntilMs?: number | undefined;
+  readonly halfOpenProbeRunId?: string | undefined;
   readonly updatedAtMs: number;
+}
+
+interface PendingTurnReservation {
+  readonly instanceId: ProviderInstanceId;
+  readonly accountKey: string;
+  readonly expiresAtMs: number;
 }
 
 export interface CircuitBreakerStatus {
@@ -193,6 +202,7 @@ interface SelectForModelInput {
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
   readonly reserveProbe?: boolean | undefined;
+  readonly reserveConcurrency?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
@@ -1034,16 +1044,25 @@ function splitCooldownKey(key: string): readonly [entityKey: string, scope: stri
   return sep === -1 ? [key, "*"] : [key.slice(0, sep), key.slice(sep + 1)];
 }
 
+function circuitKeyForIdentity(
+  instanceId: ProviderInstanceId,
+  identity: ProviderAccountIdentity,
+): string {
+  return identity.kind === "single" ? identity.key : `instance:${instanceId}`;
+}
+
 function isCircuitBlocking(circuit: CircuitBreakerEntry | undefined, nowMs: number): boolean {
   if (!circuit || circuit.state === "closed") return false;
   if (circuit.state === "open") {
     if (nowMs < circuit.cooldownUntilMs) return true;
-    // Open cooldown elapsed: allow a single half-open probe unless one is already in flight.
+    // Open cooldown elapsed: allow a single half-open probe unless one is already running or leased.
+    if (circuit.halfOpenProbeRunId !== undefined) return true;
     return (
       circuit.halfOpenProbeLeaseUntilMs !== undefined && nowMs < circuit.halfOpenProbeLeaseUntilMs
     );
   }
-  // half_open: only one probe in flight at a time.
+  // half_open: keep strict mutual exclusion while a probe is running or its startup lease is live.
+  if (circuit.halfOpenProbeRunId !== undefined) return true;
   return (
     circuit.halfOpenProbeLeaseUntilMs !== undefined && nowMs < circuit.halfOpenProbeLeaseUntilMs
   );
@@ -1636,7 +1655,7 @@ export function rankQuotaCandidates(input: {
   readonly settings: RoutingSettings;
   readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
   readonly cooldowns: ReadonlyMap<string, CooldownEntry>;
-  readonly circuits?: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry> | undefined;
+  readonly circuits?: ReadonlyMap<string, CircuitBreakerEntry> | undefined;
   readonly activeTurnCounts?: ReadonlyMap<ProviderInstanceId, number> | undefined;
   readonly activeTurnCountsByAccount?: ReadonlyMap<string, number> | undefined;
   readonly maxConcurrentTurnsPerAccount?: number | undefined;
@@ -1657,6 +1676,7 @@ export function rankQuotaCandidates(input: {
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
   readonly reserveProbe?: boolean | undefined;
+  readonly reserveConcurrency?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
 }): ReadonlyArray<RankedQuotaCandidate> {
   const maxAgeMs = input.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
@@ -1734,7 +1754,10 @@ export function rankQuotaCandidates(input: {
     ) {
       continue;
     }
-    if (isCircuitBlocking(input.circuits?.get(provider.instanceId), input.nowMs)) {
+    const circuitEntry =
+      input.circuits?.get(circuitKeyForIdentity(provider.instanceId, identity)) ??
+      input.circuits?.get(`instance:${provider.instanceId}`);
+    if (isCircuitBlocking(circuitEntry, input.nowMs)) {
       continue;
     }
     if (
@@ -1897,10 +1920,17 @@ export class QuotaRoutingService extends Context.Service<
     readonly recordTransientFailure: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly failedAtMs?: number | undefined;
+      readonly startedAtMs?: number | undefined;
+      readonly runId?: string | undefined;
     }) => Effect.Effect<CircuitBreakerStatus>;
     readonly recordSuccess: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly startedAtMs?: number | undefined;
+      readonly runId?: string | undefined;
+    }) => Effect.Effect<void>;
+    readonly releaseHalfOpenProbe: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly runId?: string | undefined;
     }) => Effect.Effect<void>;
     readonly getCircuitState: (
       instanceId: ProviderInstanceId,
@@ -1937,13 +1967,15 @@ const make = Effect.gen(function* () {
     : undefined;
 
   const initialCooldowns = new Map<string, CooldownEntry>();
-  const initialCircuits = new Map<ProviderInstanceId, CircuitBreakerEntry>();
+  const initialCircuits = new Map<string, CircuitBreakerEntry>();
   if (healthStore !== undefined) {
     const bootNowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const persisted = yield* healthStore.loadAll(bootNowMs);
     for (const row of persisted) {
       if (row.scope === CIRCUIT_HEALTH_SCOPE || row.failureKind === "circuit") {
-        initialCircuits.set(row.instanceId, {
+        const cKey = row.accountKind === "single" ? row.accountKey : row.entityKey;
+        initialCircuits.set(cKey, {
+          circuitKey: cKey,
           instanceId: row.instanceId,
           accountIdentity: { key: row.accountKey, kind: row.accountKind },
           ...(row.tokenFingerprint === undefined ? {} : { tokenFingerprint: row.tokenFingerprint }),
@@ -1984,17 +2016,17 @@ const make = Effect.gen(function* () {
   }
 
   const cooldownsRef = yield* Ref.make<ReadonlyMap<string, CooldownEntry>>(initialCooldowns);
-  const circuitsRef =
-    yield* Ref.make<ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>>(initialCircuits);
+  const circuitsRef = yield* Ref.make<ReadonlyMap<string, CircuitBreakerEntry>>(initialCircuits);
   const activeTurnsRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ReadonlySet<string>>>(
     new Map(),
   );
+  const pendingReservationsRef = yield* Ref.make<ReadonlyArray<PendingTurnReservation>>([]);
   const lastLazyRefreshAtRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
   const persistLock = yield* Semaphore.make(1);
 
   const serializeHealthSnapshot = (
     cooldowns: ReadonlyMap<string, CooldownEntry>,
-    circuits: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>,
+    circuits: ReadonlyMap<string, CircuitBreakerEntry>,
     nowMs: number,
   ): ReadonlyArray<QuotaAccountHealthRecord> => {
     const records: Array<QuotaAccountHealthRecord> = [];
@@ -2032,7 +2064,7 @@ const make = Effect.gen(function* () {
     for (const circuit of circuits.values()) {
       if (circuit.state === "closed" && circuit.failureCount === 0) continue;
       records.push({
-        entityKey: `instance:${circuit.instanceId}`,
+        entityKey: circuit.circuitKey,
         scope: CIRCUIT_HEALTH_SCOPE,
         instanceId: circuit.instanceId,
         accountKey: circuit.accountIdentity.key,
@@ -2069,50 +2101,93 @@ const make = Effect.gen(function* () {
           }),
         );
 
-  const snapshotActiveTurnCounts = (
+  const snapshotActiveTurnCounts = Effect.fnUntraced(function* (
     providers: ReadonlyArray<ServerProvider>,
     sources: ReadonlyArray<UsageLimitSourceSnapshot>,
-  ) =>
-    Effect.map(Ref.get(activeTurnsRef), (activeMap) => {
-      const countsByInstance = new Map<ProviderInstanceId, number>();
-      const runsByAccount = new Map<string, Set<string>>();
-      const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
-      for (const provider of providers) {
-        identityByInstance.set(
-          provider.instanceId,
-          resolveProviderAccountIdentity(provider, sources),
-        );
-      }
-      for (const [instanceId, runs] of activeMap) {
-        if (runs.size === 0) continue;
-        countsByInstance.set(instanceId, runs.size);
-        const identity = identityByInstance.get(instanceId);
-        if (identity?.kind === "single") {
-          let accountRuns = runsByAccount.get(identity.key);
-          if (accountRuns === undefined) {
-            accountRuns = new Set<string>();
-            runsByAccount.set(identity.key, accountRuns);
-          }
-          for (const runId of runs) accountRuns.add(runId);
-        }
-      }
-      const countsByAccount = new Map<string, number>();
-      for (const [accountKey, runs] of runsByAccount) {
-        countsByAccount.set(accountKey, runs.size);
-      }
-      return { activeTurnCounts: countsByInstance, activeTurnCountsByAccount: countsByAccount };
+    nowMs: number,
+  ) {
+    const activeMap = yield* Ref.get(activeTurnsRef);
+    const pendingList = yield* Ref.modify(pendingReservationsRef, (current) => {
+      const live = current.filter((reservation) => reservation.expiresAtMs > nowMs);
+      return [live, live.length === current.length ? current : live] as const;
     });
+    const countsByInstance = new Map<ProviderInstanceId, number>();
+    const runsByAccount = new Map<string, Set<string>>();
+    const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
+    for (const provider of providers) {
+      identityByInstance.set(
+        provider.instanceId,
+        resolveProviderAccountIdentity(provider, sources),
+      );
+    }
+    for (const [instanceId, runs] of activeMap) {
+      if (runs.size === 0) continue;
+      countsByInstance.set(instanceId, runs.size);
+      const identity = identityByInstance.get(instanceId);
+      if (identity?.kind === "single") {
+        let accountRuns = runsByAccount.get(identity.key);
+        if (accountRuns === undefined) {
+          accountRuns = new Set<string>();
+          runsByAccount.set(identity.key, accountRuns);
+        }
+        for (const runId of runs) accountRuns.add(runId);
+      }
+    }
+    const countsByAccount = new Map<string, number>();
+    for (const [accountKey, runs] of runsByAccount) {
+      countsByAccount.set(accountKey, runs.size);
+    }
+    for (const reservation of pendingList) {
+      countsByInstance.set(
+        reservation.instanceId,
+        (countsByInstance.get(reservation.instanceId) ?? 0) + 1,
+      );
+      const accountKey =
+        reservation.accountKey ??
+        (() => {
+          const identity = identityByInstance.get(reservation.instanceId);
+          return identity?.kind === "single" ? identity.key : undefined;
+        })();
+      if (accountKey !== undefined) {
+        countsByAccount.set(accountKey, (countsByAccount.get(accountKey) ?? 0) + 1);
+      }
+    }
+    return { activeTurnCounts: countsByInstance, activeTurnCountsByAccount: countsByAccount };
+  });
 
-  const claimHalfOpenProbeIfNeeded = (instanceId: ProviderInstanceId, nowMs: number) =>
+  const reservePendingTurn = (instanceId: ProviderInstanceId, accountKey: string, nowMs: number) =>
+    Ref.update(pendingReservationsRef, (current) => [
+      ...current.filter((reservation) => reservation.expiresAtMs > nowMs),
+      {
+        instanceId,
+        accountKey,
+        expiresAtMs: nowMs + PENDING_TURN_RESERVATION_TTL_MS,
+      },
+    ]);
+
+  const claimHalfOpenProbeIfNeeded = (
+    instanceId: ProviderInstanceId,
+    identity: ProviderAccountIdentity,
+    nowMs: number,
+  ) =>
     Ref.modify(circuitsRef, (current) => {
-      const entry = current.get(instanceId);
-      if (!entry || entry.state === "closed") return [false, current] as const;
-      if (entry.state === "open" && nowMs < entry.cooldownUntilMs) return [false, current] as const;
+      const primaryKey = circuitKeyForIdentity(instanceId, identity);
+      const fallbackKey = `instance:${instanceId}`;
+      const matchedKey = current.has(primaryKey)
+        ? primaryKey
+        : current.has(fallbackKey)
+          ? fallbackKey
+          : undefined;
+      if (matchedKey === undefined) return [false, current] as const;
+      const entry = current.get(matchedKey)!;
+      if (entry.state === "closed") return [false, current] as const;
+      if (isCircuitBlocking(entry, nowMs)) return [false, current] as const;
       const next = new Map(current);
-      next.set(instanceId, {
+      next.set(matchedKey, {
         ...entry,
         state: "half_open",
         halfOpenProbeLeaseUntilMs: nowMs + CIRCUIT_HALF_OPEN_PROBE_LEASE_MS,
+        halfOpenProbeRunId: undefined,
         updatedAtMs: nowMs,
       });
       return [true, next] as const;
@@ -2135,6 +2210,10 @@ const make = Effect.gen(function* () {
       const refreshUsageLimits = providerRegistry.refreshUsageLimits;
       if (typeof refreshUsageLimits !== "function") return false;
       const lastAttemptMap = yield* Ref.get(lastLazyRefreshAtRef);
+      const cooldowns = yield* Ref.get(cooldownsRef);
+      const circuits = yield* Ref.get(circuitsRef);
+      const observedWorkspaces = yield* Ref.get(observedWorkspacesRef);
+      const evidence = buildWorkspaceEvidence(input.providers, input.sources, observedWorkspaces);
       const staleCandidates: Array<ProviderInstanceId> = [];
       for (const provider of input.providers) {
         if (staleCandidates.length >= MAX_LAZY_REFRESH_CANDIDATES) break;
@@ -2175,10 +2254,30 @@ const make = Effect.gen(function* () {
           !Array.isArray(instanceConfig.config)
             ? (instanceConfig.config as { readonly customModels?: unknown }).customModels
             : undefined;
-        const matchesAnyModel = input.models.some(
-          (model) => resolveProviderModelForCanonical(provider, model, customModels) !== undefined,
+        const matchingModels = input.models
+          .map((model) => resolveProviderModelForCanonical(provider, model, customModels))
+          .filter((resolved): resolved is NonNullable<typeof resolved> => resolved !== undefined);
+        if (matchingModels.length === 0) continue;
+        const identity = resolveProviderAccountIdentity(provider, input.sources);
+        const circuitEntry =
+          circuits.get(circuitKeyForIdentity(provider.instanceId, identity)) ??
+          circuits.get(`instance:${provider.instanceId}`);
+        if (isCircuitBlocking(circuitEntry, input.nowMs)) continue;
+        const allModelsCoolingDown = matchingModels.every(
+          (resolved) =>
+            activeCooldownFor(
+              cooldowns,
+              provider,
+              identity,
+              input.sources,
+              input.settings,
+              resolved.slug,
+              input.nowMs,
+              input.maxAgeMs,
+              evidence,
+            ) !== undefined,
         );
-        if (!matchesAnyModel) continue;
+        if (allModelsCoolingDown) continue;
         const limits = provider.usageLimits;
         const checkedAtMs = limits ? Date.parse(limits.checkedAt) : Number.NaN;
         const isStale =
@@ -2319,16 +2418,24 @@ const make = Effect.gen(function* () {
         return [clearedAny, next ?? current] as const;
       });
       const clearedCircuitByFingerprint = yield* Ref.modify(circuitsRef, (current) => {
-        let next: Map<ProviderInstanceId, CircuitBreakerEntry> | null = null;
-        for (const [instanceId, entry] of current) {
-          const currentFp = fingerprintByInstance.get(instanceId);
+        let next: Map<string, CircuitBreakerEntry> | null = null;
+        for (const [cKey, entry] of current) {
+          const currentFp = fingerprintByInstance.get(entry.instanceId);
           if (
-            currentFp !== undefined &&
-            entry.tokenFingerprint !== undefined &&
-            currentFp !== entry.tokenFingerprint
+            currentFp === undefined ||
+            entry.tokenFingerprint === undefined ||
+            currentFp === entry.tokenFingerprint
           ) {
+            continue;
+          }
+          const currentIdentity = identityByInstance.get(entry.instanceId);
+          const isOwnInstanceKey = cKey === `instance:${entry.instanceId}`;
+          const sameAccountReauth =
+            currentIdentity !== undefined &&
+            sameVerifiedAccount(entry.accountIdentity, currentIdentity);
+          if (isOwnInstanceKey || sameAccountReauth) {
             next ??= new Map(current);
-            next.delete(instanceId);
+            next.delete(cKey);
           }
         }
         return [next !== null, next ?? current] as const;
@@ -2451,7 +2558,7 @@ const make = Effect.gen(function* () {
         const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
         const cooldowns = yield* Ref.get(cooldownsRef);
         const circuits = yield* Ref.get(circuitsRef);
-        const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
+        const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, nowMs);
         const ledger = yield* Ref.get(assignmentLedgerRef);
         const balancing = snapshotBalancingState(ledger, nowMs);
         const ranked = rankQuotaCandidates({
@@ -2476,7 +2583,18 @@ const make = Effect.gen(function* () {
         const claimedProbe =
           input.reserveProbe === false
             ? false
-            : yield* claimHalfOpenProbeIfNeeded(winner.provider.instanceId, nowMs);
+            : yield* claimHalfOpenProbeIfNeeded(
+                winner.provider.instanceId,
+                winner.accountIdentity,
+                nowMs,
+              );
+        if (
+          input.reserveConcurrency !== false &&
+          winner.accountIdentity.kind === "single" &&
+          winner.billingKind !== "balance_relay"
+        ) {
+          yield* reservePendingTurn(winner.provider.instanceId, winner.accountIdentity.key, nowMs);
+        }
         if (input.balanceAccounts !== false) {
           yield* recordAssignment(winner.provider.instanceId, input.balanceScopeKey, nowMs);
         }
@@ -2558,7 +2676,7 @@ const make = Effect.gen(function* () {
 
     const resolveChainCandidates = (
       cooldowns: ReadonlyMap<string, CooldownEntry>,
-      circuits: ReadonlyMap<ProviderInstanceId, CircuitBreakerEntry>,
+      circuits: ReadonlyMap<string, CircuitBreakerEntry>,
       activeTurns: {
         readonly activeTurnCounts: ReadonlyMap<ProviderInstanceId, number>;
         readonly activeTurnCountsByAccount: ReadonlyMap<string, number>;
@@ -2761,7 +2879,7 @@ const make = Effect.gen(function* () {
           const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
           const cooldowns = yield* Ref.get(cooldownsRef);
           const circuits = yield* Ref.get(circuitsRef);
-          const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
+          const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, nowMs);
           const ledger = yield* Ref.get(assignmentLedgerRef);
           const candidates = resolveChainCandidates(
             cooldowns,
@@ -2778,8 +2896,19 @@ const make = Effect.gen(function* () {
             if (cachedValid === true) {
               const claimedProbe = yield* claimHalfOpenProbeIfNeeded(
                 candidate.selection.provider.instanceId,
+                candidate.selection.accountIdentity,
                 nowMs,
               );
+              if (
+                candidate.selection.accountIdentity.kind === "single" &&
+                candidate.selection.tier < 4
+              ) {
+                yield* reservePendingTurn(
+                  candidate.selection.provider.instanceId,
+                  candidate.selection.accountIdentity.key,
+                  nowMs,
+                );
+              }
               if (input.balanceAccounts !== false) {
                 yield* recordAssignment(
                   candidate.selection.provider.instanceId,
@@ -2842,7 +2971,7 @@ const make = Effect.gen(function* () {
       const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
       const cooldowns = yield* Ref.get(cooldownsRef);
       const circuits = yield* Ref.get(circuitsRef);
-      const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources);
+      const activeTurns = yield* snapshotActiveTurnCounts(ctx.providers, ctx.sources, ctx.nowMs);
       const candidates = rankQuotaCandidates({
         model: input.model,
         providers: ctx.providers.filter((p) => p.instanceId === input.instanceId),
@@ -3540,19 +3669,91 @@ const make = Effect.gen(function* () {
       };
     });
 
+  const resolveCircuitKeyForInstance = Effect.fnUntraced(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    const providers = yield* providerRegistry.getProviders;
+    const sources = yield* usageLimitSources.current;
+    const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+    const identity = provider
+      ? resolveProviderAccountIdentity(provider, sources)
+      : { key: `instance:${instanceId}`, kind: "single" as const };
+    return {
+      provider,
+      providers,
+      sources,
+      identity,
+      circuitKey: circuitKeyForIdentity(instanceId, identity),
+    };
+  });
+
+  const getCircuitState: QuotaRoutingService["Service"]["getCircuitState"] = Effect.fn(
+    "QuotaRoutingService.getCircuitState",
+  )(function* (instanceId, explicitNowMs) {
+    const nowMs = explicitNowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    const { circuitKey } = yield* resolveCircuitKeyForInstance(instanceId);
+    const circuits = yield* Ref.get(circuitsRef);
+    const entry = circuits.get(circuitKey) ?? circuits.get(`instance:${instanceId}`);
+    if (!entry) {
+      return {
+        state: "closed",
+        failureCount: 0,
+        cooldownUntilMs: 0,
+        halfOpenProbeInFlight: false,
+      };
+    }
+    const effectiveState: QuotaCircuitState =
+      entry.state === "open" && nowMs >= entry.cooldownUntilMs ? "half_open" : entry.state;
+    return {
+      state: effectiveState,
+      failureCount: entry.failureCount,
+      cooldownUntilMs: entry.cooldownUntilMs,
+      halfOpenProbeInFlight:
+        entry.halfOpenProbeRunId !== undefined ||
+        (entry.halfOpenProbeLeaseUntilMs !== undefined && nowMs < entry.halfOpenProbeLeaseUntilMs),
+    };
+  });
+
   const recordTransientFailure: QuotaRoutingService["Service"]["recordTransientFailure"] =
     Effect.fn("QuotaRoutingService.recordTransientFailure")(function* (input) {
-      const providers = yield* providerRegistry.getProviders;
-      const sources = yield* usageLimitSources.current;
-      const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
-      const identity = provider
-        ? resolveProviderAccountIdentity(provider, sources)
-        : { key: `instance:${input.instanceId}`, kind: "single" as const };
+      const { provider, providers, sources, identity, circuitKey } =
+        yield* resolveCircuitKeyForInstance(input.instanceId);
+      const currentProfileId = provider?.auth.profileId?.trim() || undefined;
       const tokenFingerprint = resolveProviderTokenFingerprint(provider);
       const nowMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+      yield* observeProviders(providers, sources, nowMs);
+      const effectiveRunStartMs = input.startedAtMs ?? nowMs;
+      const mintedAtMs = parseAntigravityProfileMintedAtMs(currentProfileId);
+      const previousAccountObservedAtMs = (yield* Ref.get(instanceSessionStateRef)).get(
+        input.instanceId,
+      )?.previousAccountObservedAtMs;
+      const predatesCurrentSession =
+        mintedAtMs !== undefined
+          ? effectiveRunStartMs < mintedAtMs
+          : previousAccountObservedAtMs !== undefined &&
+            input.startedAtMs !== undefined &&
+            input.startedAtMs <= previousAccountObservedAtMs;
+      if (predatesCurrentSession) {
+        yield* Effect.logInfo(
+          "Ignoring stale transient 5xx failure predating current account session",
+        ).pipe(
+          Effect.annotateLogs({
+            instanceId: input.instanceId,
+            failedAtMs: nowMs,
+            ...(input.startedAtMs === undefined ? {} : { startedAtMs: input.startedAtMs }),
+            ...(mintedAtMs === undefined ? {} : { mintedAtMs }),
+            ...(previousAccountObservedAtMs === undefined ? {} : { previousAccountObservedAtMs }),
+          }),
+        );
+        return yield* getCircuitState(input.instanceId, nowMs);
+      }
+      const fallbackKey = `instance:${input.instanceId}`;
       const status = yield* Ref.modify(circuitsRef, (current) => {
         const next = new Map(current);
-        const prev = next.get(input.instanceId);
+        const prev = next.get(circuitKey) ?? next.get(fallbackKey);
+        if (circuitKey !== fallbackKey) {
+          next.delete(fallbackKey);
+        }
         let entry: CircuitBreakerEntry;
         if (
           prev &&
@@ -3560,6 +3761,7 @@ const make = Effect.gen(function* () {
         ) {
           // Half-open probe failed: re-open circuit immediately.
           entry = {
+            circuitKey,
             instanceId: input.instanceId,
             accountIdentity: identity,
             ...(tokenFingerprint === undefined ? {} : { tokenFingerprint }),
@@ -3577,6 +3779,7 @@ const make = Effect.gen(function* () {
           const windowStartedAtMs = withinWindow ? prev.windowStartedAtMs : nowMs;
           const opened = failureCount >= CIRCUIT_FAILURE_THRESHOLD;
           entry = {
+            circuitKey,
             instanceId: input.instanceId,
             accountIdentity: identity,
             ...(tokenFingerprint === undefined ? {} : { tokenFingerprint }),
@@ -3588,7 +3791,7 @@ const make = Effect.gen(function* () {
             updatedAtMs: nowMs,
           };
         }
-        next.set(input.instanceId, entry);
+        next.set(circuitKey, entry);
         return [
           {
             state: entry.state,
@@ -3607,19 +3810,32 @@ const make = Effect.gen(function* () {
     "QuotaRoutingService.recordSuccess",
   )(function* (input) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const { circuitKey } = yield* resolveCircuitKeyForInstance(input.instanceId);
+    const fallbackKey = `instance:${input.instanceId}`;
     const changed = yield* Ref.modify(circuitsRef, (current) => {
-      const entry = current.get(input.instanceId);
-      if (!entry) return [false, current] as const;
-      // Ignore completions from concurrent runs that started before the circuit tripped open.
-      if (
-        input.startedAtMs !== undefined &&
-        entry.openedAtMs !== undefined &&
-        input.startedAtMs < entry.openedAtMs
-      ) {
-        return [false, current] as const;
+      const matchedKeys: Array<string> = [];
+      for (const [key, entry] of current) {
+        const matchesKey =
+          key === circuitKey ||
+          key === fallbackKey ||
+          (input.runId !== undefined && entry.halfOpenProbeRunId === input.runId);
+        if (!matchesKey) continue;
+        const isAuthorizedProbe =
+          input.runId !== undefined && entry.halfOpenProbeRunId === input.runId;
+        // Ignore completions from concurrent runs that started before the circuit tripped open.
+        if (
+          !isAuthorizedProbe &&
+          input.startedAtMs !== undefined &&
+          entry.openedAtMs !== undefined &&
+          input.startedAtMs < entry.openedAtMs
+        ) {
+          continue;
+        }
+        matchedKeys.push(key);
       }
+      if (matchedKeys.length === 0) return [false, current] as const;
       const next = new Map(current);
-      next.delete(input.instanceId);
+      for (const key of matchedKeys) next.delete(key);
       return [true, next] as const;
     });
     if (changed) {
@@ -3627,43 +3843,108 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const getCircuitState: QuotaRoutingService["Service"]["getCircuitState"] = Effect.fn(
-    "QuotaRoutingService.getCircuitState",
-  )(function* (instanceId, explicitNowMs) {
-    const nowMs = explicitNowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
-    const entry = (yield* Ref.get(circuitsRef)).get(instanceId);
-    if (!entry) {
-      return {
-        state: "closed",
-        failureCount: 0,
-        cooldownUntilMs: 0,
-        halfOpenProbeInFlight: false,
-      };
+  const releaseHalfOpenProbe: QuotaRoutingService["Service"]["releaseHalfOpenProbe"] = Effect.fn(
+    "QuotaRoutingService.releaseHalfOpenProbe",
+  )(function* (input) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const { circuitKey } = yield* resolveCircuitKeyForInstance(input.instanceId);
+    const fallbackKey = `instance:${input.instanceId}`;
+    const changed = yield* Ref.modify(circuitsRef, (current) => {
+      let next: Map<string, CircuitBreakerEntry> | null = null;
+      for (const [key, entry] of current) {
+        const matchesKey =
+          key === circuitKey ||
+          key === fallbackKey ||
+          (input.runId !== undefined && entry.halfOpenProbeRunId === input.runId);
+        if (!matchesKey || entry.state !== "half_open") continue;
+        if (
+          input.runId !== undefined &&
+          entry.halfOpenProbeRunId !== undefined &&
+          entry.halfOpenProbeRunId !== input.runId
+        ) {
+          continue;
+        }
+        if (
+          entry.halfOpenProbeRunId === undefined &&
+          entry.halfOpenProbeLeaseUntilMs === undefined
+        ) {
+          continue;
+        }
+        next ??= new Map(current);
+        next.set(key, {
+          ...entry,
+          halfOpenProbeRunId: undefined,
+          halfOpenProbeLeaseUntilMs: undefined,
+          updatedAtMs: nowMs,
+        });
+      }
+      return [next !== null, next ?? current] as const;
+    });
+    if (changed) {
+      yield* persistHealth(nowMs);
     }
-    const effectiveState: QuotaCircuitState =
-      entry.state === "open" && nowMs >= entry.cooldownUntilMs ? "half_open" : entry.state;
-    return {
-      state: effectiveState,
-      failureCount: entry.failureCount,
-      cooldownUntilMs: entry.cooldownUntilMs,
-      halfOpenProbeInFlight:
-        entry.halfOpenProbeLeaseUntilMs !== undefined && nowMs < entry.halfOpenProbeLeaseUntilMs,
-    };
   });
 
-  const registerActiveTurn: QuotaRoutingService["Service"]["registerActiveTurn"] = (input) =>
-    Ref.update(activeTurnsRef, (current) => {
+  const registerActiveTurn: QuotaRoutingService["Service"]["registerActiveTurn"] = Effect.fn(
+    "QuotaRoutingService.registerActiveTurn",
+  )(function* (input) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const { identity, circuitKey } = yield* resolveCircuitKeyForInstance(input.instanceId);
+    const accountKey = identity.kind === "single" ? identity.key : undefined;
+    yield* Ref.update(activeTurnsRef, (current) => {
       const next = new Map(current);
       const set = new Set(next.get(input.instanceId));
       set.add(input.runId);
       next.set(input.instanceId, set);
       return next;
     });
+    // Consume one pending slot from selectForModel/selectForChain so running turns are not double-counted.
+    yield* Ref.update(pendingReservationsRef, (current) => {
+      let consumed = false;
+      const next: Array<PendingTurnReservation> = [];
+      for (const reservation of current) {
+        if (reservation.expiresAtMs <= nowMs) continue;
+        if (
+          !consumed &&
+          (reservation.instanceId === input.instanceId ||
+            (accountKey !== undefined && reservation.accountKey === accountKey))
+        ) {
+          consumed = true;
+          continue;
+        }
+        next.push(reservation);
+      }
+      return next;
+    });
+    // Promote any active half-open startup lease to a run-bound probe lock until terminal settlement.
+    const fallbackKey = `instance:${input.instanceId}`;
+    yield* Ref.update(circuitsRef, (current) => {
+      const matchedKey = current.has(circuitKey)
+        ? circuitKey
+        : current.has(fallbackKey)
+          ? fallbackKey
+          : undefined;
+      if (matchedKey === undefined) return current;
+      const entry = current.get(matchedKey)!;
+      if (entry.state !== "half_open" || entry.halfOpenProbeRunId !== undefined) return current;
+      const next = new Map(current);
+      next.set(matchedKey, {
+        ...entry,
+        halfOpenProbeRunId: input.runId,
+        halfOpenProbeLeaseUntilMs: undefined,
+        updatedAtMs: nowMs,
+      });
+      return next;
+    });
+  });
 
-  const releaseActiveTurn: QuotaRoutingService["Service"]["releaseActiveTurn"] = (input) =>
-    Ref.update(activeTurnsRef, (current) => {
+  const releaseActiveTurn: QuotaRoutingService["Service"]["releaseActiveTurn"] = Effect.fn(
+    "QuotaRoutingService.releaseActiveTurn",
+  )(function* (input) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const wasRunning = yield* Ref.modify(activeTurnsRef, (current) => {
       const existing = current.get(input.instanceId);
-      if (!existing || !existing.has(input.runId)) return current;
+      if (!existing || !existing.has(input.runId)) return [false, current] as const;
       const next = new Map(current);
       const updated = new Set(existing);
       updated.delete(input.runId);
@@ -3672,8 +3953,24 @@ const make = Effect.gen(function* () {
       } else {
         next.set(input.instanceId, updated);
       }
-      return next;
+      return [true, next] as const;
     });
+    if (!wasRunning) {
+      yield* Ref.update(pendingReservationsRef, (current) => {
+        let consumed = false;
+        const next: Array<PendingTurnReservation> = [];
+        for (const reservation of current) {
+          if (reservation.expiresAtMs <= nowMs) continue;
+          if (!consumed && reservation.instanceId === input.instanceId) {
+            consumed = true;
+            continue;
+          }
+          next.push(reservation);
+        }
+        return next;
+      });
+    }
+  });
 
   const getActiveTurnCount: QuotaRoutingService["Service"]["getActiveTurnCount"] = (instanceId) =>
     Ref.get(activeTurnsRef).pipe(Effect.map((current) => current.get(instanceId)?.size ?? 0));
@@ -3685,6 +3982,7 @@ const make = Effect.gen(function* () {
     recordFailure,
     recordTransientFailure,
     recordSuccess,
+    releaseHalfOpenProbe,
     getCircuitState,
     registerActiveTurn,
     releaseActiveTurn,

@@ -429,12 +429,30 @@ const DEFAULT_CHECKPOINT_MAX_BYTES = 2_200;
  * Builds a deterministic 6-section structured handoff checkpoint from event-store turn items:
  * Goal / Constraints / Progress (Done, In Progress, Blocked) / Modified Files / Key Decisions & Errors / Next Steps.
  */
+function truncateUtf8ToBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text) <= maxBytes) return text;
+  const ellipsis = "…";
+  const ellipsisBytes = Buffer.byteLength(ellipsis);
+  if (maxBytes <= ellipsisBytes) return "";
+  const limit = maxBytes - ellipsisBytes;
+  let bytes = 0;
+  let out = "";
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch);
+    if (bytes + chBytes > limit) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return `${out}${ellipsis}`;
+}
+
 export function buildStructuredHandoffCheckpoint(input: {
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly reason?: string | undefined;
   readonly maxBytes?: number | undefined;
 }): string {
-  const maxBytes = Math.max(512, input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES);
+  const maxBytes = Math.max(256, input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES);
   const userMessages = input.items.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
       item.type === "user_message" && item.text.trim().length > 0,
@@ -568,37 +586,89 @@ export function buildStructuredHandoffCheckpoint(input: {
   );
 
   const header = "Structured Handoff Checkpoint:";
-  const goalLine = `Goal: ${goals.length > 0 ? goals.join(" | ") : "Continue the current thread task."}`;
-  let constraintsLine = `Constraints: ${constraints.length > 0 ? constraints.join("; ") : "None explicitly stated."}`;
-  let progressLine = `Progress: Done: ${done.length > 0 ? done.join("; ") : "None recorded yet."} | In Progress: ${inProgress.length > 0 ? inProgress.join("; ") : "Active task."} | Blocked: ${blocked.length > 0 ? blocked.join("; ") : "None."}`;
-  let filesLine = `Modified Files: ${modifiedFiles.length > 0 ? modifiedFiles.join(", ") : "None recorded."}`;
-  let decisionsLine = `Key Decisions & Errors: ${decisionsAndErrors.length > 0 ? decisionsAndErrors.join("; ") : "None recorded."}`;
-  const nextStepsLine = `Next Steps: ${nextSteps.join(" ")}`;
+  const rawSections = [
+    {
+      prefix: "Goal: ",
+      body: goals.length > 0 ? goals.join(" | ") : "Continue the current thread task.",
+      weight: 2.5,
+      minBytes: 24,
+    },
+    {
+      prefix: "Constraints: ",
+      body: constraints.length > 0 ? constraints.join("; ") : "None explicitly stated.",
+      weight: 1.0,
+      minBytes: 12,
+    },
+    {
+      prefix: "Progress: ",
+      body: `Done: ${done.length > 0 ? done.join("; ") : "None recorded yet."} | In Progress: ${inProgress.length > 0 ? inProgress.join("; ") : "Active task."} | Blocked: ${blocked.length > 0 ? blocked.join("; ") : "None."}`,
+      weight: 2.0,
+      minBytes: 16,
+    },
+    {
+      prefix: "Modified Files: ",
+      body: modifiedFiles.length > 0 ? modifiedFiles.join(", ") : "None recorded.",
+      weight: 1.5,
+      minBytes: 12,
+    },
+    {
+      prefix: "Key Decisions & Errors: ",
+      body: decisionsAndErrors.length > 0 ? decisionsAndErrors.join("; ") : "None recorded.",
+      weight: 1.5,
+      minBytes: 12,
+    },
+    {
+      prefix: "Next Steps: ",
+      body: nextSteps.join(" "),
+      weight: 2.5,
+      minBytes: 24,
+    },
+  ] as const;
 
-  const renderSections = () =>
-    [header, goalLine, constraintsLine, progressLine, filesLine, decisionsLine, nextStepsLine].join(
-      "\n",
-    );
-  let rendered = renderSections();
-  if (Buffer.byteLength(rendered) <= maxBytes) {
-    return rendered;
+  const fullRendered = [header, ...rawSections.map((s) => `${s.prefix}${s.body}`)].join("\n");
+  if (Buffer.byteLength(fullRendered) <= maxBytes) {
+    return fullRendered;
   }
-  // Shrink middle sections first so Goal and Next Steps stay intact within the byte budget.
-  for (const cap of [120, 80, 48] as const) {
-    decisionsLine = `Key Decisions & Errors: ${compactCheckpointLine(decisionsLine.slice("Key Decisions & Errors: ".length), cap)}`;
-    progressLine = `Progress: ${compactCheckpointLine(progressLine.slice("Progress: ".length), cap)}`;
-    filesLine = `Modified Files: ${compactCheckpointLine(filesLine.slice("Modified Files: ".length), cap)}`;
-    constraintsLine = `Constraints: ${compactCheckpointLine(constraintsLine.slice("Constraints: ".length), cap)}`;
-    rendered = renderSections();
-    if (Buffer.byteLength(rendered) <= maxBytes) return rendered;
+
+  // Reserve exact UTF-8 bytes for header, all 6 section prefixes, and newline separators first
+  // so no heading or Next Steps section is ever cut off even under tight multi-byte UTF-8 budgets.
+  const framingBytes =
+    Buffer.byteLength(header) +
+    rawSections.reduce((sum, s) => sum + 1 + Buffer.byteLength(s.prefix), 0);
+  const bodyBudget = Math.max(0, maxBytes - framingBytes);
+  const bodySizes = rawSections.map((s) => Buffer.byteLength(s.body));
+  const allocations = rawSections.map(() => 0);
+
+  // First guarantee floor bytes (prioritizing Goal and Next Steps).
+  let remaining = bodyBudget;
+  for (const idx of [0, 5, 2, 3, 4, 1] as const) {
+    const floor = Math.min(bodySizes[idx]!, rawSections[idx]!.minBytes, remaining);
+    allocations[idx] = floor;
+    remaining -= floor;
   }
-  while (Buffer.byteLength(rendered) > maxBytes && rendered.length > 64) {
-    let nextLen = Math.max(64, Math.floor(rendered.length * 0.85));
-    const codeUnit = rendered.charCodeAt(nextLen - 1);
-    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) nextLen -= 1;
-    rendered = `${rendered.slice(0, nextLen)}…`;
+  // Distribute remaining bytes across sections that still need room, proportional to weight.
+  for (let round = 0; round < 3 && remaining > 0; round += 1) {
+    let totalWeight = 0;
+    for (let i = 0; i < rawSections.length; i += 1) {
+      if (allocations[i]! < bodySizes[i]!) totalWeight += rawSections[i]!.weight;
+    }
+    if (totalWeight <= 0) break;
+    let distributed = 0;
+    for (let i = 0; i < rawSections.length; i += 1) {
+      const need = bodySizes[i]! - allocations[i]!;
+      if (need <= 0) continue;
+      const share = Math.min(need, Math.floor((remaining * rawSections[i]!.weight) / totalWeight));
+      allocations[i] = allocations[i]! + share;
+      distributed += share;
+    }
+    if (distributed === 0) break;
+    remaining -= distributed;
   }
-  return rendered;
+
+  return [
+    header,
+    ...rawSections.map((s, idx) => `${s.prefix}${truncateUtf8ToBytes(s.body, allocations[idx]!)}`),
+  ].join("\n");
 }
 
 export function buildQuotaContinuationPrompt(input: {

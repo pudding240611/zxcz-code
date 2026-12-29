@@ -544,11 +544,14 @@ export type ProviderRoutingFailureClassification =
       readonly kind: "non_routable";
     };
 
+const HARD_PERIODIC_WINDOW_PATTERN =
+  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+limit|plan\s+limit|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
+
 const HARD_QUOTA_WINDOW_PATTERN =
   /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+limit|usage\s+limit|quota\s+(?:exhausted|exceeded|limit)|plan\s+limit|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
 
 const BURST_RATE_LIMIT_PATTERN =
-  /\b(?:429|too\s+many\s+requests|rate[_ -]?limit(?:ed|_exceeded)?|tokens?\s+per\s+min(?:ute)?|requests?\s+per\s+min(?:ute)?|\btpm\b|\brpm\b|burst\s+limit|concurrency\s+limit)\b/iu;
+  /\b(?:429|too\s+many\s+requests|rate[_ -]?limit(?:ed|_exceeded)?|resource[_ ]exhausted|tokens?\s+per\s+min(?:ute)?|requests?\s+per\s+min(?:ute)?|\btpm\b|\brpm\b|burst\s+limit|concurrency\s+limit)\b/iu;
 
 const AUTH_REVOKED_PATTERN =
   /\b(?:401\b|unauthorized|invalid[_ ]grant|token\s+(?:expired|revoked)|authentication\s+(?:expired|revoked|failed)|re-?authenticate|invalid[_ ]api[_ ]key|api[_ ]key\s+(?:revoked|expired|invalid)|account\s+(?:suspended|disabled|banned)|oauth\s+error)\b/iu;
@@ -596,12 +599,17 @@ export function classifyProviderFailureForRouting(
   options?: {
     readonly nowMs?: number | undefined;
     readonly isBalanceRelay?: boolean | undefined;
+    readonly retryAfterMs?: number | undefined;
   },
 ): ProviderRoutingFailureClassification {
   const nowMs = options?.nowMs;
   const combined = `${failure.code ?? ""} ${failure.message}`;
+  const isPeriodicHardWindow = HARD_PERIODIC_WINDOW_PATTERN.test(combined);
   const isHardWindow = HARD_QUOTA_WINDOW_PATTERN.test(combined);
-  const retryAfterMs = parseRetryAfterMs(failure, nowMs);
+  const retryAfterMs =
+    options?.retryAfterMs !== undefined && Number.isFinite(options.retryAfterMs)
+      ? Math.round(options.retryAfterMs)
+      : parseRetryAfterMs(failure, nowMs);
 
   // Explicit 413 payload-too-large or validation errors are never routable.
   if (
@@ -612,16 +620,25 @@ export function classifyProviderFailureForRouting(
     return { kind: "non_routable" };
   }
 
-  // Burst 429: short Retry-After (<= 60s) and NOT a 5h/7d/weekly/plan exhaustion.
+  // Burst 429: explicit short Retry-After / resetAt (<= 60s) without a 5h/7d/daily/billing window
+  // stays on the same account to preserve Prompt Cache, even on generic RESOURCE_EXHAUSTED / usage_limit.
+  if (
+    !isPeriodicHardWindow &&
+    retryAfterMs !== null &&
+    retryAfterMs > 0 &&
+    retryAfterMs <= BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS &&
+    (failure.class === "usage_limit" || BURST_RATE_LIMIT_PATTERN.test(combined))
+  ) {
+    return {
+      kind: "burst_rate_limit",
+      retryAfterMs: Math.max(1_000, retryAfterMs),
+      preserveSameAccount: true,
+    };
+  }
+
+  // Burst 429 without explicit retryAfterMs (e.g. RPM/TPM burst on non-usage_limit error).
   if (!isHardWindow && BURST_RATE_LIMIT_PATTERN.test(combined)) {
     if (retryAfterMs !== null) {
-      if (retryAfterMs <= BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
-        return {
-          kind: "burst_rate_limit",
-          retryAfterMs: Math.max(1_000, retryAfterMs),
-          preserveSameAccount: true,
-        };
-      }
       return {
         kind: "hard_quota_limit",
         resetAt: failure.resetAt ?? null,

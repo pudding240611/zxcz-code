@@ -1312,4 +1312,272 @@ describe("QuotaFailoverWorker reactive flow", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "does not let in-place burst retries consume MAX_HOT_FAILOVER_HOPS when a hard 5h limit follows",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const aThird = ProviderInstanceId.make("antigravity_c");
+        const aFourth = ProviderInstanceId.make("antigravity_d");
+        const runRoot = makeRun({
+          id: RunId.make("run:root"),
+          ordinal: 1,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:root"),
+        });
+        const burstRetry1 = makeRun({
+          id: RunId.make("run:burst1"),
+          ordinal: 2,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("burst-retry:run:root"),
+          quotaFailoverOfRunId: runRoot.id,
+        });
+        const burstRetry2 = makeRun({
+          id: RunId.make("run:burst2"),
+          ordinal: 3,
+          status: "failed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("burst-retry:run:burst1"),
+          quotaFailoverOfRunId: burstRetry1.id,
+        });
+        const crossHop1 = makeRun({
+          id: RunId.make("run:hop1"),
+          ordinal: 4,
+          status: "failed",
+          providerInstanceId: aUltra,
+          modelSelection: { instanceId: aUltra, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:hop1"),
+          quotaFailoverOfRunId: burstRetry2.id,
+        });
+        const crossHop2 = makeRun({
+          id: RunId.make("run:hop2"),
+          ordinal: 5,
+          status: "failed",
+          providerInstanceId: aThird,
+          modelSelection: { instanceId: aThird, model: "claude-opus-5-5" },
+          userMessageId: MessageId.make("msg:hop2"),
+          quotaFailoverOfRunId: crossHop1.id,
+        });
+
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: makeThread({
+                      providerInstanceId: aThird,
+                      modelSelection: { instanceId: aThird, model: "claude-opus-5-5" },
+                    }),
+                    runs: [runRoot, burstRetry1, burstRetry2, crossHop1, crossHop2],
+                    runtimeRequests: [],
+                    providerThreads: [],
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: crossHop2.id,
+                        nodeId: crossHop2.rootNodeId,
+                        ordinal: 1,
+                        updatedAt: now,
+                        id: "item:hop2",
+                        failure: {
+                          class: "usage_limit",
+                          code: "usage_limit",
+                          message: "5-hour usage limit reached",
+                          retryable: false,
+                          resetAt: DateTime.formatIso(DateTime.add(now, { hours: 4 })),
+                        },
+                      },
+                    ],
+                  } as never),
+              }),
+              ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+              Layer.mock(QuotaRoutingService.QuotaRoutingService)({
+                recordFailure: () => Effect.void,
+                selectForModel: () =>
+                  Effect.succeedSome({
+                    modelSelection: { instanceId: aFourth, model: "claude-opus-5-5" },
+                    provider: {} as never,
+                    tier: 2,
+                    accountIdentity: { key: "antigravity:email:d", kind: "single" },
+                    reason: "failover",
+                  }),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // 2 in-place burst retries + 2 cross-account hops = only 2 cross hops so far (< MAX_HOT_FAILOVER_HOPS = 3).
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: crossHop2 });
+          yield* TestClock.adjust("4 seconds");
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "message.dispatch");
+          if (cmd.type === "message.dispatch") {
+            assert.equal(cmd.modelSelection?.instanceId, aFourth);
+          }
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "warm turn-boundary switch skips a 94% candidate to pick a 20% candidate and respects manual user model changes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const events = yield* Queue.unbounded<unknown>();
+        const dispatched =
+          yield* Queue.unbounded<
+            Orchestrator.OrchestratorV2["Service"]["dispatch"] extends (c: infer C) => unknown
+              ? C
+              : never
+          >();
+        const aBusy = ProviderInstanceId.make("antigravity_busy");
+        const agyDriver = ProviderDriverKind.make("antigravity");
+        const nowIso = DateTime.formatIso(now);
+        const resetIso = DateTime.formatIso(DateTime.add(now, { hours: 4 }));
+        const makeAgyProvider = (
+          instanceId: ProviderInstanceId,
+          email: string,
+          usedPercent: number,
+        ): ServerProvider => ({
+          instanceId,
+          driver: agyDriver,
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated", email },
+          checkedAt: nowIso,
+          models: [{ slug: "claude-opus-5-5", name: "Opus", isCustom: false, capabilities: null }],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: nowIso,
+            windows: [
+              { id: "3p-5h", kind: "session", label: "3P", usedPercent, resetsAt: resetIso },
+            ],
+          },
+        });
+        const providers: ReadonlyArray<ServerProvider> = [
+          makeAgyProvider(aPro, "pro@example.com", 92),
+          makeAgyProvider(aBusy, "busy@example.com", 94),
+          makeAgyProvider(aUltra, "ultra@example.com", 20),
+        ];
+        const currentSelectionRef = yield* Ref.make({
+          instanceId: aPro,
+          model: "claude-opus-5-5",
+        });
+        const simulateManualSwitchRef = yield* Ref.make(false);
+        const completedRun1 = makeRun({
+          id: RunId.make("run:warm-skip-busy"),
+          ordinal: 1,
+          status: "completed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const completedRun2 = makeRun({
+          id: RunId.make("run:warm-user-override"),
+          ordinal: 2,
+          status: "completed",
+          providerInstanceId: aPro,
+          modelSelection: { instanceId: aPro, model: "claude-opus-5-5" },
+        });
+        const runsRef = yield* Ref.make([completedRun1]);
+        const baseDeps = Layer.mergeAll(
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+            refreshUsageLimits: () =>
+              Effect.gen(function* () {
+                if (yield* Ref.get(simulateManualSwitchRef)) {
+                  yield* Ref.set(currentSelectionRef, {
+                    instanceId: aBusy,
+                    model: "claude-opus-5-5",
+                  });
+                }
+              }),
+          }),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([aPro, aBusy, aUltra]),
+          }),
+          ServerSettings.layerTest({
+            autoResumeLimitedThreads: true,
+            providerInstances: {
+              [aPro]: { driver: agyDriver, enabled: true, routingPriority: 1 },
+              // Give aBusy higher routingPriority so selectForModel returns it first (94% used),
+              // proving warm switch iterates past it to pick aUltra (20% used).
+              [aBusy]: { driver: agyDriver, enabled: true, routingPriority: 10 },
+              [aUltra]: { driver: agyDriver, enabled: true, routingPriority: 2 },
+            },
+          }),
+        );
+        const layer = QuotaFailoverWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.fromQueue(events) as Stream.Stream<never>,
+                dispatch: (command) =>
+                  Queue.offer(dispatched, command).pipe(Effect.as({} as never)),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () =>
+                  Effect.gen(function* () {
+                    const sel = yield* Ref.get(currentSelectionRef);
+                    const runs = yield* Ref.get(runsRef);
+                    return {
+                      thread: makeThread({
+                        providerInstanceId: sel.instanceId,
+                        modelSelection: sel,
+                      }),
+                      runs,
+                      runtimeRequests: [],
+                      providerThreads: [],
+                      turnItems: [],
+                    } as never;
+                  }),
+              }),
+              QuotaRoutingService.layer.pipe(Layer.provide(baseDeps)),
+              baseDeps,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          // Case 1: aBusy is ranked first (priority 10, 94% used) -> skipped -> picks aUltra (20% used).
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: completedRun1 });
+          const cmd = yield* Queue.take(dispatched);
+          assert.equal(cmd.type, "thread.model-selection.set");
+          if (cmd.type === "thread.model-selection.set") {
+            assert.equal(cmd.modelSelection.instanceId, aUltra);
+          }
+
+          // Case 2: user manually switches modelSelection during passive refresh -> warm switch must NOT overwrite.
+          yield* Ref.set(runsRef, [completedRun1, completedRun2]);
+          yield* Ref.set(simulateManualSwitchRef, true);
+          yield* Queue.offer(events, { type: "run.updated", threadId, payload: completedRun2 });
+          yield* TestClock.adjust("1 second");
+          assert.equal(yield* Queue.size(dispatched), 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });
