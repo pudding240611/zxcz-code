@@ -3649,6 +3649,7 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
                     exhaustedAccount.instanceId,
                     reviewAccount.instanceId,
                     healthyPeerAccount.instanceId,
+                    ProviderInstanceId.make("codex_busy_peer"),
                   ]),
               }),
             ),
@@ -3779,6 +3780,258 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           const sharedReviewerObs = snap3.accounts.find((a) => a.slotId === "codex#2");
           assert.notInclude([...(sharedReviewerObs?.skipReasons ?? [])], "review_isolated");
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "aligns linked-hub 5h window, auto-failover/project disablement, and project default review fallback",
+    () =>
+      Effect.gen(function* () {
+        const codexDriver = ProviderDriverKind.make("codex");
+        const model = { slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null };
+        const reviewModel = {
+          slug: "gpt-5-review-only",
+          name: "Review Only",
+          isCustom: false,
+          capabilities: null,
+        };
+        const resetsAt = iso(3 * 3_600_000);
+
+        const softAccount = makeProvider({
+          id: "codex_soft_scoped",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 92,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-soft-scoped",
+        });
+        const healthyPeer = makeProvider({
+          id: "codex_peer_scoped",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 15,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-peer-scoped",
+        });
+        const reviewAccount = makeProvider({
+          id: "codex_review_proj",
+          driver: codexDriver,
+          models: [reviewModel],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 10,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-review-proj",
+        });
+        const linkedSourceId = UsageLimitSourceId.make("cpa-hub-obs");
+        const linkedAccount: ServerProvider = makeProvider({
+          id: "codex_linked_hub",
+          driver: codexDriver,
+          models: [model],
+          quotaMode: "linked_source",
+          linkedUsageSourceId: linkedSourceId,
+          endpoint: "https://cpa-obs.test",
+          profileId: "prof-linked-hub",
+        });
+
+        const hubSource: UsageLimitSourceSnapshot = {
+          id: linkedSourceId,
+          label: "CPA Hub",
+          kind: "cliproxy",
+          endpoint: "https://cpa-obs.test",
+          checkedAt: iso(0),
+          accounts: [
+            {
+              id: "hub-routable-exhausted",
+              driver: codexDriver,
+              models: [model.slug],
+              usageLimits: {
+                checkedAt: iso(0),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "5h window",
+                    kind: "session",
+                    usedPercent: 100,
+                    windowDurationMins: 300,
+                    resetsAt,
+                  },
+                ],
+              },
+            },
+            {
+              id: "hub-unroutable-empty",
+              driver: codexDriver,
+              models: [],
+              usageLimits: {
+                checkedAt: iso(0),
+                windows: [
+                  {
+                    id: "primary",
+                    label: "5h window",
+                    kind: "session",
+                    usedPercent: 10,
+                    windowDurationMins: 300,
+                    resetsAt,
+                  },
+                ],
+              },
+            },
+          ],
+        };
+
+        const providers = [softAccount, healthyPeer, reviewAccount, linkedAccount];
+        const baseAdapters = Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(providers.map((p) => p.instanceId)),
+        });
+
+        // 1. Linked hub ignores unroutable `models: []` account (10%) when computing 5h window,
+        // and auto-failover disabled (orchestration off + autoResumeLimitedThreads false) suppresses handoff.
+        const disabledFailoverLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({
+                current: Effect.succeed([hubSource]),
+              }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: false,
+                modelOrchestration: {
+                  enabled: false,
+                  primaryOrchestrator: null,
+                  roleBindings: {},
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                  [reviewAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 3,
+                  },
+                  [linkedAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 4,
+                  },
+                },
+                projectSettingsOverrides: {},
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const linkedObs = snap.accounts.find((a) => a.slotId === "codex#4");
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          assert.includeMembers([...(linkedObs?.skipReasons ?? [])], ["quota_exhausted"]);
+          assert.deepEqual(linkedObs?.fiveHourWindow, { remainingPercent: 0, resetsAt });
+          assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
+        }).pipe(Effect.provide(disabledFailoverLayer));
+
+        // 2. Project override disabling the sole peer suppresses soft_threshold_handoff,
+        // and a project defaultModelSelection using reviewModel prevents false review_isolated.
+        const projectId = ProjectId.make("proj-scoped-obs");
+        const projectScopedLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([softAccount, healthyPeer, reviewAccount]),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest({
+                autoResumeLimitedThreads: true,
+                modelOrchestration: {
+                  enabled: true,
+                  primaryOrchestrator: { instanceId: softAccount.instanceId, model: model.slug },
+                  roleBindings: {
+                    review: {
+                      primary: { instanceId: reviewAccount.instanceId, model: reviewModel.slug },
+                      fallbacks: [],
+                    },
+                  },
+                },
+                providerInstances: {
+                  [softAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 1,
+                  },
+                  [healthyPeer.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 2,
+                  },
+                  [reviewAccount.instanceId]: {
+                    driver: codexDriver,
+                    enabled: true,
+                    routingPriority: 3,
+                  },
+                },
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    defaultModelSelection: {
+                      instanceId: softAccount.instanceId,
+                      model: model.slug,
+                    },
+                    providerInstances: {
+                      [healthyPeer.instanceId]: { enabled: false },
+                    },
+                  },
+                  [ProjectId.make("proj-uses-review-model")]: {
+                    defaultModelSelection: {
+                      instanceId: reviewAccount.instanceId,
+                      model: reviewModel.slug,
+                    },
+                  },
+                },
+              }),
+              baseAdapters,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const snap = yield* router.getObservabilitySnapshot(NOW + 1_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          const reviewObs = snap.accounts.find((a) => a.slotId === "codex#3");
+          assert.notInclude([...(softObs?.skipReasons ?? [])], "soft_threshold_handoff");
+          assert.notInclude([...(reviewObs?.skipReasons ?? [])], "review_isolated");
+        }).pipe(Effect.provide(projectScopedLayer));
       }),
   );
 });
