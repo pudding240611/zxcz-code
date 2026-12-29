@@ -194,3 +194,37 @@ MainActor.assumeIsolated {
 }
 print("AppKit field-editor checks passed")
 #endif
+
+// Verify QuickSwitcherNavigation keeps stable selection across async server match insertion,
+// wraps around on Up/Down, resets on query change, and falls back cleanly on removal.
+do {
+    var qs = QuickSwitcherNavigation()
+    qs.reconcile(query: "", threadIds: [])
+    precondition(qs.selectedThreadId == nil && qs.resolvedSelection(in: []) == nil)
+
+    qs.reconcile(query: "auth", threadIds: ["t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t1")
+    qs.move(down: true, in: ["t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t2")
+
+    // Async server search inserts "t0" at the top under the same query -> selection stays anchored on "t2".
+    qs.reconcile(query: "auth", threadIds: ["t0", "t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t2")
+
+    // Wrap around from last -> first and first -> last.
+    qs.move(down: true, in: ["t0", "t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t3")
+    qs.move(down: true, in: ["t0", "t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t0")
+    qs.move(down: false, in: ["t0", "t1", "t2", "t3"])
+    precondition(qs.selectedThreadId == "t3")
+
+    // Query change resets selection to the top match.
+    qs.reconcile(query: "auth2", threadIds: ["t0", "t1", "t3"])
+    precondition(qs.selectedThreadId == "t0")
+
+    // Removing the currently selected item under the same query falls back to first remaining item.
+    qs.reconcile(query: "auth2", threadIds: ["t1", "t3"])
+    precondition(qs.selectedThreadId == "t1")
+}
+print("QuickSwitcher navigation checks passed")

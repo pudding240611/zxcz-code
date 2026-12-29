@@ -302,24 +302,24 @@ struct LineageSubagentsPanel: View {
 
                 Spacer(minLength: 6)
 
-                if isRunning {
+                if isRunning, let startIso = agent.startedAt, !startIso.isEmpty {
                     TimelineView(.periodic(from: .now, by: 5)) { ctx in
-                        if let elapsed = SubagentTimeHelper.elapsedLabel(from: agent.startedAt, to: ctx.date) {
+                        if let elapsed = SubagentTimeHelper.elapsedLabel(from: startIso, to: ctx.date) {
                             Text(elapsed)
                                 .font(.system(size: 11).monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.textSecondary)
                         }
                     }
                 } else if agent.isFailed {
                     Text("Failed")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(theme.statusDangerText)
                 } else if let end = SubagentTimeHelper.parse(agent.completedAt),
                           let elapsed = SubagentTimeHelper.elapsedLabel(from: agent.startedAt, to: end)
                 {
                     Text(elapsed)
                         .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(theme.textTertiary)
                 }
             }
             .padding(.horizontal, 6)
@@ -352,11 +352,11 @@ struct LiveSubagentStripView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Color(hex: 0x3B82F6))
+                        .fill(theme.statusInfo)
                         .frame(width: 6, height: 6)
                     Text("Lineage · \(runningAgents.count) running")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textSecondary)
                         .monospacedDigit()
                     Spacer(minLength: 6)
                     if previousCount > 0 {
@@ -391,28 +391,30 @@ struct LiveSubagentStripView: View {
                                     .foregroundStyle(vis.color)
                                     .frame(width: 18, height: 18)
                                 Circle()
-                                    .fill(Color(hex: 0x3B82F6))
+                                    .fill(theme.statusInfo)
                                     .frame(width: 5.5, height: 5.5)
                                     .offset(x: 1, y: -1)
                             }
                             Text(agent.title)
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(theme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             if let progress = agent.progress, !progress.isEmpty {
                                 Text(progress)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(theme.textTertiary)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }
                             Spacer(minLength: 6)
-                            TimelineView(.periodic(from: .now, by: 5)) { ctx in
-                                if let elapsed = SubagentTimeHelper.elapsedLabel(from: agent.startedAt, to: ctx.date) {
-                                    Text(elapsed)
-                                        .font(.system(size: 11).monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                            if let startIso = agent.startedAt, !startIso.isEmpty {
+                                TimelineView(.periodic(from: .now, by: 5)) { ctx in
+                                    if let elapsed = SubagentTimeHelper.elapsedLabel(from: startIso, to: ctx.date) {
+                                        Text(elapsed)
+                                            .font(.system(size: 11).monospacedDigit())
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
                                 }
                             }
                             Image(systemName: "chevron.right")
@@ -608,7 +610,7 @@ struct ThreadTelemetryCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: compact ? 14 : 15.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(highlightGreen ? theme.doneGreen : Color.primary)
+                    .foregroundStyle(highlightGreen ? theme.statusSuccessText : theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 if let unit {
