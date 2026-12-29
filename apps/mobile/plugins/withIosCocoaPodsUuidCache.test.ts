@@ -130,4 +130,34 @@ describe("withIosCocoaPodsUuidCache", () => {
     expect(migrated).toContain(`${outsideAfterBlock}\n`);
     expect(await runPlugin(migrated)).toBe(migrated);
   });
+
+  it("skips Ruby heredoc bodies containing the legacy log line and end keyword before replacing the executable log statement", async () => {
+    const heredocLogLine =
+      '      Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
+    const legacy = [
+      "target 'zxczCode' do",
+      "  post_install do |installer|",
+      "# t3code: repair cached CocoaPods UUID allocation before SPM integration",
+      "    pods_project = installer.pods_project",
+      "    custom_banner = <<~EOS",
+      heredocLogLine,
+      "  end",
+      "    EOS",
+      '    Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"',
+      "    puts custom_banner",
+      "  end",
+      "end",
+      "",
+    ].join("\n");
+
+    const migrated = await runPlugin(legacy);
+    expect(migrated).toContain(
+      "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration\n",
+    );
+    expect(migrated).toContain(`    custom_banner = <<~EOS\n${heredocLogLine}\n  end\n    EOS\n`);
+    expect(migrated).toContain(
+      '    Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"\n',
+    );
+    expect(await runPlugin(migrated)).toBe(migrated);
+  });
 });

@@ -30,6 +30,28 @@ const UUID_REPAIR = `${MARKER}
     ${LOG_LINE}
 `;
 
+function extractRubyHeredocs(line) {
+  const opened = [];
+  const pattern = /(?:^|[\s(=,])<<([-~]?)(['"`]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s.,;)\]])/g;
+  for (const match of line.matchAll(pattern)) {
+    opened.push({ indented: match[1] === "-" || match[1] === "~", delimiter: match[3] });
+  }
+  return opened;
+}
+
+function advanceRubyHeredocs(line, queue) {
+  if (queue.length > 0) {
+    const active = queue[0];
+    const closed = active.indented ? line.trim() === active.delimiter : line === active.delimiter;
+    if (closed) queue.shift();
+    return true;
+  }
+  if (!/^\s*#/.test(line)) {
+    for (const heredoc of extractRubyHeredocs(line)) queue.push(heredoc);
+  }
+  return false;
+}
+
 function migrateLegacyUuidRepairBlock(podfile) {
   const lines = podfile.split("\n");
   const legacyLineIndex = lines.findIndex((line) => line.trim() === LEGACY_MARKER);
@@ -47,7 +69,9 @@ function migrateLegacyUuidRepairBlock(podfile) {
   if (postInstallIndent === null) return null;
 
   let blockEndIndex = -1;
+  const endScanHeredocs = [];
   for (let i = legacyLineIndex + 1; i < lines.length; i += 1) {
+    if (advanceRubyHeredocs(lines[i], endScanHeredocs)) continue;
     if (lines[i].startsWith(postInstallIndent)) {
       const rest = lines[i].slice(postInstallIndent.length);
       if (/^end(?:\s|$|#)/.test(rest)) {
@@ -60,7 +84,9 @@ function migrateLegacyUuidRepairBlock(podfile) {
 
   const nextLines = [...lines];
   nextLines[legacyLineIndex] = nextLines[legacyLineIndex].replace(LEGACY_MARKER, MARKER);
+  const bodyHeredocs = [];
   for (let i = legacyLineIndex + 1; i < blockEndIndex; i += 1) {
+    if (advanceRubyHeredocs(nextLines[i], bodyHeredocs)) continue;
     if (/^\s*#/.test(nextLines[i])) continue;
     if (nextLines[i].trim() === LEGACY_LOG_LINE) {
       nextLines[i] = nextLines[i].replace(LEGACY_LOG_LINE, LOG_LINE);
