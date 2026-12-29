@@ -225,6 +225,31 @@ export const normalizeRepositoryIdentity = (raw: string | null | undefined): str
   return candidate;
 };
 
+const isEnvironmentProfileId = Schema.is(EnvironmentProfileId);
+
+/**
+ * Reads optional per-project `profileId` and normalized `repositoryIdentity` from a project's
+ * settings override entry (which preserves unknown keys across settings round-trips).
+ */
+export const readProjectProfileOverride = (
+  entry: unknown,
+): {
+  readonly profileId?: EnvironmentProfileId;
+  readonly repositoryIdentity?: string;
+} => {
+  if (entry === null || typeof entry !== "object") return {};
+  const record = entry as Readonly<Record<string, unknown>>;
+  const profileId = isEnvironmentProfileId(record.profileId) ? record.profileId : undefined;
+  const repositoryIdentity =
+    typeof record.repositoryIdentity === "string"
+      ? normalizeRepositoryIdentity(record.repositoryIdentity)
+      : undefined;
+  return {
+    ...(profileId === undefined ? {} : { profileId }),
+    ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
+  };
+};
+
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength;
 
 const DOT_SEGMENT_PATTERN = /(?:^|\/)\.\.?(?:\/|$)/u;

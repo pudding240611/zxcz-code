@@ -32,6 +32,7 @@ import {
   isDeliveredProviderTurn,
   linkOriginIsFenced,
   parseGoalCommand,
+  readProjectProfileOverride,
   RunId,
   RunAttemptId,
   NodeId,
@@ -1761,8 +1762,9 @@ export const layer: Layer.Layer<
       const currentSettingsForProfile = yield* settings.getSettings.pipe(
         Effect.orElseSucceed(() => undefined),
       );
-      const projectProfileOverride =
-        currentSettingsForProfile?.projectSettingsOverrides?.[projectId];
+      const projectProfileOverride = readProjectProfileOverride(
+        currentSettingsForProfile?.projectSettingsOverrides?.[projectId],
+      );
       const fallbackEnvironmentProfile =
         currentSettingsForProfile?.environmentProfile?.profile ?? DEFAULT_ENVIRONMENT_PROFILE;
       const resolvedTargetProfileId = RemoteBinding.resolveBindingProfileId(

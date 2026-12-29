@@ -30,7 +30,6 @@ import { containsSecretReference, SettingsSecretValue } from "./settingsSecretVa
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import {
   DEFAULT_ENVIRONMENT_PROFILE_SETTINGS,
-  EnvironmentProfileId,
   EnvironmentProfileSettings,
   EnvironmentProfileSettingsPatch,
 } from "./environmentProfile.ts";
@@ -1280,10 +1279,6 @@ export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOver
  * providerInstances overrides fields per instance; other keys replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Literals(["inherit", "enabled", "disabled"])),
-  /** Optional per-project environment profile binding; absent inherits global environmentProfile.profile. */
-  profileId: Schema.optionalKey(EnvironmentProfileId),
-  /** Optional normalized repository fingerprint for project-scoped profile roaming. */
-  repositoryIdentity: Schema.optionalKey(TrimmedNonEmptyString),
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1315,11 +1310,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
 } satisfies Record<
-  | ProjectScopedServerSettingKey
-  | "providerInstances"
-  | "autoResumeLimitedThreads"
-  | "profileId"
-  | "repositoryIdentity",
+  ProjectScopedServerSettingKey | "providerInstances" | "autoResumeLimitedThreads",
   unknown
 >);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;

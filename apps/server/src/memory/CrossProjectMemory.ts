@@ -3,6 +3,7 @@ import {
   type EnvironmentProfileId,
   MemoryId,
   MemoryRpcError,
+  readProjectProfileOverride,
   type MemoryArchiveInput,
   type MemoryConfidence,
   type MemoryConsolidateCluster,
@@ -300,8 +301,9 @@ const make = Effect.gen(function* () {
       const currentSettings = yield* serverSettings.value.getSettings.pipe(
         Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
       );
-      const projectProfile =
-        currentSettings.projectSettingsOverrides?.[options.projectId]?.profileId;
+      const projectProfile = readProjectProfileOverride(
+        currentSettings.projectSettingsOverrides?.[options.projectId],
+      ).profileId;
       if (projectProfile !== undefined) return projectProfile;
     }
     return yield* currentProfile;
@@ -466,7 +468,7 @@ const make = Effect.gen(function* () {
     if ("error" in prepared) return yield* new MemoryError({ reason: prepared.error });
     const profile = yield* resolveProfile({
       projectId: input.scope === "project" ? input.projectId : undefined,
-      profile: options?.profile ?? input.profile,
+      profile: options?.profile,
     });
     const fingerprint = yield* hashContent(prepared.content);
     if (input.scope === "project") yield* checkProject(input.projectId);
@@ -609,11 +611,7 @@ const make = Effect.gen(function* () {
   const get = Effect.fn("CrossProjectMemory.get")(
     function* (input: MemoryGetInput, options?: MemoryProfileScopeOptions) {
       const { id } = input;
-      const profile = yield* resolveProfileForRecordId(
-        id,
-        options?.profile ?? input.profile,
-        options?.projectId,
-      );
+      const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const detail = rowDetail(yield* readRow(id, profile));
       const [fromRows, intoRows] = yield* Effect.all([
         sql<{ id: MemoryId }>`
@@ -646,11 +644,7 @@ const make = Effect.gen(function* () {
   const update = Effect.fn("CrossProjectMemory.update")(
     function* (input: MemoryUpdateInput, options?: MemoryProfileScopeOptions) {
       const { id, expectedRevision, patch } = input;
-      const profile = yield* resolveProfileForRecordId(
-        id,
-        options?.profile ?? input.profile,
-        options?.projectId,
-      );
+      const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status !== "active" || Object.keys(patch).length === 0) {
@@ -691,11 +685,7 @@ const make = Effect.gen(function* () {
   const archive = Effect.fn("CrossProjectMemory.archive")(
     function* (input: MemoryArchiveInput, options?: MemoryProfileScopeOptions) {
       const { id, expectedRevision } = input;
-      const profile = yield* resolveProfileForRecordId(
-        id,
-        options?.profile ?? input.profile,
-        options?.projectId,
-      );
+      const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "archived") return rowDetail(row);
@@ -709,11 +699,7 @@ const make = Effect.gen(function* () {
   const restore = Effect.fn("CrossProjectMemory.restore")(
     function* (input: MemoryRestoreInput, options?: MemoryProfileScopeOptions) {
       const { id, expectedRevision } = input;
-      const profile = yield* resolveProfileForRecordId(
-        id,
-        options?.profile ?? input.profile,
-        options?.projectId,
-      );
+      const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "active") return rowDetail(row);
@@ -777,7 +763,7 @@ const make = Effect.gen(function* () {
       const dryRun = input.dryRun === true;
       const profile = yield* resolveProfile({
         projectId: target.scope === "project" ? target.projectId : undefined,
-        profile: options?.profile ?? input.profile,
+        profile: options?.profile,
       });
       const rows = yield* sql<MemoryRow>`
         SELECT m.memory_id AS id, m.project_id AS projectId, m.kind, m.title, m.content,
@@ -1035,7 +1021,7 @@ const make = Effect.gen(function* () {
       const limit = input.limit ?? 20;
       const profile = yield* resolveProfile({
         projectId: input.scope === "project" ? input.projectId : undefined,
-        profile: options?.profile ?? input.profile,
+        profile: options?.profile,
       });
       const binding = [
         "list",
@@ -1118,7 +1104,7 @@ const make = Effect.gen(function* () {
       const topic = yield* checkedTopic(input.topic);
       const profile = yield* resolveProfile({
         projectId: input.scope === "project" ? input.projectId : undefined,
-        profile: options?.profile ?? input.profile,
+        profile: options?.profile,
       });
       const rows = yield* matchRows(
         input,

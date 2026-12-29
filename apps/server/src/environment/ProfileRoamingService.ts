@@ -22,6 +22,7 @@ import {
   isReservedProfileMcpSlug,
   normalizeRepositoryIdentity,
   parsePersonalInstructions,
+  readProjectProfileOverride,
 } from "@t3tools/contracts";
 import type { ProviderAdapterV2ProfileConfig } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -363,7 +364,7 @@ export const layer = Layer.effect(
       const projectOverride =
         options?.projectId === undefined
           ? undefined
-          : current.projectSettingsOverrides?.[options.projectId];
+          : readProjectProfileOverride(current.projectSettingsOverrides?.[options.projectId]);
       const profile =
         options?.profile ??
         projectOverride?.profileId ??

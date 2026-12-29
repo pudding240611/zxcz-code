@@ -976,7 +976,7 @@ describe("CrossProjectMemory", () => {
             [projectId]: {
               profileId: "work",
               repositoryIdentity: "github.com/acme/payments",
-            },
+            } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
           },
         });
         const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
@@ -1032,12 +1032,12 @@ describe("CrossProjectMemory", () => {
               bank.save(
                 {
                   ...global,
-                  profile: "work",
                   kind: "convention",
                   title: "Work global audit rule",
                   content: "Work global compliance audit checklist applies to all work repos.",
                 },
                 "user",
+                { profile: "work" },
               ),
               bank.save(
                 {
@@ -1121,7 +1121,9 @@ describe("CrossProjectMemory", () => {
             ...prev,
             projectSettingsOverrides: {
               ...prev.projectSettingsOverrides,
-              [otherId]: { profileId: "work" as const },
+              [otherId]: {
+                profileId: "work",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
             },
           }));
           assert.equal(yield* bank.resolveProfile({ projectId: otherId }), "work");
