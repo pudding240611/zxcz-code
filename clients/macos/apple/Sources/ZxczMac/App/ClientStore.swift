@@ -523,7 +523,7 @@ final class ClientStore {
     convenience init(
         core: ZxczClientCore,
         autoConnectFirstProfile: Bool = true,
-        consumedProviderErrors: ConsumedProviderErrorRegistry = .shared
+        consumedProviderErrors: ConsumedProviderErrorRegistry? = nil
     ) throws {
         try self.init(
             core: core,
@@ -540,11 +540,11 @@ final class ClientStore {
         autoConnectFirstProfile: Bool = true,
         draftDebounceNanoseconds: UInt64 = DraftSaveDebouncer.defaultDebounceNanoseconds,
         draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds,
-        consumedProviderErrors: ConsumedProviderErrorRegistry = .shared
+        consumedProviderErrors: ConsumedProviderErrorRegistry? = nil
     ) throws {
         self.core = core
         self.credentials = credentials
-        self.consumedProviderErrors = consumedProviderErrors
+        self.consumedProviderErrors = consumedProviderErrors ?? .shared
         let queue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility)
         self.draftWriterQueue = queue
         let persisted = PersistedDraftVersions()
