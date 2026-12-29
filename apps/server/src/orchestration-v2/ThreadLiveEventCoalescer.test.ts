@@ -18,9 +18,11 @@ import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 import {
   coalesceLiveUpdatedEvents,
+  coalesceReplayEvents,
   coalesceThreadLiveStream,
   makeThreadLiveEventCoalescer,
 } from "./ThreadLiveEventCoalescer.ts";
+import { decideThreadResume, THREAD_RESUME_MAX_REPLAY_EVENTS } from "./ThreadStream.ts";
 
 import { applyOrchestrationV2ProjectionEvent } from "../../../../packages/client-runtime/src/state/orchestrationV2Projection.ts";
 
@@ -156,6 +158,40 @@ function makeTextItem(
 }
 
 describe("ThreadLiveEventCoalescer", () => {
+  it("coalesces interleaved (turnId, itemId) streaming deltas before the 128-event resume cliff", () => {
+    const rawEvents: ThreadEvent[] = [];
+    for (let index = 0; index < 100; index += 1) {
+      const seqBase = index * 2 + 1;
+      rawEvents.push(
+        makeStreamingMessage(seqBase, { id: "msg-1", text: `chunk-${index}`, streaming: true }),
+      );
+      rawEvents.push(
+        makeTextItem(seqBase + 1, {
+          id: "item-1",
+          text: `chunk-${index}`,
+          status: "running",
+          streaming: true,
+        }),
+      );
+    }
+    rawEvents.push(makeStreamingMessage(201, { id: "msg-1", text: "final", streaming: false }));
+    rawEvents.push(
+      makeTextItem(202, { id: "item-1", text: "final", status: "completed", streaming: false }),
+    );
+
+    expect(rawEvents.length).toBeGreaterThan(THREAD_RESUME_MAX_REPLAY_EVENTS);
+    const coalesced = coalesceReplayEvents(rawEvents);
+    expect(coalesced.map((entry) => entry.sequence)).toEqual([199, 200, 201, 202]);
+    expect(
+      decideThreadResume({
+        afterSequence: 0,
+        highWater: 202,
+        replayEventCount: coalesced.length,
+        replayEncodedBytes: 1_024,
+      }),
+    ).toEqual({ mode: "replay", afterSequence: 0, throughSequence: 202 });
+  });
+
   it.effect.each(["items", "bytes"] as const)(
     "replaces superseded tool output before charging the %s budget",
     (limit) =>

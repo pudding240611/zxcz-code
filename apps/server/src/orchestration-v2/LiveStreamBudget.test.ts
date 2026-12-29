@@ -5,16 +5,46 @@ import * as Fiber from "effect/Fiber";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { describe, expect } from "vite-plus/test";
+import { describe, expect, vi } from "vite-plus/test";
 
 import {
   bufferLatestLiveStream,
+  copySerializedBytes,
   makeLiveStreamBudget,
+  recordSerializedBytes,
   replayAndBufferProjectedLiveEvents,
+  serializedSize,
   type RetainedLiveItem,
 } from "./LiveStreamBudget.ts";
 
 describe("LiveStreamBudget", () => {
+  it.effect("uses precomputed encodedBytes without calling JSON.stringify", () =>
+    Effect.gen(function* () {
+      const budget = yield* makeLiveStreamBudget({ maxItems: 4, maxSerializedBytes: 200 });
+      const source = { id: "evt-1", text: "hello" };
+      recordSerializedBytes(source, 64);
+      const projected = { id: "evt-1", text: "hello" };
+      copySerializedBytes(source, projected, 16);
+      const embedded = { id: "evt-2", encodedBytes: 40 };
+
+      const stringifySpy = vi.spyOn(JSON, "stringify");
+      try {
+        expect(serializedSize(source)).toBe(64);
+        expect(serializedSize(projected)).toBe(80);
+        expect(serializedSize(embedded)).toBe(40);
+        yield* budget.retain(projected);
+        yield* budget.retain(embedded);
+        expect(yield* budget.usage).toEqual({
+          retainedItems: 2,
+          retainedSerializedBytes: 120,
+        });
+        expect(stringifySpy).not.toHaveBeenCalled();
+      } finally {
+        stringifySpy.mockRestore();
+      }
+    }),
+  );
+
   it.effect("closes the source without releasing a batch still waiting for an ACK", () =>
     Effect.gen(function* () {
       const budget = yield* makeLiveStreamBudget({ maxItems: 3 });

@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerDrainingFrame,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import { RelayClientTracer } from "@t3tools/shared/relayTracing";
@@ -219,6 +220,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   const closedSessions = yield* Ref.make<
     ReadonlyArray<Deferred.Deferred<never, ConnectionTransientError>>
   >([]);
+  const drainingSessions = yield* Ref.make<ReadonlyArray<Deferred.Deferred<ServerDrainingFrame>>>(
+    [],
+  );
 
   const connectivity = Connectivity.Connectivity.of({
     status: SubscriptionRef.get(networkStatus),
@@ -246,7 +250,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
 
     const attempt = yield* Ref.updateAndGet(sessionCount, (count) => count + 1);
     const closed = yield* Deferred.make<never, ConnectionTransientError>();
+    const draining = yield* Deferred.make<ServerDrainingFrame>();
     yield* Ref.update(closedSessions, (sessions) => [...sessions, closed]);
+    yield* Ref.update(drainingSessions, (sessions) => [...sessions, draining]);
 
     const session = yield* Effect.acquireRelease(
       Effect.succeed({
@@ -266,6 +272,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
         inboundFrames: options?.inboundFrames ?? Effect.succeed(0),
         awaitingReply: options?.awaitingReply?.(attempt) ?? Effect.succeed(false),
         closed: Deferred.await(closed),
+        draining: Deferred.await(draining),
       } satisfies RpcSession.RpcSession),
       () =>
         Ref.update(releaseCount, (count) => count + 1).pipe(
@@ -340,6 +347,20 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
       const latest = sessions.at(-1);
       if (latest) {
         yield* Deferred.done(latest, exit);
+      }
+    }),
+    drainLatestSession: Effect.fn("TestConnectionHarness.drainLatestSession")(function* (
+      frame: ServerDrainingFrame = {
+        _tag: "Pong",
+        type: "server.draining",
+        reason: "upgrade",
+        retryAfterMs: 400,
+      },
+    ) {
+      const sessions = yield* Ref.get(drainingSessions);
+      const latest = sessions.at(-1);
+      if (latest) {
+        yield* Deferred.succeed(latest, frame);
       }
     }),
   };
@@ -3227,6 +3248,39 @@ describe("EnvironmentSupervisor background fibers", () => {
           generation: 1,
         });
         expect(yield* Ref.get(harness.sessionCount)).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "enters backoff reconnect immediately on server.draining without waiting for silent-socket probes",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+
+        yield* harness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 350,
+        });
+
+        const backoff = yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
+        expect(backoff.lastFailure).toBeNull();
+
+        yield* TestClock.adjust("350 millis");
+        yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 });

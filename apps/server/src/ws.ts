@@ -100,6 +100,8 @@ import {
   type RelayClientInstallProgressEvent,
   type ServerConfig as ClientServerConfig,
   type ServerConfigStreamEvent,
+  encodeServerDrainingFrame,
+  type ServerDrainingReason,
   type ServerLifecycleStreamEvent,
   type ServerProvider,
   serverProviderDeltas,
@@ -170,7 +172,7 @@ import {
 } from "./orchestration-v2/ShellStream.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
 import {
-  coalesceLiveUpdatedEvents,
+  coalesceReplayEvents,
   coalesceThreadLiveStream,
 } from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
 import {
@@ -178,8 +180,9 @@ import {
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
-  THREAD_RESUME_MAX_REPLAY_EVENTS,
+  THREAD_RESUME_MAX_RAW_REPLAY_EVENTS,
 } from "./orchestration-v2/ThreadStream.ts";
+import { copySerializedBytes } from "./orchestration-v2/LiveStreamBudget.ts";
 import {
   buildBoundedThreadProjection,
   THREAD_HISTORY_PAGE_POLICY,
@@ -221,6 +224,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
+import * as Socket from "effect/socket/Socket";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -951,7 +955,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           afterSequence,
         })
         .pipe(
-          Stream.map(threadStreamEventItem),
+          Stream.map((stored) => {
+            const item = threadStreamEventItem(stored);
+            if (item.event === stored.event) {
+              // Wire envelope: {"kind":"event","sequence":<n>,"event":<event>} -> 37 fixed bytes.
+              copySerializedBytes(
+                stored.event,
+                item,
+                37 + String(stored.sequence).length,
+                stored.sequence,
+              );
+            }
+            return item;
+          }),
           coalesceThreadLiveStream,
           Stream.mapError(
             (cause) =>
@@ -970,16 +986,28 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence,
           throughSequence,
-          limit: THREAD_RESUME_MAX_REPLAY_EVENTS + 1,
+          limit: THREAD_RESUME_MAX_RAW_REPLAY_EVENTS + 1,
           // Downgrades can leave unknown rows; skip them and resume live from highWater so later events survive.
           skipUnknownEventTypes: true,
         })
         .pipe(
-          Stream.map((stored) => ({
-            kind: "event" as const,
-            sequence: stored.sequence,
-            event: projectDomainEventForWire(stored.event),
-          })),
+          Stream.map((stored) => {
+            const projectedEvent = projectDomainEventForWire(stored.event);
+            const item = {
+              kind: "event" as const,
+              sequence: stored.sequence,
+              event: projectedEvent,
+            };
+            if (projectedEvent === stored.event) {
+              copySerializedBytes(
+                stored.event,
+                item,
+                37 + String(stored.sequence).length,
+                stored.sequence,
+              );
+            }
+            return item;
+          }),
           Stream.runCollect,
           Effect.map((items) => Array.from(items)),
           Effect.mapError(
@@ -1075,7 +1103,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence: input.afterSequence,
           throughSequence: highWater,
-          maxEvents: THREAD_RESUME_MAX_REPLAY_EVENTS,
+          maxEvents: THREAD_RESUME_MAX_RAW_REPLAY_EVENTS,
         })
         .pipe(
           Effect.mapError(
@@ -1089,7 +1117,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         );
       // Bound stored and projected payload bytes separately; neither bounds process memory.
       if (
-        stats.eventCount > THREAD_RESUME_MAX_REPLAY_EVENTS ||
+        stats.eventCount > THREAD_RESUME_MAX_RAW_REPLAY_EVENTS ||
         !isThreadReplayRawPayloadSafe(stats.rawPayloadBytes)
       ) {
         return yield* snapshotThenLive();
@@ -1130,9 +1158,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       }
       // A deleted thread reads as gone: its replay starts at the deletion.
       const deletion = replayed.findLastIndex((item) => item.event.type === "thread.deleted");
-      const replay = coalesceLiveUpdatedEvents(
-        deletion === -1 ? replayed : replayed.slice(deletion),
-      );
+      const replay = coalesceReplayEvents(deletion === -1 ? replayed : replayed.slice(deletion));
       const plan = decideThreadResume({
         afterSequence: input.afterSequence,
         highWater,
@@ -1464,6 +1490,42 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
   },
 );
 
+export function makeServerDrainingBroadcaster() {
+  const writers = new Set<
+    (chunk: string | Uint8Array) => Effect.Effect<void, Socket.SocketError>
+  >();
+  return {
+    attach: (socket: Socket.Socket): Socket.Socket =>
+      Socket.make({
+        reader: socket.reader,
+        writer: Effect.acquireRelease(
+          socket.writer.pipe(
+            Effect.tap((writer) =>
+              Effect.sync(() => {
+                writers.add(writer.write);
+              }),
+            ),
+          ),
+          (writer) =>
+            Effect.sync(() => {
+              writers.delete(writer.write);
+            }),
+        ),
+      }),
+    broadcast: (input?: {
+      readonly reason?: ServerDrainingReason;
+      readonly retryAfterMs?: number;
+    }) => {
+      const frame = encodeServerDrainingFrame(input);
+      return Effect.forEach(Array.from(writers), (write) => write(frame).pipe(Effect.ignore), {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    },
+    size: () => writers.size,
+  };
+}
+
 export const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>> | null,
@@ -1471,6 +1533,7 @@ export const layerWsRpc = (
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
   sharedQuotaRefresh?: Effect.Success<typeof UsageQuotaRefresh.make>,
+  onDraining?: (reason: ServerDrainingReason) => Effect.Effect<void>,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -3032,7 +3095,10 @@ export const layerWsRpc = (
         [WS_METHODS.serverUpdateServerWithProgress]: (input) =>
           ServerSelfUpdate.updateProgressStream(serverSelfUpdate, input),
         [WS_METHODS.serverCommitDesktopUpdate]: (input) =>
-          serverSelfUpdate.commitDesktopUpdate(input.requestId),
+          (onDraining
+            ? onDraining("upgrade").pipe(Effect.delay(Duration.millis(50)), Effect.forkDetach)
+            : Effect.void
+          ).pipe(Effect.andThen(serverSelfUpdate.commitDesktopUpdate(input.requestId))),
         [WS_METHODS.serverUpsertKeybinding]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (rule) {
@@ -4283,6 +4349,28 @@ export const layer = Layer.unwrap(
     );
     const launcher = yield* Effect.serviceOption(ServiceLauncherClient.ServiceLauncherClient);
     const refreshQuota = yield* UsageQuotaRefresh.make;
+    const drainingBroadcaster = makeServerDrainingBroadcaster();
+    let shutdownDrainingSent = false;
+    const broadcastShutdownOnce = () => {
+      if (shutdownDrainingSent) return Effect.void;
+      shutdownDrainingSent = true;
+      return drainingBroadcaster.broadcast({ reason: "shutdown" });
+    };
+    const runDraining = Effect.runPromiseWith(yield* Effect.context<never>());
+    const onProcessSignal = () => {
+      void runDraining(broadcastShutdownOnce());
+    };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        process.prependListener("SIGTERM", onProcessSignal);
+        process.prependListener("SIGINT", onProcessSignal);
+      }),
+      () =>
+        Effect.sync(() => {
+          process.off("SIGTERM", onProcessSignal);
+          process.off("SIGINT", onProcessSignal);
+        }).pipe(Effect.andThen(broadcastShutdownOnce())),
+    );
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4447,6 +4535,7 @@ export const layer = Layer.unwrap(
               reportProfiles,
               readSettingsClient(url.value),
               refreshQuota,
+              (reason) => drainingBroadcaster.broadcast({ reason }),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -4525,7 +4614,9 @@ export const layer = Layer.unwrap(
             Object.create(request, {
               upgrade: {
                 value: Effect.map(request.upgrade, (socket) =>
-                  withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                  drainingBroadcaster.attach(
+                    withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                  ),
                 ),
               },
             }),
