@@ -226,16 +226,25 @@ let clearedNotice = ProviderAuthHealth.threadAuthNotice(
 )
 precondition(clearedNotice == nil)
 
-// Deduplication of pane-level auth error vs thread provider notice, plus recovery auto-clear.
+// Deduplication of pane-level auth error vs thread provider notice requires matching origin provider.
 precondition(
     ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
         paneError: "HTTP 401 unauthorized: session expired",
+        paneErrorOriginProviderId: "codex",
+        threadProviderNotice: notice
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+        paneError: "HTTP 401 unauthorized: session expired",
+        paneErrorOriginProviderId: "claudeAgent",
         threadProviderNotice: notice
     )
 )
 precondition(
     !ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
         paneError: "Network timeout while sending message",
+        paneErrorOriginProviderId: "codex",
         threadProviderNotice: notice
     )
 )
@@ -302,8 +311,31 @@ var boundDisableTest = BoundPaneAuthErrorState.capture(
     originIsExplicitAuthFailure: false
 )!
 // Disabling codex is NOT an explicit auth failure, so re-enabling codex must NOT auto-clear the error.
-precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: false))
-precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: false, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundDisableTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
+// Even if explicit auth failure was already observed, disabling or uninstalling resets the failure flag so
+// a subsequent re-enable reporting authenticated does NOT masquerade as in-place re-authentication recovery.
+var boundFailedThenDisabled = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundFailedThenDisabled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: false, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundFailedThenDisabled.observedExplicitAuthFailure)
+precondition(!boundFailedThenDisabled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
+var boundFailedThenUninstalled = BoundPaneAuthErrorState.capture(
+    paneError: "HTTP 401 unauthorized",
+    visitId: 7,
+    originProviderInstanceId: "codex",
+    originIsExplicitAuthFailure: true
+)!
+precondition(!boundFailedThenUninstalled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: false, isExplicitAuthFailure: false, isHealthyAuthenticated: false))
+precondition(!boundFailedThenUninstalled.observedExplicitAuthFailure)
+precondition(!boundFailedThenUninstalled.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+
 // Switching to claudeAgent recovering must NEVER clear codex's frozen error.
 var boundSwitchTest = BoundPaneAuthErrorState.capture(
     paneError: "HTTP 401 unauthorized",
@@ -311,9 +343,9 @@ var boundSwitchTest = BoundPaneAuthErrorState.capture(
     originProviderInstanceId: "codex",
     originIsExplicitAuthFailure: true
 )!
-precondition(!boundSwitchTest.evaluateOriginUpdate(originProviderId: "claudeAgent", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+precondition(!boundSwitchTest.evaluateOriginUpdate(originProviderId: "claudeAgent", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
 // Only when the frozen origin provider ("codex") itself transitions to healthy authenticated does it auto-clear.
-precondition(boundSwitchTest.evaluateOriginUpdate(originProviderId: "codex", isExplicitAuthFailure: false, isHealthyAuthenticated: true))
+precondition(boundSwitchTest.evaluateOriginUpdate(originProviderId: "codex", isEnabled: true, isInstalled: true, isExplicitAuthFailure: false, isHealthyAuthenticated: true))
 precondition(
     !ProviderAuthHealth.isHealthyAuthenticated(
         enabled: false, installed: true, authStatus: "authenticated",

@@ -63,6 +63,11 @@ private final class FakeStreamTransport: ManagedStreamTransport, @unchecked Send
         let cb = lock.withLock { callbacks[id]?.0 }
         cb?(json)
     }
+
+    func close(_ id: UInt64, reason: String?) {
+        let cb = lock.withLock { callbacks[id]?.1 }
+        cb?(reason)
+    }
 }
 
 @MainActor
@@ -129,6 +134,19 @@ private func runTests() async {
         transport.emit(101, json: "{\"tasks\":[]}")
         try? await Task.sleep(nanoseconds: 50_000_000)
         precondition(received == ["{\"tasks\":[]}"])
+    }
+
+    // 3. Closing a stream without a reason before the first snapshot sets a fallback error so UI can retry.
+    do {
+        let transport = FakeStreamTransport()
+        let controller = ManagedStreamController()
+        controller.start(transport: transport, environmentId: "env-1", method: "provider.auth.subscribe") { _ in }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        precondition(controller.activeStreamId == 100)
+        transport.close(100, reason: nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        precondition(controller.activeStreamId == nil)
+        precondition(controller.errorMsg == "Stream closed before receiving initial status.", "expected default error on pre-snapshot reasonless close, got \(controller.errorMsg ?? "nil")")
     }
 
     print("ManagedStream tests passed.")

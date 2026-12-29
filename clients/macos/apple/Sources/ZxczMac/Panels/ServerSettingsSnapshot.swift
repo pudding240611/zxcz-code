@@ -528,13 +528,19 @@ enum ProviderAuthHealth {
         return nil
     }
 
-    /// Suppresses duplicate pane-level auth-expiry error banners whenever the thread's bound
-    /// provider already surfaces an auth notice (whether visible or explicitly dismissed for the same state).
+    /// Suppresses duplicate pane-level auth-expiry error banners only when the pane error's frozen
+    /// origin provider matches the thread's currently surfaced provider auth notice.
     static func shouldDeduplicateAuthExpiryPaneError(
         paneError: String?,
+        paneErrorOriginProviderId: String?,
         threadProviderNotice: ThreadProviderAuthNotice?
     ) -> Bool {
-        guard threadProviderNotice != nil, isAuthExpiredMessage(paneError) else { return false }
+        guard let threadProviderNotice,
+              let paneErrorOriginProviderId,
+              paneErrorOriginProviderId == threadProviderNotice.instanceId,
+              isAuthExpiredMessage(paneError) else {
+            return false
+        }
         return true
     }
 
@@ -645,13 +651,21 @@ struct BoundPaneAuthErrorState: Equatable, Sendable {
     }
 
     /// Evaluates an update for the frozen `originProviderInstanceId`.
+    /// Disabling or uninstalling the provider resets `observedExplicitAuthFailure` so a later
+    /// re-enable reporting `authenticated` cannot masquerade as an in-place re-authentication recovery.
     /// Returns `true` iff the pane error should now be auto-cleared.
     mutating func evaluateOriginUpdate(
         originProviderId: String?,
+        isEnabled: Bool,
+        isInstalled: Bool,
         isExplicitAuthFailure: Bool,
         isHealthyAuthenticated: Bool
     ) -> Bool {
         guard originProviderId == originProviderInstanceId else { return false }
+        if !isEnabled || !isInstalled {
+            observedExplicitAuthFailure = false
+            return false
+        }
         if isExplicitAuthFailure {
             observedExplicitAuthFailure = true
             return false

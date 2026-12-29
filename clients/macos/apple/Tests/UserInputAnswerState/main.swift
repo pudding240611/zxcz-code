@@ -248,4 +248,14 @@ precondition(
 precondition(focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: false, insideCardBounds: false))
 precondition(!focusTracker.isFocused("card-B"))
 
+// Card scrolled out of a clipped scroll viewport must defocus even if its unclipped bounds overlap the click point.
+focusTracker.focus(cardId: "card-A")
+let clearedScrolledOut = focusTracker.handlePointerDown(
+    forCardId: "card-A",
+    inHostWindow: true,
+    cardVisibleInViewport: false,
+    insideCardBounds: true
+)
+precondition(clearedScrolledOut && !focusTracker.isFocused("card-A"))
+
 print("User input answer state tests passed.")

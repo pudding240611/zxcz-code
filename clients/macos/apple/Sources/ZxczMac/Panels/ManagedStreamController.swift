@@ -31,6 +31,7 @@ final class ManagedStreamController {
     private var lastConfig: (environmentId: String, method: String, payloadJson: String)?
     private var reconnectOnLive = true
     private var wasLive = false
+    private var didReceiveEvent = false
     private var onEventHandler: (@MainActor (String) -> Void)?
     private var onClosedHandler: (@MainActor (String?) -> Void)?
 
@@ -57,6 +58,7 @@ final class ManagedStreamController {
         activeTransport = transport
         isLoading = true
         errorMsg = nil
+        didReceiveEvent = false
 
         let reservedId: UInt64
         do {
@@ -84,6 +86,7 @@ final class ManagedStreamController {
                             guard let controller = self, controller.activeToken == token else { return }
                             controller.isLoading = false
                             controller.errorMsg = nil
+                            controller.didReceiveEvent = true
                             controller.onEventHandler?(json)
                         }
                     },
@@ -94,8 +97,11 @@ final class ManagedStreamController {
                             if controller.activeStreamId == reservedId {
                                 controller.activeStreamId = nil
                             }
-                            if let reason {
-                                controller.errorMsg = reason
+                            let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let trimmedReason, !trimmedReason.isEmpty {
+                                controller.errorMsg = trimmedReason
+                            } else if !controller.didReceiveEvent {
+                                controller.errorMsg = "Stream closed before receiving initial status."
                             }
                             let closedHandler = controller.onClosedHandler
                             if !controller.reconnectOnLive {

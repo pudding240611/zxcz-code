@@ -431,15 +431,18 @@ struct PromptCardFocusState: Equatable, Sendable {
         }
     }
 
-    /// Evaluates a local mouse-down event against a specific card. Returns `true` if focus was cleared.
+    /// Evaluates a local mouse-down event (left/right/other) against a specific card.
+    /// A card scrolled out of its clip viewport (`!cardVisibleInViewport`) must always defocus
+    /// even if its unclipped frame overlaps the clicked point in window coordinates.
     @discardableResult
     mutating func handlePointerDown(
         forCardId cardId: String,
         inHostWindow: Bool,
+        cardVisibleInViewport: Bool = true,
         insideCardBounds: Bool
     ) -> Bool {
         guard focusedCardId == cardId else { return false }
-        if !inHostWindow || !insideCardBounds {
+        if !inHostWindow || !cardVisibleInViewport || !insideCardBounds {
             focusedCardId = nil
             return true
         }

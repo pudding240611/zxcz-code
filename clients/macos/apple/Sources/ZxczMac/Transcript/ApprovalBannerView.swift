@@ -63,7 +63,9 @@ private final class PromptKeyMonitorBox {
                 let consumed = MainActor.assumeIsolated {
                     guard let self else { return false }
                     let resolvedHost = self.hostWindow ?? self.hostView?.window
-                    let isVisibleInHierarchy = self.hostView.map { !$0.isHiddenOrHasHiddenAncestor } ?? (resolvedHost != nil)
+                    let isVisibleInHierarchy = self.hostView.map {
+                        !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
+                    } ?? (resolvedHost != nil)
                     let hostMatchesEvent: Bool = {
                         guard let resolvedHost, let eventWindowId else { return false }
                         return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
@@ -94,9 +96,9 @@ private final class PromptKeyMonitorBox {
 
         if mouseMonitor == nil {
             // TranscriptTableView refuses first responder, so clicking empty transcript space does not move
-            // AppKit's firstResponder. Monitor window pointer-down clicks and defocus whenever a click lands
-            // outside this card's bounds or in another window.
-            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            // AppKit's firstResponder. Monitor all mouse-down buttons and defocus whenever a click lands
+            // outside this card's clipped visible viewport (`visibleRect`) or in another window.
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
                 let eventWindowId = event.window.map(ObjectIdentifier.init)
                 let locationInWindow = event.locationInWindow
                 MainActor.assumeIsolated {
@@ -106,16 +108,23 @@ private final class PromptKeyMonitorBox {
                         guard let resolvedHost, let eventWindowId else { return false }
                         return ObjectIdentifier(resolvedHost) == eventWindowId
                     }()
-                    let insideCardBounds: Bool = {
+                    let cardVisibleInViewport: Bool = {
                         guard inHostWindow, let hostView = self.hostView, !hostView.isHiddenOrHasHiddenAncestor else {
                             return false
                         }
+                        return !hostView.visibleRect.isEmpty
+                    }()
+                    let insideCardBounds: Bool = {
+                        guard cardVisibleInViewport, let hostView = self.hostView else {
+                            return false
+                        }
                         let localPoint = hostView.convert(locationInWindow, from: nil)
-                        return hostView.bounds.contains(localPoint)
+                        return hostView.visibleRect.contains(localPoint)
                     }()
                     if self.focusState.handlePointerDown(
                         forCardId: self.cardId,
                         inHostWindow: inHostWindow,
+                        cardVisibleInViewport: cardVisibleInViewport,
                         insideCardBounds: insideCardBounds
                     ) {
                         self.onDefocus?()

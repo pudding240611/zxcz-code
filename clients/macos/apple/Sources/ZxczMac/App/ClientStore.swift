@@ -232,8 +232,14 @@ final class ClientStore {
     var secondaryThreadRowIndexCount: Int { secondaryThreadRows.indexCount }
     private(set) var secondaryComposer = ComposerDraftState()
     private(set) var secondaryAttachments = ComposerAttachmentStore<PendingImageAttachment>()
-    private(set) var primaryError: String?
-    private(set) var secondaryError: String?
+    private(set) var primaryError: String? {
+        didSet { syncBoundAuthErrorState(secondary: false) }
+    }
+    private(set) var secondaryError: String? {
+        didSet { syncBoundAuthErrorState(secondary: true) }
+    }
+    private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
+    private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
     private(set) var isLoadingOlderHistory = false
     private(set) var isLoadingOlderSecondaryHistory = false
     private(set) var olderHistoryError: String?
@@ -2025,6 +2031,71 @@ final class ClientStore {
         }
     }
 
+    private func syncBoundAuthErrorState(secondary: Bool) {
+        let message = secondary ? secondaryError : primaryError
+        guard let message else {
+            if secondary { secondaryAuthErrorState = nil } else { primaryAuthErrorState = nil }
+            return
+        }
+        let targetThread = secondary ? secondaryThread : activeThread
+        let currentVisitId = targetThread?.visitId
+        let existing = secondary ? secondaryAuthErrorState : primaryAuthErrorState
+        if let existing, existing.errorText == message, existing.visitId == currentVisitId {
+            return
+        }
+        let origin = provider(forThread: targetThread)
+        let captured = BoundPaneAuthErrorState.capture(
+            paneError: message,
+            visitId: currentVisitId,
+            originProviderInstanceId: origin?.instanceId,
+            originIsExplicitAuthFailure: origin?.isExplicitAuthFailureState ?? false
+        )
+        if secondary {
+            secondaryAuthErrorState = captured
+        } else {
+            primaryAuthErrorState = captured
+        }
+    }
+
+    private func evaluateBoundAuthErrorRecovery(against nextProviders: [FfiProviderEntry]) {
+        if var state = primaryAuthErrorState {
+            if primaryError != state.errorText {
+                primaryAuthErrorState = nil
+            } else if let origin = nextProviders.first(where: { $0.instanceId == state.originProviderInstanceId }) {
+                if state.evaluateOriginUpdate(
+                    originProviderId: origin.instanceId,
+                    isEnabled: origin.enabled,
+                    isInstalled: origin.installed,
+                    isExplicitAuthFailure: origin.isExplicitAuthFailureState,
+                    isHealthyAuthenticated: origin.isHealthyAuthenticated
+                ) {
+                    primaryAuthErrorState = nil
+                    primaryError = nil
+                } else {
+                    primaryAuthErrorState = state
+                }
+            }
+        }
+        if var state = secondaryAuthErrorState {
+            if secondaryError != state.errorText {
+                secondaryAuthErrorState = nil
+            } else if let origin = nextProviders.first(where: { $0.instanceId == state.originProviderInstanceId }) {
+                if state.evaluateOriginUpdate(
+                    originProviderId: origin.instanceId,
+                    isEnabled: origin.enabled,
+                    isInstalled: origin.installed,
+                    isExplicitAuthFailure: origin.isExplicitAuthFailureState,
+                    isHealthyAuthenticated: origin.isHealthyAuthenticated
+                ) {
+                    secondaryAuthErrorState = nil
+                    secondaryError = nil
+                } else {
+                    secondaryAuthErrorState = state
+                }
+            }
+        }
+    }
+
     func showPaneError(_ message: String, secondary: Bool) {
         if secondary { secondaryError = message } else { primaryError = message }
     }
@@ -2741,6 +2812,7 @@ final class ClientStore {
     fileprivate func handleConfigUpdated(providers: [FfiProviderEntry], quotaAccounts: [FfiQuotaAccount]) {
         self.providers = providers
         self.quotaAccounts = quotaAccounts
+        evaluateBoundAuthErrorRecovery(against: providers)
     }
 
     fileprivate func handleKeybindingsUpdated(_ keybindings: [FfiResolvedKeybinding]) {

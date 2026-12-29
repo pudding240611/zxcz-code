@@ -2890,6 +2890,29 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: true, autoStartAuth: true)
     precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
 
+    // Store-owned frozen auth error origin survives model switches and clears only on true origin recovery.
+    store.showPaneError("HTTP 401 unauthorized: refresh token expired", secondary: false)
+    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex")
+    precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
+
+    // Disabling codex resets the failure flag so re-enabling codex without true auth recovery does not auto-clear.
+    let disabledCodex = FfiProviderEntry(
+        instanceId: "codex", driver: "codex", displayName: "Codex", enabled: false,
+        installed: true, version: "0.105.0", status: "disabled", message: nil,
+        authStatus: "unauthenticated", authType: "chatgpt", authLabel: "ChatGPT Plus",
+        authEmail: "dev@example.com", usageUnavailableMessage: nil,
+        canAuthenticate: true, canLogout: true, canInstall: true, isDefault: true,
+        supportsPlanMode: true, models: []
+    )
+    obs.onConfigUpdated(providers: [disabledCodex], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError != nil && store.primaryAuthErrorState?.observedExplicitAuthFailure == false)
+
+    // Re-entering explicit expiry then recovering to healthy authenticated auto-clears the store pane error.
+    obs.onConfigUpdated(providers: [expiredCodex], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryAuthErrorState?.observedExplicitAuthFailure == true)
+
     // Recovery snapshot clears reauth state even if usageLimits still carries a stale 401 message.
     let recoveredCodex = FfiProviderEntry(
         instanceId: "codex", driver: "codex", displayName: "Codex", enabled: true,
@@ -2902,6 +2925,7 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     obs.onConfigUpdated(providers: [recoveredCodex], quotaAccounts: [])
     await drainObserver()
 
+    precondition(store.primaryError == nil && store.primaryAuthErrorState == nil)
     precondition(store.providersRequiringReauth.isEmpty)
     precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
     precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
