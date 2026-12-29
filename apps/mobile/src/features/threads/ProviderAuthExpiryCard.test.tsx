@@ -5,6 +5,7 @@ import {
   ThreadId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -33,20 +34,24 @@ vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }));
 
+import { ProviderAuthExpiryCard } from "./ProviderAuthExpiryCard";
 import {
-  ProviderAuthExpiryCard,
   resetProviderAuthExpiryDismissalsForTests,
-} from "./ProviderAuthExpiryCard";
+  subscribeProviderAuthExpiryDismissalSync,
+} from "./providerAuthExpiryDismissals";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const envA = EnvironmentId.make("env-a");
+const envB = EnvironmentId.make("env-b");
 const threadA = ThreadId.make("thread:a");
 const threadB = ThreadId.make("thread:b");
+const codexId = ProviderInstanceId.make("codex");
+const claudeId = ProviderInstanceId.make("claudeAgent");
 
 function makeProvider(overrides: Partial<ServerProvider> = {}): ServerProvider {
   return {
-    instanceId: ProviderInstanceId.make("codex"),
+    instanceId: codexId,
     driver: ProviderDriverKind.make("codex"),
     displayName: "Codex",
     enabled: true,
@@ -116,7 +121,7 @@ describe("ProviderAuthExpiryCard", () => {
     expect(onOpenProviders).toHaveBeenCalledTimes(1);
 
     const expiredClaude = makeProvider({
-      instanceId: ProviderInstanceId.make("claudeAgent"),
+      instanceId: claudeId,
       driver: ProviderDriverKind.make("claudeAgent"),
       displayName: "Claude",
       status: "error",
@@ -174,17 +179,30 @@ describe("ProviderAuthExpiryCard", () => {
     expect(container.querySelector('button[aria-label="Dismiss"]')).not.toBeNull();
   });
 
-  it("scopes dismissal per thread and failure signature, and re-prompts after recovery or a new failure", () => {
+  it("clears dismissals across all threads on shared provider recovery even while a thread is unmounted, without mutating during render", () => {
+    const registry = AtomRegistry.make();
+    const providersAtom = Atom.make<ReadonlyMap<EnvironmentId, ReadonlyArray<ServerProvider>>>(
+      new Map(),
+    );
+    const stopSync = subscribeProviderAuthExpiryDismissalSync({
+      registry,
+      providersByEnvironmentAtom: providersAtom,
+    });
+    using _sync = { [Symbol.dispose]: () => stopSync() };
+
     const container = document.createElement("div");
     const root = createRoot(container);
     using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
 
-    const renderCard = (provider: ServerProvider, threadId = threadA) => {
+    const renderCard = (
+      provider: ServerProvider,
+      options: { readonly environmentId?: EnvironmentId; readonly threadId?: ThreadId } = {},
+    ) => {
       act(() =>
         root.render(
           <ProviderAuthExpiryCard
-            environmentId={envA}
-            threadId={threadId}
+            environmentId={options.environmentId ?? envA}
+            threadId={options.threadId ?? threadA}
             provider={provider}
             canManageProviders={false}
             onOpenProviders={() => {}}
@@ -193,43 +211,66 @@ describe("ProviderAuthExpiryCard", () => {
       );
     };
 
-    const expiredA = makeProvider({
-      status: "error",
-      auth: { status: "unauthenticated" },
-      message: "Refresh token was revoked.",
-    });
-    renderCard(expiredA, threadA);
-    const dismissButton = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Dismiss"]',
-    )!;
-    expect(dismissButton).not.toBeNull();
-
-    act(() => dismissButton.click());
-    expect(container.textContent).toBe("");
-
-    // Another thread still sees the alert.
-    renderCard(expiredA, threadB);
-    expect(container.textContent).toContain("Codex authentication expired");
-
-    // Back on threadA: a new failure signature re-prompts immediately.
-    const expiredB = makeProvider({
+    const expiredCodex = makeProvider({
       status: "error",
       auth: { status: "unauthenticated" },
       message: "HTTP 401 Unauthorized",
     });
-    renderCard(expiredB, threadA);
-    expect(container.textContent).toContain("HTTP 401 Unauthorized");
+    const expiredClaude = makeProvider({
+      instanceId: claudeId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      status: "error",
+      auth: { status: "unauthenticated" },
+      message: "HTTP 401 Unauthorized",
+    });
 
-    // Dismiss expiredB, recover to healthy, then expire again with the same message -> must re-prompt.
+    // Dismiss Codex expiry in threadA (envA), Claude in threadA (envA), and Codex in threadA (envB).
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
     act(() => {
       container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')?.click();
     });
     expect(container.textContent).toBe("");
 
-    renderCard(makeProvider(), threadA);
+    renderCard(expiredClaude, { environmentId: envA, threadId: threadA });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')?.click();
+    });
     expect(container.textContent).toBe("");
 
-    renderCard(expiredB, threadA);
+    renderCard(expiredCodex, { environmentId: envB, threadId: threadA });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')?.click();
+    });
+    expect(container.textContent).toBe("");
+
+    // threadB on envA still sees the alert (dismissal is scoped per thread).
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadB });
     expect(container.textContent).toContain("HTTP 401 Unauthorized");
+
+    // Rendering a healthy snapshot directly must NOT mutate dismissals during render.
+    renderCard(makeProvider(), { environmentId: envA, threadId: threadA });
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toBe("");
+
+    // Switch away from threadA (mount threadB on unrelated provider) while (envA, codex) recovers
+    // and then expires again with the EXACT same failure signature.
+    renderCard(expiredClaude, { environmentId: envA, threadId: threadB });
+    act(() => {
+      registry.set(providersAtom, new Map([[envA, [makeProvider()]]]));
+    });
+    act(() => {
+      registry.set(providersAtom, new Map([[envA, [expiredCodex]]]));
+    });
+
+    // Returning to threadA must re-prompt for (envA, codex) with the same failure signature.
+    renderCard(expiredCodex, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toContain("HTTP 401 Unauthorized");
+
+    // Unrelated (envA, claudeAgent) and (envB, codex) dismissals remain intact.
+    renderCard(expiredClaude, { environmentId: envA, threadId: threadA });
+    expect(container.textContent).toBe("");
+    renderCard(expiredCodex, { environmentId: envB, threadId: threadA });
+    expect(container.textContent).toBe("");
   });
 });

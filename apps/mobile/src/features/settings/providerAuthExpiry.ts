@@ -1,9 +1,15 @@
+import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
   isManagedDriverAllowed,
   type ManagedPolicySummary,
   type ProviderInstanceConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { msg } from "gt-react-native";
+
+import { m, type MessageResolver } from "../../i18n/messages";
+import type { EnvironmentPresentation } from "../../state/environments";
+import { environmentStatusText } from "../connection/environmentStatusText";
 
 const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:http[\s]+)?(?:403|429|5\d\d)\b/i,
@@ -68,6 +74,95 @@ export function isProviderReauthRequired(provider: ServerProvider | null | undef
     provider.auth.status === "unauthenticated" &&
     isProviderAuthExpiredMessage(provider.usageLimits?.unavailable?.message)
   );
+}
+
+/** Whether a provider snapshot proves healthy authenticated readiness (safe to clear past expiry dismissals). */
+export function isProviderAuthHealthy(provider: ServerProvider | null | undefined): boolean {
+  if (!provider || !provider.enabled || !provider.installed) return false;
+  return (
+    provider.status === "ready" &&
+    provider.auth.status !== "unauthenticated" &&
+    !isProviderReauthRequired(provider)
+  );
+}
+
+export interface ProviderDeepLinkTargetStatus {
+  readonly title: string;
+  readonly detail: string | null;
+  readonly loading: boolean;
+  readonly canReconnect: boolean;
+}
+
+export function resolveProviderDeepLinkTargetStatus(
+  environment: EnvironmentPresentation | null,
+  resolve: MessageResolver = m,
+): ProviderDeepLinkTargetStatus {
+  if (environment === null) {
+    return {
+      title: resolve(msg("This environment is no longer saved on this device.")),
+      detail: null,
+      loading: false,
+      canReconnect: false,
+    };
+  }
+  const { connection, entry, label } = environment;
+  if (connection.phase === "connected") {
+    return {
+      title: resolve(msg("Loading provider settings…")),
+      detail: resolve(
+        msg("Connected to {environment}. Waiting for provider configuration.", {
+          environment: label,
+        }),
+      ),
+      loading: true,
+      canReconnect: false,
+    };
+  }
+  if (connection.phase === "unsupported" || connection.awaitingApproval) {
+    const title = connectionStatusTitle(connection, resolve);
+    const statusText = environmentStatusText(connection, resolve);
+    return {
+      title,
+      detail: statusText !== title ? statusText : null,
+      loading: false,
+      canReconnect: false,
+    };
+  }
+  if (!entry.enabled) {
+    return {
+      title: resolve(msg("Off", { $context: "environment is switched off" })),
+      detail: resolve(
+        msg("Reconnect {environment} to re-authenticate its providers.", {
+          environment: label,
+        }),
+      ),
+      loading: false,
+      canReconnect: true,
+    };
+  }
+  if (connection.phase === "connecting") {
+    return {
+      title: environmentStatusText(connection, resolve),
+      detail: resolve(msg("Connecting to {environment}…", { environment: label })),
+      loading: true,
+      canReconnect: false,
+    };
+  }
+  const title = connectionStatusTitle(connection, resolve);
+  const statusText = environmentStatusText(connection, resolve);
+  return {
+    title,
+    detail:
+      statusText !== title
+        ? statusText
+        : resolve(
+            msg("Reconnect {environment} to re-authenticate its providers.", {
+              environment: label,
+            }),
+          ),
+    loading: false,
+    canReconnect: true,
+  };
 }
 
 export function providerAuthEvidenceSignature(provider: ServerProvider): string {

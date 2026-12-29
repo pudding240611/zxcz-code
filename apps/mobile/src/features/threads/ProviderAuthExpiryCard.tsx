@@ -18,33 +18,11 @@ import {
   providerAuthExpiryDetail,
   providerAuthFailureSignature,
 } from "../settings/providerAuthExpiry";
-
-const dismissedExpiryByScope = new Map<string, string>();
-const dismissalListeners = new Set<() => void>();
-
-function notifyDismissalListeners() {
-  for (const listener of dismissalListeners) listener();
-}
-
-function subscribeDismissals(listener: () => void) {
-  dismissalListeners.add(listener);
-  return () => {
-    dismissalListeners.delete(listener);
-  };
-}
-
-function expiryDismissalScopeKey(
-  environmentId: EnvironmentId,
-  threadId: ThreadId,
-  providerInstanceId: ServerProvider["instanceId"],
-): string {
-  return `${environmentId}\u0000${threadId}\u0000${providerInstanceId}`;
-}
-
-export function resetProviderAuthExpiryDismissalsForTests(): void {
-  dismissedExpiryByScope.clear();
-  notifyDismissalListeners();
-}
+import {
+  dismissProviderAuthExpiry,
+  getDismissedProviderAuthExpirySignature,
+  subscribeProviderAuthExpiryDismissals,
+} from "./providerAuthExpiryDismissals";
 
 export function ProviderAuthExpiryCard(props: {
   readonly environmentId: EnvironmentId;
@@ -56,22 +34,20 @@ export function ProviderAuthExpiryCard(props: {
 }) {
   const gt = useGT();
   const provider = props.provider;
-  const scopeKey = provider
-    ? expiryDismissalScopeKey(props.environmentId, props.threadId, provider.instanceId)
-    : null;
+  const providerInstanceId = provider?.instanceId ?? null;
   const dismissedSignature = useSyncExternalStore(
-    subscribeDismissals,
-    () => (scopeKey === null ? undefined : dismissedExpiryByScope.get(scopeKey)),
+    subscribeProviderAuthExpiryDismissals,
+    () =>
+      providerInstanceId === null
+        ? undefined
+        : getDismissedProviderAuthExpirySignature(
+            props.environmentId,
+            props.threadId,
+            providerInstanceId,
+          ),
     () => undefined,
   );
-  const reauthRequired = Boolean(provider && isProviderReauthRequired(provider));
-  if (!reauthRequired || !provider || scopeKey === null) {
-    // Clearing stored dismissal on healthy recovery ensures a future expiration re-prompts.
-    if (scopeKey !== null && dismissedExpiryByScope.delete(scopeKey)) {
-      queueMicrotask(notifyDismissalListeners);
-    }
-    return null;
-  }
+  if (!provider || !isProviderReauthRequired(provider)) return null;
 
   const failureSignature = providerAuthFailureSignature(provider);
   if (dismissedSignature === failureSignature) return null;
@@ -122,10 +98,14 @@ export function ProviderAuthExpiryCard(props: {
         accessibilityRole="button"
         accessibilityLabel={gt("Dismiss")}
         hitSlop={8}
-        onPress={() => {
-          dismissedExpiryByScope.set(scopeKey, failureSignature);
-          notifyDismissalListeners();
-        }}
+        onPress={() =>
+          dismissProviderAuthExpiry(
+            props.environmentId,
+            props.threadId,
+            provider.instanceId,
+            failureSignature,
+          )
+        }
         className="-mr-1 -mt-1 h-8 w-8 items-center justify-center rounded-full active:opacity-70"
       >
         <SymbolView

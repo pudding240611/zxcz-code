@@ -6,6 +6,7 @@ import {
   rootStackState,
   type RootStackNavigation,
 } from "../../lib/root-stack-reset";
+import { nextProviderFocusNonce } from "./providerAuthExpiry";
 
 type RootParams = ReactNavigation.RootParamList;
 
@@ -91,6 +92,23 @@ export function settingsNavigationState<State extends { readonly routes: readonl
   return { ...state, index: routes.length - 1, routes };
 }
 
+function normalizeSettingsTargetParams(
+  page: SettingsPageName | undefined,
+  params: object | undefined,
+): object | undefined {
+  if (
+    page === "SettingsProviderAccounts" &&
+    params !== undefined &&
+    "environmentId" in params &&
+    typeof (params as { readonly environmentId?: unknown }).environmentId === "string" &&
+    (params as { readonly environmentId: string }).environmentId.length > 0
+  ) {
+    // Mint a monotonic nonce so re-opening the same external link re-activates target focus.
+    return { ...params, focusNonce: nextProviderFocusNonce() };
+  }
+  return params;
+}
+
 /**
  * A Settings link opened while the app runs resets the root stack the way the Settings tab
  * does. React Navigation's default action pushes the linked route over whatever is open.
@@ -102,9 +120,10 @@ export function settingsLinkAction(
   const top = link.routes.at(-1);
   if (!current || !top || top.state || !isSettingsRoute(top.name)) return undefined;
   const page = top.name === "Settings" ? undefined : (top.name as SettingsPageName);
+  const params = normalizeSettingsTargetParams(page, top.params);
   return {
     type: "RESET" as const,
-    payload: settingsNavigationState(current, page, top.params),
+    payload: settingsNavigationState(current, page, params),
     target: current.key,
   };
 }
@@ -115,7 +134,9 @@ export function openSettings<Name extends SettingsPageName>(
   page: Name,
   ...[params]: SettingsPageArgs<Name>
 ) {
-  resetRootStack(navigation, (state) => settingsNavigationState(state, page, params));
+  resetRootStack(navigation, (state) =>
+    settingsNavigationState(state, page, normalizeSettingsTargetParams(page, params)),
+  );
 }
 
 /**

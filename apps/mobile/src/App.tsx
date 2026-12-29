@@ -1,4 +1,5 @@
 import { installPermissionUpdateNotice } from "./features/connection/permissionUpdateNotice";
+import { subscribeProviderAuthExpiryDismissalSync } from "./features/threads/providerAuthExpiryDismissals";
 import { installComposerAttachmentUploads } from "./state/composer-attachment-uploads";
 import { installThreadOutboxDelivery } from "./state/threadOutboxDelivery";
 import * as Linking from "expo-linking";
@@ -52,6 +53,7 @@ import { I18nProvider } from "./i18n/I18nProvider";
 import { setMobileEnvironmentTimeZone } from "./features/threads/messageTimestamp";
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { appAtomRegistry } from "./state/atom-registry";
+import { environmentPresentations } from "./state/presentation";
 import { subscribeComposerDraftModelReconciliation } from "./state/use-composer-drafts";
 import { appOpenedAtAtom, environmentThreadShells, threadEnvironment } from "./state/threads";
 import { activeEnvironmentTimeZoneAtom } from "./state/server";
@@ -220,6 +222,10 @@ const appServiceDisposers = [
   }),
   installSubscriptionUsageRefresh(),
   installPermissionUpdateNotice(),
+  subscribeProviderAuthExpiryDismissalSync({
+    registry: appAtomRegistry,
+    providersByEnvironmentAtom: environmentPresentations.providersByEnvironmentAtom,
+  }),
   installThreadOutboxDelivery(),
   installComposerAttachmentUploads(),
   startIncomingShareInbox(),

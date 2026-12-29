@@ -71,6 +71,7 @@ import {
   providerAuthEvidenceSignature,
   providerAuthExpiryDetail,
   requiresProviderSignInConfirmation,
+  resolveProviderDeepLinkTargetStatus,
   type StartedReauthFlow,
 } from "./providerAuthExpiry";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
@@ -95,6 +96,7 @@ export function SettingsProviderAccountsRouteScreen({
   };
 } = {}) {
   const gt = useGT();
+  const resolve = useMessages();
   const environmentMenu = useSettingsEnvironmentMenu();
   const { availableTargets, selectedTargets, filterChangeVersion } = useSettingsEnvironmentFilter();
   const { environments: allEnvironments } = useEnvironments();
@@ -109,24 +111,23 @@ export function SettingsProviderAccountsRouteScreen({
   if (focusState.routeKey !== routeFocusKey) {
     setFocusState({ routeKey: routeFocusKey, filterVersion: filterChangeVersion });
   }
-  const focusLocked =
-    routeFocusKey !== null &&
-    focusState.routeKey === routeFocusKey &&
-    filterChangeVersion === focusState.filterVersion;
+  const effectiveFilterVersion =
+    focusState.routeKey === routeFocusKey ? focusState.filterVersion : filterChangeVersion;
+  const focusLocked = routeFocusKey !== null && filterChangeVersion === effectiveFilterVersion;
   const focusedEnvironmentId = focusLocked ? route?.params?.environmentId : undefined;
   const focusedInstanceId = focusLocked ? route?.params?.instanceId : undefined;
   const focusedTarget =
     focusedEnvironmentId === undefined
       ? undefined
       : availableTargets.find((entry) => entry.environmentId === focusedEnvironmentId);
-  const focusedDisconnectedEnvironment =
+  const focusedUnreadyEnvironment =
     focusedEnvironmentId !== undefined && focusedTarget === undefined
       ? (allEnvironments.find((entry) => entry.environmentId === focusedEnvironmentId) ?? null)
       : undefined;
-  // Never silently fall back to other hosts when deep-linking to an offline/disconnected environment.
-  const showingOfflineDeepLinkTarget =
+  // Never silently fall back to other hosts when deep-linking to an unready environment.
+  const showingUnreadyDeepLinkTarget =
     focusedEnvironmentId !== undefined && focusedTarget === undefined;
-  const displayedTargets = showingOfflineDeepLinkTarget
+  const displayedTargets = showingUnreadyDeepLinkTarget
     ? []
     : focusedTarget
       ? [
@@ -140,9 +141,10 @@ export function SettingsProviderAccountsRouteScreen({
   );
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
-  const offlineEnvironmentLabel = focusedDisconnectedEnvironment?.label ?? gt("Target environment");
-  const offlineEnvironmentConnecting =
-    focusedDisconnectedEnvironment?.connection.phase === "connecting";
+  const unreadyEnvironmentLabel = focusedUnreadyEnvironment?.label ?? gt("Target environment");
+  const unreadyTargetStatus = showingUnreadyDeepLinkTarget
+    ? resolveProviderDeepLinkTargetStatus(focusedUnreadyEnvironment ?? null, resolve)
+    : null;
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
       <ScreenScrollView
@@ -151,30 +153,23 @@ export function SettingsProviderAccountsRouteScreen({
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        {showingOfflineDeepLinkTarget ? (
-          <SettingsSection title={offlineEnvironmentLabel}>
+        {unreadyTargetStatus !== null ? (
+          <SettingsSection title={unreadyEnvironmentLabel}>
             <View className="gap-1 p-4">
-              <Text className="text-base text-foreground">
-                {focusedDisconnectedEnvironment === null
-                  ? gt("This environment is no longer saved on this device.")
-                  : offlineEnvironmentConnecting
-                    ? gt("Connecting to {environment}…", { environment: offlineEnvironmentLabel })
-                    : gt("Environment offline")}
-              </Text>
-              {focusedDisconnectedEnvironment !== null ? (
-                <Text className="text-sm text-foreground-muted">
-                  {gt("Reconnect {environment} to re-authenticate its providers.", {
-                    environment: offlineEnvironmentLabel,
-                  })}
+              <View className="flex-row items-center gap-2">
+                {unreadyTargetStatus.loading ? <AppActivityIndicator size="small" /> : null}
+                <Text className="flex-1 text-base text-foreground">
+                  {unreadyTargetStatus.title}
                 </Text>
+              </View>
+              {unreadyTargetStatus.detail !== null ? (
+                <Text className="text-sm text-foreground-muted">{unreadyTargetStatus.detail}</Text>
               ) : null}
             </View>
-            {focusedDisconnectedEnvironment !== null ? (
+            {unreadyTargetStatus.canReconnect && focusedEnvironmentId !== undefined ? (
               <SettingsActionRow
                 icon="arrow.clockwise"
                 label={gt("Reconnect")}
-                disabled={offlineEnvironmentConnecting}
-                loading={offlineEnvironmentConnecting}
                 onPress={() => connections.onReconnectEnvironment(focusedEnvironmentId)}
               />
             ) : null}

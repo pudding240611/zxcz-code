@@ -1,6 +1,17 @@
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import {
+  BearerConnectionTarget,
+  type EnvironmentConnectionPresentation,
+} from "@t3tools/client-runtime/connection";
+import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
+import type { EnvironmentPresentation } from "../../state/environments";
 import {
   canAuthenticateProviderInMobileApp,
   countProvidersRequiringReauth,
@@ -8,11 +19,13 @@ import {
   hasMobileProviderRecoveryAction,
   isProviderAuthExpiredMessage,
   isProviderAuthExpiryPendingRefresh,
+  isProviderAuthHealthy,
   isProviderReauthRequired,
   providerAuthEvidenceSignature,
   providerAuthExpiryDetail,
   requiresProviderSignInConfirmation,
   resolveClaudeReauthGuidanceKind,
+  resolveProviderDeepLinkTargetStatus,
 } from "./providerAuthExpiry";
 
 function makeProvider(overrides: Partial<ServerProvider> = {}): ServerProvider {
@@ -316,5 +329,152 @@ describe("providerAuthExpiry", () => {
         lockedSettings: [],
       }),
     ).toBe(1);
+  });
+
+  it("identifies healthy provider recovery without treating errors or unauthenticated snapshots as healthy", () => {
+    expect(isProviderAuthHealthy(makeProvider())).toBe(true);
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "unknown" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "error",
+          auth: { status: "authenticated" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "unauthenticated" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isProviderAuthHealthy(
+        makeProvider({
+          status: "ready",
+          auth: { status: "authenticated" },
+          message: "HTTP 401 Unauthorized",
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it("classifies unready deep-link target environments accurately and restricts reconnect actions", () => {
+    const makeEnv = (
+      connection: EnvironmentConnectionPresentation,
+      overrides: { readonly enabled?: boolean } = {},
+    ): EnvironmentPresentation => ({
+      environmentId: EnvironmentId.make("env-target"),
+      label: "Mac Studio",
+      displayUrl: "http://192.0.2.10:3773",
+      relayManaged: false,
+      entry: {
+        target: new BearerConnectionTarget({
+          connectionId: "conn-target",
+          environmentId: EnvironmentId.make("env-target"),
+          label: "Mac Studio",
+        }),
+        profile: Option.none(),
+        enabled: overrides.enabled ?? true,
+      },
+      connection,
+      serverConfig: null,
+      refusedRouteIds: [],
+    });
+
+    expect(resolveProviderDeepLinkTargetStatus(null)).toMatchObject({
+      title: "This environment is no longer saved on this device.",
+      detail: null,
+      loading: false,
+      canReconnect: false,
+    });
+
+    // Connected, waiting on server config snapshot.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "connected", error: null, traceId: null }),
+      ),
+    ).toMatchObject({
+      title: "Loading provider settings…",
+      detail: "Connected to Mac Studio. Waiting for provider configuration.",
+      loading: true,
+      canReconnect: false,
+    });
+
+    // Awaiting host approval.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({
+          phase: "reconnecting",
+          error: "Approve code 482910 on Mac Studio",
+          traceId: null,
+          awaitingApproval: true,
+        }),
+      ),
+    ).toMatchObject({
+      title: "Waiting for approval",
+      detail: "Approve code 482910 on Mac Studio",
+      loading: false,
+      canReconnect: false,
+    });
+
+    // Incompatible / unsupported server version.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({
+          phase: "unsupported",
+          error: "Update zxcz Code on this device to connect.",
+          traceId: null,
+        }),
+      ),
+    ).toMatchObject({
+      title: "Client not supported",
+      detail: "Update zxcz Code on this device to connect.",
+      loading: false,
+      canReconnect: false,
+    });
+
+    // Actively connecting.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "connecting", error: null, traceId: null }),
+      ),
+    ).toMatchObject({
+      title: "Connecting...",
+      detail: "Connecting to Mac Studio…",
+      loading: true,
+      canReconnect: false,
+    });
+
+    // Offline and connection error remain reconnectable.
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "offline", error: null, traceId: null }),
+      ),
+    ).toMatchObject({
+      title: "Offline",
+      detail: "Reconnect Mac Studio to re-authenticate its providers.",
+      loading: false,
+      canReconnect: true,
+    });
+    expect(
+      resolveProviderDeepLinkTargetStatus(
+        makeEnv({ phase: "error", error: "Host unreachable", traceId: null }),
+      ),
+    ).toMatchObject({
+      title: "Connection failed",
+      detail: "Connection failed. Reason: Host unreachable",
+      loading: false,
+      canReconnect: true,
+    });
   });
 });
