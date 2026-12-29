@@ -1338,7 +1338,7 @@ it.effect(
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             id?: number;
             method?: string;
-            params?: { name?: string; arguments?: Record<string, unknown> };
+            params?: Record<string, unknown>;
           };
           const jsonResp = (result: unknown) =>
             new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }), {
@@ -1353,11 +1353,7 @@ it.effect(
                   zxcz: {
                     surface: "zxcz-v1",
                     current_admission_seq: 1,
-                    supported_tools: [
-                      "capture_checkpoint",
-                      "restore_checkpoint",
-                      "delete_checkpoints",
-                    ],
+                    supported_tools: ["read_files", "get_git_status"],
                     git_snapshot: true,
                     multi_repo: false,
                     ...(remoteCheckpoints ? { remote_checkpoints: true } : {}),
@@ -1369,36 +1365,24 @@ it.effect(
           if (body.method === "notifications/initialized") {
             return new Response(null, { status: 202 });
           }
-          if (body.method === "tools/call") {
-            const name = body.params?.name ?? "";
-            remoteRpcCalls.push(name);
-            if (name === "restore_checkpoint") {
+          if (body.method?.startsWith("zxcz/")) {
+            remoteRpcCalls.push(body.method);
+            if (body.method === "zxcz/restore_checkpoint") {
               return jsonResp({
-                isError: false,
-                structuredContent: {
-                  success: true,
-                  output: { checkpoint_id: cpId, restored: true },
-                  error: null,
+                success: true,
+                output: {
+                  project: body.params?.project,
+                  turn_id: body.params?.turn_id,
+                  restored: true,
                 },
-                content: [{ type: "text", text: "{}" }],
-              });
-            }
-            if (name === "delete_checkpoints") {
-              return jsonResp({
-                isError: false,
-                structuredContent: {
-                  success: true,
-                  output: { deleted: [staleCpId] },
-                  error: null,
-                },
-                content: [{ type: "text", text: "{}" }],
+                error: null,
               });
             }
           }
           return jsonResp({});
         }) as typeof fetch;
 
-      const runWithTransport = (remoteCheckpoints: boolean) => {
+      const runWithTransport = (remoteCheckpoints: boolean, restoreFiles = true) => {
         const hooks = CheckpointRollbackService.makeRemoteCheckpointRollbackHooks(routes, {
           transport: makeTransport(remoteCheckpoints),
           enableSessionPool: false,
@@ -1512,9 +1496,27 @@ it.effect(
             providerThreadId,
             scopeId,
             checkpointId: cpId,
+            restoreFiles,
           });
         }).pipe(Effect.provide(baseServiceLayer));
       };
+
+      // Release initial lock so rollback itself acquires & holds the exclusive write lock on an idle thread.
+      releaseWriteLock();
+
+      // 0. Another thread holding the write lock rejects rollback BEFORE calling rollbackThread.
+      const otherHolderRelease = routes.bind(ThreadId.make("thread-other-writer"), binding, {
+        handle: async () => ({}),
+        close: () => {},
+        hasPendingStopWork: () => false,
+      });
+      const lockedErr = yield* Effect.flip(runWithTransport(true));
+      assert.equal(
+        CheckpointRollbackService.rollbackFailureClientMessage(lockedErr),
+        RemoteGitAdapter.REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE,
+      );
+      assert.equal(rollbackThreadCalls, 0);
+      otherHolderRelease();
 
       // 1. Legacy runner fails closed BEFORE calling rollbackThread or local restore.
       const legacyErr = yield* Effect.flip(runWithTransport(false));
@@ -1525,12 +1527,23 @@ it.effect(
       assert.equal(rollbackThreadCalls, 0);
       assert.equal(localRestoreCalls, 0);
 
-      // 2. Capable runner executes remote restore_checkpoint + delete_checkpoints and never calls local restore.
+      // 2. Capable runner executes top-level zxcz/restore_checkpoint (without project-wide delete_checkpoints)
+      //    and releases its exclusive write lock afterward.
       yield* runWithTransport(true);
       assert.equal(rollbackThreadCalls, 1);
       assert.equal(localRestoreCalls, 0);
-      assert.deepEqual(remoteRpcCalls, ["restore_checkpoint", "delete_checkpoints"]);
+      assert.deepEqual(remoteRpcCalls, ["zxcz/restore_checkpoint"]);
+      // Write lock must be released after rollback finishes.
+      const postRollbackRelease = routes.bind(threadId, binding, {
+        handle: async () => ({}),
+        close: () => {},
+        hasPendingStopWork: () => false,
+      });
+      postRollbackRelease();
 
-      releaseWriteLock();
+      // 3. Conversation-only rewind (restoreFiles: false) does not invoke remote checkpoint RPCs.
+      yield* runWithTransport(true, false);
+      assert.equal(rollbackThreadCalls, 2);
+      assert.deepEqual(remoteRpcCalls, ["zxcz/restore_checkpoint"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

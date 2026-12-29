@@ -59,8 +59,11 @@ const REMOTE_USER_FACING_ROLLBACK_MESSAGES = new Set([
 ]);
 
 export interface RemoteCheckpointRollbackHooksShape {
-  readonly hasActiveRemoteJobs: (threadId: ThreadId) => boolean;
-  readonly holdsWriteLock: (threadId: ThreadId) => boolean;
+  readonly hasActiveRemoteJobs: (threadId: ThreadId, remoteProject?: string) => boolean;
+  readonly acquireWriteLock: (
+    threadId: ThreadId,
+    binding: RemoteBinding.RemoteBinding,
+  ) => () => void;
   readonly transportOptions?: RemoteGitAdapter.RemoteGitTransportOptions | undefined;
 }
 
@@ -74,9 +77,11 @@ export function makeRemoteCheckpointRollbackHooks(
   transportOptions?: RemoteGitAdapter.RemoteGitTransportOptions,
 ): RemoteCheckpointRollbackHooksShape {
   return {
-    hasActiveRemoteJobs: (threadId) =>
-      routes.hasActiveOrUnconfirmedJobs(threadId) || routes.isWriteHandedOff(threadId),
-    holdsWriteLock: (threadId) => routes.holdsWriteLock(threadId),
+    hasActiveRemoteJobs: (threadId, remoteProject) =>
+      remoteProject !== undefined
+        ? routes.hasActiveOrUnconfirmedJobsForProject(threadId, remoteProject)
+        : routes.hasActiveOrUnconfirmedJobs(threadId) || routes.isWriteHandedOff(threadId),
+    acquireWriteLock: (threadId, binding) => routes.acquireRollbackWriteLock(threadId, binding),
     ...(transportOptions !== undefined ? { transportOptions } : {}),
   };
 }
@@ -188,7 +193,14 @@ export const layer: Layer.Layer<
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
-    const remoteHooks = yield* Effect.serviceOption(RemoteCheckpointRollbackHooks);
+    const injectedRemoteHooks = yield* Effect.serviceOption(RemoteCheckpointRollbackHooks);
+    const remoteHooks: Option.Option<RemoteCheckpointRollbackHooksShape> = Option.isSome(
+      injectedRemoteHooks,
+    )
+      ? injectedRemoteHooks
+      : sessions.remoteRoutes instanceof RemoteBinding.RemoteRoutes
+        ? Option.some(makeRemoteCheckpointRollbackHooks(sessions.remoteRoutes))
+        : Option.none();
 
     const execute = Effect.fn("orchestrationV2.checkpointRollback.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -220,7 +232,15 @@ export const layer: Layer.Layer<
         Option.isSome(rollbackProject) && Option.isSome(rollbackProject.value)
           ? rollbackProject.value.value.workspaceRoot
           : undefined;
-      if (isRemoteWorkspace && (Option.isNone(remoteHooks) || remotePlaceholderCwd === undefined)) {
+      const resolvedRemoteBinding = Option.isSome(rollbackBindings)
+        ? RemoteBinding.normalizedBinding(rollbackBindings.value[context.thread.projectId])
+        : undefined;
+      if (
+        isRemoteWorkspace &&
+        (Option.isNone(remoteHooks) ||
+          remotePlaceholderCwd === undefined ||
+          resolvedRemoteBinding === undefined)
+      ) {
         return yield* new CheckpointRollbackExecutionError({
           reason: "rollback-target-invalid",
           threadId: input.threadId,
@@ -229,24 +249,17 @@ export const layer: Layer.Layer<
           cause: new Error(REMOTE_ROLLBACK_DISABLED_MESSAGE),
         });
       }
-      if (isRemoteWorkspace && Option.isSome(remoteHooks)) {
-        // Gate remote rollback before mutating provider conversation state: require zero active jobs & held write lock.
-        if (remoteHooks.value.hasActiveRemoteJobs(input.threadId)) {
+      if (isRemoteWorkspace && Option.isSome(remoteHooks) && resolvedRemoteBinding !== undefined) {
+        // Gate remote rollback before mutating provider conversation state: require zero active jobs.
+        if (
+          remoteHooks.value.hasActiveRemoteJobs(input.threadId, resolvedRemoteBinding.remoteProject)
+        ) {
           return yield* new CheckpointRollbackExecutionError({
             reason: "rollback-target-invalid",
             threadId: input.threadId,
             providerThreadId: input.providerThreadId,
             checkpointId: input.checkpointId,
             cause: new Error(RemoteGitAdapter.REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE),
-          });
-        }
-        if (input.restoreFiles !== false && !remoteHooks.value.holdsWriteLock(input.threadId)) {
-          return yield* new CheckpointRollbackExecutionError({
-            reason: "rollback-target-invalid",
-            threadId: input.threadId,
-            providerThreadId: input.providerThreadId,
-            checkpointId: input.checkpointId,
-            cause: new Error(RemoteGitAdapter.REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE),
           });
         }
       }
@@ -491,86 +504,18 @@ export const layer: Layer.Layer<
       ];
       if (restoreFiles && restoreTargets.length === 0) return yield* invalidTarget();
 
-      // Negotiate remote_checkpoints capability before mutating provider conversation state so
-      // legacy runners fail closed without rewinding the provider thread.
-      if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
-        const supported = yield* RemoteGitAdapter.probeRemoteCheckpointsSupportedIfRemote(
-          remotePlaceholderCwd,
-          remoteHooks.value.transportOptions,
-        ).pipe(
-          Effect.provideService(ServerConfig.ServerConfig, serverConfig),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-          Effect.mapError(
-            (err) =>
-              new CheckpointRollbackExecutionError({
-                reason: "rollback-target-invalid",
-                threadId: input.threadId,
-                providerThreadId: input.providerThreadId,
-                checkpointId: input.checkpointId,
-                cause: new Error(err.detail),
-              }),
-          ),
-        );
-        if (supported !== true) {
-          return yield* new CheckpointRollbackExecutionError({
-            reason: "rollback-target-invalid",
-            threadId: input.threadId,
-            providerThreadId: input.providerThreadId,
-            checkpointId: input.checkpointId,
-            cause: new Error(RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE),
-          });
-        }
-      }
-
-      const modelSelection = context.thread.modelSelection;
-      const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
-        thread: context.thread,
-        modelSelection,
-      });
-      const existingSession = context.providerSession;
-      const session = yield* sessions.open({
-        threadId: input.threadId,
-        providerSessionId: providerThread.providerSessionId,
-        modelSelection,
-        runtimePolicy: resolvedRuntimePolicy,
-        ...(existingSession === undefined ? {} : { resumeFromSession: existingSession }),
-        ...(providerThread.nativeThreadRef?.nativeId == null
-          ? {}
-          : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
-        ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
-          ? {}
-          : {
-              initialProviderItemIdentityVersion: providerThread.nativeMetadata.itemIdentityVersion,
-            }),
-      });
-
-      // Rolled-back turns remain in audit history but no longer exist in the provider conversation.
-      const rolledBackAttemptIds = new Set(context.rolledBackAttemptIds);
-      const providerThreadTurns = context.providerTurns.filter(
-        (turn) =>
-          turn.providerThreadId === providerThread.id &&
-          (turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId)),
-      );
-
-      const snapshot =
-        runsToRollback.length === 0
-          ? { providerThread }
-          : yield* session.rollbackThread({
-              providerThread,
-              target: rollbackTarget,
-              providerThreadTurns,
-            });
-      if (restoreFiles) {
-        if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
-          const remoteRestored = yield* RemoteGitAdapter.restoreRemoteCheckpointIfRemote(
-            {
-              cwd: remotePlaceholderCwd,
-              threadId: input.threadId,
-              checkpointId: checkpoint.id,
-              hasActiveRemoteJobs: remoteHooks.value.hasActiveRemoteJobs(input.threadId),
-              holdsWriteLock: remoteHooks.value.holdsWriteLock(input.threadId),
-            },
+      const providerSessionId = providerThread.providerSessionId;
+      const performRollback = Effect.gen(function* () {
+        // Negotiate remote_checkpoints capability before mutating provider conversation state so
+        // legacy runners fail closed without rewinding the provider thread.
+        if (
+          restoreFiles &&
+          isRemoteWorkspace &&
+          Option.isSome(remoteHooks) &&
+          remotePlaceholderCwd !== undefined
+        ) {
+          const supported = yield* RemoteGitAdapter.probeRemoteCheckpointsSupportedIfRemote(
+            remotePlaceholderCwd,
             remoteHooks.value.transportOptions,
           ).pipe(
             Effect.provideService(ServerConfig.ServerConfig, serverConfig),
@@ -587,170 +532,265 @@ export const layer: Layer.Layer<
                 }),
             ),
           );
-          if (remoteRestored === null) {
+          if (supported !== true) {
             return yield* new CheckpointRollbackExecutionError({
               reason: "rollback-target-invalid",
               threadId: input.threadId,
               providerThreadId: input.providerThreadId,
               checkpointId: input.checkpointId,
-              cause: new Error(REMOTE_ROLLBACK_DISABLED_MESSAGE),
+              cause: new Error(RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE),
             });
           }
-        } else {
-          yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
         }
-      }
-      // Lock against full-row thread writes that could restore the old native session after rollback.
-      const committed = yield* threadCommands.withLock(
-        input.threadId,
-        Effect.gen(function* () {
-          // A concurrent checkpoint.capture can commit between the initial load and this lock.
-          const freshContext = yield* projections.getCheckpointRollbackContext(
-            input.threadId,
-            input,
-          );
-          if (freshContext.thread.deletedAt !== null) return null;
+
+        const modelSelection = context.thread.modelSelection;
+        const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
+          thread: context.thread,
+          modelSelection,
+        });
+        const existingSession = context.providerSession;
+        const session = yield* sessions.open({
+          threadId: input.threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: resolvedRuntimePolicy,
+          ...(existingSession === undefined ? {} : { resumeFromSession: existingSession }),
+          ...(providerThread.nativeThreadRef?.nativeId == null
+            ? {}
+            : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+          ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+            ? {}
+            : {
+                initialProviderItemIdentityVersion:
+                  providerThread.nativeMetadata.itemIdentityVersion,
+              }),
+        });
+
+        // Rolled-back turns remain in audit history but no longer exist in the provider conversation.
+        const rolledBackAttemptIds = new Set(context.rolledBackAttemptIds);
+        const providerThreadTurns = context.providerTurns.filter(
+          (turn) =>
+            turn.providerThreadId === providerThread.id &&
+            (turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId)),
+        );
+
+        const snapshot =
+          runsToRollback.length === 0
+            ? { providerThread }
+            : yield* session.rollbackThread({
+                providerThread,
+                target: rollbackTarget,
+                providerThreadTurns,
+              });
+        if (restoreFiles) {
           if (
-            freshContext.providerThread === undefined ||
-            freshContext.providerThread.id !== freshContext.thread.activeProviderThreadId ||
-            freshContext.providerThread.providerInstanceId !==
-              freshContext.thread.modelSelection.instanceId
+            isRemoteWorkspace &&
+            Option.isSome(remoteHooks) &&
+            remotePlaceholderCwd !== undefined &&
+            resolvedRemoteBinding !== undefined
           ) {
-            return yield* new CheckpointRollbackExecutionError({
-              reason: "active-provider-changed",
-              threadId: input.threadId,
-              providerThreadId: input.providerThreadId,
-              checkpointId: input.checkpointId,
+            const remoteRestored = yield* RemoteGitAdapter.restoreRemoteCheckpointIfRemote(
+              {
+                cwd: remotePlaceholderCwd,
+                threadId: input.threadId,
+                checkpointId: checkpoint.id,
+                hasActiveRemoteJobs: remoteHooks.value.hasActiveRemoteJobs(
+                  input.threadId,
+                  resolvedRemoteBinding.remoteProject,
+                ),
+                holdsWriteLock: true,
+              },
+              remoteHooks.value.transportOptions,
+            ).pipe(
+              Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.mapError(
+                (err) =>
+                  new CheckpointRollbackExecutionError({
+                    reason: "rollback-target-invalid",
+                    threadId: input.threadId,
+                    providerThreadId: input.providerThreadId,
+                    checkpointId: input.checkpointId,
+                    cause: new Error(err.detail),
+                  }),
+              ),
+            );
+            if (remoteRestored === null) {
+              return yield* new CheckpointRollbackExecutionError({
+                reason: "rollback-target-invalid",
+                threadId: input.threadId,
+                providerThreadId: input.providerThreadId,
+                checkpointId: input.checkpointId,
+                cause: new Error(REMOTE_ROLLBACK_DISABLED_MESSAGE),
+              });
+            }
+          } else {
+            yield* checkpoints.restore({
+              targets: restoreTargets,
+              scopes: [scope, ...repositories],
             });
           }
-          const now = yield* DateTime.now;
-          const makeEvent = <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) =>
-            Effect.map(
-              ids.allocate.event({ threadId: event.threadId }),
-              (id) =>
-                ({
-                  ...event,
-                  id,
-                }) as Event,
+        }
+        // Lock against full-row thread writes that could restore the old native session after rollback.
+        return yield* threadCommands.withLock(
+          input.threadId,
+          Effect.gen(function* () {
+            // A concurrent checkpoint.capture can commit between the initial load and this lock.
+            const freshContext = yield* projections.getCheckpointRollbackContext(
+              input.threadId,
+              input,
             );
-          const events: Array<OrchestrationV2DomainEvent> = [];
-          // First, so a client that sees the runs rolled back already knows what was left.
-          if (input.requestId !== undefined && unrestorable.length > 0) {
+            if (freshContext.thread.deletedAt !== null) return null;
+            if (
+              freshContext.providerThread === undefined ||
+              freshContext.providerThread.id !== freshContext.thread.activeProviderThreadId ||
+              freshContext.providerThread.providerInstanceId !==
+                freshContext.thread.modelSelection.instanceId
+            ) {
+              return yield* new CheckpointRollbackExecutionError({
+                reason: "active-provider-changed",
+                threadId: input.threadId,
+                providerThreadId: input.providerThreadId,
+                checkpointId: input.checkpointId,
+              });
+            }
+            const now = yield* DateTime.now;
+            const makeEvent = <Event extends OrchestrationV2DomainEvent>(
+              event: Omit<Event, "id">,
+            ) =>
+              Effect.map(
+                ids.allocate.event({ threadId: event.threadId }),
+                (id) =>
+                  ({
+                    ...event,
+                    id,
+                  }) as Event,
+              );
+            const events: Array<OrchestrationV2DomainEvent> = [];
+            // First, so a client that sees the runs rolled back already knows what was left.
+            if (input.requestId !== undefined && unrestorable.length > 0) {
+              events.push(
+                yield* makeEvent({
+                  type: "thread.metadata-updated",
+                  threadId: input.threadId,
+                  providerInstanceId: freshContext.thread.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    ...freshContext.thread,
+                    rollbackUnrestored: {
+                      requestId: input.requestId,
+                      repositories: unrestorable.map(
+                        (repository) => repository.label ?? path.basename(repository.cwd),
+                      ),
+                    },
+                    updatedAt: now,
+                  },
+                }),
+              );
+            }
             events.push(
               yield* makeEvent({
-                type: "thread.metadata-updated",
+                type: "provider-thread.updated",
                 threadId: input.threadId,
-                providerInstanceId: freshContext.thread.providerInstanceId,
+                driver: providerThread.driver,
+                providerInstanceId: providerThread.providerInstanceId,
                 occurredAt: now,
                 payload: {
-                  ...freshContext.thread,
-                  rollbackUnrestored: {
-                    requestId: input.requestId,
-                    repositories: unrestorable.map(
-                      (repository) => repository.label ?? path.basename(repository.cwd),
-                    ),
-                  },
+                  ...snapshot.providerThread,
+                  // A rewind can replace the native session. Queued and starting runs still point at this row.
+                  id: providerThread.id,
+                  createdAt: providerThread.createdAt,
+                  lastRunOrdinal: targetOrdinal === 0 ? null : targetOrdinal,
                   updatedAt: now,
                 },
               }),
             );
-          }
-          events.push(
-            yield* makeEvent({
-              type: "provider-thread.updated",
-              threadId: input.threadId,
-              driver: providerThread.driver,
-              providerInstanceId: providerThread.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                ...snapshot.providerThread,
-                // A rewind can replace the native session. Queued and starting runs still point at this row.
-                id: providerThread.id,
-                createdAt: providerThread.createdAt,
-                lastRunOrdinal: targetOrdinal === 0 ? null : targetOrdinal,
-                updatedAt: now,
-              },
-            }),
-          );
-          for (const staleCheckpoint of freshContext.staleCheckpoints) {
-            events.push(
-              yield* makeEvent({
-                type: "checkpoint.captured",
-                threadId: input.threadId,
-                ...(staleCheckpoint.runId === null ? {} : { runId: staleCheckpoint.runId }),
-                nodeId: staleCheckpoint.nodeId,
-                providerInstanceId: providerThread.providerInstanceId,
-                occurredAt: now,
-                payload: { ...staleCheckpoint, status: "stale" },
-              }),
-            );
-          }
-          const rootNodesById = new Map(freshContext.rootNodes.map((node) => [node.id, node]));
-          for (const run of freshContext.runsToRollback) {
-            const rootNode =
-              run.rootNodeId === null ? undefined : rootNodesById.get(run.rootNodeId);
-            events.push(
-              yield* makeEvent({
-                type: "run.updated",
-                threadId: input.threadId,
-                runId: run.id,
-                ...(rootNode === undefined ? {} : { nodeId: rootNode.id }),
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: { ...run, status: "rolled_back", completedAt: now },
-              }),
-            );
-            if (rootNode !== undefined) {
+            for (const staleCheckpoint of freshContext.staleCheckpoints) {
               events.push(
                 yield* makeEvent({
-                  type: "node.updated",
+                  type: "checkpoint.captured",
                   threadId: input.threadId,
-                  runId: run.id,
-                  nodeId: rootNode.id,
-                  providerInstanceId: run.providerInstanceId,
+                  ...(staleCheckpoint.runId === null ? {} : { runId: staleCheckpoint.runId }),
+                  nodeId: staleCheckpoint.nodeId,
+                  providerInstanceId: providerThread.providerInstanceId,
                   occurredAt: now,
-                  payload: { ...rootNode, status: "rolled_back", completedAt: now },
+                  payload: { ...staleCheckpoint, status: "stale" },
                 }),
               );
             }
-          }
-          yield* eventSink.write({ events });
-          return freshContext;
-        }),
-      );
+            const rootNodesById = new Map(freshContext.rootNodes.map((node) => [node.id, node]));
+            for (const run of freshContext.runsToRollback) {
+              const rootNode =
+                run.rootNodeId === null ? undefined : rootNodesById.get(run.rootNodeId);
+              events.push(
+                yield* makeEvent({
+                  type: "run.updated",
+                  threadId: input.threadId,
+                  runId: run.id,
+                  ...(rootNode === undefined ? {} : { nodeId: rootNode.id }),
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...run, status: "rolled_back", completedAt: now },
+                }),
+              );
+              if (rootNode !== undefined) {
+                events.push(
+                  yield* makeEvent({
+                    type: "node.updated",
+                    threadId: input.threadId,
+                    runId: run.id,
+                    nodeId: rootNode.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...rootNode, status: "rolled_back", completedAt: now },
+                  }),
+                );
+              }
+            }
+            yield* eventSink.write({ events });
+            return freshContext;
+          }),
+        );
+      });
+
+      const committed =
+        restoreFiles &&
+        isRemoteWorkspace &&
+        Option.isSome(remoteHooks) &&
+        resolvedRemoteBinding !== undefined
+          ? yield* Effect.acquireUseRelease(
+              Effect.try({
+                try: () =>
+                  remoteHooks.value.acquireWriteLock(input.threadId, resolvedRemoteBinding),
+                catch: (cause) =>
+                  new CheckpointRollbackExecutionError({
+                    reason: "rollback-target-invalid",
+                    threadId: input.threadId,
+                    providerThreadId: input.providerThreadId,
+                    checkpointId: input.checkpointId,
+                    cause:
+                      cause instanceof Error
+                        ? cause
+                        : new Error(RemoteGitAdapter.REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE),
+                  }),
+              }),
+              () => performRollback,
+              (releaseWriteLock) => Effect.sync(() => releaseWriteLock()),
+            )
+          : yield* performRollback;
       if (committed === null) return;
 
       // After the rewind commits: these wait on the folder's lock, which a turn-end capture can
       // hold until its Git timeout. Still before this effect ends, so the next turn's baseline
-      // is taken after them.
-      const staleScopeCheckpoints = committed.staleCheckpoints.filter(
-        (stale) => stale.scopeId === scope.id && stale.status !== "missing",
-      );
-      if (staleScopeCheckpoints.length > 0) {
-        if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
-          yield* RemoteGitAdapter.deleteRemoteCheckpointsIfRemote(
-            {
-              cwd: remotePlaceholderCwd,
-              threadId: input.threadId,
-              checkpointIds: staleScopeCheckpoints.map((stale) => stale.id),
-            },
-            remoteHooks.value.transportOptions,
-          ).pipe(
-            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
-            Effect.catch((err) =>
-              Effect.logWarning("Failed to delete stale remote checkpoints after rollback", {
-                threadId: input.threadId,
-                detail: err.detail,
-              }),
-            ),
-          );
-        } else {
+      // is taken after them. Remote runners prune checkpoints by timestamp retention, not per-turn.
+      if (!isRemoteWorkspace) {
+        const staleScopeCheckpoints = committed.staleCheckpoints.filter(
+          (stale) => stale.scopeId === scope.id && stale.status !== "missing",
+        );
+        if (staleScopeCheckpoints.length > 0) {
           yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleScopeCheckpoints });
         }
-      }
-      if (!isRemoteWorkspace) {
         yield* checkpoints.discardRepositorySnapshots({
           rootScope: scope,
           thread: committed.thread,

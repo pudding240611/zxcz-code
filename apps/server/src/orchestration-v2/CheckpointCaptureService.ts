@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -160,7 +161,7 @@ export const layer: Layer.Layer<
         const baselineCheckpoint = isPreserved(baselineOrdinalWithinScope)
           ? null
           : yield* materializeBaseline(baselineOrdinalWithinScope);
-        const checkpoint = yield* checkpoints.capture({
+        const localCheckpoint = yield* checkpoints.capture({
           scope,
           runId: run.id,
           nodeId: rootNode.id,
@@ -171,6 +172,28 @@ export const layer: Layer.Layer<
           capturesBeforeLock,
           ...excluded(scope),
         });
+        let checkpoint = localCheckpoint;
+        if (isRemote && !sideChat && scopeInspected.kind === "remote-valid") {
+          const remoteCaptured = yield* RemoteGitAdapter.captureRemoteCheckpointIfRemote(
+            {
+              cwd: scope.cwd,
+              threadId: input.threadId,
+              checkpointId: localCheckpoint.id,
+            },
+            { capturedServices: capturedRemoteServices },
+          ).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning("Remote checkpoint capture skipped; recording missing checkpoint", {
+                threadId: input.threadId,
+                checkpointId: localCheckpoint.id,
+                detail: err.detail,
+              }).pipe(Effect.as(null)),
+            ),
+          );
+          if (remoteCaptured !== null) {
+            checkpoint = { ...localCheckpoint, status: "ready" };
+          }
+        }
         return { threadStartCheckpoint, baselineCheckpoint, checkpoint };
       });
       const recordedScopes = new Map(

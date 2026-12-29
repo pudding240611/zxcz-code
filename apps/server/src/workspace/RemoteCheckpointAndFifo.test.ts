@@ -21,14 +21,18 @@ import {
 } from "./RemoteBinding.ts";
 import {
   captureRemoteCheckpointIfRemote,
-  deleteRemoteCheckpointsIfRemote,
+  deleteRemoteCheckpointsOlderThanIfRemote,
   parseZxczExperimentalCapabilities,
+  prepareRemoteManagedWorktreeIfRemote,
   probeRemoteCheckpointsSupportedIfRemote,
+  probeRemoteManagedWorktreesSupportedIfRemote,
   REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE,
   REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE,
   REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
   REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE,
+  removeRemoteManagedWorktreeIfRemote,
   restoreRemoteCheckpointIfRemote,
+  toRemoteCheckpointTurnId,
 } from "./RemoteGitAdapter.ts";
 import type { RemoteWorkspaceProxy } from "./RemotePolicy.ts";
 
@@ -59,19 +63,23 @@ function makeProxy(): RemoteWorkspaceProxy {
 }
 
 function makeCheckpointMcpTransport(
-  handler: (tool: string, args: Record<string, unknown>) => { output?: unknown; error?: string },
+  handler: (
+    method: string,
+    params: Record<string, unknown>,
+  ) => { output?: unknown; error?: string },
   options: {
     readonly remoteCheckpoints?: boolean;
     readonly managedWorktrees?: boolean;
     readonly tools?: ReadonlyArray<string>;
   } = {},
 ): typeof fetch {
-  const tools = options.tools ?? ["capture_checkpoint", "restore_checkpoint", "delete_checkpoints"];
+  // Real zxcz-runner PR #51 deliberately omits Hub internal zxcz/* RPCs from supported_tools.
+  const tools = options.tools ?? ["read_files", "get_git_status"];
   return (async (_input: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? "{}")) as {
       id?: string | number;
       method?: string;
-      params?: { name?: string; arguments?: Record<string, unknown> };
+      params?: Record<string, unknown>;
     };
     const jsonResp = (result: unknown) =>
       new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }), {
@@ -105,19 +113,13 @@ function makeCheckpointMcpTransport(
     if (body.method === "tools/list") {
       return jsonResp({ tools: tools.map((name) => ({ name })) });
     }
-    if (body.method === "tools/call") {
-      const name = body.params?.name ?? "";
-      const args = body.params?.arguments ?? {};
-      const res = handler(name, args);
+    if (body.method?.startsWith("zxcz/")) {
+      const res = handler(body.method, body.params ?? {});
       const success = res.error === undefined;
       return jsonResp({
-        isError: !success,
-        structuredContent: {
-          success,
-          output: res.output ?? {},
-          error: res.error ?? null,
-        },
-        content: [{ type: "text", text: JSON.stringify(res.output ?? {}) }],
+        success,
+        output: res.output ?? {},
+        error: res.error ?? null,
       });
     }
     return jsonResp({});
@@ -164,26 +166,35 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
         },
       }),
     ).toEqual({ remoteCheckpoints: true, managedWorktrees: true });
+    expect(
+      parseZxczExperimentalCapabilities({
+        capabilities: {
+          experimental: { "zxcz-v1": { remote_checkpoints: true, remote_worktree: true } },
+        },
+      }),
+    ).toEqual({ remoteCheckpoints: true, managedWorktrees: true });
     expect(parseZxczExperimentalCapabilities({})).toEqual({
       remoteCheckpoints: false,
       managedWorktrees: false,
     });
     expect(supportsManagedRemoteWorktrees({ managedWorktrees: true })).toBe(true);
     expect(supportsManagedRemoteWorktrees({ managedWorktrees: false })).toBe(false);
+    expect(toRemoteCheckpointTurnId("cp_1")).toBe("cp_1");
+    expect(toRemoteCheckpointTurnId("checkpoint:scope:1")).toMatch(/^cp-[0-9a-f]{40}$/);
   });
 
   effectIt.effect(
-    "fails closed on legacy runners without remote_checkpoints capability and succeeds when advertised",
+    "fails closed on legacy runners without remote_checkpoints capability and succeeds via top-level zxcz/* JSON-RPC when advertised",
     () =>
       Effect.gen(function* () {
         const fixture = yield* makeRemoteFixture("write");
-        const seenCalls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+        const seenCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
         const legacyTransport = makeCheckpointMcpTransport(
-          (tool, args) => {
-            seenCalls.push({ tool, args });
+          (method, params) => {
+            seenCalls.push({ method, params });
             return { output: {} };
           },
-          { remoteCheckpoints: false },
+          { remoteCheckpoints: false, managedWorktrees: false },
         );
 
         yield* Effect.gen(function* () {
@@ -193,9 +204,15 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
           });
           expect(probeLegacy).toBe(false);
 
+          const probeWtLegacy = yield* probeRemoteManagedWorktreesSupportedIfRemote(
+            fixture.placeholder,
+            { transport: legacyTransport, enableSessionPool: false },
+          );
+          expect(probeWtLegacy).toBe(false);
+
           const captureErr = yield* Effect.flip(
             captureRemoteCheckpointIfRemote(
-              { cwd: fixture.placeholder, threadId: "t1", checkpointId: "cp_1", ordinal: 1 },
+              { cwd: fixture.placeholder, threadId: "t1", checkpointId: "cp_1" },
               { transport: legacyTransport, enableSessionPool: false },
             ),
           );
@@ -245,30 +262,46 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
           );
           expect(noLockErr.detail).toBe(REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE);
 
-          // Capable runner succeeds for capture, restore, and delete.
-          const treeSha = "a".repeat(40);
-          const headSha = "b".repeat(40);
+          // Capable runner succeeds via top-level zxcz/* JSON-RPC even though supported_tools omits them.
+          const treeOid = "a".repeat(40);
+          const commitOid = "b".repeat(40);
           const capableTransport = makeCheckpointMcpTransport(
-            (tool, args) => {
-              seenCalls.push({ tool, args });
-              if (tool === "capture_checkpoint") {
+            (method, params) => {
+              seenCalls.push({ method, params });
+              if (method === "zxcz/capture_checkpoint") {
                 return {
                   output: {
-                    checkpoint_id: args.checkpoint_id,
-                    tree_sha: treeSha,
-                    head_sha: headSha,
+                    project: params.project,
+                    turn_id: params.turn_id,
+                    ref_name: `refs/zxcz/checkpoints/demo/${String(params.turn_id)}`,
+                    tree_oid: treeOid,
+                    commit_oid: commitOid,
                   },
                 };
               }
-              if (tool === "restore_checkpoint") {
-                return { output: { checkpoint_id: args.checkpoint_id, restored: true } };
+              if (method === "zxcz/restore_checkpoint") {
+                return {
+                  output: {
+                    project: params.project,
+                    turn_id: params.turn_id,
+                    restored: true,
+                  },
+                };
               }
-              if (tool === "delete_checkpoints") {
-                return { output: { deleted: args.checkpoint_ids } };
+              if (method === "zxcz/delete_checkpoints") {
+                return { output: { deleted_count: 2, kept_count: 1 } };
+              }
+              if (method === "zxcz/prepare_managed_worktree") {
+                return {
+                  output: { id: "agent:seattle:wt-child-1", path: "/srv/worktrees/wt-child-1" },
+                };
+              }
+              if (method === "zxcz/remove_managed_worktree") {
+                return { output: { removed: true } };
               }
               return { output: {} };
             },
-            { remoteCheckpoints: true },
+            { remoteCheckpoints: true, managedWorktrees: true },
           );
 
           const probeCapable = yield* probeRemoteCheckpointsSupportedIfRemote(fixture.placeholder, {
@@ -278,37 +311,66 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
           expect(probeCapable).toBe(true);
 
           const captured = yield* captureRemoteCheckpointIfRemote(
-            { cwd: fixture.placeholder, threadId: "t1", checkpointId: "cp_1", ordinal: 1 },
+            { cwd: fixture.placeholder, threadId: "t1", checkpointId: "cp:turn:1" },
             { transport: capableTransport, enableSessionPool: false },
           );
-          expect(captured).toEqual({ checkpointId: "cp_1", treeSha, headSha });
+          const expectedTurnId = toRemoteCheckpointTurnId("cp:turn:1");
+          expect(captured).toEqual({
+            checkpointId: "cp:turn:1",
+            turnId: expectedTurnId,
+            treeOid,
+            commitOid,
+            refName: `refs/zxcz/checkpoints/demo/${expectedTurnId}`,
+          });
 
           const restored = yield* restoreRemoteCheckpointIfRemote(
             {
               cwd: fixture.placeholder,
               threadId: "t1",
-              checkpointId: "cp_1",
+              checkpointId: "cp:turn:1",
               hasActiveRemoteJobs: false,
               holdsWriteLock: true,
             },
             { transport: capableTransport, enableSessionPool: false },
           );
-          expect(restored).toEqual({ checkpointId: "cp_1", restored: true });
+          expect(restored).toEqual({
+            checkpointId: "cp:turn:1",
+            turnId: expectedTurnId,
+            restored: true,
+          });
 
-          const deleted = yield* deleteRemoteCheckpointsIfRemote(
-            { cwd: fixture.placeholder, threadId: "t1", checkpointIds: ["cp_2", "cp_3"] },
+          const pruned = yield* deleteRemoteCheckpointsOlderThanIfRemote(
+            { cwd: fixture.placeholder, keepNewerThanUnix: 1_700_000_000 },
             { transport: capableTransport, enableSessionPool: false },
           );
-          expect(deleted).toEqual({ deleted: ["cp_2", "cp_3"] });
-          expect(seenCalls.map((c) => c.tool)).toEqual([
-            "capture_checkpoint",
-            "restore_checkpoint",
-            "delete_checkpoints",
+          expect(pruned).toEqual({ deletedCount: 2, keptCount: 1 });
+
+          const preparedWt = yield* prepareRemoteManagedWorktreeIfRemote(
+            { cwd: fixture.placeholder, sourcePath: "/srv/demo" },
+            { transport: capableTransport, enableSessionPool: false },
+          );
+          expect(preparedWt).toEqual({
+            remoteProjectId: "agent:seattle:wt-child-1",
+            path: "/srv/worktrees/wt-child-1",
+          });
+
+          const removedWt = yield* removeRemoteManagedWorktreeIfRemote(
+            { cwd: fixture.placeholder, worktreeProjectId: "agent:seattle:wt-child-1" },
+            { transport: capableTransport, enableSessionPool: false },
+          );
+          expect(removedWt).toEqual({ removed: true });
+
+          expect(seenCalls.map((c) => c.method)).toEqual([
+            "zxcz/capture_checkpoint",
+            "zxcz/restore_checkpoint",
+            "zxcz/delete_checkpoints",
+            "zxcz/prepare_managed_worktree",
+            "zxcz/remove_managed_worktree",
           ]);
 
-          // Missing explicit restored: true or mismatched checkpoint_id fails closed.
+          // Missing explicit restored: true or mismatched turn_id fails closed.
           const unconfirmedRestoreTransport = makeCheckpointMcpTransport(
-            () => ({ output: { checkpoint_id: "cp_1" } }),
+            () => ({ output: { turn_id: "cp_1" } }),
             { remoteCheckpoints: true },
           );
           const unconfirmedErr = yield* Effect.flip(
@@ -326,7 +388,7 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
           expect(unconfirmedErr.detail).toContain("did not confirm checkpoint restore");
 
           const mismatchRestoreTransport = makeCheckpointMcpTransport(
-            () => ({ output: { checkpoint_id: "cp_other", restored: true } }),
+            () => ({ output: { turn_id: "cp_other", restored: true } }),
             { remoteCheckpoints: true },
           );
           const mismatchErr = yield* Effect.flip(
@@ -387,7 +449,9 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       );
       waiters.push(
         routes
-          .bindQueued(tid, WRITE_BINDING, makeProxy(), undefined, undefined, { timeoutMs: 5_000 })
+          .bindWithQueue(tid, WRITE_BINDING, makeProxy(), undefined, undefined, {
+            timeoutMs: 5_000,
+          })
           .then((rel) => {
             acquiredOrder.push(tid);
             queuedReleases.push(rel);
@@ -399,7 +463,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
 
     // 5th waiter exceeds default cap of 4 and is rejected immediately.
     await expect(
-      routes.bindQueued(
+      routes.bindWithQueue(
         ThreadId.make("thread-overflow"),
         WRITE_BINDING,
         makeProxy(),
@@ -413,7 +477,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
 
     // Parent-child Write-Lease Handoff bypasses the FIFO queue with strict priority!
     const child = ThreadId.make("thread-child-handoff");
-    const releaseChild = await routes.bindQueued(
+    const releaseChild = await routes.bindWithQueue(
       child,
       WRITE_BINDING,
       makeProxy(),
@@ -429,11 +493,15 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
     expect(routes.holdsWriteLock(t0)).toBe(true);
     expect(acquiredOrder).toEqual([]);
 
-    // Releasing holder t0 atomically reserves lock for waiter-1: an intrusive synchronous bind cannot jump the line!
+    // Releasing holder t0 atomically reserves lock for waiter-1: neither another thread nor a
+    // concurrent synchronous bind from the same threadId can preempt the token-bound reservation!
     releaseHolder();
     expect(() =>
       routes.bind(ThreadId.make("thread-line-jumper"), WRITE_BINDING, makeProxy()),
     ).toThrow("Remote workspace busy");
+    expect(() => routes.bind(ThreadId.make("thread-waiter-1"), WRITE_BINDING, makeProxy())).toThrow(
+      "Remote workspace busy",
+    );
     await acquireSignals[0];
     expect(acquiredOrder).toEqual(["thread-waiter-1"]);
     queuedReleases.shift()?.();
@@ -460,7 +528,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       makeProxy(),
     );
     const acHead = new AbortController();
-    const headWait = routes.bindQueued(
+    const headWait = routes.bindWithQueue(
       ThreadId.make("thread-head-abort"),
       WRITE_BINDING,
       makeProxy(),
@@ -468,7 +536,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       undefined,
       { timeoutMs: 5_000, signal: acHead.signal },
     );
-    const secondWait = routes.bindQueued(
+    const secondWait = routes.bindWithQueue(
       ThreadId.make("thread-second-relay"),
       WRITE_BINDING,
       makeProxy(),
@@ -486,7 +554,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
     // Timeout & AbortSignal cancellation clean up waiters without leaking queue slots.
     const holder2 = routes.bind(ThreadId.make("thread-holder-2"), WRITE_BINDING, makeProxy());
     const ac = new AbortController();
-    const abortedWait = routes.bindQueued(
+    const abortedWait = routes.bindWithQueue(
       ThreadId.make("thread-aborted"),
       WRITE_BINDING,
       makeProxy(),
@@ -494,7 +562,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       undefined,
       { timeoutMs: 5_000, signal: ac.signal },
     );
-    const timedOutWait = routes.bindQueued(
+    const timedOutWait = routes.bindWithQueue(
       ThreadId.make("thread-timeout"),
       WRITE_BINDING,
       makeProxy(),
@@ -508,6 +576,25 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
     await expect(timedOutWait).rejects.toThrow(REMOTE_WRITE_LOCK_TIMEOUT_MESSAGE);
     expect(routes.writeLockQueueDepth(REMOTE_PROJECT)).toBe(0);
     holder2();
+
+    // NaN constructor/timeout options safely fall back to finite defaults.
+    const routesNaN = new RemoteRoutes({ maxWriteLockQueueSize: Number.NaN });
+    const releaseNaNHolder = routesNaN.bind(
+      ThreadId.make("thread-nan-holder"),
+      WRITE_BINDING,
+      makeProxy(),
+    );
+    const waitNaN = routesNaN.bindWithQueue(
+      ThreadId.make("thread-nan-waiter"),
+      WRITE_BINDING,
+      makeProxy(),
+      undefined,
+      undefined,
+      { timeoutMs: Number.NaN },
+    );
+    releaseNaNHolder();
+    const releaseNaNWaiter = await waitNaN;
+    releaseNaNWaiter();
   });
 
   it("negotiates managed_worktrees for isolation='remote_worktree' with independent write locks and exit cleanup", async () => {
@@ -545,12 +632,12 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       }),
     ).toThrow(REMOTE_MANAGED_WORKTREES_UNSUPPORTED_MESSAGE);
 
-    // Parallel writable children get independent worktree write locks alongside parent!
+    // Parallel writable children get independent worktree write locks keyed by registered worktreeProjectId.
     const releaseA = routes.bind(childA, WRITE_BINDING, makeProxy(), undefined, {
       parentThreadId: parentThread,
       isolation: "remote_worktree",
       managedWorktreesSupported: true,
-      worktreeId: "wt_child_a",
+      worktreeProjectId: "agent:seattle:wt_child_a",
       onWorktreeCleanup: (id) => {
         cleanedUp.push(id);
       },
@@ -559,7 +646,7 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       parentThreadId: parentThread,
       isolation: "remote_worktree",
       managedWorktreesSupported: true,
-      worktreeId: "wt_child_b",
+      worktreeProjectId: "agent:seattle:wt_child_b",
       onWorktreeCleanup: (id) => {
         cleanedUp.push(id);
       },
@@ -567,21 +654,37 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
     expect(routes.holdsWriteLock(parentThread)).toBe(true);
     expect(routes.holdsWriteLock(childA)).toBe(true);
     expect(routes.holdsWriteLock(childB)).toBe(true);
+    expect(routes.getWriterLockHolder(childA)).toBe(childA);
+    expect(routes.activeBinding(childA)?.remoteProject).toBe("agent:seattle:wt_child_a");
 
-    // Same worktreeId is still mutually exclusive.
+    // Same worktreeProjectId is still mutually exclusive.
     expect(() =>
       routes.bind(ThreadId.make("thread-child-wt-dup"), WRITE_BINDING, makeProxy(), undefined, {
         isolation: "remote_worktree",
         managedWorktreesSupported: true,
-        worktreeId: "wt_child_a",
+        worktreeProjectId: "agent:seattle:wt_child_a",
       }),
     ).toThrow("Remote workspace busy");
 
+    // Parent-to-child handoff on the same managed worktree defers cleanup until the LAST holder exits!
+    const grandChildA = ThreadId.make("thread-grandchild-wt-a");
+    const releaseGrandChildA = routes.bind(grandChildA, WRITE_BINDING, makeProxy(), undefined, {
+      parentThreadId: childA,
+      isolation: "remote_worktree",
+      managedWorktreesSupported: true,
+      worktreeProjectId: "agent:seattle:wt_child_a",
+    });
+    expect(routes.getWriterLockHolder(grandChildA)).toBe(grandChildA);
+    // Parent childA releases while grandChildA still holds worktree -> must NOT clean up yet!
     releaseA();
-    releaseA(); // Idempotent: cleanup runs once.
+    expect(cleanedUp).toEqual([]);
+    // Now grandChildA (the last holder) releases -> cleanup fires once!
+    releaseGrandChildA();
+    expect(cleanedUp).toEqual(["agent:seattle:wt_child_a"]);
+
     releaseB();
     releaseParent();
-    expect(cleanedUp).toEqual(["wt_child_a", "wt_child_b"]);
+    expect(cleanedUp).toEqual(["agent:seattle:wt_child_a", "agent:seattle:wt_child_b"]);
 
     // Async worktree cleanup seals the worktree lockKey until cleanup settles.
     let finishAsyncCleanup!: () => void;

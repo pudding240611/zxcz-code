@@ -1732,16 +1732,23 @@ export const layer: Layer.Layer<
           RemoteBinding.prepareRemote(effectiveRemoteBinding, cwd, projectId),
         ).pipe(Effect.option);
         if (Option.isNone(prepared)) return yield* failRemote();
-        const acquired = yield* Effect.try({
-          try: () => {
-            lease.release = routes.bind(threadId, effectiveRemoteBinding, prepared.value, run.id, {
-              projectId,
-              cwd,
-              parentThreadId:
-                parentThread !== null && parentThread.projectId === projectId
-                  ? (lineage.parentThreadId ?? undefined)
-                  : undefined,
-            });
+        const acquired = yield* Effect.tryPromise({
+          try: async (signal) => {
+            lease.release = await routes.bindWithQueue(
+              threadId,
+              effectiveRemoteBinding,
+              prepared.value,
+              run.id,
+              {
+                projectId,
+                cwd,
+                parentThreadId:
+                  parentThread !== null && parentThread.projectId === projectId
+                    ? (lineage.parentThreadId ?? undefined)
+                    : undefined,
+              },
+              { signal },
+            );
           },
           catch: (cause) => ({
             _tag: "RemoteBindError" as const,

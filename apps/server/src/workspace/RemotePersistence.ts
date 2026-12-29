@@ -62,6 +62,7 @@ const persistedUnsettledWorkspaceSchema = Schema.Struct({
   projectId: Schema.optional(ProjectId),
   cwd: Schema.optional(Schema.String),
   worktreeId: Schema.optional(Schema.String),
+  worktreeProjectId: Schema.optional(Schema.String),
   ownerRunId: Schema.optional(RunId),
   activeJobIds: Schema.Array(Schema.String),
   ownedJobIds: Schema.optional(Schema.Array(Schema.String)),
@@ -101,6 +102,9 @@ export interface RemoteRoutesOptions {
   readonly persistence?: RemoteRoutesPersistence | undefined;
   readonly connectPersisted?: PersistedRemoteWorkspaceConnector | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
+  readonly onManagedWorktreeCleanup?:
+    | ((entry: PersistedUnsettledRemoteWorkspace) => void | Promise<void>)
+    | undefined;
   readonly maxConfirmedStops?: number | undefined;
   readonly maxWriteLockQueueSize?: number | undefined;
   readonly diag?: RemoteDiagSink | undefined;
@@ -155,6 +159,18 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
   }
   if (entry.projectId !== undefined && !SAFE_PROJECT_ID.test(entry.projectId)) return false;
   if (entry.worktreeId !== undefined && !isSafeSegment(entry.worktreeId)) return false;
+  if (entry.worktreeProjectId !== undefined) {
+    const [wtKind, wtRunner, wtProject, ...wtRest] = entry.worktreeProjectId.split(":");
+    if (
+      wtKind !== "agent" ||
+      wtRunner !== binding.runnerId ||
+      wtProject === undefined ||
+      !isSafeSegment(wtProject) ||
+      wtRest.length > 0
+    ) {
+      return false;
+    }
+  }
   if (entry.cwd !== undefined) {
     const pid = entry.projectId ?? NodePath.basename(entry.cwd);
     if (!isValidPlaceholderPath(entry.cwd, pid)) {
@@ -307,9 +323,11 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
     for (const entry of entries) {
       if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
       const lockKey =
-        entry.worktreeId !== undefined
-          ? `${entry.binding.remoteProject}#worktree:${entry.worktreeId}`
-          : entry.binding.remoteProject;
+        entry.worktreeProjectId !== undefined
+          ? entry.worktreeProjectId
+          : entry.worktreeId !== undefined
+            ? `${entry.binding.remoteProject}#worktree:${entry.worktreeId}`
+            : entry.binding.remoteProject;
       if (seenThreads.has(entry.threadId) || seenLockKeys.has(lockKey)) {
         throw corrupt("duplicate_entry");
       }

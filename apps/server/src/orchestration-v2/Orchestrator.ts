@@ -16791,7 +16791,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.option,
           )
         : Option.some<Readonly<Record<string, unknown>>>({});
-      if (
+      const isRemoteTarget =
         Option.isNone(rollbackProject) ||
         Option.isNone(rollbackBindings) ||
         RemoteBinding.isRemoteProjectOrPlaceholder(
@@ -16799,8 +16799,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.projectId,
           Option.getOrUndefined(rollbackProject.value)?.workspaceRoot,
           projection.thread.worktreePath,
-        )
-      ) {
+        );
+      const hasValidRemoteBinding =
+        Option.isSome(rollbackProject) &&
+        Option.isSome(rollbackProject.value) &&
+        Option.isSome(rollbackBindings) &&
+        RemoteBinding.normalizedBinding(rollbackBindings.value[projection.thread.projectId]) !==
+          undefined;
+      if (isRemoteTarget && !hasValidRemoteBinding) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
