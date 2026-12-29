@@ -44,8 +44,8 @@ const MAX_TOTAL_FAILOVER_ATTEMPTS = 8;
 const MAX_DISPATCH_ATTEMPTS = 3;
 const MAX_BURST_RETRIES_PER_RUN = 2;
 const MAX_TRANSIENT_RETRIES_PER_RUN = 2;
-export const FAILOVER_JITTER_MIN_MS = 1_000;
-export const FAILOVER_JITTER_MAX_MS = 3_000;
+const FAILOVER_JITTER_MIN_MS = 1_000;
+const FAILOVER_JITTER_MAX_MS = 3_000;
 const PASSIVE_REFRESH_TIMEOUT_MS = 5_000;
 const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "completed",
@@ -65,7 +65,7 @@ interface FailoverEligibilityContext {
   readonly autoFailoverEnabled: boolean;
 }
 
-export function computeNaturalFailoverJitterMs(
+function computeNaturalFailoverJitterMs(
   threadId: string,
   runId: string,
   minMs = FAILOVER_JITTER_MIN_MS,

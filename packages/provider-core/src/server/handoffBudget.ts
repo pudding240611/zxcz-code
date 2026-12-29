@@ -367,7 +367,7 @@ const ORPHAN_TOOL_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
 
 const INCOMPLETE_ITEM_STATUSES = new Set<OrchestrationV2TurnItem["status"]>(["pending", "running"]);
 
-export function stripCrossAccountReasoningMetadata(text: string): string {
+function stripCrossAccountReasoningMetadata(text: string): string {
   if (!THINKING_BLOCK_PATTERN.test(text)) return text;
   THINKING_BLOCK_PATTERN.lastIndex = 0;
   return text

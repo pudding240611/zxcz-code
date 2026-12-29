@@ -2,7 +2,7 @@ import type { ProviderInstanceId, UsageLimitSourceId } from "@t3tools/contracts"
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-export const MAX_STARTUP_CLOCK_SKEW_CLAMP_MS = 2 * 3_600_000;
+const MAX_STARTUP_CLOCK_SKEW_CLAMP_MS = 2 * 3_600_000;
 
 export type QuotaHealthFailureKind = "quota" | "auth" | "circuit";
 export type QuotaCircuitState = "closed" | "open" | "half_open";
@@ -87,7 +87,7 @@ function parseCircuitState(value: string): QuotaCircuitState {
  * Clamp persisted timestamps on startup to protect against backward clock jumps or stale leases
  * (up to MAX_STARTUP_CLOCK_SKEW_CLAMP_MS = 2h).
  */
-export function clampPersistedHealthOnLoad(
+function clampPersistedHealthOnLoad(
   record: QuotaAccountHealthRecord,
   nowMs: number,
   maxSkewMs = MAX_STARTUP_CLOCK_SKEW_CLAMP_MS,

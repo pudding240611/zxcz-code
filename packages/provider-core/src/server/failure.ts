@@ -518,7 +518,7 @@ export function makeProviderRetryTurnItem(input: {
   };
 }
 
-export const BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS = 60_000;
+const BURST_RATE_LIMIT_MAX_RETRY_AFTER_MS = 60_000;
 const DEFAULT_BURST_RATE_LIMIT_DELAY_MS = 5_000;
 
 export type ProviderRoutingFailureClassification =
@@ -562,7 +562,7 @@ const TRANSIENT_SERVER_ERROR_PATTERN =
 const RETRY_AFTER_DURATION_PATTERN =
   /\b(?:retry[- ]?after|try\s+again\s+in|wait(?:\s+for)?|reset(?:s)?\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?)?\b/iu;
 
-export function parseRetryAfterMs(
+function parseRetryAfterMs(
   failure: Pick<OrchestrationV2ProviderFailure, "message" | "resetAt">,
   nowMs?: number | undefined,
 ): number | null {
