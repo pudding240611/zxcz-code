@@ -29,6 +29,7 @@ export const ReviewDiffPreviewInput = Schema.Struct({
   /** From a trackedOnly result, so the complete read adds only the untracked files. */
   completionToken: Schema.optionalKey(Schema.String),
   metadataOnly: Schema.optionalKey(Schema.Boolean),
+  snapshotId: Schema.optionalKey(TrimmedNonEmptyString),
   file: Schema.optionalKey(
     Schema.Struct({
       path: Schema.NonEmptyString,
@@ -89,9 +90,16 @@ export const ReviewDiffPreviewSource = Schema.Struct({
   diffHash: TrimmedNonEmptyString,
   truncated: Schema.Boolean,
   patchesDeferred: Schema.optionalKey(Schema.Boolean),
+  snapshotId: Schema.optionalKey(TrimmedNonEmptyString),
   files: Schema.optionalKey(Schema.Array(ReviewDiffFileStat)),
 });
 export type ReviewDiffPreviewSource = typeof ReviewDiffPreviewSource.Type;
+
+export const ReviewDiffLineRange = Schema.Struct({
+  startLine: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  endLine: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+});
+export type ReviewDiffLineRange = typeof ReviewDiffLineRange.Type;
 
 export const ReviewDiffFileContentsInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
@@ -101,12 +109,15 @@ export const ReviewDiffFileContentsInput = Schema.Struct({
   headRef: Schema.NullOr(GitRefName),
   oldPath: Schema.NonEmptyString,
   newPath: Schema.NonEmptyString,
+  lineRange: Schema.optionalKey(ReviewDiffLineRange),
 });
 export type ReviewDiffFileContentsInput = typeof ReviewDiffFileContentsInput.Type;
 
 export const ReviewDiffFileContentsResult = Schema.Struct({
   oldContents: Schema.String,
   newContents: Schema.String,
+  oldTruncated: Schema.optionalKey(Schema.Boolean),
+  newTruncated: Schema.optionalKey(Schema.Boolean),
 });
 export type ReviewDiffFileContentsResult = typeof ReviewDiffFileContentsResult.Type;
 

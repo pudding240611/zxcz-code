@@ -537,3 +537,124 @@ it("retains unresolved items when >32 pendingExecutions fence batching fails mid
   expect(seenBatches.map((b) => b.length)).toEqual([32, 8, 8]);
   expect(tracker.exportPendingState().pendingExecutions).toBeUndefined();
 });
+
+it("batches observe_jobs in groups of 8 and isolates per-item and whole-batch non-transient failures", async () => {
+  const seenObserveBatches: Array<Array<string>> = [];
+  const { tracker } = makeMock({
+    observe: (ids) => {
+      seenObserveBatches.push([...ids]);
+      return sc({
+        items: ids.map((job_id) => ({
+          job_id,
+          success: true,
+          output: { job_id, lifecycle: "completed", terminal: true, server_recovery_state: "none" },
+        })),
+      });
+    },
+  });
+  const tenJobs = Array.from({ length: 10 }, (_, i) => `wc_job_b_${i}`);
+  adoptOwned(tracker, tenJobs);
+
+  const settled = await tracker.reconcilePendingWork();
+  expect(settled.confirmed).toBe(true);
+  expect(seenObserveBatches.map((b) => b.length)).toEqual([8, 2]);
+  expect(settled.stoppedJobIds).toEqual(tenJobs);
+
+  // Per-item failure inside a batch of 8 settles the 7 healthy jobs and leaves only the bad one unresolved.
+  const { tracker: partialTracker } = makeMock({
+    observe: (ids) =>
+      sc({
+        items: ids.map((job_id) =>
+          job_id === "wc_job_bad_3"
+            ? { job_id, success: false, error: "not_found" }
+            : {
+                job_id,
+                success: true,
+                output: {
+                  job_id,
+                  lifecycle: "completed",
+                  terminal: true,
+                  server_recovery_state: "none",
+                },
+              },
+        ),
+      }),
+  });
+  const eightJobs = Array.from({ length: 8 }, (_, i) =>
+    i === 3 ? "wc_job_bad_3" : `wc_job_ok_${i}`,
+  );
+  adoptOwned(partialTracker, eightJobs);
+  const partialRes = await partialTracker.reconcilePendingWork();
+  expect(partialRes.confirmed).toBe(false);
+  expect(partialRes.stoppedJobIds).toHaveLength(7);
+  expect(partialTracker.exportPendingState().activeJobIds).toEqual(["wc_job_bad_3"]);
+
+  // Whole-batch non-transient failure degrades to single-item probes so healthy peers still settle.
+  const degradeBatches: Array<Array<string>> = [];
+  const { tracker: degradeTracker } = makeMock({
+    observe: (ids) => {
+      degradeBatches.push([...ids]);
+      if (ids.length > 1) {
+        return {
+          isError: true,
+          structuredContent: { success: false, error: "invalid_argument", output: {} },
+        };
+      }
+      const id = ids[0]!;
+      if (id === "wc_job_poison") {
+        return {
+          isError: true,
+          structuredContent: { success: false, error: "invalid_argument", output: {} },
+        };
+      }
+      return sc({
+        items: [
+          {
+            job_id: id,
+            success: true,
+            output: {
+              job_id: id,
+              lifecycle: "completed",
+              terminal: true,
+              server_recovery_state: "none",
+            },
+          },
+        ],
+      });
+    },
+  });
+  adoptOwned(degradeTracker, ["wc_job_healthy_1", "wc_job_poison", "wc_job_healthy_2"]);
+  const degradeRes = await degradeTracker.reconcilePendingWork();
+  expect(degradeRes.confirmed).toBe(false);
+  expect(degradeRes.stoppedJobIds).toEqual(["wc_job_healthy_1", "wc_job_healthy_2"]);
+  expect(degradeTracker.exportPendingState().activeJobIds).toEqual(["wc_job_poison"]);
+  expect(degradeBatches).toEqual([
+    ["wc_job_healthy_1", "wc_job_poison", "wc_job_healthy_2"],
+    ["wc_job_healthy_1"],
+    ["wc_job_poison"],
+    ["wc_job_healthy_2"],
+  ]);
+
+  // Output-budget truncation (output_truncated: true) re-probes omitted healthy jobs without marking them contradicted.
+  const truncatedBatches: Array<Array<string>> = [];
+  const { tracker: truncatedTracker } = makeMock({
+    observe: (ids) => {
+      truncatedBatches.push([...ids]);
+      const returned = ids.length > 5 ? ids.slice(0, 5) : ids;
+      return sc({
+        output_truncated: ids.length > 5,
+        items: returned.map((job_id) => ({
+          job_id,
+          success: true,
+          output: { job_id, lifecycle: "completed", terminal: true, server_recovery_state: "none" },
+        })),
+      });
+    },
+  });
+  const eightBudgetJobs = Array.from({ length: 8 }, (_, i) => `wc_job_trunc_${i}`);
+  adoptOwned(truncatedTracker, eightBudgetJobs);
+  const truncRes = await truncatedTracker.reconcilePendingWork();
+  expect(truncRes.confirmed).toBe(true);
+  expect(truncRes.stoppedJobIds).toEqual(eightBudgetJobs);
+  expect(truncatedBatches.map((b) => b.length)).toEqual([8, 3]);
+});

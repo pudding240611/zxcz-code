@@ -831,7 +831,7 @@ effectIt.effect(
                     index: 0,
                     path: filePath,
                     success: true,
-                    output: { text: "a".repeat(180 * 1024 + 1), has_more: false },
+                    output: { text: "a".repeat(1536 * 1024 + 1), has_more: false },
                   },
                 ],
               },
@@ -4668,6 +4668,356 @@ effectIt.effect(
           expect(thrownMessage).toContain("http://192.0.2.10:8080/health");
           expect(thrownMessage).toContain("[2001:db8::1]:443");
         }
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "hydrates >4 pages and >512 KB remote diffs with snapshotId, guards looping continuations, and chunks >180 KB context expansion",
+  () =>
+    Effect.gen(function* () {
+      const headSha = "a".repeat(40);
+      const baseSha = "b".repeat(40);
+      const seenReviewPages: Array<string | undefined> = [];
+      const seenReadFilesArgs: Array<Record<string, unknown>> = [];
+      const line120 = `${"x".repeat(119)}\n`;
+      // 6 pages x ~110 KB = ~660 KB (>4 pages and >512 KB).
+      const bigHunkPayload = (page: number) =>
+        `@@ -${page * 1000 + 1},1 +${page * 1000 + 1},900 @@\n` +
+        Array.from({ length: 900 }, (_, i) => `+p${page}_l${i}_${line120.slice(10)}`).join("");
+
+      const transport = makeMcpFetch((tool, args) => {
+        if (tool === "review_changes") {
+          const paths = args.paths as string[] | undefined;
+          const continuation = args.continuation as string | undefined;
+          seenReviewPages.push(continuation);
+          const allFiles = [
+            {
+              path: "src/huge.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 5400,
+              deletions: 6,
+            },
+            {
+              path: "src/other.ts",
+              status: "modified",
+              kind: "tracked",
+              additions: 2,
+              deletions: 1,
+            },
+          ];
+          if (paths?.includes("__zxcz_stat_only__")) {
+            return {
+              output: {
+                snapshot: { snapshot_id: "snap_frozen_001" },
+                summary: { branch: "feat", head: { commit: headSha } },
+                files: allFiles,
+                diff: { files: [], has_more: true, truncated: false },
+                continuation: "page_1",
+              },
+            };
+          }
+          if (paths?.includes("src/loop.ts")) {
+            return {
+              output: {
+                snapshot: { snapshot_id: "snap_loop_001" },
+                summary: { branch: "feat", head: { commit: headSha } },
+                files: [
+                  {
+                    path: "src/loop.ts",
+                    status: "modified",
+                    kind: "tracked",
+                    additions: 1,
+                    deletions: 0,
+                  },
+                ],
+                diff: {
+                  files: [
+                    {
+                      path: "src/loop.ts",
+                      status: "modified",
+                      hunks: [{ diff: "@@ -1,1 +1,1 @@\n-a\n+b", header: "@@ -1,1 +1,1 @@" }],
+                    },
+                  ],
+                  has_more: true,
+                  truncated: false,
+                },
+                continuation: "stuck_cursor",
+              },
+            };
+          }
+          const pageIndex = continuation ? Number(continuation.replace("page_", "")) : 0;
+          const hasMore = pageIndex < 5;
+          // Page 1 simulates a continued fragment of page 0's large hunk (`continued: true`, body only).
+          const isContinuedFragment = pageIndex === 1;
+          const hunkHeader =
+            pageIndex <= 1
+              ? "@@ -1,1 +1,1800 @@"
+              : `@@ -${pageIndex * 1000 + 1},1 +${pageIndex * 1000 + 1},900 @@`;
+          const hunkDiff = isContinuedFragment
+            ? Array.from({ length: 900 }, (_, i) => `+p1_cont_l${i}_${line120.slice(15)}`).join("")
+            : bigHunkPayload(pageIndex);
+          return {
+            output: {
+              snapshot: { snapshot_id: "snap_frozen_001" },
+              summary: { branch: "feat", head: { commit: headSha } },
+              files: allFiles,
+              diff: {
+                files: [
+                  {
+                    path: "src/huge.ts",
+                    status: "modified",
+                    hunks: [
+                      {
+                        diff: hunkDiff,
+                        header: hunkHeader,
+                        truncated: pageIndex === 0,
+                        ...(isContinuedFragment ? { continued: true } : {}),
+                      },
+                    ],
+                  },
+                ],
+                has_more: hasMore,
+                // Real runner sets page-level truncated=true when has_more=true (page_hunk_limit / page_byte_budget).
+                truncated: hasMore,
+              },
+              ...(hasMore ? { continuation: `page_${pageIndex + 1}` } : {}),
+            },
+          };
+        }
+        if (tool === "read_files") {
+          seenReadFilesArgs.push(args);
+          const item = ((args.items as Array<Record<string, unknown>>)[0] ?? {}) as {
+            path?: string;
+            start_line?: number;
+            limit?: number;
+            max_lines?: number;
+            expected_read_revision?: number;
+          };
+          if (item.max_lines !== undefined) {
+            throw new Error("unknown field `max_lines`");
+          }
+          if (item.path === "src/huge-context.ts") {
+            const start = item.start_line ?? 1;
+            if (start === 1 && item.limit === 400) {
+              // Chunk 1 ends with a blank line (`\n` at end when runner joins lines with '\n').
+              const chunk1 = `${Array.from({ length: 399 }, (_, i) => `line_${i + 1}_${"a".repeat(300)}`).join("\n")}\n`;
+              return {
+                output: {
+                  items: [
+                    {
+                      index: 0,
+                      path: item.path,
+                      success: true,
+                      output: {
+                        text: chunk1,
+                        has_more: true,
+                        end_line: 400,
+                        next_start_line: 401,
+                        read_revision: 77,
+                      },
+                    },
+                  ],
+                },
+              };
+            }
+            if (start === 401) {
+              // Chunk 2: another ~120 KB -> total ~240 KB (>180 KB)
+              const chunk2 = Array.from(
+                { length: 400 },
+                (_, i) => `line_${i + 401}_${"b".repeat(300)}`,
+              ).join("\n");
+              return {
+                output: {
+                  items: [
+                    {
+                      index: 0,
+                      path: item.path,
+                      success: true,
+                      output: { text: chunk2, has_more: false, end_line: 800, read_revision: 77 },
+                    },
+                  ],
+                },
+              };
+            }
+            // Explicit lineRange request
+            const count = item.limit ?? 10;
+            const ranged = Array.from({ length: count }, (_, i) => `ranged_${start + i}`).join(
+              "\n",
+            );
+            return {
+              output: {
+                items: [
+                  {
+                    index: 0,
+                    path: item.path,
+                    success: true,
+                    output: { text: ranged, has_more: false, end_line: start + count - 1 },
+                  },
+                ],
+              },
+            };
+          }
+          return { output: { items: [] } };
+        }
+        if (tool === "read_git_blob") {
+          const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+          const endLine = typeof args.end_line === "number" ? args.end_line : undefined;
+          const totalLines = 900;
+          if (startLine === undefined || endLine === undefined) {
+            // Simulate runner clamping full >180 KiB blob to truncated=true.
+            return {
+              output: {
+                text: "blob_line_1_truncated",
+                truncated: true,
+                total_lines: totalLines,
+              },
+            };
+          }
+          const clampedEnd = Math.min(endLine, totalLines);
+          // Real runner's read_git_blob preserves per-line '\n' and sets truncated=true whenever start>1 || end<total.
+          const slice = Array.from(
+            { length: Math.max(0, clampedEnd - startLine + 1) },
+            (_, i) => `blob_line_${startLine + i}_${"z".repeat(250)}\n`,
+          ).join("");
+          return {
+            output: {
+              text: slice,
+              truncated: startLine > 1 || clampedEnd < totalLines,
+              start_line: startLine,
+              end_line: clampedEnd,
+              total_lines: totalLines,
+            },
+          };
+        }
+        return {
+          output: {
+            commits: [{ hash: headSha, parents: [baseSha], subject: "s", refs: ["HEAD -> feat"] }],
+            truncated: false,
+          },
+        };
+      });
+
+      const fixture = yield* makeRemoteFixture();
+      yield* Effect.gen(function* () {
+        // Stage 1: metadataOnly returns full file manifest + snapshotId in 1 call.
+        const manifest = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport, enableReadCache: false },
+        );
+        expect(manifest?.sources[0]?.patchesDeferred).toBe(true);
+        expect(manifest?.sources[0]?.snapshotId).toBe("snap_frozen_001");
+        expect(manifest?.sources[0]?.files?.map((f) => f.path)).toEqual([
+          "src/huge.ts",
+          "src/other.ts",
+        ]);
+
+        // Stage 2: on-demand single-file hydration pulls all 6 pages (>4 pages, >512 KB) without false truncation.
+        seenReviewPages.length = 0;
+        const hydrated = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            snapshotId: "snap_frozen_001",
+            file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: false },
+        );
+        expect(seenReviewPages).toEqual([
+          undefined,
+          "page_1",
+          "page_2",
+          "page_3",
+          "page_4",
+          "page_5",
+        ]);
+        expect(hydrated?.sources[0]?.truncated).toBe(false);
+        expect(Buffer.byteLength(hydrated?.sources[0]?.diff ?? "", "utf8")).toBeGreaterThan(
+          512 * 1024,
+        );
+
+        // Looping continuation guard terminates without duplicating hunks.
+        seenReviewPages.length = 0;
+        const looped = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            file: { path: "src/loop.ts", previousPath: null, sourceKind: "working-tree" },
+          },
+          { transport, enableReadCache: false },
+        );
+        expect(seenReviewPages).toEqual([undefined, "stuck_cursor"]);
+        expect(looped?.sources[0]?.truncated).toBe(true);
+        expect((looped?.sources[0]?.diff.match(/@@ -1,1 \+1,1 @@/g) ?? []).length).toBe(1);
+
+        // >180 KB working-tree (read_files) and historical blob (read_git_blob) auto-chunk cleanly.
+        seenReadFilesArgs.length = 0;
+        const expanded = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/huge-context.ts",
+            newPath: "src/huge-context.ts",
+          },
+          { transport },
+        );
+        expect(Buffer.byteLength(expanded?.newContents ?? "", "utf8")).toBeGreaterThan(180 * 1024);
+        expect(Buffer.byteLength(expanded?.oldContents ?? "", "utf8")).toBeGreaterThan(180 * 1024);
+        expect(expanded?.newContents).toContain("line_399_");
+        // Trailing blank line at end of chunk 1 is preserved as '\n\n' before line_401.
+        expect(expanded?.newContents).toContain("\n\nline_401_");
+        expect(expanded?.oldContents).toContain("blob_line_1_");
+        expect(expanded?.oldContents).toContain("\nblob_line_900_");
+        expect(seenReadFilesArgs).toHaveLength(2);
+        const firstReadItems = seenReadFilesArgs[0]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        const secondReadItems = seenReadFilesArgs[1]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        expect(firstReadItems?.[0]).toMatchObject({
+          start_line: 1,
+          limit: 400,
+        });
+        expect(secondReadItems?.[0]).toMatchObject({
+          start_line: 401,
+          limit: 400,
+          expected_read_revision: 77,
+        });
+
+        // Explicit lineRange passes start_line/limit to read_files and start_line/end_line to read_git_blob.
+        seenReadFilesArgs.length = 0;
+        const ranged = yield* readRemoteDiffFileContentsIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            changeType: "change",
+            baseRef: "HEAD",
+            headRef: null,
+            oldPath: "src/huge-context.ts",
+            newPath: "src/huge-context.ts",
+            lineRange: { startLine: 200, endLine: 205 },
+          },
+          { transport },
+        );
+        const rangedReadItems = seenReadFilesArgs[0]?.items as
+          | Array<Record<string, unknown>>
+          | undefined;
+        expect(rangedReadItems?.[0]).toMatchObject({
+          start_line: 200,
+          limit: 6,
+        });
+        expect(ranged?.newContents).toBe(
+          "ranged_200\nranged_201\nranged_202\nranged_203\nranged_204\nranged_205",
+        );
+        expect(ranged?.oldContents).toContain("blob_line_200_");
+        expect(ranged?.oldContents).toContain("blob_line_205_");
+        expect(ranged?.oldContents).not.toContain("blob_line_199_");
+        expect(ranged?.oldContents).not.toContain("blob_line_206_");
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

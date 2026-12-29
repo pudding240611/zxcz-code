@@ -67,6 +67,7 @@ function createDiffWorkerPool(poolSize: number) {
     {
       theme: themeName,
       preferredHighlighter: PREFERRED_HIGHLIGHTER,
+      preferredDiffLib: "@pierre/patches",
       tokenizeMaxLineLength: 1_000,
       useTokenTransformer: true,
     },

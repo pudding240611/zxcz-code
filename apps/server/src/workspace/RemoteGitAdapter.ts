@@ -115,10 +115,14 @@ const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
 const EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const STAT_SENTINEL_PATH = "__zxcz_stat_only__";
-const MAX_REVIEW_PAGES = 4;
-const MAX_REVIEW_PATCH_BYTES = 512 * 1024;
+// Safety guards against unbounded memory or looping continuations; normal multi-page diffs hydrate fully.
+const MAX_REVIEW_PAGINATION_SAFETY_PAGES = 64;
+const MAX_REVIEW_PATCH_MEMORY_GUARD_BYTES = 8 * 1024 * 1024;
 const READONLY_TIMEOUT_MS = 20_000;
-const MAX_EXPAND_FILE_BYTES = 180 * 1024;
+// Stay below half of RemotePolicy's 4 MiB MCP HTTP response cap so dual content+structuredContent envelopes never trip transport framing.
+const MAX_EXPAND_FILE_MEMORY_GUARD_BYTES = 1536 * 1024;
+const EXPAND_FILE_CHUNK_LINES = 400;
+const MAX_EXPAND_FILE_CHUNKS = 64;
 export const MAX_REMOTE_FILE_PREVIEW_BYTES = 256 * 1024;
 const MAX_REMOTE_SUB_REPOS = 32;
 const isGitRefName = Schema.is(GitRefName);
@@ -283,6 +287,7 @@ interface ParsedReviewHunk {
   readonly diff: string;
   readonly header: string;
   readonly truncated: boolean;
+  readonly continued?: boolean | undefined;
 }
 
 interface ParsedReviewDiffFile {
@@ -318,6 +323,7 @@ interface ParsedReviewChanges {
   readonly branch: string | null;
   readonly nonGitProject: boolean;
   readonly headCommit: string | null;
+  readonly snapshotId?: string | undefined;
   readonly snapshotSource?: ParsedReviewSnapshotSource | undefined;
 }
 
@@ -652,6 +658,7 @@ function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): Pa
             header:
               typeof hunk.header === "string" ? hunk.header : (hunk.diff.split("\n", 1)[0] ?? ""),
             truncated: hunk.truncated === true,
+            ...(hunk.continued === true ? { continued: true } : {}),
           });
         }
       }
@@ -697,6 +704,11 @@ function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): Pa
     }
   }
   const snapshotObj = asJsonRecord(record.snapshot);
+  const snapshotId =
+    sanitizeOptionalBoundedString(snapshotObj?.snapshot_id, 128) ??
+    sanitizeOptionalBoundedString(snapshotObj?.id, 128) ??
+    sanitizeOptionalBoundedString(record.snapshot_id, 128) ??
+    undefined;
   const sourceObj = asJsonRecord(snapshotObj?.source);
   const normalizeHex = (value: unknown): string | null =>
     typeof value === "string" && HEX_COMMIT_PATTERN.test(value.trim())
@@ -728,6 +740,7 @@ function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): Pa
     branch: typeof summaryObj?.branch === "string" ? stripOptionalNull(summaryObj.branch) : null,
     nonGitProject: summaryObj?.non_git_project === true,
     headCommit: rawHead && HEX_COMMIT_PATTERN.test(rawHead) ? rawHead.toLowerCase() : null,
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
     ...(snapshotSource ? { snapshotSource } : {}),
   };
 }
@@ -820,7 +833,7 @@ function synthesizeUnifiedDiff(diffFiles: ReadonlyArray<ParsedReviewDiffFile>): 
     });
     const block = [...headerLines, ...hunkBodies].join("\n");
     const blockBytes = Buffer.byteLength(block) + 1;
-    if (bytes + blockBytes > MAX_REVIEW_PATCH_BYTES) {
+    if (bytes + blockBytes > MAX_REVIEW_PATCH_MEMORY_GUARD_BYTES) {
       truncated = true;
       break;
     }
@@ -1634,6 +1647,8 @@ interface ReadOnlyRemoteGitClient {
     readonly commit: string;
     readonly path: string;
     readonly maxResultBytes: number;
+    readonly startLine?: number | undefined;
+    readonly endLine?: number | undefined;
     readonly subRepo?: string | undefined;
   }) => Promise<Record<string, unknown>>;
   readonly redactDisplayText: (text: string, mode?: RemoteRedactionMode) => string;
@@ -2097,12 +2112,16 @@ function makeReadOnlyGitClient(
     readonly commit: string;
     readonly path: string;
     readonly maxResultBytes: number;
+    readonly startLine?: number | undefined;
+    readonly endLine?: number | undefined;
     readonly subRepo?: string | undefined;
   }) => {
     return callTool("read_git_blob", {
       commit: args.commit,
       path: args.path,
       max_result_bytes: args.maxResultBytes,
+      ...(args.startLine !== undefined ? { start_line: args.startLine } : {}),
+      ...(args.endLine !== undefined ? { end_line: args.endLine } : {}),
       ...(args.subRepo !== undefined ? { sub_repo: args.subRepo } : {}),
     });
   };
@@ -3544,10 +3563,12 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       const statFiles = new Map<string, ParsedReviewFileStat>();
       let firstPage: ParsedReviewChanges | undefined;
       let continuation: string | null = null;
+      const seenContinuations = new Set<string>();
+      let accumulatedHunkBytes = 0;
       let anyTruncated = false;
       let hasMoreRemaining = false;
 
-      for (let page = 0; page < MAX_REVIEW_PAGES; page += 1) {
+      for (let page = 0; page < MAX_REVIEW_PAGINATION_SAFETY_PAGES; page += 1) {
         const pagePaths =
           effectiveFilter !== undefined
             ? effectiveFilter
@@ -3558,6 +3579,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           scope,
           ...(ctx.subRepo !== undefined ? { sub_repo: ctx.subRepo } : {}),
           ...(pagePaths !== undefined ? { paths: pagePaths } : {}),
+          ...(!effectiveDeferPatches ? { max_hunk_lines: 400 } : {}),
           ...(continuation !== null ? { continuation } : {}),
         });
         const parsed = parseReviewChangesRecord(output);
@@ -3574,7 +3596,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             statFiles.set(stat.path, stat);
           }
         }
+        let memoryGuardTripped = false;
+        let duplicatePageDetected = false;
         if (!effectiveDeferPatches) {
+          let pageNewHunks = 0;
+          let pageTotalHunks = 0;
           for (const df of parsed.diffFiles) {
             if (!isSafeRelativePath(df.path)) continue;
             const safeOldPath =
@@ -3587,26 +3613,84 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               continue;
             }
             const existing = allDiffFiles.get(df.path);
+            const existingKeys = existing
+              ? new Set(existing.hunks.map((h) => `${h.header}\0${h.diff}`))
+              : undefined;
+            const freshHunks: ParsedReviewHunk[] = [];
+            for (const hunk of df.hunks) {
+              pageTotalHunks += 1;
+              if (hunk.continued === true && existing && existing.hunks.length > 0) {
+                const prevIdx = existing.hunks.length - 1;
+                const prev = existing.hunks[prevIdx]!;
+                const mergedDiff = prev.diff.endsWith("\n")
+                  ? `${prev.diff}${hunk.diff}`
+                  : `${prev.diff}\n${hunk.diff}`;
+                existing.hunks[prevIdx] = {
+                  diff: mergedDiff,
+                  header: prev.header,
+                  truncated: hunk.truncated,
+                };
+                pageNewHunks += 1;
+                accumulatedHunkBytes += Buffer.byteLength(hunk.diff, "utf8");
+                continue;
+              }
+              const key = `${hunk.header}\0${hunk.diff}`;
+              if (existingKeys?.has(key)) continue;
+              existingKeys?.add(key);
+              freshHunks.push(hunk);
+              pageNewHunks += 1;
+              accumulatedHunkBytes += Buffer.byteLength(hunk.diff, "utf8");
+            }
             if (existing) {
-              existing.hunks.push(...df.hunks);
+              existing.hunks.push(...freshHunks);
             } else {
               allDiffFiles.set(df.path, {
                 path: df.path,
                 oldPath: safeOldPath,
                 status: df.status,
-                hunks: [...df.hunks],
+                hunks: freshHunks,
               });
             }
+            if (accumulatedHunkBytes > MAX_REVIEW_PATCH_MEMORY_GUARD_BYTES) {
+              memoryGuardTripped = true;
+              anyTruncated = true;
+              break;
+            }
+          }
+          if (page > 0 && pageTotalHunks > 0 && pageNewHunks === 0 && parsed.hasMore) {
+            duplicatePageDetected = true;
+            anyTruncated = true;
           }
         }
-        if (parsed.diffTruncated) anyTruncated = true;
+        // Only treat page-level diffTruncated as final truncation when no continuation follows;
+        // normal paginated pages set diff.truncated=true for page_hunk_limit/page_byte_budget.
+        if (parsed.diffTruncated && (!parsed.hasMore || parsed.continuation === null)) {
+          anyTruncated = true;
+        }
         continuation = parsed.continuation;
         hasMoreRemaining = parsed.hasMore;
-        if (effectiveDeferPatches || continuation === null || !parsed.hasMore) {
+        if (
+          memoryGuardTripped ||
+          duplicatePageDetected ||
+          effectiveDeferPatches ||
+          continuation === null ||
+          !parsed.hasMore
+        ) {
+          break;
+        }
+        if (seenContinuations.has(continuation)) {
+          anyTruncated = true;
+          break;
+        }
+        seenContinuations.add(continuation);
+      }
+      if (hasMoreRemaining) anyTruncated = true;
+      for (const df of allDiffFiles.values()) {
+        if (df.hunks.some((h) => h.truncated)) {
+          anyTruncated = true;
           break;
         }
       }
-      if (hasMoreRemaining) anyTruncated = true;
       const rawStatFiles: ParsedReviewFileStat[] = Array.from(statFiles.values()).map((entry) => {
         let additions = entry.additions;
         if (
@@ -3778,6 +3862,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     diffHash,
                     truncated: commitReview.truncated,
                     ...(deferPatches ? { patchesDeferred: true } : {}),
+                    ...(commitReview.summary.snapshotId !== undefined
+                      ? { snapshotId: commitReview.summary.snapshotId }
+                      : {}),
                   } satisfies ReviewDiffPreviewSource,
                 ],
               };
@@ -3940,6 +4027,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 diffHash,
                 truncated: workspaceResult.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
+                ...(workspaceResult.summary.snapshotId !== undefined
+                  ? { snapshotId: workspaceResult.summary.snapshotId }
+                  : {}),
               });
             }
 
@@ -4017,6 +4107,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   diffHash,
                   truncated: workspaceResult.truncated || logTruncatedWithoutBase,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
+                  ...(workspaceResult.summary.snapshotId !== undefined
+                    ? { snapshotId: workspaceResult.summary.snapshotId }
+                    : {}),
                 });
               } else {
                 const workspaceOldPaths =
@@ -4445,6 +4538,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     synthesized.truncated ||
                     overlapTruncated,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
+                  ...(branchDiff.summary.snapshotId !== undefined
+                    ? { snapshotId: branchDiff.summary.snapshotId }
+                    : workspaceResult.summary.snapshotId !== undefined
+                      ? { snapshotId: workspaceResult.summary.snapshotId }
+                      : {}),
                 });
               }
             }
@@ -4519,6 +4617,136 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
             ) {
               assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_git_blob");
             }
+            const RUNNER_MAX_BLOB_BYTES = 180 * 1024;
+            const requestedLineRange =
+              input.lineRange !== undefined && input.lineRange.endLine >= input.lineRange.startLine
+                ? input.lineRange
+                : undefined;
+
+            const sliceLinesIfRequested = (text: string): string => {
+              if (!requestedLineRange) return text;
+              const lines = text === "" ? [] : text.split(/(?<=\n)/);
+              return lines
+                .slice(requestedLineRange.startLine - 1, requestedLineRange.endLine)
+                .join("");
+            };
+
+            const countTextLines = (text: string): number => {
+              if (text.length === 0) return 0;
+              let count = 0;
+              for (let i = 0; i < text.length; i += 1) {
+                if (text.charCodeAt(i) === 10) count += 1;
+              }
+              return text.endsWith("\n") ? count : count + 1;
+            };
+
+            const readBlobRangeChunked = async (
+              commit: string,
+              filePath: string,
+              rangeStart: number,
+              rangeEnd?: number,
+            ): Promise<string> => {
+              const chunks: string[] = [];
+              let totalBytes = 0;
+              let cursor = rangeStart;
+              for (let step = 0; step < MAX_EXPAND_FILE_CHUNKS; step += 1) {
+                const endLine =
+                  rangeEnd !== undefined
+                    ? Math.min(rangeEnd, cursor + EXPAND_FILE_CHUNK_LINES - 1)
+                    : cursor + EXPAND_FILE_CHUNK_LINES - 1;
+                const chunkOut = await client.readGitBlob({
+                  commit,
+                  path: filePath,
+                  startLine: cursor,
+                  endLine,
+                  maxResultBytes: RUNNER_MAX_BLOB_BYTES,
+                  ...(subRepo !== undefined ? { subRepo } : {}),
+                });
+                if (typeof chunkOut.text !== "string") {
+                  throw new Error("Remote git blob response missing text.");
+                }
+                const returnedStart =
+                  typeof chunkOut.start_line === "number" &&
+                  Number.isSafeInteger(chunkOut.start_line) &&
+                  chunkOut.start_line >= 0
+                    ? chunkOut.start_line
+                    : null;
+                const returnedEnd =
+                  typeof chunkOut.end_line === "number" &&
+                  Number.isSafeInteger(chunkOut.end_line) &&
+                  chunkOut.end_line >= 0
+                    ? chunkOut.end_line
+                    : null;
+                const totalLines =
+                  typeof chunkOut.total_lines === "number" &&
+                  Number.isSafeInteger(chunkOut.total_lines) &&
+                  chunkOut.total_lines >= 0
+                    ? chunkOut.total_lines
+                    : null;
+                // Legacy runners/mocks that omit range metadata and report truncated=true cannot be chunked safely.
+                if (returnedStart === null && returnedEnd === null) {
+                  if (chunkOut.truncated === true) {
+                    throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                  }
+                  if (
+                    Buffer.byteLength(chunkOut.text, "utf8") > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES
+                  ) {
+                    throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                  }
+                  return sliceLinesIfRequested(chunkOut.text);
+                }
+                const chunkBytes = Buffer.byteLength(chunkOut.text, "utf8");
+                // Runner truncates a single >180 KiB line mid-line (UTF-8 boundary <= 4 bytes below cap)
+                // while still advancing actual_end to that line; fail closed instead of splicing a partial line.
+                if (
+                  returnedStart !== null &&
+                  returnedStart === returnedEnd &&
+                  chunkOut.truncated === true &&
+                  !chunkOut.text.endsWith("\n") &&
+                  chunkBytes >= RUNNER_MAX_BLOB_BYTES - 4
+                ) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                totalBytes += chunkBytes;
+                if (totalBytes > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                // Runner's read_git_blob preserves each line's original newline, so concatenate verbatim.
+                chunks.push(chunkOut.text);
+                const effectiveGoal =
+                  rangeEnd !== undefined
+                    ? totalLines !== null
+                      ? Math.min(rangeEnd, totalLines)
+                      : rangeEnd
+                    : totalLines;
+                if (returnedEnd === null || returnedEnd === 0) {
+                  if (
+                    chunkOut.truncated === true &&
+                    effectiveGoal !== null &&
+                    cursor <= effectiveGoal
+                  ) {
+                    throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                  }
+                  return chunks.join("");
+                }
+                if (returnedEnd < cursor) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                if (effectiveGoal !== null && returnedEnd >= effectiveGoal) {
+                  return chunks.join("");
+                }
+                if (
+                  effectiveGoal === null &&
+                  chunkOut.truncated !== true &&
+                  returnedEnd < endLine
+                ) {
+                  return chunks.join("");
+                }
+                cursor = returnedEnd + 1;
+              }
+              throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+            };
+
             const readBlobChecked = async (commit: string, filePath: string): Promise<string> => {
               if (subRepo !== undefined) {
                 assertSubRepoGitToolSupported(
@@ -4527,19 +4755,37 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                   "read_git_blob",
                 );
               }
-              const blobOutput = await client.readGitBlob({
+              if (requestedLineRange !== undefined) {
+                const rangedText = await readBlobRangeChunked(
+                  commit,
+                  filePath,
+                  requestedLineRange.startLine,
+                  requestedLineRange.endLine,
+                );
+                return client.redactDisplayText(rangedText, "source");
+              }
+
+              const firstBlob = await client.readGitBlob({
                 commit,
                 path: filePath,
-                maxResultBytes: MAX_EXPAND_FILE_BYTES,
+                maxResultBytes: RUNNER_MAX_BLOB_BYTES,
                 ...(subRepo !== undefined ? { subRepo } : {}),
               });
-              if (blobOutput.truncated === true) {
-                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
-              }
-              if (typeof blobOutput.text !== "string") {
+              if (typeof firstBlob.text !== "string") {
                 throw new Error("Remote git blob response missing text.");
               }
-              return client.redactDisplayText(blobOutput.text, "source");
+              if (firstBlob.truncated !== true) {
+                if (
+                  Buffer.byteLength(firstBlob.text, "utf8") > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES
+                ) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                return client.redactDisplayText(firstBlob.text, "source");
+              }
+
+              // Runner clamped full blob at 180 KiB: hydrate via bounded line ranges up to memory guard.
+              const fullText = await readBlobRangeChunked(commit, filePath, 1);
+              return client.redactDisplayText(fullText, "source");
             };
 
             const readWorkingTreeChecked = async (filePath: string): Promise<string> => {
@@ -4571,24 +4817,125 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                   );
                 }
               }
-              const filesOutput = await client.readFiles({
-                ...(useSubRepoFileConfinement ? { sub_repo: subRepo } : {}),
-                items: [{ path: targetPath }],
-                with_line_numbers: false,
-              });
-              const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
-              const first = items ? asJsonRecord(items[0]) : undefined;
-              const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
-              if (!itemOut || typeof itemOut.text !== "string") {
-                throw new Error("Remote file response missing text.");
+
+              const readFileChunk = async (
+                startLine?: number,
+                limit?: number,
+                expectedReadRevision?: number,
+              ): Promise<{
+                readonly text: string;
+                readonly hasMore: boolean;
+                readonly nextStartLine: number | null;
+                readonly readRevision: number | null;
+              }> => {
+                // Runner ReadFilesItem uses deny_unknown_fields: only path, start_line, limit, expected_read_revision.
+                const itemReq: Record<string, unknown> = {
+                  path: targetPath,
+                  ...(startLine !== undefined ? { start_line: startLine } : {}),
+                  ...(limit !== undefined ? { limit } : {}),
+                  ...(expectedReadRevision !== undefined
+                    ? { expected_read_revision: expectedReadRevision }
+                    : {}),
+                };
+                const filesOutput = await client.readFiles({
+                  ...(useSubRepoFileConfinement ? { sub_repo: subRepo } : {}),
+                  items: [itemReq],
+                  with_line_numbers: false,
+                });
+                const items = Array.isArray(filesOutput.items) ? filesOutput.items : undefined;
+                const first = items ? asJsonRecord(items[0]) : undefined;
+                const itemOut = first?.success === true ? asJsonRecord(first.output) : undefined;
+                if (!itemOut || typeof itemOut.text !== "string") {
+                  throw new Error("Remote file response missing text.");
+                }
+                const explicitNext =
+                  typeof itemOut.next_start_line === "number" &&
+                  Number.isSafeInteger(itemOut.next_start_line) &&
+                  itemOut.next_start_line >= 1
+                    ? itemOut.next_start_line
+                    : typeof itemOut.end_line === "number" &&
+                        Number.isSafeInteger(itemOut.end_line) &&
+                        itemOut.end_line >= 1
+                      ? itemOut.end_line + 1
+                      : null;
+                const readRevision =
+                  typeof itemOut.read_revision === "number" &&
+                  Number.isSafeInteger(itemOut.read_revision) &&
+                  itemOut.read_revision >= 1
+                    ? itemOut.read_revision
+                    : null;
+                return {
+                  text: itemOut.text,
+                  hasMore: itemOut.has_more === true,
+                  nextStartLine: explicitNext,
+                  readRevision,
+                };
+              };
+
+              if (requestedLineRange !== undefined) {
+                const rangeCount = requestedLineRange.endLine - requestedLineRange.startLine + 1;
+                const chunk = await readFileChunk(requestedLineRange.startLine, rangeCount);
+                if (Buffer.byteLength(chunk.text, "utf8") > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                return client.redactDisplayText(chunk.text, "source");
               }
-              if (
-                itemOut.has_more === true ||
-                Buffer.byteLength(itemOut.text, "utf8") > MAX_EXPAND_FILE_BYTES
-              ) {
+
+              const firstChunk = await readFileChunk(1, EXPAND_FILE_CHUNK_LINES);
+              let totalBytes = Buffer.byteLength(firstChunk.text, "utf8");
+              if (totalBytes > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES) {
                 throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
               }
-              return client.redactDisplayText(itemOut.text, "source");
+              if (!firstChunk.hasMore) {
+                return client.redactDisplayText(firstChunk.text, "source");
+              }
+
+              const chunks: string[] = [firstChunk.text];
+              const pinnedRevision = firstChunk.readRevision ?? undefined;
+              let nextLine =
+                firstChunk.nextStartLine ?? Math.max(1, countTextLines(firstChunk.text) + 1);
+              let previousChunkText = firstChunk.text;
+              let remaining = true;
+              for (let step = 1; step < MAX_EXPAND_FILE_CHUNKS && remaining; step += 1) {
+                const nextChunk = await readFileChunk(
+                  nextLine,
+                  EXPAND_FILE_CHUNK_LINES,
+                  pinnedRevision,
+                );
+                const chunkBytes = Buffer.byteLength(nextChunk.text, "utf8");
+                const hasCursorProgress =
+                  nextChunk.nextStartLine !== null && nextChunk.nextStartLine > nextLine;
+                if (
+                  (chunkBytes === 0 && !hasCursorProgress && nextChunk.hasMore) ||
+                  (nextChunk.hasMore &&
+                    nextChunk.text === previousChunkText &&
+                    nextChunk.nextStartLine === null)
+                ) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                totalBytes += chunkBytes;
+                if (totalBytes > MAX_EXPAND_FILE_MEMORY_GUARD_BYTES) {
+                  throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                }
+                chunks.push(nextChunk.text);
+                previousChunkText = nextChunk.text;
+                remaining = nextChunk.hasMore;
+                if (remaining) {
+                  const advancedLine =
+                    nextChunk.nextStartLine ??
+                    nextLine + Math.max(1, countTextLines(nextChunk.text));
+                  if (advancedLine <= nextLine) {
+                    throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+                  }
+                  nextLine = advancedLine;
+                }
+              }
+              if (remaining) {
+                throw makeUserGitError("Remote file exceeds expansion preview byte limit.");
+              }
+              // Runner read_files joins lines within each chunk with '\n', so trailing '\n' in a chunk
+              // represents a trailing blank line; always join chunks with '\n' to preserve blank lines.
+              return client.redactDisplayText(chunks.join("\n"), "source");
             };
 
             const normalizeRevision = (ref: string | null): string | undefined => {

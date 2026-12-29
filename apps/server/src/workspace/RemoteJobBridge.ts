@@ -171,7 +171,7 @@ const SETTLED_FENCE_STATUSES = new Set([
 ]);
 
 const DEFAULT_STOP_TIMEOUT_MS = 8_000;
-const OBSERVE_BATCH_SIZE = 1;
+const OBSERVE_BATCH_SIZE = 8;
 const MAX_STOP_TARGETS = 64;
 const MAX_FENCE_BATCH_SIZE = 32;
 const MAX_STOP_CONTROL_SESSION_REBUILDS = 2;
@@ -1836,10 +1836,14 @@ export function createRemoteJobTracker(input: {
         if (pendingObserveIds.length > 0 && !input.rawToolNames.has("observe_jobs")) {
           observeUnavailable = true;
         } else {
-          for (let offset = 0; offset < pendingObserveIds.length; offset += OBSERVE_BATCH_SIZE) {
+          const observeBatchOnce = async (
+            batch: ReadonlyArray<string>,
+          ): Promise<
+            | { readonly kind: "ok"; readonly omittedIds: ReadonlyArray<string> }
+            | { readonly kind: "superseded" | "transient" | "failed" }
+          > => {
             const budget = rawRemainingMs();
-            if (budget <= 0) break;
-            const batch = pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE);
+            if (budget <= 0) return { kind: "transient" };
             const waitSecs = Math.max(1, Math.min(observeOnly ? 2 : 5, Math.ceil(budget / 1_000)));
             const observeEpoch = currentExecuteEpoch;
             observePollCount += 1;
@@ -1868,23 +1872,21 @@ export function createRemoteJobTracker(input: {
                   observeWire,
                   "ok",
                 );
-                return { hasStopTool: true, newlyDiscoveredIds: [] };
+                return { kind: "superseded" };
               }
               const sc = extractZxczStructuredContent(observed);
               const items =
                 sc?.success && Array.isArray(sc.output.items) ? sc.output.items : undefined;
               if (!sc || !sc.success || isControlMcpResultFailure(observed) || !items) {
+                const isTransient = isPureTransientControlFailure(sc, observed);
                 emitControlRpcDiag(
                   "observe_jobs",
                   diag.enabled ? Math.max(0, performance.now() - observeStartedAt) : 0,
                   observeWire,
                   "error",
-                  isPureTransientControlFailure(sc, observed) ? "runner_recovering" : "tool_error",
+                  isTransient ? "runner_recovering" : "tool_error",
                 );
-                if (!isPureTransientControlFailure(sc, observed)) {
-                  for (const jobId of batch) markJobContradicted(jobId, reconcileId);
-                }
-                continue;
+                return { kind: isTransient ? "transient" : "failed" };
               }
               emitControlRpcDiag(
                 "observe_jobs",
@@ -1892,14 +1894,20 @@ export function createRemoteJobTracker(input: {
                 observeWire,
                 "ok",
               );
+              const outputTruncated = sc.output.output_truncated === true;
               const itemByJobId = new Map<string, Record<string, unknown>>();
               for (const rawItem of items) {
                 const rec = asJsonRecord(rawItem);
                 const id = typeof rec?.job_id === "string" ? rec.job_id : undefined;
                 if (rec && id) itemByJobId.set(id, rec);
               }
+              const omittedIds: string[] = [];
               for (const jobId of batch) {
                 const item = itemByJobId.get(jobId);
+                if (!item && outputTruncated) {
+                  omittedIds.push(jobId);
+                  continue;
+                }
                 const out = item?.success === true ? asJsonRecord(item.output) : undefined;
                 if (!out) {
                   markJobContradicted(jobId, reconcileId);
@@ -1924,12 +1932,63 @@ export function createRemoteJobTracker(input: {
                   markJobContradicted(jobId, reconcileId);
                 }
               }
+              return { kind: "ok", omittedIds };
             } catch (err) {
               if (isSupersededReconcile()) {
-                return { hasStopTool: true, newlyDiscoveredIds: [] };
+                return { kind: "superseded" };
               }
-              if (!isSessionExpiredControlError(err) && !isTransientControlTransportError(err)) {
-                for (const jobId of batch) markJobContradicted(jobId, reconcileId);
+              if (isSessionExpiredControlError(err) || isTransientControlTransportError(err)) {
+                return { kind: "transient" };
+              }
+              return { kind: "failed" };
+            }
+          };
+
+          const queue: Array<ReadonlyArray<string>> = [];
+          for (let offset = 0; offset < pendingObserveIds.length; offset += OBSERVE_BATCH_SIZE) {
+            queue.push(pendingObserveIds.slice(offset, offset + OBSERVE_BATCH_SIZE));
+          }
+          for (let qIndex = 0; qIndex < queue.length; qIndex += 1) {
+            if (rawRemainingMs() <= 0) break;
+            const batch = queue[qIndex]!;
+            const batchOutcome = await observeBatchOnce(batch);
+            if (batchOutcome.kind === "superseded") {
+              return { hasStopTool: true, newlyDiscoveredIds: [] };
+            }
+            if (batchOutcome.kind === "ok" && batchOutcome.omittedIds.length > 0) {
+              // Runner truncated batch output due to response byte budget: re-probe omitted jobs
+              // without poisoning healthy peers, leaving them unconfirmed if time budget runs out.
+              if (batchOutcome.omittedIds.length < batch.length) {
+                queue.push(batchOutcome.omittedIds);
+              } else {
+                for (const jobId of batchOutcome.omittedIds) {
+                  if (rawRemainingMs() <= 0) break;
+                  const singleOutcome = await observeBatchOnce([jobId]);
+                  if (singleOutcome.kind === "superseded") {
+                    return { hasStopTool: true, newlyDiscoveredIds: [] };
+                  }
+                  if (singleOutcome.kind === "failed") {
+                    markJobContradicted(jobId, reconcileId);
+                  }
+                }
+              }
+              continue;
+            }
+            if (batchOutcome.kind === "failed") {
+              if (batch.length > 1) {
+                // Degrade a failed multi-item observe batch to per-job probes so one bad job does not poison healthy peers.
+                for (const jobId of batch) {
+                  if (rawRemainingMs() <= 0) break;
+                  const singleOutcome = await observeBatchOnce([jobId]);
+                  if (singleOutcome.kind === "superseded") {
+                    return { hasStopTool: true, newlyDiscoveredIds: [] };
+                  }
+                  if (singleOutcome.kind === "failed") {
+                    markJobContradicted(jobId, reconcileId);
+                  }
+                }
+              } else if (batch[0] !== undefined) {
+                markJobContradicted(batch[0], reconcileId);
               }
             }
           }
