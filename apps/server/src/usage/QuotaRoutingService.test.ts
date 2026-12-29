@@ -3523,4 +3523,156 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "exposes structured read-only skipReasons, concurrency usage, and 5h window summary in getObservabilitySnapshot",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const resetsAt = iso(4);
+        const model = { slug: "gpt-6.2-sol", name: "Sol", isCustom: false, capabilities: null };
+        const softAccount = makeProvider({
+          id: "codex_soft_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 92,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-soft",
+        });
+        const exhaustedAccount = makeProvider({
+          id: "codex_exhausted_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 100,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-exhausted",
+        });
+        const reviewAccount = makeProvider({
+          id: "codex_review_obs",
+          driver: codexDriver,
+          models: [model],
+          windows: [
+            {
+              id: "primary",
+              label: "5h window",
+              kind: "session",
+              usedPercent: 25,
+              windowDurationMins: 300,
+              resetsAt,
+            },
+          ],
+          profileId: "prof-review",
+        });
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          softAccount,
+          exhaustedAccount,
+          reviewAccount,
+        ]);
+        const settings = {
+          providerInstances: {
+            [softAccount.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 1 },
+            [exhaustedAccount.instanceId]: {
+              driver: codexDriver,
+              enabled: true,
+              routingPriority: 2,
+            },
+            [reviewAccount.instanceId]: { driver: codexDriver, enabled: true, routingPriority: 3 },
+          },
+          modelOrchestration: {
+            enabled: true,
+            primaryOrchestrator: { instanceId: softAccount.instanceId, model: "gpt-6.2-sol" },
+            roleBindings: {
+              review: {
+                primary: { instanceId: reviewAccount.instanceId, model: "gpt-6.2-sol" },
+                fallbacks: [],
+              },
+            },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([
+                    softAccount.instanceId,
+                    exhaustedAccount.instanceId,
+                    reviewAccount.instanceId,
+                  ]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          // Saturate concurrency (2/2) and trigger burst cooldown on softAccount.
+          yield* router.registerActiveTurn({ instanceId: softAccount.instanceId, runId: "run:1" });
+          yield* router.registerActiveTurn({ instanceId: softAccount.instanceId, runId: "run:2" });
+          yield* router.recordFailure({
+            instanceId: softAccount.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          // Trip circuit breaker on reviewAccount (3 consecutive transient failures).
+          for (let i = 0; i < 3; i += 1) {
+            yield* router.recordTransientFailure({
+              instanceId: reviewAccount.instanceId,
+              failedAtMs: NOW + i * 1_000,
+            });
+          }
+
+          const snap = yield* router.getObservabilitySnapshot(NOW + 5_000);
+          const softObs = snap.accounts.find((a) => a.slotId === "codex#1");
+          const exhaustedObs = snap.accounts.find((a) => a.slotId === "codex#2");
+          const reviewObs = snap.accounts.find((a) => a.slotId === "codex#3");
+
+          assert.equal(softObs?.activeConcurrency, 2);
+          assert.equal(softObs?.maxConcurrency, 2);
+          assert.deepEqual(softObs?.fiveHourWindow, { remainingPercent: 8, resetsAt });
+          assert.includeMembers(
+            [...(softObs?.skipReasons ?? [])],
+            ["concurrency_capped", "soft_threshold_handoff", "burst_pause"],
+          );
+
+          assert.deepEqual(exhaustedObs?.fiveHourWindow, {
+            remainingPercent: 0,
+            resetsAt,
+          });
+          assert.includeMembers([...(exhaustedObs?.skipReasons ?? [])], ["quota_exhausted"]);
+
+          assert.equal(reviewObs?.state, "cooling_down");
+          assert.deepEqual(reviewObs?.fiveHourWindow, {
+            remainingPercent: 75,
+            resetsAt,
+          });
+          assert.includeMembers(
+            [...(reviewObs?.skipReasons ?? [])],
+            ["circuit_open", "review_isolated"],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

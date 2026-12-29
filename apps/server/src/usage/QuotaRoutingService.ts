@@ -16,7 +16,9 @@ import {
   type QuotaRoutingAccountState,
   type QuotaRoutingCooldownEntry,
   type QuotaRoutingCooldownScope,
+  type QuotaRoutingFiveHourWindowSummary,
   type QuotaRoutingObservabilitySnapshot,
+  type QuotaRoutingSkipReason,
   type RuntimeMode,
   type ServerProvider,
   type ServerProviderResetCreditOption,
@@ -3553,8 +3555,78 @@ const make = Effect.gen(function* () {
 
       // Diagnostic reads stay strictly read-only so observing status never mutates shared cooldown state.
       const observedWorkspaces = yield* Ref.get(observedWorkspacesRef);
+      const circuits = yield* Ref.get(circuitsRef);
+      const activeTurnsMap = yield* Ref.get(activeTurnsRef);
+      const pendingReservations = (yield* Ref.get(pendingReservationsRef)).filter(
+        (reservation) => reservation.expiresAtMs > nowMs,
+      );
       const evidence = buildWorkspaceEvidence(providers, sources, observedWorkspaces);
       const effectiveCooldowns = promoteEnrichedCooldowns(cooldowns, evidence) ?? cooldowns;
+
+      const identityByInstance = new Map<ProviderInstanceId, ProviderAccountIdentity>();
+      const runsByAccount = new Map<string, Set<string>>();
+      const activeByInstance = new Map<ProviderInstanceId, number>();
+      for (const provider of providers) {
+        identityByInstance.set(
+          provider.instanceId,
+          resolveProviderAccountIdentity(provider, sources),
+        );
+      }
+      for (const [instanceId, runs] of activeTurnsMap) {
+        if (runs.size === 0) continue;
+        activeByInstance.set(instanceId, runs.size);
+        const identity = identityByInstance.get(instanceId);
+        if (identity?.kind === "single") {
+          let accountRuns = runsByAccount.get(identity.key);
+          if (accountRuns === undefined) {
+            accountRuns = new Set<string>();
+            runsByAccount.set(identity.key, accountRuns);
+          }
+          for (const runId of runs) accountRuns.add(runId);
+        }
+      }
+      const activeByAccount = new Map<string, number>();
+      for (const [accountKey, runs] of runsByAccount) {
+        activeByAccount.set(accountKey, runs.size);
+      }
+      for (const reservation of pendingReservations) {
+        activeByInstance.set(
+          reservation.instanceId,
+          (activeByInstance.get(reservation.instanceId) ?? 0) + 1,
+        );
+        const accountKey =
+          reservation.accountKey ??
+          (() => {
+            const identity = identityByInstance.get(reservation.instanceId);
+            return identity?.kind === "single" ? identity.key : undefined;
+          })();
+        if (accountKey !== undefined) {
+          activeByAccount.set(accountKey, (activeByAccount.get(accountKey) ?? 0) + 1);
+        }
+      }
+
+      const reviewIsolatedInstances = new Set<ProviderInstanceId>();
+      const reviewBinding = settings.modelOrchestration.roleBindings.review;
+      if (settings.modelOrchestration.enabled && reviewBinding !== undefined) {
+        const nonReviewInstances = new Set<ProviderInstanceId>();
+        for (const item of resolveOrchestrationModelChain(settings.modelOrchestration, "primary")) {
+          nonReviewInstances.add(item.instanceId);
+        }
+        for (const [role, binding] of Object.entries(settings.modelOrchestration.roleBindings)) {
+          if (role === "review" || binding === undefined) continue;
+          nonReviewInstances.add(binding.primary.instanceId);
+          for (const fallback of binding.fallbacks ?? []) {
+            nonReviewInstances.add(fallback.instanceId);
+          }
+        }
+        const reviewChain = resolveOrchestrationModelChain(settings.modelOrchestration, "review");
+        for (const item of reviewChain) {
+          if (!nonReviewInstances.has(item.instanceId)) {
+            reviewIsolatedInstances.add(item.instanceId);
+          }
+        }
+      }
+
       const driverOrdinals = new Map<string, number>();
       const accounts: Array<QuotaRoutingAccountSnapshot> = routableProviders.map((provider) => {
         const ordinal = (driverOrdinals.get(provider.driver) ?? 0) + 1;
@@ -3566,7 +3638,9 @@ const make = Effect.gen(function* () {
         const instanceConfig = settings.providerInstances[provider.instanceId];
         const billingKind = resolveProviderBillingKind(instanceConfig, provider.driver);
         const routingPriority = instanceConfig?.routingPriority ?? null;
-        const identity = resolveProviderAccountIdentity(provider, sources);
+        const identity =
+          identityByInstance.get(provider.instanceId) ??
+          resolveProviderAccountIdentity(provider, sources);
         const currentProfileId = provider.auth.profileId?.trim() || undefined;
         const instancePrefix = `instance:${provider.instanceId}\0`;
 
@@ -3578,6 +3652,8 @@ const make = Effect.gen(function* () {
             consecutiveFailures: number;
           }
         >();
+        let hasBurstPauseCooldown = false;
+        let hasQuotaResetCooldown = false;
         for (const [key, entry] of effectiveCooldowns) {
           const isInstanceKey = key.startsWith(instancePrefix);
           if (
@@ -3606,6 +3682,13 @@ const make = Effect.gen(function* () {
               ))
           ) {
             continue;
+          }
+          if (entry.failureKind !== "auth") {
+            if (entry.resetAt !== undefined && entry.resetAt !== null) {
+              hasQuotaResetCooldown = true;
+            } else {
+              hasBurstPauseCooldown = true;
+            }
           }
           const mapped = mapCooldownScope(entry.scope);
           const prev = scopeMap.get(mapped.scope);
@@ -3636,6 +3719,105 @@ const make = Effect.gen(function* () {
           maxUntilMs > nowMs ? DateTime.formatIso(DateTime.makeUnsafe(maxUntilMs)) : null;
         const cooldownRemainingMs =
           maxUntilMs > nowMs ? Math.max(0, Math.round(maxUntilMs - nowMs)) : 0;
+
+        const circuitKey = circuitKeyForIdentity(provider.instanceId, identity);
+        const circuitEntry =
+          circuits.get(circuitKey) ?? circuits.get(`instance:${provider.instanceId}`);
+        const circuitBlocking =
+          circuitEntry !== undefined &&
+          ((circuitEntry.state === "open" && nowMs < circuitEntry.cooldownUntilMs) ||
+            circuitEntry.halfOpenProbeRunId !== undefined ||
+            (circuitEntry.halfOpenProbeLeaseUntilMs !== undefined &&
+              nowMs < circuitEntry.halfOpenProbeLeaseUntilMs));
+
+        const activeConcurrency =
+          identity.kind === "single"
+            ? Math.max(
+                activeByAccount.get(identity.key) ?? 0,
+                activeByInstance.get(provider.instanceId) ?? 0,
+              )
+            : (activeByInstance.get(provider.instanceId) ?? 0);
+        const maxConcurrency =
+          billingKind === "subscription" && identity.kind === "single"
+            ? DEFAULT_MAX_CONCURRENT_TURNS_PER_NATIVE_ACCOUNT
+            : undefined;
+
+        const limits = provider.usageLimits;
+        const limitsCheckedAtMs = Date.parse(limits?.checkedAt ?? "");
+        const limitsFresh =
+          limits !== undefined &&
+          Number.isFinite(limitsCheckedAtMs) &&
+          nowMs - limitsCheckedAtMs <= DEFAULT_MAX_AGE_MS;
+        const rawWindows = limitsFresh ? limits.windows : [];
+        const hasCodexPlan =
+          provider.driver === "codex" &&
+          rawWindows.some(({ id }) => id === "primary" || id === "secondary");
+        const hasClaudePlan =
+          provider.driver === "claudeAgent" &&
+          rawWindows.some(({ id }) => id === "five_hour" || id === "seven_day");
+        const relevantWindows = rawWindows.filter(
+          (window) =>
+            (!hasCodexPlan || window.id !== "individual") &&
+            (!hasClaudePlan || window.id !== "monthly_spend"),
+        );
+
+        const fiveHourCandidate = relevantWindows.find(
+          (window) =>
+            window.id === "five_hour" ||
+            (window.windowDurationMins !== undefined &&
+              window.windowDurationMins >= 240 &&
+              window.windowDurationMins <= 360) ||
+            (window.kind === "session" &&
+              window.windowDurationMins === undefined &&
+              window.id === "primary" &&
+              provider.driver === "codex"),
+        );
+        let fiveHourUsedPercent: number | null = null;
+        const fiveHourWindow: QuotaRoutingFiveHourWindowSummary | null =
+          fiveHourCandidate === undefined
+            ? null
+            : (() => {
+                const resetMs = Date.parse(fiveHourCandidate.resetsAt ?? "");
+                const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+                const used = resetPassed ? 0 : fiveHourCandidate.usedPercent;
+                fiveHourUsedPercent = used;
+                return {
+                  remainingPercent: Math.max(0, Math.min(100, Math.round(100 - used))),
+                  resetsAt:
+                    fiveHourCandidate.resetsAt !== undefined && Number.isFinite(resetMs)
+                      ? DateTime.formatIso(DateTime.makeUnsafe(resetMs))
+                      : null,
+                };
+              })();
+
+        const anyWindowExhausted = relevantWindows.some((window) => {
+          const resetMs = Date.parse(window.resetsAt ?? "");
+          const resetPassed = Number.isFinite(resetMs) && resetMs <= nowMs;
+          return !resetPassed && window.usedPercent >= 100;
+        });
+        const quotaExhausted = anyWindowExhausted || hasQuotaResetCooldown;
+        const sessionSoftThresholdHit =
+          !quotaExhausted &&
+          fiveHourUsedPercent !== null &&
+          fiveHourUsedPercent >= SESSION_SOFT_THRESHOLD_PERCENT;
+
+        const skipReasons: Array<QuotaRoutingSkipReason> = [];
+        if (circuitBlocking) skipReasons.push("circuit_open");
+        if (maxConcurrency !== undefined && activeConcurrency >= maxConcurrency) {
+          skipReasons.push("concurrency_capped");
+        }
+        if (quotaExhausted) {
+          skipReasons.push("quota_exhausted");
+        } else if (sessionSoftThresholdHit) {
+          skipReasons.push("soft_threshold_handoff");
+        }
+        if (hasBurstPauseCooldown && !quotaExhausted) {
+          skipReasons.push("burst_pause");
+        }
+        if (reviewIsolatedInstances.has(provider.instanceId)) {
+          skipReasons.push("review_isolated");
+        }
+
         const ready =
           provider.enabled &&
           provider.installed &&
@@ -3643,7 +3825,7 @@ const make = Effect.gen(function* () {
           provider.status === "ready";
         const state: QuotaRoutingAccountState = !provider.enabled
           ? "disabled"
-          : activeCooldowns.length > 0
+          : activeCooldowns.length > 0 || circuitBlocking
             ? "cooling_down"
             : !ready
               ? "unavailable"
@@ -3669,6 +3851,10 @@ const make = Effect.gen(function* () {
             recent.lastAssignedMs !== null
               ? DateTime.formatIso(DateTime.makeUnsafe(recent.lastAssignedMs))
               : null,
+          skipReasons,
+          activeConcurrency,
+          ...(maxConcurrency === undefined ? {} : { maxConcurrency }),
+          fiveHourWindow,
         };
       });
 

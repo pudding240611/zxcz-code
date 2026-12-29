@@ -7,6 +7,7 @@ import {
   type ModelOrchestrationTaskRole,
   type ModelSelection,
   type QuotaRoutingAccountState,
+  type QuotaRoutingSkipReason,
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { AsyncResult } from "effect/reactivity";
@@ -142,6 +143,35 @@ function QuotaRoutingObservabilityCardBody({
         return "text-muted-foreground";
     }
   };
+  const skipReasonLabel = (reason: QuotaRoutingSkipReason) => {
+    switch (reason) {
+      case "burst_pause":
+        return gt("Burst pause");
+      case "soft_threshold_handoff":
+        return gt("Soft threshold handoff");
+      case "quota_exhausted":
+        return gt("Quota exhausted");
+      case "concurrency_capped":
+        return gt("Concurrency capped");
+      case "circuit_open":
+        return gt("Circuit open");
+      case "review_isolated":
+        return gt("Review isolated");
+    }
+  };
+  const skipReasonTone = (reason: QuotaRoutingSkipReason) => {
+    switch (reason) {
+      case "quota_exhausted":
+      case "circuit_open":
+        return "bg-destructive/10 text-destructive";
+      case "burst_pause":
+      case "soft_threshold_handoff":
+      case "concurrency_capped":
+        return "bg-warning/15 text-warning";
+      case "review_isolated":
+        return "bg-muted text-muted-foreground";
+    }
+  };
 
   return (
     <div className="mt-3 rounded-lg border border-border/70 bg-muted/20 p-3">
@@ -183,12 +213,14 @@ function QuotaRoutingObservabilityCardBody({
                 ),
               ),
             }));
+            const skipReasons = account.skipReasons ?? [];
+            const fiveHour = account.fiveHourWindow ?? null;
             return (
               <div
                 key={account.slotId}
                 className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs first:pt-0 last:pb-0"
               >
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <span className="truncate font-medium text-foreground">
                     {account.accountLabel}
                   </span>
@@ -196,8 +228,34 @@ function QuotaRoutingObservabilityCardBody({
                     {account.driverKind}
                   </span>
                   <span className={stateTone(account.state)}>{stateLabel(account.state)}</span>
+                  {skipReasons.map((reason) => (
+                    <span
+                      key={reason}
+                      className={`rounded px-1.5 py-0.5 text-2xs font-medium ${skipReasonTone(reason)}`}
+                    >
+                      {skipReasonLabel(reason)}
+                    </span>
+                  ))}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                  {account.activeConcurrency !== undefined &&
+                  account.maxConcurrency !== undefined ? (
+                    <span className="font-mono tabular-nums">
+                      {gt("{active}/{max} active", {
+                        active: account.activeConcurrency,
+                        max: account.maxConcurrency,
+                      })}
+                    </span>
+                  ) : null}
+                  {fiveHour !== null ? (
+                    <span
+                      className={`font-mono tabular-nums ${
+                        fiveHour.remainingPercent <= 10 ? "text-warning" : ""
+                      }`}
+                    >
+                      {gt("5h: {percent}%", { percent: fiveHour.remainingPercent })}
+                    </span>
+                  ) : null}
                   {liveCooldowns.length > 0 ? (
                     <span className="font-mono text-warning">
                       {liveCooldowns
