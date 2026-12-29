@@ -325,7 +325,7 @@ const STORED_EVENT_BASE_OVERHEAD_BYTES = 35;
 function precomputeStoredEventBytes(events: ReadonlyArray<OrchestrationV2StoredEvent>): void {
   for (const stored of events) {
     const eventBytes = Buffer.byteLength(JSON.stringify(stored.event), "utf8");
-    recordSerializedEventBytes(stored.sequence, stored.event, eventBytes);
+    recordSerializedEventBytes(stored.sequence, stored.event.id, stored.event, eventBytes);
     const commandIdBytes =
       stored.commandId === null ? 4 : Buffer.byteLength(JSON.stringify(stored.commandId), "utf8");
     const sequenceBytes = String(stored.sequence).length;

@@ -1406,19 +1406,22 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const awaitingApproval =
         error.reason === "approval-pending" && approvalWaits <= APPROVAL_PENDING_FAST_RETRIES;
       if (!awaitingApproval) backoffFailures += 1;
+      const normalDelayMs = awaitingApproval
+        ? APPROVAL_PENDING_RETRY_DELAY_MS
+        : firstLoss
+          ? Math.round(SESSION_LOSS_RETRY_DELAY_MS * (0.5 + (yield* Random.next) / 2))
+          : error.reason === "approval-pending"
+            ? Math.max(
+                APPROVAL_PENDING_RETRY_DELAY_MS,
+                retryDelayMs(backoffFailures - 1, yield* Random.next),
+              )
+            : retryDelayMs(backoffFailures - 1, yield* Random.next);
+      // Treat server.draining retryAfterMs only as a floor so jittered exponential
+      // backoff and the max retry ceiling are never bypassed.
       const delayMs =
-        outcome.retryAfterMs !== undefined
-          ? Math.min(RETRY_MAX_DELAY_MS, outcome.retryAfterMs)
-          : awaitingApproval
-            ? APPROVAL_PENDING_RETRY_DELAY_MS
-            : firstLoss
-              ? Math.round(SESSION_LOSS_RETRY_DELAY_MS * (0.5 + (yield* Random.next) / 2))
-              : error.reason === "approval-pending"
-                ? Math.max(
-                    APPROVAL_PENDING_RETRY_DELAY_MS,
-                    retryDelayMs(backoffFailures - 1, yield* Random.next),
-                  )
-                : retryDelayMs(backoffFailures - 1, yield* Random.next);
+        outcome.retryAfterMs !== undefined && Number.isFinite(outcome.retryAfterMs)
+          ? Math.min(RETRY_MAX_DELAY_MS, Math.max(normalDelayMs, Math.max(0, outcome.retryAfterMs)))
+          : normalDelayMs;
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,

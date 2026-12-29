@@ -957,15 +957,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         .pipe(
           Stream.map((stored) => {
             const item = threadStreamEventItem(stored);
-            if (item.event === stored.event) {
-              // Wire envelope: {"kind":"event","sequence":<n>,"event":<event>} -> 37 fixed bytes.
-              copySerializedBytes(
-                stored.event,
-                item,
-                37 + String(stored.sequence).length,
-                stored.sequence,
-              );
-            }
+            // Reuse byte cache bound directly to the projected event object only (never
+            // fall back to pre-projection raw sequence sizes that would overcharge trimmed output).
+            copySerializedBytes(item.event, item, 37 + String(stored.sequence).length);
             return item;
           }),
           coalesceThreadLiveStream,
@@ -999,12 +993,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               event: projectedEvent,
             };
             if (projectedEvent === stored.event) {
-              copySerializedBytes(
-                stored.event,
-                item,
-                37 + String(stored.sequence).length,
-                stored.sequence,
-              );
+              copySerializedBytes(stored.event, item, 37 + String(stored.sequence).length, {
+                sequence: stored.sequence,
+                eventId: stored.event.id,
+              });
             }
             return item;
           }),
@@ -1533,7 +1525,6 @@ export const layerWsRpc = (
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
   sharedQuotaRefresh?: Effect.Success<typeof UsageQuotaRefresh.make>,
-  onDraining?: (reason: ServerDrainingReason) => Effect.Effect<void>,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -3095,10 +3086,7 @@ export const layerWsRpc = (
         [WS_METHODS.serverUpdateServerWithProgress]: (input) =>
           ServerSelfUpdate.updateProgressStream(serverSelfUpdate, input),
         [WS_METHODS.serverCommitDesktopUpdate]: (input) =>
-          (onDraining
-            ? onDraining("upgrade").pipe(Effect.delay(Duration.millis(50)), Effect.forkDetach)
-            : Effect.void
-          ).pipe(Effect.andThen(serverSelfUpdate.commitDesktopUpdate(input.requestId))),
+          serverSelfUpdate.commitDesktopUpdate(input.requestId),
         [WS_METHODS.serverUpsertKeybinding]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (rule) {
@@ -4535,7 +4523,6 @@ export const layer = Layer.unwrap(
               reportProfiles,
               readSettingsClient(url.value),
               refreshQuota,
-              (reason) => drainingBroadcaster.broadcast({ reason }),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

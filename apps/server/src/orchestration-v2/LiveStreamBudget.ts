@@ -26,10 +26,14 @@ export interface RetainedLiveItem<A> {
 // Immutable events are shared across subscribers; cache sizes without retaining events or serialized copies.
 const serializedSizes = new WeakMap<object, number>();
 
-// Bounded sequence -> event payload byte cache so SQLite replay objects created
-// shortly after EventSink writes still avoid re-running JSON.stringify().
+// Bounded sequence -> { eventId, bytes } cache so SQLite replay objects created
+// shortly after EventSink writes still avoid re-running JSON.stringify(), while
+// verifying eventId prevents cross-database collisions within one process.
 const RECENT_EVENT_BYTES_LIMIT = 4_096;
-const recentEventBytesBySequence = new Map<number, number>();
+const recentEventBytesBySequence = new Map<
+  number,
+  { readonly eventId: string; readonly bytes: number }
+>();
 
 export function recordSerializedBytes(value: object, bytes: number): number {
   const normalized = Number.isFinite(bytes) && bytes >= 0 ? Math.trunc(bytes) : 0;
@@ -37,7 +41,12 @@ export function recordSerializedBytes(value: object, bytes: number): number {
   return normalized;
 }
 
-export function recordSerializedEventBytes(sequence: number, event: object, bytes: number): number {
+export function recordSerializedEventBytes(
+  sequence: number,
+  eventId: string,
+  event: object,
+  bytes: number,
+): number {
   const normalized = recordSerializedBytes(event, bytes);
   if (recentEventBytesBySequence.has(sequence)) {
     recentEventBytesBySequence.delete(sequence);
@@ -47,7 +56,7 @@ export function recordSerializedEventBytes(sequence: number, event: object, byte
       recentEventBytesBySequence.delete(oldest);
     }
   }
-  recentEventBytesBySequence.set(sequence, normalized);
+  recentEventBytesBySequence.set(sequence, { eventId, bytes: normalized });
   return normalized;
 }
 
@@ -63,11 +72,15 @@ export function copySerializedBytes(
   source: object,
   target: object,
   overheadBytes = 0,
-  fallbackSequence?: number,
+  fallback?: { readonly sequence: number; readonly eventId: string },
 ): number | undefined {
-  const bytes =
-    getSerializedBytes(source) ??
-    (fallbackSequence === undefined ? undefined : recentEventBytesBySequence.get(fallbackSequence));
+  let bytes = getSerializedBytes(source);
+  if (bytes === undefined && fallback !== undefined) {
+    const cached = recentEventBytesBySequence.get(fallback.sequence);
+    if (cached !== undefined && cached.eventId === fallback.eventId) {
+      bytes = cached.bytes;
+    }
+  }
   if (bytes === undefined) {
     return undefined;
   }

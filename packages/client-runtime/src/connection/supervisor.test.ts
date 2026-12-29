@@ -3281,6 +3281,20 @@ describe("EnvironmentSupervisor background fibers", () => {
           (state) => state.phase === "connected" && state.generation === 2,
         );
         expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+
+        // retryAfterMs: 0 must still respect normal jittered exponential backoff rather than reconnecting at 0ms.
+        yield* harness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "shutdown",
+          retryAfterMs: 0,
+        });
+        const secondBackoff = yield* awaitState(
+          supervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        expect(secondBackoff.retryAt).not.toBeNull();
+        expect(secondBackoff.retryAt! - (yield* Clock.currentTimeMillis)).toBeGreaterThan(0);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 });

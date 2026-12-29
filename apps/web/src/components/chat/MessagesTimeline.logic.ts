@@ -378,22 +378,49 @@ export function isLongWorkGroup(entries: ReadonlyArray<WorkLogEntry>): boolean {
 }
 
 /**
- * Keep long output groups collapsed by default on restore unless explicitly expanded
- * during the current visit, preventing large layout jumps while streaming.
+ * Keep long output groups collapsed by default unless explicitly expanded during
+ * the current visit, preventing large layout jumps while streaming.
  */
 export function resolveWorkGroupExpanded(input: {
   readonly groupId: string;
   readonly entries: ReadonlyArray<WorkLogEntry>;
   readonly expandedWorkGroupIds?: ReadonlySet<string> | undefined;
-  readonly defaultExpandLongGroups?: boolean | undefined;
 }): boolean {
   if (input.expandedWorkGroupIds?.has(input.groupId) === true) {
     return true;
   }
-  if (input.defaultExpandLongGroups === true && !isLongWorkGroup(input.entries)) {
-    return true;
-  }
   return false;
+}
+
+/**
+ * When a provider re-emits an approval request with the same requestId within a
+ * turn, drop superseded earlier entries for that (runId, requestId) so stale
+ * completed approval cards do not linger alongside the active request.
+ */
+export function dedupeSupersededApprovalEntries(
+  entries: ReadonlyArray<TimelineEntry>,
+): ReadonlyArray<TimelineEntry> {
+  const latestIndexByKey = new Map<string, number>();
+  let hasDuplicate = false;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (entry?.kind !== "work") continue;
+    const item = entry.entry.projectedItem?.item;
+    if (item?.type !== "approval_request") continue;
+    const key = `${entry.entry.runId ?? ""}\u0000${item.requestId}`;
+    if (latestIndexByKey.has(key)) {
+      hasDuplicate = true;
+    }
+    latestIndexByKey.set(key, index);
+  }
+  if (!hasDuplicate) return entries;
+  return entries.filter((entry, index) => {
+    if (entry.kind !== "work") return true;
+    const item = entry.entry.projectedItem?.item;
+    if (item?.type !== "approval_request") return true;
+    const key = `${entry.entry.runId ?? ""}\u0000${item.requestId}`;
+    return latestIndexByKey.get(key) === index;
+  });
 }
 
 export function resolveTimelineIsAtEnd(state: TimelineEndState | undefined): boolean | undefined {
@@ -1702,7 +1729,7 @@ export function deriveMessagesTimelineRows(
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
-  const timelineEntries = timelineRowEntries(input);
+  const timelineEntries = dedupeSupersededApprovalEntries(timelineRowEntries(input));
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
     if ((entry.kind === "html-render" || entry.kind === "mcp-app") && entry.runId !== null) {

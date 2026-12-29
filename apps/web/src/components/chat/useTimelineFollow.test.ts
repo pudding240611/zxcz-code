@@ -1,6 +1,9 @@
+import { RunId, RuntimeRequestId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  dedupeSupersededApprovalEntries,
   isLongWorkGroup,
   LONG_WORK_GROUP_COLLAPSE_ENTRY_COUNT,
   LONG_WORK_GROUP_COLLAPSE_OUTPUT_CHARS,
@@ -8,7 +11,7 @@ import {
   resolveWorkGroupExpanded,
   shouldScrollForComposerInsetGrowth,
 } from "./MessagesTimeline.logic";
-import type { WorkLogEntry } from "../../session-logic";
+import type { TimelineEntry, WorkLogEntry } from "../../session-logic";
 
 function makeWorkEntry(index: number, overrides: Partial<WorkLogEntry> = {}): WorkLogEntry {
   return {
@@ -38,24 +41,61 @@ describe("MessagesTimeline scroll stability & long group collapse", () => {
       resolveWorkGroupExpanded({
         groupId: "group-long",
         entries: manyEntries,
-        defaultExpandLongGroups: true,
       }),
     ).toBe(false);
-    expect(
-      resolveWorkGroupExpanded({
-        groupId: "group-short",
-        entries: shortEntries,
-        defaultExpandLongGroups: true,
-      }),
-    ).toBe(true);
     expect(
       resolveWorkGroupExpanded({
         groupId: "group-long",
         entries: manyEntries,
         expandedWorkGroupIds: new Set(["group-long"]),
-        defaultExpandLongGroups: true,
       }),
     ).toBe(true);
+  });
+
+  it("drops superseded stale approval entries when the same requestId is re-emitted in a turn", () => {
+    const runId = RunId.make("run-approval-1");
+    const requestId = RuntimeRequestId.make("req-approval-1");
+    const threadId = ThreadId.make("thread-approval-1");
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+    const makeApprovalEntry = (id: string, status: "completed" | "running"): TimelineEntry => ({
+      id,
+      kind: "work",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      entry: makeWorkEntry(1, {
+        id,
+        runId,
+        projectedItem: {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: TurnItemId.make(id),
+          item: {
+            id: TurnItemId.make(id),
+            type: "approval_request",
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status,
+            requestId,
+            requestKind: "command",
+            title: "Run command",
+            startedAt: now,
+            completedAt: status === "completed" ? now : null,
+            updatedAt: now,
+          },
+        },
+      }),
+    });
+
+    const stale = makeApprovalEntry("approval-stale", "completed");
+    const active = makeApprovalEntry("approval-active", "running");
+    const result = dedupeSupersededApprovalEntries([stale, active]);
+    expect(result.map((entry) => entry.id)).toEqual(["approval-active"]);
   });
 
   it("ignores sub-pixel composer inset jitter and never scrolls when follow is disengaged", () => {
