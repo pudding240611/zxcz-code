@@ -4,4 +4,4 @@ export {
   openMobileWebSocket,
   Sockets,
   type NativeModule,
-} from "./t3WebSocketClient";
+} from "./nativeWebSocketClient";

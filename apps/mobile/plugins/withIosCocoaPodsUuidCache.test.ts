@@ -1,0 +1,56 @@
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { compileModsAsync } from "expo/config-plugins";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import withIosCocoaPodsUuidCache from "./withIosCocoaPodsUuidCache.cjs";
+
+const projectRoots: string[] = [];
+
+afterEach(() => {
+  for (const root of projectRoots.splice(0)) NodeFS.rmSync(root, { recursive: true, force: true });
+});
+
+async function runPlugin(podfileContent: string) {
+  const projectRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cocoapods-uuid-cache-"));
+  projectRoots.push(projectRoot);
+  const podfilePath = NodePath.join(projectRoot, "ios", "Podfile");
+  NodeFS.mkdirSync(NodePath.dirname(podfilePath), { recursive: true });
+  NodeFS.writeFileSync(podfilePath, podfileContent, "utf8");
+
+  const config = withIosCocoaPodsUuidCache({
+    name: "zxcz Code",
+    slug: "zxcz-code",
+  });
+  await compileModsAsync(config, { projectRoot, platforms: ["ios"] });
+  return NodeFS.readFileSync(podfilePath, "utf8");
+}
+
+describe("withIosCocoaPodsUuidCache", () => {
+  it("injects the zxcz CocoaPods UUID repair snippet once and stays idempotent", async () => {
+    const initial =
+      "target 'zxczCode' do\n  post_install do |installer|\n    puts 'ok'\n  end\nend\n";
+    const patched = await runPlugin(initial);
+
+    expect(patched).toContain(
+      "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration",
+    );
+    expect(patched).toContain('Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator');
+    expect(await runPlugin(patched)).toBe(patched);
+  });
+
+  it("treats a legacy t3code-patched Podfile as already repaired", async () => {
+    const legacy = [
+      "target 'zxczCode' do",
+      "  post_install do |installer|",
+      "# t3code: repair cached CocoaPods UUID allocation before SPM integration",
+      "    puts 'already patched'",
+      "  end",
+      "end",
+      "",
+    ].join("\n");
+
+    expect(await runPlugin(legacy)).toBe(legacy);
+  });
+});

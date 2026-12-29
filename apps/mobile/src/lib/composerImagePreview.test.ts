@@ -71,7 +71,7 @@ describe("materializedPreviewAtom", () => {
     expect(uploaded).toBe(atom);
     const result = registry.get(uploaded);
     expect(AsyncResult.isSuccess(result) && result.value).toBe(
-      "file:///cache/t3-composer-previews/image-1.png",
+      "file:///cache/zxcz-composer-previews/image-1.png",
     );
     expect(mocks.write).toHaveBeenCalledTimes(1);
     unmount();
@@ -100,7 +100,7 @@ describe("materializedPreviewAtom", () => {
     mocks.write.mockRejectedValueOnce(new Error("disk full"));
 
     expect(await materialize()).toBeNull();
-    expect(await materialize()).toBe("file:///cache/t3-composer-previews/image-failed.png");
+    expect(await materialize()).toBe("file:///cache/zxcz-composer-previews/image-failed.png");
     expect(mocks.write).toHaveBeenCalledTimes(2);
   });
 
@@ -127,8 +127,8 @@ describe("materializedPreviewAtom", () => {
     };
 
     expect(await Promise.all([read(), read()])).toEqual([
-      "file:///cache/t3-composer-previews/image-rebuilt.jpg",
-      "file:///cache/t3-composer-previews/image-rebuilt.jpg",
+      "file:///cache/zxcz-composer-previews/image-rebuilt.jpg",
+      "file:///cache/zxcz-composer-previews/image-rebuilt.jpg",
     ]);
   });
 });

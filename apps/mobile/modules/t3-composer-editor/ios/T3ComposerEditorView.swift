@@ -107,7 +107,7 @@ private final class ComposerBackGestureBlocker: UIPanGestureRecognizer, UIGestur
 }
 
 private final class ComposerTextView: UITextView {
-  private static let pastedImageDirectoryName = "t3-composer-paste"
+  private static let pastedImageDirectoryName = "zxcz-composer-paste"
   private static let stalePastedImageAge: TimeInterval = 60 * 60
   private static let readOnlyActions = Set([
     "cut:",
