@@ -181,29 +181,40 @@ describe("TurnTaintGuard", () => {
       expect(r1.state.taintNonce).toBe("0000000000000001");
     }
 
-    // Non-human turn on thread-1 cannot launder taint.
+    // Caching a clean nonce for a non-human turn MUST NOT mask inherited taint.
+    const cachedNonce = guard.getOrCreateTurnNonce("thread-1", "msg-agent-send");
+    expect(cachedNonce).toMatch(/^[0-9a-f]{16}$/);
     expect(guard.isTainted("thread-1", "msg-agent-send", { isHumanOrigin: false })).toBe(true);
-    // Genuine human turn on thread-1 starts clean.
-    expect(guard.isTainted("thread-1", "msg-human-2", { isHumanOrigin: true })).toBe(false);
 
-    // Untainted thread-2 is evicted when thread-3 needs space, without evicting newly tainted thread-3.
-    expect(guard.recordRemoteToolRead("thread-2", "msg-1", "stop_job").ok).toBe(true);
-    const r3 = guard.recordRemoteToolRead("thread-3", "msg-1", "run_shell");
-    expect(r3.ok).toBe(true);
-    expect(guard.isTainted("thread-1", "msg-1")).toBe(true);
-    expect(guard.isTainted("thread-3", "msg-1")).toBe(true);
-    expect(guard.getState("thread-2", "msg-1")).toBeUndefined();
+    // Pinning an in-flight nonce keeps the exact same nonce through taint recording.
+    const pinned = guard.acquireTurnNonce("thread-2", "msg-inflight");
+    expect(pinned.ok).toBe(true);
+    if (pinned.ok) {
+      // Even under capacity pressure, pinned in-flight thread-2 cannot be evicted.
+      expect(guard.recordRemoteToolRead("thread-3", "msg-1", "run_shell")).toEqual({
+        ok: false,
+        reason: "capacity_exhausted",
+      });
+      const rec = guard.recordRemoteToolRead("thread-2", "msg-inflight", "read_files");
+      expect(rec.ok).toBe(true);
+      if (rec.ok) {
+        expect(rec.state.taintNonce).toBe(pinned.nonce);
+      }
+      pinned.release();
+    }
 
-    // When all 2 slots are pinned by tainted threads, a 3rd tainted thread fails closed.
-    const overflow = guard.recordRemoteToolRead("thread-4", "msg-1", "read_files");
-    expect(overflow).toEqual({ ok: false, reason: "capacity_exhausted" });
-    expect(guard.isTainted("thread-1", "msg-1")).toBe(true);
-    expect(guard.isTainted("thread-3", "msg-1")).toBe(true);
-
-    // Resetting thread-1 frees a clean slot for propagation.
-    guard.resetTurn("thread-1", "msg-human-3");
-    const propagated = guard.propagateAgentSendTaint("thread-4", "msg-send-1", "thread-3");
-    expect(propagated.ok).toBe(true);
+    // Resetting thread-2 frees a clean slot; reserving agent-send taint covers both new messageId and active turn.
+    guard.resetTurn("thread-2", "msg-human-3");
+    const reserved = guard.reserveAgentSendTaint("thread-4", {
+      messageId: "msg-send-1",
+      activeTargetTurnKey: "msg-target-live",
+      sourceThreadId: "thread-1",
+    });
+    expect(reserved.ok).toBe(true);
     expect(guard.isTainted("thread-4", "msg-send-1")).toBe(true);
+    expect(guard.isTainted("thread-4", "msg-target-live")).toBe(true);
+
+    // Genuine human turn on thread-1 starts clean once no calls are in flight.
+    expect(guard.isTainted("thread-1", "msg-human-2", { isHumanOrigin: true })).toBe(false);
   });
 });

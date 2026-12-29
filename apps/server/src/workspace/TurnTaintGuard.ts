@@ -66,7 +66,7 @@ export interface TurnKeyMessageLike {
 export function isExplicitHumanUserMessage(message: TurnKeyMessageLike | undefined): boolean {
   if (message === undefined) return false;
   if (message.role !== "user") return false;
-  if (message.createdBy === "agent" || message.createdBy === "system") return false;
+  if (message.createdBy !== "user") return false;
   if (message.creationSource === "mcp" || message.creationSource === "scheduled_task") return false;
   if (message.senderThreadId !== undefined && message.senderThreadId !== null) return false;
   if (message.linkedSender !== undefined && message.linkedSender !== null) return false;
@@ -94,14 +94,18 @@ export function resolveExplicitUserTurnKey(
       origin.quotaFailoverOfRunId ??
       origin.usageLimitContinuationOfRunId ??
       origin.restartContinuationOfRunId;
-    if (!parentId || visited.has(parentId)) break;
+    if (!parentId) break;
+    if (visited.has(parentId)) return undefined;
     visited.add(parentId);
     const parent = byId.get(parentId);
-    if (parent === undefined) {
-      return parentId;
-    }
+    if (parent === undefined) return undefined;
     origin = parent;
   }
+  const remainingParent =
+    origin.quotaFailoverOfRunId ??
+    origin.usageLimitContinuationOfRunId ??
+    origin.restartContinuationOfRunId;
+  if (remainingParent) return undefined;
   return origin.userMessageId && origin.userMessageId.length > 0 ? origin.userMessageId : origin.id;
 }
 
@@ -132,12 +136,19 @@ type ResolvedTurnAttribution =
     }
   | {
       readonly ok: false;
-      readonly reason: "no_active_run" | "lookup_failed";
+      readonly reason:
+        | "no_active_run"
+        | "lookup_failed"
+        | "missing_ancestor"
+        | "cycle_detected"
+        | "depth_exceeded"
+        | "missing_origin_message";
     };
 
 /**
  * Shared bounded ancestor-run + message-origin resolver used identically by both
  * `McpHttpServer` (taint recording) and `OrchestratorMcpService` (taint checks).
+ * Fails closed on missing ancestors, cycles, depth exhaustion, or missing origin messages.
  */
 export function resolveTurnAttributionEffect<E>(
   reader: TurnKeyThreadReader<E>,
@@ -160,7 +171,10 @@ export function resolveTurnAttributionEffect<E>(
         origin.quotaFailoverOfRunId ??
         origin.usageLimitContinuationOfRunId ??
         origin.restartContinuationOfRunId;
-      if (!parentId || visited.has(parentId)) break;
+      if (!parentId) break;
+      if (visited.has(parentId)) {
+        return { ok: false, reason: "cycle_detected" } as const;
+      }
       visited.add(parentId);
       let parent = byId.get(parentId);
       if (parent === undefined) {
@@ -176,17 +190,25 @@ export function resolveTurnAttributionEffect<E>(
         }
         parent = fetched.success.runs?.find((candidate) => candidate.id === parentId);
         if (parent === undefined) {
-          return { ok: true, turnKey: parentId, isHumanOrigin: false } as const;
+          return { ok: false, reason: "missing_ancestor" } as const;
         }
         byId.set(parent.id, parent);
       }
       origin = parent;
     }
 
+    const unresolvedParent =
+      origin.quotaFailoverOfRunId ??
+      origin.usageLimitContinuationOfRunId ??
+      origin.restartContinuationOfRunId;
+    if (unresolvedParent) {
+      return { ok: false, reason: "depth_exceeded" } as const;
+    }
+
     const userMessageId =
       origin.userMessageId && origin.userMessageId.length > 0 ? origin.userMessageId : undefined;
     if (userMessageId === undefined) {
-      return { ok: true, turnKey: origin.id, isHumanOrigin: false } as const;
+      return { ok: false, reason: "missing_origin_message" } as const;
     }
 
     const msgResult = yield* reader
@@ -201,6 +223,9 @@ export function resolveTurnAttributionEffect<E>(
     const originMessage = msgResult.success.messages?.find(
       (candidate) => candidate.id === userMessageId,
     );
+    if (originMessage === undefined) {
+      return { ok: false, reason: "missing_origin_message" } as const;
+    }
     return {
       ok: true,
       turnKey: userMessageId,
@@ -247,7 +272,12 @@ type RecordTaintResult =
   | { readonly ok: true; readonly state: TurnTaintState }
   | { readonly ok: false; readonly reason: "capacity_exhausted" };
 
+type AcquireTurnNonceResult =
+  | { readonly ok: true; readonly nonce: string; readonly release: () => void }
+  | { readonly ok: false; readonly reason: "capacity_exhausted" };
+
 interface TurnTaintGuardShape {
+  readonly acquireTurnNonce: (threadId: string, turnKey: string) => AcquireTurnNonceResult;
   readonly recordRemoteToolRead: (
     threadId: string,
     turnKey: string | undefined,
@@ -258,10 +288,13 @@ interface TurnTaintGuardShape {
     threadId: string,
     toolName: string,
   ) => RecordTaintResult;
-  readonly propagateAgentSendTaint: (
+  readonly reserveAgentSendTaint: (
     targetThreadId: string,
-    targetTurnKey: string,
-    sourceThreadId: string,
+    input: {
+      readonly messageId: string;
+      readonly activeTargetTurnKey?: string | undefined;
+      readonly sourceThreadId: string;
+    },
   ) => RecordTaintResult;
   readonly getOrCreateTurnNonce: (threadId: string, turnKey?: string) => string;
   readonly getState: (
@@ -288,10 +321,22 @@ interface MutableTurnTaintEntry {
   taintCount: number;
 }
 
+interface NonceEntry {
+  readonly nonce: string;
+  inFlightCount: number;
+}
+
+/**
+ * Decouples per-turn nonce cache (`nonces`) from monotonic taint state (`taintedTurns`,
+ * `inheritedTaint`, `pendingAgentTaint`, `conservativeTaint`) so caching a clean nonce
+ * can never mask inherited taint from an agent or continuation turn.
+ */
 interface ThreadTurnBucket {
-  latestTurnKey: string;
+  readonly nonces: Map<string, NonceEntry>;
+  readonly taintedTurns: Map<string, MutableTurnTaintEntry>;
+  inheritedTaint: MutableTurnTaintEntry | null;
+  pendingAgentTaint: MutableTurnTaintEntry | null;
   conservativeTaint: MutableTurnTaintEntry | null;
-  readonly turns: Map<string, MutableTurnTaintEntry>;
 }
 
 function snapshotEntry(entry: MutableTurnTaintEntry): TurnTaintState {
@@ -310,7 +355,7 @@ function normalizeTurnKey(turnKey: string | undefined): string {
   return turnKey !== undefined && turnKey.length > 0 ? turnKey : DEFAULT_TURN_KEY;
 }
 
-/** Monotonic in-memory per-turn taint tracker; pins tainted threads and fails closed at capacity. */
+/** Monotonic in-memory per-turn taint tracker; pins active/tainted threads and fails closed at capacity. */
 export function createTurnTaintGuard(options?: {
   readonly maxTrackedThreads?: number | undefined;
   readonly now?: (() => number) | undefined;
@@ -321,26 +366,33 @@ export function createTurnTaintGuard(options?: {
   const nextNonce = options?.generateNonce ?? generateUntrustedDataNonce;
   const buckets = new Map<string, ThreadTurnBucket>();
 
-  const isBucketTainted = (bucket: ThreadTurnBucket): boolean => {
-    if (bucket.conservativeTaint?.taintedByRemoteData === true) return true;
-    for (const entry of bucket.turns.values()) {
-      if (entry.taintedByRemoteData) return true;
+  const hasInFlightCalls = (bucket: ThreadTurnBucket): boolean => {
+    for (const entry of bucket.nonces.values()) {
+      if (entry.inFlightCount > 0) return true;
     }
     return false;
   };
+
+  const hasProtectedTaint = (bucket: ThreadTurnBucket): boolean =>
+    bucket.conservativeTaint !== null ||
+    bucket.pendingAgentTaint !== null ||
+    bucket.inheritedTaint !== null ||
+    bucket.taintedTurns.size > 0;
+
+  const isBucketPinned = (bucket: ThreadTurnBucket): boolean =>
+    hasInFlightCalls(bucket) || hasProtectedTaint(bucket);
 
   const makeRoomForNewThread = (excludeThreadId: string): boolean => {
     while (buckets.size >= maxThreads) {
       let victimKey: string | undefined;
       for (const [key, bucket] of buckets) {
         if (key === excludeThreadId) continue;
-        if (!isBucketTainted(bucket)) {
+        if (!isBucketPinned(bucket)) {
           victimKey = key;
           break;
         }
       }
       if (victimKey === undefined) {
-        // All tracked threads hold active taint; fail closed instead of dropping taint.
         return false;
       }
       buckets.delete(victimKey);
@@ -348,7 +400,7 @@ export function createTurnTaintGuard(options?: {
     return true;
   };
 
-  const ensureBucket = (threadId: string, initialTurnKey: string): ThreadTurnBucket | undefined => {
+  const ensureBucket = (threadId: string): ThreadTurnBucket | undefined => {
     let bucket = buckets.get(threadId);
     if (bucket !== undefined) {
       buckets.delete(threadId);
@@ -358,55 +410,64 @@ export function createTurnTaintGuard(options?: {
     if (!makeRoomForNewThread(threadId)) {
       return undefined;
     }
-    bucket = { latestTurnKey: initialTurnKey, conservativeTaint: null, turns: new Map() };
+    bucket = {
+      nonces: new Map(),
+      taintedTurns: new Map(),
+      inheritedTaint: null,
+      pendingAgentTaint: null,
+      conservativeTaint: null,
+    };
     buckets.set(threadId, bucket);
     return bucket;
   };
 
-  const ensureTurnEntry = (
+  const ensureNonceEntry = (bucket: ThreadTurnBucket, turnKey: string): NonceEntry => {
+    const existing = bucket.nonces.get(turnKey);
+    if (existing !== undefined) {
+      bucket.nonces.delete(turnKey);
+      bucket.nonces.set(turnKey, existing);
+      return existing;
+    }
+    const created: NonceEntry = { nonce: nextNonce(), inFlightCount: 0 };
+    bucket.nonces.set(turnKey, created);
+    while (bucket.nonces.size > MAX_TURNS_PER_THREAD) {
+      let evictKey: string | undefined;
+      for (const [candidateKey, candidate] of bucket.nonces) {
+        if (candidateKey === turnKey) continue;
+        if (candidate.inFlightCount === 0 && !bucket.taintedTurns.has(candidateKey)) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (evictKey === undefined) break;
+      bucket.nonces.delete(evictKey);
+    }
+    return created;
+  };
+
+  const ensureTaintedTurnEntry = (
     bucket: ThreadTurnBucket,
     threadId: string,
     turnKey: string,
   ): MutableTurnTaintEntry => {
-    const existing = bucket.turns.get(turnKey);
+    const existing = bucket.taintedTurns.get(turnKey);
     if (existing !== undefined) {
-      bucket.latestTurnKey = turnKey;
-      bucket.turns.delete(turnKey);
-      bucket.turns.set(turnKey, existing);
+      bucket.taintedTurns.delete(turnKey);
+      bucket.taintedTurns.set(turnKey, existing);
       return existing;
     }
-    const fresh: MutableTurnTaintEntry = {
+    const nonce = ensureNonceEntry(bucket, turnKey).nonce;
+    const created: MutableTurnTaintEntry = {
       threadId,
       turnKey,
-      taintedByRemoteData: false,
-      taintNonce: nextNonce(),
+      taintedByRemoteData: true,
+      taintNonce: nonce,
       taintedTools: [],
       taintedAtMs: null,
       taintCount: 0,
     };
-    bucket.latestTurnKey = turnKey;
-    bucket.turns.set(turnKey, fresh);
-    while (bucket.turns.size > MAX_TURNS_PER_THREAD) {
-      let oldestTurn: string | undefined;
-      for (const [candidateKey, candidateEntry] of bucket.turns) {
-        if (candidateKey === turnKey) continue;
-        if (!candidateEntry.taintedByRemoteData) {
-          oldestTurn = candidateKey;
-          break;
-        }
-      }
-      if (oldestTurn === undefined) {
-        for (const candidateKey of bucket.turns.keys()) {
-          if (candidateKey !== turnKey) {
-            oldestTurn = candidateKey;
-            break;
-          }
-        }
-      }
-      if (oldestTurn === undefined) break;
-      bucket.turns.delete(oldestTurn);
-    }
-    return fresh;
+    bucket.taintedTurns.set(turnKey, created);
+    return created;
   };
 
   const applyTaint = (entry: MutableTurnTaintEntry, toolLabel: string) => {
@@ -428,37 +489,89 @@ export function createTurnTaintGuard(options?: {
   ): MutableTurnTaintEntry | undefined => {
     const bucket = buckets.get(threadId);
     if (bucket === undefined) return undefined;
-    if (bucket.conservativeTaint?.taintedByRemoteData === true) {
-      return bucket.conservativeTaint;
-    }
+    if (bucket.conservativeTaint !== null) return bucket.conservativeTaint;
+
     if (turnKey === undefined || turnKey.length === 0) {
-      return bucket.turns.get(bucket.latestTurnKey);
+      return bucket.pendingAgentTaint ?? bucket.inheritedTaint ?? undefined;
     }
-    const exact = bucket.turns.get(turnKey);
+
+    const exact = bucket.taintedTurns.get(turnKey);
     if (exact !== undefined) return exact;
-    // Non-human turns (agent thread_send, system/auto continuations) cannot launder prior thread taint.
-    if (queryOptions?.isHumanOrigin === false) {
-      const latest = bucket.turns.get(bucket.latestTurnKey);
-      if (latest?.taintedByRemoteData === true) return latest;
+
+    // Agent-sent taint (`auto`/`steer` merging into a live turn or queued) applies until
+    // explicitly cleared by a verified human reset.
+    if (bucket.pendingAgentTaint !== null) {
+      return bucket.pendingAgentTaint;
     }
+
+    // Non-human turns (agent thread_send, system/auto continuations) inherit prior thread taint;
+    // clean nonce cache entries never shadow inherited taint.
+    if (queryOptions?.isHumanOrigin === false && bucket.inheritedTaint !== null) {
+      return bucket.inheritedTaint;
+    }
+
+    // Verified human turn with a new turnKey starts clean and can retire superseded history
+    // once no remote tool calls are in flight on this thread.
+    if (queryOptions?.isHumanOrigin === true && !hasInFlightCalls(bucket)) {
+      bucket.taintedTurns.clear();
+      bucket.inheritedTaint = null;
+    }
+
     return undefined;
   };
 
   return {
-    recordRemoteToolRead(threadId, turnKey, toolName, recordOptions) {
+    acquireTurnNonce(threadId, turnKey) {
       const normalizedKey = normalizeTurnKey(turnKey);
-      const bucket = ensureBucket(threadId, normalizedKey);
+      const bucket = ensureBucket(threadId);
       if (bucket === undefined) {
         return { ok: false, reason: "capacity_exhausted" };
       }
-      const entry = ensureTurnEntry(bucket, threadId, normalizedKey);
-      if (recordOptions?.forceTaint === true || isUntrustedRemoteContentTool(toolName)) {
-        applyTaint(entry, toolName);
+      const nonceEntry = ensureNonceEntry(bucket, normalizedKey);
+      nonceEntry.inFlightCount += 1;
+      let released = false;
+      return {
+        ok: true,
+        nonce: nonceEntry.nonce,
+        release: () => {
+          if (released) return;
+          released = true;
+          nonceEntry.inFlightCount = Math.max(0, nonceEntry.inFlightCount - 1);
+        },
+      };
+    },
+    recordRemoteToolRead(threadId, turnKey, toolName, recordOptions) {
+      const normalizedKey = normalizeTurnKey(turnKey);
+      const bucket = ensureBucket(threadId);
+      if (bucket === undefined) {
+        return { ok: false, reason: "capacity_exhausted" };
       }
-      return { ok: true, state: snapshotEntry(entry) };
+      const nonceEntry = ensureNonceEntry(bucket, normalizedKey);
+      if (recordOptions?.forceTaint === true || isUntrustedRemoteContentTool(toolName)) {
+        const entry = ensureTaintedTurnEntry(bucket, threadId, normalizedKey);
+        applyTaint(entry, toolName);
+        bucket.inheritedTaint = entry;
+        return { ok: true, state: snapshotEntry(entry) };
+      }
+      const existing = bucket.taintedTurns.get(normalizedKey);
+      if (existing !== undefined) {
+        return { ok: true, state: snapshotEntry(existing) };
+      }
+      return {
+        ok: true,
+        state: {
+          threadId,
+          turnKey: normalizedKey,
+          taintedByRemoteData: false,
+          taintNonce: nonceEntry.nonce,
+          taintedTools: [],
+          taintedAtMs: null,
+          taintCount: 0,
+        },
+      };
     },
     markThreadConservativelyTainted(threadId, toolName) {
-      const bucket = ensureBucket(threadId, DEFAULT_TURN_KEY);
+      const bucket = ensureBucket(threadId);
       if (bucket === undefined) {
         return { ok: false, reason: "capacity_exhausted" };
       }
@@ -466,7 +579,7 @@ export function createTurnTaintGuard(options?: {
         bucket.conservativeTaint = {
           threadId,
           turnKey: DEFAULT_TURN_KEY,
-          taintedByRemoteData: false,
+          taintedByRemoteData: true,
           taintNonce: nextNonce(),
           taintedTools: [],
           taintedAtMs: null,
@@ -474,25 +587,36 @@ export function createTurnTaintGuard(options?: {
         };
       }
       applyTaint(bucket.conservativeTaint, toolName);
+      bucket.inheritedTaint = bucket.conservativeTaint;
       return { ok: true, state: snapshotEntry(bucket.conservativeTaint) };
     },
-    propagateAgentSendTaint(targetThreadId, targetTurnKey, sourceThreadId) {
-      const normalizedKey = normalizeTurnKey(targetTurnKey);
-      const bucket = ensureBucket(targetThreadId, normalizedKey);
+    reserveAgentSendTaint(targetThreadId, input) {
+      const bucket = ensureBucket(targetThreadId);
       if (bucket === undefined) {
         return { ok: false, reason: "capacity_exhausted" };
       }
-      const entry = ensureTurnEntry(bucket, targetThreadId, normalizedKey);
-      applyTaint(entry, `thread_send:${sourceThreadId}`);
-      return { ok: true, state: snapshotEntry(entry) };
+      const label = `thread_send:${input.sourceThreadId}`;
+      const msgEntry = ensureTaintedTurnEntry(bucket, targetThreadId, input.messageId);
+      applyTaint(msgEntry, label);
+      if (input.activeTargetTurnKey && input.activeTargetTurnKey.length > 0) {
+        const activeEntry = ensureTaintedTurnEntry(
+          bucket,
+          targetThreadId,
+          input.activeTargetTurnKey,
+        );
+        applyTaint(activeEntry, label);
+      }
+      bucket.pendingAgentTaint = msgEntry;
+      bucket.inheritedTaint = msgEntry;
+      return { ok: true, state: snapshotEntry(msgEntry) };
     },
     getOrCreateTurnNonce(threadId, turnKey) {
       const normalizedKey = normalizeTurnKey(turnKey);
-      const bucket = ensureBucket(threadId, normalizedKey);
+      const bucket = ensureBucket(threadId);
       if (bucket === undefined) {
         return nextNonce();
       }
-      return ensureTurnEntry(bucket, threadId, normalizedKey).taintNonce;
+      return ensureNonceEntry(bucket, normalizedKey).nonce;
     },
     getState(threadId, turnKey, queryOptions) {
       const existing = getMatchingEntry(threadId, turnKey, queryOptions);
@@ -510,26 +634,15 @@ export function createTurnTaintGuard(options?: {
       if (existing === undefined && !makeRoomForNewThread(threadId)) {
         return;
       }
-      const bucket: ThreadTurnBucket = {
-        latestTurnKey: nextTurnKey,
+      const freshBucket: ThreadTurnBucket = {
+        nonces: new Map([[nextTurnKey, { nonce: nextNonce(), inFlightCount: 0 }]]),
+        taintedTurns: new Map(),
+        inheritedTaint: null,
+        pendingAgentTaint: null,
         conservativeTaint: null,
-        turns: new Map([
-          [
-            nextTurnKey,
-            {
-              threadId,
-              turnKey: nextTurnKey,
-              taintedByRemoteData: false,
-              taintNonce: nextNonce(),
-              taintedTools: [],
-              taintedAtMs: null,
-              taintCount: 0,
-            },
-          ],
-        ]),
       };
       buckets.delete(threadId);
-      buckets.set(threadId, bucket);
+      buckets.set(threadId, freshBucket);
     },
     clearThread(threadId) {
       buckets.delete(threadId);

@@ -39,6 +39,7 @@ import * as Git from "../vcs/GitVcsDriver.ts";
 import {
   createTurnTaintGuard,
   HIGH_RISK_TAINT_SECRET_WARNING,
+  resolveTurnAttributionEffect,
   type TurnKeyMessageLike,
   TurnTaintGuard,
 } from "../workspace/TurnTaintGuard.ts";
@@ -280,11 +281,19 @@ it.effect(
         }
 
         // Quota failover continuation: RUN_1 is completed (filtered out by ACTIVE_RUN_STATUSES),
-        // yet ancestor walk via runIds resolves MSG_1 and preserves taint.
-        currentRuns = [
-          { ...initialRun, status: "completed" },
-          makeRun(RUN_FAILOVER, 2, MSG_FAILOVER, NODE_2, { quotaFailoverOfRunId: RUN_1 }),
-        ];
+        // yet ancestor walk via runIds resolves exact ancestor MSG_1 and preserves taint.
+        const failoverRun = makeRun(RUN_FAILOVER, 2, MSG_FAILOVER, NODE_2, {
+          quotaFailoverOfRunId: RUN_1,
+        });
+        currentRuns = [{ ...initialRun, status: "completed" }, failoverRun];
+        const threadsSvc = yield* Threads.ThreadManagementService;
+        const resolvedFailover = yield* resolveTurnAttributionEffect(
+          threadsSvc,
+          THREAD_ID,
+          failoverRun,
+          [failoverRun],
+        );
+        expect(resolvedFailover).toEqual({ ok: true, turnKey: MSG_1, isHumanOrigin: true });
         const failoverUpdateRes = yield* mcp
           .updateScheduledTask(scope, {
             scheduledTaskId: created.scheduledTaskId,

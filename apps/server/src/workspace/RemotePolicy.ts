@@ -5137,14 +5137,21 @@ export function parseZxczV1InitCapabilities(
 
 const MAX_UNTRUSTED_ERROR_FRAME_DEPTH = 6;
 const MAX_UNTRUSTED_ERROR_FALLBACK_CHARS = 4096;
+const MAX_UNTRUSTED_ERROR_TOTAL_NODES = 128;
+const MAX_UNTRUSTED_ERROR_TOTAL_CHARS = 16_384;
 
-function serializeBoundedUntrustedFallback(value: unknown): string {
+interface UntrustedErrorFrameBudget {
+  nodesRemaining: number;
+  charsRemaining: number;
+}
+
+function serializeBoundedUntrustedFallback(value: unknown, maxChars: number): string {
+  const limit = Math.max(0, Math.min(maxChars, MAX_UNTRUSTED_ERROR_FALLBACK_CHARS));
+  if (limit === 0) return "...[truncated]";
   try {
     const raw = JSON.stringify(value);
-    if (typeof raw !== "string") return String(value);
-    return raw.length > MAX_UNTRUSTED_ERROR_FALLBACK_CHARS
-      ? `${raw.slice(0, MAX_UNTRUSTED_ERROR_FALLBACK_CHARS)}...[truncated]`
-      : raw;
+    if (typeof raw !== "string") return String(value).slice(0, limit);
+    return raw.length > limit ? `${raw.slice(0, limit)}...[truncated]` : raw;
   } catch {
     return "[unserializable_remote_error]";
   }
@@ -5196,23 +5203,50 @@ function frameUntrustedErrorForModel(
   toolName: string,
   nonce: string,
   depth = 0,
+  budget: UntrustedErrorFrameBudget = {
+    nodesRemaining: MAX_UNTRUSTED_ERROR_TOTAL_NODES,
+    charsRemaining: MAX_UNTRUSTED_ERROR_TOTAL_CHARS,
+  },
 ): unknown {
   if (typeof error === "string") {
-    return wrapUntrustedRemoteText(error, toolName, nonce);
+    if (budget.charsRemaining <= 0) {
+      return wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+    }
+    const bounded =
+      error.length > budget.charsRemaining
+        ? `${error.slice(0, budget.charsRemaining)}...[truncated]`
+        : error;
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - error.length);
+    return wrapUntrustedRemoteText(bounded, toolName, nonce);
   }
   if (error === null || typeof error !== "object") {
     return error;
   }
-  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH) {
-    return wrapUntrustedRemoteText(serializeBoundedUntrustedFallback(error), toolName, nonce);
+  if (depth >= MAX_UNTRUSTED_ERROR_FRAME_DEPTH || budget.nodesRemaining <= 0) {
+    const serialized = serializeBoundedUntrustedFallback(error, budget.charsRemaining);
+    budget.charsRemaining = Math.max(0, budget.charsRemaining - serialized.length);
+    return wrapUntrustedRemoteText(serialized, toolName, nonce);
   }
+  budget.nodesRemaining -= 1;
   if (Array.isArray(error)) {
-    return error.map((entry) => frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1));
+    const out: Array<unknown> = [];
+    for (const entry of error) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push(wrapUntrustedRemoteText("...[truncated]", toolName, nonce));
+        break;
+      }
+      out.push(frameUntrustedErrorForModel(entry, toolName, nonce, depth + 1, budget));
+    }
+    return out;
   }
   const recordError = error as Record<string, unknown>;
   const framed: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(recordError)) {
-    framed[key] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1);
+    if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+      framed._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
+      break;
+    }
+    framed[key] = frameUntrustedErrorForModel(value, toolName, nonce, depth + 1, budget);
   }
   return framed;
 }
@@ -5234,6 +5268,9 @@ function frameUntrustedModelResult(
   }
   const frameNonce = nonce ?? getActiveTurnNonce() ?? generateUntrustedDataNonce();
   const framed: Record<string, unknown> = { ...modelResult };
+  if (forceErrorFrame) {
+    framed.isError = true;
+  }
   if (
     framed.error !== undefined &&
     framed.error !== null &&

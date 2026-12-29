@@ -4416,6 +4416,38 @@ const make = Effect.gen(function* () {
           requestKey: key,
           operation: "thread-send",
         });
+        const callerTaintState = yield* resolveTurnTaintState(parent);
+        if (callerTaintState?.taintedByRemoteData === true && parent !== undefined) {
+          const targetActiveTurnKey = yield* threadManagement
+            .getThreadRecords(input.threadId, ["runs"], {
+              runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
+              messageRoles: [],
+              turnItemTypes: [],
+            })
+            .pipe(
+              Effect.flatMap((records) =>
+                resolveTurnAttributionEffect(
+                  threadManagement,
+                  input.threadId,
+                  ThreadManagementService.latestActiveRun(records),
+                  records.runs,
+                ),
+              ),
+              Effect.map((attribution) => (attribution.ok ? attribution.turnKey : undefined)),
+              Effect.orElseSucceed(() => undefined),
+            );
+          const reserved = turnTaintGuard.reserveAgentSendTaint(input.threadId, {
+            messageId,
+            activeTargetTurnKey: targetActiveTurnKey,
+            sourceThreadId: parent.thread.id,
+          });
+          if (!reserved.ok) {
+            return yield* failure(
+              "capability_denied",
+              "Cannot dispatch thread_send from a tainted turn because turn taint guard capacity is exhausted.",
+            );
+          }
+        }
         const result = yield* threadManagement
           .sendToThread({
             projectId: target.thread.projectId,
@@ -4452,10 +4484,6 @@ const make = Effect.gen(function* () {
                   ),
             ),
           );
-        const callerTaintState = yield* resolveTurnTaintState(parent);
-        if (callerTaintState?.taintedByRemoteData === true && parent !== undefined) {
-          turnTaintGuard.propagateAgentSendTaint(input.threadId, messageId, parent.thread.id);
-        }
         // The key alone names the send, so a replay under it would drop a different message unseen.
         // Compare with what the first send stored, not the message a user may since have edited;
         // with its events pruned, the replay stands.
