@@ -5178,6 +5178,15 @@ function frameBoundedUntrustedText(
   return wrapUntrustedRemoteText(bounded, toolName, nonce);
 }
 
+const SAFE_MCP_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "image",
+  "audio",
+  "resource",
+  "resource_link",
+]);
+const SAFE_MCP_MIME_TYPE_PATTERN = /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/;
+
 function frameUntrustedContentForModel(
   content: unknown,
   toolName: string,
@@ -5218,7 +5227,20 @@ function frameUntrustedContentForModel(
               : key;
           budget.nodesRemaining -= 1;
           budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
-          if (key === "text" && typeof value === "string") {
+          if (key === "type" && typeof value === "string" && SAFE_MCP_CONTENT_TYPES.has(value)) {
+            budget.nodesRemaining -= 1;
+            budget.charsRemaining = Math.max(0, budget.charsRemaining - value.length);
+            framedItem[safeKey] = value;
+          } else if (
+            key === "mimeType" &&
+            typeof value === "string" &&
+            value.length <= 128 &&
+            SAFE_MCP_MIME_TYPE_PATTERN.test(value)
+          ) {
+            budget.nodesRemaining -= 1;
+            budget.charsRemaining = Math.max(0, budget.charsRemaining - value.length);
+            framedItem[safeKey] = value;
+          } else if (key === "text" && typeof value === "string") {
             framedItem[safeKey] = frameBoundedUntrustedText(value, toolName, nonce, budget);
           } else {
             framedItem[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, 1, budget);

@@ -626,8 +626,9 @@ export function createTurnTaintGuard(options?: {
       !hasInFlightCalls(bucket) &&
       allPendingSupersededByHuman(bucket, queryOptions.originCreatedAtMs)
     ) {
+      // Clear only implicit thread-level inheritance & superseded pending reservations;
+      // preserve explicitly registered messageId entries in `taintedTurns` for queued agent turns.
       bucket.pendingAgentReservations.clear();
-      bucket.taintedTurns.clear();
       bucket.inheritedTaint = null;
       return undefined;
     }
@@ -644,10 +645,9 @@ export function createTurnTaintGuard(options?: {
       return bucket.inheritedTaint;
     }
 
-    // Verified human turn with a new turnKey starts clean and can retire superseded history
-    // once no remote tool calls are in flight on this thread.
+    // Verified human turn with a new turnKey clears implicit thread-level inheritance once
+    // no calls are in flight, while keeping explicit queued messageId taint entries intact.
     if (queryOptions?.isHumanOrigin === true && !hasInFlightCalls(bucket)) {
-      bucket.taintedTurns.clear();
       bucket.inheritedTaint = null;
     }
 
@@ -799,9 +799,8 @@ export function createTurnTaintGuard(options?: {
           if (removed === undefined) return;
           removed.inFlight = false;
           currentBucket.pendingAgentReservations.delete(reservationId);
-          if (removed.createdMsgEntry && msgEntry.taintCount === 1) {
-            currentBucket.taintedTurns.delete(input.messageId);
-          }
+          // Keep the pre-generated `input.messageId` in bounded `taintedTurns` fail-closed
+          // in case `sendToThread` dispatched the message before a post-dispatch read error.
           if (activeKey !== undefined && createdActiveEntry) {
             const active = currentBucket.taintedTurns.get(activeKey);
             if (active !== undefined && active.taintCount === 1) {

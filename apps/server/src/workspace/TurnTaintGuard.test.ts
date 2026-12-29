@@ -244,6 +244,20 @@ describe("TurnTaintGuard", () => {
     expect(framed.content[0]?.text).toContain("...[truncated]");
     expect(JSON.stringify(framed).length).toBeLessThanOrEqual(16_384);
 
+    // Short isError: true MCP CallToolResult preserves protocol `type: "text"` unwrapped while framing `text`.
+    const shortError = stripStructuredContentForModel(
+      {
+        isError: true,
+        content: [{ type: "text", text: "permission denied" }],
+      },
+      { toolName: "stop_job", nonce: "0123456789abcdef" },
+    ) as { isError: boolean; content: Array<{ type: string; text: string }> };
+    expect(shortError.isError).toBe(true);
+    expect(shortError.content[0]?.type).toBe("text");
+    expect(shortError.content[0]?.text).toBe(
+      '<zxcz_untrusted_data tool="stop_job" nonce="0123456789abcdef">permission denied</zxcz_untrusted_data>',
+    );
+
     // Oversized object key + non-text content fields (resource_link description/uri/_meta) must also stay <= 16,384 chars.
     const hugeKey = "K".repeat(25_000);
     const hugeErrorEnvelope = stripStructuredContentForModel(
@@ -281,7 +295,8 @@ describe("TurnTaintGuard", () => {
       expect(guard.isTainted("thread-target", "msg-live")).toBe(true);
       reserved.rollback();
       expect(guard.isTainted("thread-target", "msg-live")).toBe(false);
-      expect(guard.isTainted("thread-target", "msg-agent-fail")).toBe(false);
+      // Rollback frees the in-flight reservation slot while keeping explicit messageId taint fail-closed.
+      expect(guard.isTainted("thread-target", "msg-agent-fail")).toBe(true);
     }
 
     clock = 10_000;
@@ -298,14 +313,14 @@ describe("TurnTaintGuard", () => {
       }),
     ).toBe(true);
     if (inflight.ok) inflight.commit();
-    // After commit, the target messageId remains tainted, while a subsequent human turn starts clean.
-    expect(guard.isTainted("thread-target", "msg-agent-inflight")).toBe(true);
+    // An earlier human turn starting first clears implicit inheritance but MUST NOT wipe queued agent messageId taint.
     expect(
       guard.isTainted("thread-target", "msg-human-after-commit", {
         isHumanOrigin: true,
         originCreatedAtMs: 10_500,
       }),
     ).toBe(false);
+    expect(guard.isTainted("thread-target", "msg-agent-inflight")).toBe(true);
 
     // >8 sequential committed tainted thread_send calls must never exhaust pending reservation capacity.
     for (let i = 0; i < 12; i += 1) {
