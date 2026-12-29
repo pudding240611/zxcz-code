@@ -24,6 +24,7 @@ import * as ServerConfig from "../config.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   withCheckpointRestoreReservation,
@@ -48,6 +49,37 @@ export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 export const REMOTE_ROLLBACK_DISABLED_MESSAGE =
   "Local checkpoints and rollback are disabled for remote workspace projects.";
+
+const REMOTE_USER_FACING_ROLLBACK_MESSAGES = new Set([
+  REMOTE_ROLLBACK_DISABLED_MESSAGE,
+  RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE,
+  RemoteGitAdapter.REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE,
+  RemoteGitAdapter.REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE,
+  RemoteGitAdapter.REMOTE_ROLLBACK_READ_ONLY_MESSAGE,
+]);
+
+export interface RemoteCheckpointRollbackHooksShape {
+  readonly hasActiveRemoteJobs: (threadId: ThreadId) => boolean;
+  readonly holdsWriteLock: (threadId: ThreadId) => boolean;
+  readonly transportOptions?: RemoteGitAdapter.RemoteGitTransportOptions | undefined;
+}
+
+export class RemoteCheckpointRollbackHooks extends Context.Service<
+  RemoteCheckpointRollbackHooks,
+  RemoteCheckpointRollbackHooksShape
+>()("t3/orchestration-v2/CheckpointRollbackService/RemoteCheckpointRollbackHooks") {}
+
+export function makeRemoteCheckpointRollbackHooks(
+  routes: RemoteBinding.RemoteRoutes,
+  transportOptions?: RemoteGitAdapter.RemoteGitTransportOptions,
+): RemoteCheckpointRollbackHooksShape {
+  return {
+    hasActiveRemoteJobs: (threadId) =>
+      routes.hasActiveOrUnconfirmedJobs(threadId) || routes.isWriteHandedOff(threadId),
+    holdsWriteLock: (threadId) => routes.holdsWriteLock(threadId),
+    ...(transportOptions !== undefined ? { transportOptions } : {}),
+  };
+}
 
 export class CheckpointRollbackExecutionError extends Schema.TaggedError<CheckpointRollbackExecutionError>()(
   "CheckpointRollbackExecutionError",
@@ -93,8 +125,11 @@ const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeilingErro
  */
 export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionError): string {
   if (isRuntimePolicyAboveCeilingError(error.cause)) return error.cause.message;
-  if (error.cause instanceof Error && error.cause.message === REMOTE_ROLLBACK_DISABLED_MESSAGE) {
-    return REMOTE_ROLLBACK_DISABLED_MESSAGE;
+  if (
+    error.cause instanceof Error &&
+    REMOTE_USER_FACING_ROLLBACK_MESSAGES.has(error.cause.message)
+  ) {
+    return error.cause.message;
   }
   const restoreCause = isCheckpointRestoreError(error.cause) ? error.cause.cause : undefined;
   return isVcsProcessExitError(restoreCause) && restoreCause.detail === GIT_INDEX_LOCKED_DETAIL
@@ -153,6 +188,7 @@ export const layer: Layer.Layer<
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const remoteHooks = yield* Effect.serviceOption(RemoteCheckpointRollbackHooks);
 
     const execute = Effect.fn("orchestrationV2.checkpointRollback.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -171,7 +207,7 @@ export const layer: Layer.Layer<
         Effect.provideService(Path.Path, path),
         Effect.option,
       );
-      if (
+      const isRemoteWorkspace =
         Option.isNone(rollbackProject) ||
         Option.isNone(rollbackBindings) ||
         RemoteBinding.isRemoteProjectOrPlaceholder(
@@ -179,8 +215,12 @@ export const layer: Layer.Layer<
           context.thread.projectId,
           Option.getOrUndefined(rollbackProject.value)?.workspaceRoot,
           context.thread.worktreePath,
-        )
-      ) {
+        );
+      const remotePlaceholderCwd =
+        Option.isSome(rollbackProject) && Option.isSome(rollbackProject.value)
+          ? rollbackProject.value.value.workspaceRoot
+          : undefined;
+      if (isRemoteWorkspace && (Option.isNone(remoteHooks) || remotePlaceholderCwd === undefined)) {
         return yield* new CheckpointRollbackExecutionError({
           reason: "rollback-target-invalid",
           threadId: input.threadId,
@@ -188,6 +228,27 @@ export const layer: Layer.Layer<
           checkpointId: input.checkpointId,
           cause: new Error(REMOTE_ROLLBACK_DISABLED_MESSAGE),
         });
+      }
+      if (isRemoteWorkspace && Option.isSome(remoteHooks)) {
+        // Gate remote rollback before mutating provider conversation state: require zero active jobs & held write lock.
+        if (remoteHooks.value.hasActiveRemoteJobs(input.threadId)) {
+          return yield* new CheckpointRollbackExecutionError({
+            reason: "rollback-target-invalid",
+            threadId: input.threadId,
+            providerThreadId: input.providerThreadId,
+            checkpointId: input.checkpointId,
+            cause: new Error(RemoteGitAdapter.REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE),
+          });
+        }
+        if (input.restoreFiles !== false && !remoteHooks.value.holdsWriteLock(input.threadId)) {
+          return yield* new CheckpointRollbackExecutionError({
+            reason: "rollback-target-invalid",
+            threadId: input.threadId,
+            providerThreadId: input.providerThreadId,
+            checkpointId: input.checkpointId,
+            cause: new Error(RemoteGitAdapter.REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE),
+          });
+        }
       }
       if (context.hasActiveRun === true) {
         return yield* new CheckpointRollbackExecutionError({
@@ -294,7 +355,7 @@ export const layer: Layer.Layer<
           checkpointId: input.checkpointId,
         });
 
-      if (taskFolder !== null && branch != null) {
+      if (!isRemoteWorkspace && taskFolder !== null && branch != null) {
         // Cleanup can remove any of the folder's checkouts; the linked project folder has none.
         yield* taskFolders.restore({
           taskFolder,
@@ -311,7 +372,7 @@ export const layer: Layer.Layer<
               ),
             ),
         });
-      } else if (worktreePath != null && branch != null) {
+      } else if (!isRemoteWorkspace && worktreePath != null && branch != null) {
         // Recreated only where the server would have made it, as turn start does.
         // A failed removal can leave the folder without its checkout; only a file restore replaces it.
         const leftover =
@@ -374,11 +435,11 @@ export const layer: Layer.Layer<
         }
       }
 
-      if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
+      if (!isRemoteWorkspace && restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       // Before the provider conversation changes: a rewind with nothing to restore is refused.
       const readable =
-        restoreFiles && taskFolder !== null
+        !isRemoteWorkspace && restoreFiles && taskFolder !== null
           ? yield* checkpoints.repositoryScopesIfReadable({
               rootScope: scope,
               projectId: context.thread.projectId,
@@ -430,6 +491,38 @@ export const layer: Layer.Layer<
       ];
       if (restoreFiles && restoreTargets.length === 0) return yield* invalidTarget();
 
+      // Negotiate remote_checkpoints capability before mutating provider conversation state so
+      // legacy runners fail closed without rewinding the provider thread.
+      if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
+        const supported = yield* RemoteGitAdapter.probeRemoteCheckpointsSupportedIfRemote(
+          remotePlaceholderCwd,
+          remoteHooks.value.transportOptions,
+        ).pipe(
+          Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.mapError(
+            (err) =>
+              new CheckpointRollbackExecutionError({
+                reason: "rollback-target-invalid",
+                threadId: input.threadId,
+                providerThreadId: input.providerThreadId,
+                checkpointId: input.checkpointId,
+                cause: new Error(err.detail),
+              }),
+          ),
+        );
+        if (supported !== true) {
+          return yield* new CheckpointRollbackExecutionError({
+            reason: "rollback-target-invalid",
+            threadId: input.threadId,
+            providerThreadId: input.providerThreadId,
+            checkpointId: input.checkpointId,
+            cause: new Error(RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE),
+          });
+        }
+      }
+
       const modelSelection = context.thread.modelSelection;
       const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
         thread: context.thread,
@@ -469,7 +562,43 @@ export const layer: Layer.Layer<
               providerThreadTurns,
             });
       if (restoreFiles) {
-        yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
+        if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
+          const remoteRestored = yield* RemoteGitAdapter.restoreRemoteCheckpointIfRemote(
+            {
+              cwd: remotePlaceholderCwd,
+              threadId: input.threadId,
+              checkpointId: checkpoint.id,
+              hasActiveRemoteJobs: remoteHooks.value.hasActiveRemoteJobs(input.threadId),
+              holdsWriteLock: remoteHooks.value.holdsWriteLock(input.threadId),
+            },
+            remoteHooks.value.transportOptions,
+          ).pipe(
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.mapError(
+              (err) =>
+                new CheckpointRollbackExecutionError({
+                  reason: "rollback-target-invalid",
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThreadId,
+                  checkpointId: input.checkpointId,
+                  cause: new Error(err.detail),
+                }),
+            ),
+          );
+          if (remoteRestored === null) {
+            return yield* new CheckpointRollbackExecutionError({
+              reason: "rollback-target-invalid",
+              threadId: input.threadId,
+              providerThreadId: input.providerThreadId,
+              checkpointId: input.checkpointId,
+              cause: new Error(REMOTE_ROLLBACK_DISABLED_MESSAGE),
+            });
+          }
+        } else {
+          yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
+        }
       }
       // Lock against full-row thread writes that could restore the old native session after rollback.
       const committed = yield* threadCommands.withLock(
@@ -598,13 +727,36 @@ export const layer: Layer.Layer<
         (stale) => stale.scopeId === scope.id && stale.status !== "missing",
       );
       if (staleScopeCheckpoints.length > 0) {
-        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleScopeCheckpoints });
+        if (isRemoteWorkspace && Option.isSome(remoteHooks) && remotePlaceholderCwd !== undefined) {
+          yield* RemoteGitAdapter.deleteRemoteCheckpointsIfRemote(
+            {
+              cwd: remotePlaceholderCwd,
+              threadId: input.threadId,
+              checkpointIds: staleScopeCheckpoints.map((stale) => stale.id),
+            },
+            remoteHooks.value.transportOptions,
+          ).pipe(
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.catch((err) =>
+              Effect.logWarning("Failed to delete stale remote checkpoints after rollback", {
+                threadId: input.threadId,
+                detail: err.detail,
+              }),
+            ),
+          );
+        } else {
+          yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleScopeCheckpoints });
+        }
       }
-      yield* checkpoints.discardRepositorySnapshots({
-        rootScope: scope,
-        thread: committed.thread,
-        ordinals: committed.runsToRollback.map((run) => run.ordinal),
-      });
+      if (!isRemoteWorkspace) {
+        yield* checkpoints.discardRepositorySnapshots({
+          rootScope: scope,
+          thread: committed.thread,
+          ordinals: committed.runsToRollback.map((run) => run.ordinal),
+        });
+      }
     });
 
     return CheckpointRollbackServiceV2.of({

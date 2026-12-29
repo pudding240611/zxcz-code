@@ -37,6 +37,9 @@ import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import { resolveCodexRollbackTurnCount } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteGitAdapter from "../workspace/RemoteGitAdapter.ts";
+import { remoteWorkspaceBindingFile } from "../auth/serverInternalPaths.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1279,4 +1282,255 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
         }),
     );
   },
+);
+
+it.effect(
+  "negotiates remote_checkpoints via RemoteCheckpointRollbackHooks before mutating provider session and never falls back to local restore",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const p = yield* Path.Path;
+      const baseDir = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-cp-rb-remote-" }),
+      );
+      const stateDir = p.join(baseDir, "userdata");
+      const secretsDir = p.join(stateDir, "secrets");
+      const projectId = ProjectId.make("proj_rb_remote");
+      const placeholder = p.join(baseDir, ".zxcz-remote", projectId);
+      yield* fs.makeDirectory(placeholder, { recursive: true });
+      yield* fs.chmod(placeholder, 0o555);
+      yield* fs.makeDirectory(secretsDir, { recursive: true });
+      const tokenFile = p.join(secretsDir, `workspace-${projectId}.token`);
+      yield* fs.writeFileString(tokenFile, "tok_rb_secret\n");
+      yield* fs.chmod(tokenFile, 0o600);
+      const binding: RemoteBinding.RemoteBinding = {
+        workspaceKind: "remote",
+        backend: "mcp",
+        mcpEndpoint: "http://127.0.0.1:18443/mcp",
+        remoteProject: "agent:seattle:rbdemo",
+        runnerId: "seattle",
+        access: "write",
+      };
+      yield* fs.writeFileString(
+        p.join(stateDir, remoteWorkspaceBindingFile),
+        JSON.stringify({ projects: { [projectId]: binding } }),
+      );
+
+      const now = DateTime.makeUnsafe("2026-06-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread-rb-remote");
+      const providerThreadId = ProviderThreadId.make("pt-rb-remote");
+      const scopeId = CheckpointScopeId.make("scope-rb-remote");
+      const cpId = CheckpointId.make("cp-rb-1");
+      const staleCpId = CheckpointId.make("cp-rb-2");
+      const routes = new RemoteBinding.RemoteRoutes();
+      const releaseWriteLock = routes.bind(threadId, binding, {
+        handle: async () => ({}),
+        close: () => {},
+        hasPendingStopWork: () => false,
+      });
+
+      let rollbackThreadCalls = 0;
+      let localRestoreCalls = 0;
+      const remoteRpcCalls: string[] = [];
+
+      const makeTransport = (remoteCheckpoints: boolean): typeof fetch =>
+        (async (_input: string | URL | Request, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            id?: number;
+            method?: string;
+            params?: { name?: string; arguments?: Record<string, unknown> };
+          };
+          const jsonResp = (result: unknown) =>
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }), {
+              status: 200,
+              headers: { "content-type": "application/json", "mcp-session-id": "sess-rb" },
+            });
+          if (body.method === "initialize") {
+            return jsonResp({
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                experimental: {
+                  zxcz: {
+                    surface: "zxcz-v1",
+                    current_admission_seq: 1,
+                    supported_tools: [
+                      "capture_checkpoint",
+                      "restore_checkpoint",
+                      "delete_checkpoints",
+                    ],
+                    git_snapshot: true,
+                    multi_repo: false,
+                    ...(remoteCheckpoints ? { remote_checkpoints: true } : {}),
+                  },
+                },
+              },
+            });
+          }
+          if (body.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (body.method === "tools/call") {
+            const name = body.params?.name ?? "";
+            remoteRpcCalls.push(name);
+            if (name === "restore_checkpoint") {
+              return jsonResp({
+                isError: false,
+                structuredContent: {
+                  success: true,
+                  output: { checkpoint_id: cpId, restored: true },
+                  error: null,
+                },
+                content: [{ type: "text", text: "{}" }],
+              });
+            }
+            if (name === "delete_checkpoints") {
+              return jsonResp({
+                isError: false,
+                structuredContent: {
+                  success: true,
+                  output: { deleted: [staleCpId] },
+                  error: null,
+                },
+                content: [{ type: "text", text: "{}" }],
+              });
+            }
+          }
+          return jsonResp({});
+        }) as typeof fetch;
+
+      const runWithTransport = (remoteCheckpoints: boolean) => {
+        const hooks = CheckpointRollbackService.makeRemoteCheckpointRollbackHooks(routes, {
+          transport: makeTransport(remoteCheckpoints),
+          enableSessionPool: false,
+        });
+        const baseServiceLayer = CheckpointRollbackService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                stateDir,
+                secretsDir,
+              } as unknown as ServerConfig.ServerConfig["Service"]),
+              Layer.succeed(CheckpointRollbackService.RemoteCheckpointRollbackHooks, hooks),
+              Layer.mock(CheckpointService.CheckpointServiceV2)({
+                restore: () => {
+                  localRestoreCalls += 1;
+                  return Effect.void;
+                },
+                deleteStaleRefs: () => Effect.void,
+                discardRepositorySnapshots: () => Effect.void,
+                repositoryScopesIfReadable: () => Effect.succeed([]),
+              }),
+              Layer.mock(GitWorkflow.GitWorkflowService)({}),
+              Layer.mock(EventSink.EventSinkV2)({ write: () => Effect.succeed([]) }),
+              Layer.mock(IdAllocator.IdAllocatorV2)({
+                allocate: { event: () => Effect.succeed("evt-rb" as never) },
+              } as never),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () =>
+                  Effect.succeed({
+                    id: threadId,
+                    projectId,
+                    worktreePath: null,
+                    branch: null,
+                    deletedAt: null,
+                  } as never),
+                getCheckpointRollbackContext: () =>
+                  Effect.succeed({
+                    thread: {
+                      id: threadId,
+                      projectId,
+                      worktreePath: null,
+                      branch: null,
+                      deletedAt: null,
+                      activeProviderThreadId: providerThreadId,
+                      providerInstanceId: "inst-1",
+                      modelSelection: { instanceId: "inst-1", provider: "codex", model: "m" },
+                    },
+                    hasActiveRun: false,
+                    providerThread: {
+                      id: providerThreadId,
+                      providerSessionId: "sess-1",
+                      providerInstanceId: "inst-1",
+                      driver: "codex",
+                      createdAt: now,
+                    },
+                    checkpoint: {
+                      id: cpId,
+                      scopeId,
+                      status: "ready",
+                      appRunOrdinal: 0,
+                      ordinalWithinScope: 0,
+                      runId: null,
+                    },
+                    scope: { id: scopeId, repositoryPath: null, cwd: placeholder },
+                    targetAttempt: undefined,
+                    providerTurns: [],
+                    rolledBackAttemptIds: [],
+                    runsToRollback: [
+                      { id: "run-1", ordinal: 1, rootNodeId: null, providerInstanceId: "inst-1" },
+                    ],
+                    rootNodes: [],
+                    staleCheckpoints: [
+                      {
+                        id: staleCpId,
+                        scopeId,
+                        status: "ready",
+                        runId: "run-1",
+                        nodeId: "node-1",
+                      },
+                    ],
+                  } as never),
+              }),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                open: () =>
+                  Effect.succeed({
+                    rollbackThread: ({ providerThread }: { providerThread: unknown }) => {
+                      rollbackThreadCalls += 1;
+                      return Effect.succeed({ providerThread });
+                    },
+                  } as never),
+              }),
+              Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                resolve: () => Effect.succeed({} as never),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.succeedSome({ id: projectId, workspaceRoot: placeholder } as never),
+              }),
+              Layer.mock(ServerSettings.ServerSettingsService)({} as never),
+              layerNoTaskFolders,
+              Layer.mock(ThreadCommandExecutor.ThreadCommandExecutor)({
+                withLock: <A, E, R>(_id: ThreadId, eff: Effect.Effect<A, E, R>) => eff,
+              }),
+            ),
+          ),
+        );
+        return Effect.gen(function* () {
+          const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+          return yield* service.execute({
+            threadId,
+            providerThreadId,
+            scopeId,
+            checkpointId: cpId,
+          });
+        }).pipe(Effect.provide(baseServiceLayer));
+      };
+
+      // 1. Legacy runner fails closed BEFORE calling rollbackThread or local restore.
+      const legacyErr = yield* Effect.flip(runWithTransport(false));
+      assert.equal(
+        CheckpointRollbackService.rollbackFailureClientMessage(legacyErr),
+        RemoteGitAdapter.REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE,
+      );
+      assert.equal(rollbackThreadCalls, 0);
+      assert.equal(localRestoreCalls, 0);
+
+      // 2. Capable runner executes remote restore_checkpoint + delete_checkpoints and never calls local restore.
+      yield* runWithTransport(true);
+      assert.equal(rollbackThreadCalls, 1);
+      assert.equal(localRestoreCalls, 0);
+      assert.deepEqual(remoteRpcCalls, ["restore_checkpoint", "delete_checkpoints"]);
+
+      releaseWriteLock();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

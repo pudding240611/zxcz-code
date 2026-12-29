@@ -61,6 +61,7 @@ const persistedUnsettledWorkspaceSchema = Schema.Struct({
   }),
   projectId: Schema.optional(ProjectId),
   cwd: Schema.optional(Schema.String),
+  worktreeId: Schema.optional(Schema.String),
   ownerRunId: Schema.optional(RunId),
   activeJobIds: Schema.Array(Schema.String),
   ownedJobIds: Schema.optional(Schema.Array(Schema.String)),
@@ -101,6 +102,7 @@ export interface RemoteRoutesOptions {
   readonly connectPersisted?: PersistedRemoteWorkspaceConnector | undefined;
   readonly onPersistenceError?: ((operation: "load" | "save", error: unknown) => void) | undefined;
   readonly maxConfirmedStops?: number | undefined;
+  readonly maxWriteLockQueueSize?: number | undefined;
   readonly diag?: RemoteDiagSink | undefined;
 }
 
@@ -152,6 +154,7 @@ function isValidPersistedEntry(entry: PersistedUnsettledRemoteWorkspace): boolea
     return false;
   }
   if (entry.projectId !== undefined && !SAFE_PROJECT_ID.test(entry.projectId)) return false;
+  if (entry.worktreeId !== undefined && !isSafeSegment(entry.worktreeId)) return false;
   if (entry.cwd !== undefined) {
     const pid = entry.projectId ?? NodePath.basename(entry.cwd);
     if (!isValidPlaceholderPath(entry.cwd, pid)) {
@@ -300,14 +303,18 @@ export function makeFileBackedRemoteRoutesPersistence(input: {
       throw corrupt("invalid_schema", error);
     }
     const seenThreads = new Set<ThreadId>();
-    const seenProjects = new Set<string>();
+    const seenLockKeys = new Set<string>();
     for (const entry of entries) {
       if (!isValidPersistedEntry(entry)) throw corrupt("invalid_entry");
-      if (seenThreads.has(entry.threadId) || seenProjects.has(entry.binding.remoteProject)) {
+      const lockKey =
+        entry.worktreeId !== undefined
+          ? `${entry.binding.remoteProject}#worktree:${entry.worktreeId}`
+          : entry.binding.remoteProject;
+      if (seenThreads.has(entry.threadId) || seenLockKeys.has(lockKey)) {
         throw corrupt("duplicate_entry");
       }
       seenThreads.add(entry.threadId);
-      seenProjects.add(entry.binding.remoteProject);
+      seenLockKeys.add(lockKey);
     }
     return entries;
   };
