@@ -1,4 +1,7 @@
-import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
+import {
+  connectionStatusTitle,
+  type EnvironmentConnectionPresentation,
+} from "@t3tools/client-runtime/connection";
 import {
   isManagedDriverAllowed,
   type ManagedPolicySummary,
@@ -8,9 +11,13 @@ import {
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
-import type { EnvironmentPresentation } from "../../state/environments";
 import { environmentStatusText } from "../connection/environmentStatusText";
-import type { LiveSupervisorPhaseSnapshot } from "../threads/floating-working-status";
+import {
+  canTriggerProviderDeepLinkReconnect,
+  type LiveSupervisorPhaseSnapshot,
+} from "../threads/floating-working-status";
+
+export { canTriggerProviderDeepLinkReconnect };
 
 const NON_AUTH_HTTP_OR_GATEWAY_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:http[\s]+)?(?:403|429|5\d\d)\b/i,
@@ -100,17 +107,6 @@ export function isProviderAuthHealthy(provider: ServerProvider | null | undefine
   return true;
 }
 
-/** Re-checks live supervisor state right before manual reconnect so an in-flight handshake or active session is never interrupted. */
-export function canTriggerProviderDeepLinkReconnect(
-  state: LiveSupervisorPhaseSnapshot | null | undefined,
-): boolean {
-  if (state === null || state === undefined) return true;
-  if (state.phase === "connecting" || state.phase === "connected") return false;
-  if (state.lastFailure?.reason === "approval-pending") return false;
-  if (state.lastFailure?.reason === "unsupported") return false;
-  return true;
-}
-
 export interface ProviderDeepLinkTargetStatus {
   readonly title: string;
   readonly detail: string | null;
@@ -118,8 +114,14 @@ export interface ProviderDeepLinkTargetStatus {
   readonly canReconnect: boolean;
 }
 
+export interface ProviderDeepLinkTargetEnvironment {
+  readonly label: string;
+  readonly entry: { readonly enabled: boolean };
+  readonly connection: EnvironmentConnectionPresentation;
+}
+
 export function resolveProviderDeepLinkTargetStatus(
-  environment: EnvironmentPresentation | null,
+  environment: ProviderDeepLinkTargetEnvironment | null,
   resolve: MessageResolver = m,
   supervisorState?: LiveSupervisorPhaseSnapshot | null,
 ): ProviderDeepLinkTargetStatus {
