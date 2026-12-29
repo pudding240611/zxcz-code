@@ -1310,4 +1310,67 @@ describe("makeManagedServerProvider", () => {
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "clears stale expired usageLimits and quotaDiagnostics immediately when same-account re-authentication succeeds",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let reauthenticated = false;
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.sync(() =>
+              reauthenticated
+                ? {
+                    ...refreshedSnapshot,
+                    status: "ready" as const,
+                    auth: {
+                      status: "authenticated" as const,
+                      email: "user@example.com",
+                      label: "Plus",
+                    },
+                  }
+                : {
+                    ...refreshedSnapshot,
+                    status: "error" as const,
+                    auth: {
+                      status: "unauthenticated" as const,
+                      email: "user@example.com",
+                      label: "Plus",
+                    },
+                    message:
+                      "Codex authentication expired or was revoked. Re-authenticate to refresh credentials.",
+                    usageLimits: {
+                      checkedAt: "2026-04-10T00:06:00.000Z",
+                      windows: [],
+                      unavailable: {
+                        reason: "probeFailed" as const,
+                        message: "HTTP 401 Unauthorized: refresh token was revoked",
+                      },
+                    },
+                  },
+            ),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          const expired = yield* provider.getSnapshot;
+          assert.strictEqual(expired.status, "error");
+          assert.strictEqual(expired.auth.status, "unauthenticated");
+          assert.strictEqual(expired.quotaDiagnostics?.failureStatus, "probeFailed");
+
+          reauthenticated = true;
+          yield* provider.refresh;
+          const recovered = yield* provider.getSnapshot;
+          assert.strictEqual(recovered.status, "ready");
+          assert.strictEqual(recovered.auth.status, "authenticated");
+          assert.strictEqual(recovered.message, undefined);
+          assert.strictEqual(recovered.usageLimits, undefined);
+          assert.strictEqual(recovered.quotaDiagnostics, undefined);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

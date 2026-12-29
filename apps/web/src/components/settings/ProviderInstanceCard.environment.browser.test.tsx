@@ -258,4 +258,71 @@ describe("ProviderInstanceCard re-authentication affordances", () => {
     await userEvent.click(switchButton);
     expect(onQuickAuthenticate).toHaveBeenCalledTimes(1);
   });
+
+  it("recovers immediately from revoked Antigravity state to healthy state without residual Re-authenticate button", async () => {
+    const onQuickAuthenticate = vi.fn();
+    const expiredAntigravity = {
+      ...makeLiveCodexProvider({
+        instanceId: ProviderInstanceId.make("antigravity"),
+        driver: ProviderDriverKind.make("antigravity"),
+        status: "error",
+        auth: { status: "unauthenticated", type: "oauth-personal", label: "Google account" },
+        message:
+          "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+      }),
+      provider: "antigravity",
+    } as ServerProvider;
+
+    await using screen = await render(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("antigravity")}
+        instance={{ driver: ProviderDriverKind.make("antigravity"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={expiredAntigravity}
+        mode="list"
+        onQuickAuthenticate={onQuickAuthenticate}
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    const reauthButton = screen.getByRole("button", { name: "Re-authenticate" });
+    await expect.element(reauthButton).toBeVisible();
+    await userEvent.click(reauthButton);
+    expect(onQuickAuthenticate).toHaveBeenCalledTimes(1);
+
+    await screen.rerender(
+      <ProviderInstanceCard
+        instanceId={ProviderInstanceId.make("antigravity")}
+        instance={{ driver: ProviderDriverKind.make("antigravity"), enabled: true }}
+        driverOption={undefined}
+        liveProvider={{
+          ...expiredAntigravity,
+          status: "ready",
+          auth: { status: "authenticated", type: "oauth-personal", label: "Google account" },
+          message: undefined,
+        }}
+        mode="list"
+        onQuickAuthenticate={onQuickAuthenticate}
+        onUpdate={() => Promise.resolve(true)}
+        hiddenModels={[]}
+        favoriteModels={[]}
+        modelOrder={[]}
+        onHiddenModelsChange={() => {}}
+        onFavoriteModelsChange={() => {}}
+        onToggleFavorite={() => {}}
+        onModelOrderChange={() => {}}
+      />,
+    );
+
+    await expect
+      .element(screen.getByRole("button", { name: "Re-authenticate" }))
+      .not.toBeInTheDocument();
+  });
 });

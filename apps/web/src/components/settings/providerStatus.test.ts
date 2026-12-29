@@ -247,7 +247,39 @@ describe("providerStatus auth expiration detection", () => {
       isProviderAuthExpiredMessage("HTTP 503 Service Unavailable: please sign in again later"),
     ).toBe(false);
     expect(isProviderAuthExpiredMessage("HTTP 429 Too Many Requests")).toBe(false);
+    expect(
+      isProviderAuthExpiredMessage("HTTP 429 Too Many Requests: unauthorized rate burst"),
+    ).toBe(false);
     expect(isProviderAuthExpiredMessage("Request timed out")).toBe(false);
+  });
+
+  it("surfaces Antigravity auth expiry and clears immediately once recovered", () => {
+    const expiredAntigravity: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: ProviderDriverKind.make("antigravity"),
+      status: "error",
+      auth: { status: "unauthenticated", type: "oauth-personal", label: "Google account" },
+      message:
+        "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+    };
+    expect(isProviderReauthRequired(expiredAntigravity)).toBe(true);
+    expect(getProviderStatusKey(expiredAntigravity)).toBe("error");
+    expect(getProviderSummary(expiredAntigravity).headline).toBe(
+      "Re-authentication required · Google account",
+    );
+
+    const recoveredAntigravity: ServerProvider = {
+      ...expiredAntigravity,
+      status: "ready",
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google account" },
+      message: undefined,
+    };
+    expect(isProviderReauthRequired(recoveredAntigravity)).toBe(false);
+    expect(getProviderStatusKey(recoveredAntigravity)).toBe("ready");
+    expect(getProviderSummary(recoveredAntigravity).headline).toBe(
+      "Authenticated · Google account",
+    );
   });
 
   it("switches status to error and re-authentication required when server reports revoked auth", () => {

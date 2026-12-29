@@ -227,6 +227,24 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
       launched: true,
     },
     {
+      fixture: { stderr: "OAuth error: invalid_grant refresh token revoked private fixture" },
+      reason: "probeFailed",
+      message: /authentication expired or was revoked/,
+      launched: true,
+    },
+    {
+      fixture: { stderr: "HTTP 401 Unauthorized private fixture" },
+      reason: "probeFailed",
+      message: /authentication expired or was revoked/,
+      launched: true,
+    },
+    {
+      fixture: { stderr: "HTTP 429 Too Many Requests: unauthorized burst private fixture" },
+      reason: "probeFailed",
+      message: /Could not read/,
+      launched: true,
+    },
+    {
       fixture: { stdout: "malformed private fixture" },
       reason: "probeFailed",
       message: /Could not read/,
@@ -400,5 +418,65 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         },
       ]);
     }),
+  );
+
+  it.effect(
+    "replaces cached healthy usage windows immediately when a later probe reports revoked credentials",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-agy-usage-expire-fixture-",
+        });
+        const profileDirectory = path.join(directory, "profile");
+        const usageDirectory = path.join(directory, "usage");
+        const tokenPath = path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+        yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+        yield* fs.writeFileString(tokenPath, "fixture-account-one");
+        const executablePath = path.join(directory, "agy");
+        let revoked = false;
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(revoked ? 1 : 0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              stdout: output(revoked ? "" : USAGE_OUTPUT),
+              stderr: revoked
+                ? output("OAuth error: invalid_grant refresh token revoked")
+                : Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          ),
+        );
+        const usage = yield* makeAntigravityUsageLimits({
+          profileDirectory,
+          usageDirectory,
+          authMethod: "oauth-personal",
+          environment: {},
+          quotaAllowed: Effect.succeed(true),
+          executable: Effect.succeed({ executablePath, version: "1.5.22" }),
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+        yield* usage.refresh(false);
+        expect((yield* usage.get)?.usageLimits?.windows).toHaveLength(3);
+
+        revoked = true;
+        yield* TestClock.adjust("5 minutes");
+        yield* usage.refresh(false);
+        const expired = yield* usage.get;
+        expect(expired?.usageLimits?.windows).toEqual([]);
+        expect(expired?.usageLimits?.unavailable).toMatchObject({
+          reason: "probeFailed",
+          message: expect.stringContaining("authentication expired or was revoked"),
+        });
+        expect(expired?.usageLimits?.unavailable?.diagnosticCode).toBeUndefined();
+      }),
   );
 });

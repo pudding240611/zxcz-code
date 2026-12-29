@@ -2076,4 +2076,202 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  it.effect(
+    "isolates stale instance cooldowns on account switch while keeping old account cooled down and handles >8 chain candidates",
+    () =>
+      Effect.gen(function* () {
+        const codexModel = {
+          slug: "gpt-6.2-sol",
+          name: "Sol",
+          isCustom: false,
+          capabilities: null,
+        };
+        const makeCodex = (id: string, email: string, workspaceId?: string) =>
+          makeProvider({
+            id,
+            driver: codexDriver,
+            models: [codexModel],
+            windows: [],
+            email,
+            ...(workspaceId ? { workspaceId } : {}),
+            quotaMode: "off",
+          });
+        const switchedInstance = makeCodex("codex_switch_1", "old-account@example.com");
+        const siblingOldInstance = makeCodex("codex_switch_2", "old-account@example.com");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          switchedInstance,
+          siblingOldInstance,
+        ]);
+        const settings = {
+          providerInstances: {
+            [switchedInstance.instanceId]: { driver: codexDriver, enabled: true },
+            [siblingOldInstance.instanceId]: { driver: codexDriver, enabled: true },
+          },
+          projectSettingsOverrides: {},
+        };
+        const layer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Ref.get(providersRef),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(settings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([switchedInstance.instanceId, siblingOldInstance.instanceId]),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          yield* router.recordFailure({
+            instanceId: switchedInstance.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW,
+          });
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: switchedInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_000,
+            }),
+          );
+
+          // Enriching the same account with a newly discovered workspaceId must preserve its active cooldown.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_switch_1", "old-account@example.com", "ws-old-1"),
+            siblingOldInstance,
+          ]);
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: switchedInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 1_500,
+            }),
+          );
+
+          // Re-authenticating codex_switch_1 onto a brand-new account immediately restores health on that
+          // instance while codex_switch_2 (still on old-account@example.com) stays cooled down.
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_switch_1", "fresh-account@example.com"),
+            siblingOldInstance,
+          ]);
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: switchedInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: siblingOldInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 2_000,
+            }),
+          );
+          const obs = yield* router.getObservabilitySnapshot(NOW + 2_000);
+          assert.equal(obs.accounts[0]?.state, "ready");
+          assert.equal(obs.accounts[1]?.state, "cooling_down");
+
+          // New account's first 429 must start at 5m (never escalating from old-account's cooldown),
+          // survive workspaceId enrichment, and clearing codex_switch_1's cooldown must keep sibling
+          // codex_switch_2 (still on old-account) cooled down.
+          yield* router.recordFailure({
+            instanceId: switchedInstance.instanceId,
+            model: "gpt-6.2-sol",
+            failedAtMs: NOW + 3_000,
+          });
+          yield* Ref.set(providersRef, [
+            makeCodex("codex_switch_1", "fresh-account@example.com", "ws-fresh-1"),
+            siblingOldInstance,
+          ]);
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: switchedInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 3_500,
+            }),
+          );
+          const newAcctCooldown = yield* router.getCooldownStatus(
+            switchedInstance.instanceId,
+            NOW + 4_000,
+          );
+          assert.equal(newAcctCooldown.scopedCooldowns.length, 1);
+          assert.equal(
+            Date.parse(newAcctCooldown.scopedCooldowns[0]!.until),
+            NOW + 3_000 + 5 * 60_000,
+          );
+
+          yield* router.clearCooldown({ instanceId: switchedInstance.instanceId });
+          assert.isTrue(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: switchedInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 5_000,
+            }),
+          );
+          assert.isFalse(
+            yield* router.isInstanceHealthyForModel({
+              instanceId: siblingOldInstance.instanceId,
+              model: "gpt-6.2-sol",
+              projectId,
+              nowMs: NOW + 5_000,
+            }),
+          );
+        }).pipe(Effect.provide(layer));
+
+        // selectForChain must validate past the 8th candidate when earlier accounts fail validation.
+        const nineProviders = Array.from({ length: 9 }, (_, idx) =>
+          makeCodex(`codex_chain_${idx + 1}`, `acct${idx + 1}@example.com`),
+        );
+        const nineSettings = {
+          providerInstances: Object.fromEntries(
+            nineProviders.map((entry) => [
+              entry.instanceId,
+              { driver: codexDriver, enabled: true },
+            ]),
+          ),
+          projectSettingsOverrides: {},
+        };
+        const nineLayer = QuotaRoutingService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(nineProviders),
+              }),
+              Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+              ServerSettings.layerTest(nineSettings),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed(nineProviders.map((entry) => entry.instanceId)),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const router = yield* QuotaRoutingService.QuotaRoutingService;
+          const targetId = nineProviders[8]!.instanceId;
+          const pick = yield* router.selectForChain({
+            chain: [{ instanceId: nineProviders[0]!.instanceId, model: "gpt-6.2-sol" }],
+            projectId,
+            nowMs: NOW + 5_000,
+            validateCandidate: (selection) => Effect.succeed(selection.instanceId === targetId),
+          });
+          assert.isTrue(Option.isSome(pick));
+          if (Option.isSome(pick)) {
+            assert.equal(pick.value.modelSelection.instanceId, targetId);
+          }
+        }).pipe(Effect.provide(nineLayer));
+      }),
+  );
 });

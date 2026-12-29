@@ -37,6 +37,7 @@ import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
+import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 
 const MINIMUM_CLI_VERSION = "1.5.22";
 const REFRESH_INTERVAL_MS = 5 * 60_000;
@@ -50,6 +51,9 @@ const DIAGNOSTIC_MESSAGES = {
   antigravity_usage_failed: "Could not read Antigravity limits. Refresh limits to try again.",
 };
 
+const AUTH_EXPIRED_MESSAGE =
+  "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.";
+
 function unavailableLimits(
   checkedAt: string,
   diagnosticCode: keyof typeof DIAGNOSTIC_MESSAGES,
@@ -61,6 +65,17 @@ function unavailableLimits(
       reason: diagnosticCode === "antigravity_usage_failed" ? "probeFailed" : "unsupported",
       diagnosticCode,
       message: DIAGNOSTIC_MESSAGES[diagnosticCode],
+    },
+  };
+}
+
+function authExpiredLimits(checkedAt: string): ServerProviderUsageLimits {
+  return {
+    checkedAt,
+    windows: [],
+    unavailable: {
+      reason: "probeFailed",
+      message: AUTH_EXPIRED_MESSAGE,
     },
   };
 }
@@ -347,6 +362,9 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
           yield* SubscriptionRef.set(snapshot, undefined);
           return undefined;
         }
+        if (isProviderAuthExpiredMessage(stderr.text)) {
+          return authExpiredLimits(DateTime.formatIso(yield* DateTime.now));
+        }
         if (/please sign in|not authenticated/i.test(stderr.text)) {
           return yield* unavailable("antigravity_sign_in_required");
         }
@@ -399,11 +417,17 @@ export const makeAntigravityUsageLimits = Effect.fn("AntigravityUsageLimits.make
                 const lastSuccessAt = failureStatus
                   ? previous?.quotaDiagnostics?.lastSuccessAt
                   : probed.checkedAt;
+                const isAuthExpired =
+                  probed.unavailable?.reason === "probeFailed" &&
+                  isProviderAuthExpiredMessage(probed.unavailable.message);
                 return Option.some({
-                  usageLimits: resolveUsageLimitsAfterProbe({
-                    published: previous?.usageLimits,
-                    probed,
-                  }),
+                  // Do not let cached windows mask a revoked/expired credential failure.
+                  usageLimits: isAuthExpired
+                    ? probed
+                    : resolveUsageLimitsAfterProbe({
+                        published: previous?.usageLimits,
+                        probed,
+                      }),
                   quotaDiagnostics: {
                     nextAttemptAt: DateTime.formatIso(
                       DateTime.makeUnsafe(now + REFRESH_INTERVAL_MS),

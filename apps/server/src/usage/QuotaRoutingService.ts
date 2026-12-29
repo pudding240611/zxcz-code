@@ -1025,6 +1025,75 @@ function cooldownClearedByFreshProbe(
   });
 }
 
+type ParsedSingleAccountIdentity =
+  | {
+      readonly kind: "email";
+      readonly driver: string;
+      readonly email: string;
+      readonly workspaceId: string;
+    }
+  | { readonly kind: "fp"; readonly driver: string; readonly fingerprint: string }
+  | { readonly kind: "fallback" };
+
+function parseSingleAccountIdentityKey(key: string): ParsedSingleAccountIdentity {
+  const firstColon = key.indexOf(":");
+  if (firstColon <= 0) return { kind: "fallback" };
+  const driver = key.slice(0, firstColon);
+  if (driver === "instance" || driver === "cpa-pool") return { kind: "fallback" };
+  const rest = key.slice(firstColon + 1);
+  if (rest.startsWith("email:")) {
+    const afterKind = rest.slice("email:".length);
+    const workspaceSep = afterKind.indexOf(":");
+    if (workspaceSep > 0) {
+      return {
+        kind: "email",
+        driver,
+        email: afterKind.slice(0, workspaceSep),
+        workspaceId: afterKind.slice(workspaceSep + 1),
+      };
+    }
+  }
+  if (rest.startsWith("fp:")) {
+    return {
+      kind: "fp",
+      driver,
+      fingerprint: rest.slice("fp:".length),
+    };
+  }
+  return { kind: "fallback" };
+}
+
+function isConfirmedAccountSwitch(
+  previous: ProviderAccountIdentity,
+  current: ProviderAccountIdentity,
+): boolean {
+  if (previous.kind !== "single" || current.kind !== "single") return false;
+  if (previous.key === current.key) return false;
+  const prev = parseSingleAccountIdentityKey(previous.key);
+  const curr = parseSingleAccountIdentityKey(current.key);
+  if (prev.kind === "email" && curr.kind === "email") {
+    if (prev.driver !== curr.driver || prev.email !== curr.email) return true;
+    return (
+      prev.workspaceId !== "" && curr.workspaceId !== "" && prev.workspaceId !== curr.workspaceId
+    );
+  }
+  if (prev.kind === "fp" && curr.kind === "fp") {
+    return prev.driver !== curr.driver || prev.fingerprint !== curr.fingerprint;
+  }
+  return false;
+}
+
+function isStaleInstanceCooldownForIdentity(
+  key: string,
+  instancePrefix: string,
+  entry: CooldownEntry,
+  identity: ProviderAccountIdentity,
+): boolean {
+  return (
+    key.startsWith(instancePrefix) && isConfirmedAccountSwitch(entry.accountIdentity, identity)
+  );
+}
+
 function activeCooldownFor(
   cooldowns: ReadonlyMap<string, CooldownEntry>,
   provider: ServerProvider,
@@ -1036,6 +1105,7 @@ function activeCooldownFor(
   maxAgeMs: number,
 ): CooldownEntry | undefined {
   const scope = modelCooldownScope(provider.driver, canonicalModelId(provider.driver, model));
+  const instancePrefix = `instance:${provider.instanceId}\0`;
   const lookupKeys = [
     cooldownKey(`instance:${provider.instanceId}`, "*"),
     cooldownKey(`instance:${provider.instanceId}`, scope),
@@ -1046,6 +1116,7 @@ function activeCooldownFor(
   for (const key of lookupKeys) {
     const entry = cooldowns.get(key);
     if (!entry || entry.cooldownUntilMs <= nowMs) continue;
+    if (isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity)) continue;
     if (cooldownClearedByFreshProbe(entry, provider, sources, settings, model, nowMs, maxAgeMs)) {
       continue;
     }
@@ -1657,8 +1728,10 @@ const make = Effect.gen(function* () {
       return ordered;
     };
 
-    const MAX_COMMIT_ATTEMPTS = 8;
-    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
+    const MAX_VALIDATION_CALLS = 64;
+    const MAX_TOTAL_PASSES = MAX_VALIDATION_CALLS * 2 + 4;
+    let validationsPerformed = 0;
+    for (let pass = 0; pass < MAX_TOTAL_PASSES; pass += 1) {
       const outcome = yield* selectionLock.withPermits(1)(
         Effect.gen(function* () {
           const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
@@ -1678,6 +1751,9 @@ const make = Effect.gen(function* () {
                 );
               }
               return { _tag: "committed" as const, candidate };
+            }
+            if (validationsPerformed >= MAX_VALIDATION_CALLS) {
+              return { _tag: "exhausted" as const };
             }
             return { _tag: "needs_validation" as const, candidate, key };
           }
@@ -1702,6 +1778,7 @@ const make = Effect.gen(function* () {
       if (outcome._tag === "exhausted") {
         break;
       }
+      validationsPerformed += 1;
       const valid = yield* validate!(
         outcome.candidate.selection.modelSelection,
         outcome.candidate.selection.provider,
@@ -1783,6 +1860,7 @@ const make = Effect.gen(function* () {
         }
       }
       // Deduplicate when identity falls back to `instance:<id>` so a single 429 never increments twice.
+      const instancePrefix = `instance:${input.instanceId}\0`;
       const keys = [
         ...new Set([
           cooldownKey(`instance:${input.instanceId}`, scope),
@@ -1790,7 +1868,12 @@ const make = Effect.gen(function* () {
         ]),
       ];
       for (const key of keys) {
-        const previous = next.get(key);
+        const rawPrevious = next.get(key);
+        const previous =
+          rawPrevious !== undefined &&
+          isStaleInstanceCooldownForIdentity(key, instancePrefix, rawPrevious, identity)
+            ? undefined
+            : rawPrevious;
         const recoveredBeforeFailure =
           previous !== undefined &&
           failedAtMs > previous.failedAtMs &&
@@ -1859,18 +1942,39 @@ const make = Effect.gen(function* () {
   const clearCooldown: QuotaRoutingService["Service"]["clearCooldown"] = Effect.fn(
     "QuotaRoutingService.clearCooldown",
   )(function* (input) {
-    const sources = input.sourceId !== undefined ? yield* usageLimitSources.current : [];
+    const sources =
+      input.sourceId !== undefined || input.instanceId !== undefined
+        ? yield* usageLimitSources.current
+        : [];
     const targetEndpoint =
       input.sourceId !== undefined
         ? sources.find((source) => source.id === input.sourceId)?.endpoint
         : undefined;
+    const currentInstanceIdentity =
+      input.instanceId !== undefined
+        ? providerRegistry.getProviders.pipe(
+            Effect.map((providers) => {
+              const provider = providers.find(
+                (candidate) => candidate.instanceId === input.instanceId,
+              );
+              return provider ? resolveProviderAccountIdentity(provider, sources) : undefined;
+            }),
+          )
+        : Effect.undefined;
+    const resolvedIdentity = yield* currentInstanceIdentity;
+    const instancePrefix =
+      input.instanceId !== undefined ? `instance:${input.instanceId}\0` : undefined;
     const removedCount = yield* Ref.modify(cooldownsRef, (current) => {
       if (current.size === 0) return [0, current] as const;
       const next = new Map(current);
       let removed = 0;
       for (const [key, entry] of next) {
         const matchesInstance =
-          input.instanceId !== undefined && entry.instanceId === input.instanceId;
+          input.instanceId !== undefined &&
+          entry.instanceId === input.instanceId &&
+          (key.startsWith(instancePrefix!) ||
+            resolvedIdentity === undefined ||
+            !isConfirmedAccountSwitch(entry.accountIdentity, resolvedIdentity));
         const matchesSource =
           input.sourceId !== undefined &&
           (entry.sourceId === input.sourceId ||
@@ -1921,15 +2025,16 @@ const make = Effect.gen(function* () {
         if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
         if (entry.cooldownUntilMs <= nowMs) continue;
         if (
-          provider !== undefined &&
-          cooldownClearedByFreshProbeForScope(
-            entry,
-            provider,
-            sources,
-            settings,
-            nowMs,
-            DEFAULT_MAX_AGE_MS,
-          )
+          isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity) ||
+          (provider !== undefined &&
+            cooldownClearedByFreshProbeForScope(
+              entry,
+              provider,
+              sources,
+              settings,
+              nowMs,
+              DEFAULT_MAX_AGE_MS,
+            ))
         ) {
           next ??= new Map(current);
           next.delete(key);
@@ -2044,15 +2149,16 @@ const make = Effect.gen(function* () {
           if (!key.startsWith(instancePrefix) && !key.startsWith(identityPrefix)) continue;
           if (entry.cooldownUntilMs <= nowMs) continue;
           if (
-            provider.enabled &&
-            cooldownClearedByFreshProbeForScope(
-              entry,
-              provider,
-              sources,
-              settings,
-              nowMs,
-              DEFAULT_MAX_AGE_MS,
-            )
+            isStaleInstanceCooldownForIdentity(key, instancePrefix, entry, identity) ||
+            (provider.enabled &&
+              cooldownClearedByFreshProbeForScope(
+                entry,
+                provider,
+                sources,
+                settings,
+                nowMs,
+                DEFAULT_MAX_AGE_MS,
+              ))
           ) {
             continue;
           }

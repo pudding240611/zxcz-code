@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
@@ -140,6 +141,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+    readonly usage?: Parameters<typeof makeAntigravityProvider>[1]["usage"];
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -155,6 +157,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     {
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
+      ...(options.usage ? { usage: options.usage } : {}),
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
@@ -174,15 +177,22 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       Stream.filter((snapshot) => snapshot.installed || snapshot.status === "error"),
     ),
   );
-  const initialize = Deferred.succeed(initialProbe, initializeResult).pipe(
-    Effect.andThen(initialUpdate),
-    Effect.asVoid,
-  );
+  const initialize = Effect.gen(function* () {
+    const waiter = yield* Effect.forkChild(initialUpdate);
+    yield* Effect.yieldNow;
+    yield* Deferred.succeed(initialProbe, initializeResult);
+    yield* Fiber.join(waiter);
+  });
   // Subscribe before the trigger; yield the returned pull to await the publish.
   const nextPublish = (predicate: (snapshot: ServerProvider) => boolean) =>
-    Stream.toPull(provider.snapshot.streamChanges.pipe(Stream.filter(predicate))).pipe(
-      Effect.map((pull) => pull.pipe(Effect.map((snapshots) => snapshots[0]))),
-    );
+    Effect.gen(function* () {
+      const pull = yield* Stream.toPull(
+        provider.snapshot.streamChanges.pipe(Stream.filter(predicate)),
+      );
+      const waiter = yield* Effect.forkChild(pull.pipe(Effect.map((snapshots) => snapshots[0])));
+      yield* Effect.yieldNow;
+      return Fiber.join(waiter);
+    });
   return {
     provider,
     probe,
@@ -1075,5 +1085,95 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       expect(auth.slice(auth.indexOf("unauthenticated"))).not.toContain("authenticated");
       expect(auth.at(-1)).toBe("unauthenticated");
     }),
+  );
+});
+
+it.layer(layerTest)("Antigravity usage auth-expiry closed loop", (it) => {
+  it.effect(
+    "transitions to error/unauthenticated when usage reports expired auth and recovers immediately after re-auth",
+    () =>
+      Effect.gen(function* () {
+        const usageRef = yield* SubscriptionRef.make<
+          Pick<ServerProvider, "usageLimits" | "quotaDiagnostics"> | undefined
+        >(undefined);
+        const usage = {
+          get: SubscriptionRef.get(usageRef),
+          changes: SubscriptionRef.changes(usageRef),
+          refresh: () => Effect.void,
+          clear: SubscriptionRef.set(usageRef, undefined),
+        };
+        const harness = yield* makeHarness({
+          auth: { type: "oauth-personal", label: "Google account" },
+          usage,
+        });
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        expect((yield* harness.provider.snapshot.getSnapshot).status).toBe("ready");
+
+        // Usage probe detects revoked OAuth credentials -> immediate error/unauthenticated transition.
+        const waitExpired = yield* harness.nextPublish(
+          (snapshot) => snapshot.status === "error" && snapshot.auth.status === "unauthenticated",
+        );
+        yield* SubscriptionRef.set(usageRef, {
+          usageLimits: {
+            checkedAt: "2026-12-28T00:05:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message:
+                "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+            },
+          },
+        });
+        yield* waitExpired;
+        const expired = yield* harness.provider.snapshot.getSnapshot;
+        expect(expired.status).toBe("error");
+        expect(expired.auth.status).toBe("unauthenticated");
+        expect(expired.message).toContain("authentication expired or was revoked");
+
+        // Starting re-auth clears usage before login finishes; a transient local probe failure and
+        // subsequent healthy local probe must both preserve the auth-expired state.
+        yield* usage.clear;
+        const afterClear = yield* harness.provider.snapshot.getSnapshot;
+        expect(afterClear.status).toBe("error");
+        expect(afterClear.auth.status).toBe("unauthenticated");
+        expect(afterClear.message).toContain("authentication expired or was revoked");
+
+        yield* Ref.set(
+          harness.probe,
+          Effect.fail(EffectAcpErrors.AcpRequestError.internalError("probe timed out")),
+        );
+        const afterTransientProbeFailure = yield* harness.provider.snapshot.refresh;
+        expect(afterTransientProbeFailure.status).toBe("error");
+        expect(afterTransientProbeFailure.auth.status).toBe("unauthenticated");
+        expect(afterTransientProbeFailure.message).toContain(
+          "authentication expired or was revoked",
+        );
+
+        yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
+        const afterHealthCheck = yield* harness.provider.snapshot.refresh;
+        expect(afterHealthCheck.status).toBe("error");
+        expect(afterHealthCheck.auth.status).toBe("unauthenticated");
+        expect(afterHealthCheck.message).toContain("authentication expired or was revoked");
+
+        // Even if expired usage is still cached when a fresh session starts, onSessionStarted clears it and recovers.
+        yield* SubscriptionRef.set(usageRef, {
+          usageLimits: {
+            checkedAt: "2026-12-28T00:06:00.000Z",
+            windows: [],
+            unavailable: {
+              reason: "probeFailed",
+              message:
+                "Antigravity authentication expired or was revoked. Re-authenticate to refresh credentials.",
+            },
+          },
+        });
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        const recovered = yield* harness.provider.snapshot.getSnapshot;
+        expect(recovered.status).toBe("ready");
+        expect(recovered.auth.status).toBe("authenticated");
+        expect(recovered.message).toBeUndefined();
+        expect(yield* usage.get).toBeUndefined();
+      }),
   );
 });

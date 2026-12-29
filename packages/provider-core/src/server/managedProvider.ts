@@ -276,7 +276,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           (state.checked && probedSnapshot.auth.endpoint !== previous.endpoint) ||
           (probedSnapshot.auth.workspaceId !== undefined &&
             probedSnapshot.auth.workspaceId !== previous.workspaceId);
-        const usageLimits = switchedAccount
+        // Re-authentication after expiry/logout must not retain stale usage failures from the expired session.
+        const reauthenticated =
+          previous.status === "unauthenticated" && probedSnapshot.auth.status === "authenticated";
+        const resetUsageHistory = switchedAccount || reauthenticated;
+        const usageLimits = resetUsageHistory
           ? probedSnapshot.usageLimits
           : probedSnapshot.usageLimits === undefined &&
               state.snapshot.usageLimits !== usageBeforeProbe
@@ -288,7 +292,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         const workspaceId =
           usageLimits === probedSnapshot.usageLimits ? undefined : state.snapshot.auth.workspaceId;
         const usageAuthLabel =
-          !switchedAccount && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
+          !resetUsageHistory && usageLimits?.checkedAt === state.snapshot.usageLimits?.checkedAt
             ? state.usageAuthLabel
             : undefined;
         const labeledProbe =
@@ -305,7 +309,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
               : labeledProbe,
             usageLimits,
           ),
-          switchedAccount ? undefined : state.snapshot.quotaDiagnostics,
+          resetUsageHistory ? undefined : state.snapshot.quotaDiagnostics,
           probedSnapshot.usageLimits,
         );
         const snapshot = input.enrichSnapshot
