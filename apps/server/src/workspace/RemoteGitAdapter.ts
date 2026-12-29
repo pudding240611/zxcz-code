@@ -3551,11 +3551,63 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       };
     };
 
+    const SNAPSHOT_HASH_MARKER = "@snap:";
+    const encodeDiffHashWithSnapshot = (
+      baseHash: string,
+      snapshotToken: string | undefined,
+    ): string => {
+      if (!deferPatches || snapshotToken === undefined) return baseHash;
+      return `${baseHash}${SNAPSHOT_HASH_MARKER}${Buffer.from(snapshotToken, "utf8").toString("base64url")}`;
+    };
+    const decodeSnapshotTokenFromCompletionToken = (
+      completionToken: string | undefined,
+    ): string | undefined => {
+      if (completionToken === undefined) return undefined;
+      const idx = completionToken.indexOf(SNAPSHOT_HASH_MARKER);
+      if (idx === -1) return undefined;
+      const encoded = completionToken.slice(idx + SNAPSHOT_HASH_MARKER.length);
+      if (encoded.length === 0) return undefined;
+      try {
+        return Buffer.from(encoded, "base64url").toString("utf8");
+      } catch {
+        return undefined;
+      }
+    };
+    const clientSnapshotToken =
+      input.file !== undefined
+        ? decodeSnapshotTokenFromCompletionToken(input.completionToken)
+        : undefined;
+
+    const parseCombinedSnapshotToken = (
+      rawToken: string | undefined,
+    ): { readonly workspace?: string | undefined; readonly branch?: string | undefined } => {
+      if (rawToken === undefined) return {};
+      try {
+        const parsed = JSON.parse(rawToken) as unknown;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          ("ws" in parsed || "br" in parsed)
+        ) {
+          const rec = parsed as { ws?: unknown; br?: unknown };
+          return {
+            workspace: typeof rec.ws === "string" ? rec.ws : undefined,
+            branch: typeof rec.br === "string" ? rec.br : undefined,
+          };
+        }
+      } catch {
+        // Plain single-scope fingerprint string.
+      }
+      return { workspace: rawToken };
+    };
+
     const readScopeWithPagination = async (
       client: ReadOnlyRemoteGitClient,
       scope: Record<string, unknown>,
       overridePathsFilter?: ReadonlyArray<string>,
       forcePatches = false,
+      expectedSnapshotToken?: string,
     ) => {
       if (ctx.subRepo !== undefined) {
         assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "review_changes");
@@ -3568,6 +3620,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       >();
       const statFiles = new Map<string, ParsedReviewFileStat>();
       let firstPage: ParsedReviewChanges | undefined;
+      let firstSourceFingerprint: string | undefined;
       let continuation: string | null = null;
       const seenContinuations = new Set<string>();
       let accumulatedHunkBytes = 0;
@@ -3595,7 +3648,9 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 
       const snapshotTargetKey = JSON.stringify([ctx.subRepo ?? "", scope]);
       const stage1Baseline =
-        !effectiveDeferPatches && effectiveFilter !== undefined
+        !effectiveDeferPatches &&
+        effectiveFilter !== undefined &&
+        expectedSnapshotToken === undefined
           ? getRememberedRemoteReviewSnapshot({
               transport: options?.transport,
               mcpEndpoint: ctx.binding.mcpEndpoint,
@@ -3603,7 +3658,10 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               targetKey: snapshotTargetKey,
             })
           : ({ kind: "never_recorded" } as const);
-      if (stage1Baseline.kind === "invalidated_by_write" || stage1Baseline.kind === "expired") {
+      if (
+        expectedSnapshotToken === undefined &&
+        (stage1Baseline.kind === "invalidated_by_write" || stage1Baseline.kind === "expired")
+      ) {
         throw makeUserGitError(
           "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
         );
@@ -3626,6 +3684,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         });
         const parsed = parseReviewChangesRecord(output);
         const sourceFingerprint = buildSnapshotSourceFingerprint(parsed);
+        firstSourceFingerprint ??= sourceFingerprint;
         if (effectiveDeferPatches) {
           if (sourceFingerprint !== undefined) {
             rememberRemoteReviewSnapshot({
@@ -3637,7 +3696,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             });
           }
         } else {
-          if (
+          if (expectedSnapshotToken !== undefined) {
+            if (sourceFingerprint === undefined || sourceFingerprint !== expectedSnapshotToken) {
+              throw makeUserGitError(
+                "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+              );
+            }
+          } else if (
             stage1Baseline.kind === "valid" &&
             sourceFingerprint !== undefined &&
             sourceFingerprint !== stage1Baseline.fingerprint
@@ -3806,6 +3871,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         fileStats: wsAdjusted.fileStats,
         diff: synthesized.diff,
         truncated: anyTruncated || synthesized.truncated,
+        snapshotToken: firstSourceFingerprint,
       };
     };
 
@@ -3903,7 +3969,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     })
                 : Promise.resolve(undefined);
               const [commitReview, logResult] = await Promise.all([
-                readScopeWithPagination(client, scope),
+                readScopeWithPagination(client, scope, undefined, false, clientSnapshotToken),
                 logPromise,
               ]);
               if (logTransportErr !== undefined) throw logTransportErr;
@@ -3933,7 +3999,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     headRef: headCommit,
                     diff: commitReview.diff,
                     files: commitReview.fileStats,
-                    diffHash,
+                    diffHash: encodeDiffHashWithSnapshot(diffHash, commitReview.snapshotToken),
                     truncated: commitReview.truncated,
                     ...(deferPatches ? { patchesDeferred: true } : {}),
                   } satisfies ReviewDiffPreviewSource,
@@ -4032,11 +4098,18 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             const shouldPrefetchGitLog =
               requestedSourceKind !== "working-tree" && !explicitBaseIsHex && canUseGitLog;
 
+            const expectedTokens = parseCombinedSnapshotToken(clientSnapshotToken);
             let workspaceResult: Awaited<ReturnType<typeof readScopeWithPagination>>;
             let prefetchedLogPage: ParsedLogOutput | undefined;
             let prefetchedLogOtherError: unknown;
             if (shouldPrefetchGitLog) {
-              const workspacePromise = readScopeWithPagination(client, { kind: "workspace" });
+              const workspacePromise = readScopeWithPagination(
+                client,
+                { kind: "workspace" },
+                undefined,
+                false,
+                expectedTokens.workspace,
+              );
               const logPromise = client
                 .callTool("read_git_log", {
                   limit: MAX_BRANCH_LOG_COMMITS,
@@ -4074,7 +4147,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               prefetchedLogPage = logSettled.value.value;
               prefetchedLogOtherError = logSettled.value.otherError;
             } else {
-              workspaceResult = await readScopeWithPagination(client, { kind: "workspace" });
+              workspaceResult = await readScopeWithPagination(
+                client,
+                { kind: "workspace" },
+                undefined,
+                false,
+                expectedTokens.workspace,
+              );
             }
             if (workspaceResult.summary.nonGitProject) {
               return { sources: [], incomplete: false };
@@ -4095,7 +4174,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 headRef: null,
                 diff: workspaceResult.diff,
                 files: workspaceResult.fileStats,
-                diffHash,
+                diffHash: encodeDiffHashWithSnapshot(diffHash, workspaceResult.snapshotToken),
                 truncated: workspaceResult.truncated,
                 ...(deferPatches ? { patchesDeferred: true } : {}),
               });
@@ -4172,7 +4251,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     : {}),
                   diff: workspaceResult.diff,
                   files: workspaceResult.fileStats,
-                  diffHash,
+                  diffHash: encodeDiffHashWithSnapshot(diffHash, workspaceResult.snapshotToken),
                   truncated: workspaceResult.truncated || logTruncatedWithoutBase,
                   ...(deferPatches ? { patchesDeferred: true } : {}),
                 });
@@ -4195,6 +4274,8 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                     head_commit: headCommit,
                   },
                   committedPathsFilter,
+                  false,
+                  expectedTokens.branch,
                 );
                 let branchWorkspaceStats = [...workspaceResult.rawStatFiles];
                 let branchWorkspaceDiffs = [...workspaceResult.rawDiffFiles];
@@ -4217,6 +4298,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                       { kind: "workspace" },
                       extraWorkspacePaths,
                       true,
+                      expectedTokens.workspace,
                     );
                     if (extraWorkspace.truncated) {
                       branchWorkspaceTruncated = true;
@@ -4596,7 +4678,15 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   ...(HEX_COMMIT_PATTERN.test(baseCommit) ? { mergeBase: baseCommit } : {}),
                   diff: synthesized.diff,
                   files: finalBranchView.fileStats,
-                  diffHash,
+                  diffHash: encodeDiffHashWithSnapshot(
+                    diffHash,
+                    workspaceResult.snapshotToken || branchDiff.snapshotToken
+                      ? JSON.stringify({
+                          ws: workspaceResult.snapshotToken ?? null,
+                          br: branchDiff.snapshotToken ?? null,
+                        })
+                      : undefined,
+                  ),
                   truncated:
                     branchDiff.truncated ||
                     branchWorkspaceTruncated ||

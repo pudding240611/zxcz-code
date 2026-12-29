@@ -5077,39 +5077,118 @@ effectIt.effect(
           }
           return { output: {} };
         });
-        yield* readRemoteDiffPreviewIfRemote(
+        const stage1ClientA = yield* readRemoteDiffPreviewIfRemote(
           { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
           { transport: driftTransport, enableReadCache: false },
         );
+        const tokenS1 = stage1ClientA?.sources[0]?.diffHash ?? "";
+        expect(tokenS1).toContain("@snap:");
+
         // Same snapshot.source (including frozen_tree & status_fingerprint), different projection snapshot_id -> succeeds!
         const sameSourceOk = yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
-            file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+            completionToken: tokenS1,
+            file: {
+              path: "src/a.ts",
+              previousPath: null,
+              sourceKind: "working-tree",
+            },
           },
           { transport: driftTransport, enableReadCache: false },
         );
         expect(sameSourceOk?.sources[0]?.diff).toContain("+new");
 
-        // Same branch + HEAD, but working-tree `frozen_tree`/`status_fingerprint` changed -> fails closed!
+        // 1) Only `frozen_tree` changes (same branch, HEAD, and status_fingerprint) -> fails closed!
         stageFrozenTree = "d".repeat(40);
-        stageStatusFingerprint = "fp_wt_v2";
-        const wtDriftErr = yield* Effect.flip(
+        const frozenTreeDriftErr = yield* Effect.flip(
           readRemoteDiffPreviewIfRemote(
             {
               cwd: fixture.placeholder,
               sourceKind: "working-tree",
-              file: { path: "src/a.ts", previousPath: null, sourceKind: "working-tree" },
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
             },
             { transport: driftTransport, enableReadCache: false },
           ),
         );
-        expect(wtDriftErr.detail).toContain(
+        expect(frozenTreeDriftErr.detail).toContain(
           "Remote workspace changed since the diff list was loaded",
         );
 
-        // Underlying snapshot.source HEAD moves -> also fails closed!
+        // 2) Only `status_fingerprint` changes (same branch, HEAD, and frozen_tree) -> fails closed!
+        stageFrozenTree = "c".repeat(40);
+        stageStatusFingerprint = "fp_wt_v2";
+        const statusFpDriftErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(statusFpDriftErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        // 3) Multi-client isolation: Client B loads Phase 1 list S2 (overwriting server single-slot cache),
+        //    then Client A requests Phase 2 carrying stale S1 completionToken -> accurately rejected!
+        stageFrozenTree = "e".repeat(40);
+        stageStatusFingerprint = "fp_wt_v3";
+        const stage1ClientB = yield* readRemoteDiffPreviewIfRemote(
+          { cwd: fixture.placeholder, sourceKind: "working-tree", metadataOnly: true },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        const tokenS2 = stage1ClientB?.sources[0]?.diffHash ?? "";
+        expect(tokenS2).toContain("@snap:");
+        expect(tokenS2).not.toBe(tokenS1);
+        const clientAStaleErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: tokenS1,
+              file: {
+                path: "src/a.ts",
+                previousPath: null,
+                sourceKind: "working-tree",
+              },
+            },
+            { transport: driftTransport, enableReadCache: false },
+          ),
+        );
+        expect(clientAStaleErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+        // Meanwhile Client B with fresh S2 token succeeds!
+        const clientBOk = yield* readRemoteDiffPreviewIfRemote(
+          {
+            cwd: fixture.placeholder,
+            sourceKind: "working-tree",
+            completionToken: tokenS2,
+            file: {
+              path: "src/a.ts",
+              previousPath: null,
+              sourceKind: "working-tree",
+            },
+          },
+          { transport: driftTransport, enableReadCache: false },
+        );
+        expect(clientBOk?.sources[0]?.diff).toContain("+new");
+
+        // Underlying snapshot.source HEAD moves -> also fails closed (legacy caller without snapshotToken)!
         stageHeadCommit = baseSha;
         const driftErr = yield* Effect.flip(
           readRemoteDiffPreviewIfRemote(

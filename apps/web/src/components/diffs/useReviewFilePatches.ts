@@ -73,8 +73,18 @@ export function useReviewFilePatches({
   const patches = useAtomValue(queriedPatchesAtom);
   const retry = useStableCallback((path: string) => {
     const files = sortedReviewFiles(source);
-    const query = queries.find(({ index }) => files[index]?.path === path)?.query;
-    if (query) registry.refresh(query);
+    const match = queries.find(({ index }) => files[index]?.path === path);
+    if (!match) return;
+    const patch = patches.get(match.index);
+    const failedMessage = patch?._tag === "Failure" ? String(patch.cause ?? "") : "";
+    if (
+      environmentId &&
+      previewInput &&
+      failedMessage.includes("Refresh the diff to view the latest changes")
+    ) {
+      registry.refresh(reviewEnvironment.diffPreview({ environmentId, input: previewInput }));
+    }
+    registry.refresh(match.query);
   });
   const pendingIndex = files.findIndex((_, index) => {
     const patch = patches.get(index);
@@ -202,6 +212,7 @@ function reviewFileQueries({
                   ...(baseRef ? { baseRef } : {}),
                   ...(source.kind === "commit" ? { commitSha: source.id } : {}),
                   ...(source.mergeBase ? { mergeBase: source.mergeBase } : {}),
+                  ...(source.patchesDeferred ? { completionToken: source.diffHash } : {}),
                   ignoreWhitespace,
                   file: {
                     path: file.path,
