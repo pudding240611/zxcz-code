@@ -296,6 +296,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   let lastPersisted: LiveShell | undefined = Option.isSome(cachedSnapshot)
     ? { snapshot: cachedSnapshot.value, origin: cachedOrigin, authoritative: false }
     : undefined;
+  // Latch authoritative snapshot resets across subsequent synchronized/delta batches
+  // until HydrationCache actually persists the new generation.
+  let pendingAuthoritativeHydrationWrite = false;
   // Rows still waiting for their deferred pull request links, which must not be saved:
   // the cache would keep them without links until the next server refresh.
   let pendingLinkRows: ReadonlySet<OrchestrationV2ThreadShell> = new Set();
@@ -321,6 +324,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         lastPersisted = latest.value;
         return;
       }
+      const authoritativeWrite = pendingAuthoritativeHydrationWrite || latest.value.authoritative;
       const [saved] = yield* Effect.all(
         [
           cache.saveShell(environmentId, snapshot, origin).pipe(
@@ -345,7 +349,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                     backendId: SHELL_HYDRATION_BACKEND_ID,
                     snapshotSequence: snapshot.snapshotSequence,
                     payload: encodedPayload,
-                    ...(latest.value.authoritative ? { authoritative: true } : {}),
+                    ...(authoritativeWrite ? { authoritative: true } : {}),
+                  }),
+                ),
+                Effect.tap((wrote) =>
+                  Effect.sync(() => {
+                    if (wrote && authoritativeWrite) {
+                      pendingAuthoritativeHydrationWrite = false;
+                    }
                   }),
                 ),
                 Effect.ignore,
@@ -517,6 +528,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       // The rows stay on screen but reload before the next resume; the cache keeps the old
       // origin until that reload saves, which costs at most one more refusal.
       nextOrigin = undefined;
+      pendingAuthoritativeHydrationWrite = false;
       yield* Ref.set(origin, nextOrigin);
       if (Option.isSome(hydrationCache)) {
         yield* hydrationCache.value
@@ -525,6 +537,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       }
       yield* Queue.offer(reloadRequests, undefined);
     } else if (receivedAuthoritativeSnapshot) {
+      pendingAuthoritativeHydrationWrite = true;
       nextOrigin =
         identity === null ? undefined : { ...identity, snapshotAt: yield* Clock.currentTimeMillis };
       yield* Ref.set(origin, nextOrigin);

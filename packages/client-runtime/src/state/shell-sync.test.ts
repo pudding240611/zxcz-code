@@ -1775,20 +1775,34 @@ describe("environment shell cold start", () => {
         });
         expect(Option.getOrUndefined(afterDelta)?.snapshotSequence).toBe(peerSequence);
 
-        // Authoritative lower-sequence server snapshot (sequence 3) DOES overwrite peerSequence.
-        const resetSequence = 3;
+        // Authoritative lower-sequence server snapshot (sequence 5) followed by separate
+        // synchronized + catch-up delta (sequence 6) before debounced persistence runs must
+        // still overwrite peerSequence rather than losing the authoritative latch.
+        const resetSequence = 5;
         yield* Queue.offer(coldResume.events, {
           kind: "snapshot",
           snapshot: { ...v2ShellSnapshot, snapshotSequence: resetSequence },
         });
         yield* h.liveAt(resetSequence);
+        yield* Queue.offer(coldResume.events, { kind: "synchronized" });
+        yield* Queue.offer(coldResume.events, {
+          kind: "thread.updated",
+          sequence: resetSequence + 1,
+          location: "active",
+          thread: {
+            ...v2ThreadShell,
+            id: ThreadId.make("thread-post-reset-delta"),
+            title: "Post-reset delta",
+          },
+        });
+        yield* h.liveAt(resetSequence + 1);
         yield* TestClock.adjust("10 seconds");
         yield* Queue.take(h.saved);
         const afterReset = yield* hydration.read({
           environmentId: TARGET.environmentId,
           backendId: "shell",
         });
-        expect(Option.getOrUndefined(afterReset)?.snapshotSequence).toBe(resetSequence);
+        expect(Option.getOrUndefined(afterReset)?.snapshotSequence).toBe(resetSequence + 1);
 
         // Even if HydrationCache still held an older higher sequence while EnvironmentCacheStore
         // had a newer authoritative origin, cold start selects the newer authoritative snapshot.
