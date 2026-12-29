@@ -58,8 +58,10 @@ struct WorkspaceFileBrowserView: View {
     @State private var fileByteLength: Int = 0
     @State private var fileLineCount: Int = 1
     @State private var filePreviewTruncated: Bool = false
+    @State private var filePreviewVisibleLineCount: Int = 0
     @State private var fileRevision: UInt64 = 0
     @State private var fileScrollToken: UInt64 = 0
+    @State private var openFileGeneration: UInt64 = 0
     @State private var highlightedStyleKey: String = ""
     @State private var isLoadingFile = false
     @State private var fileError: String?
@@ -96,12 +98,14 @@ struct WorkspaceFileBrowserView: View {
         .onDisappear {
             loadDirTask?.cancel()
             openFileTask?.cancel()
+            openFileGeneration &+= 1
             searchTask?.cancel()
             searchGeneration &+= 1
         }
         .onChange(of: cwd) { _, _ in
             openFileTask?.cancel()
             openFileTask = nil
+            openFileGeneration &+= 1
             clearCodeSearch()
             currentDir = ""
             selectedFilePath = nil
@@ -112,6 +116,7 @@ struct WorkspaceFileBrowserView: View {
             fileLineStartOffsets = [0]
             fileLineCount = 1
             filePreviewTruncated = false
+            filePreviewVisibleLineCount = 0
             highlightedStyleKey = ""
             fileError = nil
             isLoadingFile = false
@@ -340,8 +345,10 @@ struct WorkspaceFileBrowserView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let line = selectedFileLine {
-                        let previewableLines = filePreviewTruncated ? max(1, fileLineCount - 2) : fileLineCount
-                        let beyondPreview = !isLoadingFile && filePreviewText != nil && line > previewableLines
+                        let beyondPreview = !isLoadingFile
+                            && filePreviewText != nil
+                            && filePreviewTruncated
+                            && line > filePreviewVisibleLineCount
                         Text(beyondPreview ? "L\(line) · beyond preview" : "L\(line)")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(beyondPreview ? theme.statusWarningText : theme.accentText)
@@ -399,11 +406,15 @@ struct WorkspaceFileBrowserView: View {
                             .foregroundColor: NSColor.labelColor,
                         ]
                     )
+                    let isSelectedLineBeyondPreview = selectedFileLine.map {
+                        filePreviewTruncated && $0 > filePreviewVisibleLineCount
+                    } ?? false
+                    let scrollTargetLine = isSelectedLineBeyondPreview ? fileLineCount : selectedFileLine
                     WorkspaceCodeTextView(
                         attributedText: attributed,
                         revision: fileRevision,
                         lineStarts: fileLineStartOffsets,
-                        targetLine: selectedFileLine,
+                        targetLine: scrollTargetLine,
                         targetLineToken: fileScrollToken,
                         showLineNumbers: prefs.showCodeLineNumbers && fileLineCount > 1,
                         fontSize: prefs.codeFontSize
@@ -489,16 +500,10 @@ struct WorkspaceFileBrowserView: View {
     }
 
     private func openFile(_ relativePath: String, line: Int? = nil) {
-        if selectedFilePath == relativePath,
-           !isLoadingFile,
-           fileError == nil,
-           filePreviewText != nil
-        {
-            selectedFileLine = line
-            fileScrollToken &+= 1
-            return
-        }
         openFileTask?.cancel()
+        openFileTask = nil
+        openFileGeneration &+= 1
+        let activeGen = openFileGeneration
         selectedFilePath = relativePath
         selectedFileLine = line
         isLoadingFile = true
@@ -509,6 +514,7 @@ struct WorkspaceFileBrowserView: View {
         fileLineStartOffsets = [0]
         fileLineCount = 1
         filePreviewTruncated = false
+        filePreviewVisibleLineCount = 0
         highlightedStyleKey = ""
         let envId = store.activeProfile?.environmentId
         let gen = store.connectionGeneration
@@ -522,12 +528,12 @@ struct WorkspaceFileBrowserView: View {
                 let res = try await store.runTypedCore(environmentId: envId, on: gen) { core, env in
                     try core.readProjectFile(environmentId: env, cwd: targetCwd, relativePath: relativePath)
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 let text = res.contents
                 let byteLen = Int(res.byteLength)
-                let prepared = await Task.detached(priority: .userInitiated) { () -> (preview: String, truncated: Bool, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
-                    let truncatedResult = Self.truncateUTF8Preview(text, maxBytes: 120_000)
-                    let preview = truncatedResult.text
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (slice: WorkspaceFilePreviewSlice, lineStarts: [Int], highlighted: UncheckedAttributedBox) in
+                    let slice = WorkspaceFilePreviewTruncation.truncateUTF8(text, maxBytes: 120_000)
+                    let preview = slice.previewText
                     var lineStarts: [Int] = [0]
                     lineStarts.reserveCapacity(512)
                     var utf16Offset = 0
@@ -545,29 +551,30 @@ struct WorkspaceFileBrowserView: View {
                         lineHeight: ceil(fontSize * 1.4),
                         cacheable: true
                     )
-                    return (preview, truncatedResult.truncated, lineStarts, UncheckedAttributedBox(value: highlighted))
+                    return (slice, lineStarts, UncheckedAttributedBox(value: highlighted))
                 }.value
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 fileContents = text
                 fileByteLength = byteLen
-                filePreviewText = prepared.preview
+                filePreviewText = prepared.slice.previewText
                 filePreviewHighlighted = prepared.highlighted.value
                 fileLineStartOffsets = prepared.lineStarts
                 fileLineCount = prepared.lineStarts.count
-                filePreviewTruncated = prepared.truncated
+                filePreviewTruncated = prepared.slice.truncated
+                filePreviewVisibleLineCount = prepared.slice.visibleSourceLineCount
                 fileRevision &+= 1
                 fileScrollToken &+= 1
                 highlightedStyleKey = "\(fileRevision):\(scheme == .dark ? "d" : "l"):\(Double(fontSize))"
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, openFileGeneration == activeGen else { return }
                 let friendly = ClientStore.friendlyError(error)
                 fileError = Self.isRemoteWorkspaceIndexingDisabled(friendly)
                     ? "Direct file reading is disabled for remote workspaces."
                     : Self.extractReadableRpcMessage(friendly)
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, openFileGeneration == activeGen {
                 isLoadingFile = false
             }
         }
@@ -659,16 +666,6 @@ struct WorkspaceFileBrowserView: View {
             }
         }
         return raw.count > 200 ? String(raw.prefix(200)) + "…" : raw
-    }
-
-    private nonisolated static func truncateUTF8Preview(_ text: String, maxBytes: Int) -> (text: String, truncated: Bool) {
-        let utf8 = text.utf8
-        guard utf8.count > maxBytes else { return (text, false) }
-        var end = utf8.index(utf8.startIndex, offsetBy: maxBytes)
-        while end > utf8.startIndex && (utf8[end] & 0xC0) == 0x80 {
-            end = utf8.index(before: end)
-        }
-        return (String(decoding: utf8[..<end], as: UTF8.self) + "\n\n… (truncated preview)", true)
     }
 }
 

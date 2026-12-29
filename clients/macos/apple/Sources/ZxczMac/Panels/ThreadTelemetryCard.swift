@@ -403,7 +403,7 @@ struct LiveSubagentStripView: View {
                             if let progress = agent.progress, !progress.isEmpty {
                                 Text(progress)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(theme.textTertiary)
+                                    .foregroundStyle(theme.textSecondary)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                             }

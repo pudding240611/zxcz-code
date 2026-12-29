@@ -397,6 +397,7 @@ struct InlineThreadChanges: View {
                     }
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Unified <-> Split toggle
@@ -784,7 +785,6 @@ struct InlineThreadChanges: View {
                                     } else {
                                         collapsedFolderIds.insert(folderId)
                                     }
-                                    isTreeFileListFocused = true
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
@@ -810,6 +810,7 @@ struct InlineThreadChanges: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("\(row.name) folder, \(fileCount) files, \(isCollapsed ? "collapsed" : "expanded")")
 
                             case .file(let fileId, let fullPath, _, let additions, let deletions):
                                 let selected = selectedFileID == fileId

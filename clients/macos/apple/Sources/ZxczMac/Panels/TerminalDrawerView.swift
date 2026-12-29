@@ -43,6 +43,7 @@ struct TerminalDrawerView: View {
     @State private var isExpanded: Bool = false
     @State private var portNotice: String?
     @State private var pendingFocusTabId: UUID? = nil
+    @State private var windowBox = TerminalWindowBox()
     @FocusState private var isCommandInputFocused: Bool
 
     private var activeTab: TerminalTab? {
@@ -204,6 +205,11 @@ struct TerminalDrawerView: View {
             .background(theme.bgHeader)
         }
         .frame(height: isExpanded ? 360 : 220)
+        .background(
+            TerminalDrawerWindowAnchor(box: windowBox)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        )
         .onExitCommand { handleEscapeKey() }
         .onAppear {
             syncScopeAndAttach()
@@ -232,7 +238,7 @@ struct TerminalDrawerView: View {
         }
         .onChange(of: controller.canWrite) { _, canWrite in
             if canWrite {
-                fulfillPendingCommandInputFocusIfReady()
+                fulfillPendingCommandInputFocusIfReady(deferred: true)
             }
         }
         .onChange(of: store.connectionState) { oldState, newState in
@@ -376,17 +382,47 @@ struct TerminalDrawerView: View {
     private func requestCommandInputFocusForActiveTab() {
         guard let tabId = activeTabId else { return }
         pendingFocusTabId = tabId
-        fulfillPendingCommandInputFocusIfReady()
+        fulfillPendingCommandInputFocusIfReady(deferred: false)
     }
 
-    private func fulfillPendingCommandInputFocusIfReady() {
+    private func fulfillPendingCommandInputFocusIfReady(deferred: Bool) {
         guard let tabId = activeTabId,
               pendingFocusTabId == tabId,
               controller.canWrite else {
             return
         }
         pendingFocusTabId = nil
+        if deferred, !Self.canClaimDeferredTerminalFocus(
+            hostWindow: windowBox.window,
+            isAlreadyFocused: isCommandInputFocused
+        ) {
+            return
+        }
         isCommandInputFocused = true
+    }
+
+    @MainActor
+    private static func canClaimDeferredTerminalFocus(
+        hostWindow: NSWindow?,
+        isAlreadyFocused: Bool
+    ) -> Bool {
+        if isAlreadyFocused { return true }
+        guard let hostWindow,
+              let keyWindow = NSApp?.keyWindow,
+              keyWindow === hostWindow else { return false }
+        if keyWindow.attachedSheet != nil { return false }
+        if let responder = keyWindow.firstResponder {
+            if let textView = responder as? NSTextView, textView.isEditable {
+                return false
+            }
+            if let textField = responder as? NSTextField, textField.isEditable {
+                return false
+            }
+            if responder is NSSearchField || responder is NSComboBox {
+                return false
+            }
+        }
+        return true
     }
 
     private func handleEscapeKey() {
@@ -826,5 +862,35 @@ private final class TerminalDrawerTabRegistry {
     private func touch(_ key: AnyHashable) {
         order.removeAll { $0 == key }
         order.append(key)
+    }
+}
+
+@MainActor
+private final class TerminalWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct TerminalDrawerWindowAnchor: NSViewRepresentable {
+    let box: TerminalWindowBox
+
+    final class AnchorView: NSView {
+        weak var box: TerminalWindowBox?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.window = window
+        }
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView(frame: .zero)
+        view.box = box
+        box.window = view.window
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        nsView.box = box
+        box.window = nsView.window
     }
 }

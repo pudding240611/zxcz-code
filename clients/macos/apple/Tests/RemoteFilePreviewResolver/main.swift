@@ -62,4 +62,34 @@ do {
     precondition(RemoteFilePreviewResolver.resolve(href: "src/foo\0.ts", workspaceRoot: remoteRoot) == nil)
 }
 
+// 6. Workspace file preview UTF-8 truncation & exact visible line boundary checks
+do {
+    // Untruncated text keeps all lines visible.
+    let full = WorkspaceFilePreviewTruncation.truncateUTF8("a\nb\nc", maxBytes: 100)
+    precondition(!full.truncated)
+    precondition(full.visibleSourceLineCount == 3)
+    precondition(!full.isLineBeyondPreview(3))
+
+    // Byte cap landing immediately after `\n`: lines 1..2 are visible, line 3 is completely omitted -> beyond preview.
+    let newlineBoundary = WorkspaceFilePreviewTruncation.truncateUTF8("abc\ndef\nghi", maxBytes: 8)
+    precondition(newlineBoundary.truncated)
+    precondition(newlineBoundary.previewText == "abc\ndef\n" + WorkspaceFilePreviewTruncation.truncationFooter)
+    precondition(newlineBoundary.visibleSourceLineCount == 2, "expected 2 visible lines when capped after newline, got \(newlineBoundary.visibleSourceLineCount)")
+    precondition(!newlineBoundary.isLineBeyondPreview(2))
+    precondition(newlineBoundary.isLineBeyondPreview(3), "first omitted line after trailing newline must be beyond preview")
+
+    // Byte cap landing mid-line on line 3: line 3 prefix is visible, line 4 is beyond preview.
+    let midLine = WorkspaceFilePreviewTruncation.truncateUTF8("abc\ndef\nghi\njkl", maxBytes: 9)
+    precondition(midLine.truncated)
+    precondition(midLine.visibleSourceLineCount == 3, "expected 3 visible lines when capped mid-line 3, got \(midLine.visibleSourceLineCount)")
+    precondition(!midLine.isLineBeyondPreview(3))
+    precondition(midLine.isLineBeyondPreview(4))
+
+    // Multi-byte UTF-8 boundary before first character completes backs up to empty body -> line 1 is beyond preview.
+    let multiByte = WorkspaceFilePreviewTruncation.truncateUTF8("🚀\nsecond", maxBytes: 2)
+    precondition(multiByte.truncated)
+    precondition(multiByte.visibleSourceLineCount == 0)
+    precondition(multiByte.isLineBeyondPreview(1))
+}
+
 print("RemoteFilePreviewResolver tests passed.")
