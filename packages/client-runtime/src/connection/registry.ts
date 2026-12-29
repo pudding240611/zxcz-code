@@ -26,6 +26,7 @@ import {
   connectionRegistrationCatalogEntry,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
+import * as HydrationCache from "./hydrationCache.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as Connectivity from "./connectivity.ts";
 import type {
@@ -214,6 +215,7 @@ export const make = Effect.gen(function* () {
   const storage = yield* Persistence.ConnectionTargetStore;
   const registrations = yield* Persistence.ConnectionRegistrationStore;
   const cache = yield* Persistence.EnvironmentCacheStore;
+  const hydrationCache = yield* Effect.serviceOption(HydrationCache.HydrationCache);
   const ownedDataCleanup = yield* Persistence.EnvironmentOwnedDataCleanup;
   const profiles = yield* ConnectionProfileStore.ConnectionProfileStore;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
@@ -816,6 +818,11 @@ export const make = Effect.gen(function* () {
                   }),
                 ),
               ),
+              Option.match(hydrationCache, {
+                onNone: () => Effect.void,
+                onSome: (service) =>
+                  service.invalidate({ environmentId, backendId: "shell" }).pipe(Effect.ignore),
+              }),
               ownedDataCleanup.clear(environmentId),
             ],
             { concurrency: "unbounded", discard: true },
@@ -891,6 +898,11 @@ export const make = Effect.gen(function* () {
             }),
           ),
         ),
+        Option.match(hydrationCache, {
+          onNone: () => Effect.void,
+          onSome: (service) =>
+            service.invalidate({ environmentId, backendId: "shell" }).pipe(Effect.ignore),
+        }),
         ownedDataCleanup.clear(environmentId),
       ],
       { concurrency: "unbounded", discard: true },

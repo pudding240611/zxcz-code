@@ -159,4 +159,122 @@ describe("HydrationCache", () => {
       expect(Option.isSome(loaded)).toBe(true);
     }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect("retries indexedDB.open after a transient open failure and recovers read/write", () =>
+    Effect.gen(function* () {
+      const store = new Map<string, unknown>();
+      let openAttempts = 0;
+
+      const makeFakeDb = (): IDBDatabase => {
+        const makeTx = () => {
+          const tx: {
+            oncomplete: ((ev: Event) => void) | null;
+            onerror: ((ev: Event) => void) | null;
+            onabort: ((ev: Event) => void) | null;
+            objectStore: () => IDBObjectStore;
+          } = {
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            objectStore: () =>
+              ({
+                get: (key: IDBValidKey) => {
+                  const req: { result?: unknown; onsuccess: (() => void) | null } = {
+                    onsuccess: null,
+                  };
+                  queueMicrotask(() => {
+                    req.result = store.get(String(key));
+                    req.onsuccess?.();
+                    tx.oncomplete?.({} as Event);
+                  });
+                  return req as unknown as IDBRequest;
+                },
+                put: (value: unknown, key: IDBValidKey) => {
+                  store.set(String(key), value);
+                  queueMicrotask(() => {
+                    tx.oncomplete?.({} as Event);
+                  });
+                  return {} as IDBRequest;
+                },
+                delete: (key: IDBValidKey) => {
+                  store.delete(String(key));
+                  return {} as IDBRequest;
+                },
+                openCursor: () => {
+                  const req: {
+                    result?: IDBCursorWithValue | null;
+                    onsuccess: (() => void) | null;
+                  } = { onsuccess: null };
+                  queueMicrotask(() => {
+                    req.result = null;
+                    req.onsuccess?.();
+                  });
+                  return req as unknown as IDBRequest<IDBCursorWithValue | null>;
+                },
+              }) as unknown as IDBObjectStore,
+          };
+          return tx as unknown as IDBTransaction;
+        };
+
+        return {
+          objectStoreNames: { contains: () => true },
+          transaction: () => makeTx(),
+          close: () => undefined,
+          onversionchange: null,
+        } as unknown as IDBDatabase;
+      };
+
+      const fakeFactory = {
+        open: () => {
+          openAttempts += 1;
+          const req: {
+            result?: IDBDatabase;
+            onsuccess: (() => void) | null;
+            onerror: (() => void) | null;
+            onblocked: (() => void) | null;
+            onupgradeneeded: (() => void) | null;
+          } = {
+            onsuccess: null,
+            onerror: null,
+            onblocked: null,
+            onupgradeneeded: null,
+          };
+          queueMicrotask(() => {
+            if (openAttempts === 1) {
+              req.onerror?.();
+            } else {
+              req.result = makeFakeDb();
+              req.onsuccess?.();
+            }
+          });
+          return req as unknown as IDBOpenDBRequest;
+        },
+      } as unknown as IDBFactory;
+
+      const backend = makeIndexedDbHydrationBackend({ indexedDB: fakeFactory });
+      const cache = yield* makeHydrationCache({ backend });
+      const key = { environmentId: "env-retry", backendId: "shell" };
+
+      // First call hits transient open error and degrades cleanly to None.
+      expect(Option.isNone(yield* cache.read(key))).toBe(true);
+      expect(openAttempts).toBe(1);
+
+      // Second call retries open, succeeds, writes, and reads back.
+      expect(
+        yield* cache.write({
+          ...key,
+          snapshotSequence: 7,
+          payload: { ok: true },
+        }),
+      ).toBe(true);
+      expect(openAttempts).toBe(2);
+
+      const loaded = yield* cache.read<{ readonly ok: boolean }>(key);
+      expect(Option.isSome(loaded)).toBe(true);
+      if (Option.isSome(loaded)) {
+        expect(loaded.value.snapshotSequence).toBe(7);
+        expect(loaded.value.payload).toEqual({ ok: true });
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

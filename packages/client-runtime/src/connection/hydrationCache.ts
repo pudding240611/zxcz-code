@@ -133,6 +133,12 @@ export function makeIndexedDbHydrationBackend(options?: {
   const openDb = (): Promise<IDBDatabase | null> => {
     if (dbPromise !== null) return dbPromise;
     let settled = false;
+    let currentPromise: Promise<IDBDatabase | null> | null = null;
+    const clearIfCurrent = () => {
+      if (currentPromise !== null && dbPromise === currentPromise) {
+        dbPromise = null;
+      }
+    };
     const pending = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const request = factory.open(dbName, version);
@@ -152,38 +158,39 @@ export function makeIndexedDbHydrationBackend(options?: {
           settled = true;
           db.onversionchange = () => {
             db.close();
-            if (dbPromise === pending) dbPromise = null;
+            clearIfCurrent();
           };
           resolve(db);
         };
         request.onerror = () => {
           if (settled) return;
           settled = true;
-          if (dbPromise === pending) dbPromise = null;
+          clearIfCurrent();
           resolve(null);
         };
         request.onblocked = () => {
           if (settled) return;
           settled = true;
-          if (dbPromise === pending) dbPromise = null;
+          clearIfCurrent();
           resolve(null);
         };
       } catch {
         if (!settled) {
           settled = true;
-          if (dbPromise === pending) dbPromise = null;
+          clearIfCurrent();
           resolve(null);
         }
       }
     });
     // Never cache a failed open permanently so transient failures can recover.
-    dbPromise = pending.then((db) => {
-      if (db === null && dbPromise === pending) {
-        dbPromise = null;
+    currentPromise = pending.then((db) => {
+      if (db === null) {
+        clearIfCurrent();
       }
       return db;
     });
-    return dbPromise;
+    dbPromise = currentPromise;
+    return currentPromise;
   };
 
   const runReadTx = <A, F = A>(

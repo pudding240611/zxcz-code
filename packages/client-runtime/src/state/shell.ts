@@ -28,6 +28,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { observeServerTime } from "../clock.ts";
 import { sameGatewayHeaders } from "../connection/cloudflareAccess.ts";
+import * as HydrationCache from "../connection/hydrationCache.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -191,22 +192,71 @@ interface LiveShell {
   readonly origin: Persistence.ShellCacheOrigin | undefined;
 }
 
+const SHELL_HYDRATION_BACKEND_ID = "shell";
+
+function isCachedShellSnapshot(payload: unknown): payload is Persistence.CachedShellSnapshot {
+  if (payload === null || typeof payload !== "object") return false;
+  const candidate = payload as Partial<Persistence.CachedShellSnapshot>;
+  return (
+    typeof candidate.snapshotSequence === "number" &&
+    Number.isInteger(candidate.snapshotSequence) &&
+    candidate.snapshotSequence >= 0 &&
+    Array.isArray(candidate.projects) &&
+    Array.isArray(candidate.threads)
+  );
+}
+
+function selectFresherCachedShell(
+  primary: Option.Option<Persistence.CachedShellSnapshot>,
+  secondary: Option.Option<Persistence.CachedShellSnapshot>,
+): Option.Option<Persistence.CachedShellSnapshot> {
+  if (Option.isNone(primary)) return secondary;
+  if (Option.isNone(secondary)) return primary;
+  const primaryValue = primary.value;
+  const secondaryValue = secondary.value;
+  if (secondaryValue.snapshotSequence > primaryValue.snapshotSequence) {
+    return secondary;
+  }
+  return primary;
+}
+
 export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")(function* () {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
+  const hydrationCache = yield* Effect.serviceOption(HydrationCache.HydrationCache);
   const snapshotLoader = yield* ShellSnapshotLoader.ShellSnapshotLoader;
   const wakeups = yield* Effect.serviceOption(ConnectionWakeups.ConnectionWakeups);
   const environmentId = supervisor.target.environmentId;
-  const cached = yield* cache.loadShell(environmentId).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Could not load cached environment shell.").pipe(
-        Effect.annotateLogs({
-          environmentId,
-          ...safeErrorLogAttributes(error),
-        }),
-        Effect.as(Option.none<Persistence.CachedShellSnapshot>()),
+  const [storeCached, hydratedRecord] = yield* Effect.all(
+    [
+      cache.loadShell(environmentId).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not load cached environment shell.").pipe(
+            Effect.annotateLogs({
+              environmentId,
+              ...safeErrorLogAttributes(error),
+            }),
+            Effect.as(Option.none<Persistence.CachedShellSnapshot>()),
+          ),
+        ),
       ),
-    ),
+      Option.match(hydrationCache, {
+        onNone: () =>
+          Effect.succeed(
+            Option.none<HydrationCache.HydrationCacheRecord<Persistence.CachedShellSnapshot>>(),
+          ),
+        onSome: (service) =>
+          service.read(
+            { environmentId, backendId: SHELL_HYDRATION_BACKEND_ID },
+            isCachedShellSnapshot,
+          ),
+      }),
+    ],
+    { concurrency: "unbounded" },
+  );
+  const cached = selectFresherCachedShell(
+    storeCached,
+    Option.map(hydratedRecord, (record) => record.payload),
   );
   const cachedOrigin = Option.isSome(cached) ? cached.value.origin : undefined;
   const cachedSnapshot = Option.map(cached, ({ origin: _origin, ...rows }) =>
@@ -263,6 +313,18 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           ),
         ),
       );
+      if (Option.isSome(hydrationCache)) {
+        const cachedPayload: Persistence.CachedShellSnapshot =
+          origin === undefined ? snapshot : { ...snapshot, origin };
+        yield* hydrationCache.value
+          .write({
+            environmentId,
+            backendId: SHELL_HYDRATION_BACKEND_ID,
+            snapshotSequence: snapshot.snapshotSequence,
+            payload: cachedPayload,
+          })
+          .pipe(Effect.ignore);
+      }
       if (!saved) return;
       lastPersisted = latest.value;
       if (!flush) return;
@@ -427,6 +489,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       // origin until that reload saves, which costs at most one more refusal.
       nextOrigin = undefined;
       yield* Ref.set(origin, nextOrigin);
+      if (Option.isSome(hydrationCache)) {
+        yield* hydrationCache.value
+          .invalidate({ environmentId, backendId: SHELL_HYDRATION_BACKEND_ID })
+          .pipe(Effect.ignore);
+      }
       yield* Queue.offer(reloadRequests, undefined);
     } else if (receivedAuthoritativeSnapshot) {
       nextOrigin =

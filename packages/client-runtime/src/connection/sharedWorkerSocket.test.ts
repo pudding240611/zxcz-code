@@ -6,7 +6,6 @@ import {
   isShareableSocketUrl,
   isSharedWorkerSupported,
   layer as sharedWorkerSocketLayer,
-  LEADER_HEARTBEAT_INTERVAL_MS,
   LEADER_TAKEOVER_TIMEOUT_MS,
   makeSharedSocketHub,
   makeSharedWorkerWebSocketConstructor,
@@ -154,6 +153,8 @@ describe("SharedWorkerSocket", () => {
             upstreams.push(socket);
             return socket;
           },
+          heartbeatIntervalMs: 150,
+          takeoverTimeoutMs: 350,
         });
 
         const [tab1Client, tab1Hub] = makePortPair();
@@ -229,8 +230,24 @@ describe("SharedWorkerSocket", () => {
         expect(tab1Events.filter((e) => e.type === "message")).toHaveLength(1);
         expect(tab2Events.filter((e) => e.type === "message")).toHaveLength(2);
 
-        // Worker-driven ping/pong failover in <=500ms: tab-2 answers ping while tab-1 goes silent.
-        expect(LEADER_TAKEOVER_TIMEOUT_MS + LEADER_HEARTBEAT_INTERVAL_MS).toBeLessThanOrEqual(500);
+        // Late outbound Ack/Interrupt after tab-2's request 1 already exited must be dropped,
+        // never forwarded raw where localId `1` would collide with tab-1's active upstreamId `1`.
+        const sentBeforeLateControl = upstreams[0]!.sent.length;
+        tab2Client.postMessage({
+          type: "send",
+          connectionId: conn2,
+          data: JSON.stringify({ _tag: "Ack", requestId: 1 }),
+        });
+        tab2Client.postMessage({
+          type: "send",
+          connectionId: conn2,
+          data: JSON.stringify({ _tag: "Interrupt", requestId: 1 }),
+        });
+        expect(upstreams[0]!.sent).toHaveLength(sentBeforeLateControl);
+
+        // Default passive takeover timeout tolerates background-tab throttling (>= 15s).
+        expect(LEADER_TAKEOVER_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
+        // Configured short sweep timeout detects dead tab-1 and hands leadership to tab-2.
         yield* TestClock.adjust("200 millis");
         tab2Client.postMessage({ type: "pong", connectionId: conn2 });
         yield* TestClock.adjust("250 millis");
@@ -297,5 +314,67 @@ describe("SharedWorkerSocket", () => {
       upstreams[0]!.emitLateClose(1000, "all tabs detached");
       expect(yield* hub.activeUpstreamCount).toBe(1);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "bypasses wsTicket URLs, isolates worker channels by canonical URL, and closes proxy on pagehide",
+    () =>
+      Effect.gen(function* () {
+        expect(isShareableSocketUrl("wss://hub.example/ws?wsTicket=one-time-secret")).toBe(false);
+        expect(isShareableSocketUrl("wss://hub.example/ws?pairingToken=abc")).toBe(false);
+
+        const upstreams: Array<FakeUpstreamSocket> = [];
+        const hub = yield* makeSharedSocketHub({
+          createUpstreamSocket: (url) => {
+            const socket = new FakeUpstreamSocket(url);
+            upstreams.push(socket);
+            return socket;
+          },
+        });
+        const [p1Client, p1Hub] = makePortPair();
+        const [p2Client, p2Hub] = makePortPair();
+        yield* hub.attachPort("iso-1", p1Hub);
+        yield* hub.attachPort("iso-2", p2Hub);
+
+        // Even if two tabs send the same spoofed channelKey for different URLs,
+        // the worker isolates them into separate upstream channels by canonical URL.
+        p1Client.postMessage({
+          type: "attach",
+          clientToken: "c1",
+          channelKey: "spoofed-key",
+          url: "wss://env-a.example/ws",
+        });
+        p2Client.postMessage({
+          type: "attach",
+          clientToken: "c2",
+          channelKey: "spoofed-key",
+          url: "wss://env-b.example/ws",
+        });
+        expect(upstreams).toHaveLength(2);
+        expect(yield* hub.activeUpstreamCount).toBe(2);
+
+        // pagehide transitions local proxy to CLOSED and emits close so bfcache does not leave a zombie OPEN socket.
+        const [tabClient, tabHub] = makePortPair();
+        yield* hub.attachPort("pagehide-port", tabHub);
+        const lifecycleTarget = new EventTarget();
+        const { webSocketConstructor } = makeSharedWorkerWebSocketConstructor({
+          fallbackConstructor: () => {
+            throw new Error("fallback should not be called");
+          },
+          connectPort: () => tabClient,
+          lifecycleTarget,
+        });
+        const socket = webSocketConstructor("wss://env-a.example/ws");
+        upstreams[0]!.open();
+        expect(socket.readyState).toBe(1);
+
+        let closeCount = 0;
+        socket.addEventListener("close", () => {
+          closeCount += 1;
+        });
+        lifecycleTarget.dispatchEvent(new Event("pagehide"));
+        expect(socket.readyState).toBe(3);
+        expect(closeCount).toBe(1);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 });

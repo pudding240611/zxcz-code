@@ -21,6 +21,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as HydrationCache from "../connection/hydrationCache.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
@@ -1686,5 +1687,45 @@ describe("environment shell cold start", () => {
       yield* Queue.offer(warmReload.events, { kind: "synchronized" });
       yield* h.liveAt(HTTP_SEQUENCE + 1);
     }),
+  );
+
+  it.effect(
+    "hydrates fresher cold-start snapshots from HydrationCache and invalidates on snapshot-required",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const backend = HydrationCache.makeMemoryHydrationBackend();
+        const hydrationLayer = HydrationCache.layer({ backend });
+        const hydration = yield* HydrationCache.HydrationCache.pipe(Effect.provide(hydrationLayer));
+        const fresherSequence = CACHED_SEQUENCE + 5;
+
+        yield* hydration.write({
+          environmentId: TARGET.environmentId,
+          backendId: "shell",
+          snapshotSequence: fresherSequence,
+          payload: {
+            ...v2ShellSnapshot,
+            snapshotSequence: fresherSequence,
+            origin: RECENT_ORIGIN,
+          },
+        });
+
+        const h = yield* makeColdStart(RECENT_ORIGIN).pipe(Effect.provide(hydrationLayer));
+        const initial = yield* SubscriptionRef.get(h.shellState);
+        expect(Option.getOrUndefined(initial.snapshot)?.snapshotSequence).toBe(fresherSequence);
+
+        const coldResume = yield* Queue.take(h.subscriptions);
+        expect(coldResume.input).toMatchObject({ afterSequence: fresherSequence });
+
+        // Server snapshot-required invalidates the stale HydrationCache entry.
+        yield* Queue.offer(coldResume.events, { kind: "snapshot-required" });
+        const coldReload = yield* Queue.take(h.subscriptions);
+        expect(coldReload.input).toMatchObject({ afterSequence: HTTP_SEQUENCE });
+        expect(
+          Option.isNone(
+            yield* hydration.read({ environmentId: TARGET.environmentId, backendId: "shell" }),
+          ),
+        ).toBe(true);
+      }),
   );
 });

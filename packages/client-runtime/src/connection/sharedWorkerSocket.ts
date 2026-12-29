@@ -6,16 +6,18 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import type * as Socket from "effect/socket/Socket";
 
-// Worker-driven ping/pong is not throttled by background tab timers;
-// tab close also sends immediate `detach` via `pagehide`/`beforeunload` (<50ms).
-export const LEADER_HEARTBEAT_INTERVAL_MS = 150;
-export const LEADER_TAKEOVER_TIMEOUT_MS = 350;
+// Explicit close/pagehide detach hands off leadership immediately (<50ms);
+// passive heartbeat sweep uses a background-tab-safe timeout to avoid false evictions.
+const LEADER_HEARTBEAT_INTERVAL_MS = 5_000;
+export const LEADER_TAKEOVER_TIMEOUT_MS = 20_000;
 const ATTACH_ACK_TIMEOUT_MS = 1_500;
 const PART_PREFIX = "\u001e";
 const PART_RECEIVED_FRAME = '{"_tag":"Pong"}';
 
 const NON_SHAREABLE_QUERY_PARAMS = new Set([
+  "wsticket",
   "ticket",
+  "pairingtoken",
   "token",
   "auth",
   "code",
@@ -59,6 +61,7 @@ export type SharedSocketClientMessage =
   | {
       readonly type: "detach";
       readonly connectionId: string;
+      readonly closingPort?: boolean;
     }
   | {
       readonly type: "send";
@@ -228,8 +231,10 @@ function localRequestKey(connectionId: string, localId: string | number): string
 export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocketHub")(
   function* (options: {
     readonly createUpstreamSocket: (url: string) => UpstreamWebSocketLike;
+    readonly heartbeatIntervalMs?: number;
     readonly takeoverTimeoutMs?: number;
   }): Effect.fn.Return<SharedSocketHub, never, Scope.Scope> {
+    const heartbeatIntervalMs = options.heartbeatIntervalMs ?? LEADER_HEARTBEAT_INTERVAL_MS;
     const takeoverTimeoutMs = options.takeoverTimeoutMs ?? LEADER_TAKEOVER_TIMEOUT_MS;
     const channels = new Map<string, UpstreamChannel>();
     const connectionIndex = new Map<string, AttachedConnection>();
@@ -240,7 +245,31 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         readonly onMessage: (event: { readonly data: unknown }) => void;
       }
     >();
+    const portToId = new Map<SharedSocketPortLike, string>();
     let nextConnectionSeq = 0;
+
+    const releasePhysicalPort = (port: SharedSocketPortLike): void => {
+      const portId = portToId.get(port);
+      if (portId === undefined) return;
+      const registered = portListeners.get(portId);
+      if (registered !== undefined) {
+        registered.port.removeEventListener("message", registered.onMessage);
+        portListeners.delete(portId);
+      }
+      portToId.delete(port);
+      try {
+        port.close?.();
+      } catch {
+        // Ignore already-closed ports.
+      }
+    };
+
+    const hasConnectionsForPort = (port: SharedSocketPortLike): boolean => {
+      for (const conn of connectionIndex.values()) {
+        if (conn.port === port) return true;
+      }
+      return false;
+    };
 
     const postSafe = (port: SharedSocketPortLike, message: SharedSocketHubMessage): boolean => {
       try {
@@ -477,7 +506,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       channel: UpstreamChannel,
       connectionId: string,
       data: string | Blob | BufferSource,
-    ): string | Blob | BufferSource => {
+    ): string | Blob | BufferSource | null => {
       const parsed = tryParseJsonObject(data);
       if (parsed === null) return data;
       if (parsed._tag === "Request" && isRpcId(parsed.id)) {
@@ -486,10 +515,12 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         channel.localToUpstream.set(localRequestKey(connectionId, parsed.id), upstreamId);
         return JSON.stringify({ ...parsed, id: upstreamId });
       }
-      if ((parsed._tag === "Interrupt" || parsed._tag === "Ack") && isRpcId(parsed.requestId)) {
+      if (Object.hasOwn(parsed, "requestId") && isRpcId(parsed.requestId)) {
         const key = localRequestKey(connectionId, parsed.requestId);
         const upstreamId = channel.localToUpstream.get(key);
-        if (upstreamId === undefined) return data;
+        // Strictly drop late outbound request-scoped control frames (Ack/Interrupt) once
+        // the route has been removed so raw local requestIds never collide with other tabs.
+        if (upstreamId === undefined) return null;
         if (parsed._tag === "Interrupt") {
           channel.localToUpstream.delete(key);
           channel.requestRoutes.delete(upstreamId);
@@ -505,18 +536,32 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
 
       switch (msg.type) {
         case "attach": {
-          if (
-            typeof msg.clientToken !== "string" ||
-            typeof msg.channelKey !== "string" ||
-            typeof msg.url !== "string"
-          ) {
+          if (typeof msg.clientToken !== "string" || typeof msg.url !== "string") {
             return;
           }
           const connectionId = `conn-${++nextConnectionSeq}`;
-          const channel = ensureChannel(msg.channelKey, msg.url);
+          // Enforce shareable URL rules and derive pool isolation key in the worker.
+          if (!isShareableSocketUrl(msg.url)) {
+            postSafe(port, {
+              type: "error",
+              connectionId,
+              channelKey: msg.url,
+              code: "non_shareable_url",
+            });
+            postSafe(port, {
+              type: "close",
+              connectionId,
+              channelKey: msg.url,
+              code: 4003,
+              reason: "non_shareable_url",
+            });
+            return;
+          }
+          const resolvedChannelKey = canonicalChannelKey(msg.url);
+          const channel = ensureChannel(resolvedChannelKey, msg.url);
           const conn: AttachedConnection = {
             connectionId,
-            channelKey: msg.channelKey,
+            channelKey: resolvedChannelKey,
             port,
             lastPongMs: nowMs,
           };
@@ -527,7 +572,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
             type: "attached",
             clientToken: msg.clientToken,
             connectionId,
-            channelKey: msg.channelKey,
+            channelKey: resolvedChannelKey,
             leaderConnectionId: channel.leaderConnectionId ?? connectionId,
             opened: channel.opened,
           });
@@ -541,6 +586,9 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
           const channel = channels.get(conn.channelKey);
           if (channel !== undefined) {
             removeConnection(channel, conn.connectionId);
+          }
+          if (msg.closingPort === true && !hasConnectionsForPort(port)) {
+            releasePhysicalPort(port);
           }
           break;
         }
@@ -559,8 +607,10 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
           const channel = channels.get(conn.channelKey);
           if (channel === undefined || channel.closed) return;
           conn.lastPongMs = nowMs;
+          const outbound = rewriteOutboundFrame(channel, conn.connectionId, msg.data);
+          if (outbound === null) return;
           try {
-            channel.socket.send(rewriteOutboundFrame(channel, conn.connectionId, msg.data));
+            channel.socket.send(outbound);
           } catch {
             // Upstream close/error listeners handle transport failure.
           }
@@ -569,7 +619,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       }
     };
 
-    // Worker-driven ping + sweep avoids background-tab timer throttling while guaranteeing <500ms failover.
+    // Worker-driven ping + sweep detects dead tabs and reclaims stale physical ports.
     const sweepStalePorts = Effect.gen(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
       let evicted = 0;
@@ -577,10 +627,16 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
         for (const conn of Array.from(channel.connections.values())) {
           if (nowMs - conn.lastPongMs > takeoverTimeoutMs) {
             removeConnection(channel, conn.connectionId, "heartbeat_timeout");
+            if (!hasConnectionsForPort(conn.port)) {
+              releasePhysicalPort(conn.port);
+            }
             evicted += 1;
           } else {
             if (!postSafe(conn.port, { type: "ping", connectionId: conn.connectionId })) {
               removeConnection(channel, conn.connectionId);
+              if (!hasConnectionsForPort(conn.port)) {
+                releasePhysicalPort(conn.port);
+              }
               evicted += 1;
             }
           }
@@ -597,6 +653,7 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
           handleClientMessage(port, event.data, clock.currentTimeMillisUnsafe());
         };
         portListeners.set(portId, { port, onMessage });
+        portToId.set(port, portId);
         port.addEventListener("message", onMessage);
         port.start?.();
       });
@@ -605,8 +662,6 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
       Effect.sync(() => {
         const registered = portListeners.get(portId);
         if (registered === undefined) return;
-        registered.port.removeEventListener("message", registered.onMessage);
-        portListeners.delete(portId);
         for (const channel of Array.from(channels.values())) {
           for (const conn of Array.from(channel.connections.values())) {
             if (conn.port === registered.port) {
@@ -614,19 +669,19 @@ export const makeSharedSocketHub = Effect.fn("SharedWorkerSocket.makeSharedSocke
             }
           }
         }
+        releasePhysicalPort(registered.port);
       });
 
     yield* sweepStalePorts.pipe(
-      Effect.delay(Duration.millis(LEADER_HEARTBEAT_INTERVAL_MS)),
+      Effect.delay(Duration.millis(heartbeatIntervalMs)),
       Effect.forever,
       Effect.forkScoped,
     );
 
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
-        for (const [portId, registered] of portListeners) {
-          registered.port.removeEventListener("message", registered.onMessage);
-          portListeners.delete(portId);
+        for (const [, registered] of Array.from(portListeners.entries())) {
+          releasePhysicalPort(registered.port);
         }
         for (const channel of Array.from(channels.values())) {
           channel.closed = true;
@@ -660,6 +715,10 @@ export interface SharedWorkerSocketClientOptions {
   readonly connectPort?: () => SharedSocketPortLike | null;
   readonly channelKeyForUrl?: (url: string) => string;
   readonly attachAckTimeoutMs?: number;
+  readonly lifecycleTarget?: {
+    readonly addEventListener: (type: string, listener: () => void) => void;
+    readonly removeEventListener: (type: string, listener: () => void) => void;
+  };
 }
 
 /**
@@ -691,6 +750,15 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
   let nextClientTokenSeq = 0;
   const attachAckTimeoutMs = options.attachAckTimeoutMs ?? ATTACH_ACK_TIMEOUT_MS;
+  const lifecycleTarget =
+    options.lifecycleTarget ??
+    (typeof globalThis.addEventListener === "function" &&
+    typeof globalThis.removeEventListener === "function"
+      ? (globalThis as unknown as {
+          readonly addEventListener: (type: string, listener: () => void) => void;
+          readonly removeEventListener: (type: string, listener: () => void) => void;
+        })
+      : null);
 
   const webSocketConstructor: Socket.WebSocketConstructor["Service"] = (url, protocols) => {
     if (!isShareableSocketUrl(url, protocols)) {
@@ -716,23 +784,35 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
     };
 
     const onPageHide = () => {
-      if (closed || connectionId === null) return;
-      try {
-        port.postMessage({
-          type: "detach",
-          connectionId,
-        } satisfies SharedSocketClientMessage);
-      } catch {
-        // Ignore teardown errors on page unload.
+      if (closed) return;
+      closed = true;
+      readyState = 3;
+      cleanup();
+      if (connectionId !== null) {
+        try {
+          port.postMessage({
+            type: "detach",
+            connectionId,
+            closingPort: true,
+          } satisfies SharedSocketClientMessage);
+        } catch {
+          // Ignore teardown errors on page unload.
+        }
       }
+      emit("close", {
+        type: "close",
+        code: 1001,
+        reason: "pagehide",
+        wasClean: true,
+      });
     };
 
     const cleanup = () => {
       ackTimeoutFiber.interruptUnsafe();
       port.removeEventListener("message", onPortMessage);
-      if (typeof globalThis.removeEventListener === "function") {
-        globalThis.removeEventListener("pagehide", onPageHide);
-        globalThis.removeEventListener("beforeunload", onPageHide);
+      if (lifecycleTarget !== null) {
+        lifecycleTarget.removeEventListener("pagehide", onPageHide);
+        lifecycleTarget.removeEventListener("beforeunload", onPageHide);
       }
     };
 
@@ -828,9 +908,9 @@ export function makeSharedWorkerWebSocketConstructor(options: SharedWorkerSocket
 
     port.addEventListener("message", onPortMessage);
     port.start?.();
-    if (typeof globalThis.addEventListener === "function") {
-      globalThis.addEventListener("pagehide", onPageHide);
-      globalThis.addEventListener("beforeunload", onPageHide);
+    if (lifecycleTarget !== null) {
+      lifecycleTarget.addEventListener("pagehide", onPageHide);
+      lifecycleTarget.addEventListener("beforeunload", onPageHide);
     }
     try {
       port.postMessage({
