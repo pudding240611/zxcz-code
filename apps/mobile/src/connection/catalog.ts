@@ -8,10 +8,8 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
-import {
-  canManualRetrySupervisorState,
-  canTriggerProviderDeepLinkReconnect,
-} from "../features/threads/floating-working-status";
+import { canManualRetrySupervisorState } from "../features/threads/floating-working-status";
+import { canTriggerProviderDeepLinkReconnect } from "./retryGuard";
 import { connectionAtomRuntime } from "./runtime";
 
 export const environmentCatalog = createEnvironmentCatalogAtoms(connectionAtomRuntime);

@@ -34,17 +34,6 @@ export function canManualRetrySupervisorState(state: LiveSupervisorPhaseSnapshot
   return !(state.phase === "backoff" && state.lastFailure?.reason === "approval-pending");
 }
 
-/** Re-checks live supervisor state before a deep-link reconnect so an in-flight handshake or ready session is never interrupted. */
-export function canTriggerProviderDeepLinkReconnect(
-  state: LiveSupervisorPhaseSnapshot | null | undefined,
-): boolean {
-  if (state === null || state === undefined) return true;
-  if (state.phase === "connecting" || state.phase === "connected") return false;
-  if (state.lastFailure?.reason === "approval-pending") return false;
-  if (state.lastFailure?.reason === "unsupported") return false;
-  return true;
-}
-
 /** Skips manual RetryRequested whenever a live handshake, active session, offline state, or device approval is in flight. */
 export function shouldSkipManualRetry(state: LiveSupervisorPhaseSnapshot | null): boolean {
   if (state === null) return false;

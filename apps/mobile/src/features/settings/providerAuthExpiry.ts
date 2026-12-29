@@ -11,11 +11,11 @@ import {
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
-import { environmentStatusText } from "../connection/environmentStatusText";
 import {
   canTriggerProviderDeepLinkReconnect,
   type LiveSupervisorPhaseSnapshot,
-} from "../threads/floating-working-status";
+} from "../../connection/retryGuard";
+import { environmentStatusText } from "../connection/environmentStatusText";
 
 export { canTriggerProviderDeepLinkReconnect };
 
