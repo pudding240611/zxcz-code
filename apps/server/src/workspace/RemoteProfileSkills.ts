@@ -21,6 +21,7 @@ import {
 import { isRemotePlaceholderPath } from "./RemoteBinding.ts";
 
 const WRITABLE_DIR_MODE = 0o700;
+const READONLY_DIR_MODE = 0o500;
 const WRITABLE_FILE_MODE = 0o600;
 const READONLY_FILE_MODE = 0o400;
 const ROAMING_MANIFEST_FILENAME = ".roaming-manifest.json";
@@ -297,6 +298,44 @@ const clearDirectoryWithoutFollowingSymlinks = Effect.fn(
   }
 });
 
+const unlockDirectoryTreeWithoutFollowingSymlinks = Effect.fn(
+  "RemoteProfileSkills.unlockDirectoryTreeWithoutFollowingSymlinks",
+)(function* (
+  targetDir: string,
+  depth = 0,
+): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  if (depth > 8) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stat = yield* fs.lstat(targetDir).pipe(Effect.option);
+  if (stat._tag === "None" || stat.value.type !== "Directory") return;
+  yield* fs.chmod(targetDir, WRITABLE_DIR_MODE).pipe(Effect.ignore);
+  const entries = yield* fs.readDirectory(targetDir).pipe(Effect.orElseSucceed(() => []));
+  for (const entry of entries) {
+    const childPath = path.join(targetDir, entry);
+    const childStat = yield* fs.lstat(childPath).pipe(Effect.option);
+    if (childStat._tag === "None") continue;
+    if (childStat.value.type === "Directory") {
+      yield* unlockDirectoryTreeWithoutFollowingSymlinks(childPath, depth + 1);
+    } else if (childStat.value.type === "File") {
+      yield* fs.chmod(childPath, WRITABLE_FILE_MODE).pipe(Effect.ignore);
+    }
+  }
+});
+
+/**
+ * Restores writable permissions on read-only immutable snapshot directories under `stateDir`
+ * without following symlinks, for safe GC or ephemeral test stateDir teardown.
+ */
+export const unlockSkillSnapshotsDir = Effect.fn("RemoteProfileSkills.unlockSkillSnapshotsDir")(
+  function* (stateDir: string): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+    const path = yield* Path.Path;
+    yield* unlockDirectoryTreeWithoutFollowingSymlinks(
+      path.join(stateDir, "profiles", ROAMING_SKILL_SNAPSHOTS_DIR_NAME),
+    );
+  },
+);
+
 const ensureSafeDirectoryChain = Effect.fn("RemoteProfileSkills.ensureSafeDirectoryChain")(
   function* (
     rootDir: string,
@@ -569,18 +608,71 @@ export const materializeRemoteProfileSkills = Effect.fn(
   }
 
   const verifyPublishedSnapshot = Effect.gen(function* () {
+    const verifiedSnapshot = yield* verifyNoSymlinkEscape(rootGuardDir, snapshotDir).pipe(
+      Effect.option,
+    );
+    if (verifiedSnapshot._tag === "None" || isRemotePlaceholderPath(verifiedSnapshot.value)) {
+      return false;
+    }
     const verifiedDir = yield* verifyNoSymlinkEscape(rootGuardDir, skillsDir).pipe(Effect.option);
     if (verifiedDir._tag === "None" || isRemotePlaceholderPath(verifiedDir.value)) {
       return false;
     }
-    const rawManifest = yield* fs
-      .readFileString(path.join(skillsDir, ROAMING_MANIFEST_FILENAME))
-      .pipe(Effect.option);
+
+    // 1. Exact check of snapshotDir root: must contain ONLY the `skills` directory.
+    const snapshotEntries = yield* fs.readDirectory(snapshotDir).pipe(Effect.option);
+    if (
+      snapshotEntries._tag === "None" ||
+      snapshotEntries.value.length !== 1 ||
+      snapshotEntries.value[0] !== "skills"
+    ) {
+      return false;
+    }
+    const skillsDirStat = yield* fs.lstat(skillsDir).pipe(Effect.option);
+    if (skillsDirStat._tag === "None" || skillsDirStat.value.type !== "Directory") {
+      return false;
+    }
+
+    // 2. Exact check of skillsDir entries: must contain ONLY `.roaming-manifest.json` + expected slugs.
+    const skillsDirEntries = yield* fs.readDirectory(skillsDir).pipe(Effect.option);
+    if (skillsDirEntries._tag === "None") return false;
+    const expectedTopLevel = new Set<string>([
+      ROAMING_MANIFEST_FILENAME,
+      ...renderedEntries.map((entry) => entry.skill.slug),
+    ]);
+    if (skillsDirEntries.value.length !== expectedTopLevel.size) return false;
+    for (const name of skillsDirEntries.value) {
+      if (!expectedTopLevel.has(name)) return false;
+    }
+
+    const manifestPath = path.join(skillsDir, ROAMING_MANIFEST_FILENAME);
+    const manifestStat = yield* fs.lstat(manifestPath).pipe(Effect.option);
+    if (manifestStat._tag === "None" || manifestStat.value.type !== "File") return false;
+    const rawManifest = yield* fs.readFileString(manifestPath).pipe(Effect.option);
     if (rawManifest._tag === "None") return false;
     const parsed = decodeManifestJson(rawManifest.value);
     if (parsed._tag === "None" || parsed.value.digest !== digest) return false;
+
+    // 3. Exact check of each skill directory: must be a Directory containing ONLY `SKILL.md` with matching SHA-256.
     for (const entry of renderedEntries) {
-      const skillPath = path.join(skillsDir, entry.skill.slug, "SKILL.md");
+      const skillDir = path.join(skillsDir, entry.skill.slug);
+      const skillDirStat = yield* fs.lstat(skillDir).pipe(Effect.option);
+      if (skillDirStat._tag === "None" || skillDirStat.value.type !== "Directory") {
+        return false;
+      }
+      const slugEntries = yield* fs.readDirectory(skillDir).pipe(Effect.option);
+      if (
+        slugEntries._tag === "None" ||
+        slugEntries.value.length !== 1 ||
+        slugEntries.value[0] !== "SKILL.md"
+      ) {
+        return false;
+      }
+      const skillPath = path.join(skillDir, "SKILL.md");
+      const skillFileStat = yield* fs.lstat(skillPath).pipe(Effect.option);
+      if (skillFileStat._tag === "None" || skillFileStat.value.type !== "File") {
+        return false;
+      }
       const verifiedSkill = yield* verifyNoSymlinkEscape(skillsDir, skillPath).pipe(Effect.option);
       if (verifiedSkill._tag === "None") return false;
       const diskContent = yield* fs.readFileString(skillPath).pipe(Effect.option);
@@ -746,6 +838,15 @@ export const materializeRemoteProfileSkills = Effect.fn(
           path.join(stageSkillsDir, ROAMING_MANIFEST_FILENAME),
           `${encodedManifest}\n`,
         );
+
+        // Lock snapshot directories read-only (0o500) bottom-up before atomic publication.
+        for (const entry of renderedEntries) {
+          yield* fs
+            .chmod(path.join(stageSkillsDir, entry.skill.slug), READONLY_DIR_MODE)
+            .pipe(Effect.ignore);
+        }
+        yield* fs.chmod(stageSkillsDir, READONLY_DIR_MODE).pipe(Effect.ignore);
+        yield* fs.chmod(stageSnapshotDir, READONLY_DIR_MODE).pipe(Effect.ignore);
 
         const renameResult = yield* fs.rename(stageSnapshotDir, snapshotDir).pipe(Effect.result);
         if (renameResult._tag === "Success") {

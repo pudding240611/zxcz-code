@@ -17,6 +17,7 @@ import {
   materializeRemoteProfileSkills,
   resolveImmutableSkillSnapshotPaths,
   sanitizeRemoteProfileConfig,
+  unlockSkillSnapshotsDir,
 } from "./RemoteProfileSkills.ts";
 
 const makeSkill = (overrides: Partial<RoamingSkill> = {}): RoamingSkill => ({
@@ -66,6 +67,12 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-remote-skills-" });
+        yield* Effect.addFinalizer(() =>
+          unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
 
         // 1. Concurrent work and personal materializations publish to separate immutable snapshots.
         const [workResult, personalResult] = yield* Effect.all(
@@ -110,9 +117,13 @@ it.effect(
         expect(isImmutableRoamingSkillsSnapshotDir(personalResult.skillsDir)).toBe(true);
         expect(workResult.skillsDir).toContain(ROAMING_SKILL_SNAPSHOTS_DIR_NAME);
 
-        // Both snapshots remain intact and read-only simultaneously (zero clobbering).
+        // Both snapshots remain intact and read-only (files 0o400, dirs 0o500) simultaneously.
         const workSkillStat = yield* fs.lstat(workResult.skills[0]!.skillPath);
         expect(workSkillStat.mode & 0o222).toBe(0);
+        const workSkillsDirStat = yield* fs.lstat(workResult.skillsDir);
+        expect(workSkillsDirStat.mode & 0o222).toBe(0);
+        const workSnapshotDirStat = yield* fs.lstat(workResult.snapshotDir);
+        expect(workSnapshotDirStat.mode & 0o222).toBe(0);
         expect(yield* fs.exists(workResult.skills[0]!.skillPath)).toBe(true);
         expect(yield* fs.exists(personalResult.skills[0]!.skillPath)).toBe(true);
 
@@ -137,6 +148,25 @@ it.effect(
         });
         expect(reused.skillsDir).toBe(personalResult.skillsDir);
         expect(reused.digest).toBe(personalResult.digest);
+
+        // 3. If an unexpected extra file is planted in a snapshot directory, exact tree check
+        // refuses reuse and atomically rebuilds a clean read-only snapshot without the extra file.
+        yield* fs.chmod(personalResult.skillsDir, 0o700);
+        const plantedPath = path.join(personalResult.skillsDir, "unverified-extra.txt");
+        yield* fs.writeFileString(plantedPath, "rogue");
+        expect(yield* fs.exists(plantedPath)).toBe(true);
+
+        const rebuilt = yield* materializeRemoteProfileSkills({
+          stateDir,
+          driver: "claudeAgent",
+          instanceId: "claude-default",
+          projectId: "proj-shared",
+          profileId: "personal",
+          skills: [makeSkill({ slug: "personal-only", title: "Personal Only" })],
+        });
+        expect(rebuilt.skillsDir).toBe(personalResult.skillsDir);
+        expect(yield* fs.exists(plantedPath)).toBe(false);
+        expect((yield* fs.lstat(rebuilt.skillsDir)).mode & 0o222).toBe(0);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
@@ -149,6 +179,12 @@ it.effect(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-remote-guard-" });
+        yield* Effect.addFinalizer(() =>
+          unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
         const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-outside-" });
 
         // 1. Rejects .zxcz-remote placeholder paths outright.

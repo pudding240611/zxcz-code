@@ -91,6 +91,7 @@ export interface MemoryRun {
 export interface AuthorizedMemoryRun {
   readonly recallMode: Exclude<MemoryRecallMode, "off">;
   readonly profile: EnvironmentProfileId;
+  readonly repositoryIdentity?: string;
 }
 
 export class PrivateMemoryThreads extends Context.Service<
@@ -164,14 +165,27 @@ const make = Effect.gen(function* () {
   const memory = yield* CrossProjectMemory.CrossProjectMemory;
   const sessions = yield* SessionStore.SessionStore;
 
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS cross_project_memory_private_thread_scopes (
+      thread_id TEXT NOT NULL PRIMARY KEY REFERENCES cross_project_memory_private_threads (thread_id) ON DELETE CASCADE,
+      repository_identity TEXT
+    )
+  `.pipe(Effect.ignore);
+
   const fence = Effect.fn("PrivateMemoryThreads.fence")(function* (threadId: ThreadId) {
     const [row] = yield* sql<{
       projectId: ProjectId;
       combined: number;
       profile: EnvironmentProfileId;
+      hasRepoScope: number;
+      repositoryIdentity: string | null;
     }>`
-      SELECT project_id AS projectId, admitted_combined AS combined, profile
-      FROM cross_project_memory_private_threads WHERE thread_id = ${threadId}
+      SELECT f.project_id AS projectId, f.admitted_combined AS combined, f.profile,
+        CASE WHEN s.thread_id IS NOT NULL THEN 1 ELSE 0 END AS hasRepoScope,
+        s.repository_identity AS repositoryIdentity
+      FROM cross_project_memory_private_threads f
+      LEFT JOIN cross_project_memory_private_thread_scopes s ON s.thread_id = f.thread_id
+      WHERE f.thread_id = ${threadId}
     `;
     return row;
   }, storage);
@@ -254,6 +268,25 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const repositoryIdentityForProject = Effect.fn(
+    "PrivateMemoryThreads.repositoryIdentityForProject",
+  )((projectId: ProjectId) =>
+    (Object.hasOwn(memory, "resolveRepositoryIdentity") &&
+    memory.resolveRepositoryIdentity !== undefined
+      ? memory.resolveRepositoryIdentity({ projectId })
+      : Effect.succeed<string | undefined>(undefined)
+    ).pipe(
+      Effect.mapError((cause) => new PrivateMemoryThreadError({ reason: "unavailable", cause })),
+    ),
+  );
+
+  const repositoryScopeMatches = (
+    hasRepoScope: number,
+    pinnedRepositoryIdentity: string | null,
+    activeRepositoryIdentity: string | undefined,
+  ): boolean =>
+    hasRepoScope === 0 ? true : pinnedRepositoryIdentity === (activeRepositoryIdentity ?? null);
+
   const scopes = Effect.fn("PrivateMemoryThreads.scopes")((sessionId: AuthSessionId) =>
     sessions
       .firstPartyScopes(sessionId)
@@ -274,9 +307,15 @@ const make = Effect.gen(function* () {
       return yield* new PrivateMemoryThreadError({ reason: "policy-changed" });
     }
     const profile = yield* profileForProject(projectId);
+    const repositoryIdentity = yield* repositoryIdentityForProject(projectId);
     yield* sql`
       INSERT INTO cross_project_memory_private_threads (thread_id, project_id, profile, created_at, attachment_segment)
       VALUES (${threadId}, ${projectId}, ${profile}, ${DateTime.formatIso(at)}, ${toSafeThreadAttachmentSegment(threadId)})
+    `;
+    yield* sql`
+      INSERT INTO cross_project_memory_private_thread_scopes (thread_id, repository_identity)
+      VALUES (${threadId}, ${repositoryIdentity ?? null})
+      ON CONFLICT(thread_id) DO UPDATE SET repository_identity = excluded.repository_identity
     `;
   }, storage);
 
@@ -293,6 +332,12 @@ const make = Effect.gen(function* () {
       FROM cross_project_memory_private_threads WHERE thread_id = ${parentId}
       ON CONFLICT(thread_id) DO NOTHING
     `;
+    yield* sql`
+      INSERT INTO cross_project_memory_private_thread_scopes (thread_id, repository_identity)
+      SELECT ${threadId}, repository_identity
+      FROM cross_project_memory_private_thread_scopes WHERE thread_id = ${parentId}
+      ON CONFLICT(thread_id) DO NOTHING
+    `;
   }, storage);
 
   const checkContinuation = Effect.fn("PrivateMemoryThreads.checkContinuation")(function* (
@@ -301,8 +346,10 @@ const make = Effect.gen(function* () {
     const row = yield* fence(threadId);
     if (row === undefined) return false;
     const activeProfile = yield* profileForProject(row.projectId);
+    const activeRepo = yield* repositoryIdentityForProject(row.projectId);
     if (
       row.profile !== activeProfile ||
+      !repositoryScopeMatches(row.hasRepoScope, row.repositoryIdentity, activeRepo) ||
       (row.combined === 1 &&
         (yield* policy(row.projectId)).effectiveRecallMode !== "project-and-global")
     ) {
@@ -317,7 +364,13 @@ const make = Effect.gen(function* () {
     const row = yield* fence(threadId);
     if (row === undefined || !canReadPrivateThreads(yield* scopes(sessionId))) return;
     const activeProfile = yield* profileForProject(row.projectId);
-    if (row.profile !== activeProfile) return;
+    const activeRepo = yield* repositoryIdentityForProject(row.projectId);
+    if (
+      row.profile !== activeProfile ||
+      !repositoryScopeMatches(row.hasRepoScope, row.repositoryIdentity, activeRepo)
+    ) {
+      return;
+    }
     if ((yield* policy(row.projectId)).effectiveRecallMode === "off") return;
     yield* sql`
       INSERT INTO cross_project_memory_run_grants (run_id, thread_id, project_id, session_id, created_at)
@@ -351,13 +404,18 @@ const make = Effect.gen(function* () {
       runtime: string | null;
       combined: number;
       profile: EnvironmentProfileId;
+      hasRepoScope: number;
+      repositoryIdentity: string | null;
       initialRecallScope: MemoryRecallScope | null;
     }>`
       SELECT g.session_id AS sessionId, f.admitted_combined AS combined, f.profile AS profile,
+        CASE WHEN s.thread_id IS NOT NULL THEN 1 ELSE 0 END AS hasRepoScope,
+        s.repository_identity AS repositoryIdentity,
         t.interaction_mode AS interaction, t.runtime_mode AS runtime,
         CASE WHEN r.ordinal = 1 THEN json_extract(t.payload_json, '$.initialMemoryRecallScope') END AS initialRecallScope
       FROM cross_project_memory_run_grants g
       JOIN cross_project_memory_private_threads f ON f.thread_id = g.thread_id AND f.project_id = g.project_id
+      LEFT JOIN cross_project_memory_private_thread_scopes s ON s.thread_id = f.thread_id
       JOIN orchestration_v2_projection_threads t ON t.thread_id = g.thread_id AND t.project_id = g.project_id
       JOIN orchestration_v2_projection_runs r ON r.run_id = g.run_id AND r.thread_id = t.thread_id
       JOIN orchestration_v2_projection_run_attempts a
@@ -372,7 +430,13 @@ const make = Effect.gen(function* () {
     `;
     if (grant === undefined) return yield* denied();
     const activeProfile = yield* profileForProject(run.projectId);
-    if (grant.profile !== activeProfile) return yield* denied();
+    const activeRepo = yield* repositoryIdentityForProject(run.projectId);
+    if (
+      grant.profile !== activeProfile ||
+      !repositoryScopeMatches(grant.hasRepoScope, grant.repositoryIdentity, activeRepo)
+    ) {
+      return yield* denied();
+    }
     const current = yield* policy(run.projectId);
     if (
       current.effectiveRecallMode === "off" ||
@@ -391,6 +455,7 @@ const make = Effect.gen(function* () {
       recallMode:
         grant.initialRecallScope === "project-only" ? "project-only" : current.effectiveRecallMode,
       profile: grant.profile,
+      ...(activeRepo === undefined ? {} : { repositoryIdentity: activeRepo }),
     };
   }, storage);
 

@@ -95,6 +95,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import * as RemoteProfileSkills from "../workspace/RemoteProfileSkills.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -4709,6 +4710,12 @@ effectIt.effect(
         const rawTempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "zxcz-remote-turn-roam-" });
         const tempRoot = yield* fs.realPath(rawTempRoot);
         const stateDir = path.join(tempRoot, "state");
+        yield* Effect.addFinalizer(() =>
+          RemoteProfileSkills.unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
         const secretsDir = path.join(tempRoot, "secrets");
         const placeholderDir = path.join(
           tempRoot,
@@ -4850,6 +4857,12 @@ effectIt.effect(
         });
         const tempRoot = yield* fs.realPath(rawTempRoot);
         const stateDir = path.join(tempRoot, "state");
+        yield* Effect.addFinalizer(() =>
+          RemoteProfileSkills.unlockSkillSnapshotsDir(stateDir).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
         const secretsDir = path.join(tempRoot, "secrets");
         const placeholderDir = path.join(
           tempRoot,

@@ -1198,10 +1198,26 @@ describe("CrossProjectMemory", () => {
             { query: "unrelated prompt", byteBudget: 2_048 },
           );
           assert.notInclude(billingDigest.text, "Payments ledger pin");
+          // Cross-repository by-ID get/update/archive must reject repo-A records when bound to repo-B.
+          assert.equal(
+            (yield* bank.get({ id: repoAPinned.memory.id }).pipe(Effect.flip)).reason,
+            "not_found",
+          );
+          assert.equal(
+            (yield* bank
+              .archive({
+                id: repoAPinned.memory.id,
+                expectedRevision: repoAPinned.memory.revision,
+              })
+              .pipe(Effect.flip)).reason,
+            "not_found",
+          );
           // Legacy untagged memory on otherId remains readable after adding repositoryIdentity.
           const legacyReadable = yield* bank.list({ ...other });
           assert.equal(legacyReadable.memories.length, 1);
           assert.equal(legacyReadable.memories[0]?.title, "Legacy untagged work note");
+          const legacyById = yield* bank.get({ id: legacyReadable.memories[0]!.id });
+          assert.equal(legacyById.title, "Legacy untagged work note");
         }).pipe(
           Effect.provide(
             CrossProjectMemory.layer.pipe(

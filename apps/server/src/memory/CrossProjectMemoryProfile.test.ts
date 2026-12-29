@@ -50,16 +50,20 @@ const withProfileMemory = <A, E, R>(
     readonly setProjectProfileOverride: (
       override: EnvironmentProfileId | undefined,
     ) => Effect.Effect<void>;
+    readonly setProjectRepositoryIdentity: (repo: string | undefined) => Effect.Effect<void>;
     readonly setSettingsError: (fail: boolean) => Effect.Effect<void>;
   }) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
     const profileRef = yield* Ref.make<EnvironmentProfileId>(DEFAULT_ENVIRONMENT_PROFILE);
     const projectProfileRef = yield* Ref.make<EnvironmentProfileId | undefined>(undefined);
+    const projectRepoRef = yield* Ref.make<string | undefined>(undefined);
     const failRef = yield* Ref.make(false);
     const setProfile = (profile: EnvironmentProfileId) => Ref.set(profileRef, profile);
     const setProjectProfileOverride = (override: EnvironmentProfileId | undefined) =>
       Ref.set(projectProfileRef, override);
+    const setProjectRepositoryIdentity = (repo: string | undefined) =>
+      Ref.set(projectRepoRef, repo);
     const setSettingsError = (fail: boolean) => Ref.set(failRef, fail);
 
     const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
@@ -73,15 +77,17 @@ const withProfileMemory = <A, E, R>(
         }
         const profile = yield* Ref.get(profileRef);
         const projectProfile = yield* Ref.get(projectProfileRef);
+        const projectRepo = yield* Ref.get(projectRepoRef);
         return {
           ...DEFAULT_SERVER_SETTINGS,
           environmentProfile: { profile },
-          ...(projectProfile === undefined
+          ...(projectProfile === undefined && projectRepo === undefined
             ? {}
             : {
                 projectSettingsOverrides: {
                   [projectId]: {
-                    profileId: projectProfile,
+                    ...(projectProfile === undefined ? {} : { profileId: projectProfile }),
+                    ...(projectRepo === undefined ? {} : { repositoryIdentity: projectRepo }),
                   } as (typeof DEFAULT_SERVER_SETTINGS)["projectSettingsOverrides"][ProjectId],
                 },
               }),
@@ -125,9 +131,12 @@ const withProfileMemory = <A, E, R>(
       Layer.provideMerge(memoryLayer),
     );
 
-    return yield* program({ setProfile, setProjectProfileOverride, setSettingsError }).pipe(
-      Effect.provide(Layer.mergeAll(privateThreadsLayer, lessonsLayer)),
-    );
+    return yield* program({
+      setProfile,
+      setProjectProfileOverride,
+      setProjectRepositoryIdentity,
+      setSettingsError,
+    }).pipe(Effect.provide(Layer.mergeAll(privateThreadsLayer, lessonsLayer)));
   });
 
 describe("CrossProjectMemory environment profile isolation", () => {
@@ -1245,6 +1254,130 @@ describe("CrossProjectMemory environment profile isolation", () => {
           if (Result.isFailure(authDrift)) {
             assert.equal(authDrift.failure.reason, "denied");
           }
+        }),
+      ),
+  );
+
+  it.effect(
+    "fails closed on private thread continuation/authorization and isolates workflow lessons when repositoryIdentity changes under the same work profile",
+    () =>
+      withProfileMemory(({ setProfile, setProjectProfileOverride, setProjectRepositoryIdentity }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          const privateThreads = yield* PrivateMemoryThreads.PrivateMemoryThreads;
+          const proposals = yield* OptimizationProposals.OptimizationProposals;
+          const lessons = yield* WorkflowLessons.WorkflowLessons;
+
+          yield* setProfile("personal");
+          yield* setProjectProfileOverride("work");
+          yield* setProjectRepositoryIdentity("github.com/acme/payments");
+
+          const envPolicy = yield* bank.getPolicy({ scope: "environment" });
+          yield* bank.setPolicy({
+            scope: "environment",
+            expectedRevision: envPolicy.environment.revision,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          const projPolicy = yield* bank.getPolicy({ scope: "project", projectId });
+          yield* bank.setPolicy({
+            scope: "project",
+            projectId,
+            expectedRevision: projPolicy.project!.revision,
+            patch: { recallMode: "project-and-global", allowAgentWrites: true },
+          });
+
+          const now = DateTime.makeUnsafe("2026-12-10T00:00:00Z");
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES
+              (${threadId}, ${projectId}, 'Work Repo Fence', 'codex', 'full-access', 'default', '', '', '{}')
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            VALUES
+              (${runId}, ${threadId}, 1, 'codex', 'running', '', json_object('activeAttemptId', ${attemptId}))
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+            VALUES
+              (${attemptId}, ${threadId}, ${runId}, 1, 'root', 'codex', 'provider-thread', 'running', '{}')
+          `;
+
+          yield* privateThreads.createFence(threadId, projectId, sessionId, now);
+          yield* privateThreads.recordRun({ threadId, runId, sessionId, at: now });
+          const run = { threadId, projectId, runId, attemptId };
+          const initialAuth = yield* privateThreads.authorizeRun(run, true);
+          assert.equal(initialAuth.profile, "work");
+          assert.equal(initialAuth.repositoryIdentity, "github.com/acme/payments");
+
+          // Record a workflow lesson under payments.
+          const recordLessonForRun = (tag: string) =>
+            Effect.gen(function* () {
+              const submitted = yield* proposals.submit(
+                { projectId, title: `Verify ${tag}`, body: `Body ${tag}` },
+                { kind: "workflow", identity: "owner" },
+              );
+              const triaged = yield* proposals.triage({
+                projectId,
+                proposalId: submitted.proposal.id,
+                expectedRevision: 1,
+                disposition: "accepted",
+              });
+              const prop = { id: submitted.proposal.id, revision: triaged.revision };
+              const owner = { runId: tag, workflow: "autonomous-iteration", version: 1 };
+              yield* proposals.claimNextAccepted(
+                {
+                  projectId,
+                  proposal: prop,
+                  baseRevision: "0123456789abcdef0123456789abcdef01234567",
+                },
+                owner,
+              );
+              yield* proposals.finishClaim(
+                { projectId, proposal: prop, outcome: "reverted" },
+                owner,
+              );
+              return yield* lessons.recordLesson(
+                {
+                  projectId,
+                  proposal: prop,
+                  category: "verification-failed",
+                  failedCheckKey: "lint",
+                },
+                owner,
+              );
+            });
+
+          yield* recordLessonForRun("payments-run-1");
+          const paymentsLessons = yield* bank.list({ scope: "project", projectId, kind: "lesson" });
+          assert.equal(paymentsLessons.memories.length, 1);
+
+          // Rebind the SAME project (still profileId: "work") to a different repositoryIdentity.
+          yield* setProjectRepositoryIdentity("github.com/acme/billing");
+
+          // Private thread fence bound to payments must fail-closed on continuation and authorizeRun.
+          const repoContDrift = yield* privateThreads
+            .checkContinuation(threadId)
+            .pipe(Effect.result);
+          assert.isTrue(Result.isFailure(repoContDrift));
+          if (Result.isFailure(repoContDrift)) {
+            assert.equal(repoContDrift.failure.reason, "policy-tightened");
+          }
+          const repoAuthDrift = yield* privateThreads.authorizeRun(run, false).pipe(Effect.result);
+          assert.isTrue(Result.isFailure(repoAuthDrift));
+          if (Result.isFailure(repoAuthDrift)) {
+            assert.equal(repoAuthDrift.failure.reason, "denied");
+          }
+
+          // Workflow lesson under billing must NOT reuse payments's active lesson memory.
+          yield* recordLessonForRun("billing-run-1");
+          const billingLessons = yield* bank.list({ scope: "project", projectId, kind: "lesson" });
+          assert.equal(billingLessons.memories.length, 1);
+          assert.notEqual(billingLessons.memories[0]!.id, paymentsLessons.memories[0]!.id);
         }),
       ),
   );

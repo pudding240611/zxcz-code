@@ -4,6 +4,7 @@ import {
   AuthSessionId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProfileRoamingState,
   type EnvironmentProfileId,
   isValidNonSecretMcpUrl,
   MAX_ROAMING_BUNDLE_JSON_BYTES,
@@ -28,6 +29,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { unlockSkillSnapshotsDir } from "../workspace/RemoteProfileSkills.ts";
 import * as ProfileRoamingService from "../environment/ProfileRoamingService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -40,6 +42,7 @@ const hubDescriptor = descriptorOf("environment-hub", "Hub", { profileRoaming: t
 const peerDescriptor = descriptorOf("environment-seattle", "Seattle", { profileRoaming: true });
 const decodeSaveInput = Schema.decodeOption(ProfileRoamingSaveInput);
 const decodePushBody = Schema.decodeOption(PeerLinkProfileBundlePushBody);
+const encodeProfileRoamingState = Schema.encodeEffect(ProfileRoamingState);
 
 const makeServerSettingsLayer = (profileRef: Ref.Ref<EnvironmentProfileId>) => {
   const getSettings = Ref.get(profileRef).pipe(
@@ -65,6 +68,14 @@ const makeProfileRoamingHost = (input: {
     const configLayer = ServerConfig.layerTest(process.cwd(), { prefix: "zxcz-roaming-" });
     const configContext = yield* Layer.build(configLayer);
     const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configContext));
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* Effect.addFinalizer(() =>
+      unlockSkillSnapshotsDir(config.stateDir).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      ),
+    );
     const envLayer = Layer.mock(ServerEnvironment.ServerEnvironment)({
       getDescriptor: Effect.succeed(input.descriptor),
     });
@@ -1154,9 +1165,10 @@ it.effect(
         expect(yield* fs.exists(path.join(workOtherRepo!.skillsDir!, "work-global"))).toBe(true);
         expect(personalBlog?.profile).toBe("personal");
         expect(personalBlog?.skills.map((s) => s.slug)).toEqual([
-          "personal-global",
           "personal-blog-only",
+          "personal-global",
         ]);
+        expect(workPayments?.skillsDir).toContain("roaming-skill-snapshots");
         // Legacy caller with no profileId/repositoryIdentity inherits global personal profile-wide skills only.
         expect(personalLegacyNoRepo?.profile).toBe("personal");
         expect(personalLegacyNoRepo?.skills.map((s) => s.slug)).toEqual(["personal-global"]);
@@ -1203,10 +1215,12 @@ it.effect(
         );
         const loadedDirty = yield* dirtyHost.roaming.get();
         expect(loadedDirty.bundle.revision).toBe(4);
-        expect(loadedDirty.bundle.mcpTemplates.map((t) => t.slug)).toEqual([
-          "legacy-imds",
-          "safe-docs",
-        ]);
+        // Legacy blocked URL is quarantined out of get() so strict ProfileRoamingState RPC encoding succeeds.
+        expect(loadedDirty.bundle.mcpTemplates.map((t) => t.slug)).toEqual(["safe-docs"]);
+        const encodedState = yield* encodeProfileRoamingState(loadedDirty);
+        expect(encodedState.bundle.revision).toBe(4);
+        expect(encodedState.bundle.mcpTemplates.map((t) => t.slug)).toEqual(["safe-docs"]);
+        // Raw on-disk hygiene inspection still surfaces the blocked URL violation.
         const dirtyReport = yield* dirtyHost.roaming.inspectHygiene();
         expect(dirtyReport.ok).toBe(false);
         expect(dirtyReport.violations.some((v) => v.code === "unsafe_mcp_url")).toBe(true);

@@ -47,6 +47,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { AuthorizedMemoryRun, PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
@@ -179,6 +180,12 @@ export class CrossProjectMemory extends Context.Service<
     readonly resolveProfile: (
       options?: MemoryProfileScopeOptions,
     ) => Effect.Effect<EnvironmentProfileId, MemoryError>;
+    readonly resolveRepositoryIdentity?: (
+      options?: Pick<MemoryProfileScopeOptions, "projectId" | "repositoryIdentity">,
+    ) => Effect.Effect<string | undefined, MemoryError>;
+    readonly resolveRepositoryTopicTag?: (
+      options?: Pick<MemoryProfileScopeOptions, "projectId" | "repositoryIdentity">,
+    ) => Effect.Effect<string | undefined, MemoryError>;
     readonly currentProfile: Effect.Effect<EnvironmentProfileId, MemoryError>;
   }
 >()("t3/memory/CrossProjectMemory") {}
@@ -282,6 +289,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
   const signer = yield* PayloadSigner.fromSecret(yield* random.randomBytes(32));
 
   const currentProfile: Effect.Effect<EnvironmentProfileId, MemoryError> = Option.isNone(
@@ -331,28 +339,62 @@ const make = Effect.gen(function* () {
     return `${REPOSITORY_IDENTITY_TOPIC_PREFIX}${Hex.encode(hashed).slice(0, 16)}`;
   });
 
+  const resolveRepositoryIdentity = Effect.fn("CrossProjectMemory.resolveRepositoryIdentity")(
+    function* (options?: Pick<MemoryProfileScopeOptions, "projectId" | "repositoryIdentity">) {
+      if (options?.repositoryIdentity !== undefined) {
+        return normalizeRepositoryIdentity(options.repositoryIdentity);
+      }
+      if (options?.projectId !== undefined) {
+        if (
+          Option.isSome(serverSettings) &&
+          Object.hasOwn(serverSettings.value, "getSettings") &&
+          serverSettings.value.getSettings !== undefined
+        ) {
+          const currentSettings = yield* serverSettings.value.getSettings.pipe(
+            Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
+          );
+          const override = readProjectProfileOverride(
+            currentSettings.projectSettingsOverrides?.[options.projectId],
+          );
+          if (override.repositoryIdentity !== undefined) {
+            return override.repositoryIdentity;
+          }
+        }
+        if (
+          Option.isSome(projectService) &&
+          Object.hasOwn(projectService.value, "getById") &&
+          projectService.value.getById !== undefined
+        ) {
+          const projectRecord = yield* projectService.value
+            .getById(options.projectId, { includeDeleted: true })
+            .pipe(Effect.orElseSucceed(() => Option.none()));
+          if (Option.isSome(projectRecord)) {
+            return normalizeRepositoryIdentity(
+              projectRecord.value.repositoryIdentity?.canonicalKey,
+            );
+          }
+        }
+      }
+      return undefined;
+    },
+  );
+
   const resolveRepositoryTag = Effect.fn("CrossProjectMemory.resolveRepositoryTag")(function* (
     options?: Pick<MemoryProfileScopeOptions, "projectId" | "repositoryIdentity">,
   ) {
-    if (options?.repositoryIdentity !== undefined) {
-      return yield* repositoryTopicTag(options.repositoryIdentity);
-    }
-    if (
-      options?.projectId !== undefined &&
-      Option.isSome(serverSettings) &&
-      Object.hasOwn(serverSettings.value, "getSettings") &&
-      serverSettings.value.getSettings !== undefined
-    ) {
-      const currentSettings = yield* serverSettings.value.getSettings.pipe(
-        Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
-      );
-      const override = readProjectProfileOverride(
-        currentSettings.projectSettingsOverrides?.[options.projectId],
-      );
-      return yield* repositoryTopicTag(override.repositoryIdentity);
-    }
-    return undefined;
+    const resolved = yield* resolveRepositoryIdentity(options);
+    return yield* repositoryTopicTag(resolved);
   });
+
+  const assertRowRepositoryScope = Effect.fn("CrossProjectMemory.assertRowRepositoryScope")(
+    function* (row: MemoryRow, expectedRepoTag: string | undefined) {
+      if (row.projectId === null || expectedRepoTag === undefined) return;
+      const rowRepoTag = extractRepositoryTopic(row.topicsJson);
+      if (rowRepoTag !== undefined && rowRepoTag !== expectedRepoTag) {
+        return yield* new MemoryError({ reason: "not_found" });
+      }
+    },
+  );
 
   const repositoryScopeClause = (target: MemoryTarget, repoTag: string | undefined) =>
     target.scope !== "project" || repoTag === undefined
@@ -628,13 +670,17 @@ const make = Effect.gen(function* () {
     "CrossProjectMemory.saveForAgent",
   )(
     function* (projectId, threadId, input, authorize) {
-      const { profile } = yield* authorize.pipe(
+      const { profile, repositoryIdentity } = yield* authorize.pipe(
         Effect.mapError(() => new MemoryError({ reason: "denied" })),
       );
       return yield* saveInternal(
         { ...input, scope: "project", projectId, confidence: "low" },
         "mcp",
-        { authorThreadId: threadId, profile },
+        {
+          authorThreadId: threadId,
+          profile,
+          ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
+        },
       );
     },
     sql.withTransaction,
@@ -645,7 +691,7 @@ const make = Effect.gen(function* () {
     "CrossProjectMemory.forgetForAgent",
   )(
     function* (projectId, threadId, { id, expectedRevision }, authorize) {
-      const { profile } = yield* authorize.pipe(
+      const { profile, repositoryIdentity } = yield* authorize.pipe(
         Effect.mapError(() => new MemoryError({ reason: "denied" })),
       );
       const [owned] = yield* sql`
@@ -656,6 +702,8 @@ const make = Effect.gen(function* () {
     `;
       if (owned === undefined) return yield* new MemoryError({ reason: "not_found" });
       const row = yield* readRow(id, profile, { scope: "project", projectId });
+      const repoTag = yield* resolveRepositoryTag({ projectId, repositoryIdentity });
+      yield* assertRowRepositoryScope(row, repoTag);
       yield* verifyRevision(row, expectedRevision);
       yield* changeStatus(row, "archived", expectedRevision, yield* now);
     },
@@ -696,7 +744,15 @@ const make = Effect.gen(function* () {
     function* (input: MemoryGetInput, options?: MemoryProfileScopeOptions) {
       const { id } = input;
       const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
-      const detail = rowDetail(yield* readRow(id, profile));
+      const row = yield* readRow(id, profile);
+      if (row.projectId !== null) {
+        const repoTag = yield* resolveRepositoryTag({
+          projectId: options?.projectId ?? row.projectId,
+          repositoryIdentity: options?.repositoryIdentity,
+        });
+        yield* assertRowRepositoryScope(row, repoTag);
+      }
+      const detail = rowDetail(row);
       const [fromRows, intoRows] = yield* Effect.all([
         sql<{ id: MemoryId }>`
           SELECT source_memory_id AS id
@@ -730,6 +786,13 @@ const make = Effect.gen(function* () {
       const { id, expectedRevision, patch } = input;
       const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
+      if (row.projectId !== null) {
+        const repoTag = yield* resolveRepositoryTag({
+          projectId: options?.projectId ?? row.projectId,
+          repositoryIdentity: options?.repositoryIdentity,
+        });
+        yield* assertRowRepositoryScope(row, repoTag);
+      }
       yield* verifyRevision(row, expectedRevision);
       if (row.status !== "active" || Object.keys(patch).length === 0) {
         return yield* new MemoryError({ reason: "invalid_input" });
@@ -775,6 +838,13 @@ const make = Effect.gen(function* () {
       const { id, expectedRevision } = input;
       const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
+      if (row.projectId !== null) {
+        const repoTag = yield* resolveRepositoryTag({
+          projectId: options?.projectId ?? row.projectId,
+          repositoryIdentity: options?.repositoryIdentity,
+        });
+        yield* assertRowRepositoryScope(row, repoTag);
+      }
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "archived") return rowDetail(row);
       yield* changeStatus(row, "archived", expectedRevision, yield* now);
@@ -789,6 +859,13 @@ const make = Effect.gen(function* () {
       const { id, expectedRevision } = input;
       const profile = yield* resolveProfileForRecordId(id, options?.profile, options?.projectId);
       const row = yield* readRow(id, profile);
+      if (row.projectId !== null) {
+        const repoTag = yield* resolveRepositoryTag({
+          projectId: options?.projectId ?? row.projectId,
+          repositoryIdentity: options?.repositoryIdentity,
+        });
+        yield* assertRowRepositoryScope(row, repoTag);
+      }
       yield* verifyRevision(row, expectedRevision);
       if (row.status === "active") return rowDetail(row);
       const [active] = yield* sql`
@@ -1521,6 +1598,8 @@ const make = Effect.gen(function* () {
     setPolicy,
     buildPromptDigest,
     resolveProfile,
+    resolveRepositoryIdentity,
+    resolveRepositoryTopicTag: resolveRepositoryTag,
     currentProfile,
   });
 });

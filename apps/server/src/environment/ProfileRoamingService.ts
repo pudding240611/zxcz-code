@@ -609,18 +609,55 @@ export const layer = Layer.effect(
     ) {
       const { profile, repositoryIdentity } = yield* resolveScope(options);
       const stored = yield* readManifestForProfile(profile);
-      if (options?.repositoryIdentity === undefined && options?.projectId === undefined) {
-        return { bundle: stored.bundle } satisfies ProfileRoamingState;
+      const filterByRepo =
+        options?.repositoryIdentity !== undefined || options?.projectId !== undefined;
+      const scopedSkills = filterByRepo
+        ? stored.bundle.skills.filter((skill) =>
+            matchesRepositoryScope(skill.repositoryIdentity, repositoryIdentity),
+          )
+        : stored.bundle.skills;
+      const scopedTemplates = filterByRepo
+        ? stored.bundle.mcpTemplates.filter((template) =>
+            matchesRepositoryScope(template.repositoryIdentity, repositoryIdentity),
+          )
+        : stored.bundle.mcpTemplates;
+
+      // Quarantine legacy on-disk entries that fail offline hygiene/URL checks so strict
+      // ProfileRoamingState RPC encoding never bricks Settings loading or repair/clear flows.
+      const quarantinedSkillSlugs: Array<string> = [];
+      const cleanSkills = scopedSkills.filter((skill) => {
+        const ok = inspectSkillHygiene(skill).ok;
+        if (!ok) quarantinedSkillSlugs.push(skill.slug);
+        return ok;
+      });
+      const quarantinedMcpSlugs: Array<string> = [];
+      const cleanTemplates = scopedTemplates.filter((template) => {
+        const ok = inspectMcpTemplateHygiene(template).ok;
+        if (!ok) quarantinedMcpSlugs.push(template.slug);
+        return ok;
+      });
+      const personalInstructionsOk = inspectPersonalInstructionsHygiene(
+        stored.bundle.personalInstructions,
+      ).ok;
+      if (
+        quarantinedSkillSlugs.length > 0 ||
+        quarantinedMcpSlugs.length > 0 ||
+        !personalInstructionsOk
+      ) {
+        yield* Effect.logWarning("ProfileRoamingService.quarantinedLegacyEntries", {
+          profile,
+          quarantinedSkillSlugs,
+          quarantinedMcpSlugs,
+          quarantinedPersonalInstructions: !personalInstructionsOk,
+        });
       }
+
       return {
         bundle: {
           ...stored.bundle,
-          skills: stored.bundle.skills.filter((skill) =>
-            matchesRepositoryScope(skill.repositoryIdentity, repositoryIdentity),
-          ),
-          mcpTemplates: stored.bundle.mcpTemplates.filter((template) =>
-            matchesRepositoryScope(template.repositoryIdentity, repositoryIdentity),
-          ),
+          personalInstructions: personalInstructionsOk ? stored.bundle.personalInstructions : "",
+          skills: cleanSkills,
+          mcpTemplates: cleanTemplates,
         },
       } satisfies ProfileRoamingState;
     });
@@ -628,8 +665,22 @@ export const layer = Layer.effect(
     const inspectHygiene = Effect.fn("ProfileRoamingService.inspectHygiene")(function* (
       options?: ProfileRoamingScopeOptions,
     ) {
-      const state = yield* get(options);
-      return inspectRoamingBundleHygiene(state.bundle);
+      const { profile, repositoryIdentity } = yield* resolveScope(options);
+      const stored = yield* readManifestForProfile(profile);
+      const filterByRepo =
+        options?.repositoryIdentity !== undefined || options?.projectId !== undefined;
+      const bundle = filterByRepo
+        ? {
+            ...stored.bundle,
+            skills: stored.bundle.skills.filter((skill) =>
+              matchesRepositoryScope(skill.repositoryIdentity, repositoryIdentity),
+            ),
+            mcpTemplates: stored.bundle.mcpTemplates.filter((template) =>
+              matchesRepositoryScope(template.repositoryIdentity, repositoryIdentity),
+            ),
+          }
+        : stored.bundle;
+      return inspectRoamingBundleHygiene(bundle);
     });
 
     const getActiveProjection = Effect.fn("ProfileRoamingService.getActiveProjection")(function* (
@@ -704,24 +755,22 @@ export const layer = Layer.effect(
               verifiedRoamingSkills.push(skill);
             }
             if (verifiedSkills.length > 0) {
-              if (verifiedSkills.length < bundle.skills.length) {
-                const snapshot = yield* materializeRemoteProfileSkills({
-                  stateDir: config.stateDir,
-                  profileId: profile,
-                  ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
-                  skills: verifiedRoamingSkills,
-                }).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fs),
-                  Effect.provideService(Path.Path, path),
-                  Effect.option,
-                );
-                if (Option.isSome(snapshot) && snapshot.value !== undefined) {
-                  skillsDir = snapshot.value.skillsDir;
-                  skills = [...snapshot.value.skills];
-                }
-              } else {
-                skillsDir = candidateDir;
-                skills = verifiedSkills;
+              // Always project through content-addressed immutable read-only snapshots so a
+              // subsequent save()/clear() pruning `skills-vN-*` never deletes directories mounted
+              // by live local or remote provider sessions.
+              const snapshot = yield* materializeRemoteProfileSkills({
+                stateDir: config.stateDir,
+                profileId: profile,
+                ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
+                skills: verifiedRoamingSkills,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+                Effect.option,
+              );
+              if (Option.isSome(snapshot) && snapshot.value !== undefined) {
+                skillsDir = snapshot.value.skillsDir;
+                skills = [...snapshot.value.skills];
               }
             }
           }
