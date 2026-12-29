@@ -1490,7 +1490,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
   },
 );
 
-export function makeServerDrainingBroadcaster() {
+function makeServerDrainingBroadcaster() {
   const writers = new Set<
     (chunk: string | Uint8Array) => Effect.Effect<void, Socket.SocketError>
   >();

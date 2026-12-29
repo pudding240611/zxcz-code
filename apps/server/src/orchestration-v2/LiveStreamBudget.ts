@@ -51,7 +51,7 @@ export function recordSerializedEventBytes(sequence: number, event: object, byte
   return normalized;
 }
 
-export function getSerializedBytes(value: object): number | undefined {
+function getSerializedBytes(value: object): number | undefined {
   const embedded = (value as { readonly encodedBytes?: unknown }).encodedBytes;
   if (typeof embedded === "number" && Number.isFinite(embedded) && embedded >= 0) {
     return embedded;
