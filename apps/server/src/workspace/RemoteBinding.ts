@@ -641,6 +641,7 @@ export class RemoteRoutes {
     | undefined;
   private loadState: "loaded" | "loading" | "corrupt" = "loaded";
   private loadPromise: Promise<void> | undefined;
+  private checkpointCaptureServiceActive = false;
 
   constructor(options?: RemoteRoutesOptions) {
     const rawMaxConfirmed = options?.maxConfirmedStops;
@@ -1297,12 +1298,22 @@ export class RemoteRoutes {
     this.writers.set(lockKey, { lease, threadId: thread });
     this.persistState();
   }
+  markCheckpointCaptureServiceActive(): void {
+    this.checkpointCaptureServiceActive = true;
+  }
   /**
    * Pins the active write route during post-settlement remote checkpoint capture so queued
    * writers cannot mutate the checkout before capture completes. Automatically releases after
    * `ttlMs` to prevent deadlocks if capture never executes.
    */
-  pinForCheckpointCapture(thread: ThreadId, ttlMs = 15_000): () => void {
+  pinForCheckpointCapture(
+    thread: ThreadId,
+    ttlMs = 15_000,
+    options?: { readonly onlyIfCaptureServiceActive?: boolean | undefined },
+  ): () => void {
+    if (options?.onlyIfCaptureServiceActive === true && !this.checkpointCaptureServiceActive) {
+      return () => {};
+    }
     const entry = this.routes.get(thread) ?? this.pendingStopEntries.get(thread);
     if (!entry || entry.binding.access !== "write") return () => {};
     entry.capturePinCount += 1;

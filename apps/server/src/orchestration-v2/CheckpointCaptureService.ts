@@ -78,6 +78,7 @@ export const layer: Layer.Layer<
       mcpSessionRegistry.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes
         ? mcpSessionRegistry.value.remoteRoutes
         : undefined;
+    remoteRoutes?.markCheckpointCaptureServiceActive();
 
     const execute = Effect.fn("orchestrationV2.checkpointCapture.execute")(function* (input: {
       readonly threadId: ThreadId;

@@ -3967,7 +3967,9 @@ export const layer: Layer.Layer<
               remoteLease: {
                 release: lease.release,
                 pinForCapture: () => {
-                  routes?.pinForCheckpointCapture(threadId);
+                  routes?.pinForCheckpointCapture(threadId, 15_000, {
+                    onlyIfCaptureServiceActive: true,
+                  });
                 },
                 accept: () => {
                   lease.transferred = true;
