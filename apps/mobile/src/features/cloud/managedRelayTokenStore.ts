@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import * as SecureStore from "expo-secure-store";
 
 const MANAGED_RELAY_TOKEN_CACHE_KEY = "zxcz.cloud.relay-access-tokens";
+const LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY = "t3code.cloud.relay-access-tokens";
 const MANAGED_RELAY_TOKEN_CACHE_VERSION = 1;
 
 const ManagedRelayAccessTokenCacheEntrySchema = Schema.Struct({
@@ -52,31 +53,73 @@ function logStoreFailure(error: ManagedRelayTokenStoreError) {
   });
 }
 
-const loadManagedRelayAccessTokens = Effect.tryPromise({
-  try: () => SecureStore.getItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY),
-  catch: (cause) =>
-    new ManagedRelayTokenStoreError({
-      operation: "read",
-      storageKey: MANAGED_RELAY_TOKEN_CACHE_KEY,
-      cause,
-    }),
-}).pipe(
-  Effect.flatMap((encoded) =>
-    encoded === null
-      ? Effect.succeed<ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry>>([])
-      : decodeManagedRelayAccessTokenCache(encoded).pipe(
-          Effect.map((cache) => cache.entries),
-          Effect.mapError(
-            (cause) =>
-              new ManagedRelayTokenStoreError({
-                operation: "decode",
-                storageKey: MANAGED_RELAY_TOKEN_CACHE_KEY,
-                cause,
-              }),
-          ),
-        ),
-  ),
-);
+const readRawKey = (storageKey: string) =>
+  Effect.tryPromise({
+    try: () => SecureStore.getItemAsync(storageKey),
+    catch: (cause) =>
+      new ManagedRelayTokenStoreError({
+        operation: "read",
+        storageKey,
+        cause,
+      }),
+  });
+
+const deleteRawKey = (storageKey: string) =>
+  Effect.tryPromise({
+    try: () => SecureStore.deleteItemAsync(storageKey),
+    catch: (cause) =>
+      new ManagedRelayTokenStoreError({
+        operation: "clear",
+        storageKey,
+        cause,
+      }),
+  });
+
+const loadManagedRelayAccessTokens = Effect.gen(function* () {
+  const current = yield* readRawKey(MANAGED_RELAY_TOKEN_CACHE_KEY);
+  if (current !== null) {
+    const cache = yield* decodeManagedRelayAccessTokenCache(current).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ManagedRelayTokenStoreError({
+            operation: "decode",
+            storageKey: MANAGED_RELAY_TOKEN_CACHE_KEY,
+            cause,
+          }),
+      ),
+    );
+    return cache.entries;
+  }
+
+  const legacy = yield* readRawKey(LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY);
+  if (legacy === null) {
+    return [] as ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry>;
+  }
+  const cache = yield* decodeManagedRelayAccessTokenCache(legacy).pipe(
+    Effect.mapError(
+      (cause) =>
+        new ManagedRelayTokenStoreError({
+          operation: "decode",
+          storageKey: LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY,
+          cause,
+        }),
+    ),
+  );
+  yield* Effect.tryPromise({
+    try: () => SecureStore.setItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY, legacy),
+    catch: (cause) =>
+      new ManagedRelayTokenStoreError({
+        operation: "write",
+        storageKey: MANAGED_RELAY_TOKEN_CACHE_KEY,
+        cause,
+      }),
+  });
+  yield* deleteRawKey(LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY).pipe(
+    Effect.tapError(logStoreFailure),
+    Effect.ignore,
+  );
+  return cache.entries;
+});
 
 const saveManagedRelayAccessTokens = (
   entries: ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry>,
@@ -104,17 +147,17 @@ const saveManagedRelayAccessTokens = (
           }),
       }),
     ),
+    Effect.tap(() =>
+      deleteRawKey(LEGACY_MANAGED_RELAY_TOKEN_CACHE_KEY).pipe(
+        Effect.tapError(logStoreFailure),
+        Effect.ignore,
+      ),
+    ),
   );
 
-const clearManagedRelayAccessTokens = Effect.tryPromise({
-  try: () => SecureStore.deleteItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY),
-  catch: (cause) =>
-    new ManagedRelayTokenStoreError({
-      operation: "clear",
-      storageKey: MANAGED_RELAY_TOKEN_CACHE_KEY,
-      cause,
-    }),
-});
+// Write an empty cache tombstone to the current key before deleting the legacy key so a failed
+// legacy delete can never resurrect cleared tokens on the next launch.
+const clearManagedRelayAccessTokens = saveManagedRelayAccessTokens([]);
 
 export const managedRelayAccessTokenStore: ManagedRelay.ManagedRelayAccessTokenStore = {
   load: loadManagedRelayAccessTokens.pipe(

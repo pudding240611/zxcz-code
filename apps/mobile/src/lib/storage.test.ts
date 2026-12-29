@@ -232,4 +232,36 @@ describe("mobile connection storage", () => {
     await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 21 });
     expect(JSON.parse(mocks.getPreferencesJson() ?? "")).toEqual({ baseFontSize: 21 });
   });
+
+  it("migrates legacy t3code.preferences into SQLite and removes the legacy key", async () => {
+    await mocks.setItemAsync("t3code.preferences", JSON.stringify({ baseFontSize: 18 }));
+
+    await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 18 });
+    expect(JSON.parse(mocks.getPreferencesJson() ?? "")).toEqual({ baseFontSize: 18 });
+    expect(mocks.getStoredValue("t3code.preferences")).toBeNull();
+  });
+
+  it("migrates legacy t3code.preferences to zxcz.preferences when SQLite is unavailable", async () => {
+    mocks.setDatabaseFailures(true, true);
+    await mocks.setItemAsync("t3code.preferences", JSON.stringify({ baseFontSize: 16 }));
+
+    await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 16 });
+    expect(mocks.getStoredValue("zxcz.preferences")).toBe(JSON.stringify({ baseFontSize: 16 }));
+    expect(mocks.getStoredValue("t3code.preferences")).toBeNull();
+  });
+
+  it("migrates legacy t3code.preferences.fallback into SQLite when SQLite recovers", async () => {
+    mocks.setPreferencesJson(JSON.stringify({ baseFontSize: 15 }), 10);
+    await mocks.setItemAsync(
+      "t3code.preferences.fallback",
+      JSON.stringify({
+        payload: JSON.stringify({ baseFontSize: 20 }),
+        updatedAt: 25,
+      }),
+    );
+
+    await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 20 });
+    expect(JSON.parse(mocks.getPreferencesJson() ?? "")).toEqual({ baseFontSize: 20 });
+    expect(mocks.getStoredValue("t3code.preferences.fallback")).toBeNull();
+  });
 });

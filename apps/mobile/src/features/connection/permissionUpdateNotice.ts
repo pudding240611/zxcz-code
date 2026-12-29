@@ -12,6 +12,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentSession } from "../../state/session";
 
 const storageKey = "zxcz.permission-update.v1";
+const legacyStorageKey = "t3code.permission-update.v1";
 
 const legacyPermissionEnvironmentsAtom = Atom.make((get) =>
   [...get(environmentPresentations.presentationsAtom).entries()].flatMap(
@@ -29,7 +30,22 @@ const legacyPermissionEnvironmentsAtom = Atom.make((get) =>
 async function loadDismissedEnvironmentIds(): Promise<Set<string>> {
   try {
     await whenProtectedDataAvailable();
-    const raw = await SecureStore.getItemAsync(storageKey);
+    let raw = await SecureStore.getItemAsync(storageKey);
+    if (raw === null) {
+      const legacy = await SecureStore.getItemAsync(legacyStorageKey);
+      if (legacy !== null) {
+        const parsedLegacy: unknown = JSON.parse(legacy);
+        if (Array.isArray(parsedLegacy)) {
+          raw = legacy;
+          try {
+            await SecureStore.setItemAsync(storageKey, legacy);
+            await SecureStore.deleteItemAsync(legacyStorageKey).catch(() => {});
+          } catch {
+            // Keep legacy key intact if writing the new key fails, while still returning parsed IDs.
+          }
+        }
+      }
+    }
     const value: unknown = raw === null ? [] : JSON.parse(raw);
     return new Set(
       Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [],
