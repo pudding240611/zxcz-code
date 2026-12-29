@@ -3310,6 +3310,52 @@ describe("EnvironmentSupervisor background fibers", () => {
         expect(lowSeedDelayMs).toBeLessThanOrEqual(300_000);
         expect(lowSeedDelayMs).not.toBe(firstDelayMs);
 
+        // retryAfterMs near RETRY_MAX_DELAY_MS must spread jitter uniformly across the remaining
+        // headroom [floor, 300_000] instead of clamping most random draws to 300_000ms.
+        const nearCapLowHarness = yield* makeHarness({ randomDouble: 0.2 });
+        const nearCapLowSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(nearCapLowHarness.dependencies));
+        yield* awaitState(
+          nearCapLowSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* nearCapLowHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 290_000,
+        });
+        const nearCapLowBackoff = yield* awaitState(
+          nearCapLowSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const nearCapLowDelayMs = nearCapLowBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(nearCapLowDelayMs).toBe(292_000);
+
+        const nearCapHighHarness = yield* makeHarness({ randomDouble: 0.7 });
+        const nearCapHighSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(nearCapHighHarness.dependencies));
+        yield* awaitState(
+          nearCapHighSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* nearCapHighHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 290_000,
+        });
+        const nearCapHighBackoff = yield* awaitState(
+          nearCapHighSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const nearCapHighDelayMs = nearCapHighBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(nearCapHighDelayMs).toBe(297_000);
+        expect(nearCapHighDelayMs).toBeGreaterThan(nearCapLowDelayMs);
+        expect(nearCapHighDelayMs).toBeLessThan(300_000);
+
         // retryAfterMs: 0 must still respect normal jittered exponential backoff rather than reconnecting at 0ms.
         yield* harness.drainLatestSession({
           _tag: "Pong",

@@ -1890,6 +1890,7 @@ export function deriveMessagesTimelineRows(
     activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
       ? (() => {
           const groupId = workGroupId(activeWorkAnchor.id);
+          const groupedEntries = visibleActiveToolEntries.map((entry) => entry.entry);
           return {
             kind: "work-live" as const,
             id: latestToolKeepsActivityLive
@@ -1897,11 +1898,11 @@ export function deriveMessagesTimelineRows(
               : `work-live:${activeWorkAnchor.id}`,
             createdAt: activeWorkAnchor.createdAt,
             entry: (latestRunningToolEntry ?? latestVisibleToolEntry).entry,
-            groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
+            groupedEntries,
             groupId,
             expanded: resolveWorkGroupExpanded({
               groupId,
-              entries: visibleActiveToolEntries.map((entry) => entry.entry),
+              entries: groupedEntries,
               expandedWorkGroupIds: input.expandedWorkGroupIds,
             }),
             active: latestToolKeepsActivityLive,
