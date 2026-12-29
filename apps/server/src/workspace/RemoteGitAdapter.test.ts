@@ -2844,10 +2844,15 @@ effectIt.effect(
           { cwd: fixture.placeholder, sourceKind: "working-tree", completionToken: "tok-1" },
           { transport, enableReadCache: true },
         );
+        const validSnapCompletionToken = `h@snap:${Buffer.from(
+          JSON.stringify([null, null, null, null, "a".repeat(40), null, null, "feat"]),
+          "utf8",
+        ).toString("base64url")}`;
         yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: validSnapCompletionToken,
             file: { path: "b.ts", previousPath: "a.ts", sourceKind: "working-tree" },
           },
           { transport, enableReadCache: true },
@@ -2856,6 +2861,7 @@ effectIt.effect(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: validSnapCompletionToken,
             file: { path: "b.ts", previousPath: null, sourceKind: "working-tree" },
           },
           { transport, enableReadCache: true },
@@ -4710,10 +4716,19 @@ effectIt.effect(
               deletions: 1,
             },
           ];
+          const hugeSnapshot = {
+            snapshot_id: "snap_frozen_001",
+            source: {
+              kind: "workspace",
+              head_commit: headSha,
+              frozen_tree: "a".repeat(40),
+              status_fingerprint: "fp_huge_v1",
+            },
+          };
           if (paths?.includes("__zxcz_stat_only__")) {
             return {
               output: {
-                snapshot: { snapshot_id: "snap_frozen_001" },
+                snapshot: hugeSnapshot,
                 summary: { branch: "feat", head: { commit: headSha } },
                 files: allFiles,
                 diff: { files: [], has_more: true, truncated: false },
@@ -4724,7 +4739,7 @@ effectIt.effect(
           if (paths?.includes("src/loop.ts")) {
             return {
               output: {
-                snapshot: { snapshot_id: "snap_frozen_001" },
+                snapshot: hugeSnapshot,
                 summary: { branch: "feat", head: { commit: headSha } },
                 files: [
                   {
@@ -4763,8 +4778,19 @@ effectIt.effect(
             : bigHunkPayload(pageIndex);
           return {
             output: {
-              snapshot: { snapshot_id: "snap_frozen_001" },
-              summary: { branch: "feat", head: { commit: headSha } },
+              snapshot: {
+                snapshot_id: "snap_frozen_001",
+                source: {
+                  kind: "workspace",
+                  head_commit: headSha,
+                  frozen_tree: "a".repeat(40),
+                  status_fingerprint: "fp_huge_v1",
+                },
+              },
+              // Real runner omits `summary` (including `branch`) on continuation pages (pageIndex > 0).
+              ...(pageIndex === 0
+                ? { summary: { branch: "feat", head: { commit: headSha } } }
+                : {}),
               files: allFiles,
               diff: {
                 files: [
@@ -4920,12 +4946,16 @@ effectIt.effect(
           ).snapshotId,
         ).toBe("snap_frozen_001");
 
-        // Stage 2: on-demand single-file hydration pulls all 6 pages (>4 pages, >512 KB) without false truncation.
+        // Stage 2: on-demand single-file hydration pulls all 6 pages (>4 pages, >512 KB) without false truncation,
+        // carrying Phase 1 completionToken even when continuation pages omit `summary.branch`.
+        const manifestToken = manifest?.sources[0]?.diffHash ?? "";
+        expect(manifestToken).toContain("@snap:");
         seenReviewPages.length = 0;
         const hydrated = yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: manifestToken,
             file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
           },
           { transport, enableReadCache: false },
@@ -4943,12 +4973,43 @@ effectIt.effect(
           512 * 1024,
         );
 
+        // Missing or malformed completionToken on Phase 2 fails closed (no `never_recorded` bypass).
+        const missingTokErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport, enableReadCache: false },
+          ),
+        );
+        expect(missingTokErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
+        const malformedTokErr = yield* Effect.flip(
+          readRemoteDiffPreviewIfRemote(
+            {
+              cwd: fixture.placeholder,
+              sourceKind: "working-tree",
+              completionToken: "not-a-snap-token",
+              file: { path: "src/huge.ts", previousPath: null, sourceKind: "working-tree" },
+            },
+            { transport, enableReadCache: false },
+          ),
+        );
+        expect(malformedTokErr.detail).toContain(
+          "Remote workspace changed since the diff list was loaded",
+        );
+
         // Looping continuation guard terminates without duplicating hunks.
         seenReviewPages.length = 0;
         const looped = yield* readRemoteDiffPreviewIfRemote(
           {
             cwd: fixture.placeholder,
             sourceKind: "working-tree",
+            completionToken: manifestToken,
             file: { path: "src/loop.ts", previousPath: null, sourceKind: "working-tree" },
           },
           { transport, enableReadCache: false },

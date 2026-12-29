@@ -3491,9 +3491,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       subRepo: string,
     ): Promise<{ readonly sources: ReviewDiffPreviewSource[] }> => {
       assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_workspace_changes");
+      // `read_workspace_changes` does not expose a frozen snapshot identity, so never defer patches
+      // on this sub-repo path (prevents unvalidated Phase 2 patch drift).
       const wcOutput = await client.callTool("read_workspace_changes", {
         sub_repo: subRepo,
-        include_diff: !deferPatches,
+        include_diff: true,
         max_hunks: 100,
         max_hunk_lines: 240,
       });
@@ -3521,17 +3523,14 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       const rawDiffFiles = parsed.diffFiles.filter(
         (file) => isSafeRelativePath(file.path) && matchesPaths(file.path, file.oldPath),
       );
-      const anyTruncated = parsed.filesTruncated || (!deferPatches && parsed.diffTruncated);
-      const wsAdjusted =
-        ignoreWhitespace && !deferPatches
-          ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
-          : { fileStats: rawStats, diffFiles: rawDiffFiles };
-      const redactedDiffFiles = deferPatches
-        ? []
-        : redactDiffFiles(wsAdjusted.diffFiles, (text) => client.redactDisplayText(text, "source"));
-      const synth = deferPatches
-        ? { diff: "", truncated: false }
-        : synthesizeUnifiedDiff(redactedDiffFiles);
+      const anyTruncated = parsed.filesTruncated || parsed.diffTruncated;
+      const wsAdjusted = ignoreWhitespace
+        ? applyIgnoreWhitespaceToReviewFiles(rawStats, rawDiffFiles, anyTruncated)
+        : { fileStats: rawStats, diffFiles: rawDiffFiles };
+      const redactedDiffFiles = redactDiffFiles(wsAdjusted.diffFiles, (text) =>
+        client.redactDisplayText(text, "source"),
+      );
+      const synth = synthesizeUnifiedDiff(redactedDiffFiles);
       const diffHash = hashReviewSource(synth.diff, wsAdjusted.fileStats);
       return {
         sources: [
@@ -3544,8 +3543,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             diff: synth.diff,
             files: wsAdjusted.fileStats,
             diffHash,
-            truncated: anyTruncated || (!deferPatches && synth.truncated),
-            ...(deferPatches ? { patchesDeferred: true } : {}),
+            truncated: anyTruncated || synth.truncated,
           } satisfies ReviewDiffPreviewSource,
         ],
       };
@@ -3577,6 +3575,18 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       input.file !== undefined
         ? decodeSnapshotTokenFromCompletionToken(input.completionToken)
         : undefined;
+    if (
+      input.file !== undefined &&
+      input.completionToken !== undefined &&
+      clientSnapshotToken === undefined
+    ) {
+      return yield* makeGitCommandError(
+        "RemoteGitAdapter.getDiffPreview",
+        "remote review_changes",
+        input.cwd,
+        "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+      );
+    }
 
     const parseCombinedSnapshotToken = (
       rawToken: string | undefined,
@@ -3621,11 +3631,25 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
       const statFiles = new Map<string, ParsedReviewFileStat>();
       let firstPage: ParsedReviewChanges | undefined;
       let firstSourceFingerprint: string | undefined;
+      let firstPageSourceCore: string | undefined;
       let continuation: string | null = null;
       const seenContinuations = new Set<string>();
       let accumulatedHunkBytes = 0;
       let anyTruncated = false;
       let hasMoreRemaining = false;
+      const buildSnapshotSourceCore = (parsed: ParsedReviewChanges): string | undefined => {
+        const src = parsed.snapshotSource;
+        if (src === undefined) return undefined;
+        return JSON.stringify([
+          src.kind,
+          src.requestedBase,
+          src.requestedHead,
+          src.mergeBase,
+          src.headCommit,
+          src.frozenTree,
+          src.statusFingerprint,
+        ]);
+      };
       const buildSnapshotSourceFingerprint = (parsed: ParsedReviewChanges): string | undefined => {
         const src = parsed.snapshotSource;
         if (src === undefined && parsed.headCommit === null && parsed.branch === null) {
@@ -3684,9 +3708,13 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         });
         const parsed = parseReviewChangesRecord(output);
         const sourceFingerprint = buildSnapshotSourceFingerprint(parsed);
-        firstSourceFingerprint ??= sourceFingerprint;
+        const sourceCore = buildSnapshotSourceCore(parsed);
+        if (page === 0) {
+          firstSourceFingerprint = sourceFingerprint;
+          firstPageSourceCore = sourceCore;
+        }
         if (effectiveDeferPatches) {
-          if (sourceFingerprint !== undefined) {
+          if (page === 0 && sourceFingerprint !== undefined) {
             rememberRemoteReviewSnapshot({
               transport: options?.transport,
               mcpEndpoint: ctx.binding.mcpEndpoint,
@@ -3696,30 +3724,52 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             });
           }
         } else {
-          if (expectedSnapshotToken !== undefined) {
-            if (sourceFingerprint === undefined || sourceFingerprint !== expectedSnapshotToken) {
+          if (page === 0) {
+            if (expectedSnapshotToken !== undefined) {
+              if (sourceFingerprint === undefined || sourceFingerprint !== expectedSnapshotToken) {
+                throw makeUserGitError(
+                  "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+                );
+              }
+            } else if (
+              input.file !== undefined &&
+              scope.kind !== "commit" &&
+              sourceFingerprint !== undefined
+            ) {
+              // Fail closed when a mutable Phase 2 patch request omits a valid client snapshot token.
+              throw makeUserGitError(
+                "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+              );
+            } else if (
+              stage1Baseline.kind === "valid" &&
+              sourceFingerprint !== undefined &&
+              sourceFingerprint !== stage1Baseline.fingerprint
+            ) {
               throw makeUserGitError(
                 "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
               );
             }
           } else if (
-            stage1Baseline.kind === "valid" &&
-            sourceFingerprint !== undefined &&
-            sourceFingerprint !== stage1Baseline.fingerprint
+            firstPageSourceCore !== undefined &&
+            sourceCore !== undefined &&
+            sourceCore !== firstPageSourceCore
           ) {
+            // Continuation pages omit `summary.branch`; verify `snapshot.source` fields did not drift.
             throw makeUserGitError(
-              "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+              "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
             );
           }
           // `snapshot_id` hashes projection args (`paths`, `max_hunk_lines`), so enforce it only
           // across continuation pages of the same projection request.
-          if (parsed.snapshotId !== undefined) {
-            if (pinnedPageSnapshotId !== undefined && parsed.snapshotId !== pinnedPageSnapshotId) {
-              throw makeUserGitError(
-                "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
-              );
-            }
+          if (page === 0) {
             pinnedPageSnapshotId = parsed.snapshotId;
+          } else if (
+            pinnedPageSnapshotId !== undefined &&
+            parsed.snapshotId !== pinnedPageSnapshotId
+          ) {
+            throw makeUserGitError(
+              "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+            );
           }
         }
         firstPage ??= parsed;
