@@ -363,6 +363,7 @@ final class ClientStore {
 
     var pendingSettingsSection: String?
     var pendingProviderAuthInstanceId: String?
+    var pendingProviderAuthOpenSheet: Bool = false
     var pendingProviderAuthAutoStart: Bool = false
 
     var canEditServerSettings: Bool {
@@ -406,9 +407,14 @@ final class ClientStore {
         return providers.first(where: { $0.instanceId == candidateId })
     }
 
-    func requestProviderSettings(focusInstanceId: String? = nil, autoStartAuth: Bool = false) {
+    func requestProviderSettings(
+        focusInstanceId: String? = nil,
+        openAuthSheet: Bool = false,
+        autoStartAuth: Bool = false
+    ) {
         pendingSettingsSection = "serverProviders"
         pendingProviderAuthInstanceId = focusInstanceId
+        pendingProviderAuthOpenSheet = focusInstanceId != nil && (openAuthSheet || autoStartAuth)
         pendingProviderAuthAutoStart = focusInstanceId != nil && autoStartAuth
     }
 
@@ -634,6 +640,7 @@ final class ClientStore {
         providers = []
         quotaAccounts = []
         pendingProviderAuthInstanceId = nil
+        pendingProviderAuthOpenSheet = false
         pendingProviderAuthAutoStart = false
         serverKeybindings = []
         let defaultBindings = MenuShortcutResolver.resolve(serverRules: [])

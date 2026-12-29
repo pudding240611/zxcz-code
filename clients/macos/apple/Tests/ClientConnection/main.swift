@@ -2882,10 +2882,13 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(threadProvider?.instanceId == "codex" && threadProvider?.isReauthRequired == true)
     precondition(threadProvider?.threadAuthNotice?.kind == .reauthRequired)
 
-    // Requesting provider settings records focus target and clears cleanly on disconnect.
-    store.requestProviderSettings(focusInstanceId: "codex", autoStartAuth: true)
+    // Requesting provider settings distinguishes "Open Providers" (expand only) from "Re-authenticate" (open sheet).
+    store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: false, autoStartAuth: false)
     precondition(store.pendingSettingsSection == "serverProviders")
-    precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthAutoStart)
+    precondition(store.pendingProviderAuthInstanceId == "codex" && !store.pendingProviderAuthOpenSheet && !store.pendingProviderAuthAutoStart)
+
+    store.requestProviderSettings(focusInstanceId: "codex", openAuthSheet: true, autoStartAuth: true)
+    precondition(store.pendingProviderAuthInstanceId == "codex" && store.pendingProviderAuthOpenSheet && store.pendingProviderAuthAutoStart)
 
     // Recovery snapshot clears reauth state even if usageLimits still carries a stale 401 message.
     let recoveredCodex = FfiProviderEntry(
@@ -2910,7 +2913,7 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.providerOperateDisabledReason?.contains("providers:manage") == true)
 
     store.disconnect()
-    precondition(store.pendingProviderAuthInstanceId == nil && !store.pendingProviderAuthAutoStart)
+    precondition(store.pendingProviderAuthInstanceId == nil && !store.pendingProviderAuthOpenSheet && !store.pendingProviderAuthAutoStart)
 }
 
 try await check()

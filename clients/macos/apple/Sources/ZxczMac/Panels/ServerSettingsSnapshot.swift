@@ -538,14 +538,40 @@ enum ProviderAuthHealth {
         return true
     }
 
-    /// Automatically clears stale auth-expiry pane errors once the thread's bound provider
-    /// has recovered to a healthy state (no auth notice).
+    /// Returns true only when a provider is enabled, installed, authenticated, and free of re-auth errors.
+    static func isHealthyAuthenticated(
+        enabled: Bool,
+        installed: Bool,
+        authStatus: String,
+        message: String?,
+        usageUnavailableMessage: String?
+    ) -> Bool {
+        guard enabled, installed, authStatus == "authenticated" else { return false }
+        return !isReauthRequired(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
+    /// Automatically clears stale auth-expiry pane errors only when the exact same bound
+    /// `providerInstanceId` transitions from an unhealthy auth state to a healthy authenticated state.
+    /// Disabling the provider or unrelated changes on other providers must NOT clear the error.
     static func shouldAutoClearPaneErrorOnRecovery(
         paneError: String?,
-        hasBoundThreadProvider: Bool,
-        threadProviderNotice: ThreadProviderAuthNotice?
+        errorBoundProviderInstanceId: String?,
+        currentProviderInstanceId: String?,
+        wasUnhealthy: Bool,
+        isNowHealthyAuthenticated: Bool
     ) -> Bool {
-        guard hasBoundThreadProvider, threadProviderNotice == nil, isAuthExpiredMessage(paneError) else {
+        guard let errorBoundProviderInstanceId,
+              !errorBoundProviderInstanceId.isEmpty,
+              errorBoundProviderInstanceId == currentProviderInstanceId,
+              wasUnhealthy,
+              isNowHealthyAuthenticated,
+              isAuthExpiredMessage(paneError) else {
             return false
         }
         return true

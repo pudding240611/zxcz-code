@@ -331,23 +331,23 @@ struct PromptKeyInput: Equatable, Sendable {
     let hasModifiers: Bool
     let charactersIgnoringModifiers: String?
     let isHostWindowKey: Bool
-    let hasAttachedSheet: Bool
-    let isActivePane: Bool
+    let hasModalOrPopoverOverlay: Bool
+    let isCardFocused: Bool
 
     init(
         keyCode: UInt16,
         hasModifiers: Bool,
         charactersIgnoringModifiers: String?,
         isHostWindowKey: Bool = true,
-        hasAttachedSheet: Bool = false,
-        isActivePane: Bool = true
+        hasModalOrPopoverOverlay: Bool = false,
+        isCardFocused: Bool = true
     ) {
         self.keyCode = keyCode
         self.hasModifiers = hasModifiers
         self.charactersIgnoringModifiers = charactersIgnoringModifiers
         self.isHostWindowKey = isHostWindowKey
-        self.hasAttachedSheet = hasAttachedSheet
-        self.isActivePane = isActivePane
+        self.hasModalOrPopoverOverlay = hasModalOrPopoverOverlay
+        self.isCardFocused = isCardFocused
     }
 }
 
@@ -370,8 +370,8 @@ extension UserInputFormState {
               canRespond,
               controlsEnabled,
               input.isHostWindowKey,
-              !input.hasAttachedSheet,
-              input.isActivePane,
+              !input.hasModalOrPopoverOverlay,
+              input.isCardFocused,
               !input.hasModifiers,
               !isEditingText else {
             return .none

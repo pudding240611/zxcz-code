@@ -168,21 +168,6 @@ impl ServerConfigStore {
                                 obj.insert(keep_key.to_string(), prev_val.clone());
                             }
                         }
-                        // Preserve previously reported quota windows if a partial delta omits `usageLimits`,
-                        // but never inherit stale `unavailable` diagnostics (e.g. an earlier 401 expiry).
-                        if !obj.contains_key("usageLimits")
-                            && let Some(prev_usage) = prev.get("usageLimits").and_then(Value::as_object)
-                        {
-                            let mut sanitized = prev_usage.clone();
-                            sanitized.remove("unavailable");
-                            let has_windows = sanitized
-                                .get("windows")
-                                .and_then(Value::as_array)
-                                .is_some_and(|w| !w.is_empty());
-                            if has_windows {
-                                obj.insert("usageLimits".to_string(), Value::Object(sanitized));
-                            }
-                        }
                     }
                     merged.push(next);
                 }
@@ -997,8 +982,36 @@ mod tests {
         assert_eq!(store.quota_accounts()[0].plan.as_deref(), Some("Google AI Ultra"));
         assert_eq!(store.quota_accounts()[0].windows.len(), 2);
 
-        // Delta omitting usageLimits and auth must preserve them.
-        let delta_raw = RawValue::from_string(
+        // Standard `providerStatusDeltas` retains `auth` when omitted in partial fixtures,
+        // and clears `usageLimits` (windows + unavailable) when omitted per `serverProviderDeltas` contract.
+        let delta_with_limits = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [{
+                    "instanceId": "antigravity_a2",
+                    "driver": "antigravity",
+                    "displayName": "A_ultra",
+                    "enabled": true,
+                    "status": "ready",
+                    "usageLimits": {
+                        "checkedAt": "2026-12-18T06:05:00Z",
+                        "windows": [
+                            { "id": "gemini-5h", "label": "Gemini Models · 5-hour", "usedPercent": 20.0, "resetsAt": "2026-12-18T07:01:39Z" },
+                            { "id": "gemini-weekly", "label": "Gemini Models · Weekly", "usedPercent": 33.3, "resetsAt": "2026-12-23T03:15:54Z" }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev2 = ServerConfigStreamEvent::from_raw(delta_with_limits).unwrap();
+        assert!(store.apply_event(&ev2));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+
+        let delta_omitting_limits = RawValue::from_string(
             serde_json::json!({
                 "type": "providerStatusDeltas",
                 "providers": [{
@@ -1012,11 +1025,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let ev2 = ServerConfigStreamEvent::from_raw(delta_raw).unwrap();
-        assert!(store.apply_event(&ev2));
-        assert_eq!(store.quota_accounts().len(), 1);
-        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
-        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+        let ev3 = ServerConfigStreamEvent::from_raw(delta_omitting_limits).unwrap();
+        assert!(store.apply_event(&ev3));
+        assert!(store.quota_accounts().is_empty());
     }
 
     #[test]
@@ -1199,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_status_delta_omitting_usage_limits_clears_stale_unavailable_diagnostic() {
+    fn provider_status_delta_omitting_usage_limits_clears_stale_windows_and_unavailable_diagnostic() {
         let mut store = ServerConfigStore::default();
         let snap_raw = RawValue::from_string(
             serde_json::json!({
@@ -1222,6 +1233,9 @@ mod tests {
                             "setup": { "canAuthenticate": true, "canInstall": true },
                             "auth": { "status": "unauthenticated", "type": "chatgpt" },
                             "usageLimits": {
+                                "windows": [
+                                    { "id": "codex-5h", "label": "5-hour", "usedPercent": 42.0 }
+                                ],
                                 "unavailable": {
                                     "message": "HTTP 401 unauthorized"
                                 }
@@ -1239,9 +1253,11 @@ mod tests {
             store.providers()[0].usage_unavailable_message.as_deref(),
             Some("HTTP 401 unauthorized")
         );
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 1);
 
-        // Delta omits `usageLimits` completely while provider stays `unauthenticated` (e.g. clean logout).
-        // Stale 401 unavailable diagnostic must be cleared rather than inherited from the previous snapshot.
+        // Delta omits `usageLimits` completely while provider stays `unauthenticated` (e.g. clean logout / account switch).
+        // Both stale quota windows and stale 401 unavailable diagnostics must be cleared.
         let delta_raw = RawValue::from_string(
             serde_json::json!({
                 "type": "providerStatusDeltas",
@@ -1265,6 +1281,7 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].auth_status, "unauthenticated");
         assert_eq!(after[0].usage_unavailable_message, None);
+        assert!(store.quota_accounts().is_empty());
     }
 
     #[test]

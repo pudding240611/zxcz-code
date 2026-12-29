@@ -90,6 +90,16 @@ extension FfiProviderEntry {
         )
     }
 
+    var isHealthyAuthenticated: Bool {
+        ProviderAuthHealth.isHealthyAuthenticated(
+            enabled: enabled,
+            installed: installed,
+            authStatus: authStatus,
+            message: message,
+            usageUnavailableMessage: usageUnavailableMessage
+        )
+    }
+
     var authMethodLabel: String? {
         ProviderAuthHealth.authMethodLabel(authType: authType, authLabel: authLabel)
     }

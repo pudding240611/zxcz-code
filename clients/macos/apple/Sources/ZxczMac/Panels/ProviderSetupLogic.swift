@@ -374,6 +374,24 @@ enum ProviderAuthReauthPolicy {
         return methods.contains(where: { $0.id == "chatgpt" || $0.id == "chatgpt-change-account" })
     }
 
+    /// Resolves which method ID a manual sign-in / re-auth click should send once `authState` is loaded.
+    /// Honors the user's explicit selection when valid; defaults managed Codex to `"chatgpt"`.
+    static func resolveManualStartMethodId(
+        driver: String,
+        methods: [ProviderAuthMethodModel],
+        selectedMethodId: String,
+        credentialOwner: String?
+    ) -> String? {
+        if !selectedMethodId.isEmpty, methods.contains(where: { $0.id == selectedMethodId }) {
+            return selectedMethodId
+        }
+        if isManagedCodex(driver: driver, methods: methods, credentialOwner: credentialOwner),
+           methods.contains(where: { $0.id == "chatgpt" }) {
+            return "chatgpt"
+        }
+        return methods.first?.id
+    }
+
     /// Resolves which method ID a quick/auto-start re-auth flow should launch automatically, if any.
     /// Managed Codex always returns multiple methods (`chatgpt`, `chatgpt-change-account`, saved profiles),
     /// so quick re-auth targets `"chatgpt"` by default while still letting users switch accounts manually.

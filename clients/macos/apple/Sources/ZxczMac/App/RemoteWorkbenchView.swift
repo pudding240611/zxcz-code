@@ -33,7 +33,6 @@ struct RemoteWorkbenchView: View {
     @State private var didRestoreSurfaces = false
     @State private var primaryFileID: DiffFileID?
     @State private var secondaryFileID: DiffFileID?
-    @State private var activePane: WorkbenchSession = .primary
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -116,7 +115,6 @@ struct RemoteWorkbenchView: View {
             primaryFileID = nil
             store.diffError = nil
             compactSession = .primary
-            activePane = .primary
         }
         .onChange(of: store.secondaryThreadId) { oldValue, value in
             if oldValue != nil && oldValue != value {
@@ -125,10 +123,6 @@ struct RemoteWorkbenchView: View {
             secondaryFileID = nil
             store.secondaryDiffError = nil
             compactSession = value == nil ? .primary : .secondary
-            activePane = value == nil ? .primary : .secondary
-        }
-        .onChange(of: compactSession) { _, value in
-            activePane = value
         }
         .onChange(of: commandBridge?.surfaceRequestSignal ?? 0) { _, _ in
             guard let raw = commandBridge?.requestedSurface,
@@ -147,18 +141,10 @@ struct RemoteWorkbenchView: View {
             showSidebarToggle: lane == .primary && showSidebarToggle,
             onExpandSidebar: lane == .primary ? onExpandSidebar : nil,
             commandBridge: lane == .primary ? commandBridge : nil,
-            isDedicatedWindow: isDedicatedWindow,
-            isActivePane: store.secondaryThreadId == nil || activePane == lane
+            isDedicatedWindow: isDedicatedWindow
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    if activePane != lane {
-                        activePane = lane
-                    }
-                }
-            )
     }
 }
 
@@ -174,7 +160,6 @@ private struct WorkspaceSessionPane: View {
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
     var isDedicatedWindow: Bool = false
-    var isActivePane: Bool = true
     private struct ActiveProviderAuthSheet: Identifiable {
         let provider: FfiProviderEntry
         let autoStartAuth: Bool
@@ -201,6 +186,8 @@ private struct WorkspaceSessionPane: View {
     @State private var activeProviderAuthSheet: ActiveProviderAuthSheet? = nil
     @State private var showDedicatedProvidersSettingsSheet: Bool = false
     @State private var dismissedProviderNotices: [String: String] = [:]
+    @State private var authErrorBoundProviderId: String? = nil
+    @State private var authErrorProviderWasUnhealthy: Bool = false
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
@@ -417,10 +404,27 @@ private struct WorkspaceSessionPane: View {
             providerSlashCommands = []
             loadedSlashCommands = false
             dismissedProviderNotices.removeAll()
+            authErrorBoundProviderId = nil
+            authErrorProviderWasUnhealthy = false
             activeProviderAuthSheet = nil
             showDedicatedProvidersSettingsSheet = false
         }
-        .onChange(of: store.providers.compactMap { $0.threadAuthNotice?.dismissSignature }) { _, _ in
+        .onChange(of: threadId) { _, _ in
+            authErrorBoundProviderId = nil
+            authErrorProviderWasUnhealthy = false
+        }
+        .onChange(of: isPrimary ? store.primaryError : store.secondaryError, initial: true) { _, newError in
+            if let newError,
+               ProviderAuthHealth.isAuthExpiredMessage(newError),
+               let bound = store.provider(forThread: thread) {
+                authErrorBoundProviderId = bound.instanceId
+                authErrorProviderWasUnhealthy = !bound.isHealthyAuthenticated
+            } else {
+                authErrorBoundProviderId = nil
+                authErrorProviderWasUnhealthy = false
+            }
+        }
+        .onChange(of: store.providers.map { "\($0.instanceId):\($0.enabled):\($0.installed):\($0.authStatus):\($0.isReauthRequired):\($0.threadAuthNotice?.dismissSignature ?? "")" }) { _, _ in
             let activeSignatures = Dictionary(uniqueKeysWithValues: store.providers.compactMap { provider -> (String, String)? in
                 guard let notice = provider.threadAuthNotice else { return nil }
                 return (notice.instanceId, notice.dismissSignature)
@@ -429,13 +433,25 @@ private struct WorkspaceSessionPane: View {
                 activeSignatures[key] == sig
             }
             let currentError = isPrimary ? store.primaryError : store.secondaryError
-            let boundProvider = store.provider(forThread: thread)
-            if ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
-                paneError: currentError,
-                hasBoundThreadProvider: boundProvider != nil,
-                threadProviderNotice: boundProvider?.threadAuthNotice
-            ) {
-                if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
+            if let bound = store.provider(forThread: thread) {
+                if let trackedId = authErrorBoundProviderId, trackedId == bound.instanceId {
+                    if ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+                        paneError: currentError,
+                        errorBoundProviderInstanceId: trackedId,
+                        currentProviderInstanceId: bound.instanceId,
+                        wasUnhealthy: authErrorProviderWasUnhealthy,
+                        isNowHealthyAuthenticated: bound.isHealthyAuthenticated
+                    ) {
+                        authErrorBoundProviderId = nil
+                        authErrorProviderWasUnhealthy = false
+                        if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
+                    } else if !bound.isHealthyAuthenticated {
+                        authErrorProviderWasUnhealthy = true
+                    }
+                } else if let currentError, ProviderAuthHealth.isAuthExpiredMessage(currentError) {
+                    authErrorBoundProviderId = bound.instanceId
+                    authErrorProviderWasUnhealthy = !bound.isHealthyAuthenticated
+                }
             }
         }
         .onChange(of: canAct) { _, value in
@@ -1269,20 +1285,21 @@ private struct WorkspaceSessionPane: View {
     private func openProviderSettings(focusInstanceId: String?, autoStartAuth: Bool) {
         if isDedicatedWindow {
             // Detached thread windows have their own ClientStore (and potentially a different server
-            // environment) than the global Settings scene, so present provider setup in-window.
-            if let focusInstanceId,
-               let provider = store.providers.first(where: { $0.instanceId == focusInstanceId }) {
-                activeProviderAuthSheet = ActiveProviderAuthSheet(
-                    provider: provider,
-                    autoStartAuth: autoStartAuth
-                )
-            } else {
-                store.requestProviderSettings(focusInstanceId: focusInstanceId, autoStartAuth: autoStartAuth)
-                showDedicatedProvidersSettingsSheet = true
-            }
+            // environment) than the global Settings scene, so present Providers settings in-window
+            // and expand the requested provider without skipping the settings view.
+            store.requestProviderSettings(
+                focusInstanceId: focusInstanceId,
+                openAuthSheet: autoStartAuth,
+                autoStartAuth: autoStartAuth
+            )
+            showDedicatedProvidersSettingsSheet = true
             return
         }
-        store.requestProviderSettings(focusInstanceId: focusInstanceId, autoStartAuth: autoStartAuth)
+        store.requestProviderSettings(
+            focusInstanceId: focusInstanceId,
+            openAuthSheet: autoStartAuth,
+            autoStartAuth: autoStartAuth
+        )
         openSettings()
         NotificationCenter.default.post(
             name: Notification.Name("zxcz.openSettingsSection"),
@@ -1372,7 +1389,6 @@ private struct WorkspaceSessionPane: View {
         ApprovalBannerView(
             request: request,
             enabled: canAct,
-            isActivePane: isActivePane,
             respondApproval: { decision, feedback in
                 guard owns(visit), canAct, store.connectionGeneration == generation else { return }
                 if isPrimary {

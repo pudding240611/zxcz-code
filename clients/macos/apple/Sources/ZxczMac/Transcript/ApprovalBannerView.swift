@@ -34,7 +34,7 @@ private final class PromptKeyMonitorBox {
     nonisolated(unsafe) private var monitor: Any?
     weak var hostWindow: NSWindow?
     weak var hostView: NSView?
-    var isActivePane: Bool = true
+    var isCardFocused: Bool = false
     var handler: ((PromptKeyInput) -> Bool)?
 
     func installIfNeeded() {
@@ -54,11 +54,12 @@ private final class PromptKeyMonitorBox {
                     guard let resolvedHost, let eventWindowId else { return false }
                     return ObjectIdentifier(resolvedHost) == eventWindowId && resolvedHost.isKeyWindow
                 }()
-                let hasSheetOrOverlay: Bool = {
+                let hasModalOrPopoverOverlay: Bool = {
                     guard let resolvedHost else { return true }
                     if resolvedHost.attachedSheet != nil { return true }
+                    // Popovers and auxiliary floating panels attach as visible child windows of the host window.
                     if let children = resolvedHost.childWindows,
-                       children.contains(where: { $0.isVisible && $0.isKeyWindow && $0 !== resolvedHost }) {
+                       children.contains(where: { $0.isVisible && $0 !== resolvedHost }) {
                         return true
                     }
                     return false
@@ -68,8 +69,8 @@ private final class PromptKeyMonitorBox {
                     hasModifiers: hasModifiers,
                     charactersIgnoringModifiers: chars,
                     isHostWindowKey: hostMatchesEvent && isVisibleInHierarchy,
-                    hasAttachedSheet: hasSheetOrOverlay,
-                    isActivePane: self.isActivePane
+                    hasModalOrPopoverOverlay: hasModalOrPopoverOverlay,
+                    isCardFocused: self.isCardFocused
                 )
                 return self.handler?(input) ?? false
             }
@@ -104,7 +105,6 @@ struct ApprovalBannerView: View {
 
     let request: FfiPendingRequestCard
     let enabled: Bool
-    var isActivePane: Bool = true
     let respondApproval: (String, String?) -> Void
     let respondUserInput: ([String: UserInputAnswerValue], @escaping () -> Void) -> Void
     let dismissUserInput: (@escaping () -> Void) -> Void
@@ -114,18 +114,17 @@ struct ApprovalBannerView: View {
     @State private var isSubmitting = false
     @State private var hoveredOptionIndex: Int?
     @State private var keyMonitor = PromptKeyMonitorBox()
+    @FocusState private var isCardFocused: Bool
 
     init(
         request: FfiPendingRequestCard,
         enabled: Bool,
-        isActivePane: Bool = true,
         respondApproval: @escaping (String, String?) -> Void,
         respondUserInput: @escaping ([String: UserInputAnswerValue], @escaping () -> Void) -> Void,
         dismissUserInput: @escaping (@escaping () -> Void) -> Void
     ) {
         self.request = request
         self.enabled = enabled
-        self.isActivePane = isActivePane
         self.respondApproval = respondApproval
         self.respondUserInput = respondUserInput
         self.dismissUserInput = dismissUserInput
@@ -175,6 +174,9 @@ struct ApprovalBannerView: View {
     private var cardBorderColor: Color {
         if isApproval {
             return theme.statusWarning.opacity(colorScheme == .dark ? 0.34 : 0.38)
+        }
+        if isCardFocused {
+            return theme.accent.opacity(colorScheme == .dark ? 0.58 : 0.50)
         }
         return theme.strongBorder
     }
@@ -242,6 +244,19 @@ struct ApprovalBannerView: View {
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
         )
+        .focusable(!isApproval && canRespond)
+        .focusEffectDisabled()
+        .focused($isCardFocused)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if !isApproval && canRespond {
+                    isCardFocused = true
+                }
+            }
+        )
+        .onChange(of: isCardFocused) { _, focused in
+            keyMonitor.isCardFocused = focused
+        }
         .onAppear {
             syncKeyMonitorLifecycle()
         }
@@ -639,10 +654,11 @@ struct ApprovalBannerView: View {
 
     private func selectOption(_ wireValue: String, for question: UserInputQuestionSpec) {
         guard controlsEnabled else { return }
-        // Resign any NSTextView (e.g. chat composer) focus so pressing Return confirms immediately.
+        // Resign any NSTextView (e.g. chat composer) focus and focus this specific card so Return confirms it.
         if NSApp.keyWindow?.firstResponder is NSTextView {
             NSApp.keyWindow?.makeFirstResponder(nil)
         }
+        isCardFocused = true
         withAnimation(.easeInOut(duration: 0.14)) {
             _ = form.selectOptionAndAdvanceIfAppropriate(wireValue, for: question.id)
         }
@@ -653,12 +669,14 @@ struct ApprovalBannerView: View {
             keyMonitor.installIfNeeded()
             updateKeyMonitorHandler()
         } else {
+            isCardFocused = false
+            keyMonitor.isCardFocused = false
             keyMonitor.remove()
         }
     }
 
     private func updateKeyMonitorHandler() {
-        keyMonitor.isActivePane = isActivePane
+        keyMonitor.isCardFocused = isCardFocused
         keyMonitor.handler = { input in
             let firstResponder = keyMonitor.hostWindow?.firstResponder ?? NSApp.keyWindow?.firstResponder
             let isEditingText: Bool = {

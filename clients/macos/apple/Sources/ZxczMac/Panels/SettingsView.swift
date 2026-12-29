@@ -287,12 +287,16 @@ struct SettingsView: View {
     private func consumePendingProviderAuthRequestIfReady() {
         guard let targetId = store.pendingProviderAuthInstanceId, !targetId.isEmpty else { return }
         guard let provider = store.providers.first(where: { $0.instanceId == targetId }) else { return }
+        let shouldOpenSheet = store.pendingProviderAuthOpenSheet
         let autoStart = store.pendingProviderAuthAutoStart
         store.pendingProviderAuthInstanceId = nil
+        store.pendingProviderAuthOpenSheet = false
         store.pendingProviderAuthAutoStart = false
         selection = .serverProviders
         expandedProviderIds.insert(provider.instanceId)
-        activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: autoStart)
+        if shouldOpenSheet {
+            activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: autoStart)
+        }
     }
 
     private func loadServerSettingsIfNeeded() {

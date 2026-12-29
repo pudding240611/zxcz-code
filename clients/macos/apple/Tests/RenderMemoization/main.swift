@@ -242,22 +242,59 @@ precondition(
 precondition(
     ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
         paneError: "OAuth refresh token was revoked",
-        hasBoundThreadProvider: true,
-        threadProviderNotice: nil
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasUnhealthy: true,
+        isNowHealthyAuthenticated: true
+    )
+)
+// Unrelated provider change or disabling the bound provider must NOT clear the pane's 401 error.
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "claudeAgent",
+        wasUnhealthy: true,
+        isNowHealthyAuthenticated: true
     )
 )
 precondition(
     !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
         paneError: "OAuth refresh token was revoked",
-        hasBoundThreadProvider: false,
-        threadProviderNotice: nil
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasUnhealthy: true,
+        isNowHealthyAuthenticated: false
+    )
+)
+precondition(
+    !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
+        paneError: "OAuth refresh token was revoked",
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasUnhealthy: false,
+        isNowHealthyAuthenticated: true
+    )
+)
+precondition(
+    !ProviderAuthHealth.isHealthyAuthenticated(
+        enabled: false, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: nil
+    )
+)
+precondition(
+    ProviderAuthHealth.isHealthyAuthenticated(
+        enabled: true, installed: true, authStatus: "authenticated",
+        message: nil, usageUnavailableMessage: "HTTP 401 unauthorized"
     )
 )
 precondition(
     !ProviderAuthHealth.shouldAutoClearPaneErrorOnRecovery(
         paneError: "Disk quota exceeded",
-        hasBoundThreadProvider: true,
-        threadProviderNotice: nil
+        errorBoundProviderInstanceId: "codex",
+        currentProviderInstanceId: "codex",
+        wasUnhealthy: true,
+        isNowHealthyAuthenticated: true
     )
 )
 

@@ -195,6 +195,14 @@ let managedAuto = ProviderAuthReauthPolicy.resolveAutoStartMethodId(
     driver: "codex", methods: managedCodexMethods, selectedMethodId: "", credentialOwner: "server"
 )
 expect(managedAuto.shouldStart && managedAuto.methodId == "chatgpt", "managed Codex quick re-auth must default to 'chatgpt' even with multiple methods")
+let managedManualDefault = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "", credentialOwner: "server"
+)
+expect(managedManualDefault == "chatgpt", "managed Codex manual start with empty selection must default to 'chatgpt'")
+let managedManualChange = ProviderAuthReauthPolicy.resolveManualStartMethodId(
+    driver: "codex", methods: managedCodexMethods, selectedMethodId: "chatgpt-change-account", credentialOwner: "server"
+)
+expect(managedManualChange == "chatgpt-change-account", "managed Codex manual start must respect explicit account-switch method selection")
 
 let multiNonCodex = [
     ProviderAuthMethodModel(id: "oauth", name: "OAuth", description: nil, accountEmail: nil, type: "agent", canRemove: false),

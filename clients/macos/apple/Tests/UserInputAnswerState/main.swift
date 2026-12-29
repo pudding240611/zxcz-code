@@ -170,28 +170,34 @@ precondition(keyForm.resolvePromptKey(key1, isApproval: true, canRespond: true, 
 precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: false, controlsEnabled: true, isEditingText: false) == .none)
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
-// Background/other window, modal sheet occlusion, and inactive split pane must never consume keys.
+// Background/other window, modal sheet/popover occlusion, and unfocused card must never consume keys.
 let otherWindowKey = PromptKeyInput(
     keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
-    isHostWindowKey: false, hasAttachedSheet: false, isActivePane: true
+    isHostWindowKey: false, hasModalOrPopoverOverlay: false, isCardFocused: true
 )
-let sheetOccludedEnter = PromptKeyInput(
+let overlayOccludedEnter = PromptKeyInput(
     keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r",
-    isHostWindowKey: true, hasAttachedSheet: true, isActivePane: true
+    isHostWindowKey: true, hasModalOrPopoverOverlay: true, isCardFocused: true
 )
-let inactivePaneKey = PromptKeyInput(
+let unfocusedCardKey = PromptKeyInput(
     keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
-    isHostWindowKey: true, hasAttachedSheet: false, isActivePane: false
+    isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: false
+)
+let unfocusedCardEnter = PromptKeyInput(
+    keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r",
+    isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: false
 )
 precondition(keyForm.resolvePromptKey(otherWindowKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
-precondition(keyForm.resolvePromptKey(sheetOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
-precondition(keyForm.resolvePromptKey(inactivePaneKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(overlayOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
 keyForm.toggleOption("us-east-1", for: "region")
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
 precondition(keyForm.resolvePromptKey(numpadEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
 keyForm.selectQuestion(at: 2)
 precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .submit)
-precondition(keyForm.resolvePromptKey(sheetOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(overlayOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
 
 print("User input answer state tests passed.")
