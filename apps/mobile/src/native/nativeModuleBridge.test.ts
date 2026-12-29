@@ -11,6 +11,10 @@ const srcRoot = NodePath.join(mobileRoot, "src");
 const requireFromMobile = NodeModule.createRequire(import.meta.url);
 const babel = requireFromMobile("@babel/core") as {
   readonly parseSync: (code: string, options: Record<string, unknown>) => AstNode | null;
+  readonly traverse: (
+    ast: AstNode,
+    visitors: { readonly CallExpression: (path: BabelNodePath) => void },
+  ) => void;
 };
 
 const EXTERNAL_NATIVE_MODULES = new Set(["ExpoWidgets", "ExpoDevMenu"]);
@@ -26,6 +30,22 @@ type SinglePlatform = "ios" | "android";
 interface AstNode {
   readonly type: string;
   readonly [key: string]: unknown;
+}
+
+interface BabelBinding {
+  readonly kind: string;
+  readonly path: BabelNodePath;
+}
+
+interface BabelScope {
+  readonly getBinding: (name: string) => BabelBinding | undefined;
+}
+
+interface BabelNodePath {
+  readonly node: AstNode;
+  readonly parentPath: BabelNodePath | null;
+  readonly scope: BabelScope;
+  readonly get: (key: string) => BabelNodePath | ReadonlyArray<BabelNodePath>;
 }
 
 interface ExpoModuleConfig {
@@ -156,7 +176,7 @@ function isAstNode(value: unknown): value is AstNode {
   return typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
 }
 
-function unwrapExpression(node: AstNode): AstNode {
+function unwrapNode(node: AstNode): AstNode {
   let current = node;
   while (
     current.type === "ParenthesizedExpression" ||
@@ -170,157 +190,103 @@ function unwrapExpression(node: AstNode): AstNode {
   return current;
 }
 
-interface PlatformBindings {
-  readonly named: ReadonlySet<string>;
-  readonly namespaces: ReadonlySet<string>;
+function getChildPath(path: BabelNodePath, key: string): BabelNodePath | null {
+  const child = path.get(key);
+  if (Array.isArray(child)) return null;
+  const single = child as BabelNodePath;
+  return single?.node ? single : null;
 }
 
-function collectReactNativePlatformBindings(ast: AstNode): PlatformBindings {
-  const named = new Set<string>();
-  const namespaces = new Set<string>();
-  const program = isAstNode(ast.program) ? ast.program : ast;
-  const body = Array.isArray(program.body) ? program.body : [];
-  for (const stmt of body) {
-    if (
-      !isAstNode(stmt) ||
-      stmt.type !== "ImportDeclaration" ||
-      stmt.importKind === "type" ||
-      !isAstNode(stmt.source) ||
-      stmt.source.type !== "StringLiteral" ||
-      stmt.source.value !== "react-native" ||
-      !Array.isArray(stmt.specifiers)
-    ) {
-      continue;
-    }
-    for (const spec of stmt.specifiers) {
-      if (!isAstNode(spec) || spec.importKind === "type") continue;
-      if (
-        spec.type === "ImportSpecifier" &&
-        isAstNode(spec.imported) &&
-        spec.imported.type === "Identifier" &&
-        spec.imported.name === "Platform" &&
-        isAstNode(spec.local) &&
-        spec.local.type === "Identifier" &&
-        typeof spec.local.name === "string"
-      ) {
-        named.add(spec.local.name);
-      } else if (
-        spec.type === "ImportNamespaceSpecifier" &&
-        isAstNode(spec.local) &&
-        spec.local.type === "Identifier" &&
-        typeof spec.local.name === "string"
-      ) {
-        namespaces.add(spec.local.name);
-      }
-    }
-  }
-  return { named, namespaces };
+function getChildPaths(path: BabelNodePath, key: string): ReadonlyArray<BabelNodePath> {
+  const child = path.get(key);
+  return Array.isArray(child) ? (child as ReadonlyArray<BabelNodePath>) : [];
 }
 
-function collectPatternBindingNames(node: AstNode, target: Set<string>): void {
-  if (node.type === "Identifier" && typeof node.name === "string") {
-    target.add(node.name);
-    return;
+function unwrapPath(path: BabelNodePath): BabelNodePath {
+  let current = path;
+  while (
+    current.node.type === "ParenthesizedExpression" ||
+    current.node.type === "TSAsExpression" ||
+    current.node.type === "TSNonNullExpression" ||
+    current.node.type === "TSSatisfiesExpression"
+  ) {
+    const inner = getChildPath(current, "expression");
+    if (!inner) break;
+    current = inner;
   }
-  if (node.type === "RestElement" && isAstNode(node.argument)) {
-    collectPatternBindingNames(node.argument, target);
-    return;
-  }
-  if (node.type === "AssignmentPattern" && isAstNode(node.left)) {
-    collectPatternBindingNames(node.left, target);
-    return;
-  }
-  if (node.type === "ObjectPattern" && Array.isArray(node.properties)) {
-    for (const prop of node.properties) {
-      if (!isAstNode(prop)) continue;
-      if (prop.type === "RestElement" && isAstNode(prop.argument)) {
-        collectPatternBindingNames(prop.argument, target);
-      } else if (prop.type === "ObjectProperty" && isAstNode(prop.value)) {
-        collectPatternBindingNames(prop.value, target);
-      }
-    }
-    return;
-  }
-  if (node.type === "ArrayPattern" && Array.isArray(node.elements)) {
-    for (const elem of node.elements) {
-      if (isAstNode(elem)) collectPatternBindingNames(elem, target);
-    }
-  }
+  return current;
 }
 
-function collectBlockDeclaredNames(statements: ReadonlyArray<unknown>): Set<string> {
-  const declared = new Set<string>();
-  for (const stmt of statements) {
-    if (!isAstNode(stmt)) continue;
-    if (stmt.type === "VariableDeclaration" && Array.isArray(stmt.declarations)) {
-      for (const decl of stmt.declarations) {
-        if (isAstNode(decl) && decl.type === "VariableDeclarator" && isAstNode(decl.id)) {
-          collectPatternBindingNames(decl.id, declared);
-        }
-      }
-    } else if (
-      (stmt.type === "FunctionDeclaration" || stmt.type === "ClassDeclaration") &&
-      isAstNode(stmt.id) &&
-      stmt.id.type === "Identifier" &&
-      typeof stmt.id.name === "string"
-    ) {
-      declared.add(stmt.id.name);
-    }
-  }
-  return declared;
-}
-
-function withShadowedBindings(
-  base: ReadonlySet<string>,
-  additions: ReadonlySet<string>,
-): ReadonlySet<string> {
-  if (additions.size === 0) return base;
-  const merged = new Set(base);
-  for (const name of additions) merged.add(name);
-  return merged;
-}
-
-function isPlatformOsAccess(
-  node: AstNode,
-  bindings: PlatformBindings,
-  shadowed: ReadonlySet<string>,
+function isReactNativePlatformBinding(
+  scope: BabelScope,
+  name: string,
+  kind: "named" | "namespace",
 ): boolean {
-  const unwrapped = unwrapExpression(node);
+  const binding = scope.getBinding(name);
+  if (!binding || binding.kind !== "module") return false;
+  const decl = binding.path.parentPath?.node;
   if (
-    unwrapped.type !== "MemberExpression" ||
-    unwrapped.computed !== false ||
-    !isAstNode(unwrapped.object) ||
-    !isAstNode(unwrapped.property) ||
-    unwrapped.property.type !== "Identifier" ||
-    unwrapped.property.name !== "OS"
+    !decl ||
+    decl.type !== "ImportDeclaration" ||
+    decl.importKind === "type" ||
+    !isAstNode(decl.source) ||
+    decl.source.type !== "StringLiteral" ||
+    decl.source.value !== "react-native"
   ) {
     return false;
   }
-  const receiver = unwrapExpression(unwrapped.object);
-  if (receiver.type === "Identifier" && typeof receiver.name === "string") {
-    return bindings.named.has(receiver.name) && !shadowed.has(receiver.name);
+  const spec = binding.path.node;
+  if (spec.importKind === "type") return false;
+  if (kind === "named") {
+    return (
+      spec.type === "ImportSpecifier" &&
+      isAstNode(spec.imported) &&
+      spec.imported.type === "Identifier" &&
+      spec.imported.name === "Platform"
+    );
+  }
+  return spec.type === "ImportNamespaceSpecifier";
+}
+
+function isPlatformOsAccess(path: BabelNodePath): boolean {
+  const unwrapped = unwrapPath(path);
+  const node = unwrapped.node;
+  if (
+    node.type !== "MemberExpression" ||
+    node.computed !== false ||
+    !isAstNode(node.property) ||
+    node.property.type !== "Identifier" ||
+    node.property.name !== "OS"
+  ) {
+    return false;
+  }
+  const objectPath = getChildPath(unwrapped, "object");
+  if (!objectPath) return false;
+  const receiver = unwrapPath(objectPath);
+  if (receiver.node.type === "Identifier" && typeof receiver.node.name === "string") {
+    return isReactNativePlatformBinding(receiver.scope, receiver.node.name, "named");
   }
   if (
-    receiver.type === "MemberExpression" &&
-    receiver.computed === false &&
-    isAstNode(receiver.object) &&
-    isAstNode(receiver.property) &&
-    receiver.property.type === "Identifier" &&
-    receiver.property.name === "Platform"
+    receiver.node.type === "MemberExpression" &&
+    receiver.node.computed === false &&
+    isAstNode(receiver.node.property) &&
+    receiver.node.property.type === "Identifier" &&
+    receiver.node.property.name === "Platform"
   ) {
-    const ns = unwrapExpression(receiver.object);
+    const nsPath = getChildPath(receiver, "object");
+    if (!nsPath) return false;
+    const ns = unwrapPath(nsPath);
     return (
-      ns.type === "Identifier" &&
-      typeof ns.name === "string" &&
-      bindings.namespaces.has(ns.name) &&
-      !shadowed.has(ns.name)
+      ns.node.type === "Identifier" &&
+      typeof ns.node.name === "string" &&
+      isReactNativePlatformBinding(ns.scope, ns.node.name, "namespace")
     );
   }
   return false;
 }
 
 function readSinglePlatformLiteral(node: AstNode): SinglePlatform | null {
-  const unwrapped = unwrapExpression(node);
+  const unwrapped = unwrapNode(node);
   if (unwrapped.type !== "StringLiteral") return null;
   if (unwrapped.value === "ios" || unwrapped.value === "android") return unwrapped.value;
   return null;
@@ -348,59 +314,60 @@ function combineDisjunction(
 }
 
 /**
- * Evaluates whether a branch condition proves a single platform when true or when false.
- * Disjunctions (`cond || Platform.OS === "android"`) never narrow `whenTrue` unless every branch
- * proves the same platform.
+ * Evaluates whether a branch condition proves a single platform when true or when false, using
+ * Babel's live lexical Scope at the condition node so shadowed or non-react-native `Platform`
+ * identifiers never narrow platform checks.
  */
-function evaluatePlatformCondition(
-  node: AstNode,
-  bindings: PlatformBindings,
-  shadowed: ReadonlySet<string>,
-): PlatformConditionEffect {
-  const expr = unwrapExpression(node);
-  if (expr.type === "UnaryExpression" && expr.operator === "!" && isAstNode(expr.argument)) {
-    const inner = evaluatePlatformCondition(expr.argument, bindings, shadowed);
-    return { whenTrue: inner.whenFalse, whenFalse: inner.whenTrue };
+function evaluatePlatformCondition(path: BabelNodePath): PlatformConditionEffect {
+  const expr = unwrapPath(path);
+  const node = expr.node;
+  if (node.type === "UnaryExpression" && node.operator === "!") {
+    const arg = getChildPath(expr, "argument");
+    if (arg) {
+      const inner = evaluatePlatformCondition(arg);
+      return { whenTrue: inner.whenFalse, whenFalse: inner.whenTrue };
+    }
   }
-  if (expr.type === "BinaryExpression" && isAstNode(expr.left) && isAstNode(expr.right)) {
-    const platform = isPlatformOsAccess(expr.left, bindings, shadowed)
-      ? readSinglePlatformLiteral(expr.right)
-      : isPlatformOsAccess(expr.right, bindings, shadowed)
-        ? readSinglePlatformLiteral(expr.left)
-        : null;
-    if (platform !== null) {
-      if (expr.operator === "===" || expr.operator === "==") {
-        return { whenTrue: platform, whenFalse: null };
-      }
-      if (expr.operator === "!==" || expr.operator === "!=") {
-        return { whenTrue: null, whenFalse: platform };
+  if (node.type === "BinaryExpression") {
+    const left = getChildPath(expr, "left");
+    const right = getChildPath(expr, "right");
+    if (left && right) {
+      const platform = isPlatformOsAccess(left)
+        ? readSinglePlatformLiteral(right.node)
+        : isPlatformOsAccess(right)
+          ? readSinglePlatformLiteral(left.node)
+          : null;
+      if (platform !== null) {
+        if (node.operator === "===" || node.operator === "==") {
+          return { whenTrue: platform, whenFalse: null };
+        }
+        if (node.operator === "!==" || node.operator === "!=") {
+          return { whenTrue: null, whenFalse: platform };
+        }
       }
     }
   }
-  if (expr.type === "LogicalExpression" && isAstNode(expr.left) && isAstNode(expr.right)) {
-    const left = evaluatePlatformCondition(expr.left, bindings, shadowed);
-    const right = evaluatePlatformCondition(expr.right, bindings, shadowed);
-    if (expr.operator === "&&") {
-      return {
-        whenTrue: combineConjunction(left.whenTrue, right.whenTrue),
-        whenFalse: combineDisjunction(left.whenFalse, right.whenFalse),
-      };
-    }
-    if (expr.operator === "||") {
-      return {
-        whenTrue: combineDisjunction(left.whenTrue, right.whenTrue),
-        whenFalse: combineConjunction(left.whenFalse, right.whenFalse),
-      };
+  if (node.type === "LogicalExpression") {
+    const left = getChildPath(expr, "left");
+    const right = getChildPath(expr, "right");
+    if (left && right) {
+      const leftEffect = evaluatePlatformCondition(left);
+      const rightEffect = evaluatePlatformCondition(right);
+      if (node.operator === "&&") {
+        return {
+          whenTrue: combineConjunction(leftEffect.whenTrue, rightEffect.whenTrue),
+          whenFalse: combineDisjunction(leftEffect.whenFalse, rightEffect.whenFalse),
+        };
+      }
+      if (node.operator === "||") {
+        return {
+          whenTrue: combineDisjunction(leftEffect.whenTrue, rightEffect.whenTrue),
+          whenFalse: combineConjunction(leftEffect.whenFalse, rightEffect.whenFalse),
+        };
+      }
     }
   }
   return { whenTrue: null, whenFalse: null };
-}
-
-function narrowConstraint(
-  current: SinglePlatform | null,
-  added: SinglePlatform | null,
-): SinglePlatform | null {
-  return current ?? added;
 }
 
 function statementAlwaysExits(node: AstNode): boolean {
@@ -412,7 +379,7 @@ function statementAlwaysExits(node: AstNode): boolean {
 }
 
 function readLookupCalleeName(callee: AstNode): string | null {
-  const unwrapped = unwrapExpression(callee);
+  const unwrapped = unwrapNode(callee);
   if (unwrapped.type === "Identifier" && typeof unwrapped.name === "string") {
     return unwrapped.name;
   }
@@ -428,43 +395,82 @@ function readLookupCalleeName(callee: AstNode): string | null {
   return null;
 }
 
-function collectStringConstants(ast: AstNode): Map<string, string> {
-  const constants = new Map<string, string>();
-  const visit = (node: AstNode) => {
+function resolveLookupModuleName(callPath: BabelNodePath): string | undefined {
+  const args = callPath.node.arguments;
+  if (!Array.isArray(args) || !isAstNode(args[0])) return undefined;
+  const firstArg = unwrapNode(args[0]);
+  if (firstArg.type === "StringLiteral" && typeof firstArg.value === "string") {
+    return firstArg.value;
+  }
+  if (firstArg.type === "Identifier" && typeof firstArg.name === "string") {
+    const binding = callPath.scope.getBinding(firstArg.name);
     if (
-      node.type === "VariableDeclaration" &&
-      node.kind === "const" &&
-      Array.isArray(node.declarations)
+      binding?.kind === "const" &&
+      binding.path.node.type === "VariableDeclarator" &&
+      isAstNode(binding.path.node.init)
     ) {
-      for (const decl of node.declarations) {
+      const init = unwrapNode(binding.path.node.init);
+      if (init.type === "StringLiteral" && typeof init.value === "string") {
+        return init.value;
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolveEnclosingPlatformConstraint(
+  callPath: BabelNodePath,
+  fileConstraint: SinglePlatform | null,
+): SinglePlatform | null {
+  if (fileConstraint !== null) return fileConstraint;
+
+  let constraint: SinglePlatform | null = null;
+  let childPath: BabelNodePath = callPath;
+  let parentPath: BabelNodePath | null = callPath.parentPath;
+
+  while (parentPath !== null && constraint === null) {
+    const parent = parentPath.node;
+    if (parent.type === "IfStatement" || parent.type === "ConditionalExpression") {
+      const testPath = getChildPath(parentPath, "test");
+      if (testPath) {
+        if (childPath.node === parent.consequent) {
+          constraint = evaluatePlatformCondition(testPath).whenTrue;
+        } else if (childPath.node === parent.alternate) {
+          constraint = evaluatePlatformCondition(testPath).whenFalse;
+        }
+      }
+    } else if (parent.type === "LogicalExpression" && childPath.node === parent.right) {
+      const leftPath = getChildPath(parentPath, "left");
+      if (leftPath) {
+        if (parent.operator === "&&") {
+          constraint = evaluatePlatformCondition(leftPath).whenTrue;
+        } else if (parent.operator === "||") {
+          constraint = evaluatePlatformCondition(leftPath).whenFalse;
+        }
+      }
+    } else if (parent.type === "BlockStatement" || parent.type === "SwitchCase") {
+      const listKey = parent.type === "BlockStatement" ? "body" : "consequent";
+      for (const stmtPath of getChildPaths(parentPath, listKey)) {
+        if (stmtPath.node === childPath.node) break;
         if (
-          isAstNode(decl) &&
-          decl.type === "VariableDeclarator" &&
-          isAstNode(decl.id) &&
-          decl.id.type === "Identifier" &&
-          typeof decl.id.name === "string" &&
-          isAstNode(decl.init)
+          stmtPath.node.type === "IfStatement" &&
+          stmtPath.node.alternate == null &&
+          isAstNode(stmtPath.node.consequent) &&
+          statementAlwaysExits(stmtPath.node.consequent)
         ) {
-          const init = unwrapExpression(decl.init);
-          if (init.type === "StringLiteral" && typeof init.value === "string") {
-            constants.set(decl.id.name, init.value);
+          const testPath = getChildPath(stmtPath, "test");
+          if (testPath) {
+            constraint = evaluatePlatformCondition(testPath).whenFalse;
+            if (constraint !== null) break;
           }
         }
       }
     }
-    for (const [key, value] of Object.entries(node)) {
-      if (key === "loc" || key === "start" || key === "end") continue;
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (isAstNode(item)) visit(item);
-        }
-      } else if (isAstNode(value)) {
-        visit(value);
-      }
-    }
-  };
-  visit(ast);
-  return constants;
+    childPath = parentPath;
+    parentPath = parentPath.parentPath;
+  }
+
+  return constraint;
 }
 
 interface NativeLookupOccurrence {
@@ -484,8 +490,6 @@ function extractNativeLookupsFromSource(
   });
   if (!ast) return [];
 
-  const constants = collectStringConstants(ast);
-  const platformBindings = collectReactNativePlatformBindings(ast);
   const fileConstraint: SinglePlatform | null = /\.ios\.(?:ts|tsx)$/.test(relativePath)
     ? "ios"
     : /\.android\.(?:ts|tsx)$/.test(relativePath)
@@ -493,153 +497,18 @@ function extractNativeLookupsFromSource(
       : null;
   const lookups: NativeLookupOccurrence[] = [];
 
-  const walk = (
-    node: AstNode,
-    constraint: SinglePlatform | null,
-    shadowed: ReadonlySet<string>,
-  ) => {
-    if (node.type === "CallExpression" && isAstNode(node.callee) && Array.isArray(node.arguments)) {
-      const calleeName = readLookupCalleeName(node.callee);
-      if (calleeName && NATIVE_LOOKUP_CALLEES.has(calleeName) && isAstNode(node.arguments[0])) {
-        const firstArg = unwrapExpression(node.arguments[0]);
-        const moduleName =
-          firstArg.type === "StringLiteral" && typeof firstArg.value === "string"
-            ? firstArg.value
-            : firstArg.type === "Identifier" && typeof firstArg.name === "string"
-              ? constants.get(firstArg.name)
-              : undefined;
-        if (moduleName && !EXTERNAL_NATIVE_MODULES.has(moduleName)) {
-          lookups.push({ moduleName, expected: constraint ?? "both" });
-        }
-      }
-    }
+  babel.traverse(ast, {
+    CallExpression(callPath) {
+      if (!isAstNode(callPath.node.callee)) return;
+      const calleeName = readLookupCalleeName(callPath.node.callee);
+      if (!calleeName || !NATIVE_LOOKUP_CALLEES.has(calleeName)) return;
+      const moduleName = resolveLookupModuleName(callPath);
+      if (!moduleName || EXTERNAL_NATIVE_MODULES.has(moduleName)) return;
+      const expected = resolveEnclosingPlatformConstraint(callPath, fileConstraint) ?? "both";
+      lookups.push({ moduleName, expected });
+    },
+  });
 
-    if (
-      node.type === "FunctionDeclaration" ||
-      node.type === "FunctionExpression" ||
-      node.type === "ArrowFunctionExpression" ||
-      node.type === "ObjectMethod" ||
-      node.type === "ClassMethod"
-    ) {
-      const localShadows = new Set<string>();
-      if (
-        node.type === "FunctionExpression" &&
-        isAstNode(node.id) &&
-        node.id.type === "Identifier" &&
-        typeof node.id.name === "string"
-      ) {
-        localShadows.add(node.id.name);
-      }
-      if (Array.isArray(node.params)) {
-        for (const param of node.params) {
-          if (isAstNode(param)) {
-            const pattern =
-              param.type === "TSParameterProperty" && isAstNode(param.parameter)
-                ? param.parameter
-                : param;
-            collectPatternBindingNames(pattern, localShadows);
-          }
-        }
-      }
-      const nextShadowed = withShadowedBindings(shadowed, localShadows);
-      if (Array.isArray(node.params)) {
-        for (const param of node.params) {
-          if (isAstNode(param)) walk(param, constraint, nextShadowed);
-        }
-      }
-      if (isAstNode(node.body)) walk(node.body, constraint, nextShadowed);
-      return;
-    }
-
-    if (node.type === "CatchClause") {
-      const localShadows = new Set<string>();
-      if (isAstNode(node.param)) collectPatternBindingNames(node.param, localShadows);
-      const nextShadowed = withShadowedBindings(shadowed, localShadows);
-      if (isAstNode(node.body)) walk(node.body, constraint, nextShadowed);
-      return;
-    }
-
-    if (
-      (node.type === "ForStatement" ||
-        node.type === "ForInStatement" ||
-        node.type === "ForOfStatement") &&
-      (isAstNode(node.init) || isAstNode(node.left))
-    ) {
-      const localShadows = new Set<string>();
-      const declNode = isAstNode(node.init) ? node.init : node.left;
-      if (isAstNode(declNode) && declNode.type === "VariableDeclaration") {
-        for (const name of collectBlockDeclaredNames([declNode])) localShadows.add(name);
-      }
-      const nextShadowed = withShadowedBindings(shadowed, localShadows);
-      for (const [key, value] of Object.entries(node)) {
-        if (key === "loc" || key === "start" || key === "end") continue;
-        if (isAstNode(value)) walk(value, constraint, nextShadowed);
-      }
-      return;
-    }
-
-    if (node.type === "BlockStatement" && Array.isArray(node.body)) {
-      const nextShadowed = withShadowedBindings(shadowed, collectBlockDeclaredNames(node.body));
-      let blockConstraint = constraint;
-      for (const stmt of node.body) {
-        if (!isAstNode(stmt)) continue;
-        walk(stmt, blockConstraint, nextShadowed);
-        if (
-          stmt.type === "IfStatement" &&
-          stmt.alternate == null &&
-          isAstNode(stmt.test) &&
-          isAstNode(stmt.consequent) &&
-          statementAlwaysExits(stmt.consequent)
-        ) {
-          blockConstraint = narrowConstraint(
-            blockConstraint,
-            evaluatePlatformCondition(stmt.test, platformBindings, nextShadowed).whenFalse,
-          );
-        }
-      }
-      return;
-    }
-
-    if (
-      (node.type === "IfStatement" || node.type === "ConditionalExpression") &&
-      isAstNode(node.test) &&
-      isAstNode(node.consequent)
-    ) {
-      walk(node.test, constraint, shadowed);
-      const effect = evaluatePlatformCondition(node.test, platformBindings, shadowed);
-      walk(node.consequent, narrowConstraint(constraint, effect.whenTrue), shadowed);
-      if (isAstNode(node.alternate)) {
-        walk(node.alternate, narrowConstraint(constraint, effect.whenFalse), shadowed);
-      }
-      return;
-    }
-
-    if (node.type === "LogicalExpression" && isAstNode(node.left) && isAstNode(node.right)) {
-      walk(node.left, constraint, shadowed);
-      const effect = evaluatePlatformCondition(node.left, platformBindings, shadowed);
-      if (node.operator === "&&") {
-        walk(node.right, narrowConstraint(constraint, effect.whenTrue), shadowed);
-      } else if (node.operator === "||") {
-        walk(node.right, narrowConstraint(constraint, effect.whenFalse), shadowed);
-      } else {
-        walk(node.right, constraint, shadowed);
-      }
-      return;
-    }
-
-    for (const [key, value] of Object.entries(node)) {
-      if (key === "loc" || key === "start" || key === "end") continue;
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (isAstNode(item)) walk(item, constraint, shadowed);
-        }
-      } else if (isAstNode(value)) {
-        walk(value, constraint, shadowed);
-      }
-    }
-  };
-
-  walk(ast, fileConstraint, new Set());
   return lookups;
 }
 
@@ -690,7 +559,7 @@ describe("mobile native module bridge contracts", () => {
     expect(missing).toEqual([]);
   });
 
-  it("enforces manifest platform filtering, Android FQCN package matching, and AST guard scoping", () => {
+  it("enforces manifest platform filtering, Android FQCN package matching, and Babel Scope guard analysis", () => {
     const kotlinSource = `
       package expo.modules.t3composereditor
       class T3ComposerEditorModule : Module() {
@@ -747,36 +616,56 @@ describe("mobile native module bridge contracts", () => {
       { moduleName: "T3AgentNotifications", expected: "both" },
     ]);
 
-    // Shadowed `Platform` (parameter or local destructuring) or non-react-native `Platform` must stay "both".
-    const shadowedLookups = extractNativeLookupsFromSource(
+    // Hoisted nested-block `var Platform`, switch-case destructuring, class private method parameter,
+    // and computed method keys must all be inspected and never fooled by shadowed `Platform`.
+    const trickyShadowingLookups = extractNativeLookupsFromSource(
       "src/native/example.ts",
       `
       import { Platform } from "react-native";
-      function withParam(Platform: { OS: string }) {
+      function hoistedVarShadow(flag: boolean) {
+        if (flag) {
+          var Platform = { OS: "android" };
+        }
         if (Platform.OS === "android") {
           requireOptionalNativeModule("T3AgentNotifications");
         }
       }
-      function withDestructured(input: { Platform: { OS: string } }) {
-        const { Platform } = input;
-        return Platform.OS === "android"
-          ? requireOptionalNativeModule("T3AgentNotifications")
-          : null;
+      function switchDestructureShadow(kind: number, input: { Platform: { OS: string } }) {
+        switch (kind) {
+          case 1: {
+            const { Platform } = input;
+            if (Platform.OS === "android") {
+              requireOptionalNativeModule("T3AgentNotifications");
+            }
+            break;
+          }
+        }
+      }
+      class PrivateMethodShadow {
+        #invoke(Platform: { OS: string }) {
+          if (Platform.OS === "android") {
+            requireOptionalNativeModule("T3AgentNotifications");
+          }
+        }
+        [String(requireNativeModule("T3AgentNotifications"))]() {}
       }
       `,
     );
-    expect(shadowedLookups).toEqual([
+    expect(trickyShadowingLookups).toEqual([
+      { moduleName: "T3AgentNotifications", expected: "both" },
+      { moduleName: "T3AgentNotifications", expected: "both" },
       { moduleName: "T3AgentNotifications", expected: "both" },
       { moduleName: "T3AgentNotifications", expected: "both" },
     ]);
-    // Confirming against real manifests: T3AgentNotifications is Android-only, so shadowed lookup catches missing iOS.
+    // Confirming against real manifests: T3AgentNotifications is Android-only, so every shadowed/computed lookup flags missing iOS.
     const registered = discoverRegisteredExpoModuleNames();
     expect(
-      shadowedLookups.some(
+      trickyShadowingLookups.every(
         (lookup) => lookup.expected === "both" && !registered.ios.has(lookup.moduleName),
       ),
     ).toBe(true);
 
+    // Unimported global `Platform` must stay "both".
     expect(
       extractNativeLookupsFromSource(
         "src/native/noImport.ts",

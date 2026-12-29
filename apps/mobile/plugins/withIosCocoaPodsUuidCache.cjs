@@ -32,9 +32,54 @@ const UUID_REPAIR = `${MARKER}
 
 function extractRubyHeredocs(line) {
   const opened = [];
-  const pattern = /(?:^|[\s(=,])<<([-~]?)(['"`]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s.,;)\]])/g;
-  for (const match of line.matchAll(pattern)) {
-    opened.push({ indented: match[1] === "-" || match[1] === "~", delimiter: match[3] });
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    // Stop at inline Ruby comments so `# note <<~EOS` never opens a phantom heredoc.
+    if (ch === "#") break;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < line.length) {
+        if (line[i] === "\\" && i + 1 < line.length) {
+          i += 2;
+          continue;
+        }
+        if (line[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "<" && line[i + 1] === "<" && (i === 0 || /[\s(=,]/.test(line[i - 1]))) {
+      let cursor = i + 2;
+      let indented = false;
+      if (line[cursor] === "-" || line[cursor] === "~") {
+        indented = true;
+        cursor += 1;
+      }
+      const next = line[cursor];
+      if (next === "'" || next === '"' || next === "`") {
+        const quote = next;
+        const start = cursor + 1;
+        const end = line.indexOf(quote, start);
+        if (end > start) {
+          opened.push({ indented, delimiter: line.slice(start, end) });
+          i = end + 1;
+          continue;
+        }
+      } else {
+        const ident = /^[A-Za-z_][A-Za-z0-9_]*/.exec(line.slice(cursor));
+        if (ident) {
+          opened.push({ indented, delimiter: ident[0] });
+          i = cursor + ident[0].length;
+          continue;
+        }
+      }
+    }
+    i += 1;
   }
   return opened;
 }
@@ -42,7 +87,9 @@ function extractRubyHeredocs(line) {
 function advanceRubyHeredocs(line, queue) {
   if (queue.length > 0) {
     const active = queue[0];
-    const closed = active.indented ? line.trim() === active.delimiter : line === active.delimiter;
+    const closed = active.indented
+      ? line.trimStart() === active.delimiter
+      : line === active.delimiter;
     if (closed) queue.shift();
     return true;
   }

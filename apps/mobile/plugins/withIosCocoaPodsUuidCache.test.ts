@@ -160,4 +160,38 @@ describe("withIosCocoaPodsUuidCache", () => {
     );
     expect(await runPlugin(migrated)).toBe(migrated);
   });
+
+  it("handles quoted hyphenated heredoc delimiters and ignores <<~ inside trailing Ruby comments", async () => {
+    const heredocLogLine =
+      '      Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"';
+    const trailingCommentLine = "    puts 'ready' # note <<~EOS should not open a heredoc";
+    const legacy = [
+      "target 'zxczCode' do",
+      "  post_install do |installer|",
+      "# t3code: repair cached CocoaPods UUID allocation before SPM integration",
+      "    pods_project = installer.pods_project",
+      trailingCommentLine,
+      "    custom_banner = <<~'BANNER-TEXT'",
+      heredocLogLine,
+      "  end",
+      "    BANNER-TEXT",
+      '    Pod::UI.puts "T3Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"',
+      "  end",
+      "end",
+      "",
+    ].join("\n");
+
+    const migrated = await runPlugin(legacy);
+    expect(migrated).toContain(
+      "# zxcz-code: repair cached CocoaPods UUID allocation before SPM integration\n",
+    );
+    expect(migrated).toContain(`${trailingCommentLine}\n`);
+    expect(migrated).toContain(
+      `    custom_banner = <<~'BANNER-TEXT'\n${heredocLogLine}\n  end\n    BANNER-TEXT\n`,
+    );
+    expect(migrated).toContain(
+      '    Pod::UI.puts "zxcz Code: reset CocoaPods UUID allocator at #{next_index} (#{existing_uuids.length} existing objects)"\n',
+    );
+    expect(await runPlugin(migrated)).toBe(migrated);
+  });
 });
