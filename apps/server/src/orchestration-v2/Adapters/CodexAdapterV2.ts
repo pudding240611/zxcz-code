@@ -189,6 +189,7 @@ import {
   sanitizeRemoteProcessEnv,
   wrapRemoteSandboxCommand,
 } from "../../workspace/RemoteProcessSandbox.ts";
+import { sanitizeRemoteProfileConfig } from "../../workspace/RemoteProfileSkills.ts";
 import {
   buildPersonalInstructionsBlock,
   buildProfileSkillsBlock,
@@ -1039,12 +1040,11 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { workspace_folders: { kind: "application" as const, value: workspaceInstructions } };
-    const personalInstructions = remoteWorkspace
-      ? ""
-      : buildPersonalInstructionsBlock(input.runtimePolicy.profileConfig);
-    const profileSkills = remoteWorkspace
-      ? ""
-      : buildProfileSkillsBlock(input.runtimePolicy.profileConfig);
+    const effectiveProfileConfig = remoteWorkspace
+      ? sanitizeRemoteProfileConfig(input.runtimePolicy.profileConfig)
+      : input.runtimePolicy.profileConfig;
+    const personalInstructions = buildPersonalInstructionsBlock(effectiveProfileConfig);
+    const profileSkills = buildProfileSkillsBlock(effectiveProfileConfig);
     const profileContext = {
       ...(personalInstructions === ""
         ? {}
@@ -2356,12 +2356,18 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const remoteProfileSkillsDir = remoteWorkspace
+          ? sanitizeRemoteProfileConfig(input.runtimePolicy.profileConfig)?.skillsDir
+          : undefined;
         const sandboxed = remoteWorkspace
           ? yield* wrapRemoteSandboxCommand({
               command: binaryPath,
               args,
               cwd: input.runtimePolicy.cwd ?? undefined,
               env: environment,
+              ...(remoteProfileSkillsDir === undefined
+                ? {}
+                : { readOnlyPaths: [remoteProfileSkillsDir] }),
               writablePaths:
                 remoteCodexHome !== undefined
                   ? [remoteCodexHome]

@@ -7295,6 +7295,77 @@ it.effect(
           });
           assert.equal((yield* Ref.get(state)).openCount, 3);
           assert.equal((yield* Ref.get(state)).closeCount, 2);
+
+          // Changing remote immutable roaming skill snapshot or instructions reopens the idle remote session.
+          yield* Ref.set(pendingWork, false);
+          const snapA =
+            "/tmp/state/profiles/roaming-skill-snapshots/work-all-aaaaaaaaaaaaaaaa/skills";
+          const snapB =
+            "/tmp/state/profiles/roaming-skill-snapshots/work-all-bbbbbbbbbbbbbbbb/skills";
+          const remotePolicySnapA: ProviderAdapter.ProviderAdapterV2RuntimePolicy = {
+            ...runtimePolicy,
+            remoteWorkspace: true,
+            runtimeMode: "approval-required",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly" },
+            profileConfig: {
+              profile: "work",
+              revision: 1,
+              personalInstructions: "Follow v1.",
+              skillsDir: snapA,
+              skills: [
+                {
+                  slug: "work-check",
+                  title: "Work Check",
+                  description: "",
+                  skillPath: `${snapA}/work-check/SKILL.md`,
+                },
+              ],
+              mcpServers: [],
+            },
+          };
+          yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: remotePolicySnapA,
+          });
+          assert.equal((yield* Ref.get(state)).openCount, 4);
+          assert.equal((yield* Ref.get(state)).closeCount, 3);
+
+          // Identical remote snapshot reuses the live session.
+          yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: remotePolicySnapA,
+          });
+          assert.equal((yield* Ref.get(state)).openCount, 4);
+
+          // Updated immutable snapshot path reopens the idle remote session to bind the new mount.
+          yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: {
+              ...remotePolicySnapA,
+              profileConfig: {
+                ...remotePolicySnapA.profileConfig!,
+                revision: 2,
+                skillsDir: snapB,
+                skills: [
+                  {
+                    slug: "work-check",
+                    title: "Work Check",
+                    description: "",
+                    skillPath: `${snapB}/work-check/SKILL.md`,
+                  },
+                ],
+              },
+            },
+          });
+          assert.equal((yield* Ref.get(state)).openCount, 5);
+          assert.equal((yield* Ref.get(state)).closeCount, 4);
         } finally {
           releaseRoute?.();
         }

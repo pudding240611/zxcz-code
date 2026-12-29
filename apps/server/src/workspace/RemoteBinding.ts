@@ -1,6 +1,13 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 for durable cross-project delegate target digest.
 import * as NodeCrypto from "node:crypto";
-import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_ENVIRONMENT_PROFILE,
+  EnvironmentProfileId,
+  normalizeRepositoryIdentity,
+  type ProjectId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -50,6 +57,10 @@ const bindingSchema = Schema.Struct({
   runnerId: Schema.String,
   access: Schema.Literals(["write", "read-only"]),
   allowedDelegateProjects: Schema.optional(Schema.Array(Schema.String)),
+  /** Optional explicit profile binding (e.g. "work" | "personal"); absent inherits Hub global profile. */
+  profileId: Schema.optional(EnvironmentProfileId),
+  /** Optional repository fingerprint (normalized to `host/owner/repo`) for repo-scoped roaming. */
+  repositoryIdentity: Schema.optional(Schema.String),
 });
 export type RemoteBinding = typeof bindingSchema.Type;
 
@@ -190,7 +201,32 @@ export function normalizedBinding(value: unknown): RemoteBinding | undefined {
       return undefined;
     }
   }
+  if (value.repositoryIdentity !== undefined) {
+    const normalizedRepo = normalizeRepositoryIdentity(value.repositoryIdentity);
+    if (normalizedRepo === undefined) return undefined;
+    return {
+      ...value,
+      repositoryIdentity: normalizedRepo,
+    };
+  }
   return value;
+}
+
+export function resolveBindingProfileId(
+  binding: Pick<RemoteBinding, "profileId"> | undefined,
+  fallbackProfile?: EnvironmentProfileId,
+): EnvironmentProfileId {
+  return binding?.profileId ?? fallbackProfile ?? DEFAULT_ENVIRONMENT_PROFILE;
+}
+
+export function resolveBindingRepositoryIdentity(
+  binding: Pick<RemoteBinding, "repositoryIdentity"> | undefined,
+  fallbackRepositoryIdentity?: string | null,
+): string | undefined {
+  return (
+    normalizeRepositoryIdentity(binding?.repositoryIdentity) ??
+    normalizeRepositoryIdentity(fallbackRepositoryIdentity)
+  );
 }
 
 export function delegateTargetDigest(

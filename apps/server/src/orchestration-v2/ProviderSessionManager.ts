@@ -58,6 +58,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerConfig from "../config.ts";
 import * as RemoteBinding from "../workspace/RemoteBinding.ts";
+import { sanitizeRemoteProfileConfig } from "../workspace/RemoteProfileSkills.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -347,14 +348,25 @@ function profileMcpKeyForPolicy(
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
   remoteWorkspace: boolean,
 ): string {
-  if (remoteWorkspace || runtimePolicy?.remoteWorkspace === true) return "";
-  const servers = runtimePolicy?.profileConfig?.mcpServers;
-  if (servers === undefined || servers.length === 0) return "";
-  return JSON.stringify(
-    servers
-      .map((server) => [server.slug, server.url] as const)
-      .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-  );
+  const isRemote = remoteWorkspace || runtimePolicy?.remoteWorkspace === true;
+  const effective = isRemote
+    ? sanitizeRemoteProfileConfig(runtimePolicy?.profileConfig)
+    : runtimePolicy?.profileConfig;
+  if (effective === undefined) return "";
+  const sortedSkills = effective.skills.map((skill) => skill.skillPath).toSorted();
+  const sortedMcpServers = isRemote
+    ? []
+    : effective.mcpServers
+        .map((server) => [server.slug, server.url] as const)
+        .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify({
+    remote: isRemote,
+    profile: effective.profile,
+    personalInstructions: effective.personalInstructions ?? "",
+    skillsDir: effective.skillsDir ?? "",
+    skills: sortedSkills,
+    mcpServers: sortedMcpServers,
+  });
 }
 
 interface LiveSessionEntry {

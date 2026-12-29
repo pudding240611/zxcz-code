@@ -1,14 +1,22 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, type MemorySearchResult, type MemorySaveInput } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
+  type MemorySearchResult,
+  type MemorySaveInput,
+  type ServerSettings as ServerSettingsType,
+} from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CrossProjectMemory from "./CrossProjectMemory.ts";
 import {
   hasSensitiveMemoryContent,
@@ -955,5 +963,270 @@ describe("CrossProjectMemory", () => {
           assert.include(fallback.text, "Short pin.");
         }),
       ),
+  );
+
+  it.effect(
+    "isolates concurrent work and personal projects on one Hub and preserves legacy global profile fallback",
+    () =>
+      Effect.gen(function* () {
+        const settingsRef = yield* Ref.make<ServerSettingsType>({
+          ...DEFAULT_SERVER_SETTINGS,
+          environmentProfile: { profile: "personal" },
+          projectSettingsOverrides: {
+            [projectId]: {
+              profileId: "work",
+              repositoryIdentity: "github.com/acme/payments",
+            } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+          },
+        });
+        const settingsLayer = Layer.mock(ServerSettings.ServerSettingsService)({
+          getSettings: Ref.get(settingsRef),
+          getTrustedEnvironmentProfile: Ref.get(settingsRef).pipe(
+            Effect.map((s) => s.environmentProfile.profile),
+          ),
+        });
+        const database = Layer.effectDiscard(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA foreign_keys = ON`;
+            yield* runMigrations();
+            yield* insertProject(projectId);
+            yield* insertProject(otherId);
+          }),
+        ).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
+
+        yield* Effect.gen(function* () {
+          const bank = yield* CrossProjectMemory.CrossProjectMemory;
+          yield* bank.setPolicy({
+            ...environment,
+            expectedRevision: 0,
+            patch: { agentsEnabled: true, strictProjectIsolation: false },
+          });
+          yield* bank.setPolicy({
+            ...project,
+            expectedRevision: 0,
+            patch: { recallMode: "project-and-global" as const, allowAgentWrites: true },
+          });
+          yield* bank.setPolicy({
+            ...other,
+            expectedRevision: 0,
+            patch: { recallMode: "project-and-global" as const, allowAgentWrites: true },
+          });
+
+          // Legacy project `otherId` without profileId inherits global "personal"; `projectId` resolves "work".
+          assert.equal(yield* bank.resolveProfile({ projectId }), "work");
+          assert.equal(yield* bank.resolveProfile({ projectId: otherId }), "personal");
+
+          // Save work-profile project + global notes AND personal-profile project + global notes concurrently.
+          yield* Effect.all(
+            [
+              bank.save(
+                {
+                  ...project,
+                  kind: "decision",
+                  title: "Work release freeze",
+                  content: "Acme work deploy freeze requires CAB ticket approval.",
+                },
+                "user",
+              ),
+              bank.save(
+                {
+                  ...global,
+                  kind: "convention",
+                  title: "Work global audit rule",
+                  content: "Work global compliance audit checklist applies to all work repos.",
+                },
+                "user",
+                { profile: "work" },
+              ),
+              bank.save(
+                {
+                  ...other,
+                  kind: "decision",
+                  title: "Personal weekend deploy",
+                  content: "Personal homelab deploy uses self-hosted runner scripts.",
+                },
+                "user",
+              ),
+              bank.save(
+                {
+                  ...global,
+                  kind: "convention",
+                  title: "Personal global style rule",
+                  content: "Personal global dotfiles checklist applies to hobby repos.",
+                },
+                "user",
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+
+          // Concurrent cross-profile recall must yield 0 leaked records in both directions.
+          const [workAgentPersonalQuery, personalAgentWorkQuery, workDigest, personalDigest] =
+            yield* Effect.all(
+              [
+                bank.searchForAgent(
+                  { projectId, recallMode: "project-and-global" },
+                  "Personal homelab dotfiles",
+                ),
+                bank.searchForAgent(
+                  { projectId: otherId, recallMode: "project-and-global" },
+                  "Acme CAB compliance audit",
+                ),
+                bank.buildPromptDigest(
+                  { projectId, recallMode: "project-and-global" },
+                  { query: "compliance audit deploy", byteBudget: 2_048 },
+                ),
+                bank.buildPromptDigest(
+                  { projectId: otherId, recallMode: "project-and-global" },
+                  { query: "dotfiles homelab deploy", byteBudget: 2_048 },
+                ),
+              ],
+              { concurrency: "unbounded" },
+            );
+
+          assert.isEmpty(workAgentPersonalQuery);
+          assert.isEmpty(personalAgentWorkQuery);
+          assert.include(workDigest.text, "Work global audit rule");
+          assert.notInclude(workDigest.text, "Personal");
+          assert.include(personalDigest.text, "Personal global style rule");
+          assert.notInclude(personalDigest.text, "Work");
+
+          // Legacy ID-only get/update/archive/restore resolves owning project's profile ("work")
+          // seamlessly while global profile remains "personal".
+          const workList = yield* bank.list({ ...project });
+          assert.equal(workList.memories.length, 1);
+          const workNoteId = workList.memories[0]!.id;
+          const workDetail = yield* bank.get({ id: workNoteId });
+          assert.equal(workDetail.title, "Work release freeze");
+          const updatedWork = yield* bank.update({
+            id: workNoteId,
+            expectedRevision: workDetail.revision,
+            patch: { title: "Work release freeze v2" },
+          });
+          assert.equal(updatedWork.title, "Work release freeze v2");
+
+          // Explicit profile override also stays strictly isolated on search/list.
+          const crossSearch = yield* bank.search(
+            { ...project, query: "Acme" },
+            { profile: "personal" },
+          );
+          assert.isEmpty(crossSearch.memories);
+
+          // Old-to-new migration: adding profileId="work" to legacy `otherId` immediately scopes it to work,
+          // and legacy ID-only get() refuses old "personal" records on the migrated project.
+          const oldPersonalList = yield* bank.list({ ...other });
+          const oldPersonalId = oldPersonalList.memories[0]!.id;
+          yield* Ref.update(settingsRef, (prev) => ({
+            ...prev,
+            projectSettingsOverrides: {
+              ...prev.projectSettingsOverrides,
+              [otherId]: {
+                profileId: "work",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+            },
+          }));
+          assert.equal(yield* bank.resolveProfile({ projectId: otherId }), "work");
+          assert.equal(
+            (yield* bank.get({ id: oldPersonalId }).pipe(Effect.flip)).reason,
+            "not_found",
+          );
+          const migratedHits = yield* bank.searchForAgent(
+            { projectId: otherId, recallMode: "project-and-global" },
+            "compliance audit",
+          );
+          assert.equal(migratedHits.length, 1);
+          assert.equal(migratedHits[0]?.title, "Work global audit rule");
+          const legacyPersonalAfterMigration = yield* bank.searchForAgent(
+            { projectId: otherId, recallMode: "project-and-global" },
+            "homelab dotfiles",
+          );
+          assert.isEmpty(legacyPersonalAfterMigration);
+
+          // Repository-scoped isolation: rebinding projectId from repo-A to repo-B prevents
+          // repo-A memories (including pinned fallback) from leaking into repo-B, while legacy
+          // untagged memories remain backward-compatible readable.
+          const repoAPinned = yield* bank.save(
+            {
+              ...project,
+              kind: "preference",
+              title: "Payments ledger pin",
+              content: "Always double-check payments ledger idempotency.",
+              pinned: true,
+              topics: ["payments"],
+            },
+            "user",
+          );
+          // Internal __zxcz_repo:* tag is never exposed in user-visible topics.
+          assert.deepEqual(repoAPinned.memory.topics, ["payments"]);
+
+          // Save a legacy untagged project memory under work (no repositoryIdentity on otherId yet).
+          yield* bank.save(
+            {
+              ...other,
+              kind: "convention",
+              title: "Legacy untagged work note",
+              content: "Legacy untagged convention applies before repo scoping.",
+            },
+            "user",
+          );
+
+          // Rebind projectId from github.com/acme/payments to github.com/acme/billing.
+          yield* Ref.update(settingsRef, (prev) => ({
+            ...prev,
+            projectSettingsOverrides: {
+              ...prev.projectSettingsOverrides,
+              [projectId]: {
+                profileId: "work",
+                repositoryIdentity: "github.com/acme/billing",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+              [otherId]: {
+                profileId: "work",
+                repositoryIdentity: "github.com/acme/billing",
+              } as ServerSettingsType["projectSettingsOverrides"][ProjectId],
+            },
+          }));
+          const billingList = yield* bank.list({ ...project });
+          assert.isEmpty(billingList.memories);
+          const billingSearch = yield* bank.searchForAgent(
+            { projectId, recallMode: "project-only" },
+            "payments ledger",
+          );
+          assert.isEmpty(billingSearch);
+          const billingDigest = yield* bank.buildPromptDigest(
+            { projectId, recallMode: "project-only" },
+            { query: "unrelated prompt", byteBudget: 2_048 },
+          );
+          assert.notInclude(billingDigest.text, "Payments ledger pin");
+          // Cross-repository by-ID get/update/archive must reject repo-A records when bound to repo-B.
+          assert.equal(
+            (yield* bank.get({ id: repoAPinned.memory.id }).pipe(Effect.flip)).reason,
+            "not_found",
+          );
+          assert.equal(
+            (yield* bank
+              .archive({
+                id: repoAPinned.memory.id,
+                expectedRevision: repoAPinned.memory.revision,
+              })
+              .pipe(Effect.flip)).reason,
+            "not_found",
+          );
+          // Legacy untagged memory on otherId remains readable after adding repositoryIdentity.
+          const legacyReadable = yield* bank.list({ ...other });
+          assert.equal(legacyReadable.memories.length, 1);
+          assert.equal(legacyReadable.memories[0]?.title, "Legacy untagged work note");
+          const legacyById = yield* bank.get({ id: legacyReadable.memories[0]!.id });
+          assert.equal(legacyById.title, "Legacy untagged work note");
+        }).pipe(
+          Effect.provide(
+            CrossProjectMemory.layer.pipe(
+              Layer.provideMerge(database),
+              Layer.provide(settingsLayer),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          ),
+        );
+      }),
   );
 });
