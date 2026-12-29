@@ -1416,11 +1416,18 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 retryDelayMs(backoffFailures - 1, yield* Random.next),
               )
             : retryDelayMs(backoffFailures - 1, yield* Random.next);
-      // Treat server.draining retryAfterMs only as a floor so jittered exponential
-      // backoff and the max retry ceiling are never bypassed.
-      const delayMs =
+      // Treat server.draining retryAfterMs only as a floor, and apply positive random
+      // jitter above the raised floor so clients receiving the same frame do not reconnect in lockstep.
+      const clampedRetryFloor =
         outcome.retryAfterMs !== undefined && Number.isFinite(outcome.retryAfterMs)
-          ? Math.min(RETRY_MAX_DELAY_MS, Math.max(normalDelayMs, Math.max(0, outcome.retryAfterMs)))
+          ? Math.min(RETRY_MAX_DELAY_MS, Math.max(0, Math.round(outcome.retryAfterMs)))
+          : undefined;
+      const delayMs =
+        clampedRetryFloor !== undefined && clampedRetryFloor > normalDelayMs
+          ? Math.min(
+              RETRY_MAX_DELAY_MS,
+              Math.round(clampedRetryFloor * (1 + (yield* Random.next) * 0.5)),
+            )
           : normalDelayMs;
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,

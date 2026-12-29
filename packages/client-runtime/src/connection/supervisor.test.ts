@@ -203,6 +203,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly inboundFrames?: Effect.Effect<number>;
   readonly awaitingReply?: (attempt: number) => Effect.Effect<boolean>;
   readonly appState?: ConnectionWakeups.AppStateSource;
+  readonly randomDouble?: number;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -297,7 +298,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
 
   const layerDependencies = Layer.mergeAll(
     Layer.succeed(Random.Random, {
-      nextDoubleUnsafe: () => 1 - Number.EPSILON,
+      nextDoubleUnsafe: () => options?.randomDouble ?? 1 - Number.EPSILON,
       nextIntUnsafe: () => 0,
     }),
     Layer.succeed(Connectivity.Connectivity, connectivity),
@@ -3274,13 +3275,40 @@ describe("EnvironmentSupervisor background fibers", () => {
 
         const backoff = yield* awaitState(supervisor.state, (state) => state.phase === "backoff");
         expect(backoff.lastFailure).toBeNull();
+        const firstDelayMs = backoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(firstDelayMs).toBeGreaterThanOrEqual(350);
+        expect(firstDelayMs).toBeLessThanOrEqual(300_000);
 
-        yield* TestClock.adjust("350 millis");
+        yield* TestClock.adjust(`${firstDelayMs} millis`);
         yield* awaitState(
           supervisor.state,
           (state) => state.phase === "connected" && state.generation === 2,
         );
         expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+
+        // A second client with a different random draw gets a distinct jittered delay >= 350ms (no lockstep spike).
+        const lowSeedHarness = yield* makeHarness({ randomDouble: 0.1 });
+        const lowSeedSupervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(lowSeedHarness.dependencies));
+        yield* awaitState(
+          lowSeedSupervisor.state,
+          (state) => state.phase === "connected" && state.generation === 1,
+        );
+        yield* lowSeedHarness.drainLatestSession({
+          _tag: "Pong",
+          type: "server.draining",
+          reason: "upgrade",
+          retryAfterMs: 350,
+        });
+        const lowSeedBackoff = yield* awaitState(
+          lowSeedSupervisor.state,
+          (state) => state.phase === "backoff",
+        );
+        const lowSeedDelayMs = lowSeedBackoff.retryAt! - (yield* Clock.currentTimeMillis);
+        expect(lowSeedDelayMs).toBeGreaterThanOrEqual(350);
+        expect(lowSeedDelayMs).toBeLessThanOrEqual(300_000);
+        expect(lowSeedDelayMs).not.toBe(firstDelayMs);
 
         // retryAfterMs: 0 must still respect normal jittered exponential backoff rather than reconnecting at 0ms.
         yield* harness.drainLatestSession({
