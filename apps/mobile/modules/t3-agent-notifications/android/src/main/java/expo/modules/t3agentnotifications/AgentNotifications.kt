@@ -43,15 +43,62 @@ class AgentActivityExpiryReceiver : BroadcastReceiver() {
 
 /** Handles data pushes natively so delivery does not depend on a running JS bridge. */
 object AgentNotifications {
-  private const val STORE = "t3-agent-notifications"
+  private const val STORE = "zxcz-agent-notifications"
+  private const val LEGACY_STORE = "t3-agent-notifications"
   private const val ACTIVITY_CHANNEL = "agent-activity"
   private const val ALERT_CHANNEL = "agent-alerts"
-  private const val ACTIVITY_TAG = "t3-agent-activity"
-  private const val ALERT_TAG = "t3-agent-alert"
+  private const val ACTIVITY_TAG = "zxcz-agent-activity"
+  private const val LEGACY_ACTIVITY_TAG = "t3-agent-activity"
+  private const val ALERT_TAG = "zxcz-agent-alert"
+  private const val LEGACY_ALERT_TAG = "t3-agent-alert"
+  private const val DEFAULT_ALERT_GROUP = LEGACY_ALERT_TAG
   private const val ACTIVITY_ID = 73001
   private const val MAX_MESSAGE_AGE_MS = 10 * 60 * 1000L
   private const val RUNNING_LIFETIME_MS = 2 * 60 * 60 * 1000L
   private const val MAX_LIFETIME_MS = 24 * 60 * 60 * 1000L
+
+  private fun copyLegacyEntries(
+    entries: Map<String, *>,
+    editor: SharedPreferences.Editor
+  ) {
+    entries.forEach { (key, value) ->
+      when (value) {
+        is String -> editor.putString(key, value)
+        is Boolean -> editor.putBoolean(key, value)
+        is Long -> editor.putLong(key, value)
+        is Int -> editor.putInt(key, value)
+        is Float -> editor.putFloat(key, value)
+        is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+      }
+    }
+  }
+
+  private fun store(context: Context): SharedPreferences {
+    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    var active = prefs
+    if (prefs.all.isEmpty()) {
+      val legacy = context.getSharedPreferences(LEGACY_STORE, Context.MODE_PRIVATE)
+      val legacyEntries = legacy.all
+      if (legacyEntries.isNotEmpty()) {
+        val editor = prefs.edit()
+        copyLegacyEntries(legacyEntries, editor)
+        if (editor.commit()) {
+          legacy.edit().clear().apply()
+        } else {
+          prefs.edit().clear().apply()
+          active = legacy
+        }
+      }
+    }
+    return active
+  }
+
+  private data class ActivityRender(
+    val scheme: String,
+    val data: Map<String, String>,
+    val active: Boolean,
+    val remainingMs: Long
+  )
 
   @Synchronized
   fun configure(
@@ -61,13 +108,13 @@ object AgentNotifications {
     scheme: String,
     ongoingEnabled: Boolean
   ) {
-    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    val prefs = store(context)
     // JS identity is empty on a cold start. Compare the durable identity here
     // so reopening preserves cards, dismissal and replay history for this user.
     if (prefs.getString("userId", null) != userId ||
       prefs.getString("deviceId", null) != deviceId
     ) {
-      clear(context)
+      clearPreferences(context, prefs)
     }
     val wasEnabled = prefs.getBoolean("ongoing", false)
     prefs.edit().putString(
@@ -76,32 +123,39 @@ object AgentNotifications {
     ).putString("userId", userId).putString("scheme", scheme)
       .putBoolean("enabled", true).putBoolean("ongoing", ongoingEnabled).apply()
     if (ongoingEnabled && !wasEnabled) prefs.edit().putBoolean("dismissed", false).apply()
-    if (!ongoingEnabled) cancelActivity(context)
+    if (!ongoingEnabled) cancelActivity(context, prefs)
     channels(context)
   }
 
   @Synchronized
   fun clear(context: Context) {
-    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    clearPreferences(context, store(context))
+  }
+
+  private fun clearPreferences(context: Context, prefs: SharedPreferences) {
     val hide = prefs.getBoolean("hideNotificationContent", false)
     prefs.edit().clear().putBoolean("hideNotificationContent", hide).apply()
-    clearPresentedNotifications(context)
+    clearPresentedNotifications(context, prefs)
   }
 
   @Synchronized
   fun setHideNotificationContent(context: Context, hide: Boolean) {
-    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    val prefs = store(context)
     val wasHidden = prefs.getBoolean("hideNotificationContent", false)
     prefs.edit().putBoolean("hideNotificationContent", hide).apply()
-    if (hide && !wasHidden) clearPresentedNotifications(context)
+    if (hide && !wasHidden) clearPresentedNotifications(context, prefs)
   }
 
-  private fun clearPresentedNotifications(context: Context) {
-    cancelActivity(context)
+  private fun clearPresentedNotifications(context: Context, prefs: SharedPreferences) {
+    cancelActivity(context, prefs)
     val manager = manager(context)
     manager.activeNotifications.filter {
-      it.tag == ACTIVITY_TAG || it.tag == ALERT_TAG ||
-        it.tag?.startsWith("$ALERT_TAG-summary:") == true
+      it.tag == ACTIVITY_TAG ||
+        it.tag == LEGACY_ACTIVITY_TAG ||
+        it.tag == ALERT_TAG ||
+        it.tag == LEGACY_ALERT_TAG ||
+        it.tag?.startsWith("$ALERT_TAG-summary:") == true ||
+        it.tag?.startsWith("$LEGACY_ALERT_TAG-summary:") == true
     }
       .forEach { manager.cancel(it.tag, it.id) }
   }
@@ -114,26 +168,22 @@ object AgentNotifications {
 
   @Synchronized
   fun dismiss(context: Context) {
-    context.getSharedPreferences(
-      STORE,
-      Context.MODE_PRIVATE
-    ).edit().putBoolean("dismissed", true).apply()
-    cancelActivity(context)
+    val prefs = store(context)
+    prefs.edit().putBoolean("dismissed", true).apply()
+    cancelActivity(context, prefs)
   }
 
   @Synchronized
   fun expire(context: Context, now: Long = System.currentTimeMillis()) {
-    val expiresAt = context.getSharedPreferences(
-      STORE,
-      Context.MODE_PRIVATE
-    ).getLong("expiresAt", 0)
+    val prefs = store(context)
+    val expiresAt = prefs.getLong("expiresAt", 0)
     // An already-dispatched alarm must not remove a newer run's card.
-    if (expiresAt > 0 && expiresAt <= now) cancelActivity(context)
+    if (expiresAt > 0 && expiresAt <= now) cancelActivity(context, prefs)
   }
 
   @Synchronized
   fun receive(context: Context, data: Map<String, String>) {
-    val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+    val prefs = store(context)
     val updatedAt = data["updated_at"]?.toLongOrNull() ?: return
     val deviceId = prefs.getString("deviceId", null)
     val userId = prefs.getString("userId", null)
@@ -174,7 +224,7 @@ object AgentNotifications {
       val visibleThread = threadOnScreen
       val onScreen = resumed && visibleThread != null && data["alert_path"] == visibleThread
       if (!onScreen) {
-        postAlert(context, scheme, data, alertId)
+        postAlert(context, prefs, scheme, data, alertId)
       }
       prefs.edit().remove("seenAlerts").putString(
         "seenAlertsOrdered",
@@ -192,17 +242,17 @@ object AgentNotifications {
 
   private fun postAlert(
     context: Context,
+    prefs: SharedPreferences,
     scheme: String,
     data: Map<String, String>,
-    alertId: String,
-    hideContent: Boolean = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
-      .getBoolean("hideNotificationContent", false)
+    alertId: String
   ) {
+    val hideContent = prefs.getBoolean("hideNotificationContent", false)
     val title = if (hideContent) "zxcz Code" else data["alert_title"].orEmpty().take(120)
     // Grouped alerts list up to five 120-character thread titles.
     val body = if (hideContent) "A thread has an update" else data["alert_body"].orEmpty().take(608)
     val id = alertId.hashCode()
-    val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: ALERT_TAG
+    val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: DEFAULT_ALERT_GROUP
     val notification = base(context, ALERT_CHANNEL)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -212,7 +262,7 @@ object AgentNotifications {
       .build()
     manager(context).notify(ALERT_TAG, id, notification)
     val children = manager(context).activeNotifications.filter {
-      it.tag == ALERT_TAG && it.notification.group == group
+      (it.tag == ALERT_TAG || it.tag == LEGACY_ALERT_TAG) && it.notification.group == group
     }
     if (children.size > 1) {
       val style = NotificationCompat.InboxStyle()
@@ -235,7 +285,13 @@ object AgentNotifications {
         .setAutoCancel(true)
         .setContentIntent(contentIntent(context, scheme, data["alert_path"], 0))
         .build()
-      manager(context).notify("$ALERT_TAG-summary:$group", 0, summary)
+      val existingSummary = manager(context).activeNotifications.firstOrNull {
+        (it.tag == "$ALERT_TAG-summary:$group" || it.tag == "$LEGACY_ALERT_TAG-summary:$group") &&
+          it.notification.group == group
+      }
+      val summaryTag = existingSummary?.tag ?: "$ALERT_TAG-summary:$group"
+      val summaryId = existingSummary?.id ?: 0
+      manager(context).notify(summaryTag, summaryId, summary)
     }
   }
 
@@ -245,9 +301,14 @@ object AgentNotifications {
    */
   @Synchronized
   fun showcase(context: Context, scheme: String, data: Map<String, String>) {
+    val prefs = store(context)
     channels(context)
-    data["alert_id"]?.let { postAlert(context, scheme, data, it) }
-    showActivity(context, scheme, data, data["active"] == "true", RUNNING_LIFETIME_MS)
+    data["alert_id"]?.let { postAlert(context, prefs, scheme, data, it) }
+    showActivity(
+      context,
+      prefs,
+      ActivityRender(scheme, data, data["active"] == "true", RUNNING_LIFETIME_MS)
+    )
   }
 
   private fun updateActivity(
@@ -264,7 +325,7 @@ object AgentNotifications {
     if (covered != null) coverTerminal(prefs, covered, updatedAt)
     if (updatedAt < prefs.getLong("lastUpdate", 0)) {
       // A newer replay of this same finish may already show the card.
-      if (isCovered(prefs, prefs.getString("lastTerminal", null))) cancelActivity(context)
+      if (isCovered(prefs, prefs.getString("lastTerminal", null))) cancelActivity(context, prefs)
       return
     }
     prefs.edit().putLong("lastUpdate", updatedAt).putString("lastTerminal", terminal).apply()
@@ -277,7 +338,7 @@ object AgentNotifications {
     val wasActive = prefs.getBoolean("lastActive", false)
     prefs.edit().putBoolean("lastActive", active).apply()
     if (remainingMs <= 0 || !prefs.getBoolean("ongoing", false)) {
-      cancelActivity(context)
+      cancelActivity(context, prefs)
       prefs.edit().putBoolean("dismissed", false).apply()
       return
     }
@@ -285,10 +346,10 @@ object AgentNotifications {
     // activity off/on, arms it again; terminal replays stay dismissed.
     if (active && !wasActive) prefs.edit().putBoolean("dismissed", false).apply()
     if (prefs.getBoolean("dismissed", false) || isCovered(prefs, terminal)) {
-      cancelActivity(context)
+      cancelActivity(context, prefs)
     } else {
       val scheme = prefs.getString("scheme", "zxcz-code") ?: "zxcz-code"
-      showActivity(context, scheme, data, active, remainingMs)
+      showActivity(context, prefs, ActivityRender(scheme, data, active, remainingMs))
     }
   }
 
@@ -316,10 +377,8 @@ object AgentNotifications {
 
   private fun showActivity(
     context: Context,
-    scheme: String,
-    data: Map<String, String>,
-    active: Boolean,
-    remainingMs: Long
+    prefs: SharedPreferences,
+    render: ActivityRender
   ) {
     val dismissIntent = PendingIntent.getBroadcast(
       context,
@@ -327,15 +386,19 @@ object AgentNotifications {
       Intent(context, AgentActivityDismissReceiver::class.java),
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
-    val hideContent = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
-      .getBoolean("hideNotificationContent", false)
-    val presentation = ActivityPresentation(data, active, hideContent)
-    val openThread = contentIntent(context, scheme, data["activity_path"], ACTIVITY_ID)
+    val hideContent = prefs.getBoolean("hideNotificationContent", false)
+    val presentation = ActivityPresentation(render.data, render.active, hideContent)
+    val openThread = contentIntent(
+      context,
+      render.scheme,
+      render.data["activity_path"],
+      ACTIVITY_ID
+    )
     // Retained results still need Android's ongoing flag to remain promoted.
-    val ongoing = active || Build.VERSION.SDK_INT >= 36
+    val ongoing = render.active || Build.VERSION.SDK_INT >= 36
     val builder = base(context, ACTIVITY_CHANNEL)
       .setOngoing(ongoing).setOnlyAlertOnce(true).setSilent(true)
-      .setTimeoutAfter(remainingMs)
+      .setTimeoutAfter(render.remainingMs)
       // Live Updates must remain uncolorized to qualify for promotion.
       .setColorized(false)
       .setRequestPromotedOngoing(ongoing)
@@ -346,14 +409,14 @@ object AgentNotifications {
     val action = presentation.action
     if (action != null && openThread != null) builder.addAction(0, action, openThread)
     if (ongoing) builder.addAction(0, "Dismiss", dismissIntent)
+    manager(context).cancel(LEGACY_ACTIVITY_TAG, ACTIVITY_ID)
     manager(context).notify(ACTIVITY_TAG, ACTIVITY_ID, builder.build())
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
       // Notification timeouts were added in API 26. One inexact alarm also
       // expires cards on Android 7, including when the app process has exited.
       // No exact-alarm permission, foreground service or periodic work needed.
-      val expiresAt = System.currentTimeMillis() + remainingMs
-      context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit()
-        .putLong("expiresAt", expiresAt).apply()
+      val expiresAt = System.currentTimeMillis() + render.remainingMs
+      prefs.edit().putLong("expiresAt", expiresAt).apply()
       context.getSystemService(
         AlarmManager::class.java
       ).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, expiresAt, expiryIntent(context))
@@ -367,11 +430,12 @@ object AgentNotifications {
     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
   )
 
-  private fun cancelActivity(context: Context) {
+  private fun cancelActivity(context: Context, prefs: SharedPreferences) {
     manager(context).cancel(ACTIVITY_TAG, ACTIVITY_ID)
+    manager(context).cancel(LEGACY_ACTIVITY_TAG, ACTIVITY_ID)
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
       context.getSystemService(AlarmManager::class.java).cancel(expiryIntent(context))
-      context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove("expiresAt").apply()
+      prefs.edit().remove("expiresAt").apply()
     }
   }
 

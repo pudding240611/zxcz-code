@@ -107,7 +107,8 @@ private final class ComposerBackGestureBlocker: UIPanGestureRecognizer, UIGestur
 }
 
 private final class ComposerTextView: UITextView {
-  private static let pastedImageDirectoryName = "t3-composer-paste"
+  private static let pastedImageDirectoryName = "zxcz-composer-paste"
+  private static let legacyPastedImageDirectoryName = "t3-composer-paste"
   private static let stalePastedImageAge: TimeInterval = 60 * 60
   private static let readOnlyActions = Set([
     "cut:",
@@ -492,6 +493,13 @@ private final class ComposerTextView: UITextView {
         withIntermediateDirectories: true
       )
       removeStaleTemporaryImages(in: directory)
+      let legacyDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent(legacyPastedImageDirectoryName, isDirectory: true)
+      removeStaleTemporaryImages(in: legacyDirectory)
+      if let remaining = try? FileManager.default.contentsOfDirectory(atPath: legacyDirectory.path),
+         remaining.isEmpty {
+        try? FileManager.default.removeItem(at: legacyDirectory)
+      }
       let url = directory.appendingPathComponent("\(UUID().uuidString).\(fileExtension)")
       try data.write(to: url, options: .atomic)
       return url.absoluteString

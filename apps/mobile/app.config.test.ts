@@ -47,28 +47,45 @@ it("uses only the configured fork project for over-the-air updates", async () =>
   expect(config.extra?.eas.projectId).toBe(projectId);
 });
 
-it("configures single-App-ID SideStore metadata for iOS Personal Team builds", async () => {
-  vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", undefined);
-  vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM", "1");
-  vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID", "de.zxcz.code");
-  vi.stubEnv("ZXCZ_MOBILE_UPDATES_ENABLED", "0");
-  const config = await loadConfig("production");
-  expect(config.ios?.bundleIdentifier).toBe("de.zxcz.code");
-  expect(config.ios?.infoPlist?.NSFaceIDUsageDescription).toBe(
-    "Allow zxcz Code to access your Face ID biometric data.",
-  );
-  expect(config.extra?.iosPersonalTeamBuild).toBe(true);
-  expect(config.extra?.sidestore?.sourceUrl).toBe(
-    "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json",
-  );
-  expect(config.updates?.enabled).toBe(false);
-  expect(
-    config.plugins?.some((plugin) =>
-      Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
-    ),
-  ).toBe(false);
-  expect(config.plugins).toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
-});
+it.each(["de.zxcz.code", "com.example.zxcz.personal"])(
+  "configures single-App-ID SideStore metadata for iOS Personal Team bundle ID %s",
+  async (bundleId) => {
+    vi.stubEnv("EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY", undefined);
+    vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM", "1");
+    vi.stubEnv("ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID", bundleId);
+    vi.stubEnv("ZXCZ_MOBILE_UPDATES_ENABLED", "0");
+    const config = await loadConfig("production");
+    expect(config.ios?.bundleIdentifier).toBe(bundleId);
+    expect(config.ios?.entitlements).toEqual({
+      "keychain-access-groups": [`$(AppIdentifierPrefix)${bundleId}`],
+    });
+    expect(config.ios?.infoPlist?.NSFaceIDUsageDescription).toBe(
+      "Allow zxcz Code to access your Face ID biometric data.",
+    );
+    expect(config.extra?.iosPersonalTeamBuild).toBe(true);
+    expect(config.extra?.sidestore?.sourceUrl).toBe(
+      "https://raw.githubusercontent.com/pudding240611/zxcz-code/sidestore/source.json",
+    );
+    expect(config.updates?.enabled).toBe(false);
+    expect(
+      config.plugins?.some((plugin) =>
+        Array.isArray(plugin) ? plugin[0] === "@clerk/expo" : plugin === "@clerk/expo",
+      ),
+    ).toBe(false);
+    expect(
+      config.plugins?.some((plugin) =>
+        Array.isArray(plugin) ? plugin[0] === "expo-widgets" : plugin === "expo-widgets",
+      ),
+    ).toBe(false);
+    const sharingPlugin = config.plugins?.find(
+      (plugin): plugin is [string, { ios?: { enabled?: boolean } }] =>
+        Array.isArray(plugin) && plugin[0] === "expo-sharing",
+    );
+    expect(sharingPlugin?.[1]?.ios?.enabled).toBe(false);
+    expect(config.plugins).toContain("./plugins/withoutIosPersonalTeamCapabilities.cjs");
+    expect(config.plugins).toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
+  },
+);
 
 it.each([undefined, "", "   "])(
   "omits @clerk/expo and adds Android packaging compat when EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY=%j",

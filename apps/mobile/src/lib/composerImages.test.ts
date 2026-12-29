@@ -207,9 +207,9 @@ describe("native pasted image cleanup", () => {
     expect(files.get(uri)?.deleted).toBe(false);
   });
 
-  it("stores owned pastes in an attachment file and deletes the source", async () => {
+  it("stores owned pastes in an attachment file and deletes both zxcz and legacy sources", async () => {
     const uri =
-      "file:///private/var/mobile/Containers/Data/Application/app/tmp/t3-composer-paste/id.png";
+      "file:///private/var/mobile/Containers/Data/Application/app/tmp/zxcz-composer-paste/id.png";
     const gif =
       "file:///private/var/mobile/Containers/Data/Application/app/tmp/t3-composer-paste/anim.gif";
     files.set(uri, { base64: "aGVsbG8=", deleted: false });
@@ -233,9 +233,9 @@ describe("native pasted image cleanup", () => {
     expect(files.get(gif)?.deleted).toBe(true);
   });
 
-  it("deletes rejected and overflow owned files without deleting user-owned files", async () => {
+  it("deletes rejected and overflow owned files for both zxcz and legacy paste dirs without deleting user-owned files", async () => {
     const rejected =
-      "file:///private/var/mobile/Containers/Data/Application/app/tmp/t3-composer-paste/bad.png";
+      "file:///private/var/mobile/Containers/Data/Application/app/tmp/zxcz-composer-paste/bad.png";
     const overflow =
       "file:///private/var/mobile/Containers/Data/Application/app/tmp/t3-composer-paste/overflow.png";
     const userOwned = "file:///private/var/mobile/photos/library.png";
