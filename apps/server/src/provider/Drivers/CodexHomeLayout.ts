@@ -53,39 +53,56 @@ function resolveHomePath(path: Path.Path, home: string, value: string | undefine
   return path.resolve(expanded);
 }
 
-function extractJwtStableAccountId(token: string): string | undefined {
+function extractJwtStableIdentityParts(token: string): {
+  readonly accountId?: string | undefined;
+  readonly userId?: string | undefined;
+} {
   const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) return undefined;
+  if (parts.length !== 3 || !parts[1]) return {};
   const decoded = Base64Url.decodeString(parts[1]);
-  if (!Result.isSuccess(decoded)) return undefined;
+  if (!Result.isSuccess(decoded)) return {};
   try {
     const payload: unknown = JSON.parse(decoded.success);
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return {};
     const record = payload as Record<string, unknown>;
-    const authClaim = record["https://api.openai.com/auth"];
-    if (typeof authClaim === "object" && authClaim !== null && !Array.isArray(authClaim)) {
-      const chatgptAccountId = (authClaim as Record<string, unknown>).chatgpt_account_id;
-      if (typeof chatgptAccountId === "string" && chatgptAccountId.trim().length > 0) {
-        return `acct:${chatgptAccountId.trim()}`;
-      }
-      const chatgptUserId = (authClaim as Record<string, unknown>).chatgpt_user_id;
-      if (typeof chatgptUserId === "string" && chatgptUserId.trim().length > 0) {
-        return `user:${chatgptUserId.trim()}`;
+    const authClaim =
+      typeof record["https://api.openai.com/auth"] === "object" &&
+      record["https://api.openai.com/auth"] !== null &&
+      !Array.isArray(record["https://api.openai.com/auth"])
+        ? (record["https://api.openai.com/auth"] as Record<string, unknown>)
+        : undefined;
+
+    let accountId: string | undefined;
+    for (const candidate of [
+      authClaim?.chatgpt_account_id,
+      record.chatgpt_account_id,
+      record.account_id,
+    ]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        accountId = candidate.trim();
+        break;
       }
     }
-    for (const key of ["chatgpt_account_id", "account_id", "user_id", "sub"]) {
-      const value = record[key];
-      if (typeof value === "string" && value.trim().length > 0) {
-        return `${key}:${value.trim()}`;
+
+    let userId: string | undefined;
+    for (const candidate of [authClaim?.chatgpt_user_id, record.user_id, record.sub]) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        userId = candidate.trim();
+        break;
       }
     }
-    if (typeof record.email === "string" && record.email.trim().length > 0) {
-      return `email:${record.email.trim().toLowerCase()}`;
+    if (
+      userId === undefined &&
+      typeof record.email === "string" &&
+      record.email.trim().length > 0
+    ) {
+      userId = `email:${record.email.trim().toLowerCase()}`;
     }
+
+    return { accountId, userId };
   } catch {
-    return undefined;
+    return {};
   }
-  return undefined;
 }
 
 function extractStableCodexAuthIdentifier(rawAuthJson: string): string | undefined {
@@ -97,20 +114,40 @@ function extractStableCodexAuthIdentifier(rawAuthJson: string): string | undefin
       typeof record.tokens === "object" && record.tokens !== null && !Array.isArray(record.tokens)
         ? (record.tokens as Record<string, unknown>)
         : undefined;
+
+    let accountId: string | undefined;
     for (const candidate of [tokens?.account_id, record.account_id]) {
       if (typeof candidate === "string" && candidate.trim().length > 0) {
-        return `acct:${candidate.trim()}`;
+        accountId = candidate.trim();
+        break;
       }
     }
+
+    let userId: string | undefined;
     for (const jwt of [tokens?.id_token, record.id_token]) {
       if (typeof jwt === "string" && jwt.trim().length > 0) {
-        const claim = extractJwtStableAccountId(jwt.trim());
-        if (claim !== undefined) return claim;
+        const claims = extractJwtStableIdentityParts(jwt.trim());
+        accountId ??= claims.accountId;
+        userId ??= claims.userId;
       }
     }
-    if (typeof record.email === "string" && record.email.trim().length > 0) {
-      return `email:${record.email.trim().toLowerCase()}`;
+    if (
+      userId === undefined &&
+      typeof record.email === "string" &&
+      record.email.trim().length > 0
+    ) {
+      userId = `email:${record.email.trim().toLowerCase()}`;
     }
+
+    // Combine workspace/account_id with stable user identity so switching members in the same workspace changes continuationKey.
+    const identityParts = [
+      accountId !== undefined ? `acct:${accountId}` : undefined,
+      userId !== undefined ? `user:${userId}` : undefined,
+    ].filter((part): part is string => part !== undefined);
+    if (identityParts.length > 0) {
+      return identityParts.join("|");
+    }
+
     if (typeof record.OPENAI_API_KEY === "string" && record.OPENAI_API_KEY.trim().length > 0) {
       return `apikey:${record.OPENAI_API_KEY.trim()}`;
     }

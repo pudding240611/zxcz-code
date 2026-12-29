@@ -203,15 +203,27 @@ describe("structured cross-account handoff", () => {
       });
       expect(Buffer.byteLength(checkpoint, "utf8")).toBeLessThanOrEqual(maxBytes);
       expect(Buffer.from(checkpoint, "utf8").toString("utf8")).toBe(checkpoint);
-      expect(checkpoint).toContain("Goal:");
-      expect(checkpoint).toContain("Constraints:");
-      expect(checkpoint).toContain("Progress:");
-      expect(checkpoint).toContain("Modified Files:");
-      expect(checkpoint).toContain("Key Decisions & Errors:");
-      expect(checkpoint).toContain("Next Steps:");
-      const nextStepsLine = checkpoint.split("\n").find((line) => line.startsWith("Next Steps:"));
+      expect(checkpoint).toContain("## Goal:");
+      expect(checkpoint).toContain("## Constraints:");
+      expect(checkpoint).toContain("## Progress:");
+      expect(checkpoint).toContain("## Modified Files:");
+      expect(checkpoint).toContain("## Key Decisions & Errors:");
+      expect(checkpoint).toContain("## Next Steps:");
+      const nextStepsLine = checkpoint
+        .split("\n")
+        .find((line) => line.startsWith("## Next Steps:"));
       expect(nextStepsLine).toBeDefined();
-      expect(nextStepsLine!.slice("Next Steps:".length).trim().length).toBeGreaterThan(0);
+      expect(nextStepsLine!.slice("## Next Steps:".length).trim().length).toBeGreaterThan(0);
     }
+
+    // Ultra-tight positive maxBytes (200 bytes) must strictly stay <= 200 UTF-8 bytes without inflating to 256.
+    const ultraTight = buildStructuredHandoffCheckpoint({
+      items: chineseItems,
+      reason: "5h 配额窗口耗尽，准备无感切换到备用原生账号并继续未完成任务",
+      maxBytes: 200,
+    });
+    expect(Buffer.byteLength(ultraTight, "utf8")).toBeLessThanOrEqual(200);
+    expect(Buffer.byteLength(ultraTight, "utf8")).toBeGreaterThan(0);
+    expect(Buffer.from(ultraTight, "utf8").toString("utf8")).toBe(ultraTight);
   });
 });

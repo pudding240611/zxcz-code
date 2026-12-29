@@ -452,7 +452,8 @@ export function buildStructuredHandoffCheckpoint(input: {
   readonly reason?: string | undefined;
   readonly maxBytes?: number | undefined;
 }): string {
-  const maxBytes = Math.max(256, input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES);
+  const maxBytes = Math.max(0, Math.floor(input.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES));
+  if (maxBytes === 0) return "";
   const userMessages = input.items.filter(
     (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
       item.type === "user_message" && item.text.trim().length > 0,
@@ -588,37 +589,37 @@ export function buildStructuredHandoffCheckpoint(input: {
   const header = "Structured Handoff Checkpoint:";
   const rawSections = [
     {
-      prefix: "Goal: ",
+      prefix: "## Goal: ",
       body: goals.length > 0 ? goals.join(" | ") : "Continue the current thread task.",
       weight: 2.5,
       minBytes: 24,
     },
     {
-      prefix: "Constraints: ",
+      prefix: "## Constraints: ",
       body: constraints.length > 0 ? constraints.join("; ") : "None explicitly stated.",
       weight: 1.0,
       minBytes: 12,
     },
     {
-      prefix: "Progress: ",
+      prefix: "## Progress: ",
       body: `Done: ${done.length > 0 ? done.join("; ") : "None recorded yet."} | In Progress: ${inProgress.length > 0 ? inProgress.join("; ") : "Active task."} | Blocked: ${blocked.length > 0 ? blocked.join("; ") : "None."}`,
       weight: 2.0,
       minBytes: 16,
     },
     {
-      prefix: "Modified Files: ",
+      prefix: "## Modified Files: ",
       body: modifiedFiles.length > 0 ? modifiedFiles.join(", ") : "None recorded.",
       weight: 1.5,
       minBytes: 12,
     },
     {
-      prefix: "Key Decisions & Errors: ",
+      prefix: "## Key Decisions & Errors: ",
       body: decisionsAndErrors.length > 0 ? decisionsAndErrors.join("; ") : "None recorded.",
       weight: 1.5,
       minBytes: 12,
     },
     {
-      prefix: "Next Steps: ",
+      prefix: "## Next Steps: ",
       body: nextSteps.join(" "),
       weight: 2.5,
       minBytes: 24,
@@ -665,10 +666,14 @@ export function buildStructuredHandoffCheckpoint(input: {
     remaining -= distributed;
   }
 
-  return [
+  const rendered = [
     header,
     ...rawSections.map((s, idx) => `${s.prefix}${truncateUtf8ToBytes(s.body, allocations[idx]!)}`),
   ].join("\n");
+  // Strictly honor any positive maxBytes even when framing alone exceeds an ultra-tight budget.
+  return Buffer.byteLength(rendered) <= maxBytes
+    ? rendered
+    : truncateUtf8ToBytes(rendered, maxBytes);
 }
 
 export function buildQuotaContinuationPrompt(input: {

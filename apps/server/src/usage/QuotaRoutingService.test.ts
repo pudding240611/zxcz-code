@@ -3236,9 +3236,9 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
           assert.equal(picks.filter(Option.isSome).length, 2);
           assert.equal(picks.filter(Option.isNone).length, 1);
 
-          // Promoting the 2 pending slots to active turns does not double-count them; releasing one frees a slot.
+          // Idempotent registerActiveTurn: repeated running event for run:p1 must NOT consume run:p2's pending slot.
           yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
-          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p2" });
+          yield* router.registerActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
           assert.isTrue(
             Option.isNone(
               yield* router.selectForModel({
@@ -3249,7 +3249,11 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
               }),
             ),
           );
+
+          // Completing run:p1 frees its active slot; a second terminal release (e.g. rolled_back) must NOT evict run:p2's pending slot.
           yield* router.releaseActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          yield* router.releaseActiveTurn({ instanceId: onlyA.instanceId, runId: "run:p1" });
+          // Now 1 pending slot (from pick 2) remains -> 1 more selection succeeds, then cap 2 is reached again!
           const afterRelease = yield* router.selectForModel({
             model: "gpt-6.2-sol",
             projectId,
@@ -3257,19 +3261,26 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             nowMs: NOW,
           });
           assert.isTrue(Option.isSome(afterRelease));
+          assert.isTrue(
+            Option.isNone(
+              yield* router.selectForModel({
+                model: "gpt-6.2-sol",
+                projectId,
+                balanceAccounts: false,
+                nowMs: NOW,
+              }),
+            ),
+          );
 
-          // Cancelling an unstarted pending reservation immediately frees its slot.
-          yield* router.releaseActiveTurn({
-            instanceId: onlyA.instanceId,
-            runId: "run:never-started",
-          });
-          const afterCancelPending = yield* router.selectForModel({
+          // Advancing past the 20s pending reservation TTL automatically expires unstarted pending slots.
+          yield* TestClock.adjust("21 seconds");
+          const afterTtlExpiry = yield* router.selectForModel({
             model: "gpt-6.2-sol",
             projectId,
             balanceAccounts: false,
-            nowMs: NOW,
+            nowMs: NOW + 21_000,
           });
-          assert.isTrue(Option.isSome(afterCancelPending));
+          assert.isTrue(Option.isSome(afterTtlExpiry));
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -3395,6 +3406,15 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
             healthyB.instanceId,
           );
 
+          // A late 5xx from an unrelated historical run must NOT clobber or pre-empt the active half-open probe.
+          const nonHolderFailure = yield* router.recordTransientFailure({
+            instanceId: probeInstanceId,
+            runId: "run:unrelated-old-5xx",
+            failedAtMs: afterOpen + 40_500,
+          });
+          assert.equal(nonHolderFailure.state, "half_open");
+          assert.isTrue(nonHolderFailure.halfOpenProbeInFlight);
+
           // Cancelling the probe releases the probe lock while staying half_open so the next request can probe.
           yield* router.releaseActiveTurn({
             instanceId: probeInstanceId,
@@ -3472,16 +3492,12 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
 
         yield* Effect.gen(function* () {
           const router = yield* QuotaRoutingService.QuotaRoutingService;
-          // Observe old account at NOW.
-          assert.isTrue(
-            yield* router.isInstanceHealthyForModel({
-              instanceId: beforeSwitch.instanceId,
-              model: "gpt-6.2-sol",
-              projectId,
-              nowMs: NOW,
-            }),
-          );
-          // Switch to new account at NOW + 10s.
+          // Start a run on the old account at T+1s (binds runId -> old accountKey without any mintedAtMs).
+          yield* router.registerActiveTurn({
+            instanceId: beforeSwitch.instanceId,
+            runId: "run:pre-switch-5xx",
+          });
+          // Switch to new account at T+10s.
           yield* Ref.set(providersRef, [afterSwitch]);
           assert.isTrue(
             yield* router.isInstanceHealthyForModel({
@@ -3491,11 +3507,16 @@ describe("QuotaRoutingService cooldowns and account identity", () => {
               nowMs: NOW + 10_000,
             }),
           );
-          // Late 5xx from a run started at NOW - 1s (before the switch) must be ignored.
+          yield* router.releaseActiveTurn({
+            instanceId: afterSwitch.instanceId,
+            runId: "run:pre-switch-5xx",
+          });
+          // Late 5xx at T+12s from run:pre-switch-5xx (even with startedAtMs at T+1s and no mintedAtMs) must be ignored.
           const status = yield* router.recordTransientFailure({
             instanceId: afterSwitch.instanceId,
-            startedAtMs: NOW - 1_000,
-            failedAtMs: NOW + 15_000,
+            runId: "run:pre-switch-5xx",
+            startedAtMs: NOW + 1_000,
+            failedAtMs: NOW + 12_000,
           });
           assert.equal(status.state, "closed");
           assert.equal(status.failureCount, 0);

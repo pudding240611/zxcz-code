@@ -2021,6 +2021,17 @@ const make = Effect.gen(function* () {
     new Map(),
   );
   const pendingReservationsRef = yield* Ref.make<ReadonlyArray<PendingTurnReservation>>([]);
+  const runSessionBindingsRef = yield* Ref.make<
+    ReadonlyMap<
+      string,
+      {
+        readonly instanceId: ProviderInstanceId;
+        readonly accountKey: string;
+        readonly tokenFingerprint: string | undefined;
+      }
+    >
+  >(new Map());
+  const MAX_RUN_SESSION_BINDINGS = 512;
   const lastLazyRefreshAtRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
   const persistLock = yield* Semaphore.make(1);
 
@@ -3723,16 +3734,28 @@ const make = Effect.gen(function* () {
       const nowMs = input.failedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
       yield* observeProviders(providers, sources, nowMs);
       const effectiveRunStartMs = input.startedAtMs ?? nowMs;
+      const boundSession =
+        input.runId !== undefined
+          ? (yield* Ref.get(runSessionBindingsRef)).get(input.runId)
+          : undefined;
+      const boundSessionMismatched =
+        boundSession !== undefined &&
+        boundSession.instanceId === input.instanceId &&
+        (boundSession.accountKey !== identity.key ||
+          (boundSession.tokenFingerprint !== undefined &&
+            tokenFingerprint !== undefined &&
+            boundSession.tokenFingerprint !== tokenFingerprint));
       const mintedAtMs = parseAntigravityProfileMintedAtMs(currentProfileId);
       const previousAccountObservedAtMs = (yield* Ref.get(instanceSessionStateRef)).get(
         input.instanceId,
       )?.previousAccountObservedAtMs;
       const predatesCurrentSession =
-        mintedAtMs !== undefined
+        boundSessionMismatched ||
+        (mintedAtMs !== undefined
           ? effectiveRunStartMs < mintedAtMs
           : previousAccountObservedAtMs !== undefined &&
             input.startedAtMs !== undefined &&
-            input.startedAtMs <= previousAccountObservedAtMs;
+            input.startedAtMs <= previousAccountObservedAtMs);
       if (predatesCurrentSession) {
         yield* Effect.logInfo(
           "Ignoring stale transient 5xx failure predating current account session",
@@ -3740,6 +3763,7 @@ const make = Effect.gen(function* () {
           Effect.annotateLogs({
             instanceId: input.instanceId,
             failedAtMs: nowMs,
+            boundSessionMismatched,
             ...(input.startedAtMs === undefined ? {} : { startedAtMs: input.startedAtMs }),
             ...(mintedAtMs === undefined ? {} : { mintedAtMs }),
             ...(previousAccountObservedAtMs === undefined ? {} : { previousAccountObservedAtMs }),
@@ -3748,9 +3772,25 @@ const make = Effect.gen(function* () {
         return yield* getCircuitState(input.instanceId, nowMs);
       }
       const fallbackKey = `instance:${input.instanceId}`;
-      const status = yield* Ref.modify(circuitsRef, (current) => {
+      const [status, mutated] = yield* Ref.modify(circuitsRef, (current) => {
         const next = new Map(current);
         const prev = next.get(circuitKey) ?? next.get(fallbackKey);
+        // Never let a late 5xx from a non-holder run clobber or pre-empt an active half-open probe.
+        if (
+          prev !== undefined &&
+          prev.state === "half_open" &&
+          prev.halfOpenProbeRunId !== undefined &&
+          input.runId !== undefined &&
+          input.runId !== prev.halfOpenProbeRunId
+        ) {
+          const unchangedStatus: CircuitBreakerStatus = {
+            state: prev.state,
+            failureCount: prev.failureCount,
+            cooldownUntilMs: prev.cooldownUntilMs,
+            halfOpenProbeInFlight: true,
+          };
+          return [[unchangedStatus, false as boolean] as const, current] as const;
+        }
         if (circuitKey !== fallbackKey) {
           next.delete(fallbackKey);
         }
@@ -3792,17 +3832,17 @@ const make = Effect.gen(function* () {
           };
         }
         next.set(circuitKey, entry);
-        return [
-          {
-            state: entry.state,
-            failureCount: entry.failureCount,
-            cooldownUntilMs: entry.cooldownUntilMs,
-            halfOpenProbeInFlight: false,
-          } satisfies CircuitBreakerStatus,
-          next,
-        ] as const;
+        const updatedStatus: CircuitBreakerStatus = {
+          state: entry.state,
+          failureCount: entry.failureCount,
+          cooldownUntilMs: entry.cooldownUntilMs,
+          halfOpenProbeInFlight: false,
+        };
+        return [[updatedStatus, true as boolean] as const, next] as const;
       });
-      yield* persistHealth(nowMs);
+      if (mutated) {
+        yield* persistHealth(nowMs);
+      }
       return status;
     });
 
@@ -3889,15 +3929,41 @@ const make = Effect.gen(function* () {
     "QuotaRoutingService.registerActiveTurn",
   )(function* (input) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const { identity, circuitKey } = yield* resolveCircuitKeyForInstance(input.instanceId);
+    const { provider, identity, circuitKey } = yield* resolveCircuitKeyForInstance(
+      input.instanceId,
+    );
     const accountKey = identity.kind === "single" ? identity.key : undefined;
-    yield* Ref.update(activeTurnsRef, (current) => {
+    const tokenFingerprint = resolveProviderTokenFingerprint(provider);
+    const alreadyActive = yield* Ref.modify(activeTurnsRef, (current) => {
+      const existing = current.get(input.instanceId);
+      if (existing?.has(input.runId)) {
+        return [true, current] as const;
+      }
       const next = new Map(current);
-      const set = new Set(next.get(input.instanceId));
+      const set = new Set(existing);
       set.add(input.runId);
       next.set(input.instanceId, set);
+      return [false, next] as const;
+    });
+    // Idempotent per runId: repeated running events must not consume another pending reservation.
+    if (alreadyActive) return;
+
+    // Bind runId to the account/fingerprint active at turn start so late 5xx after a relogin is ignored.
+    yield* Ref.update(runSessionBindingsRef, (current) => {
+      const next = new Map(current);
+      next.delete(input.runId);
+      next.set(input.runId, {
+        instanceId: input.instanceId,
+        accountKey: identity.key,
+        tokenFingerprint,
+      });
+      if (next.size > MAX_RUN_SESSION_BINDINGS) {
+        const oldestKey = next.keys().next().value;
+        if (oldestKey !== undefined) next.delete(oldestKey);
+      }
       return next;
     });
+
     // Consume one pending slot from selectForModel/selectForChain so running turns are not double-counted.
     yield* Ref.update(pendingReservationsRef, (current) => {
       let consumed = false;
@@ -3941,10 +4007,10 @@ const make = Effect.gen(function* () {
   const releaseActiveTurn: QuotaRoutingService["Service"]["releaseActiveTurn"] = Effect.fn(
     "QuotaRoutingService.releaseActiveTurn",
   )(function* (input) {
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const wasRunning = yield* Ref.modify(activeTurnsRef, (current) => {
+    // Strictly release only this runId from activeTurns; never evict another request's anonymous pending slot.
+    yield* Ref.update(activeTurnsRef, (current) => {
       const existing = current.get(input.instanceId);
-      if (!existing || !existing.has(input.runId)) return [false, current] as const;
+      if (!existing || !existing.has(input.runId)) return current;
       const next = new Map(current);
       const updated = new Set(existing);
       updated.delete(input.runId);
@@ -3953,23 +4019,8 @@ const make = Effect.gen(function* () {
       } else {
         next.set(input.instanceId, updated);
       }
-      return [true, next] as const;
+      return next;
     });
-    if (!wasRunning) {
-      yield* Ref.update(pendingReservationsRef, (current) => {
-        let consumed = false;
-        const next: Array<PendingTurnReservation> = [];
-        for (const reservation of current) {
-          if (reservation.expiresAtMs <= nowMs) continue;
-          if (!consumed && reservation.instanceId === input.instanceId) {
-            consumed = true;
-            continue;
-          }
-          next.push(reservation);
-        }
-        return next;
-      });
-    }
   });
 
   const getActiveTurnCount: QuotaRoutingService["Service"]["getActiveTurnCount"] = (instanceId) =>

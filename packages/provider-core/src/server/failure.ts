@@ -545,10 +545,10 @@ export type ProviderRoutingFailureClassification =
     };
 
 const HARD_PERIODIC_WINDOW_PATTERN =
-  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+limit|plan\s+limit|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
+  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+(?:usage\s+)?(?:limit|quota)|plan\s+(?:limit|quota)|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
 
 const HARD_QUOTA_WINDOW_PATTERN =
-  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+limit|usage\s+limit|quota\s+(?:exhausted|exceeded|limit)|plan\s+limit|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
+  /\b(?:5[- ]?h(?:our)?|five[- _]hour|7[- ]?d(?:ay)?|seven[- _]day|weekly|monthly|daily\s+(?:usage\s+)?(?:limit|quota)|usage\s+limit|quota\s+(?:exhausted|exceeded|limit)|plan\s+(?:limit|quota)|out\s+of\s+(?:credits|quota)|insufficient[_ ](?:balance|funds|quota|credit)|billing[_ ]hard[_ ]limit|credit\s+balance)\b/iu;
 
 const BURST_RATE_LIMIT_PATTERN =
   /\b(?:429|too\s+many\s+requests|rate[_ -]?limit(?:ed|_exceeded)?|resource[_ ]exhausted|tokens?\s+per\s+min(?:ute)?|requests?\s+per\s+min(?:ute)?|\btpm\b|\brpm\b|burst\s+limit|concurrency\s+limit)\b/iu;

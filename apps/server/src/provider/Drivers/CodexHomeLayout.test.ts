@@ -259,6 +259,89 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           expect(transition).toEqual({ type: "create_with_handoff" });
         }),
     );
+
+    it.effect(
+      "changes continuationKey when switching JWT user identity within the same Team/Enterprise account_id",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const sharedHome = yield* makeTempDir("t3code-codex-shared-");
+          const shadowHome = yield* makeTempDir("t3code-codex-shadow-team-");
+          const authPath = path.join(shadowHome, "auth.json");
+          const settings = decodeCodexSettings({
+            homePath: sharedHome,
+            shadowHomePath: shadowHome,
+          });
+          const makeJwt = (payload: Record<string, unknown>) =>
+            `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload), "utf8").toString("base64url")}.sig`;
+
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_alice", email: "alice@example.com" }),
+                access_token: "tok-alice-1",
+              },
+            }),
+          );
+          const aliceV1 = yield* resolveCodexHomeLayout(settings);
+
+          // Same workspace + same user with rotated token -> identical continuationKey.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_alice", email: "alice@example.com" }),
+                access_token: "tok-alice-2-rotated",
+              },
+            }),
+          );
+          const aliceV2 = yield* resolveCodexHomeLayout(settings);
+          expect(aliceV2.continuationKey).toBe(aliceV1.continuationKey);
+
+          // Same workspace account_id + different member (bob) -> different continuationKey -> create_with_handoff.
+          yield* writeTextFile(
+            authPath,
+            JSON.stringify({
+              tokens: {
+                account_id: "org_shared_workspace",
+                id_token: makeJwt({ sub: "user_bob", email: "bob@example.com" }),
+                access_token: "tok-bob-1",
+              },
+            }),
+          );
+          const bob = yield* resolveCodexHomeLayout(settings);
+          expect(bob.continuationKey).not.toBe(aliceV1.continuationKey);
+          const transition = decideProviderSessionTransition({
+            current: {
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(aliceV1),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-team"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+            target: {
+              available: true,
+              driver: ProviderDriverKind.make("codex"),
+              continuationIdentity: codexContinuationIdentity(bob),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex-team"),
+                model: "gpt-6.2-sol",
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspace: "/repo",
+            },
+          });
+          expect(transition).toEqual({ type: "create_with_handoff" });
+        }),
+    );
   });
 
   describe("materializeCodexShadowHome", () => {

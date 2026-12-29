@@ -615,4 +615,26 @@ it("classifies short <=60s RESOURCE_EXHAUSTED/usage_limit failures as burst_rate
     { nowMs, retryAfterMs: 15_000 },
   );
   assert.equal(periodicHardWindow.kind, "hard_quota_limit");
+
+  const dailyQuotaWithShortRetry = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "daily quota exceeded; Retry-After: 30s",
+      retryable: false,
+    },
+    { nowMs },
+  );
+  assert.equal(dailyQuotaWithShortRetry.kind, "hard_quota_limit");
+
+  const weeklyQuotaWithShortRetry = classifyProviderFailureForRouting(
+    {
+      class: "usage_limit",
+      code: "RESOURCE_EXHAUSTED",
+      message: "weekly quota exceeded; Retry-After: 20s",
+      retryable: false,
+    },
+    { nowMs },
+  );
+  assert.equal(weeklyQuotaWithShortRetry.kind, "hard_quota_limit");
 });
