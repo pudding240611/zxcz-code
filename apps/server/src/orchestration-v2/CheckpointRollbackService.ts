@@ -612,13 +612,7 @@ export const layer: Layer.Layer<
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
               Effect.mapError((err) => {
-                const lower = err.detail.toLowerCase();
-                if (
-                  lower.includes("timeout") ||
-                  lower.includes("timed out") ||
-                  lower.includes("operation_indeterminate") ||
-                  lower.includes("abort")
-                ) {
+                if (RemoteGitAdapter.isIndeterminateRemoteCheckpointError(err)) {
                   remoteHooks.value.markRollbackIndeterminate?.(
                     input.threadId,
                     resolvedRemoteBinding,

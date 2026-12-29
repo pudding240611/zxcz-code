@@ -1650,6 +1650,12 @@ export const REMOTE_ROLLBACK_READ_ONLY_MESSAGE =
 const REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE =
   "Remote managed worktrees are not supported by this remote runner (missing experimental.zxcz.managed_worktrees capability).";
 
+const confirmedUnchangedRpcErrors = new WeakSet<object>();
+const indeterminateCheckpointErrors = new WeakSet<object>();
+
+export function isIndeterminateRemoteCheckpointError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && indeterminateCheckpointErrors.has(error);
+}
 const ALLOWED_HUB_INTERNAL_ERROR_CODES = new Set([
   "authorization_denied",
   "invalid_arguments",
@@ -2213,11 +2219,15 @@ function makeReadOnlyGitClient(
           ALLOWED_HUB_INTERNAL_ERROR_CODES.has(rawCode))
           ? rawCode
           : undefined;
-      throw makeUserGitError(
+      const err = makeUserGitError(
         safeCode
           ? `Remote RPC '${method}' failed (${safeCode}).`
           : `Remote RPC '${method}' returned an error.`,
       );
+      if (output?.state_changed === false) {
+        confirmedUnchangedRpcErrors.add(err);
+      }
+      throw err;
     }
     emitRpc(method, startedAt, wire, "ok");
     return output;
@@ -5003,10 +5013,7 @@ export const captureRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.captu
                 ? { max_new_file_size_bytes: input.maxNewFileSizeBytes }
                 : {}),
             });
-            if (
-              output.turn_id !== undefined &&
-              (typeof output.turn_id !== "string" || output.turn_id !== turnId)
-            ) {
+            if (typeof output.turn_id !== "string" || output.turn_id !== turnId) {
               throw makeUserGitError("Remote checkpoint capture target mismatch.");
             }
             const rawTreeOid = typeof output.tree_oid === "string" ? output.tree_oid : undefined;
@@ -5102,6 +5109,7 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
       );
     }
     const turnId = toRemoteCheckpointTurnId(input.checkpointId);
+    let restoreRpcDispatched = false;
     return yield* Effect.tryPromise({
       try: (signal) =>
         withReadOnlyMcpClient(
@@ -5112,6 +5120,7 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
             if (!supportsRemoteCheckpoints(client.experimental)) {
               throw makeUserGitError(REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE);
             }
+            restoreRpcDispatched = true;
             const output = await client.callHubInternalRpc("zxcz/restore_checkpoint", {
               project: ctx.binding.remoteProject,
               turn_id: turnId,
@@ -5136,14 +5145,21 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
           options?.enableSessionPool,
           { phase: "git_rpc", timeoutMs: HUB_INTERNAL_RPC_TIMEOUT_MS },
         ),
-      catch: (cause) =>
-        makeGitCommandError(
+      catch: (cause) => {
+        const gitErr = makeGitCommandError(
           "RemoteGitAdapter.restoreCheckpoint",
           "remote zxcz/restore_checkpoint",
           input.cwd,
           resolveGitErrorDetail(cause, "Failed to restore remote checkpoint."),
           cause,
-        ),
+        );
+        const confirmedUnchanged =
+          typeof cause === "object" && cause !== null && confirmedUnchangedRpcErrors.has(cause);
+        if (restoreRpcDispatched && !confirmedUnchanged) {
+          indeterminateCheckpointErrors.add(gitErr);
+        }
+        return gitErr;
+      },
     });
   },
 );
@@ -5230,7 +5246,7 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
 )(function* (
   input: {
     readonly cwd: string;
-    readonly sourcePath: string;
+    readonly sourcePath?: string | undefined;
     readonly baseRef?: string | undefined;
     readonly operationId?: string | undefined;
     readonly resumeProjectId?: string | undefined;
@@ -5269,7 +5285,7 @@ export const prepareRemoteManagedWorktreeIfRemote = Effect.fn(
           }
           const output = await client.callHubInternalRpc("zxcz/prepare_managed_worktree", {
             client_id: ctx.binding.runnerId,
-            path: input.sourcePath,
+            path: input.sourcePath ?? ctx.binding.remoteProject,
             ...(input.baseRef !== undefined ? { base_ref: input.baseRef } : {}),
             ...(input.operationId !== undefined ? { operation_id: input.operationId } : {}),
             ...(input.resumeProjectId !== undefined

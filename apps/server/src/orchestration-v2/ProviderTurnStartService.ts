@@ -1168,18 +1168,27 @@ export const layer: Layer.Layer<
               .findThread(lineage.parentThreadId!)
               .pipe(Effect.orElseSucceed(() => null))
           : null;
-      const wantsRemoteWorktree =
-        worktreePath !== null &&
-        (isRemoteBound ||
-          Object.hasOwn(bindings.value, projectId) ||
-          RemoteBinding.isRemotePlaceholderPath(cwd));
+      const isRemoteProjectTarget =
+        isRemoteBound ||
+        Object.hasOwn(bindings.value, projectId) ||
+        RemoteBinding.isRemotePlaceholderPath(cwd);
+      const isParallelRemoteChild =
+        isRemoteProjectTarget &&
+        hasParent &&
+        parentThread !== null &&
+        parentThread.projectId === projectId &&
+        projection.thread.delegatedFrom == null;
+      const explicitRemoteWorktreeRequested = worktreePath !== null && isRemoteProjectTarget;
       let remoteManagedWorktreesSupported = false;
-      if (wantsRemoteWorktree && cwd !== undefined) {
+      if ((explicitRemoteWorktreeRequested || isParallelRemoteChild) && cwd !== undefined) {
         const probeResult = yield* inWorkspace(
           RemoteGitAdapter.probeRemoteManagedWorktreesSupportedIfRemote(cwd),
         ).pipe(Effect.option);
         remoteManagedWorktreesSupported = Option.isSome(probeResult) && probeResult.value === true;
       }
+      const wantsRemoteWorktree =
+        explicitRemoteWorktreeRequested ||
+        (isParallelRemoteChild && remoteManagedWorktreesSupported);
       const selected = yield* Effect.try({
         try: () =>
           RemoteBinding.selectBinding(
@@ -1762,13 +1771,26 @@ export const layer: Layer.Layer<
       if (effectiveRemoteBinding && routes && cwd && !lease.release) {
         const policy = resolvedPolicy.success;
         if (policy.cwd !== cwd || policy.workspace?.extraRoots.length) return yield* failRemote();
+        const runCleanupPromise = Effect.runPromiseWith(yield* Effect.context<never>());
         let activeRemoteBinding = effectiveRemoteBinding;
         let managedWorktreeProjectId: string | undefined;
-        if (wantsRemoteWorktree && worktreePath !== null) {
+        let managedWorktreeRemotePath: string | undefined;
+        let cleanupUnboundWorktree: (() => Promise<void>) | undefined;
+        const onManagedWorktreeCleanup = async (wtProjId: string) => {
+          await runCleanupPromise(
+            inWorkspace(
+              RemoteGitAdapter.removeRemoteManagedWorktreeIfRemote({
+                cwd,
+                worktreeProjectId: wtProjId,
+              }),
+            ),
+          );
+        };
+        if (wantsRemoteWorktree) {
           const preparedWt = yield* inWorkspace(
             RemoteGitAdapter.prepareRemoteManagedWorktreeIfRemote({
               cwd,
-              sourcePath: worktreePath,
+              ...(projection.thread.branch ? { baseRef: projection.thread.branch } : {}),
             }),
           ).pipe(Effect.result);
           if (preparedWt._tag === "Failure" || preparedWt.success === null) {
@@ -1785,6 +1807,19 @@ export const layer: Layer.Layer<
             });
           }
           managedWorktreeProjectId = preparedWt.success.remoteProjectId;
+          managedWorktreeRemotePath = preparedWt.success.path ?? undefined;
+          // Persist cleanup obligation immediately after prepare succeeds so bind failures or restarts still clean up.
+          cleanupUnboundWorktree = routes.registerPendingWorktreeCleanup(
+            threadId,
+            effectiveRemoteBinding,
+            managedWorktreeProjectId,
+            {
+              projectId,
+              cwd,
+              worktreeRemotePath: managedWorktreeRemotePath,
+              onWorktreeCleanup: onManagedWorktreeCleanup,
+            },
+          );
           activeRemoteBinding = {
             ...effectiveRemoteBinding,
             remoteProject: managedWorktreeProjectId,
@@ -1793,8 +1828,12 @@ export const layer: Layer.Layer<
         const prepared = yield* inWorkspace(
           RemoteBinding.prepareRemote(activeRemoteBinding, cwd, projectId),
         ).pipe(Effect.option);
-        if (Option.isNone(prepared)) return yield* failRemote();
-        const runCleanupPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+        if (Option.isNone(prepared)) {
+          if (cleanupUnboundWorktree) {
+            yield* Effect.promise(() => cleanupUnboundWorktree());
+          }
+          return yield* failRemote();
+        }
         const acquired = yield* Effect.tryPromise({
           try: async (signal) => {
             lease.release = await routes.bindWithQueue(
@@ -1814,16 +1853,8 @@ export const layer: Layer.Layer<
                       isolation: "remote_worktree" as const,
                       managedWorktreesSupported: true,
                       worktreeProjectId: managedWorktreeProjectId,
-                      onWorktreeCleanup: async (wtProjId) => {
-                        await runCleanupPromise(
-                          inWorkspace(
-                            RemoteGitAdapter.removeRemoteManagedWorktreeIfRemote({
-                              cwd,
-                              worktreeProjectId: wtProjId,
-                            }),
-                          ),
-                        );
-                      },
+                      worktreeRemotePath: managedWorktreeRemotePath,
+                      onWorktreeCleanup: onManagedWorktreeCleanup,
                     }
                   : {}),
               },
@@ -1837,6 +1868,9 @@ export const layer: Layer.Layer<
         }).pipe(Effect.result);
         if (acquired._tag === "Failure") {
           prepared.value.close();
+          if (cleanupUnboundWorktree) {
+            yield* Effect.promise(() => cleanupUnboundWorktree());
+          }
           routes.markRemote(threadId);
           return yield* settleStartFailure({
             signal: "remote-unavailable",
@@ -3932,6 +3966,9 @@ export const layer: Layer.Layer<
           : {
               remoteLease: {
                 release: lease.release,
+                pinForCapture: () => {
+                  routes?.pinForCheckpointCapture(threadId);
+                },
                 accept: () => {
                   lease.transferred = true;
                 },

@@ -16900,7 +16900,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const cause =
           isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "missing"
             ? "This remote runner does not support file-level checkpoint restore (missing snapshot). Rewind the conversation without restoring files instead."
-            : `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`;
+            : isRemoteTarget && hasValidRemoteBinding && targetCheckpoint.status === "error"
+              ? "Remote checkpoint capture failed for this turn. Rewind the conversation without restoring files instead."
+              : `Checkpoint ${command.checkpointId} is ${targetCheckpoint.status} and cannot be restored.`;
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,

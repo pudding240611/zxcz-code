@@ -22,6 +22,7 @@ import {
 import {
   captureRemoteCheckpointIfRemote,
   deleteRemoteCheckpointsOlderThanIfRemote,
+  isIndeterminateRemoteCheckpointError,
   parseZxczExperimentalCapabilities,
   prepareRemoteManagedWorktreeIfRemote,
   probeRemoteCheckpointsSupportedIfRemote,
@@ -424,6 +425,95 @@ describe("Remote checkpoints capability negotiation & RPCs", () => {
             ),
           );
           expect(paddedErr.detail).toContain("target mismatch");
+
+          // P2-5: capture_checkpoint response missing turn_id fails closed.
+          const missingCaptureTurnIdTransport = makeCheckpointMcpTransport(
+            () => ({ output: { tree_oid: treeOid, commit_oid: commitOid } }),
+            { remoteCheckpoints: true },
+          );
+          const missingCaptureTurnErr = yield* Effect.flip(
+            captureRemoteCheckpointIfRemote(
+              { cwd: fixture.placeholder, threadId: "t1", checkpointId: "cp_1" },
+              { transport: missingCaptureTurnIdTransport, enableSessionPool: false },
+            ),
+          );
+          expect(missingCaptureTurnErr.detail).toContain("target mismatch");
+
+          // P1-2: network disconnect during restore_checkpoint (without 'timeout' in message) is marked indeterminate,
+          // while explicit runner `state_changed: false` is NOT indeterminate.
+          const disconnectTransport = (async (
+            _input: string | URL | Request,
+            init?: RequestInit,
+          ) => {
+            const body = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: string | number;
+              method?: string;
+            };
+            if (body.method === "initialize") {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: body.id ?? 1,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {
+                      experimental: {
+                        zxcz: {
+                          surface: "zxcz-v1",
+                          current_admission_seq: 1,
+                          supported_tools: ["read_files"],
+                          git_snapshot: true,
+                          remote_checkpoints: true,
+                        },
+                      },
+                    },
+                  },
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json", "mcp-session-id": "s" },
+                },
+              );
+            }
+            if (body.method === "notifications/initialized") {
+              return new Response(null, { status: 202 });
+            }
+            throw new TypeError("socket hang up");
+          }) as typeof fetch;
+          const disconnectErr = yield* Effect.flip(
+            restoreRemoteCheckpointIfRemote(
+              {
+                cwd: fixture.placeholder,
+                threadId: "t1",
+                checkpointId: "cp_1",
+                hasActiveRemoteJobs: false,
+                holdsWriteLock: true,
+              },
+              { transport: disconnectTransport, enableSessionPool: false },
+            ),
+          );
+          expect(isIndeterminateRemoteCheckpointError(disconnectErr)).toBe(true);
+
+          const unchangedErrTransport = makeCheckpointMcpTransport(
+            () => ({
+              output: { error_kind: "checkpoint_not_found", state_changed: false },
+              error: "not found",
+            }),
+            { remoteCheckpoints: true },
+          );
+          const unchangedErr = yield* Effect.flip(
+            restoreRemoteCheckpointIfRemote(
+              {
+                cwd: fixture.placeholder,
+                threadId: "t1",
+                checkpointId: "cp_1",
+                hasActiveRemoteJobs: false,
+                holdsWriteLock: true,
+              },
+              { transport: unchangedErrTransport, enableSessionPool: false },
+            ),
+          );
+          expect(isIndeterminateRemoteCheckpointError(unchangedErr)).toBe(false);
         }).pipe(Effect.provide(fixture.layer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -620,6 +710,57 @@ describe("RemoteBinding bounded FIFO write-lock queue & managed_worktrees", () =
       makeProxy(),
     );
     releaseAfterPin();
+
+    // P1-1: pinForCheckpointCapture prevents queued writer #2 from taking over before capture completes.
+    const capThread1 = ThreadId.make("thread-capture-pin-1");
+    const capThread2 = ThreadId.make("thread-capture-pin-2");
+    const releaseCap1 = routes.bind(capThread1, WRITE_BINDING, makeProxy());
+    let cap2Acquired = false;
+    const cap2Wait = routes
+      .bindWithQueue(capThread2, WRITE_BINDING, makeProxy(), undefined, undefined, {
+        timeoutMs: 5_000,
+      })
+      .then((rel) => {
+        cap2Acquired = true;
+        return rel;
+      });
+    routes.pinForCheckpointCapture(capThread1, 5_000);
+    releaseCap1();
+    await Promise.resolve();
+    expect(cap2Acquired).toBe(false);
+    // Same-thread re-entry from pending entry is also blocked while capture pin is active.
+    expect(() => routes.bind(capThread1, WRITE_BINDING, makeProxy())).toThrow(
+      "Remote workspace busy",
+    );
+    routes.releaseCheckpointCapturePin(capThread1);
+    const releaseCap2 = await cap2Wait;
+    expect(cap2Acquired).toBe(true);
+    releaseCap2();
+
+    // P2-4: failed managed worktree cleanup is retained for reconcileThread retry even with zero jobs.
+    const wtRetryThread = ThreadId.make("thread-wt-cleanup-retry");
+    let cleanupAttempts = 0;
+    const cleanupUnbound = routes.registerPendingWorktreeCleanup(
+      wtRetryThread,
+      WRITE_BINDING,
+      "agent:seattle:wt-retry-1",
+      {
+        worktreeRemotePath: "/srv/worktrees/wt-retry-1",
+        onWorktreeCleanup: async () => {
+          cleanupAttempts += 1;
+          if (cleanupAttempts === 1) {
+            throw new Error("transient runner error");
+          }
+        },
+      },
+    );
+    await cleanupUnbound();
+    expect(cleanupAttempts).toBe(1);
+    expect(routes.needsReconcile(wtRetryThread)).toBe(true);
+    const reconciled = await routes.reconcileThread(wtRetryThread);
+    expect(reconciled.confirmed).toBe(true);
+    expect(cleanupAttempts).toBe(2);
+    expect(routes.needsReconcile(wtRetryThread)).toBe(false);
 
     // Indeterminate rollback marks thread needsReconcile and holds the write lock.
     const indetThread = ThreadId.make("thread-indet");
