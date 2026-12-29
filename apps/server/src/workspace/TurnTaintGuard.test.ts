@@ -1,7 +1,10 @@
 import { it as effectIt } from "@effect/vitest";
+import { McpSchema } from "effect/ai";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { stripStructuredContentForModel } from "./RemotePolicy.ts";
@@ -244,7 +247,9 @@ describe("TurnTaintGuard", () => {
     expect(framed.content[0]?.text).toContain("...[truncated]");
     expect(JSON.stringify(framed).length).toBeLessThanOrEqual(16_384);
 
-    // Short isError: true MCP CallToolResult preserves protocol `type: "text"` unwrapped while framing `text`.
+    // Short, oversized, and image/audio/resource_link isError responses MUST all decode under
+    // the real MCP CallToolResult schema and stay <= 16,384 chars.
+    const decodeCallToolResult = Schema.decodeUnknownOption(McpSchema.CallToolResult);
     const shortError = stripStructuredContentForModel(
       {
         isError: true,
@@ -257,14 +262,18 @@ describe("TurnTaintGuard", () => {
     expect(shortError.content[0]?.text).toBe(
       '<zxcz_untrusted_data tool="stop_job" nonce="0123456789abcdef">permission denied</zxcz_untrusted_data>',
     );
+    expect(Option.isSome(decodeCallToolResult(shortError))).toBe(true);
+    expect(Option.isSome(decodeCallToolResult(framed))).toBe(true);
 
-    // Oversized object key + non-text content fields (resource_link description/uri/_meta) must also stay <= 16,384 chars.
+    // Oversized object key + image/audio/resource_link blocks stay <= 16,384 chars and schema-valid.
     const hugeKey = "K".repeat(25_000);
     const hugeErrorEnvelope = stripStructuredContentForModel(
       {
         isError: true,
         error: { [hugeKey]: "boom" },
         content: [
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+          { type: "audio", mimeType: "audio/mpeg", data: "SUQz" },
           {
             type: "resource_link",
             uri: `file:///tmp/${"u".repeat(12_000)}`,
@@ -276,27 +285,44 @@ describe("TurnTaintGuard", () => {
       { toolName: "stop_job", nonce: "0123456789abcdef" },
     );
     expect(JSON.stringify(hugeErrorEnvelope).length).toBeLessThanOrEqual(16_384);
+    expect(Option.isSome(decodeCallToolResult(hugeErrorEnvelope))).toBe(true);
   });
 
-  it("protects in-flight agent send reservations from concurrent human cleanup and recycles slots on commit (>8 sends)", () => {
+  it("protects in-flight agent send reservations, preserves active turn taint on post-dispatch failure, and retains all 12 queued messages across human turns", () => {
     let clock = 5_000;
     const guard = createTurnTaintGuard({
       maxTrackedThreads: 4,
       now: () => clock,
     });
 
-    const reserved = guard.reserveAgentSendTaint("thread-target", {
-      messageId: "msg-agent-fail",
+    // Pre-dispatch rollback cleans up both active turn and queued messageId.
+    const preDispatch = guard.reserveAgentSendTaint("thread-target", {
+      messageId: "msg-agent-predispatch",
       activeTargetTurnKey: "msg-live",
       sourceThreadId: "thread-src",
     });
-    expect(reserved.ok).toBe(true);
-    if (reserved.ok) {
+    expect(preDispatch.ok).toBe(true);
+    if (preDispatch.ok) {
       expect(guard.isTainted("thread-target", "msg-live")).toBe(true);
-      reserved.rollback();
+      preDispatch.rollbackBeforeDispatch();
       expect(guard.isTainted("thread-target", "msg-live")).toBe(false);
-      // Rollback frees the in-flight reservation slot while keeping explicit messageId taint fail-closed.
-      expect(guard.isTainted("thread-target", "msg-agent-fail")).toBe(true);
+      expect(guard.isTainted("thread-target", "msg-agent-predispatch")).toBe(false);
+    }
+
+    // Post-dispatch failure (e.g. steer/auto already merged into activeTargetTurnKey, then read throws)
+    // releases the in-flight slot while preserving BOTH activeTargetTurnKey and messageId taint.
+    const postDispatchFail = guard.reserveAgentSendTaint("thread-steer", {
+      messageId: "msg-steer-1",
+      activeTargetTurnKey: "msg-active-human",
+      sourceThreadId: "thread-src",
+    });
+    expect(postDispatchFail.ok).toBe(true);
+    if (postDispatchFail.ok) {
+      postDispatchFail.releaseInFlightPreserveTaint();
+      expect(guard.isTainted("thread-steer", "msg-active-human", { isHumanOrigin: true })).toBe(
+        true,
+      );
+      expect(guard.isTainted("thread-steer", "msg-steer-1")).toBe(true);
     }
 
     clock = 10_000;
@@ -322,7 +348,8 @@ describe("TurnTaintGuard", () => {
     ).toBe(false);
     expect(guard.isTainted("thread-target", "msg-agent-inflight")).toBe(true);
 
-    // >8 sequential committed tainted thread_send calls must never exhaust pending reservation capacity.
+    // 12 sequential queued tainted thread_send calls followed by an earlier human turn:
+    // ALL 12 queued messages (0..11) MUST retain their taint when they execute.
     for (let i = 0; i < 12; i += 1) {
       const r = guard.reserveAgentSendTaint("thread-seq", {
         messageId: `msg-seq-${i}`,
@@ -331,7 +358,15 @@ describe("TurnTaintGuard", () => {
       expect(r.ok).toBe(true);
       if (r.ok) r.commit();
     }
-    expect(guard.isTainted("thread-seq", "msg-seq-11")).toBe(true);
+    expect(
+      guard.isTainted("thread-seq", "msg-human-earlier", {
+        isHumanOrigin: true,
+        originCreatedAtMs: 11_000,
+      }),
+    ).toBe(false);
+    for (let i = 0; i < 12; i += 1) {
+      expect(guard.isTainted("thread-seq", `msg-seq-${i}`)).toBe(true);
+    }
 
     // Per-thread hard cap: 8 pinned in-flight nonces block a 9th concurrent allocation.
     const pins: Array<() => void> = [];

@@ -28,6 +28,7 @@ export const HIGH_RISK_TAINT_SECRET_WARNING =
 
 const MAX_TRACKED_THREADS = 4096;
 const MAX_TURNS_PER_THREAD = 8;
+const MAX_QUEUED_AGENT_MESSAGES_PER_THREAD = 64;
 const MAX_RECORDED_TOOLS_PER_TURN = 32;
 const MAX_ANCESTOR_WALK_DEPTH = 16;
 const DEFAULT_TURN_KEY = "default";
@@ -291,7 +292,8 @@ type ReserveAgentSendTaintResult =
       readonly ok: true;
       readonly state: TurnTaintState;
       readonly commit: () => void;
-      readonly rollback: () => void;
+      readonly releaseInFlightPreserveTaint: () => void;
+      readonly rollbackBeforeDispatch: () => void;
     }
   | { readonly ok: false; readonly reason: "capacity_exhausted" };
 
@@ -367,6 +369,7 @@ interface PendingAgentReservation {
 interface ThreadTurnBucket {
   readonly nonces: Map<string, NonceEntry>;
   readonly taintedTurns: Map<string, MutableTurnTaintEntry>;
+  readonly pendingQueuedMessages: Map<string, MutableTurnTaintEntry>;
   readonly pendingAgentReservations: Map<number, PendingAgentReservation>;
   inheritedTaint: MutableTurnTaintEntry | null;
   conservativeTaint: MutableTurnTaintEntry | null;
@@ -413,6 +416,7 @@ export function createTurnTaintGuard(options?: {
   const hasProtectedTaint = (bucket: ThreadTurnBucket): boolean =>
     bucket.conservativeTaint !== null ||
     bucket.pendingAgentReservations.size > 0 ||
+    bucket.pendingQueuedMessages.size > 0 ||
     bucket.inheritedTaint !== null ||
     bucket.taintedTurns.size > 0;
 
@@ -450,6 +454,7 @@ export function createTurnTaintGuard(options?: {
     bucket = {
       nonces: new Map(),
       taintedTurns: new Map(),
+      pendingQueuedMessages: new Map(),
       pendingAgentReservations: new Map(),
       inheritedTaint: null,
       conservativeTaint: null,
@@ -621,6 +626,31 @@ export function createTurnTaintGuard(options?: {
     const exact = bucket.taintedTurns.get(turnKey);
     if (exact !== undefined) return exact;
 
+    const queued = bucket.pendingQueuedMessages.get(turnKey);
+    if (queued !== undefined) {
+      // Once observed/consumed by the executing turn, promote into bounded `taintedTurns`
+      // when space permits; otherwise keep in `pendingQueuedMessages` so taint is never dropped.
+      if (ensureTaintedTurnEntry(bucket, threadId, turnKey) !== undefined) {
+        const promoted = bucket.taintedTurns.get(turnKey);
+        if (promoted !== undefined) {
+          promoted.taintedByRemoteData = true;
+          promoted.taintCount = Math.max(promoted.taintCount, queued.taintCount);
+          promoted.taintedAtMs = queued.taintedAtMs;
+          for (const tool of queued.taintedTools) {
+            if (
+              !promoted.taintedTools.includes(tool) &&
+              promoted.taintedTools.length < MAX_RECORDED_TOOLS_PER_TURN
+            ) {
+              promoted.taintedTools.push(tool);
+            }
+          }
+          bucket.pendingQueuedMessages.delete(turnKey);
+          return promoted;
+        }
+      }
+      return queued;
+    }
+
     if (
       queryOptions?.isHumanOrigin === true &&
       !hasInFlightCalls(bucket) &&
@@ -741,12 +771,27 @@ export function createTurnTaintGuard(options?: {
       if (bucket.pendingAgentReservations.size >= MAX_TURNS_PER_THREAD) {
         return { ok: false, reason: "capacity_exhausted" };
       }
-      const label = `thread_send:${input.sourceThreadId}`;
-      const hadMsgEntry = bucket.taintedTurns.has(input.messageId);
-      const prevInherited = bucket.inheritedTaint;
-      const msgEntry = ensureTaintedTurnEntry(bucket, targetThreadId, input.messageId);
-      if (msgEntry === undefined) {
+      if (
+        !bucket.pendingQueuedMessages.has(input.messageId) &&
+        bucket.pendingQueuedMessages.size >= MAX_QUEUED_AGENT_MESSAGES_PER_THREAD
+      ) {
         return { ok: false, reason: "capacity_exhausted" };
+      }
+      const label = `thread_send:${input.sourceThreadId}`;
+      const hadQueuedEntry = bucket.pendingQueuedMessages.has(input.messageId);
+      const prevInherited = bucket.inheritedTaint;
+      let msgEntry = bucket.pendingQueuedMessages.get(input.messageId);
+      if (msgEntry === undefined) {
+        msgEntry = {
+          threadId: targetThreadId,
+          turnKey: input.messageId,
+          taintedByRemoteData: true,
+          taintNonce: nextNonce(),
+          taintedTools: [],
+          taintedAtMs: null,
+          taintCount: 0,
+        };
+        bucket.pendingQueuedMessages.set(input.messageId, msgEntry);
       }
       applyTaint(msgEntry, label);
       let createdActiveEntry = false;
@@ -758,7 +803,7 @@ export function createTurnTaintGuard(options?: {
         createdActiveEntry = !bucket.taintedTurns.has(activeKey);
         const activeEntry = ensureTaintedTurnEntry(bucket, targetThreadId, activeKey);
         if (activeEntry === undefined) {
-          if (!hadMsgEntry) bucket.taintedTurns.delete(input.messageId);
+          if (!hadQueuedEntry) bucket.pendingQueuedMessages.delete(input.messageId);
           return { ok: false, reason: "capacity_exhausted" };
         }
         applyTaint(activeEntry, label);
@@ -769,28 +814,30 @@ export function createTurnTaintGuard(options?: {
         entry: msgEntry,
         reservedAtMs: now(),
         messageId: input.messageId,
-        createdMsgEntry: !hadMsgEntry,
+        createdMsgEntry: !hadQueuedEntry,
         inFlight: true,
       });
       bucket.inheritedTaint = msgEntry;
       let finalized = false;
+      const releaseInFlightPreserveTaint = () => {
+        if (finalized) return;
+        finalized = true;
+        const currentBucket = buckets.get(targetThreadId);
+        if (currentBucket === undefined) return;
+        const existing = currentBucket.pendingAgentReservations.get(reservationId);
+        if (existing !== undefined) {
+          existing.inFlight = false;
+          // Taint is persisted in `pendingQueuedMessages` (messageId), `taintedTurns`
+          // (activeTargetTurnKey), and `inheritedTaint`; release the in-flight slot.
+          currentBucket.pendingAgentReservations.delete(reservationId);
+        }
+      };
       return {
         ok: true,
         state: snapshotEntry(msgEntry),
-        commit: () => {
-          if (finalized) return;
-          finalized = true;
-          const currentBucket = buckets.get(targetThreadId);
-          if (currentBucket === undefined) return;
-          const existing = currentBucket.pendingAgentReservations.get(reservationId);
-          if (existing !== undefined) {
-            existing.inFlight = false;
-            // Taint is already persisted in `taintedTurns` (messageId + activeTargetTurnKey)
-            // and `inheritedTaint`; release the pending reservation slot immediately.
-            currentBucket.pendingAgentReservations.delete(reservationId);
-          }
-        },
-        rollback: () => {
+        commit: releaseInFlightPreserveTaint,
+        releaseInFlightPreserveTaint,
+        rollbackBeforeDispatch: () => {
           if (finalized) return;
           finalized = true;
           const currentBucket = buckets.get(targetThreadId);
@@ -799,8 +846,9 @@ export function createTurnTaintGuard(options?: {
           if (removed === undefined) return;
           removed.inFlight = false;
           currentBucket.pendingAgentReservations.delete(reservationId);
-          // Keep the pre-generated `input.messageId` in bounded `taintedTurns` fail-closed
-          // in case `sendToThread` dispatched the message before a post-dispatch read error.
+          if (removed.createdMsgEntry && msgEntry.taintCount === 1) {
+            currentBucket.pendingQueuedMessages.delete(input.messageId);
+          }
           if (activeKey !== undefined && createdActiveEntry) {
             const active = currentBucket.taintedTurns.get(activeKey);
             if (active !== undefined && active.taintCount === 1) {
@@ -841,6 +889,7 @@ export function createTurnTaintGuard(options?: {
       const freshBucket: ThreadTurnBucket = {
         nonces: new Map([[nextTurnKey, { nonce: nextNonce(), inFlightCount: 0 }]]),
         taintedTurns: new Map(),
+        pendingQueuedMessages: new Map(),
         pendingAgentReservations: new Map(),
         inheritedTaint: null,
         conservativeTaint: null,

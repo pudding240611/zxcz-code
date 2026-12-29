@@ -4418,9 +4418,7 @@ const make = Effect.gen(function* () {
           operation: "thread-send",
         });
         const callerTaintState = yield* resolveTurnTaintState(parent);
-        let finalizeAgentTaint:
-          | { readonly commit: () => void; readonly rollback: () => void }
-          | undefined;
+        let releaseInFlightPreserveTaint: (() => void) | undefined;
         if (callerTaintState?.taintedByRemoteData === true && parent !== undefined) {
           const targetActiveTurnKey = yield* threadManagement
             .getThreadRecords(input.threadId, ["runs"], {
@@ -4451,7 +4449,7 @@ const make = Effect.gen(function* () {
               "Cannot dispatch thread_send from a tainted turn because turn taint guard capacity is exhausted.",
             );
           }
-          finalizeAgentTaint = { commit: reserved.commit, rollback: reserved.rollback };
+          releaseInFlightPreserveTaint = reserved.releaseInFlightPreserveTaint;
         }
         const result = yield* threadManagement
           .sendToThread({
@@ -4480,13 +4478,11 @@ const make = Effect.gen(function* () {
             creationSource: "mcp",
           })
           .pipe(
-            Effect.onExit((exit) =>
+            // Once sendToThread is invoked, always preserve both messageId and activeTargetTurnKey
+            // taint even if post-dispatch projection reads fail; only release the in-flight slot.
+            Effect.ensuring(
               Effect.sync(() => {
-                if (Exit.isSuccess(exit)) {
-                  finalizeAgentTaint?.commit();
-                } else {
-                  finalizeAgentTaint?.rollback();
-                }
+                releaseInFlightPreserveTaint?.();
               }),
             ),
             Effect.mapError((error) =>

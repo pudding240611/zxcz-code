@@ -5178,81 +5178,74 @@ function frameBoundedUntrustedText(
   return wrapUntrustedRemoteText(bounded, toolName, nonce);
 }
 
-const SAFE_MCP_CONTENT_TYPES: ReadonlySet<string> = new Set([
-  "text",
-  "image",
-  "audio",
-  "resource",
-  "resource_link",
-]);
-const SAFE_MCP_MIME_TYPE_PATTERN = /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/;
-
 function frameUntrustedContentForModel(
   content: unknown,
   toolName: string,
   nonce: string,
   budget?: UntrustedErrorFrameBudget,
 ): unknown {
+  // For `isError: true` responses (`budget !== undefined`), normalize all content blocks into
+  // valid MCP `TextContent` items (`{ type: "text", text }`) bounded by the shared 16 KB budget
+  // so non-text blocks (image/audio Base64 data, resource_link) or mid-block budget exhaustion
+  // can never produce a malformed `CallToolResult`.
+  if (budget !== undefined) {
+    if (typeof content === "string") {
+      return [{ type: "text", text: frameBoundedUntrustedText(content, toolName, nonce, budget) }];
+    }
+    if (!Array.isArray(content)) {
+      const summary = serializeBoundedUntrustedFallback(content, budget.charsRemaining);
+      return [{ type: "text", text: frameBoundedUntrustedText(summary, toolName, nonce, budget) }];
+    }
+    const out: Array<{ readonly type: "text"; readonly text: string }> = [];
+    for (const item of content) {
+      if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
+        out.push({
+          type: "text",
+          text: wrapUntrustedRemoteText("...[truncated]", toolName, nonce),
+        });
+        break;
+      }
+      if (typeof item === "string") {
+        out.push({ type: "text", text: frameBoundedUntrustedText(item, toolName, nonce, budget) });
+        continue;
+      }
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const recordItem = item as Record<string, unknown>;
+        if (recordItem.type === "text" && typeof recordItem.text === "string") {
+          out.push({
+            type: "text",
+            text: frameBoundedUntrustedText(recordItem.text, toolName, nonce, budget),
+          });
+          continue;
+        }
+      }
+      const summary = serializeBoundedUntrustedFallback(item, budget.charsRemaining);
+      out.push({
+        type: "text",
+        text: frameBoundedUntrustedText(summary, toolName, nonce, budget),
+      });
+    }
+    return out;
+  }
+
   if (typeof content === "string") {
-    return frameBoundedUntrustedText(content, toolName, nonce, budget);
+    return wrapUntrustedRemoteText(content, toolName, nonce);
   }
   if (!Array.isArray(content)) {
     return content;
   }
   const out: Array<unknown> = [];
   for (const item of content) {
-    if (budget !== undefined && (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0)) {
-      out.push({
-        type: "text",
-        text: wrapUntrustedRemoteText("...[truncated]", toolName, nonce),
-      });
-      break;
-    }
     if (typeof item === "string") {
-      out.push(frameBoundedUntrustedText(item, toolName, nonce, budget));
+      out.push(wrapUntrustedRemoteText(item, toolName, nonce));
       continue;
     }
     if (item && typeof item === "object" && !Array.isArray(item)) {
       const recordItem = item as Record<string, unknown>;
-      if (budget !== undefined) {
-        const framedItem: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(recordItem)) {
-          if (budget.nodesRemaining <= 0 || budget.charsRemaining <= 0) {
-            framedItem._truncated = wrapUntrustedRemoteText("...[truncated]", toolName, nonce);
-            break;
-          }
-          const safeKey =
-            key.length > budget.charsRemaining
-              ? `${key.slice(0, Math.max(1, budget.charsRemaining - 14))}...[truncated]`
-              : key;
-          budget.nodesRemaining -= 1;
-          budget.charsRemaining = Math.max(0, budget.charsRemaining - safeKey.length);
-          if (key === "type" && typeof value === "string" && SAFE_MCP_CONTENT_TYPES.has(value)) {
-            budget.nodesRemaining -= 1;
-            budget.charsRemaining = Math.max(0, budget.charsRemaining - value.length);
-            framedItem[safeKey] = value;
-          } else if (
-            key === "mimeType" &&
-            typeof value === "string" &&
-            value.length <= 128 &&
-            SAFE_MCP_MIME_TYPE_PATTERN.test(value)
-          ) {
-            budget.nodesRemaining -= 1;
-            budget.charsRemaining = Math.max(0, budget.charsRemaining - value.length);
-            framedItem[safeKey] = value;
-          } else if (key === "text" && typeof value === "string") {
-            framedItem[safeKey] = frameBoundedUntrustedText(value, toolName, nonce, budget);
-          } else {
-            framedItem[safeKey] = frameUntrustedErrorForModel(value, toolName, nonce, 1, budget);
-          }
-        }
-        out.push(framedItem);
-        continue;
-      }
       if (typeof recordItem.text === "string") {
         out.push({
           ...recordItem,
-          text: frameBoundedUntrustedText(recordItem.text, toolName, nonce, budget),
+          text: wrapUntrustedRemoteText(recordItem.text, toolName, nonce),
         });
         continue;
       }
@@ -5268,15 +5261,12 @@ function frameUntrustedContentForModel(
             ...recordItem,
             resource: {
               ...resourceRecord,
-              text: frameBoundedUntrustedText(resourceRecord.text, toolName, nonce, budget),
+              text: wrapUntrustedRemoteText(resourceRecord.text, toolName, nonce),
             },
           });
           continue;
         }
       }
-    }
-    if (budget !== undefined) {
-      budget.nodesRemaining -= 1;
     }
     out.push(item);
   }
