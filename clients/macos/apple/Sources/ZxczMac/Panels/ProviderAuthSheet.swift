@@ -170,6 +170,7 @@ struct ProviderAuthSheet: View {
                 installStream.stop()
                 authStream.stop()
                 authState = nil
+                confirmLogout = false
                 pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
             }
@@ -408,11 +409,11 @@ struct ProviderAuthSheet: View {
                         .controlSize(.small)
                         .disabled(isBusy || !isLive || !store.canOperateServerProviders)
                 } else {
-                    if isSignedIn && liveProvider.canLogout {
+                    if isSignedIn && liveProvider.canLogout && isAuthStateReady && !active {
                         Button("Sign Out", role: .destructive) { confirmLogout = true }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(isBusy || !isLive || !store.canOperateServerProviders)
+                            .disabled(isBusy || !isLive || !store.canOperateServerProviders || !isAuthStateReady || active)
                     }
                     if liveProvider.canAuthenticate {
                         Button(reauthRequired ? "Re-authenticate" : (isSignedIn ? "Reconnect" : "Sign In")) {
@@ -770,11 +771,13 @@ struct ProviderAuthSheet: View {
               (liveProvider.canAuthenticate || liveProvider.canLogout) else {
             authStream.stop()
             authState = nil
+            confirmLogout = false
             pendingConfirmation = nil
             pendingConfirmedMethodId = nil
             return
         }
         authState = nil
+        confirmLogout = false
         pendingConfirmation = nil
         pendingConfirmedMethodId = nil
         let payload = ProviderInstanceSlug.encodeInstancePayload(provider.instanceId)
@@ -790,6 +793,7 @@ struct ProviderAuthSheet: View {
                 guard boundConnectionGeneration == store.connectionGeneration,
                       boundEnvironmentId == store.activeProfile?.environmentId else { return }
                 authState = nil
+                confirmLogout = false
                 pendingConfirmation = nil
                 pendingConfirmedMethodId = nil
             }
@@ -799,6 +803,9 @@ struct ProviderAuthSheet: View {
             if let next = ProviderAuthStateModel.from(jsonString: raw) {
                 let prevPhase = authState?.phase
                 authState = next
+                if next.isActive {
+                    confirmLogout = false
+                }
                 if selectedMethodId.isEmpty {
                     if let resolvedDefault = ProviderAuthReauthPolicy.resolveManualStartMethodId(
                         driver: liveProvider.driver,
@@ -936,6 +943,7 @@ struct ProviderAuthSheet: View {
     }
 
     private func performLogout() {
+        guard let readyAuthState = liveAuthState, !readyAuthState.isActive else { return }
         let instanceId = provider.instanceId
         runTypedProviderAction({ core, env in
             try core.providerAuthLogout(environmentId: env, instanceId: instanceId)
