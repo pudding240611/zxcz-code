@@ -4596,6 +4596,78 @@ effectIt.effect(
           expect(preview?.contents).toContain('"id": 9007199254740993,');
           expect(preview?.contents).toContain('"runner": "⟦redacted⟧"');
         }).pipe(Effect.provide(numericFixture.layer));
+
+        // Structured defense-in-depth redaction for IPv6 ULA/link-local, URLs with ports, hostnames, and error stacks.
+        const stackErrorText = [
+          "fatal: unable to access 'https://fixture-user:tok123@fixture-git.internal:8443/org/repo.git':",
+          "Failed to connect to [fd12:3456::1]:8443; peer host:fe80::1%eth0: No route to host; mapped ::ffff:c0a8:0101:443",
+          "Error: EHOSTUNREACH fc00::1: Connection refused",
+          "    at fetchPack (/Users/fixture-user/work/runner/git.ts:55:11)",
+          "    at runWsl (/mnt/c/Users/fixture-user/work/repo/exec.ts:19:4)",
+          "    at runWin (file:///C:/Users/fixture-user/work/repo/main.ts:7:2)",
+          "    at runWinLower (file:///C:/users/fixture-user/work/repo/sub.ts:11:3)",
+          "safe ref: http://192.0.2.10:8080/health [2001:db8::1]:443",
+        ].join("\n");
+
+        const stackTransport = makeMcpFetch(
+          (name) =>
+            name === "get_git_status" ? { output: { error: stackErrorText } } : { output: {} },
+          ["get_git_status"],
+          { git_snapshot: true },
+        );
+        const stackErr = yield* readRemoteBranchStatusIfRemote(fixture.placeholder, {
+          transport: stackTransport,
+          enableReadCache: false,
+        }).pipe(Effect.flip);
+        for (const leaked of [
+          "fixture-user",
+          "tok123",
+          "fixture-git.internal",
+          "fd12:3456::1",
+          "fe80::1",
+          "c0a8:0101",
+          "fc00::1",
+          "/Users/",
+          "/mnt/c/Users/",
+          "C:/Users/",
+          "C:/users/",
+        ]) {
+          expect(stackErr.detail).not.toContain(leaked);
+        }
+        expect(stackErr.detail).toContain("fatal:");
+        expect(stackErr.detail).toContain("http://192.0.2.10:8080/health");
+        expect(stackErr.detail).toContain("[2001:db8::1]:443");
+
+        // Parser-level gateway error extraction (without binding callback) also scrubs IPv6, URLs, and stacks.
+        for (const parseFn of [parseReadGitLogOutput, parseReviewChangesOutput]) {
+          const thrownMessage = yield* Effect.try({
+            try: () =>
+              parseFn(
+                JSON.stringify({
+                  success: false,
+                  error: stackErrorText,
+                }),
+              ),
+            catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
+          }).pipe(Effect.flip);
+          expect(thrownMessage).toContain("fatal:");
+          for (const leaked of [
+            "fixture-user",
+            "tok123",
+            "fixture-git.internal",
+            "fd12:3456::1",
+            "fe80::1",
+            "c0a8:0101",
+            "fc00::1",
+            "/mnt/c/Users/",
+            "C:/Users/",
+            "C:/users/",
+          ]) {
+            expect(thrownMessage).not.toContain(leaked);
+          }
+          expect(thrownMessage).toContain("http://192.0.2.10:8080/health");
+          expect(thrownMessage).toContain("[2001:db8::1]:443");
+        }
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

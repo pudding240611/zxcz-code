@@ -3855,3 +3855,208 @@ it("redacts numeric runnerId in linear O(N) time across large quoted/diff/array 
   expect(scrubbedAlternating).not.toContain("sec_500");
   expect(scrubbedAlternating).not.toContain("sec_999");
 });
+
+it("resolves headerless indented JS multiline comment diff ambiguity without poisoning code or real diffs", () => {
+  const numericId = "9007199254740993";
+  const numericPolicy = workspacePolicy({ ...binding, runnerId: numericId });
+
+  // Indented JS where `*/` is followed by `/` on the same line (division or short regex flag) must still
+  // detect stray block-comment closure and fall back to plain-source scanning.
+  const indentedSlashAfterCloseCases: Array<readonly [string, string]> = [
+    [
+      `  const total = a\n+ /*\n  [1, ${numericId}]\n  */ + [1, ${numericId}][0] / 2;`,
+      `  const total = a\n+ /*\n  [1, ⟦redacted⟧]\n  */ + [1, ${numericId}][0] / 2;`,
+    ],
+    [
+      `  const total = a\n- /*\n+ [1, ${numericId}]\n  */ + [1, ${numericId}][0] / 2;`,
+      `  const total = a\n- /*\n+ [1, ⟦redacted⟧]\n  */ + [1, ${numericId}][0] / 2;`,
+    ],
+    [
+      `  const total = a\n- /*\n+ [1, ${numericId}]\n  */ /i/.test(s); const ids = [1, ${numericId}];`,
+      `  const total = a\n- /*\n+ [1, ⟦redacted⟧]\n  */ /i/.test(s); const ids = [1, ${numericId}];`,
+    ],
+  ];
+  for (const [sample, expected] of indentedSlashAfterCloseCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
+    }
+  }
+
+  // Real headerless diffs replacing/deleting a comment terminator must stay diff-aware and fail-closed.
+  const realHeaderlessDiffCases: Array<readonly [string, string]> = [
+    [
+      `  /*\n  [1, ${numericId}]\n- */\n+ */ // kept\n  const ids = [1, ${numericId}];`,
+      `  /*\n  [1, ⟦redacted⟧]\n- */\n+ */ // kept\n  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `  /* shared comment\n- */\n+ [1, ${numericId}]`,
+      `  /* shared comment\n- */\n+ [1, ⟦redacted⟧]`,
+    ],
+    [
+      `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];`,
+      `-  /* unclosed deleted comment\n+  const ids = [1, ${numericId}];`,
+    ],
+    [
+      `- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
+      `- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
+    ],
+    [
+      `- /* deleted comment\n  a*/[1, ${numericId}] / + 2`,
+      `- /* deleted comment\n  a*/[1, ⟦redacted⟧] / + 2`,
+    ],
+    [
+      `  const output = count\n- + /* removed explanation\n  */[1, ${numericId}] / + 2;`,
+      `  const output = count\n- + /* removed explanation\n  */[1, ⟦redacted⟧] / + 2;`,
+    ],
+    [
+      `const value = /[, ${numericId}]/g ["source"];`,
+      `const value = /[, ⟦redacted⟧]/g ["source"];`,
+    ],
+    [
+      `  const output = count\n- + /* removed explanation\n  */[1, ${numericId}] / + 2;\n  const next = a\n+ /*\n  [1, ${numericId}]\n  */ b;`,
+      `  const output = count\n- + /* removed explanation\n  */[1, ⟦redacted⟧] / + 2;\n  const next = a\n+ /*\n  [1, ⟦redacted⟧]\n  */ b;`,
+    ],
+  ];
+  for (const [sample, expected] of realHeaderlessDiffCases) {
+    for (const mode of ["source", "search"] as const) {
+      expect(numericPolicy.redact(sample, { reversible: false, mode })).toBe(expected);
+    }
+  }
+});
+
+it("caches JsonContainerFrame inherited key flags across deeply nested large JSON arrays", () => {
+  const depth = 40;
+  const wrapNested = (leaf: string) => `${"[".repeat(depth)}${leaf}${"]".repeat(depth)}`;
+  const manyItems = Array.from({ length: 2_000 }, (_, idx) => `"item-${idx}"`).join(",");
+  const deepJson = `{
+    "token": ${wrapNested('"nested-secret-tok", 12345')},
+    "hostname": ${wrapNested('"fixture-host-deep"')},
+    "env": ${wrapNested('"production", "UTC", "SECRET_VAL=abc", 42')},
+    "version": ${wrapNested('"10.16.0.1"')},
+    "items": ${wrapNested(manyItems)}
+  }`;
+
+  const strictOut = redactHostFingerprintText(deepJson, { mode: "strict" });
+  const unwrap = (val: unknown): unknown => {
+    let cur = val;
+    for (let i = 0; i < depth; i += 1) {
+      expect(Array.isArray(cur)).toBe(true);
+      cur = (cur as Array<unknown>)[0];
+    }
+    return cur;
+  };
+
+  const parsed = JSON.parse(strictOut) as Record<string, unknown>;
+  expect(unwrap(parsed.token)).toBe("⟦redacted⟧");
+  // Check second element (numeric under strict credential key) is also redacted.
+  let tokenLeaf: unknown = parsed.token;
+  for (let i = 0; i < depth - 1; i += 1) tokenLeaf = (tokenLeaf as Array<unknown>)[0];
+  expect(tokenLeaf).toEqual(["⟦redacted⟧", "⟦redacted⟧"]);
+
+  expect(unwrap(parsed.hostname)).toBe("⟦redacted⟧");
+
+  let envLeaf: unknown = parsed.env;
+  for (let i = 0; i < depth - 1; i += 1) envLeaf = (envLeaf as Array<unknown>)[0];
+  expect(envLeaf).toEqual(["production", "UTC", "⟦redacted⟧", "⟦redacted⟧"]);
+
+  expect(unwrap(parsed.version)).toBe("10.16.0.1");
+
+  let itemsLeaf: unknown = parsed.items;
+  for (let i = 0; i < depth - 1; i += 1) itemsLeaf = (itemsLeaf as Array<unknown>)[0];
+  expect((itemsLeaf as Array<string>).length).toBe(2_000);
+  expect((itemsLeaf as Array<string>)[0]).toBe("item-0");
+  expect((itemsLeaf as Array<string>)[1_999]).toBe("item-1999");
+});
+
+it("redacts IPv6 ULA/link-local, IPv4-mapped IPv6, URLs with ports, hostnames, WSL/Windows paths, and error stacks", () => {
+  const stackAndNetworkPayload = [
+    "Error: connect EHOSTUNREACH [fe80::1%eth0]:8443 (peer host:fe80::1%25en0)",
+    "ssh: connect to host fc00::1: Connection timed out",
+    "upstream fd12:3456:789a::1: connection refused; full fd12:0:0:0:0:0:0:1:8080",
+    "link-local febf::abcd:1234/64 ula fc00::/7 link fe80::/10",
+    "mapped_v4=::ffff:10.24.0.9:8080 mapped_hex=::ffff:c0a8:0101:443 full_mapped=0:0:0:0:0:ffff:0a00:0001 mid_mapped=0:0:0:0::ffff:c0a8:0102",
+    "Peer was ::ffff:c0a8:0101. Link fe80::1%eth0.100.",
+    "endpoints: http://[fd12::1]:8080/mcp https://10.24.0.9:8443/api http://fixture-node.internal:9000/rpc",
+    "creds: wss://fixture-user@fixture-box.local:9443/ws wss://fixture-user@[fe80::1%25eth0]:443/ws socks5://fixture-user:pw@10.24.0.10:1080",
+    "Host Name: fixture-win-host",
+    "Hostname: fixture-linux-host",
+    "Hostname:\nBuild completed",
+    "Host Name: 192.0.2.10",
+    "Hostname: 192.0.2.10.",
+    "Host Name: 2001:db8::1",
+    "    at TCPConnectWrap.afterConnect (/Users/fixture-user/work/runner/src/net.ts:42:15)",
+    "    at runWsl (/mnt/c/Users/fixture-user/work/app/index.ts:18:7)",
+    "    at runWinUrl (file:///C:/users/fixture-user/work/app/main.ts:9:3)",
+    "    at runWinUpper (FILE:///C:/users/fixture-user/work/app/upper.ts:14:2)",
+    "GET /users/profile 200 OK",
+    '  File "/home/fixture-user/proj/server.py", line 88, in handle',
+    "  at /private/var/folders/aa/bb/T/build.js:12:4",
+    "safe: ::1 2001:db8::1 http://[2001:db8::1]:8080/ok http://192.0.2.10:8080/health ::ffff:127.0.0.1 ::ffff:192.0.2.10 ::ffff:c000:020a",
+  ].join("\n");
+
+  const strictOut = redactHostFingerprintText(stackAndNetworkPayload, { mode: "strict" });
+  for (const leaked of [
+    "fe80::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fd12:0:0:0:0:0:0:1",
+    "febf::abcd:1234",
+    "fc00::",
+    "fe80::",
+    "10.24.0.9",
+    "c0a8:0101",
+    "c0a8:0102",
+    "0a00:0001",
+    "fd12::1",
+    "fixture-node.internal",
+    "fixture-box.local",
+    "fixture-user",
+    "10.24.0.10",
+    "fixture-win-host",
+    "fixture-linux-host",
+    "/mnt/c/Users/",
+    "C:/users/",
+    "/home/",
+    "/Users/",
+    "/private/var/folders/",
+  ]) {
+    expect(strictOut).not.toContain(leaked);
+  }
+  expect(strictOut).toContain("::1");
+  expect(strictOut).toContain("2001:db8::1");
+  expect(strictOut).toContain("http://[2001:db8::1]:8080/ok");
+  expect(strictOut).toContain("http://192.0.2.10:8080/health");
+  expect(strictOut).toContain("::ffff:127.0.0.1");
+  expect(strictOut).toContain("::ffff:192.0.2.10");
+  expect(strictOut).toContain("::ffff:c000:020a");
+  expect(strictOut).toContain("Peer was ⟦redacted⟧. Link ⟦redacted⟧.");
+  expect(strictOut).toContain("Hostname:\nBuild completed");
+  expect(strictOut).toContain("Host Name: 192.0.2.10");
+  expect(strictOut).toContain("Hostname: 192.0.2.10.");
+  expect(strictOut).toContain("Host Name: 2001:db8::1");
+  expect(strictOut).toContain("GET /users/profile 200 OK");
+  expect(strictOut).toContain(":14:2)");
+  expect(strictOut).toContain(":42:15)");
+  expect(strictOut).toContain(":18:7)");
+  expect(strictOut).toContain(":9:3)");
+  expect(strictOut).toContain("line 88, in handle");
+
+  // Search mode also redacts private IPv6 ULA/link-local, IPv4-mapped private IPv6, private FQDNs, and host paths.
+  const searchOut = redactHostFingerprintText(stackAndNetworkPayload, { mode: "search" });
+  for (const leaked of [
+    "fe80::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "10.24.0.9",
+    "c0a8:0101",
+    "fixture-node.internal",
+    "/mnt/c/Users/",
+    "C:/users/",
+  ]) {
+    expect(searchOut).not.toContain(leaked);
+  }
+  expect(searchOut).toContain("Peer was ⟦redacted⟧. Link ⟦redacted⟧.");
+  expect(searchOut).toContain("GET /users/profile 200 OK");
+  expect(searchOut).toContain("http://[2001:db8::1]:8080/ok");
+  expect(searchOut).toContain("http://192.0.2.10:8080/health");
+});
