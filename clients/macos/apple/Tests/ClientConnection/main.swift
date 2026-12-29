@@ -2939,8 +2939,8 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     precondition(store.provider(forThread: store.activeThread)?.isReauthRequired == false)
     precondition(store.provider(forThread: store.activeThread)?.threadAuthNotice == nil)
 
-    // Scenario A: Async send captures requestProviderInstanceId at send start; switching model mid-flight
-    // must keep the 401 error bound to the originating provider ("codex"), never rebinding to "claudeAgent".
+    // Scenario A: Client send errors without an authoritative server provider ID stay unbound (originProviderInstanceId == nil),
+    // so mid-flight model switches or environment HTTP 401s are never misattributed or silently auto-cleared.
     let claudeProvider = FfiProviderEntry(
         instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", enabled: true,
         installed: true, version: "1.0.0", status: "ready", message: nil,
@@ -2958,7 +2958,7 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     core.setSendError(NSError(domain: "Fixture", code: 401, userInfo: [NSLocalizedDescriptionKey: "HTTP 401 unauthorized"]))
     let inFlightSend = store.sendCurrentMessage(on: sendVisit)!
     await asyncGate.waitUntilStarted()
-    // Simulate user switching thread model to claudeAgent before codex's 401 returns.
+    // Simulate user switching thread model to claudeAgent before the 401 returns.
     obs.onThreadUpdated(view: .init(
         visitId: store.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 2,
         activeRunId: nil, activeRunStatus: nil, providerInstanceId: "claudeAgent", modelLabel: "claude-sonnet",
@@ -2973,7 +2973,12 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     await inFlightSend.value
     core.setSendError(nil)
     precondition(store.primaryError?.contains("401") == true)
-    precondition(store.primaryAuthErrorState?.originProviderInstanceId == "codex", "mid-flight model switch must preserve codex as error origin")
+    precondition(store.primaryAuthErrorState == nil, "send errors without authoritative server provider ID must not guess origin provider")
+    obs.onConfigUpdated(providers: [recoveredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
+    precondition(store.primaryError?.contains("401") == true, "unbound 401 send error must not be silently auto-cleared by provider catalog updates")
+    obs.onConfigUpdated(providers: [expiredCodex, claudeProvider], quotaAccounts: [])
+    await drainObserver()
     store.clearPrimaryError()
 
     // Scenario B: Offline pending thread error preserves originProviderInstanceId across leaving and reopening the thread

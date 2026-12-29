@@ -667,10 +667,6 @@ extension ClientStore {
         let threadId = origin.thread
         let text = session.draft.text
         let sendImages = session.images
-        let targetThread = secondary ? secondaryThread : activeThread
-        let requestProviderInstanceId = (targetThread?.threadId == threadId)
-            ? resolvedProviderInstanceId(forThread: targetThread)
-            : nil
         let generation = connectionGeneration
         return Task {
             guard self.connectionGeneration == generation,
@@ -701,11 +697,13 @@ extension ClientStore {
                 if self.connectionGeneration == generation,
                    self.activeProfile?.environmentId == environmentId,
                    !(error is CancellationError) {
+                    // Draft writes, attachment uploads (environment HTTP auth), and dispatch calls without
+                    // an authoritative server provider ID stay unbound so they are never misattributed.
                     self.reportThreadError(
                         error.localizedDescription,
                         for: origin,
                         secondary: secondary,
-                        originProviderInstanceId: requestProviderInstanceId
+                        originProviderInstanceId: nil
                     )
                 }
             }
@@ -1250,6 +1248,7 @@ extension ClientStore {
             modeName = "start_immediately"
             targetRun = nil
         }
+        let origin = targetEnv.map { ComposerDraftState.Origin(environment: $0, thread: threadId) }
         Task {
             do {
                 try await runTypedCore(environmentId: targetEnv, on: generation) { core, env in
@@ -1268,7 +1267,16 @@ extension ClientStore {
                 guard connectionGeneration == generation,
                       activeProfile?.environmentId == targetEnv,
                       !(error is CancellationError) else { return }
-                showPaneError(Self.friendlyError(error), secondary: secondary)
+                if let origin {
+                    reportThreadError(
+                        Self.friendlyError(error),
+                        for: origin,
+                        secondary: secondary,
+                        originProviderInstanceId: nil
+                    )
+                } else {
+                    showPaneError(Self.friendlyError(error), secondary: secondary, originProviderInstanceId: nil)
+                }
             }
         }
     }

@@ -218,10 +218,17 @@ private struct WorkspaceSessionPane: View {
             let paneAuthErrorState = isPrimary ? store.primaryAuthErrorState : store.secondaryAuthErrorState
             let threadProvider = store.provider(forThread: thread)
             let threadNotice = threadProvider?.threadAuthNotice
+            let visibleThreadNotice: ThreadProviderAuthNotice? = {
+                guard let threadNotice,
+                      dismissedProviderNotices[threadNotice.instanceId] != threadNotice.dismissSignature else {
+                    return nil
+                }
+                return threadNotice
+            }()
             let suppressDuplicateAuthError = ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
                 paneError: paneError,
                 paneErrorOriginProviderId: paneAuthErrorState?.originProviderInstanceId,
-                threadProviderNotice: threadNotice
+                threadProviderNotice: visibleThreadNotice
             )
             if let error = paneError, !suppressDuplicateAuthError {
                 let errorMatchesAuthExpiry = ProviderAuthHealth.isAuthExpiredMessage(error)
@@ -293,8 +300,7 @@ private struct WorkspaceSessionPane: View {
                 }
             }
             if let threadProvider,
-               let notice = threadNotice,
-               dismissedProviderNotices[notice.instanceId] != notice.dismissSignature {
+               let notice = visibleThreadNotice {
                 providerAuthBanner(notice: notice, provider: threadProvider)
             }
             if let thread, let visit = draft.visit {

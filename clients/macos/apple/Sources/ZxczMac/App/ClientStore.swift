@@ -2215,7 +2215,6 @@ final class ClientStore {
         let submission = reserved.submission
         let pendingSave = reserved.pendingSave
         let steerRunId = thread.steerableRunId
-        let requestProviderInstanceId = resolvedProviderInstanceId(forThread: thread)
         let generation = connectionGeneration
         let debouncer = secondary ? secondaryDraftDebouncer : primaryDraftDebouncer
 
@@ -2265,7 +2264,7 @@ final class ClientStore {
                         Self.friendlyError(error),
                         for: visit.origin,
                         secondary: secondary,
-                        originProviderInstanceId: requestProviderInstanceId
+                        originProviderInstanceId: nil
                     )
                 }
                 return
@@ -2309,7 +2308,7 @@ final class ClientStore {
                         Self.friendlyError(error),
                         for: visit.origin,
                         secondary: secondary,
-                        originProviderInstanceId: requestProviderInstanceId
+                        originProviderInstanceId: nil
                     )
                 }
             }
@@ -2437,11 +2436,6 @@ final class ClientStore {
         }
         let capturedSecondaryVisit = secondaryVisitId
         let origin = threadId.map { ComposerDraftState.Origin(environment: environment, thread: $0) }
-        let requestProviderInstanceId: String? = {
-            let targetThread = secondary ? secondaryThread : activeThread
-            guard let targetThread, threadId == nil || targetThread.threadId == threadId else { return nil }
-            return resolvedProviderInstanceId(forThread: targetThread)
-        }()
         let reportFailure: (Error) -> Void = { error in
             onFailureOrStale?()
             let friendly = Self.friendlyError(error)
@@ -2452,13 +2446,13 @@ final class ClientStore {
                     friendly,
                     for: origin,
                     secondary: secondary,
-                    originProviderInstanceId: requestProviderInstanceId
+                    originProviderInstanceId: nil
                 )
             } else if !secondary || self.secondaryVisitId == capturedSecondaryVisit {
                 self.showPaneError(
                     friendly,
                     secondary: secondary,
-                    originProviderInstanceId: requestProviderInstanceId
+                    originProviderInstanceId: nil
                 )
             }
         }
