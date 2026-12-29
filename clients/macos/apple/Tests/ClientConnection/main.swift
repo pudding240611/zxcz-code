@@ -2830,7 +2830,13 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     let settingsHold = Gate()
     core.settingsByEnv = ["A": #"{}"#]
     core.settingsGate = settingsHold
-    let store = try ClientStore(core: core, credentials: vault, autoConnectFirstProfile: false)
+    let sharedConsumedRegistry = ConsumedProviderErrorRegistry()
+    let store = try ClientStore(
+        core: core,
+        credentials: vault,
+        autoConnectFirstProfile: false,
+        consumedProviderErrors: sharedConsumedRegistry
+    )
     store.connectProfile(a)
     let obs = core.observers.last!
     obs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
@@ -3061,9 +3067,11 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
     await drainObserver()
     precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState?.originProviderInstanceId == "codex")
 
-    // An unbound environment HTTP 401 with identical text must NOT be cleared when projection providerError drops to nil.
-    store.showPaneError(newerAuthErr.message, secondary: false, originProviderInstanceId: nil)
-    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState == nil)
+    // An unbound environment HTTP 401 must NOT be overwritten when a subsequent delta replays
+    // the same already-observed projected error, AND must NOT be cleared when projection drops to nil.
+    let envHttp401 = "HTTP 401 unauthorized (environment session)"
+    store.showPaneError(envHttp401, secondary: false, originProviderInstanceId: nil)
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil)
     obs.onThreadDelta(delta: .init(
         visitId: store.selectedVisitId!,
         threadId: "t1",
@@ -3074,13 +3082,111 @@ private func checkProviderAuthExpiryAndRecovery() async throws {
             runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
             latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
             subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: newerAuthErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil, "replaying an already-observed projected error must not overwrite an unbound env HTTP 401")
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 8, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
             providerError: nil
         ),
         removedItemIds: [], upserts: [], textAppends: []
     ))
     await drainObserver()
-    precondition(store.primaryError == newerAuthErr.message && store.primaryAuthErrorState == nil, "unbound env 401 must never be cleared by projection")
+    precondition(store.primaryError == envHttp401 && store.primaryAuthErrorState == nil, "unbound env 401 must never be cleared by projection")
     store.clearPrimaryError()
+
+    // Non-auth projected error clears cleanly when retry succeeds and projection returns to nil.
+    let transientRateLimitErr = FfiThreadProviderError(
+        eventKey: "run-error:run-3:item-err-3:2026-12-28T20:06:00Z",
+        providerInstanceId: "codex",
+        message: "Rate limit exceeded; retry in 30s",
+        updatedAt: "2026-12-28T20:06:00Z"
+    )
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 9, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: transientRateLimitErr
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == transientRateLimitErr.message && store.primaryAuthErrorState == nil)
+    obs.onThreadDelta(delta: .init(
+        visitId: store.selectedVisitId!,
+        threadId: "t1",
+        metadata: .init(
+            title: "T1", status: .live, sequence: 10, activeRunId: nil, activeRunStatus: nil,
+            providerInstanceId: "codex", modelLabel: "gpt-5",
+            modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+            runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+            latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, pendingRequests: [],
+            subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+            providerError: nil
+        ),
+        removedItemIds: [], upserts: [], textAppends: []
+    ))
+    await drainObserver()
+    precondition(store.primaryError == nil, "non-auth projected error must clear when retry succeeds and projection drops to nil")
+
+    // Detached thread window (fresh ClientStore sharing the process-wide ConsumedProviderErrorRegistry)
+    // must NOT re-pop the already-recovered historical error when reopened.
+    let detachedCore = Core(noPointer: .init())
+    let detachedHarness = MemoryKeychain()
+    let detachedVault = detachedHarness.store
+    let detachedProfile = try seed("A", in: detachedVault)
+    detachedCore.settingsByEnv = ["A": #"{}"#]
+    let detachedStore = try ClientStore(
+        core: detachedCore,
+        credentials: detachedVault,
+        autoConnectFirstProfile: false,
+        consumedProviderErrors: sharedConsumedRegistry
+    )
+    detachedStore.connectProfile(detachedProfile)
+    let detachedObs = detachedCore.observers.last!
+    detachedObs.onConnectionChanged(state: .live(environmentId: "A", serverVersion: "1.0"))
+    detachedObs.onSidebarUpdated(view: FfiSidebarViewModel(
+        status: .live, snapshotSequence: 1, generation: 1,
+        projects: [FfiProjectRow(id: "p1", title: "Remote App", workspaceRoot: "/remote/workspace", pinned: false, archived: false, activeThreadCount: 1)],
+        threads: [
+            .init(id: "t1", projectId: "p1", title: "T1", status: "idle", isLiveRun: false,
+                  isUnread: false, pinned: false, settled: false, archived: false, snoozedUntil: nil,
+                  pendingRequestId: nil, pendingRequestKind: nil, pendingRequest: nil,
+                  latestMessagePreview: nil, branch: nil, worktreePath: nil, visibleItemCount: 0, updatedAt: nil),
+        ],
+        hud: FfiHudSummary(activeRunCount: 0, pendingApprovalCount: 0, pendingInputCount: 0, unreadThreadCount: 0)
+    ))
+    await drainObserver()
+    await detachedStore.selectThread("t1")?.value
+    detachedObs.onThreadUpdated(view: .init(
+        visitId: detachedStore.selectedVisitId!, threadId: "t1", title: "T1", status: .live, sequence: 1,
+        activeRunId: nil, activeRunStatus: nil, providerInstanceId: "codex", modelLabel: "gpt-5",
+        modelSelection: .init(instanceId: "codex", provider: "codex", model: "gpt-5", options: []),
+        runtimeMode: "auto", interactionMode: "default", branch: nil, worktreePath: nil,
+        latestRunOutputChars: 0, telemetry: emptyTurnTelemetry, rows: [], pendingRequests: [],
+        subagents: [], queuedRuns: [], hasMoreHistory: false, historyCursor: nil,
+        providerError: authoritativeAuthErr
+    ))
+    await drainObserver()
+    precondition(detachedStore.primaryError == nil, "reopened detached window ClientStore must not re-pop consumed historical provider error")
+    detachedStore.disconnect()
 
     // Scenario A: Client send errors without an authoritative server provider ID stay unbound (originProviderInstanceId == nil),
     // so mid-flight model switches or environment HTTP 401s are never misattributed or silently auto-cleared.

@@ -50,6 +50,37 @@ final class PairingAttempt: @unchecked Sendable {
     fileprivate func invalidate() { lock.withLock { mayStart = false } }
 }
 
+struct ThreadProviderErrorFingerprint: Hashable, Sendable {
+    let environmentId: String
+    let threadId: String
+    let eventKey: String
+}
+
+/// Process-wide registry of projected provider errors that have already been recovered or
+/// dismissed, shared across the main window and detached thread windows so closing and
+/// reopening a detached window does not re-pop a historical error. Tests can inject an
+/// isolated instance to avoid cross-test interference.
+@MainActor
+final class ConsumedProviderErrorRegistry {
+    static let shared = ConsumedProviderErrorRegistry()
+    private var consumed: Set<ThreadProviderErrorFingerprint> = []
+    private var insertionOrder: [ThreadProviderErrorFingerprint] = []
+    private let maxEntries = 512
+
+    func contains(_ fingerprint: ThreadProviderErrorFingerprint) -> Bool {
+        consumed.contains(fingerprint)
+    }
+
+    func record(_ fingerprint: ThreadProviderErrorFingerprint) {
+        guard consumed.insert(fingerprint).inserted else { return }
+        insertionOrder.append(fingerprint)
+        if insertionOrder.count > maxEntries {
+            let evicted = insertionOrder.removeFirst()
+            consumed.remove(evicted)
+        }
+    }
+}
+
 private final class NotificationToken: @unchecked Sendable {
     private let observer: NSObjectProtocol
     init(_ observer: NSObjectProtocol) { self.observer = observer }
@@ -236,6 +267,7 @@ final class ClientStore {
         didSet {
             if primaryError == nil {
                 primaryAuthErrorState = nil
+                primaryActiveProjectedProviderError = nil
             }
         }
     }
@@ -243,23 +275,27 @@ final class ClientStore {
         didSet {
             if secondaryError == nil {
                 secondaryAuthErrorState = nil
+                secondaryActiveProjectedProviderError = nil
             }
         }
     }
     private(set) var primaryAuthErrorState: BoundPaneAuthErrorState?
     private(set) var secondaryAuthErrorState: BoundPaneAuthErrorState?
-    private struct ThreadProviderErrorFingerprint: Hashable {
-        let environmentId: String
-        let threadId: String
-        let eventKey: String
+    private struct ObservedProjectedError: Equatable {
+        let visitId: UInt64
+        let fingerprint: ThreadProviderErrorFingerprint
     }
     private struct ActiveProjectedProviderError: Equatable {
         let fingerprint: ThreadProviderErrorFingerprint
         let originProviderInstanceId: String
+        let message: String
+        let isAuthExpiry: Bool
     }
+    @ObservationIgnored private var primaryObservedProjectedError: ObservedProjectedError?
+    @ObservationIgnored private var secondaryObservedProjectedError: ObservedProjectedError?
     @ObservationIgnored private var primaryActiveProjectedProviderError: ActiveProjectedProviderError?
     @ObservationIgnored private var secondaryActiveProjectedProviderError: ActiveProjectedProviderError?
-    @ObservationIgnored private var consumedProviderErrors: Set<ThreadProviderErrorFingerprint> = []
+    @ObservationIgnored private let consumedProviderErrors: ConsumedProviderErrorRegistry
     private(set) var isLoadingOlderHistory = false
     private(set) var isLoadingOlderSecondaryHistory = false
     private(set) var olderHistoryError: String?
@@ -484,8 +520,17 @@ final class ClientStore {
     }
 
     #if canImport(Security)
-    convenience init(core: ZxczClientCore, autoConnectFirstProfile: Bool = true) throws {
-        try self.init(core: core, credentials: .system, autoConnectFirstProfile: autoConnectFirstProfile)
+    convenience init(
+        core: ZxczClientCore,
+        autoConnectFirstProfile: Bool = true,
+        consumedProviderErrors: ConsumedProviderErrorRegistry = .shared
+    ) throws {
+        try self.init(
+            core: core,
+            credentials: .system,
+            autoConnectFirstProfile: autoConnectFirstProfile,
+            consumedProviderErrors: consumedProviderErrors
+        )
     }
     #endif
 
@@ -494,10 +539,12 @@ final class ClientStore {
         credentials: LoginKeychainStore,
         autoConnectFirstProfile: Bool = true,
         draftDebounceNanoseconds: UInt64 = DraftSaveDebouncer.defaultDebounceNanoseconds,
-        draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds
+        draftMaxWaitNanoseconds: UInt64 = DraftSaveDebouncer.defaultMaxWaitNanoseconds,
+        consumedProviderErrors: ConsumedProviderErrorRegistry = .shared
     ) throws {
         self.core = core
         self.credentials = credentials
+        self.consumedProviderErrors = consumedProviderErrors
         let queue = DispatchQueue(label: "dev.zxcz.code.draft-save", qos: .utility)
         self.draftWriterQueue = queue
         let persisted = PersistedDraftVersions()
@@ -677,6 +724,10 @@ final class ClientStore {
         pendingProviderAuthInstanceId = nil
         pendingProviderAuthOpenSheet = false
         pendingProviderAuthAutoStart = false
+        primaryObservedProjectedError = nil
+        secondaryObservedProjectedError = nil
+        primaryActiveProjectedProviderError = nil
+        secondaryActiveProjectedProviderError = nil
         serverKeybindings = []
         let defaultBindings = MenuShortcutResolver.resolve(serverRules: [])
         resolvedMenuBindings = defaultBindings
@@ -2128,7 +2179,7 @@ final class ClientStore {
                     if let active = primaryActiveProjectedProviderError,
                        active.originProviderInstanceId == state.originProviderInstanceId
                     {
-                        consumedProviderErrors.insert(active.fingerprint)
+                        consumedProviderErrors.record(active.fingerprint)
                     }
                     primaryActiveProjectedProviderError = nil
                     primaryAuthErrorState = nil
@@ -2152,7 +2203,7 @@ final class ClientStore {
                     if let active = secondaryActiveProjectedProviderError,
                        active.originProviderInstanceId == state.originProviderInstanceId
                     {
-                        consumedProviderErrors.insert(active.fingerprint)
+                        consumedProviderErrors.record(active.fingerprint)
                     }
                     secondaryActiveProjectedProviderError = nil
                     secondaryAuthErrorState = nil
@@ -2191,7 +2242,7 @@ final class ClientStore {
 
     func clearPrimaryError() {
         if let active = primaryActiveProjectedProviderError {
-            consumedProviderErrors.insert(active.fingerprint)
+            consumedProviderErrors.record(active.fingerprint)
             primaryActiveProjectedProviderError = nil
         }
         primaryError = nil
@@ -2199,7 +2250,7 @@ final class ClientStore {
 
     func clearSecondaryError() {
         if let active = secondaryActiveProjectedProviderError {
-            consumedProviderErrors.insert(active.fingerprint)
+            consumedProviderErrors.record(active.fingerprint)
             secondaryActiveProjectedProviderError = nil
         }
         secondaryError = nil
@@ -2784,9 +2835,32 @@ final class ClientStore {
         environmentId: String,
         secondary: Bool
     ) {
-        // Projection updates only surface new authoritative provider errors; they never clear
-        // unbound environment errors (originProviderInstanceId == nil) or unrecovered auth errors.
-        guard thread.status == .live, let next = thread.providerError else { return }
+        guard thread.status == .live else { return }
+        guard let next = thread.providerError else {
+            // When projection drops to nil (e.g. retry succeeded), clear ONLY a currently
+            // displayed non-auth projected error. Never clear unrecovered auth-expiry errors
+            // (which wait for confirmed origin provider recovery) or unbound environment errors.
+            if secondary {
+                secondaryObservedProjectedError = nil
+                if let active = secondaryActiveProjectedProviderError,
+                   !active.isAuthExpiry,
+                   secondaryAuthErrorState == nil,
+                   secondaryError == active.message
+                {
+                    setPaneError(nil, secondary: true)
+                }
+            } else {
+                primaryObservedProjectedError = nil
+                if let active = primaryActiveProjectedProviderError,
+                   !active.isAuthExpiry,
+                   primaryAuthErrorState == nil,
+                   primaryError == active.message
+                {
+                    setPaneError(nil, secondary: false)
+                }
+            }
+            return
+        }
         let resolvedEventKey = next.eventKey.isEmpty
             ? "\(next.providerInstanceId)|\(next.updatedAt)|\(next.message)"
             : next.eventKey
@@ -2796,12 +2870,20 @@ final class ClientStore {
             eventKey: resolvedEventKey
         )
         guard !consumedProviderErrors.contains(fingerprint) else { return }
-        let currentActive = secondary ? secondaryActiveProjectedProviderError : primaryActiveProjectedProviderError
-        if currentActive?.fingerprint == fingerprint { return }
+        let observed = ObservedProjectedError(visitId: thread.visitId, fingerprint: fingerprint)
+        let previousObserved = secondary ? secondaryObservedProjectedError : primaryObservedProjectedError
+        if previousObserved == observed { return }
+        if secondary {
+            secondaryObservedProjectedError = observed
+        } else {
+            primaryObservedProjectedError = observed
+        }
         let origin = ComposerDraftState.Origin(environment: environmentId, thread: thread.threadId)
         let activeProjected = ActiveProjectedProviderError(
             fingerprint: fingerprint,
-            originProviderInstanceId: next.providerInstanceId
+            originProviderInstanceId: next.providerInstanceId,
+            message: next.message,
+            isAuthExpiry: ProviderAuthHealth.isAuthExpiredMessage(next.message)
         )
         if composer.visit?.origin == origin {
             pendingThreadErrors.removeValue(forKey: origin)
