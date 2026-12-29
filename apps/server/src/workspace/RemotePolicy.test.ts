@@ -3875,6 +3875,10 @@ it("resolves headerless indented JS multiline comment diff ambiguity without poi
       `  const total = a\n- /*\n+ [1, ${numericId}]\n  */ /i/.test(s); const ids = [1, ${numericId}];`,
       `  const total = a\n- /*\n+ [1, ⟦redacted⟧]\n  */ /i/.test(s); const ids = [1, ${numericId}];`,
     ],
+    [
+      `  const x = a\n+ /*\n  */ b;\n  const y = [\n- ${numericId}\n  ];`,
+      `  const x = a\n+ /*\n  */ b;\n  const y = [\n- ⟦redacted⟧\n  ];`,
+    ],
   ];
   for (const [sample, expected] of indentedSlashAfterCloseCases) {
     for (const mode of ["source", "search"] as const) {
@@ -3944,6 +3948,10 @@ it("resolves headerless indented JS multiline comment diff ambiguity without poi
     [
       `  const output = count\n- + /* removed explanation\n  */[1, ${numericId}] / + 2;\n- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
       `  const output = count\n- + /* removed explanation\n  */[1, ⟦redacted⟧] / + 2;\n- /* comment continues\n+ const ids = [1, ${numericId}]; /* replacement */`,
+    ],
+    [
+      `- /* old comment */\n+ const ids = [1, ${numericId}];\n  const next = a\n+ /*\n  [1, ${numericId}]\n  */ b;`,
+      `- /* old comment */\n+ const ids = [1, ${numericId}];\n  const next = a\n+ /*\n  [1, ⟦redacted⟧]\n  */ b;`,
     ],
   ];
   for (const [sample, expected] of realHeaderlessDiffCases) {
@@ -4034,9 +4042,12 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
   const payload = [
     "mixed_ula=[fd12:1:2:3:4:5:192.0.2.7] mixed_priv=[fd12:1:2:3:4:5:10.0.0.7] mixed_ll=[fe80::192.0.2.7]",
     "mixed_doc=[2001:db8::192.0.2.7] mixed_doc_full=[2001:db8:1:2:3:4:192.0.2.7] mixed_doc_priv=[2001:db8::10.16.0.1]",
+    "doc_zone=[2001:db8::1%25fixture%2Dprivate-zone] mapped_doc_zone=[::ffff:192.0.2.10%25fixture%2Dprivate-zone] loop_zone=[::1%25fixture%2Dprivate-zone] full_loop_zone=[0:0:0:0:0:0:0:1%25fixture]",
+    "HostName: [::ffff:192.0.2.10%25fixture%2Dprivate-zone]",
     "pct_zone=[fe80::1%25fixture%2Dprivate-zone] mapped_pct=[::ffff:192.168.1.1%25fixture%2Dprivate-zone]",
     "pct_dots=[fe80::1%25fixture%2Dzone..tail] mapped_dots=[::ffff:192.168.1.1%25fixture%2Dzone..tail]",
     "HostName: 2abc: status",
+    `HostName: ${"fixture-label-a".repeat(3)}.${"fixture-label-b".repeat(3)}.region-01.example.org`,
     "HostName: 192.0.2.999",
     "HostName: sandbox-workstation",
     "HostName: [2abc: status]",
@@ -4045,6 +4056,9 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
     "HostName: localhost.",
     "HostName: sandbox.",
     "    at runSpaceWsl (/mnt/c/Users/Fixture User/main.ts:19:4)",
+    "    at runParenUser (/mnt/c/Users/Fixture (QA) User/main.ts:19:4)",
+    `    at runLong (/mnt/c/Users/Fixture User/${"x".repeat(260)}.ts:19:4)`,
+    "inline_paren=(/mnt/c/Users/fixture-user/main.ts is missing) inline_status=(/home/fixture-user/main.ts is missing:404)",
     "    at /mnt/c/Users/Fixture User/My Repo/my file.ts:19:4",
     'quoted_apos="/mnt/c/Users/O\'Brien/fixture.ts"',
     "/mnt/c/Users/fixture-user/main.ts loaded successfully",
@@ -4053,6 +4067,9 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
     "    at runWinUpper (C:\\USERS\\Fixture User\\app\\main.ts:19:4)",
     "    at runWinUrlUpper (FILE:///C:/USERS/fixture-user/work/app/main.ts:9:3)",
     "query_url=wss://example.com?topic=fixture@public.example:item hash_url=https://example.com#section=fixture@public.example:item",
+    "semi_query=https://example.com/path?a=1;topic=fixture@public.example:item",
+    "semi_part=url=https://example.com/path;part?topic=fixture@public.example:item",
+    "bare_semi_scp=https://example.com/path;scp=fixture@public.example:item",
     "url=https://example.com/path;scp=fixture@public.example:item",
     "cred_url=wss://fixture-user@[fe80::1%25fixture%2Dprivate-zone]:443/ws?topic=a@b",
     "scp=fixture-user@fixture-box.internal:org/repo.git",
@@ -4069,9 +4086,13 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
     "%2Dprivate-zone",
     "..tail",
     "2abc",
+    "fixture-label-a",
+    "fixture-label-b",
+    "region-01.example.org",
     "192.0.2.999",
     "sandbox-workstation",
     "Fixture User",
+    "Fixture (QA) User",
     "O'Brien",
     "'Brien",
     "/mnt/c/Users/",
@@ -4087,6 +4108,10 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
   expect(strictOut).toContain("mixed_doc=[2001:db8::192.0.2.7]");
   expect(strictOut).toContain("mixed_doc_full=[2001:db8:1:2:3:4:192.0.2.7]");
   expect(strictOut).toContain("mixed_doc_priv=[2001:db8::10.16.0.1]");
+  expect(strictOut).toContain(
+    "doc_zone=[2001:db8::1%⟦redacted⟧] mapped_doc_zone=[::ffff:192.0.2.10%⟦redacted⟧] loop_zone=[::1%⟦redacted⟧] full_loop_zone=[0:0:0:0:0:0:0:1%⟦redacted⟧]",
+  );
+  expect(strictOut).toContain("HostName: [::ffff:192.0.2.10%⟦redacted⟧]");
   expect(strictOut).toContain("HostName: ⟦redacted⟧: status");
   expect(strictOut).toContain("HostName: ⟦redacted⟧\n");
   expect(strictOut).toContain("Host Name: 2001:db8::1");
@@ -4094,6 +4119,11 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
   expect(strictOut).toContain("HostName: localhost.");
   expect(strictOut).toContain("HostName: sandbox.");
   expect(strictOut).toContain("at runSpaceWsl (⟦redacted⟧:19:4)");
+  expect(strictOut).toContain("at runParenUser (⟦redacted⟧:19:4)");
+  expect(strictOut).toContain("at runLong (⟦redacted⟧:19:4)");
+  expect(strictOut).toContain(
+    "inline_paren=(⟦redacted⟧ is missing) inline_status=(⟦redacted⟧ is missing:404)",
+  );
   expect(strictOut).toContain("at ⟦redacted⟧:19:4");
   expect(strictOut).toContain('quoted_apos="⟦redacted⟧"');
   expect(strictOut).toContain("⟦redacted⟧ loaded successfully");
@@ -4103,6 +4133,13 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
   expect(strictOut).toContain("at runWinUrlUpper (FILE:///⟦redacted⟧:9:3)");
   expect(strictOut).toContain("query_url=wss://example.com?topic=fixture@public.example:item");
   expect(strictOut).toContain("hash_url=https://example.com#section=fixture@public.example:item");
+  expect(strictOut).toContain(
+    "semi_query=https://example.com/path?a=1;topic=fixture@public.example:item",
+  );
+  expect(strictOut).toContain(
+    "semi_part=url=https://example.com/path;part?topic=fixture@public.example:item",
+  );
+  expect(strictOut).toContain("bare_semi_scp=https://example.com/path;scp=⟦redacted⟧:item");
   expect(strictOut).toContain("url=https://example.com/path;scp=⟦redacted⟧:item");
   expect(strictOut).toContain("cred_url=wss://⟦redacted⟧/ws?topic=a@b");
   expect(strictOut).toContain("scp=⟦redacted⟧:org/repo.git");
@@ -4140,6 +4177,12 @@ it("handles mixed IPv4-tail IPv6, percent-encoded zone IDs, HostName false exemp
   const unmatchedClosePlaceholders = "⟧a@ ".repeat(4_000);
   expect(redactHostFingerprintText(unmatchedClosePlaceholders, { mode: "strict" })).toBe(
     unmatchedClosePlaceholders,
+  );
+
+  // Bracketed HostName without closing `]` must not exhibit exponential regex backtracking.
+  const openBracketPlaceholders = `HostName: [${"⟦redacted⟧".repeat(2_000)}`;
+  expect(redactHostFingerprintText(openBracketPlaceholders, { mode: "strict" })).toBe(
+    openBracketPlaceholders,
   );
 });
 

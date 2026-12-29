@@ -125,12 +125,36 @@ function isSafeIpv6Groups(groups: ReadonlyArray<number>): boolean {
   ) {
     return true;
   }
+  // Safe/documentation IPv4-mapped IPv6 ::ffff:127.0.0.1, ::ffff:192.0.2.x, etc.
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return SAFE_IPV4_LITERAL.test(ipv4);
+  }
   return false;
 }
 
 function isCompleteSafeIpv6Literal(candidate: string): boolean {
   const groups = parseIpv6To16BitGroups(candidate);
   return groups !== undefined && isSafeIpv6Groups(groups);
+}
+const LOOPBACK_IPV6_WITH_ZONE_LITERAL = new RegExp(
+  `(?<![A-Za-z0-9:])((?:(?:0{1,4}:){7}0{0,3}[01]|(?:0{1,4}:){1,6}:(?:0{1,4}:){0,5}0{0,3}[01]?|::(?:0{1,4}:){0,6}0{0,3}[01]?))(${IPV6_ZONE_ID})(?![A-Za-z0-9])`,
+  "gi",
+);
+
+function preserveSafeIpv6RedactZone(match: string, replacer: (raw: string) => string): string {
+  const zoneIdx = match.indexOf("%");
+  if (zoneIdx === -1) return match;
+  return `${match.slice(0, zoneIdx)}%${replacer(match.slice(zoneIdx + 1))}`;
 }
 // Disjoint placeholder atom so partial binding substitutions inside composite hosts/users stay matchable without backtracking.
 const REDACTED_NONWORD_ATOM = "(?:⟦redacted(?:#\\d+)?⟧|\\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\\u0002)";
@@ -145,8 +169,9 @@ const HOSTNAME_ASSIGNMENT = new RegExp(
   `\\b(hostname|HOSTNAME|fqdn|FQDN|computername|COMPUTERNAME|runner_host|RUNNER_HOST)=(?!=)(?!localhost\\b|127\\.0\\.0\\.1\\b|\\$)(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+`,
   "g",
 );
+const HOST_DOT_WORD = `(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_-])*(?:\\.(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_-])+)*`;
 const HOST_PROBE_LABEL = new RegExp(
-  `\\b((?:Static|Transient|Pretty)[ \\t]+hostname|LocalHostName|ComputerName|HostName|Hostname|Host[ \\t]+Name)([ \\t]*:[ \\t]*)(?!(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|sandbox)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]))(\\[(?:${REDACTED_NONWORD_ATOM}|[^\\r\\n\\]])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_])(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9 ._-]){0,62}(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9_-]))`,
+  `\\b((?:Static|Transient|Pretty)[ \\t]+hostname|LocalHostName|ComputerName|HostName|Hostname|Host[ \\t]+Name)([ \\t]*:[ \\t]*)(?!(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|sandbox)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]))(\\[[^\\r\\n\\]]+\\]|${HOST_DOT_WORD}(?:[ ]${HOST_DOT_WORD}){0,6})`,
   "g",
 );
 const HOST_MACHINE_ID_LABEL =
@@ -175,7 +200,7 @@ function matchRedactedAtomAt(text: string, idx: number): number {
   return matched ? idx + matched[0].length : -1;
 }
 
-const SCP_TOKEN_DELIM = /[\s"'<>(),;]/;
+const SCP_HARD_URL_DELIM = /[\s"'<>()]/;
 
 function matchRedactedAtomEndingAt(text: string, end: number, minStart: number): number {
   if (end <= minStart) return -1;
@@ -209,24 +234,35 @@ function redactScpIdentitiesLinear(
   let searchFrom = 0;
   let lastAtIdx = -1;
   let tokenScanPos = 0;
-  let currentTokenHasUrlScheme = false;
+  let urlState: "none" | "authority_or_path" | "after_path_sep" | "query_or_frag" = "none";
   while (searchFrom < text.length) {
     const atIdx = text.indexOf("@", searchFrom);
     if (atIdx === -1) break;
     while (tokenScanPos < atIdx) {
       const ch = text[tokenScanPos]!;
-      if (SCP_TOKEN_DELIM.test(ch)) {
-        currentTokenHasUrlScheme = false;
-      } else if (
-        !currentTokenHasUrlScheme &&
-        ch === ":" &&
-        tokenScanPos + 2 < atIdx &&
-        text[tokenScanPos + 1] === "/" &&
-        text[tokenScanPos + 2] === "/" &&
-        tokenScanPos > 0 &&
-        /[A-Za-z0-9+.-]/.test(text[tokenScanPos - 1]!)
-      ) {
-        currentTokenHasUrlScheme = true;
+      if (SCP_HARD_URL_DELIM.test(ch)) {
+        urlState = "none";
+      } else if (urlState === "none") {
+        if (
+          ch === ":" &&
+          tokenScanPos + 2 < atIdx &&
+          text[tokenScanPos + 1] === "/" &&
+          text[tokenScanPos + 2] === "/" &&
+          tokenScanPos > 0 &&
+          /[A-Za-z0-9+.-]/.test(text[tokenScanPos - 1]!)
+        ) {
+          urlState = "authority_or_path";
+        }
+      } else if (urlState === "authority_or_path") {
+        if (ch === "?" || ch === "#") {
+          urlState = "query_or_frag";
+        } else if (ch === ";" || ch === ",") {
+          urlState = "after_path_sep";
+        }
+      } else if (urlState === "after_path_sep") {
+        if (ch === "?" || ch === "#") {
+          urlState = "query_or_frag";
+        }
       }
       tokenScanPos += 1;
     }
@@ -248,7 +284,8 @@ function redactScpIdentitiesLinear(
     if (
       userStart === atIdx ||
       (userStart > 0 && SCP_LEFT_BOUNDARY_CHAR.test(text[userStart - 1]!)) ||
-      currentTokenHasUrlScheme
+      urlState === "authority_or_path" ||
+      urlState === "query_or_frag"
     ) {
       lastAtIdx = atIdx;
       searchFrom = atIdx + 1;
@@ -372,14 +409,28 @@ const ZERO_UTC_OFFSET = /^[+-]0?0(?::?00)?$/;
 const HOST_PATH_ANCHOR =
   /(?:(?<![A-Za-z0-9_.-])((?:(?:\/System\/Volumes\/Data|\/mnt)?\/(?:home|Users)\/|\/mnt\/[A-Za-z]\/[Uu][Ss][Ee][Rr][Ss]\/))|(?<![A-Za-z0-9_.-])((?:\/root(?=\/|\b)|\/private\/(?:var|tmp|etc)\/[^\s:"'<>\\)]*|\/var\/(?:folders|root)\/[^\s:"'<>\\)]*|\/etc\/(?:timezone|localtime|hosts|passwd|resolv\.conf|hostname))(?:\/[^\s:"'<>\\)]*)?)|(?<![A-Za-z0-9_.\\-]|(?<![Ff][Ii][Ll][Ee]:\/\/)\/)([A-Za-z]:\/[Uu][Ss][Ee][Rr][Ss]\/)|(?<![A-Za-z0-9_./\\-])((?:\\\\\\\\\?\\\\\\\\)?[A-Za-z]:\\\\\\\\[Uu][Ss][Ee][Rr][Ss]\\\\\\\\)|(?<![A-Za-z0-9_./\\-])((?:\\\\\\\\\?\\\\)?[A-Za-z]:\\\\[Uu][Ss][Ee][Rr][Ss]\\\\)|(?<![A-Za-z0-9_./\\-])((?:\\\\\?\\)?[A-Za-z]:\\[Uu][Ss][Ee][Rr][Ss]\\))/g;
 const NEW_PATH_OR_URL_ROOT_AT_TOKEN = /^(?:\/|[A-Za-z]:[\\/]|[a-z][a-z0-9+.-]*:\/\/)/i;
-const STACK_LINE_AT_PREFIX = /^[ \t]*at[ \t]+$/;
+
+function computeStackAtPrefixEnd(text: string, lineStart: number): number {
+  let pos = lineStart;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos += 1;
+  }
+  if (pos + 2 < text.length && text[pos] === "a" && text[pos + 1] === "t") {
+    let wsEnd = pos + 2;
+    while (wsEnd < text.length && (text[wsEnd] === " " || text[wsEnd] === "\t")) {
+      wsEnd += 1;
+    }
+    if (wsEnd > pos + 2) return wsEnd;
+  }
+  return -1;
+}
 
 function scanUserPathEnd(
   text: string,
   pathStart: number,
   afterPrefix: number,
   sep: string,
-  lineStart: number,
+  lineStackAtEnd: number,
 ): number {
   if (afterPrefix >= text.length || /[\s:"'<>)]/.test(text[afterPrefix]!)) {
     return afterPrefix;
@@ -397,17 +448,29 @@ function scanUserPathEnd(
   const openDelim = effectiveStart > 0 ? text[effectiveStart - 1]! : "";
   const isDirectlyQuoted = openDelim === '"' || openDelim === "'";
   const isInStackParens = openDelim === "(";
-  const effectiveLineStart = Math.min(lineStart, effectiveStart);
-  const beforeOnLine = text.slice(effectiveLineStart, effectiveStart);
-  const isStandaloneStackLine = STACK_LINE_AT_PREFIX.test(beforeOnLine);
+  const isStandaloneStackLine = lineStackAtEnd !== -1 && effectiveStart === lineStackAtEnd;
 
   const MAX_UNQUOTED_SPACE_PATH_SCAN = 256;
   let hardEnd = afterPrefix;
   let stoppedAtLineCol = false;
   let sawSpace = false;
+  let parenDepth = 0;
   while (hardEnd < text.length) {
     const ch = text[hardEnd]!;
-    if (ch === "\r" || ch === "\n" || ch === "<" || ch === ">" || ch === ")") break;
+    if (ch === "\r" || ch === "\n" || ch === "<" || ch === ">") break;
+    if (ch === "(") {
+      parenDepth += 1;
+      hardEnd += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) {
+        parenDepth -= 1;
+        hardEnd += 1;
+        continue;
+      }
+      break;
+    }
     if (isDirectlyQuoted) {
       if (ch === openDelim) break;
     } else if (ch === '"') {
@@ -429,7 +492,7 @@ function scanUserPathEnd(
       }
       break;
     }
-    if (!isDirectlyQuoted && !isInStackParens && sawSpace && /[;=,(]/.test(ch)) {
+    if (!isDirectlyQuoted && sawSpace && /[;=,]/.test(ch)) {
       break;
     }
     if (sep === "/" && ch === "\\") break;
@@ -455,23 +518,11 @@ function scanUserPathEnd(
       ) {
         break;
       }
-      if (
-        !isDirectlyQuoted &&
-        !isInStackParens &&
-        wsEnd - afterPrefix > MAX_UNQUOTED_SPACE_PATH_SCAN
-      ) {
+      if (!isDirectlyQuoted && wsEnd - afterPrefix > MAX_UNQUOTED_SPACE_PATH_SCAN) {
         break;
       }
       hardEnd = wsEnd;
       continue;
-    }
-    if (
-      !isDirectlyQuoted &&
-      !isInStackParens &&
-      sawSpace &&
-      hardEnd - afterPrefix > MAX_UNQUOTED_SPACE_PATH_SCAN
-    ) {
-      break;
     }
     hardEnd += 1;
   }
@@ -486,18 +537,29 @@ function scanUserPathEnd(
   const rawTail = text.slice(afterPrefix, trimmedHardEnd);
   const reachedLineEnd =
     hardEnd === text.length || text[hardEnd] === "\r" || text[hardEnd] === "\n";
-  const hasProseBoundary = /[;=,(]/.test(rawTail);
+  const hasProseBoundary = /[;=,]/.test(rawTail) || parenDepth > 0;
+  let validLineColTarget = stoppedAtLineCol;
+  if (!isDirectlyQuoted && validLineColTarget) {
+    const lastSepIdx = rawTail.lastIndexOf(sep);
+    const lastSeg = lastSepIdx === -1 ? rawTail : rawTail.slice(lastSepIdx + sep.length);
+    if (/[ \t]/.test(lastSeg)) {
+      validLineColTarget =
+        /\.[A-Za-z0-9]{1,10}$/.test(lastSeg) && !/\.[A-Za-z0-9]{1,10}[ \t]/.test(lastSeg);
+    }
+  }
+  const isParenthesizedStackFrame =
+    isInStackParens && (validLineColTarget || (lineStackAtEnd !== -1 && text[hardEnd] === ")"));
   if (
     trimmedHardEnd > afterPrefix &&
     (isDirectlyQuoted ||
-      isInStackParens ||
-      (stoppedAtLineCol && !hasProseBoundary) ||
+      (isParenthesizedStackFrame && !hasProseBoundary) ||
+      (validLineColTarget && !hasProseBoundary) ||
       (isStandaloneStackLine && reachedLineEnd && !hasProseBoundary))
   ) {
     return trimmedHardEnd;
   }
 
-  // Unquoted inline prose: allow bounded spaces inside the username segment only when followed by `sep`.
+  // Unquoted inline prose: allow bounded spaces and paired parens inside the username segment only when followed by `sep`.
   const firstSepIdx = rawTail.indexOf(sep);
   if (firstSepIdx > 0) {
     const firstSeg = rawTail.slice(0, firstSepIdx);
@@ -505,13 +567,21 @@ function scanUserPathEnd(
     const afterFirstSep = afterPrefix + firstSepIdx + sep.length;
     if (
       spaceMatches !== null &&
-      spaceMatches.length <= 2 &&
-      !/[;=,(]/.test(firstSeg) &&
+      spaceMatches.length <= 3 &&
+      !/[;=,]/.test(firstSeg) &&
       afterFirstSep < hardEnd &&
       !/[\s:"'<>)]/.test(text[afterFirstSep]!)
     ) {
       let end = afterFirstSep;
-      while (end < hardEnd && !/\s/.test(text[end]!)) {
+      let tailParenDepth = 0;
+      while (end < hardEnd) {
+        const ch = text[end]!;
+        if (/\s/.test(ch)) break;
+        if (ch === "(") tailParenDepth += 1;
+        else if (ch === ")") {
+          if (tailParenDepth > 0) tailParenDepth -= 1;
+          else break;
+        }
         end += 1;
       }
       return end;
@@ -519,7 +589,15 @@ function scanUserPathEnd(
   }
 
   let nonWsEnd = afterPrefix;
-  while (nonWsEnd < hardEnd && !/\s/.test(text[nonWsEnd]!)) {
+  let nonWsParenDepth = 0;
+  while (nonWsEnd < hardEnd) {
+    const ch = text[nonWsEnd]!;
+    if (/\s/.test(ch)) break;
+    if (ch === "(") nonWsParenDepth += 1;
+    else if (ch === ")") {
+      if (nonWsParenDepth > 0) nonWsParenDepth -= 1;
+      else break;
+    }
     nonWsEnd += 1;
   }
   return nonWsEnd;
@@ -535,6 +613,8 @@ function redactHostPathsLinear(
   let cursor = 0;
   let lineScanPos = 0;
   let currentLineStart = 0;
+  let cachedLineStartForAt = -1;
+  let cachedLineStackAtEnd = -1;
   let match: RegExpExecArray | null;
   while ((match = HOST_PATH_ANCHOR.exec(text)) !== null) {
     const start = match.index;
@@ -543,6 +623,10 @@ function redactHostPathsLinear(
         currentLineStart = lineScanPos + 1;
       }
       lineScanPos += 1;
+    }
+    if (cachedLineStartForAt !== currentLineStart) {
+      cachedLineStartForAt = currentLineStart;
+      cachedLineStackAtEnd = computeStackAtPrefixEnd(text, currentLineStart);
     }
     let end = start + match[0].length;
     if (match[2] === undefined) {
@@ -554,7 +638,7 @@ function redactHostPathsLinear(
             : match[5] !== undefined
               ? "\\\\"
               : "\\";
-      const scannedEnd = scanUserPathEnd(text, start, end, sep, currentLineStart);
+      const scannedEnd = scanUserPathEnd(text, start, end, sep, cachedLineStackAtEnd);
       if (scannedEnd === end) {
         continue;
       }
@@ -2458,7 +2542,9 @@ function applyPlainHostFingerprintRedaction(
           const lo = Number.parseInt(hexLo, 16);
           ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
         }
-        if (!ipv4 || SAFE_IPV4_LITERAL.test(ipv4)) return match;
+        if (!ipv4 || SAFE_IPV4_LITERAL.test(ipv4)) {
+          return preserveSafeIpv6RedactZone(match, replacer);
+        }
         if (PRIVATE_OR_CGNAT_IPV4_LITERAL.test(ipv4) || mode === "strict") {
           return replacer(match);
         }
@@ -2471,13 +2557,19 @@ function applyPlainHostFingerprintRedaction(
         if (URL_OR_ENDPOINT_PREFIX_CONTEXT.test(prefix) || CIDR_OR_PORT_SUFFIX.test(suffix)) {
           return replacer(match);
         }
-        return match;
+        return preserveSafeIpv6RedactZone(match, replacer);
       },
     )
     .replace(IPV6_LITERAL, (match) => {
       const groups = parseIpv6To16BitGroups(match);
-      if (!groups || isSafeIpv6Groups(groups)) return match;
+      if (!groups) return match;
+      if (isSafeIpv6Groups(groups)) return preserveSafeIpv6RedactZone(match, replacer);
       return replacer(match);
+    })
+    .replace(LOOPBACK_IPV6_WITH_ZONE_LITERAL, (match, addr: string, zone: string) => {
+      const groups = parseIpv6To16BitGroups(addr);
+      if (!groups || !isSafeIpv6Groups(groups)) return match;
+      return `${addr}%${replacer(zone.slice(1))}`;
     })
     .replace(IPV4_LITERAL, (match, offset: number, source: string) => {
       if (SAFE_IPV4_LITERAL.test(match)) return match;
@@ -3697,8 +3789,9 @@ function collectQuotedStringSpansLinear(text: string): {
   let mismatchParenIdx = -1;
   let mismatchBraceIdx = -1;
   let streamsConverged = true;
-  let mergingPlain = false;
-  let everMergedAmbiguous = false;
+  let hadConfirmedDiffRegion = false;
+  let currentRegionHadDiffLine = false;
+  let plainFallbackMode: "none" | "replace" | "merge" = "none";
   let pos = 0;
   while (pos < text.length) {
     const { end: lineEnd, nextStart: nextLineStart } = readLineRange(text, pos);
@@ -3708,21 +3801,18 @@ function collectQuotedStringSpansLinear(text: string): {
       pos = nextLineStart;
       continue;
     }
-    if (
-      !startedAsUnifiedDiff &&
-      !everMergedAmbiguous &&
+    if (plainState !== null && streamsConverged && plainFallbackMode === "none") {
+      divergedRegionSpanIdx = spans.length;
+      divergedPlainSpans = [];
+      currentRegionHadDiffLine = false;
+    }
+    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+    const isPlusCommentOnlyMinusLine =
+      plainState !== null &&
       pos < lineEnd &&
       plusState.inBlockComment &&
       !minusState.inBlockComment &&
-      text[pos] === "-"
-    ) {
-      return scanPlainSourceSpans(text);
-    }
-    if (plainState !== null && streamsConverged && !mergingPlain) {
-      divergedRegionSpanIdx = spans.length;
-      divergedPlainSpans = [];
-    }
-    const wasDivergentBlockComment = plusState.inBlockComment !== minusState.inBlockComment;
+      text[pos] === "-";
     plusState.sawStrayBlockCommentClose = false;
     minusState.sawStrayBlockCommentClose = false;
     plusState.sawAmbiguousStrayCloseRegex = false;
@@ -3738,6 +3828,9 @@ function collectQuotedStringSpansLinear(text: string): {
     const diffLineSpans: Array<readonly [number, number]> = [];
     const isPlusLine = pos < lineEnd && text[pos] === "+";
     const isMinusLine = pos < lineEnd && text[pos] === "-";
+    if (isPlusLine || isMinusLine) {
+      currentRegionHadDiffLine = true;
+    }
     if (isPlusLine) {
       scanLexLineSegment(text, pos + 1, lineEnd, plusState, diffLineSpans);
     } else if (isMinusLine) {
@@ -3753,46 +3846,46 @@ function collectQuotedStringSpansLinear(text: string): {
     if (plainState !== null) {
       scanLexLineSegment(text, pos, lineEnd, plainState, plainLineSpans);
     }
-    if (mergingPlain) {
+    const triggerUnambiguousFallback =
+      plainState !== null &&
+      (isPlusCommentOnlyMinusLine ||
+        (wasDivergentBlockComment &&
+          (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose)));
+    const triggerAmbiguousMerge =
+      plainState !== null &&
+      wasDivergentBlockComment &&
+      (plusState.sawAmbiguousStrayCloseRegex || minusState.sawAmbiguousStrayCloseRegex);
+
+    if (plainFallbackMode === "merge") {
       appendMergedLineSpans(spans, diffLineSpans, plainLineSpans);
+    } else if (plainFallbackMode === "replace") {
+      if (triggerAmbiguousMerge) {
+        appendMergedLineSpans(spans, diffLineSpans, plainLineSpans);
+        plainFallbackMode = "merge";
+      } else {
+        for (const span of plainLineSpans) spans.push(span);
+      }
+    } else if (triggerAmbiguousMerge) {
+      for (const span of diffLineSpans) spans.push(span);
+      for (const span of plainLineSpans) divergedPlainSpans.push(span);
+      mergeRegionPlainSpansIntoTail(spans, divergedRegionSpanIdx, divergedPlainSpans);
+      divergedPlainSpans = [];
+      plainFallbackMode = "merge";
+    } else if (triggerUnambiguousFallback) {
+      if (!hadConfirmedDiffRegion) {
+        return scanPlainSourceSpans(text);
+      }
+      // Scope plain-source fallback strictly to the current diverged region so prior converged diff regions stay intact.
+      spans.splice(divergedRegionSpanIdx);
+      for (const span of divergedPlainSpans) spans.push(span);
+      for (const span of plainLineSpans) spans.push(span);
+      divergedPlainSpans = [];
+      plainFallbackMode = "replace";
     } else {
       for (const span of diffLineSpans) spans.push(span);
       if (plainState !== null) {
         for (const span of plainLineSpans) divergedPlainSpans.push(span);
       }
-    }
-    if (plainState !== null && wasDivergentBlockComment) {
-      if (plusState.sawStrayBlockCommentClose || minusState.sawStrayBlockCommentClose) {
-        if (!everMergedAmbiguous) {
-          return scanPlainSourceSpans(text);
-        }
-        if (!mergingPlain) {
-          mergeRegionPlainSpansIntoTail(spans, divergedRegionSpanIdx, divergedPlainSpans);
-          divergedPlainSpans = [];
-          mergingPlain = true;
-        }
-      }
-      if (plusState.sawAmbiguousStrayCloseRegex || minusState.sawAmbiguousStrayCloseRegex) {
-        everMergedAmbiguous = true;
-        if (!mergingPlain) {
-          mergeRegionPlainSpansIntoTail(spans, divergedRegionSpanIdx, divergedPlainSpans);
-          divergedPlainSpans = [];
-          mergingPlain = true;
-        }
-      }
-    }
-    if (
-      plainState !== null &&
-      everMergedAmbiguous &&
-      !mergingPlain &&
-      pos < lineEnd &&
-      plusState.inBlockComment &&
-      !minusState.inBlockComment &&
-      text[pos] === "-"
-    ) {
-      mergeRegionPlainSpansIntoTail(spans, divergedRegionSpanIdx, divergedPlainSpans);
-      divergedPlainSpans = [];
-      mergingPlain = true;
     }
     if (plainState !== null) {
       if (streamsConverged && !isPlusLine && !isMinusLine) {
@@ -3858,7 +3951,11 @@ function collectQuotedStringSpansLinear(text: string): {
         }
       }
       if (streamsConverged) {
-        mergingPlain = false;
+        if (currentRegionHadDiffLine && plainFallbackMode !== "replace") {
+          hadConfirmedDiffRegion = true;
+        }
+        currentRegionHadDiffLine = false;
+        plainFallbackMode = "none";
         divergedPlainSpans = [];
         divergedRegionSpanIdx = spans.length;
       }
