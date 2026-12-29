@@ -22,10 +22,31 @@ const commandState = vi.hoisted(() => ({
   startHandler: vi.fn<() => Promise<{ readonly _tag: "Success" } | { readonly _tag: "Failure" }>>(),
 }));
 
-vi.mock(import("@effect/atom-react"), async (original) => ({
-  ...(await original()),
-  useAtomValue: (() => providersState.providers) as never,
-}));
+const providersAtomToken = vi.hoisted(() => ({ __mockProvidersAtom: true }));
+
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      providersValueAtom: (() => providersAtomToken) as never,
+    },
+  };
+});
+vi.mock(import("@effect/atom-react"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useAtomValue: ((atom: unknown, ...rest: ReadonlyArray<unknown>) =>
+      atom === providersAtomToken
+        ? providersState.providers
+        : (actual.useAtomValue as (...args: ReadonlyArray<unknown>) => unknown)(
+            atom,
+            ...rest,
+          )) as typeof actual.useAtomValue,
+  };
+});
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: (() => ({
