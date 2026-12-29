@@ -3800,7 +3800,11 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                   "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
                 );
               }
-              if (firstPageSourceCore !== undefined && sourceCore !== firstPageSourceCore) {
+              if (
+                firstPageSourceCore !== undefined &&
+                sourceCore !== undefined &&
+                sourceCore !== firstPageSourceCore
+              ) {
                 throw makeUserGitError(
                   "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
                 );
