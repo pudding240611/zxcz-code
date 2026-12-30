@@ -67,7 +67,12 @@ import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
-import { subagentResumedSince } from "./V2LifecycleRow.logic";
+import {
+  resolveHandoffReasonKind,
+  subagentResumedSince,
+  type HandoffReason,
+  type HandoffReasonKind,
+} from "./V2LifecycleRow.logic";
 import { Button, InlineButton } from "../ui/button";
 import { ZxczCodeMark } from "../ZxczCodeMark";
 
@@ -97,11 +102,15 @@ export function V2LifecycleRow(props: {
     );
   }
   if (item.type === "handoff") {
+    const structuredReason =
+      "reason" in item && typeof item.reason === "string" ? item.reason : undefined;
     return (
       <EnvironmentHandoffRow
         environmentId={props.environmentId}
         endpoints={resolveHandoffEndpoints(item, props.runs)}
         failed={item.status === "failed"}
+        title={item.title}
+        {...(structuredReason === undefined ? {} : { reason: structuredReason })}
       />
     );
   }
@@ -636,6 +645,8 @@ function EnvironmentHandoffRow({
   readonly environmentId: EnvironmentId;
   readonly endpoints: HandoffEndpoints;
   readonly failed: boolean;
+  readonly reason?: HandoffReason | null;
+  readonly title?: string | null;
 }) {
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
@@ -672,25 +683,19 @@ export function ModelSwitchRow(props: {
   );
 }
 
-export type HandoffReason =
-  | "quota_proactive_handoff"
-  | "quota_pre_turn_switch"
-  | "quota_failover"
-  | (string & {});
-
-export function resolveHandoffLabel(
+function resolveHandoffLabel(
   gt: ReturnType<typeof useGT>,
   pending: boolean | undefined,
-  reason: HandoffReason | null | undefined,
+  kind: HandoffReasonKind,
 ): string {
-  switch (reason) {
+  switch (kind) {
     case "quota_proactive_handoff":
       return pending ? gt("Quota-aware handoff pending") : gt("Quota-aware context handoff");
     case "quota_pre_turn_switch":
       return pending ? gt("Account switch pending") : gt("Proactive account switch");
     case "quota_failover":
       return pending ? gt("Quota failover pending") : gt("Quota failover handoff");
-    default:
+    case "default":
       return pending ? gt("Context handoff pending") : gt("Context handoff");
   }
 }
@@ -702,6 +707,7 @@ export function HandoffRow(props: {
   readonly pending?: boolean;
   readonly failed?: boolean;
   readonly reason?: HandoffReason | null;
+  readonly title?: string | null;
   readonly targetAccountLabel?: string | null;
 }) {
   const gt = useGT();
@@ -709,9 +715,10 @@ export function HandoffRow(props: {
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const derived = deriveProviderInstanceEntries(props.providers);
   const entries = settings ? applyProviderInstanceSettings(derived, settings, null) : derived;
+  const reasonKind = resolveHandoffReasonKind({ reason: props.reason, title: props.title });
   return (
     <TimelineSystemDivider
-      label={resolveHandoffLabel(gt, props.pending, props.reason)}
+      label={resolveHandoffLabel(gt, props.pending, reasonKind)}
       icon={ArrowRightLeftIcon}
       showDetailSeparator={false}
       tone={props.failed ? "danger" : "neutral"}
