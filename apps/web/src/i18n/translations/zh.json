@@ -5404,24 +5404,24 @@
   ],
   "e4881cc289fa945c": "这会清除它在此设备上的配对、凭据和缓存的会话。",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "它仍保留在你的 zxcz Connect 账户中并占用主机名额。请在",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    " 中注销以释放名额。"
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "这不会更改你的 zxcz Connect 账户。如需在那里注销，请使用",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    "."
+    "。"
   ],
   "3bd17825c03a079e": "从此设备移除",
   "5735344ca00bda16": "关联付费 T3 Chat 账户可获得更多 zxcz Connect 隧道：Pro 最多 {pro} 条，Premier 最多 {premier} 条。",
@@ -9455,14 +9455,14 @@
   "9c2f647882522302": "所选机器使用的智能体反馈模式不同。",
   "31bbf7bf8c0a5279": "智能体反馈",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "与访客共享会话，访客可在浏览器中实时观看并发送需经你批准的消息。需要 zxcz Connect：请登录并在",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "共享与访问"
     },
-    ". Off stops all guest links."
+    "中关联此机器。关闭后会停止所有访客链接。"
   ],
   "bff0033ea41eb38e": [
     "让此处的智能体在你的其他机器上工作，也让其他机器的智能体在此处工作。请在每台机器上开启此功能，然后在",
@@ -10457,8 +10457,8 @@
   "2354df87d9373d98": "zxcz Connect 已开启，但其他设备无法访问此环境。",
   "f7f4bd9790e14127": "zxcz Connect 已开启，尚未检查能否访问。",
   "c8cad3c2560ded39": "zxcz Connect 状态不同步。此环境的关联仅用于发布智能体活动，其他设备无法连接。请开启 zxcz Connect 修复。",
-  "0147cb2ad24954eb": "此环境已从 zxcz Connect 移除。请在主机上运行 `t3 connect link` 重新关联。",
-  "e7f1b51dc64d2ed6": "请在主机上运行 `t3 connect link`，然后在那里重启 zxcz Code。",
+  "dc77dd56c48a2688": "此环境已从 zxcz Connect 移除。请在主机上运行 `zxcz connect link` 重新关联。",
+  "e69d4a08c1d9c39a": "请在主机上运行 `zxcz connect link`，然后在那里重启 zxcz Code。",
   "0a3123a6ce981075": "登录后即可向手机通知和实时活动发送活动信息。",
   "f599bc8e3a53c9f5": "无需 zxcz Connect，即可将活动发送到手机通知和实时活动。",
   "5f8ca828eca1ce1a": "向移动客户端发布智能体活动",
@@ -10784,7 +10784,7 @@
   "7d04c4f0bdb67741": "已是最新版本",
   "943047215ad556d5": "检查更新",
   "a474bef3f2ff5815": "有可用更新。",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "本项目是 T3 Code 的非官方分支，由 zxcz 独立维护。T3 Tools, Inc. 未为本项目背书，也未参与维护。",
   "04252d1e180b2731": "{policy} 无法使用 Nightly 版本；切换到 Stable 以继续获取更新。",
   "7636fc45b55353dd": "{policy} 无法使用 Nightly 版本。",
   "c14b0386a7b5ea1e": "{count, plural, other {{count} 台机器仍在运行 {track}。}}",

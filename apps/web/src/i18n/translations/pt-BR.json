@@ -5398,17 +5398,17 @@
   ],
   "e4881cc289fa945c": "Isso esquece o pareamento, as credenciais e as threads em cache dele aqui.",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "Ele continua na sua conta do zxcz Connect e mantém o espaço de host. Cancele o registro em",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    " para liberá-lo."
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "Isso não altera sua conta do zxcz Connect. Para cancelar o registro lá, use",
     " ",
     {
       "i": 1,
@@ -9438,14 +9438,14 @@
   "9c2f647882522302": "As máquinas selecionadas usam modos diferentes de feedback dos agentes.",
   "31bbf7bf8c0a5279": "Feedback dos agentes",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "Compartilhe uma thread com um convidado que a acompanha ao vivo no navegador e envia mensagens que você aprova. Requer zxcz Connect: entre e vincule esta máquina em",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "Compartilhamento"
     },
-    ". Off stops all guest links."
+    ". Desativar encerra todos os links de convidado."
   ],
   "bff0033ea41eb38e": [
     "Permite que os agentes daqui trabalhem nas suas outras máquinas, e os delas aqui. Ative em cada máquina e depois vincule-as em",
@@ -10441,8 +10441,8 @@
   "2354df87d9373d98": "O zxcz Connect está ativado, mas outros dispositivos não conseguem acessar este ambiente.",
   "f7f4bd9790e14127": "O zxcz Connect está ativado. A acessibilidade ainda não foi verificada.",
   "c8cad3c2560ded39": "O zxcz Connect está dessincronizado. Este ambiente está vinculado só para publicar a atividade dos agentes, então outros dispositivos não podem se conectar. Ative o zxcz Connect para corrigir.",
-  "0147cb2ad24954eb": "Este ambiente foi removido do zxcz Connect. Execute `t3 connect link` no host para vinculá-lo novamente.",
-  "e7f1b51dc64d2ed6": "Execute `t3 connect link` no host e depois reinicie o zxcz Code lá.",
+  "dc77dd56c48a2688": "Este ambiente foi removido do zxcz Connect. Execute `zxcz connect link` no host para vinculá-lo novamente.",
+  "e69d4a08c1d9c39a": "Execute `zxcz connect link` no host e depois reinicie o zxcz Code lá.",
   "0a3123a6ce981075": "Entre para enviar a atividade às notificações móveis e às Live Activities.",
   "f599bc8e3a53c9f5": "Envia a atividade às notificações móveis e às Live Activities sem o zxcz Connect.",
   "5f8ca828eca1ce1a": "Publicar a atividade dos agentes nos clientes móveis",
@@ -10769,7 +10769,7 @@
   "7d04c4f0bdb67741": "Atualizado",
   "943047215ad556d5": "Verificar atualizações",
   "a474bef3f2ff5815": "Atualização disponível.",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "Fork não oficial do T3 Code mantido de forma independente por zxcz. A T3 Tools, Inc. não endossa nem mantém este projeto.",
   "04252d1e180b2731": "{policy} As builds Nightly não estão disponíveis; mude para Estável para continuar recebendo atualizações.",
   "7636fc45b55353dd": "{policy} As builds Nightly não estão disponíveis.",
   "c14b0386a7b5ea1e": "{count, plural, one {{count} máquina ainda roda {track}.} other {{count} máquinas ainda rodam {track}.}}",

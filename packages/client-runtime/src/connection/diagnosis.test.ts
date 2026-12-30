@@ -197,4 +197,10 @@ describe("presentConnectionDiagnosis", () => {
     });
     expect(diagnosis?.facts.map(([label]) => label)).not.toContain("HTTP status");
   });
+
+  it("labels the relay hop and route fact as zxcz Connect", () => {
+    const diagnosis = diagnose(backoff(unavailable("tunnel_down")));
+    expect(diagnosis?.hops.find((hop) => hop.hop === "relay")?.label).toBe("zxcz Connect");
+    expect(diagnosis?.facts).toContainEqual(["Route", "zxcz Connect"]);
+  });
 });

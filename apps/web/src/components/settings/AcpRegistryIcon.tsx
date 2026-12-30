@@ -11,6 +11,7 @@ import { cn } from "../../lib/utils";
 import { ACPRegistryIcon } from "../Icons";
 
 const ACP_REGISTRY_ICON_CACHE = "zxcz-acp-registry-icons-v1";
+const LEGACY_ACP_REGISTRY_ICON_CACHE = "t3-acp-registry-icons-v1";
 const MAX_ICON_BYTES = 512 * 1_024;
 const inFlightIcons = new Map<string, Promise<Blob>>();
 
@@ -48,6 +49,18 @@ export function loadCachedAcpRegistryIcon(iconUrl: string): Promise<Blob> {
       try {
         const cached = await cache.match(iconUrl);
         if (cached) return await checkedIconBlob(cached);
+      } catch {}
+    }
+    if (typeof caches !== "undefined") {
+      try {
+        const legacyCache = await caches.open(LEGACY_ACP_REGISTRY_ICON_CACHE);
+        const legacyCached = await legacyCache.match(iconUrl);
+        if (legacyCached) {
+          const clone = legacyCached.clone();
+          const blob = await checkedIconBlob(legacyCached);
+          await cache?.put(iconUrl, clone).catch(() => undefined);
+          return blob;
+        }
       } catch {}
     }
 

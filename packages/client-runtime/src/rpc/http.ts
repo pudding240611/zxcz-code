@@ -42,6 +42,9 @@ class RemoteEnvironmentAuthInvalidJsonError extends Schema.TaggedError<RemoteEnv
     message: Schema.String,
     i18nMessage: Schema.optionalKey(MarkedText),
     cause: Schema.Defect(),
+    status: Schema.optionalKey(Schema.Number),
+    contentType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    isHtmlResponse: Schema.optionalKey(Schema.Boolean),
   },
 ) {}
 
@@ -342,6 +345,7 @@ const failRemoteRequest = (
             new RemoteEnvironmentAuthUndeclaredStatusError({ requestUrl, status: response.status }),
           );
         }
+        const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
         return Effect.fail(
           new RemoteEnvironmentAuthInvalidJsonError({
             ...translatableMessage(
@@ -350,6 +354,11 @@ const failRemoteRequest = (
               }),
             ),
             cause,
+            status: response.status,
+            ...(contentType !== null ? { contentType } : {}),
+            ...(response.status === 200 && mediaType === "text/html"
+              ? { isHtmlResponse: true }
+              : {}),
           }),
         );
       }),

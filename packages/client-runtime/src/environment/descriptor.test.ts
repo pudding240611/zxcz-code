@@ -125,4 +125,85 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
       }
     }),
   );
+
+  it.effect(
+    "fails without falling back when zxcz endpoint returns valid JSON missing environmentId",
+    () =>
+      Effect.gen(function* () {
+        const requestedUrls: string[] = [];
+        const fetchFn: typeof globalThis.fetch = async (input) => {
+          const url = String(input);
+          requestedUrls.push(url);
+          if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+            return new Response(
+              JSON.stringify({
+                label: "Dev Host",
+                platform: { os: "linux", arch: "x64" },
+                serverVersion: "0.1.0",
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        };
+
+        const exit = yield* Effect.exit(
+          fetchRemoteEnvironmentDescriptor({
+            httpBaseUrl: "https://remote.example.test",
+          }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
+        );
+
+        expect(exit._tag).toBe("Failure");
+        expect(requestedUrls).toEqual(["https://remote.example.test/.well-known/zxcz/environment"]);
+      }),
+  );
+
+  it.effect(
+    "fails without falling back when zxcz endpoint returns malformed JSON or non-200 HTML",
+    () =>
+      Effect.gen(function* () {
+        const responses = [
+          new Response("{malformed json", {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+          new Response("<html><body>Created</body></html>", {
+            status: 201,
+            headers: { "content-type": "text/html" },
+          }),
+        ];
+
+        for (const response of responses) {
+          const requestedUrls: string[] = [];
+          const fetchFn: typeof globalThis.fetch = async (input) => {
+            const url = String(input);
+            requestedUrls.push(url);
+            if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+              return response.clone();
+            }
+            return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          };
+
+          const exit = yield* Effect.exit(
+            fetchRemoteEnvironmentDescriptor({
+              httpBaseUrl: "https://remote.example.test",
+            }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
+          );
+
+          expect(exit._tag).toBe("Failure");
+          expect(requestedUrls).toEqual([
+            "https://remote.example.test/.well-known/zxcz/environment",
+          ]);
+        }
+      }),
+  );
 });

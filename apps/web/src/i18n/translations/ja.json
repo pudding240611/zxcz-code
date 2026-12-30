@@ -5386,24 +5386,24 @@
   ],
   "e4881cc289fa945c": "ここに保存されているペアリング、資格情報、キャッシュされたスレッドが削除されます。",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "zxcz Connect アカウントには残り、ホストの枠も使用し続けます。枠を空けるには",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    " で登録を解除してください。"
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "zxcz Connect アカウントは変更されません。そちらで登録を解除するには",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    "."
+    " を使用してください。"
   ],
   "3bd17825c03a079e": "このデバイスから削除",
   "5735344ca00bda16": "有料の T3 Chat アカウントをリンクすると、zxcz Connect トンネルを増やせます (Pro で最大 {pro} 個、Premier で最大 {premier} 個)。",
@@ -9394,14 +9394,14 @@
   "9c2f647882522302": "選択したマシンでは、エージェントのフィードバックモードが異なります。",
   "31bbf7bf8c0a5279": "エージェントのフィードバック",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "スレッドをゲストと共有します。ゲストはブラウザーでライブで閲覧し、あなたが承認したメッセージを送信できます。zxcz Connect が必要です。サインインして、",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "共有とアクセス"
     },
-    ". Off stops all guest links."
+    " でこのマシンをリンクしてください。オフにするとすべてのゲストリンクが停止します。"
   ],
   "bff0033ea41eb38e": [
     "ここのエージェントがあなたの他のマシンで作業し、他のマシンのエージェントがここで作業できるようにします。各マシンでオンにしてから、",
@@ -10395,8 +10395,8 @@
   "2354df87d9373d98": "zxcz Connect はオンですが、他のデバイスからこの環境に到達できません。",
   "f7f4bd9790e14127": "zxcz Connect はオンです。到達可能性はまだ確認されていません。",
   "c8cad3c2560ded39": "zxcz Connect が同期していません。この環境はエージェントのアクティビティを公開するためだけにリンクされているため、他のデバイスは接続できません。修復するには zxcz Connect をオンにしてください。",
-  "0147cb2ad24954eb": "この環境は zxcz Connect から削除されました。再度リンクするには、ホストで `t3 connect link` を実行してください。",
-  "e7f1b51dc64d2ed6": "ホストで `t3 connect link` を実行してから、そこで zxcz Code を再起動してください。",
+  "dc77dd56c48a2688": "この環境は zxcz Connect から削除されました。再度リンクするには、ホストで `zxcz connect link` を実行してください。",
+  "e69d4a08c1d9c39a": "ホストで `zxcz connect link` を実行してから、そこで zxcz Code を再起動してください。",
   "0a3123a6ce981075": "モバイルの通知とライブアクティビティにアクティビティを送信するには、サインインしてください。",
   "f599bc8e3a53c9f5": "zxcz Connect を使わずに、モバイルの通知とライブアクティビティにアクティビティを送信します。",
   "5f8ca828eca1ce1a": "エージェントのアクティビティをモバイルクライアントに公開",
@@ -10720,7 +10720,7 @@
   "7d04c4f0bdb67741": "最新です",
   "943047215ad556d5": "更新を確認",
   "a474bef3f2ff5815": "更新があります。",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "T3 Code の非公式フォークです。zxcz が独自に保守しています。T3 Tools, Inc. による推奨や保守はありません。",
   "04252d1e180b2731": "{policy} Nightly ビルドは利用できません。更新を受け取り続けるには安定版に切り替えてください。",
   "7636fc45b55353dd": "{policy} Nightly ビルドは利用できません。",
   "c14b0386a7b5ea1e": "{count, plural, other {{count} 台のマシンがまだ {track} を実行しています。}}",

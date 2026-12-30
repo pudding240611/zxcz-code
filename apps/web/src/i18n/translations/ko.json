@@ -5384,24 +5384,24 @@
   ],
   "e4881cc289fa945c": "이 기기에 저장된 페어링, 자격 증명, 캐시된 스레드를 삭제합니다.",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "zxcz Connect 계정에는 남아 있으며 호스트 자리를 계속 차지합니다. 자리를 확보하려면",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    "에서 등록 해제하세요."
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "zxcz Connect 계정은 변경되지 않습니다. 계정에서 등록 해제하려면",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    "."
+    "을(를) 사용하세요."
   ],
   "3bd17825c03a079e": "이 기기에서 제거",
   "5735344ca00bda16": "zxcz Connect 터널을 더 사용하려면 유료 T3 Chat 계정을 연결하세요. Pro는 최대 {pro}개, Premier는 최대 {premier}개입니다.",
@@ -9397,14 +9397,14 @@
   "9c2f647882522302": "선택한 컴퓨터의 에이전트 피드백 모드가 서로 다릅니다.",
   "31bbf7bf8c0a5279": "에이전트 피드백",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "브라우저에서 실시간으로 지켜보고 승인한 메시지를 보낼 수 있는 게스트와 스레드를 공유합니다. zxcz Connect가 필요합니다. 로그인한 뒤",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "공유 및 액세스"
     },
-    ". Off stops all guest links."
+    "에서 이 머신을 연결하세요. 끄면 모든 게스트 링크가 중지됩니다."
   ],
   "bff0033ea41eb38e": [
     "이곳의 에이전트가 다른 머신에서, 다른 머신의 에이전트가 이곳에서 작업하도록 허용합니다. 머신마다 켠 뒤",
@@ -10397,8 +10397,8 @@
   "2354df87d9373d98": "zxcz Connect가 켜져 있지만 다른 기기에서 이 환경에 연결할 수 없습니다.",
   "f7f4bd9790e14127": "zxcz Connect가 켜져 있습니다. 연결 가능 여부는 아직 확인하지 않았습니다.",
   "c8cad3c2560ded39": "zxcz Connect가 동기화되지 않았습니다. 이 환경은 에이전트 활동 게시용으로만 연결되어 있어 다른 기기에서 연결할 수 없습니다. 복구하려면 zxcz Connect를 켜세요.",
-  "0147cb2ad24954eb": "이 환경은 zxcz Connect에서 제거되었습니다. 다시 연결하려면 호스트에서 `t3 connect link`를 실행하세요.",
-  "e7f1b51dc64d2ed6": "호스트에서 `t3 connect link`를 실행한 뒤 그곳에서 zxcz Code를 다시 시작하세요.",
+  "dc77dd56c48a2688": "이 환경은 zxcz Connect에서 제거되었습니다. 다시 연결하려면 호스트에서 `zxcz connect link`를 실행하세요.",
+  "e69d4a08c1d9c39a": "호스트에서 `zxcz connect link`를 실행한 뒤 그곳에서 zxcz Code를 다시 시작하세요.",
   "0a3123a6ce981075": "모바일 알림과 실시간 활동으로 활동을 보내려면 로그인하세요.",
   "f599bc8e3a53c9f5": "zxcz Connect 없이 모바일 알림과 실시간 활동으로 활동을 보냅니다.",
   "5f8ca828eca1ce1a": "모바일 클라이언트에 에이전트 활동 게시",
@@ -10722,7 +10722,7 @@
   "7d04c4f0bdb67741": "최신 상태",
   "943047215ad556d5": "업데이트 확인",
   "a474bef3f2ff5815": "업데이트가 있습니다.",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "zxcz가 독립적으로 유지 관리하는 T3 Code의 비공식 포크입니다. T3 Tools, Inc.는 이 프로젝트를 보증하거나 관리하지 않습니다.",
   "04252d1e180b2731": "{policy} Nightly 빌드를 사용할 수 없습니다. 계속 업데이트를 받으려면 Stable로 전환하세요.",
   "7636fc45b55353dd": "{policy} Nightly 빌드를 사용할 수 없습니다.",
   "c14b0386a7b5ea1e": "{count, plural, other {머신 {count}대가 아직 {track}을(를) 실행합니다.}}",

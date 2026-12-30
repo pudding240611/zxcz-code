@@ -537,6 +537,52 @@ describe("pull request list answers across a reload", () => {
     }
   });
 
+  it("evicts legacy t3 scope keys when a new scope pushes 8 legacy scopes past the limit", () => {
+    const storage = makeStorage();
+    const scoped = (projectIndex: number) => ({
+      ...input,
+      projectId: ProjectId.make(`legacy-p-${projectIndex}`),
+    });
+    const legacyKeys: string[] = [];
+    for (let projectIndex = 0; projectIndex < 8; projectIndex++) {
+      const legacyKey = `t3.pullRequests.listScope:${JSON.stringify(scoped(projectIndex))}`;
+      legacyKeys.push(legacyKey);
+      storage.held.set(
+        legacyKey,
+        JSON.stringify({
+          [local]: {
+            ...answer([listEntry(projectIndex + 1)]),
+            errors: [],
+            nextCursors: {},
+          },
+        }),
+      );
+    }
+    storage.held.set("t3.pullRequests.listScopes", JSON.stringify(legacyKeys));
+
+    rememberPullRequestListAnswer(
+      storage,
+      { environmentId: local, input: scoped(8) },
+      answer([listEntry(9)]),
+    );
+
+    const evictedLegacyKey = legacyKeys[7]!;
+    expect(storage.held.has(evictedLegacyKey)).toBe(false);
+    expect(
+      restorePullRequestList(storage, [{ environmentId: local, input: scoped(7) }]),
+    ).toBeNull();
+    expect(
+      restorePullRequestList(storage, [{ environmentId: local, input: scoped(0) }])?.entries.map(
+        (row) => row.number,
+      ),
+    ).toEqual([1]);
+    expect(
+      restorePullRequestList(storage, [{ environmentId: local, input: scoped(8) }])?.entries.map(
+        (row) => row.number,
+      ),
+    ).toEqual([9]);
+  });
+
   it("names the environment whose list failed while the others' rows still show", () => {
     listAnswers.set(local, Atom.make(AsyncResult.success(answer([listEntry(1)]))));
     listAnswers.set(

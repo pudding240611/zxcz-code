@@ -5400,17 +5400,17 @@
   ],
   "e4881cc289fa945c": "Dadurch werden Kopplung, Anmeldedaten und zwischengespeicherte Threads hier vergessen.",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "Es bleibt in deinem zxcz-Connect-Konto und belegt weiter seinen Host-Platz. Melde es unter",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    " ab, um ihn freizugeben."
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "Dein zxcz-Connect-Konto bleibt unverändert. Um es dort abzumelden, verwende",
     " ",
     {
       "i": 1,
@@ -9440,14 +9440,14 @@
   "9c2f647882522302": "Die ausgewählten Rechner verwenden unterschiedliche Modi für Agenten-Feedback.",
   "31bbf7bf8c0a5279": "Agenten-Feedback",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "Teile einen Thread mit einem Gast, der ihn live im Browser verfolgt und Nachrichten sendet, die du genehmigst. Erfordert zxcz Connect: Melde dich an und verknüpfe diesen Rechner unter",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "Freigabe & Zugriff"
     },
-    ". Off stops all guest links."
+    ". Beim Ausschalten werden alle Gastlinks beendet."
   ],
   "bff0033ea41eb38e": [
     "Lass Agenten hier auf deinen anderen Rechnern arbeiten und deren Agenten hier. Schalte es für jeden Rechner ein und verknüpfe sie dann unter",
@@ -10443,8 +10443,8 @@
   "2354df87d9373d98": "zxcz Connect ist aktiv, aber andere Geräte erreichen diese Umgebung nicht.",
   "f7f4bd9790e14127": "zxcz Connect ist aktiv. Die Erreichbarkeit wurde noch nicht geprüft.",
   "c8cad3c2560ded39": "zxcz Connect ist nicht synchron. Diese Umgebung ist nur zum Veröffentlichen der Agentenaktivität verknüpft, daher können sich andere Geräte nicht verbinden. Schalte zxcz Connect ein, um das zu reparieren.",
-  "0147cb2ad24954eb": "Diese Umgebung wurde aus zxcz Connect entfernt. Führe `t3 connect link` auf dem Host aus, um sie erneut zu verknüpfen.",
-  "e7f1b51dc64d2ed6": "Führe `t3 connect link` auf dem Host aus und starte zxcz Code dort neu.",
+  "dc77dd56c48a2688": "Diese Umgebung wurde aus zxcz Connect entfernt. Führe `zxcz connect link` auf dem Host aus, um sie erneut zu verknüpfen.",
+  "e69d4a08c1d9c39a": "Führe `zxcz connect link` auf dem Host aus und starte zxcz Code dort neu.",
   "0a3123a6ce981075": "Melde dich an, um Aktivität an mobile Benachrichtigungen und Live-Aktivitäten zu senden.",
   "f599bc8e3a53c9f5": "Aktivität ohne zxcz Connect an mobile Benachrichtigungen und Live-Aktivitäten senden.",
   "5f8ca828eca1ce1a": "Agentenaktivität an mobile Clients veröffentlichen",
@@ -10770,7 +10770,7 @@
   "7d04c4f0bdb67741": "Aktuell",
   "943047215ad556d5": "Nach Updates suchen",
   "a474bef3f2ff5815": "Update verfügbar.",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "Inoffizieller Fork von T3 Code, unabhängig gepflegt von zxcz. T3 Tools, Inc. unterstützt und pflegt dieses Projekt nicht.",
   "04252d1e180b2731": "{policy} Nightly-Builds sind nicht verfügbar; wechsle zu Stable, um weiterhin Updates zu erhalten.",
   "7636fc45b55353dd": "{policy} Nightly-Builds sind nicht verfügbar.",
   "c14b0386a7b5ea1e": "{count, plural, one {{count} Rechner verwendet noch {track}.} other {{count} Rechner verwenden noch {track}.}}",

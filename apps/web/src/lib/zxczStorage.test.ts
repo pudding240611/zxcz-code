@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { readIssueListPreferences } from "../components/issue/issueListPreferences";
+import { readPullRequestListPreferences } from "../components/pullRequest/pullRequestListPreferences";
 import {
   createMigratedZustandStorage,
   matchesStorageKey,
@@ -88,5 +90,42 @@ describe("zxczStorage", () => {
     removeMigratedStorageValue(storage, "zxcz.issues.preferences");
     expect(storage.map.has("zxcz.issues.preferences")).toBe(false);
     expect(storage.map.has("t3.issues.preferences")).toBe(false);
+  });
+
+  it("recovers legacy t3.* preferences through real pull-request and issue readers", () => {
+    const prStorage = createTestStorage({
+      "t3.pullRequests.preferences": JSON.stringify({
+        involvement: "authored",
+        state: "closed",
+        sort: "updated",
+      }),
+    });
+    expect(readPullRequestListPreferences(prStorage)).toEqual({
+      involvement: "authored",
+      state: "closed",
+      sort: "updated",
+    });
+    expect(prStorage.map.has("zxcz.pullRequests.preferences")).toBe(true);
+    expect(prStorage.map.has("t3.pullRequests.preferences")).toBe(false);
+
+    const issueStorage = createTestStorage({
+      "t3.issues.preferences": JSON.stringify({
+        who: "assigned",
+        status: "closed",
+        q: "regression",
+      }),
+    });
+    vi.stubGlobal("window", { localStorage: issueStorage });
+    try {
+      expect(readIssueListPreferences()).toEqual({
+        who: "assigned",
+        status: "closed",
+        q: "regression",
+      });
+      expect(issueStorage.map.has("zxcz.issues.preferences")).toBe(true);
+      expect(issueStorage.map.has("t3.issues.preferences")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

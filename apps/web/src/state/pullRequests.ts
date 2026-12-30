@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { readMigratedStorageValue } from "../lib/zxczStorage";
+import { readMigratedStorageValue, removeMigratedStorageValue } from "../lib/zxczStorage";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   applyPullRequestSummaryEdits,
@@ -358,13 +358,19 @@ export function rememberPullRequestListAnswer(
       decodeListScopeIndex(readMigratedStorageValue(storage, LIST_SCOPE_INDEX_KEY)),
       () => [],
     );
-    const index = rawIndex.map((held) =>
-      held.startsWith("t3.pullRequests.listScope:")
-        ? `${LIST_SCOPE_KEY_PREFIX}${held.slice("t3.pullRequests.listScope:".length)}`
-        : held,
-    );
+    const index = [
+      ...new Set(
+        rawIndex.map((held) =>
+          held.startsWith("t3.pullRequests.listScope:")
+            ? `${LIST_SCOPE_KEY_PREFIX}${held.slice("t3.pullRequests.listScope:".length)}`
+            : held,
+        ),
+      ),
+    ];
     const kept = [key, ...index.filter((held) => held !== key)];
-    for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) storage.removeItem(evicted);
+    for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) {
+      removeMigratedStorageValue(storage, evicted);
+    }
     storage.setItem(key, encoded.value);
     storage.setItem(LIST_SCOPE_INDEX_KEY, JSON.stringify(kept.slice(0, LIST_SCOPE_MAX_KEPT)));
   } catch {}

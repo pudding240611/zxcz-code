@@ -778,13 +778,13 @@ function ConfiguredCloudLinkRow({
         <SettingsRow
           title={setting("t3-connect").title}
           description={gt(
-            "This environment was removed from zxcz Connect. Run `t3 connect link` on the host to link it again.",
+            "This environment was removed from zxcz Connect. Run `zxcz connect link` on the host to link it again.",
           )}
         />
       ) : (
         <SettingsRow
           title={setting("t3-connect").title}
-          description={gt("Run `t3 connect link` on the host, then restart zxcz Code there.")}
+          description={gt("Run `zxcz connect link` on the host, then restart zxcz Code there.")}
         />
       )}
       {signedOut && showSwitch ? null : (

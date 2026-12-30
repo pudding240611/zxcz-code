@@ -5399,24 +5399,24 @@
   ],
   "e4881cc289fa945c": "Det här glömmer dess parkoppling, autentiseringsuppgifter och cachade trådar här.",
   "112e0fb2b1543da9": [
-    "It stays on your zxcz Connect account and keeps its host space. Deregister it in",
+    "Den finns kvar på ditt zxcz Connect-konto och behåller sin värdplats. Avregistrera den under",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " to free it."
+    " för att frigöra den."
   ],
   "d76e207be3058002": [
-    "This doesn't change your zxcz Connect account. To deregister it there, use",
+    "Det här ändrar inte ditt zxcz Connect-konto. Använd",
     " ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    "."
+    " för att avregistrera den där."
   ],
   "3bd17825c03a079e": "Ta bort från den här enheten",
   "5735344ca00bda16": "Länka ett betalt T3 Chat-konto för fler zxcz Connect-tunnlar: upp till {pro} med Pro, {premier} med Premier.",
@@ -9446,14 +9446,14 @@
   "9c2f647882522302": "De valda datorerna använder olika lägen för återkoppling från agenter.",
   "31bbf7bf8c0a5279": "Återkoppling från agenter",
   "1f6ffde26a20736d": [
-    "Share a thread with a guest who watches it live in a browser and sends messages you approve. Needs zxcz Connect: sign in and link this machine in",
+    "Dela en tråd med en gäst som följer den live i en webbläsare och skickar meddelanden som du godkänner. Kräver zxcz Connect: logga in och länka den här datorn under",
     " ",
     {
       "t": "Link",
       "i": 1,
-      "c": "Sharing & access"
+      "c": "Delning och åtkomst"
     },
-    ". Off stops all guest links."
+    ". Om du stänger av det stoppas alla gästlänkar."
   ],
   "bff0033ea41eb38e": [
     "Låt agenter här arbeta på dina andra datorer, och deras här. Aktivera det på varje dator och länka dem sedan under",
@@ -10449,8 +10449,8 @@
   "2354df87d9373d98": "zxcz Connect är på, men andra enheter kan inte nå den här miljön.",
   "f7f4bd9790e14127": "zxcz Connect är på. Nåbarheten har inte kontrollerats än.",
   "c8cad3c2560ded39": "zxcz Connect är inte synkroniserat. Miljön är bara länkad för att publicera agentaktivitet, så andra enheter kan inte ansluta. Slå på zxcz Connect för att reparera det.",
-  "0147cb2ad24954eb": "Miljön togs bort från zxcz Connect. Kör `t3 connect link` på värden för att länka den igen.",
-  "e7f1b51dc64d2ed6": "Kör `t3 connect link` på värden och starta sedan om zxcz Code där.",
+  "dc77dd56c48a2688": "Miljön togs bort från zxcz Connect. Kör `zxcz connect link` på värden för att länka den igen.",
+  "e69d4a08c1d9c39a": "Kör `zxcz connect link` på värden och starta sedan om zxcz Code där.",
   "0a3123a6ce981075": "Logga in för att skicka aktivitet till mobilaviseringar och liveaktiviteter.",
   "f599bc8e3a53c9f5": "Skicka aktivitet till mobilaviseringar och liveaktiviteter utan zxcz Connect.",
   "5f8ca828eca1ce1a": "Publicera agentaktivitet till mobilklienter",
@@ -10777,7 +10777,7 @@
   "7d04c4f0bdb67741": "Uppdaterad",
   "943047215ad556d5": "Sök efter uppdateringar",
   "a474bef3f2ff5815": "Uppdatering tillgänglig.",
-  "a2c8d3233040963e": "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  "a2c8d3233040963e": "Inofficiell fork av T3 Code som underhålls självständigt av zxcz. T3 Tools, Inc. står inte bakom projektet och underhåller det inte.",
   "04252d1e180b2731": "{policy} Nightly-versioner är inte tillgängliga; byt till Stable för att fortsätta få uppdateringar.",
   "7636fc45b55353dd": "{policy} Nightly-versioner är inte tillgängliga.",
   "c14b0386a7b5ea1e": "{count, plural, one {{count} dator kör fortfarande {track}.} other {{count} datorer kör fortfarande {track}.}}",
