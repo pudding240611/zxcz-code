@@ -2,7 +2,7 @@
 
 # zxcz Code
 
-在自己的 VPS 或 Linux 开发机上运行 Codex、Claude Code 等编程 Agent。你可以在电脑上开一个任务，出门后用手机浏览器打开同一段会话，查看代码改动或批准下一步操作。仓库和命令行工具都留在开发机上。
+在自己的隔离主机或 Linux 开发机上运行 Codex、Claude Code 等编程 Agent。你可以在电脑上开一个任务，出门后用手机浏览器打开同一段会话，查看代码改动或批准下一步操作。仓库和命令行工具都留在开发机上。
 
 **这是基于 T3 Code 源码的非官方分支，由 [zxcz](https://zxcz.de) 独立维护。** 本项目与 T3 Tools, Inc. 无隶属关系。T3 Tools, Inc. 未参与本分支的维护，也未为其背书。[主页](https://zxcz.de) · [上游源码](https://github.com/pingdotgg/t3code) · [商标与品牌政策](./TRADEMARK.md)
 
@@ -12,7 +12,7 @@ zxcz Code is a self-hosted workspace for coding agents. Start a task at your des
 
 - **让不同的 Agent 分工。** 启用 Workflows、配置至少两个 Provider 实例后，可以导入个人开发工作流。用 `review` 让多个 Agent 评审方案；在本地检出目录用 `develop` 实施、运行检查，再由另一个实例验收。[工作流示例](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#run-multi-agent-development-on-one-machine)
 - **按剩余额度选模型。** 给同一个工作流角色配置多个候选模型和优先顺序。有额度余量时可以先用高推理配置，再按设定顺序尝试其他候选。每次选择的模型和理由都可以在运行记录里查看。[额度选择规则](https://github.com/pudding240611/zxcz-code/blob/main/docs/user/workflows.md#choose-an-agent-by-available-quota)
-- **A+ 远程隔离工作区。** 控制面和 AI 账号留在单一工作台主机，无 AI 账号的远端 Mac / Linux 机器只运行独立隔离的 **[zxcz-runner](https://github.com/pudding240611/zxcz-runner)** 执行节点，通过 MCP 网关与四层薄适配边界安全开发远端仓库。[A+ 架构说明](./docs/REMOTE_WORKSPACES_A_PLUS.md)
+- **A+ 远程隔离工作区。** 控制面和 AI 账号留在单一控制中枢（control hub），无 AI 账号的隔离执行节点只运行独立的 **[zxcz-runner](https://github.com/pudding240611/zxcz-runner)** sandboxed runner，通过 MCP 网关与四层薄适配边界安全开发远端仓库。[A+ 架构说明](./docs/REMOTE_WORKSPACES_A_PLUS.md)
 
 ## 关联项目 · Related Projects
 

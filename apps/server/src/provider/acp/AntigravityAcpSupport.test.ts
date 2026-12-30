@@ -623,7 +623,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         {
           type: "resource_link",
           uri: pdf.uri,
-          name: "report.pdf",
+          name: "file-02.pdf",
           mimeType: "application/pdf",
           size: 50 * 1024 * 1024,
         },
@@ -782,7 +782,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       expect(error).toMatchObject({
         _tag: "AcpRequestError",
         code: -32602,
-        errorMessage: expect.stringContaining("'screen.png' is too large"),
+        errorMessage: expect.stringContaining("'image-01.png' is too large"),
       });
     }),
   );
@@ -811,14 +811,14 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         {
           type: "resource_link",
           uri: first.uri,
-          name: "report.pdf",
+          name: "file-01.pdf",
           mimeType: "application/pdf",
           size: (50 * 1024 * 1024) / 2,
         },
         {
           type: "resource_link",
           uri: second.uri,
-          name: "second.pdf",
+          name: "file-02.pdf",
           mimeType: "application/pdf",
           size: (50 * 1024 * 1024) / 2,
         },
@@ -830,7 +830,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         {
           type: "resource_link",
           uri: first.uri,
-          name: "report.pdf",
+          name: "file-01.pdf",
           mimeType: "application/pdf",
           size: (50 * 1024 * 1024) / 2,
         },
@@ -852,7 +852,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       }).pipe(Effect.flip);
       expect(error).toMatchObject({
         _tag: "AcpRequestError",
-        errorMessage: expect.stringContaining("'screen.png' is too large"),
+        errorMessage: expect.stringContaining("'image-02.png' is too large"),
       });
     }),
   );
@@ -885,7 +885,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       expect(error).toMatchObject({
         _tag: "AcpRequestError",
         code: -32602,
-        errorMessage: "Attachment 'example.tsx' changed while being read and is too large.",
+        errorMessage: "Attachment 'file-02.tsx' changed while being read and is too large.",
       });
     }),
   );
@@ -923,7 +923,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       expect(error).toMatchObject({
         _tag: "AcpRequestError",
         code: -32602,
-        errorMessage: "Could not read attachment 'screen.png'.",
+        errorMessage: "Could not read attachment 'image-01.png'.",
       });
     }),
   );

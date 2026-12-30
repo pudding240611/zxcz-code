@@ -1,7 +1,7 @@
 # A+ remote workspaces
 
 A+ is the approved architecture for development on machines without AI accounts.
-The TypeScript zxcz-code server on oracle-phi is the sole workbench for Web and native iOS.
+The TypeScript zxcz-code server on the control hub is the sole workbench for Web and native iOS.
 It owns sessions, CPA, model accounts, Codex, Claude, agy and multi-agent orchestration.
 Native local projects remain supported. [Peer links](internals/05_remote.md) are optional
 for delegation between independent workbenches.
@@ -9,10 +9,10 @@ for delegation between independent workbenches.
 The workbench connects to an independently operated MCP gateway & runner on loopback —
 originally upstream `webcodex v0.5.1`, now evolving in the companion standalone repository
 [pudding240611/zxcz-runner](https://github.com/pudding240611/zxcz-runner).
-Each remote Mac or VPS runs the matching runner in a rootless container or VM with **no AI
+Each sandboxed runner host runs the matching runner in a rootless container or VM with **no AI
 CLI or AI account**. Mount only the authorized checkout. Enforce fixed egress and an explicit
-`local_forwards` allowlist outside the model's control. The Seattle pilot used a fixed phi warp
-exit. Do not expose the control socket, host home, credentials or real host identity to jobs.
+`local_forwards` allowlist outside the model's control. Do not expose the control socket, host
+home, credentials or real host identity to jobs.
 The runner must independently enforce project scope and deny access outside its mount.
 
 ## Four integration boundaries
@@ -93,8 +93,8 @@ preserving all retired entries.
       "workspaceKind": "remote",
       "backend": "mcp",
       "mcpEndpoint": "http://127.0.0.1:18480/mcp",
-      "remoteProject": "agent:seattle:renewal-radar",
-      "runnerId": "seattle",
+      "remoteProject": "agent:runner-a:example-repo",
+      "runnerId": "runner-a",
       "access": "read-only",
       "allowedDelegateProjects": ["target-subrepo-id"]
     }
@@ -109,7 +109,7 @@ project in `allowedDelegateProjects` points to a disjoint checkout root on the r
 
 Store a project-scoped bearer token in `workspace-<project-id>.token` in the server's
 secrets directory with mode 0600. Keep this file out of the provider sandbox. The endpoint
-is pinned to the pilot loopback address. Start a fresh thread with built-in MCP enabled.
+is pinned to the local loopback address. Start a fresh thread with built-in MCP enabled.
 Only a top-level full-access thread outside plan mode on a `write` binding—or a single direct
 same-project full-access delegated child holding a temporary Write-Lease Handoff from that
 parent—may edit or execute commands. Cross-hub `delegatedFrom` children and `read-only`/`plan`

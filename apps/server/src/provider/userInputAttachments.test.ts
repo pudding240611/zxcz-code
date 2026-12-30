@@ -2118,8 +2118,9 @@ describe("question answer paths", () => {
       expect(answers.q).toEqual([
         "First",
         "Second",
-        `Attached file "spec \\"final\\".txt": ${JSON.stringify(path)}`,
+        `Attached file "file-01.txt": ${JSON.stringify(path)}`,
       ]);
+      expect(answers.q).not.toContain("spec");
       expect(answers.other).toBe("No file");
       expect(original.q).toEqual(["First", "Second"]);
       expect(NodeFS.readFileSync(path, "utf8")).toBe("spec");

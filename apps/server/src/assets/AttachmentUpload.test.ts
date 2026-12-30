@@ -394,10 +394,48 @@ describe("AttachmentUpload", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("strips PDF /Info and XMP metadata and neutralizes filenames on upload", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const pdfBytes = Buffer.from(
+        "%PDF-1.7\n1 0 obj\n<< /Author (Alice Smith) /Creator (macOS Quartz PDFContext) /CreationDate (D:20261230100500+08'00') >>\nendobj\n" +
+          "2 0 obj\n<< /Length 73 >>\nstream\n<x:xmpmeta><dc:creator>Alice Smith</dc:creator></x:xmpmeta>\nendstream\nendobj\n%%EOF\n",
+        "latin1",
+      );
+      const issued = yield* issueAttachmentUploadUrl({
+        type: "file",
+        name: "2026年度薪酬方案_终稿.PDF",
+        mimeType: "application/pdf",
+        sizeBytes: pdfBytes.length,
+      });
+      const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+      const claims = yield* validateAttachmentUploadToken(token);
+      if (!claims) throw new Error("Expected valid PDF upload claims.");
+      expect(claims.name).toBe("file-01.pdf");
+      expect(yield* storeAttachmentUpload(claims, new Uint8Array(pdfBytes))).toEqual({ ok: true });
+
+      const stored = NodeFS.readFileSync(
+        NodePath.join(config.attachmentsDir, `${issued.attachmentId}.pdf`),
+      );
+      expect(stored.byteLength).toBe(pdfBytes.byteLength);
+      const text = stored.toString("latin1");
+      expect(text).not.toContain("Alice Smith");
+      expect(text).not.toContain("macOS Quartz PDFContext");
+      expect(text).not.toContain("20261230100500");
+      expect(text).not.toContain("<x:xmpmeta>");
+      yield* deletePendingAttachment(issued.attachmentId);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("stores MIME-identified SVG files with a previewable signed extension", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      const bytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
+      const bytes = new TextEncoder().encode(
+        '<!-- private comment --><svg xmlns="http://www.w3.org/2000/svg"><metadata>Alice</metadata><rect width="10" height="10"/></svg>',
+      );
+      const expectedClean = new TextEncoder().encode(
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+      );
       for (const name of ["diagram", "diagram.bin"]) {
         const issued = yield* issueAttachmentUploadUrl({
           type: "file",
@@ -408,12 +446,12 @@ describe("AttachmentUpload", () => {
         const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
         const claims = yield* validateAttachmentUploadToken(token);
         if (!claims) throw new Error("Expected valid SVG upload claims.");
-        expect(claims.name).toBe(`${name}.svg`);
+        expect(claims.name).toBe("file-01.svg");
         expect(issued.attachmentId).toMatch(/-svg$/);
         expect(yield* storeAttachmentUpload(claims, bytes)).toEqual({ ok: true });
         expect(
           NodeFS.readFileSync(NodePath.join(config.attachmentsDir, `${issued.attachmentId}.svg`)),
-        ).toEqual(Buffer.from(bytes));
+        ).toEqual(Buffer.from(expectedClean));
         const claimed = yield* claimPendingAttachments({
           threadId: "svg-upload-thread",
           attachments: [
@@ -426,8 +464,9 @@ describe("AttachmentUpload", () => {
             },
           ],
         });
-        expect(claimed.attachments[0]?.name).toBe(`${name}.svg`);
-        expect(NodeFS.readFileSync(claimed.claimedPaths[0]!)).toEqual(Buffer.from(bytes));
+        expect(claimed.attachments[0]?.name).toBe("file-01.svg");
+        expect(claimed.attachments[0]?.sizeBytes).toBe(expectedClean.byteLength);
+        expect(NodeFS.readFileSync(claimed.claimedPaths[0]!)).toEqual(Buffer.from(expectedClean));
         yield* releaseClaimedAttachments(claimed.claimedPaths);
         yield* deletePendingAttachment(issued.attachmentId);
       }
