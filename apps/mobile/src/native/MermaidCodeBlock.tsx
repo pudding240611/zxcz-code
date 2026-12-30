@@ -102,31 +102,31 @@ const EXPORT_LONGEST_SIDE = 3072;
 
 const DIAGRAM_CACHE_DIR = "zxcz-diagrams";
 const LEGACY_DIAGRAM_CACHE_DIR = "t3-diagrams";
-const LEGACY_DIAGRAM_RETENTION_MS = 24 * 60 * 60_000;
-let legacyDiagramDirSwept = false;
+export const LEGACY_DIAGRAM_RETENTION_MS = 24 * 60 * 60_000;
 
 /** Named by content, so a theme change never shows a stale image cached under the same URI. */
-async function writeDiagramImage(xml: string, base64: string): Promise<string> {
-  if (!legacyDiagramDirSwept) {
-    legacyDiagramDirSwept = true;
-    try {
-      const legacyDir = new Directory(Paths.cache, LEGACY_DIAGRAM_CACHE_DIR);
-      if (legacyDir.exists) {
-        const now = Date.now();
-        for (const entry of legacyDir.list()) {
-          if (!(entry instanceof File)) continue;
-          const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
-          if (fileTime === null || now - fileTime > LEGACY_DIAGRAM_RETENTION_MS) {
+export async function writeDiagramImage(xml: string, base64: string): Promise<string> {
+  try {
+    const legacyDir = new Directory(Paths.cache, LEGACY_DIAGRAM_CACHE_DIR);
+    if (legacyDir.exists) {
+      const now = Date.now();
+      for (const entry of legacyDir.list()) {
+        if (!(entry instanceof File)) continue;
+        const fileTime = entry.lastModified ?? entry.modificationTime ?? null;
+        if (fileTime === null || now - fileTime > LEGACY_DIAGRAM_RETENTION_MS) {
+          try {
             entry.delete();
+          } catch {
+            // Ignore individual legacy cache eviction errors.
           }
         }
-        if (legacyDir.list().length === 0) {
-          legacyDir.delete();
-        }
       }
-    } catch {
-      // Ignore legacy cache cleanup errors.
+      if (legacyDir.list().length === 0) {
+        legacyDir.delete();
+      }
     }
+  } catch {
+    // Ignore legacy cache cleanup errors.
   }
   const file = new File(
     Paths.cache,

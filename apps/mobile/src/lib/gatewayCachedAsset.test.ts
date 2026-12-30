@@ -44,6 +44,10 @@ vi.mock("expo-file-system", () => {
       mocks.directories.add(this.uri);
     }
 
+    delete(): void {
+      mocks.directories.delete(this.uri);
+    }
+
     list(): Array<File> {
       const prefix = `${this.uri}/`;
       return [...mocks.files.keys()]
@@ -101,6 +105,7 @@ import {
 } from "./gatewayCachedAsset";
 
 const CACHE_DIR = "file:///cache/zxcz-gateway-assets";
+const LEGACY_CACHE_DIR = "file:///cache/t3-gateway-assets";
 const ENV_ID = EnvironmentId.make("env-gateway");
 
 function fnv1a32(input: string): number {
@@ -192,6 +197,62 @@ describe("gatewayCachedAsset", () => {
     expect(mocks.files.has(`${CACHE_DIR}/gw-old-large.png`)).toBe(false);
     expect(mocks.files.has(`${CACHE_DIR}/gw-mid-large.png`)).toBe(true);
     expect(mocks.files.has(`${CACHE_DIR}/gw-fresh.png`)).toBe(true);
+  });
+
+  it("evicts unexpired legacy and new gateway assets from a single combined capacity pool", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.directories.add(CACHE_DIR);
+
+    // Unexpired files split across legacy and new directories: total 4 files, 1200 bytes.
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-oldest.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 40_000,
+    });
+    mocks.files.set(`${CACHE_DIR}/gw-new-second.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 30_000,
+    });
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 20_000,
+    });
+    mocks.files.set(`${CACHE_DIR}/gw-new-newest.png`, {
+      bytes: new Uint8Array(300),
+      lastModified: mocks.now - 10_000,
+    });
+
+    // Combined byte budget (700) forces oldest-first eviction across both directories.
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 700, maxCount: 10 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-oldest.png`)).toBe(false);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-second.png`)).toBe(false);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`)).toBe(true);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-newest.png`)).toBe(true);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(true);
+
+    // Tightening combined file count budget to 1 evicts the remaining legacy file and removes the empty legacy directory.
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 700, maxCount: 1 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-third.png`)).toBe(false);
+    expect(mocks.files.has(`${CACHE_DIR}/gw-new-newest.png`)).toBe(true);
+    expect(mocks.directories.has(LEGACY_CACHE_DIR)).toBe(false);
+  });
+
+  it("enforces combined capacity limits on legacy assets even before the new cache directory exists", async () => {
+    mocks.directories.add(LEGACY_CACHE_DIR);
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-a.png`, {
+      bytes: new Uint8Array(400),
+      lastModified: mocks.now - 30_000,
+    });
+    mocks.files.set(`${LEGACY_CACHE_DIR}/gw-legacy-b.png`, {
+      bytes: new Uint8Array(400),
+      lastModified: mocks.now - 10_000,
+    });
+
+    await sweepGatewayAssetCache({ nowMs: mocks.now, maxBytes: 500, maxCount: 10 });
+
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-a.png`)).toBe(false);
+    expect(mocks.files.has(`${LEGACY_CACHE_DIR}/gw-legacy-b.png`)).toBe(true);
   });
 
   it("sweeps stale cached files on gateway header rotation while protecting active downloads", async () => {
