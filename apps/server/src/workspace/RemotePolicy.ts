@@ -878,25 +878,25 @@ const MAX_PATH_LENGTH = 4096;
 const MAX_AGENT_CONTROL_SESSION_REBUILDS = 2;
 
 function deny(): never {
-  throw new Error("Remote workspace request denied or unavailable.");
+  throw new Error("Sandboxed workspace request denied or unavailable.");
 }
 
 const DEFINITIVE_REJECTION = Symbol("RemoteDefinitiveRejection");
 const SESSION_EXPIRED = Symbol("RemoteSessionExpired");
 
 function createDefinitiveRejectionError(
-  message = "Remote workspace request denied or unavailable.",
+  message = "Sandboxed workspace request denied or unavailable.",
 ): Error {
   const error = new Error(message);
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   return error;
 }
 
-function denyDefinitive(message = "Remote workspace request denied or unavailable."): never {
+function denyDefinitive(message = "Sandboxed workspace request denied or unavailable."): never {
   throw createDefinitiveRejectionError(message);
 }
 
-function denySessionExpired(message = "Remote workspace request denied or unavailable."): never {
+function denySessionExpired(message = "Sandboxed workspace request denied or unavailable."): never {
   const error = markSessionExpiredControlError(new Error(message));
   Object.defineProperty(error, DEFINITIVE_REJECTION, { value: true });
   Object.defineProperty(error, SESSION_EXPIRED, { value: true });
@@ -5190,7 +5190,7 @@ async function readChunkWithAbort(
 ) {
   if (signal.aborted) {
     throw markTransientControlTransportError(
-      new Error("Remote workspace request denied or unavailable."),
+      new Error("Sandboxed workspace request denied or unavailable."),
     );
   }
   let onAbort: (() => void) | undefined;
@@ -5203,7 +5203,7 @@ async function readChunkWithAbort(
         onAbort = () =>
           reject(
             markTransientControlTransportError(
-              new Error("Remote workspace request denied or unavailable."),
+              new Error("Sandboxed workspace request denied or unavailable."),
             ),
           );
         signal.addEventListener("abort", onAbort, { once: true });
@@ -5214,7 +5214,7 @@ async function readChunkWithAbort(
   }
 }
 
-function denyTransient(message = "Remote workspace request denied or unavailable."): never {
+function denyTransient(message = "Sandboxed workspace request denied or unavailable."): never {
   throw markTransientControlTransportError(new Error(message));
 }
 
@@ -5776,7 +5776,7 @@ export function createMcpHttpClient(clientInput: {
     if (policyRefusedHeader === "1" && response.status >= 400 && response.status < 500) {
       void response.body?.cancel().catch(() => {});
       emitMetrics(false, "policy_refused");
-      return denyDefinitive("Remote workspace request refused by runner policy.");
+      return denyDefinitive("Sandboxed workspace request refused by workspace policy.");
     }
     if (!response.ok) {
       // Release the failed response without waiting for its stream to shut down.
@@ -6086,7 +6086,7 @@ async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Pro
         onAbort = () =>
           reject(
             markTransientControlTransportError(
-              new Error("Remote workspace request denied or unavailable."),
+              new Error("Sandboxed workspace request denied or unavailable."),
             ),
           );
         signal.addEventListener("abort", onAbort, { once: true });
@@ -6138,7 +6138,9 @@ export async function connectWorkspace(
   ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
-      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+      return Promise.reject(
+        createDefinitiveRejectionError("Sandboxed workspace request timed out."),
+      );
     }
     return mainClient(
       method,
@@ -6156,7 +6158,9 @@ export async function connectWorkspace(
   ) => {
     const boundedTimeoutMs = Math.floor(timeoutMs);
     if (!(boundedTimeoutMs > 0)) {
-      return Promise.reject(createDefinitiveRejectionError("Remote workspace request timed out."));
+      return Promise.reject(
+        createDefinitiveRejectionError("Sandboxed workspace request timed out."),
+      );
     }
     return mainClient(method, params, false, AbortSignal.timeout(boundedTimeoutMs), onWireMetrics);
   };
@@ -6473,7 +6477,7 @@ export async function connectWorkspace(
         });
       }
       return denyDefinitive(
-        `Remote workspace tool catalog changed unexpectedly (${pinCheck.reason}); session rebuild denied.`,
+        `Sandboxed workspace tool catalog changed unexpectedly (${pinCheck.reason}); session rebuild denied.`,
       );
     }
     const parsed = parseToolList(rebuiltList.tools);
@@ -6607,7 +6611,7 @@ export async function connectWorkspace(
             });
           }
           return denyDefinitive(
-            `Remote workspace tool catalog changed unexpectedly (${check.reason}); control probe denied.`,
+            `Sandboxed workspace tool catalog changed unexpectedly (${check.reason}); control probe denied.`,
           );
         }
       }
@@ -6805,7 +6809,7 @@ export async function connectWorkspace(
       const deadlineMs = performance.now() + Math.floor(timeoutMs);
       if (!(Math.floor(deadlineMs - performance.now()) > 0)) {
         emitToolDiag("timeout", "timeout");
-        return denyDefinitive("Remote workspace request timed out.");
+        return denyDefinitive("Sandboxed workspace request timed out.");
       }
       const slotStartedAt = diag.enabled ? performance.now() : 0;
       const slot = await tracker.acquireWriteSlot(
@@ -6834,10 +6838,10 @@ export async function connectWorkspace(
         emitToolDiag(slot.reason === "timeout" ? "timeout" : "denied", slot.reason);
         return slot.reason === "uncertain_mutation"
           ? denyDefinitive(
-              "Remote workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
+              "Sandboxed workspace write denied because a previous file edit did not confirm completion; stop the thread or wait for recovery.",
             )
           : slot.reason === "timeout"
-            ? denyDefinitive("Remote workspace request timed out.")
+            ? denyDefinitive("Sandboxed workspace request timed out.")
             : denyDefinitive();
       }
       if (diag.enabled) {
@@ -6864,7 +6868,7 @@ export async function connectWorkspace(
         );
         return abortedOrFenced
           ? denyDefinitive()
-          : denyDefinitive("Remote workspace request timed out.");
+          : denyDefinitive("Sandboxed workspace request timed out.");
       }
       opSeq = slot.seq;
       if (isExecuteTool) {

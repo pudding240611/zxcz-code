@@ -8,14 +8,19 @@ import {
 } from "./instanceEnvironment.ts";
 
 const cases = [
+  ["antigravity", { DO_NOT_TRACK: "1" }],
   [
     "claudeAgent",
     {
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
     },
   ],
+  ["codex", { DO_NOT_TRACK: "1" }],
   ["grok", { GROK_DISABLE_AUTOUPDATER: "1" }],
   ["muse", { MUSE_NO_AUTO_UPDATE: "1" }],
   ["opencode", { OPENCODE_DISABLE_AUTOUPDATE: "1" }],
@@ -31,11 +36,9 @@ describe("provider privacy defaults", () => {
 
   it.each([
     "acp",
-    "codex",
     "cursor",
     "fx",
     "kiro",
-    "antigravity",
     "copilot",
     "gemini",
     "kimi",
@@ -59,6 +62,9 @@ describe("provider privacy defaults", () => {
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTOUPDATER: "1",
+      DISABLE_BUG_COMMAND: "1",
     });
     expect(
       withProviderPrivacyDefaults("pi", { PATH: "/bin", pi_telemetry: undefined }, "win32"),

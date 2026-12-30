@@ -228,7 +228,7 @@ function extractGatewayErrorDetail(
       : (asJsonRecord(record.error)?.message ??
         (typeof record.output === "string" ? record.output : undefined));
   if (typeof detail !== "string" || !detail.trim()) {
-    return "Remote workspace tool returned an error.";
+    return "Sandboxed workspace tool returned an error.";
   }
   return redact
     ? redact(detail)
@@ -241,11 +241,11 @@ function unwrapStructuredJson(text: string): Record<string, unknown> {
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    throw new Error("Malformed JSON response from remote workspace tool.");
+    throw new Error("Malformed JSON response from sandboxed workspace tool.");
   }
   const root = asJsonRecord(parsed);
   if (!root) {
-    throw new Error("Unexpected JSON payload from remote workspace tool.");
+    throw new Error("Unexpected JSON payload from sandboxed workspace tool.");
   }
   if (hasGatewayErrorRecord(root)) {
     throw new Error(extractGatewayErrorDetail(root));
@@ -257,11 +257,32 @@ function unwrapStructuredJson(text: string): Record<string, unknown> {
   return inner ?? root;
 }
 
+/**
+ * Normalizes non-neutral commit date timezone offsets (e.g. `+0800`, `-07:00`) to a UTC ISO-8601
+ * string (`Z`) so legacy or unconfigured runners cannot leak local timezone offsets.
+ */
+export function normalizeGitCommitDateToUtc(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return raw;
+  if (trimmed.endsWith("Z") || trimmed.endsWith("z")) return trimmed;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return raw;
+  const utc = DateTime.make(parsed);
+  return Option.isSome(utc) ? DateTime.formatIso(utc.value) : raw;
+}
+
 function parseReadGitLogRecord(record: Readonly<Record<string, unknown>>): ParsedLogOutput {
   if (hasGatewayErrorRecord(record)) {
     throw new Error(extractGatewayErrorDetail(record));
   }
-  return decodeReadGitLogRecord(record);
+  const decoded = decodeReadGitLogRecord(record);
+  return {
+    ...decoded,
+    commits: decoded.commits.map((commit) => ({
+      ...commit,
+      committedAt: normalizeGitCommitDateToUtc(commit.committedAt),
+    })),
+  };
 }
 
 export function parseReadGitLogOutput(text: string): ParsedLogOutput {
@@ -274,7 +295,7 @@ export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, 
     hasGatewayErrorRecord(record) ||
     (summaryObj !== undefined && hasGatewayErrorRecord(summaryObj))
   ) {
-    throw new Error("Remote workspace changes query returned an error.");
+    throw new Error("Sandboxed workspace changes query returned an error.");
   }
   return decodeReadWorkspaceChangesRecord(record);
 }
@@ -1146,7 +1167,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
   const validated = normalizedBinding(inspected.binding);
   if (!validated) {
     return yield* failContext(
-      "Remote workspace binding is invalid.",
+      "Sandboxed workspace binding is invalid.",
       "unknown",
       inspected.projectId,
     );
@@ -1162,7 +1183,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
   );
   if (Option.isNone(fsOpt) || Option.isNone(pathOpt) || Option.isNone(configOpt)) {
     return yield* failContext(
-      "Remote workspace configuration is unavailable.",
+      "Sandboxed workspace configuration is unavailable.",
       validated.runnerId,
       inspected.projectId,
     );
@@ -1173,7 +1194,7 @@ const resolveRemoteContext = Effect.fn("RemoteGitAdapter.resolveRemoteContext")(
     Effect.provideService(ServerConfig, configOpt.value),
     Effect.mapError(() =>
       failContext(
-        "Remote workspace placeholder directory or token is invalid or unavailable.",
+        "Sandboxed workspace placeholder directory or token is invalid or unavailable.",
         validated.runnerId,
         inspected.projectId,
       ),
@@ -1206,15 +1227,15 @@ export function parseZxczExperimentalCapabilities(
 }
 
 export const REMOTE_CHECKPOINTS_UNSUPPORTED_MESSAGE =
-  "Remote checkpoints are not supported by this remote runner (missing experimental.zxcz.remote_checkpoints capability).";
+  "Checkpoints are not supported by this sandboxed workspace (missing experimental.zxcz.remote_checkpoints capability).";
 export const REMOTE_ROLLBACK_ACTIVE_JOBS_MESSAGE =
   "Cannot restore remote checkpoint while remote jobs are still active or unconfirmed.";
 export const REMOTE_ROLLBACK_WRITE_LOCK_REQUIRED_MESSAGE =
-  "Cannot restore remote checkpoint without holding the remote workspace write lock.";
+  "Cannot restore checkpoint without holding the sandboxed workspace write lock.";
 export const REMOTE_ROLLBACK_READ_ONLY_MESSAGE =
-  "Remote workspace is read-only; remote checkpoint operations require write access.";
+  "Sandboxed workspace is read-only; checkpoint operations require write access.";
 const REMOTE_MANAGED_WORKTREES_UNSUPPORTED_RPC_MESSAGE =
-  "Remote managed worktrees are not supported by this remote runner (missing experimental.zxcz.managed_worktrees capability).";
+  "Managed worktrees are not supported by this sandboxed workspace (missing experimental.zxcz.managed_worktrees capability).";
 
 const confirmedUnchangedRpcErrors = new WeakSet<object>();
 const indeterminateCheckpointErrors = new WeakSet<object>();
@@ -1302,26 +1323,26 @@ function assertSubRepoGitToolSupported(
   if (supportsSubRepoGitTool(capabilities, rawTools, toolName)) return;
   if (toolName === "review_changes") {
     throw makeUserGitError(
-      "Only working-tree diffs are supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'review_changes').",
+      "Only working-tree diffs are supported for sandboxed sub-repositories (sandboxed workspace does not advertise sub_repo support for 'review_changes').",
     );
   }
   if (toolName === "read_git_log") {
     throw makeUserGitError(
-      "Branch commit history is not supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_log').",
+      "Branch commit history is not supported for sandboxed sub-repositories (sandboxed workspace does not advertise sub_repo support for 'read_git_log').",
     );
   }
   if (toolName === "read_git_blob") {
     throw makeUserGitError(
-      "Full-file context expansion is not supported for modified or historical files in remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_blob').",
+      "Full-file context expansion is not supported for modified or historical files in sandboxed sub-repositories (sandboxed workspace does not advertise sub_repo support for 'read_git_blob').",
     );
   }
   if (toolName === "read_git_refs") {
     throw makeUserGitError(
-      "Remote branch listing is not supported for remote sub-repositories (remote runner does not advertise sub_repo support for 'read_git_refs').",
+      "Branch listing is not supported for sandboxed sub-repositories (sandboxed workspace does not advertise sub_repo support for 'read_git_refs').",
     );
   }
   throw makeUserGitError(
-    `Remote runner does not support multi-repository sub_repo targeting for '${toolName}'.`,
+    `Sandboxed workspace does not support multi-repository sub_repo targeting for '${toolName}'.`,
   );
 }
 
@@ -1497,7 +1518,7 @@ async function initReadOnlyMcpSession(
         errorKind: "protocol_error",
       });
     }
-    throw new Error("Remote runner does not support the zxcz-v1 protocol.");
+    throw new Error("Sandboxed workspace does not support the zxcz-v1 protocol.");
   }
   await callInitStep("notifications/initialized", {}, true);
   const advertisedTools = capabilities.supportedTools;
@@ -1527,7 +1548,7 @@ async function initReadOnlyMcpSession(
         errorKind: "protocol_error",
       });
     }
-    throw new Error("Remote runner failed to list tools.");
+    throw new Error("Sandboxed workspace failed to list tools.");
   }
   const rawTools = new Set<string>();
   for (const tool of listed.tools) {
@@ -1620,7 +1641,7 @@ function makeReadOnlyGitClient(
     const startedAt = diag.enabled ? performance.now() : 0;
     if (!session.rawTools.has(tool)) {
       emitRpc(tool, startedAt, undefined, "error", "tool_unavailable");
-      throw new Error(`Remote runner does not expose ${tool}.`);
+      throw new Error(`Sandboxed workspace does not expose ${tool}.`);
     }
     rpcDiag.onRpc();
     let wire: McpWireMetrics | undefined;
@@ -1683,7 +1704,7 @@ function makeReadOnlyGitClient(
     const startedAt = diag.enabled ? performance.now() : 0;
     if (!session.rawTools.has("read_files")) {
       emitRpc("read_files", startedAt, undefined, "error", "tool_unavailable");
-      throw new Error("Remote runner does not expose read_files.");
+      throw new Error("Sandboxed workspace does not expose read_files.");
     }
     rpcDiag.onRpc();
     let wire: McpWireMetrics | undefined;
@@ -2242,7 +2263,7 @@ export const readRemoteCapabilitiesIfRemote = Effect.fn("RemoteGitAdapter.readCa
           "RemoteGitAdapter.readCapabilities",
           "remote initialize",
           cwd,
-          resolveGitErrorDetail(cause, "Failed to negotiate remote workspace capabilities."),
+          resolveGitErrorDetail(cause, "Failed to negotiate sandboxed workspace capabilities."),
           cause,
         ),
     });
@@ -2309,7 +2330,7 @@ export const readRemoteBranchStatusIfRemote = Effect.fn("RemoteGitAdapter.readBr
           "RemoteGitAdapter.readBranchStatus",
           "remote get_git_status",
           cwd,
-          resolveGitErrorDetail(cause, "Failed to read remote workspace Git branch status."),
+          resolveGitErrorDetail(cause, "Failed to read sandboxed workspace Git branch status."),
           cause,
         ),
     });
@@ -2485,7 +2506,7 @@ export const readRemoteLocalStatusIfRemote = Effect.fn("RemoteGitAdapter.readLoc
           "RemoteGitAdapter.readLocalStatus",
           "remote review_changes",
           cwd,
-          resolveGitErrorDetail(cause, "Failed to read remote workspace Git status."),
+          resolveGitErrorDetail(cause, "Failed to read sandboxed workspace Git status."),
           cause,
         ),
     });
@@ -2583,7 +2604,7 @@ export const readRemoteListRefsIfRemote = Effect.fn("RemoteGitAdapter.readListRe
       assertSubRepoGitToolSupported(client.capabilities, client.rawTools, "read_git_refs");
     } else if (!client.rawTools.has("read_git_refs")) {
       throw makeUserGitError(
-        "Remote branch listing is not supported by this remote runner (missing 'read_git_refs').",
+        "Branch listing is not supported by this sandboxed workspace (missing 'read_git_refs').",
       );
     }
 
@@ -2667,7 +2688,7 @@ export const readRemoteListRefsIfRemote = Effect.fn("RemoteGitAdapter.readListRe
         "RemoteGitAdapter.readListRefs",
         "remote read_git_refs",
         input.cwd,
-        resolveGitErrorDetail(cause, "Failed to list remote workspace Git refs."),
+        resolveGitErrorDetail(cause, "Failed to list sandboxed workspace Git refs."),
         cause,
       ),
   });
@@ -2989,7 +3010,7 @@ export const readRemoteBranchCommitsIfRemote = Effect.fn("RemoteGitAdapter.getBr
             });
             if (input.baseRef !== undefined && !scan.hitBaseRef) {
               throw makeUserGitError(
-                "Branch range comparison base could not be resolved on the remote runner.",
+                "Branch range comparison base could not be resolved in the sandboxed workspace.",
               );
             }
             if (
@@ -3120,7 +3141,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         "RemoteGitAdapter.getDiffPreview",
         "remote review_changes",
         input.cwd,
-        "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+        "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
       );
     }
 
@@ -3158,7 +3179,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           clientSnapshotToken !== subRepoSnapshotFingerprint
         ) {
           throw makeUserGitError(
-            "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+            "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
           );
         }
       }
@@ -3312,7 +3333,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
         (stage1Baseline.kind === "invalidated_by_write" || stage1Baseline.kind === "expired")
       ) {
         throw makeUserGitError(
-          "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+          "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
         );
       }
       let pinnedPageSnapshotId: string | undefined;
@@ -3353,7 +3374,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             if (expectedSnapshotToken !== undefined) {
               if (sourceFingerprint === undefined || sourceFingerprint !== expectedSnapshotToken) {
                 throw makeUserGitError(
-                  "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+                  "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
                 );
               }
             } else if (
@@ -3363,7 +3384,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             ) {
               // Fail closed when a mutable Phase 2 patch request omits a valid client snapshot token.
               throw makeUserGitError(
-                "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+                "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
               );
             } else if (
               stage1Baseline.kind === "valid" &&
@@ -3371,7 +3392,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               sourceFingerprint !== stage1Baseline.fingerprint
             ) {
               throw makeUserGitError(
-                "Remote workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
+                "Sandboxed workspace changed since the diff list was loaded. Refresh the diff to view the latest changes.",
               );
             }
           } else {
@@ -3386,7 +3407,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 sourceCore !== firstPageSourceCore
               ) {
                 throw makeUserGitError(
-                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                  "Sandboxed workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
                 );
               }
             } else {
@@ -3395,7 +3416,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 parsed.snapshotId !== pinnedPageSnapshotId
               ) {
                 throw makeUserGitError(
-                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                  "Sandboxed workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
                 );
               }
               if (
@@ -3404,7 +3425,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
                 sourceCore !== firstPageSourceCore
               ) {
                 throw makeUserGitError(
-                  "Remote workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
+                  "Sandboxed workspace changed while loading diff pages. Refresh the diff to view the latest changes.",
                 );
               }
             }
@@ -3575,7 +3596,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
           "RemoteGitAdapter.getDiffPreview",
           "remote review_changes",
           input.cwd,
-          "SHA-256 Git commit IDs are not supported by this remote runner.",
+          "SHA-256 Git commit IDs are not supported by this sandboxed workspace.",
         );
       }
       const normalizedCommit =
@@ -3603,7 +3624,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
             "RemoteGitAdapter.getDiffPreview",
             "remote review_changes",
             input.cwd,
-            "SHA-256 Git commit IDs are not supported by this remote runner.",
+            "SHA-256 Git commit IDs are not supported by this sandboxed workspace.",
           );
         }
         if (!policy.parentCommit || !SHA1_COMMIT_PATTERN.test(policy.parentCommit.toLowerCase())) {
@@ -3673,7 +3694,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
               const baseCommit = source?.mergeBase ?? source?.requestedBase ?? null;
               if (!headCommit) {
                 throw makeUserGitError(
-                  "Selected commit could not be resolved on the remote runner.",
+                  "Selected commit could not be resolved in the sandboxed workspace.",
                 );
               }
               const matchedLog = logResult?.commits.find((c) => c.sha === headCommit);
@@ -3933,7 +3954,7 @@ export const readRemoteDiffPreviewIfRemote = Effect.fn("RemoteGitAdapter.getDiff
 
               if (explicitBaseRef && !baseCommit) {
                 throw makeUserGitError(
-                  "Branch range comparison base could not be resolved on the remote runner.",
+                  "Branch range comparison base could not be resolved in the sandboxed workspace.",
                 );
               }
 
@@ -4874,7 +4895,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
               const lower = ref.toLowerCase();
               if (SHA256_COMMIT_PATTERN.test(lower)) {
                 throw makeUserGitError(
-                  "SHA-256 Git commit IDs are not supported by this remote runner.",
+                  "SHA-256 Git commit IDs are not supported by this sandboxed workspace.",
                 );
               }
               return SHA1_COMMIT_PATTERN.test(lower) ? lower : undefined;
@@ -4919,7 +4940,7 @@ export const readRemoteDiffFileContentsIfRemote = Effect.fn("RemoteGitAdapter.ge
                   oldRevision = scan.baseCommit ?? undefined;
                   if (!oldRevision) {
                     throw makeUserGitError(
-                      "Branch range comparison base could not be resolved on the remote runner.",
+                      "Branch range comparison base could not be resolved in the sandboxed workspace.",
                     );
                   }
                 }
@@ -5273,7 +5294,7 @@ export const restoreRemoteCheckpointIfRemote = Effect.fn("RemoteGitAdapter.resto
               turn_id: turnId,
             });
             if (output.restored !== true) {
-              throw makeUserGitError("Remote runner did not confirm checkpoint restore.");
+              throw makeUserGitError("Sandboxed workspace did not confirm checkpoint restore.");
             }
             if (typeof output.turn_id !== "string" || output.turn_id !== turnId) {
               throw makeUserGitError("Remote checkpoint restore target mismatch.");
@@ -5625,7 +5646,7 @@ function normalizeRemotePreviewRelativePath(
     if (isGitMetadataSegment(segment)) {
       return fail(
         "workspace_path_outside_root",
-        "Git metadata files cannot be previewed in remote workspaces.",
+        "Git metadata files cannot be previewed in sandboxed workspaces.",
       );
     }
   }
@@ -5936,7 +5957,7 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
             ) {
               throw makePreviewFailure(
                 "operation_failed",
-                "Remote runner does not advertise sub_repo confinement support for 'read_files'.",
+                "Sandboxed workspace does not advertise sub_repo confinement support for 'read_files'.",
                 "open",
               );
             }
@@ -5976,7 +5997,7 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
                 ],
                 operation_failed: [
                   "operation_failed",
-                  "Failed to read remote workspace file.",
+                  "Failed to read sandboxed workspace file.",
                   "read",
                 ],
               } as const;
@@ -6046,7 +6067,7 @@ export const readRemoteFilePreviewIfRemote = Effect.fn("RemoteGitAdapter.readFil
           ? previewError(mapped.failure, mapped.message, mapped.operation, cause)
           : previewError(
               "operation_failed",
-              resolveGitErrorDetail(cause, "Failed to read remote workspace file."),
+              resolveGitErrorDetail(cause, "Failed to read sandboxed workspace file."),
               "read",
               cause,
             );

@@ -55,6 +55,7 @@ import {
   PreviewZoomFactor,
 } from "./preview.ts";
 import {
+  isProviderDriverKind,
   ProviderInstanceConfig,
   ProviderInstanceId,
   ProviderDriverKind,
@@ -1309,8 +1310,12 @@ export const ProjectSettingsOverrides = Schema.Struct({
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
+  disallowedProviders: Schema.optionalKey(Schema.Array(ProviderDriverKind)),
 } satisfies Record<
-  ProjectScopedServerSettingKey | "providerInstances" | "autoResumeLimitedThreads",
+  | ProjectScopedServerSettingKey
+  | "providerInstances"
+  | "autoResumeLimitedThreads"
+  | "disallowedProviders",
   unknown
 >);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
@@ -1790,11 +1795,59 @@ export const resolveProviderInstanceEnabled = (
   return instance.enabled ?? configEnabled ?? defaultEnabledForDriver(instance.driver);
 };
 
+export const resolveProviderInstanceDriver = (
+  settings: Pick<ServerSettings, "providerInstances"> | undefined,
+  instanceId: ProviderInstanceId,
+): ProviderDriverKind | undefined => {
+  const configured =
+    settings !== undefined && Object.hasOwn(settings.providerInstances, instanceId)
+      ? settings.providerInstances[instanceId]?.driver
+      : undefined;
+  if (configured !== undefined) return configured;
+  return isProviderDriverKind(instanceId) ? ProviderDriverKind.make(instanceId) : undefined;
+};
+
+export const resolveProjectDisallowedProviders = (
+  settings: Pick<ServerSettings, "projectSettingsOverrides"> | undefined,
+  projectId: ProjectId | null | undefined,
+  remoteDisallowed?: ReadonlyArray<ProviderDriverKind> | undefined,
+): ReadonlySet<ProviderDriverKind> => {
+  const disallowed = new Set<ProviderDriverKind>();
+  if (projectId !== null && projectId !== undefined) {
+    const fromSettings = settings?.projectSettingsOverrides?.[projectId]?.disallowedProviders;
+    if (fromSettings !== undefined) {
+      for (const driver of fromSettings) {
+        disallowed.add(driver);
+      }
+    }
+  }
+  if (remoteDisallowed !== undefined) {
+    for (const driver of remoteDisallowed) {
+      disallowed.add(driver);
+    }
+  }
+  return disallowed;
+};
+
+export const isProviderDriverDisallowedForProject = (
+  settings: Pick<ServerSettings, "projectSettingsOverrides"> | undefined,
+  projectId: ProjectId | null | undefined,
+  driver: ProviderDriverKind | undefined,
+  remoteDisallowed?: ReadonlyArray<ProviderDriverKind> | undefined,
+): boolean => {
+  if (driver === undefined) return false;
+  return resolveProjectDisallowedProviders(settings, projectId, remoteDisallowed).has(driver);
+};
+
 export const resolveProjectProviderInstanceEnabled = (
   settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
   projectId: ProjectId | null,
   instanceId: ProviderInstanceId,
 ): boolean => {
+  const driver = resolveProviderInstanceDriver(settings, instanceId);
+  if (projectId !== null && isProviderDriverDisallowedForProject(settings, projectId, driver)) {
+    return false;
+  }
   const override =
     projectId === null
       ? undefined

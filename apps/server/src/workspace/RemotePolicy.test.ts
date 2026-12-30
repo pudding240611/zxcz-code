@@ -179,7 +179,7 @@ it("releases the response body when a read-only runner is unavailable", async ()
   try {
     await expect(
       proxy.handle({ method: "tools/call", params: { name: "get_git_status", arguments: {} } }),
-    ).rejects.toThrow("Remote workspace request denied or unavailable.");
+    ).rejects.toThrow("Sandboxed workspace request denied or unavailable.");
     expect(released).toBe(1);
     expect(reads).toBe(2);
   } finally {

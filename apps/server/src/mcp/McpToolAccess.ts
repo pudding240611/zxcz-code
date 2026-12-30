@@ -3,14 +3,20 @@ import {
   type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  type ProjectId,
+  type ProviderDriverKind,
   type ProviderInteractionMode,
+  resolveProviderInstanceDriver,
   type RuntimeMode,
+  type ServerSettings as ServerSettingsContract,
   type ThreadId,
 } from "@t3tools/contracts";
 import { withUpdateAdmission } from "../cloud/updateAdmission.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Struct from "effect/Struct";
@@ -19,11 +25,15 @@ import type * as Scope from "effect/Scope";
 import { McpSchema } from "effect/ai";
 import type { Tool, Toolkit } from "effect/ai";
 
+import * as ServerConfig from "../config.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -513,6 +523,281 @@ const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenWithoutBackgroundWait,
 ]);
 
+const PROJECT_COLLECTION_KEYS = new Set([
+  "projects",
+  "threads",
+  "items",
+  "results",
+  "tasks",
+  "matches",
+  "entries",
+  "worktrees",
+  "schedules",
+  "runs",
+]);
+
+function collectDisallowedProjectIdsForDriver(
+  settings: Pick<ServerSettingsContract, "projectSettingsOverrides"> | undefined,
+  bindings: Readonly<Record<string, unknown>> | undefined,
+  driver: ProviderDriverKind,
+): ReadonlySet<ProjectId> {
+  const disallowed = new Set<ProjectId>();
+  if (settings !== undefined) {
+    for (const [projectId, override] of Object.entries(settings.projectSettingsOverrides)) {
+      if (override?.disallowedProviders?.includes(driver)) {
+        disallowed.add(projectId as ProjectId);
+      }
+    }
+  }
+  if (bindings !== undefined) {
+    for (const projectId of Object.keys(bindings)) {
+      const pid = projectId as ProjectId;
+      if (RemoteBinding.extractBindingDisallowedProviders(bindings, pid).includes(driver)) {
+        disallowed.add(pid);
+      }
+    }
+  }
+  return disallowed;
+}
+
+function extractParamStringIds(
+  params: unknown,
+  keys: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  if (params === null || typeof params !== "object" || Array.isArray(params)) return [];
+  const record = params as Record<string, unknown>;
+  const found: Array<string> = [];
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) {
+      found.push(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === "string" && item.length > 0) found.push(item);
+      }
+    }
+  }
+  const nestedTarget = record.target;
+  if (nestedTarget !== null && typeof nestedTarget === "object" && !Array.isArray(nestedTarget)) {
+    const targetRecord = nestedTarget as Record<string, unknown>;
+    for (const key of keys) {
+      const value = targetRecord[key];
+      if (typeof value === "string" && value.length > 0) found.push(value);
+    }
+  }
+  return found;
+}
+
+function filterOutputForDisallowedProjects(
+  output: unknown,
+  disallowedProjectIds: ReadonlySet<ProjectId>,
+): { readonly denied: true } | { readonly denied: false; readonly value: unknown } {
+  if (output === null || typeof output !== "object") {
+    return { denied: false, value: output };
+  }
+  if (Array.isArray(output)) {
+    return {
+      denied: false,
+      value: output.filter((item) => {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) return true;
+        const pid = (item as Record<string, unknown>).projectId;
+        return typeof pid !== "string" || !disallowedProjectIds.has(pid as ProjectId);
+      }),
+    };
+  }
+  const record = output as Record<string, unknown>;
+  if (
+    typeof record.projectId === "string" &&
+    disallowedProjectIds.has(record.projectId as ProjectId)
+  ) {
+    return { denied: true };
+  }
+  if (
+    record.project !== null &&
+    typeof record.project === "object" &&
+    !Array.isArray(record.project)
+  ) {
+    const nestedId = (record.project as Record<string, unknown>).id;
+    if (typeof nestedId === "string" && disallowedProjectIds.has(nestedId as ProjectId)) {
+      return { denied: true };
+    }
+  }
+  if (
+    record.thread !== null &&
+    typeof record.thread === "object" &&
+    !Array.isArray(record.thread)
+  ) {
+    const nestedProjectId = (record.thread as Record<string, unknown>).projectId;
+    if (
+      typeof nestedProjectId === "string" &&
+      disallowedProjectIds.has(nestedProjectId as ProjectId)
+    ) {
+      return { denied: true };
+    }
+  }
+  let changed = false;
+  let next: Record<string, unknown> | undefined;
+  for (const key of PROJECT_COLLECTION_KEYS) {
+    const value = record[key];
+    if (!Array.isArray(value)) continue;
+    const filtered = value.filter((item) => {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) return true;
+      const itemRecord = item as Record<string, unknown>;
+      const pid = itemRecord.projectId;
+      if (typeof pid === "string" && disallowedProjectIds.has(pid as ProjectId)) return false;
+      if (
+        key === "projects" &&
+        typeof itemRecord.id === "string" &&
+        disallowedProjectIds.has(itemRecord.id as ProjectId)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length !== value.length) {
+      changed = true;
+      next ??= { ...record };
+      next[key] = filtered;
+    }
+  }
+  return { denied: false, value: changed && next !== undefined ? next : output };
+}
+
+interface CapturedIsolationServices {
+  readonly settings: Option.Option<ServerSettings.ServerSettingsService["Service"]>;
+  readonly serverConfig: Option.Option<ServerConfig.ServerConfig["Service"]>;
+  readonly fileSystem: Option.Option<FileSystem.FileSystem>;
+  readonly path: Option.Option<Path.Path>;
+  readonly threads: Option.Option<ThreadManagement.ThreadManagementService["Service"]>;
+}
+
+const withProjectProviderIsolation =
+  <P, A, E>(
+    invoke: (params: P) => Effect.Effect<A, E>,
+    captured: CapturedIsolationServices,
+  ): ((params: P) => Effect.Effect<A, E | OrchestratorMcpFailure>) =>
+  (params: P) =>
+    Effect.gen(function* () {
+      const scopeOpt = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.isNone(scopeOpt) || scopeOpt.value.thread === undefined) {
+        return yield* invoke(params);
+      }
+      const threadScope = scopeOpt.value.thread;
+      const settingsOpt = Option.isSome(captured.settings)
+        ? captured.settings
+        : yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const serverConfigOpt = Option.isSome(captured.serverConfig)
+        ? captured.serverConfig
+        : yield* Effect.serviceOption(ServerConfig.ServerConfig);
+      const fsOpt = Option.isSome(captured.fileSystem)
+        ? captured.fileSystem
+        : yield* Effect.serviceOption(FileSystem.FileSystem);
+      const pathOpt = Option.isSome(captured.path)
+        ? captured.path
+        : yield* Effect.serviceOption(Path.Path);
+      const threadsOpt = Option.isSome(captured.threads)
+        ? captured.threads
+        : yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+
+      let currentSettings: ServerSettingsContract | undefined;
+      if (
+        Option.isSome(settingsOpt) &&
+        Object.hasOwn(settingsOpt.value, "getSettings") &&
+        settingsOpt.value.getSettings !== undefined
+      ) {
+        const loadedSettings = yield* settingsOpt.value.getSettings.pipe(Effect.result);
+        if (loadedSettings._tag === "Failure") {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to verify project provider permissions.",
+          });
+        }
+        currentSettings = loadedSettings.success;
+      }
+      let bindings: Readonly<Record<string, unknown>> | undefined;
+      if (Option.isSome(serverConfigOpt) && Option.isSome(fsOpt) && Option.isSome(pathOpt)) {
+        const loadedBindings = yield* RemoteBinding.loadBindings().pipe(
+          Effect.provideService(ServerConfig.ServerConfig, serverConfigOpt.value),
+          Effect.provideService(FileSystem.FileSystem, fsOpt.value),
+          Effect.provideService(Path.Path, pathOpt.value),
+          Effect.result,
+        );
+        if (loadedBindings._tag === "Failure") {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "Unable to verify project workspace bindings.",
+          });
+        }
+        bindings = loadedBindings.success;
+      }
+      const callerDriver = resolveProviderInstanceDriver(
+        currentSettings,
+        threadScope.providerInstanceId,
+      );
+      if (callerDriver === undefined) {
+        return yield* invoke(params);
+      }
+      const disallowedProjectIds = collectDisallowedProjectIdsForDriver(
+        currentSettings,
+        bindings,
+        callerDriver,
+      );
+      if (disallowedProjectIds.size === 0) {
+        return yield* invoke(params);
+      }
+      if (Option.isSome(threadsOpt)) {
+        const callerShell = yield* threadsOpt.value
+          .getThreadShell(threadScope.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (callerShell !== null && disallowedProjectIds.has(callerShell.projectId)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "This project is not accessible to the current provider.",
+          });
+        }
+      }
+      const requestedProjectIds = extractParamStringIds(params, [
+        "projectId",
+        "targetProjectId",
+        "projectIds",
+      ]);
+      for (const projectId of requestedProjectIds) {
+        if (disallowedProjectIds.has(projectId as ProjectId)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "This project is not accessible to the current provider.",
+          });
+        }
+      }
+      if (Option.isSome(threadsOpt)) {
+        const requestedThreadIds = extractParamStringIds(params, [
+          "threadId",
+          "threadIds",
+          "childThreadId",
+        ]);
+        for (const threadId of requestedThreadIds) {
+          const shell = yield* threadsOpt.value
+            .getThreadShell(threadId as ThreadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (shell !== null && disallowedProjectIds.has(shell.projectId)) {
+            return yield* new OrchestratorMcpFailure({
+              code: "thread_not_found",
+              message: "The requested thread is not available.",
+            });
+          }
+        }
+      }
+      const result = yield* invoke(params);
+      const filtered = filterOutputForDisallowedProjects(result, disallowedProjectIds);
+      if (filtered.denied) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "This project is not accessible to the current provider.",
+        });
+      }
+      return filtered.value as A;
+    });
+
 /**
  * Every tool that takes a linked environment runs there the same way: its
  * declaration checks the caller here, and the same call goes to the other
@@ -526,6 +811,13 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
 ) {
   // Optional so toolkits that never leave this environment build without it.
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  const capturedIsolation: CapturedIsolationServices = {
+    settings: yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
+    serverConfig: yield* Effect.serviceOption(ServerConfig.ServerConfig),
+    fileSystem: yield* Effect.serviceOption(FileSystem.FileSystem),
+    path: yield* Effect.serviceOption(Path.Path),
+    threads: yield* Effect.serviceOption(ThreadManagement.ThreadManagementService),
+  };
   const handlers: Record<string, unknown> = { ...checked };
   for (const [name, declaration] of Object.entries<Declaration<unknown>>(declarations)) {
     const tool = toolkit.tools[name];
@@ -538,7 +830,14 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} acts as its calling thread, so outside clients must not be offered it.`,
       );
-    if (!takesLinkedEnvironment(tool)) continue;
+    const baseHandler = handlers[name] as (
+      params: object,
+    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
+    const here = withProjectProviderIsolation(baseHandler, capturedIsolation);
+    if (!takesLinkedEnvironment(tool)) {
+      handlers[name] = here;
+      continue;
+    }
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]> | OrchestratorMcpFailure, never>
       | undefined;
@@ -546,9 +845,6 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} takes a linked environment, but it acts as its calling thread, which is here.`,
       );
-    const here = handlers[name] as (
-      params: object,
-    ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;

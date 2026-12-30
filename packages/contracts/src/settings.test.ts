@@ -15,9 +15,11 @@ import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
+  isProviderDriverDisallowedForProject,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
+  resolveProjectDisallowedProviders,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   ServerSettings,
@@ -565,5 +567,54 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("project disallowedProviders isolation", () => {
+  it("decodes disallowedProviders overrides and takes the union with remote binding restrictions", () => {
+    const projectId = ProjectId.make("project:corp");
+    const claude = ProviderDriverKind.make("claudeAgent");
+    const codex = ProviderDriverKind.make("codex");
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const decoded = decodeServerSettings({
+      providerInstances: {
+        "claude-work": { driver: "claudeAgent", enabled: true },
+        codex: { driver: "codex", enabled: true },
+      },
+      projectSettingsOverrides: {
+        [projectId]: {
+          disallowedProviders: ["claudeAgent"],
+          providerInstances: {
+            "claude-work": { enabled: true },
+          },
+        },
+      },
+    });
+    expect(decoded.projectSettingsOverrides[projectId]?.disallowedProviders).toEqual([claude]);
+
+    const union = resolveProjectDisallowedProviders(decoded, projectId, [antigravity]);
+    expect(union.has(claude)).toBe(true);
+    expect(union.has(antigravity)).toBe(true);
+    expect(union.has(codex)).toBe(false);
+
+    expect(isProviderDriverDisallowedForProject(decoded, projectId, claude)).toBe(true);
+    expect(
+      isProviderDriverDisallowedForProject(decoded, projectId, antigravity, [antigravity]),
+    ).toBe(true);
+    expect(isProviderDriverDisallowedForProject(decoded, projectId, codex, [antigravity])).toBe(
+      false,
+    );
+
+    // disallowedProviders takes precedence over per-instance enabled: true overrides.
+    expect(
+      resolveProjectProviderInstanceEnabled(
+        decoded,
+        projectId,
+        ProviderInstanceId.make("claude-work"),
+      ),
+    ).toBe(false);
+    expect(
+      resolveProjectProviderInstanceEnabled(decoded, projectId, ProviderInstanceId.make("codex")),
+    ).toBe(true);
   });
 });

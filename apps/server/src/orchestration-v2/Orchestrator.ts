@@ -1,5 +1,9 @@
 import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
-import { detectDelegationWaitCycle, evaluateDelegationStrikeBreaker } from "./DelegationGuard.ts";
+import {
+  detectDelegationWaitCycle,
+  evaluateDelegationProviderIsolation,
+  evaluateDelegationStrikeBreaker,
+} from "./DelegationGuard.ts";
 import {
   quotaLineage,
   quotaScheduleDue,
@@ -88,6 +92,9 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
   isRuntimeModeAbove,
+  isProviderDriverDisallowedForProject,
+  resolveProjectDisallowedProviders,
+  resolveProviderInstanceDriver,
   resolveProviderInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
@@ -2906,6 +2913,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun.workspacePreparation?.type === "worktree" &&
         projection.thread.worktreePath === null;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const queuedDriver = resolveProviderInstanceDriver(settings, queuedRun.providerInstanceId);
+      const driverDisallowedForProject = isProviderDriverDisallowedForProject(
+        settings,
+        projection.thread.projectId,
+        queuedDriver,
+      );
       const projectOverride =
         settings.projectSettingsOverrides[projection.thread.projectId]?.providerInstances?.[
           queuedRun.providerInstanceId
@@ -2917,9 +2930,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? settings.providerInstances[queuedRun.providerInstanceId]
         : undefined;
       const instanceDisabledForProject =
-        projectOverride !== undefined
+        driverDisallowedForProject ||
+        (projectOverride !== undefined
           ? !projectOverride
-          : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
+          : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance));
       const providerFailed =
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
@@ -11454,6 +11468,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+
+      const delegationSettings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          () =>
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "Unable to verify project provider permissions for delegation.",
+            }),
+        ),
+      );
+      const delegationBindings =
+        isCrossProject || parentProjection.thread.remoteWorkspaceBound === true
+          ? Option.isSome(serverConfig)
+            ? yield* RemoteBinding.loadBindings().pipe(
+                Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.mapError(
+                  () =>
+                    new OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause:
+                        "Unable to load project workspace bindings to verify delegation permissions.",
+                    }),
+                ),
+              )
+            : ({} as Readonly<Record<string, unknown>>)
+          : ({} as Readonly<Record<string, unknown>>);
+      const parentDriver = resolveProviderInstanceDriver(
+        delegationSettings,
+        parentRun.providerInstanceId,
+      );
+      const parentProjectDisallowed = resolveProjectDisallowedProviders(
+        delegationSettings,
+        parentProjection.thread.projectId,
+        RemoteBinding.extractBindingDisallowedProviders(
+          delegationBindings,
+          parentProjection.thread.projectId,
+        ),
+      );
+      const targetProjectDisallowed = resolveProjectDisallowedProviders(
+        delegationSettings,
+        childProjectId,
+        RemoteBinding.extractBindingDisallowedProviders(delegationBindings, childProjectId),
+      );
+      const delegationIsolation = evaluateDelegationProviderIsolation({
+        parentDriver,
+        childDriver: targetAdapter.driver,
+        parentProjectDisallowed,
+        targetProjectDisallowed,
+      });
+      if (!delegationIsolation.allowed) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: delegationIsolation.message,
+        });
+      }
 
       const now = command.createdAt ?? (yield* DateTime.now);
       const taskNodeId = idAllocator.derive.delegatedTaskNode({

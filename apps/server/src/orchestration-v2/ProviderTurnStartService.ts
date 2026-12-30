@@ -30,9 +30,11 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isDeliveredProviderTurn,
+  isProviderDriverDisallowedForProject,
   linkOriginIsFenced,
   parseGoalCommand,
   readProjectProfileOverride,
+  resolveProviderInstanceDriver,
   RunId,
   RunAttemptId,
   NodeId,
@@ -1143,6 +1145,40 @@ export const layer: Layer.Layer<
       };
       if (Option.isNone(bindings)) return yield* failRemote();
       const { projectId, lineage, worktreePath } = projection.thread;
+      const currentSettingsForIsolation = yield* settings.getSettings.pipe(Effect.result);
+      if (currentSettingsForIsolation._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "provider-disallowed-for-project",
+          title: "Provider not permitted for this project",
+          error: currentSettingsForIsolation.failure,
+          message: "Unable to verify project provider permissions.",
+        });
+        return;
+      }
+      const effectiveDriver =
+        providerThread.driver ??
+        resolveProviderInstanceDriver(currentSettingsForIsolation.success, run.providerInstanceId);
+      const bindingDisallowedProviders = RemoteBinding.extractBindingDisallowedProviders(
+        bindings.value,
+        projectId,
+      );
+      if (
+        isProviderDriverDisallowedForProject(
+          currentSettingsForIsolation.success,
+          projectId,
+          effectiveDriver,
+          bindingDisallowedProviders,
+        )
+      ) {
+        const message = `Provider driver '${effectiveDriver}' is not permitted for this project.`;
+        yield* settleStartFailure({
+          signal: "provider-disallowed-for-project",
+          title: "Provider not permitted for this project",
+          error: new Error(message),
+          message,
+        });
+        return;
+      }
       if (RetiredWebCodexGuard.isRetiredWebCodexProject(bindings.value, projectId)) {
         routes?.markRemote(threadId);
         yield* settleStartFailure({
@@ -3626,6 +3662,7 @@ export const layer: Layer.Layer<
                     projectId: memoryRun.projectId,
                     recallMode,
                     profile,
+                    providerDriver: providerThread.driver,
                     ...(resolvedTargetRepositoryIdentity === undefined
                       ? {}
                       : { repositoryIdentity: resolvedTargetRepositoryIdentity }),

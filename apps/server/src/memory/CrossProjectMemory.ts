@@ -4,7 +4,10 @@ import {
   MemoryId,
   MemoryRpcError,
   normalizeRepositoryIdentity,
+  type ProviderDriverKind,
   readProjectProfileOverride,
+  resolveProviderInstanceDriver,
+  type ServerSettings as ServerSettingsContract,
   type MemoryArchiveInput,
   type MemoryConfidence,
   type MemoryConsolidateCluster,
@@ -36,8 +39,10 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -47,8 +52,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type { AuthorizedMemoryRun, PrivateMemoryThreadError } from "./PrivateMemoryThreads.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as RemoteBinding from "../workspace/RemoteBinding.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
@@ -67,12 +75,14 @@ type RecallAuthority = {
   readonly recallMode: Exclude<MemoryRecallMode, "off">;
   readonly profile?: EnvironmentProfileId;
   readonly repositoryIdentity?: string;
+  readonly providerDriver?: ProviderDriverKind;
 };
 
 export interface MemoryProfileScopeOptions {
   readonly profile?: EnvironmentProfileId | undefined;
   readonly projectId?: ProjectId | undefined;
   readonly repositoryIdentity?: string | undefined;
+  readonly providerDriver?: ProviderDriverKind | undefined;
 }
 
 export class MemoryError extends Schema.TaggedError<
@@ -289,8 +299,80 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathService = yield* Effect.serviceOption(Path.Path);
   const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
   const signer = yield* PayloadSigner.fromSecret(yield* random.randomBytes(32));
+
+  const resolveDisallowedProjectIdsForDriver = Effect.fn(
+    "CrossProjectMemory.resolveDisallowedProjectIdsForDriver",
+  )(function* (explicitDriver: ProviderDriverKind | undefined) {
+    let currentSettings: ServerSettingsContract | undefined;
+    const loadSettings = Effect.fnUntraced(function* () {
+      if (currentSettings !== undefined) return currentSettings;
+      if (
+        Option.isSome(serverSettings) &&
+        Object.hasOwn(serverSettings.value, "getSettings") &&
+        serverSettings.value.getSettings !== undefined
+      ) {
+        currentSettings = yield* serverSettings.value.getSettings.pipe(
+          Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
+        );
+      }
+      return currentSettings;
+    });
+
+    let effectiveDriver = explicitDriver;
+    if (effectiveDriver === undefined) {
+      const mcpScope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.isSome(mcpScope) && mcpScope.value.thread !== undefined) {
+        const loaded = yield* loadSettings();
+        effectiveDriver = resolveProviderInstanceDriver(
+          loaded,
+          mcpScope.value.thread.providerInstanceId,
+        );
+      }
+    }
+    if (effectiveDriver === undefined) return new Set<ProjectId>() as ReadonlySet<ProjectId>;
+
+    const disallowed = new Set<ProjectId>();
+    const loaded = yield* loadSettings();
+    if (loaded !== undefined) {
+      for (const [projectId, override] of Object.entries(loaded.projectSettingsOverrides)) {
+        if (override?.disallowedProviders?.includes(effectiveDriver)) {
+          disallowed.add(projectId as ProjectId);
+        }
+      }
+    }
+    if (Option.isSome(serverConfig) && Option.isSome(fileSystem) && Option.isSome(pathService)) {
+      const bindings = yield* RemoteBinding.loadBindings().pipe(
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+        Effect.provideService(FileSystem.FileSystem, fileSystem.value),
+        Effect.provideService(Path.Path, pathService.value),
+        Effect.mapError((cause) => new MemoryError({ reason: "unavailable", cause })),
+      );
+      for (const projectId of Object.keys(bindings)) {
+        const pid = projectId as ProjectId;
+        if (
+          RemoteBinding.extractBindingDisallowedProviders(bindings, pid).includes(effectiveDriver)
+        ) {
+          disallowed.add(pid);
+        }
+      }
+    }
+    return disallowed as ReadonlySet<ProjectId>;
+  });
+
+  const isRowAllowedForDriver = (
+    row: Pick<MemoryRow, "projectId" | "sourceProjectId">,
+    disallowedProjects: ReadonlySet<ProjectId>,
+  ): boolean => {
+    if (disallowedProjects.size === 0) return true;
+    if (row.projectId !== null && disallowedProjects.has(row.projectId)) return false;
+    if (row.sourceProjectId !== null && disallowedProjects.has(row.sourceProjectId)) return false;
+    return true;
+  };
 
   const currentProfile: Effect.Effect<EnvironmentProfileId, MemoryError> = Option.isNone(
     serverSettings,
@@ -1437,25 +1519,34 @@ const make = Effect.gen(function* () {
   const searchForAgent: CrossProjectMemory["Service"]["searchForAgent"] = Effect.fn(
     "CrossProjectMemory.searchForAgent",
   )(
-    function* ({ projectId, recallMode, profile: explicitProfile, repositoryIdentity }, query) {
+    function* (
+      { projectId, recallMode, profile: explicitProfile, repositoryIdentity, providerDriver },
+      query,
+    ) {
       const terms = memoryQueryTerms(query);
       if (terms === undefined) return yield* new MemoryError({ reason: "invalid_input" });
+      const disallowedProjects = yield* resolveDisallowedProjectIdsForDriver(providerDriver);
       const profile = yield* resolveProfile({ projectId, profile: explicitProfile });
       const repoTag = yield* resolveRepositoryTag({ projectId, repositoryIdentity });
-      const project = yield* matchRows(
-        { scope: "project", projectId },
-        profile,
-        {},
-        terms,
-        false,
-        false,
-        repoTag,
-      );
+      const project = disallowedProjects.has(projectId)
+        ? []
+        : yield* matchRows(
+            { scope: "project", projectId },
+            profile,
+            {},
+            terms,
+            false,
+            false,
+            repoTag,
+          );
       const global =
         recallMode === "project-and-global"
           ? yield* matchRows({ scope: "global" }, profile, {}, terms, false, false)
           : [];
-      return takeCleanRows([...project, ...global], 5).map(
+      const permitted = [...project, ...global].filter((row) =>
+        isRowAllowedForDriver(row, disallowedProjects),
+      );
+      return takeCleanRows(permitted, 5).map(
         ({ id, kind, title, content, revision, projectId }) => ({
           id,
           kind,
@@ -1513,26 +1604,26 @@ const make = Effect.gen(function* () {
       const target = { scope: "project", projectId } as const;
       const { effectiveRecallMode } = yield* readPolicy(target);
       if (effectiveRecallMode === "off") return { memoryIds: [], count: 0, effectiveRecallMode };
+      const disallowedProjects = yield* resolveDisallowedProjectIdsForDriver(
+        options?.providerDriver,
+      );
       const profile = yield* resolveProfile({ projectId, profile: options?.profile });
       const repoTag = yield* resolveRepositoryTag({
         projectId,
         repositoryIdentity: options?.repositoryIdentity,
       });
       const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
-      const matches = yield* matchRows(
-        target,
-        profile,
-        { kind: "lesson" },
-        terms,
-        true,
-        false,
-        repoTag,
-      );
+      const matches = disallowedProjects.has(projectId)
+        ? []
+        : yield* matchRows(target, profile, { kind: "lesson" }, terms, true, false, repoTag);
       const global =
         effectiveRecallMode === "project-and-global"
           ? yield* matchRows({ scope: "global" }, profile, { kind: "lesson" }, terms, true, false)
           : [];
-      const memoryIds = takeCleanRows([...matches, ...global], 5).map((entry) => entry.id);
+      const permitted = [...matches, ...global].filter((row) =>
+        isRowAllowedForDriver(row, disallowedProjects),
+      );
+      const memoryIds = takeCleanRows(permitted, 5).map((entry) => entry.id);
       return { memoryIds, count: memoryIds.length, effectiveRecallMode };
     },
     sql.withTransaction,
@@ -1542,7 +1633,13 @@ const make = Effect.gen(function* () {
 
   const buildPromptDigest = Effect.fn("CrossProjectMemory.buildPromptDigest")(
     function* (
-      { projectId, recallMode, profile: explicitProfile, repositoryIdentity }: RecallAuthority,
+      {
+        projectId,
+        recallMode,
+        profile: explicitProfile,
+        repositoryIdentity,
+        providerDriver,
+      }: RecallAuthority,
       { query, byteBudget }: { readonly query: string; readonly byteBudget: number },
     ) {
       if (!Number.isSafeInteger(byteBudget) || byteBudget <= 0) return emptyDigest;
@@ -1554,6 +1651,7 @@ const make = Effect.gen(function* () {
         }),
       );
       if (policy === undefined || policy.effectiveRecallMode === "off") return emptyDigest;
+      const disallowedProjects = yield* resolveDisallowedProjectIdsForDriver(providerDriver);
       const profile = yield* resolveProfile({ projectId, profile: explicitProfile });
       const repoTag = yield* resolveRepositoryTag({ projectId, repositoryIdentity });
       const global = { scope: "global" } as const;
@@ -1561,15 +1659,31 @@ const make = Effect.gen(function* () {
         recallMode === "project-and-global" && policy.effectiveRecallMode === "project-and-global";
       // The provider's prompt may be much longer than the explicit search API permits.
       const terms = memoryQueryTerms(memoryExcerpt(query)) ?? [];
-      const projectMatches = yield* matchRows(target, profile, {}, terms, true, true, repoTag);
-      const globalMatches = includeGlobal ? yield* matchRows(global, profile, {}, terms, true) : [];
+      const projectMatches = disallowedProjects.has(projectId)
+        ? []
+        : (yield* matchRows(target, profile, {}, terms, true, true, repoTag)).filter((row) =>
+            isRowAllowedForDriver(row, disallowedProjects),
+          );
+      const globalMatches = includeGlobal
+        ? (yield* matchRows(global, profile, {}, terms, true)).filter((row) =>
+            isRowAllowedForDriver(row, disallowedProjects),
+          )
+        : [];
       if (projectMatches.length + globalMatches.length > 0) {
         const matched = renderMemoryDigest(digestRows(projectMatches, globalMatches), byteBudget);
         if (matched.bytes > 0) return matched;
       }
-      const projectPins = yield* pinnedReferences(target, profile, repoTag);
+      const projectPins = disallowedProjects.has(projectId)
+        ? []
+        : (yield* pinnedReferences(target, profile, repoTag)).filter((row) =>
+            isRowAllowedForDriver(row, disallowedProjects),
+          );
       const globalPins =
-        includeGlobal && projectPins.length < 2 ? yield* pinnedReferences(global, profile) : [];
+        includeGlobal && projectPins.length < 2
+          ? (yield* pinnedReferences(global, profile)).filter((row) =>
+              isRowAllowedForDriver(row, disallowedProjects),
+            )
+          : [];
       return renderMemoryDigest(
         [...projectPins, ...globalPins].slice(0, 2).map(rowDetail),
         byteBudget,

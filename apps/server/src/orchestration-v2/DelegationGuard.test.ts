@@ -1,10 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 
 import {
   DEFAULT_DELEGATION_STRIKE_LIMIT,
   DEFAULT_DELEGATION_STRIKE_WINDOW_MS,
   detectDelegationWaitCycle,
+  evaluateDelegationProviderIsolation,
   evaluateDelegationStrikeBreaker,
 } from "./DelegationGuard.ts";
 
@@ -128,6 +129,61 @@ describe("DelegationGuard", () => {
       });
       assert.isFalse(result.tripped);
       assert.equal(result.consecutiveFailures, 2);
+    });
+  });
+
+  describe("evaluateDelegationProviderIsolation", () => {
+    const claude = ProviderDriverKind.make("claudeAgent");
+    const codex = ProviderDriverKind.make("codex");
+
+    it("blocks a disallowed parent driver from delegating into a restricted target project", () => {
+      const result = evaluateDelegationProviderIsolation({
+        parentDriver: claude,
+        childDriver: codex,
+        parentProjectDisallowed: new Set(),
+        targetProjectDisallowed: new Set([claude]),
+      });
+      assert.isFalse(result.allowed);
+      if (!result.allowed) {
+        assert.equal(result.code, "provider_disallowed_for_project");
+        assert.include(result.message, "claudeAgent");
+      }
+    });
+
+    it("blocks spawning a disallowed child driver inside a restricted project", () => {
+      const result = evaluateDelegationProviderIsolation({
+        parentDriver: codex,
+        childDriver: claude,
+        parentProjectDisallowed: new Set([claude]),
+        targetProjectDisallowed: new Set([claude]),
+      });
+      assert.isFalse(result.allowed);
+      if (!result.allowed) {
+        assert.equal(result.code, "provider_disallowed_for_project");
+      }
+    });
+
+    it("blocks spawning a child driver disallowed by the calling project even into an unrestricted target", () => {
+      const result = evaluateDelegationProviderIsolation({
+        parentDriver: codex,
+        childDriver: claude,
+        parentProjectDisallowed: new Set([claude]),
+        targetProjectDisallowed: new Set(),
+      });
+      assert.isFalse(result.allowed);
+      if (!result.allowed) {
+        assert.equal(result.code, "provider_disallowed_for_project");
+      }
+    });
+
+    it("permits delegation when neither parent nor child driver is disallowed", () => {
+      const result = evaluateDelegationProviderIsolation({
+        parentDriver: codex,
+        childDriver: codex,
+        parentProjectDisallowed: new Set([claude]),
+        targetProjectDisallowed: new Set([claude]),
+      });
+      assert.isTrue(result.allowed);
     });
   });
 });

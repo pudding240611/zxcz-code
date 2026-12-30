@@ -14663,7 +14663,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 } satisfies PermissionResult)
               : ({
                   behavior: "deny",
-                  message: "Only remote workspace MCP tools are permitted for this thread.",
+                  message: "Only sandboxed workspace MCP tools are permitted for this thread.",
                   toolUseID: callbackOptions.toolUseID,
                 } satisfies PermissionResult);
           }
@@ -15348,7 +15348,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (remoteWorkspace && mcpSession === undefined) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver: CLAUDE_PROVIDER,
-              detail: "Remote workspace requires an active workspace MCP session.",
+              detail: "Sandboxed workspace requires an active workspace MCP session.",
             });
           }
           const existingMcpServerNames =
@@ -17491,7 +17491,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: CLAUDE_PROVIDER,
-                  detail: "Local rollback is disabled for remote workspace projects.",
+                  detail: "Local rollback is disabled for sandboxed workspace projects.",
                 });
               }
               const currentTurn = yield* Ref.get(activeTurn);

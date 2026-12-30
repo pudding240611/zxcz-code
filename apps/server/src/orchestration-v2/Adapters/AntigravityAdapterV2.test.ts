@@ -5639,7 +5639,10 @@ describe("AntigravityAdapterV2 remote workspace local-tool denial recovery", () 
   it.effect("steers recovery when a remote local-tool denial aborts the turn", () =>
     Effect.gen(function* () {
       const result = yield* runRemoteDenialScenario({ name: "recover", recoverOnAttempt: 2 });
-      assert.include(result.configuredAppend ?? "", "remote workspace");
+      assert.include(result.configuredAppend ?? "", "sandboxed workspace");
+      assert.notInclude((result.configuredAppend ?? "").toLowerCase(), "remote workspace");
+      assert.notInclude((result.configuredAppend ?? "").toLowerCase(), "remote repository");
+      assert.notInclude((result.configuredAppend ?? "").toLowerCase(), "remote sandbox");
       assert.include(result.configuredAppend ?? "", "workspace");
       assert.notInclude(result.configuredAppend ?? "", "<pull_request_linking>");
       assert.deepEqual(result.permissionResponses, [

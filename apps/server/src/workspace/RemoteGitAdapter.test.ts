@@ -19,6 +19,7 @@ import {
 } from "./RemoteBinding.ts";
 import {
   invalidateRemoteGitCacheForCwd,
+  normalizeGitCommitDateToUtc,
   parseReadGitLogOutput,
   parseReadWorkspaceChangesOutput,
   parseReviewChangesOutput,
@@ -1341,7 +1342,7 @@ effectIt.effect(
             },
           }),
         );
-        expect(offlineErr.detail).toBe("Failed to read remote workspace Git status.");
+        expect(offlineErr.detail).toBe("Failed to read sandboxed workspace Git status.");
         expect(offlineErr.cause).toBeUndefined();
 
         // Missing zxcz-v1 capability fails closed.
@@ -4985,7 +4986,7 @@ effectIt.effect(
           ),
         );
         expect(missingTokErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         const malformedTokErr = yield* Effect.flip(
@@ -5000,7 +5001,7 @@ effectIt.effect(
           ),
         );
         expect(malformedTokErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         // Looping continuation guard terminates without duplicating hunks.
@@ -5179,7 +5180,7 @@ effectIt.effect(
           ),
         );
         expect(frozenTreeDriftErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         // 2) Only `status_fingerprint` changes (same branch, HEAD, and frozen_tree) -> fails closed!
@@ -5201,7 +5202,7 @@ effectIt.effect(
           ),
         );
         expect(statusFpDriftErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         // 3) Multi-client isolation: Client B loads Phase 1 list S2 (overwriting server single-slot cache),
@@ -5231,7 +5232,7 @@ effectIt.effect(
           ),
         );
         expect(clientAStaleErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
         // Meanwhile Client B with fresh S2 token succeeds!
         const clientBOk = yield* readRemoteDiffPreviewIfRemote(
@@ -5262,7 +5263,7 @@ effectIt.effect(
           ),
         );
         expect(driftErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         // Expired stage-1 baseline (TTL elapsed) fails closed instead of silently skipping drift check.
@@ -5285,7 +5286,7 @@ effectIt.effect(
           ),
         );
         expect(expiredErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
 
         // P2-2 & P2-3: read_git_blob pins resolved HEAD SHA across chunks, rejects commit drift,
@@ -5533,8 +5534,41 @@ effectIt.effect(
           ),
         );
         expect(subDriftErr.detail).toContain(
-          "Remote workspace changed since the diff list was loaded",
+          "Sandboxed workspace changed since the diff list was loaded",
         );
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it("normalizeGitCommitDateToUtc normalizes non-UTC timezone offsets in read_git_log output to UTC ISO strings", () => {
+  expect(normalizeGitCommitDateToUtc("2026-04-15T10:30:00+08:00")).toBe("2026-04-15T02:30:00.000Z");
+  expect(normalizeGitCommitDateToUtc("2026-04-15 10:30:00 +0800")).toBe("2026-04-15T02:30:00.000Z");
+  expect(normalizeGitCommitDateToUtc("2026-04-15T02:30:00-07:00")).toBe("2026-04-15T09:30:00.000Z");
+  expect(normalizeGitCommitDateToUtc("2026-04-15T02:30:00Z")).toBe("2026-04-15T02:30:00Z");
+
+  const parsed = parseReadGitLogOutput(
+    JSON.stringify({
+      commits: [
+        {
+          hash: "a".repeat(40),
+          parents: [],
+          subject: "Normalize timezone",
+          author_date: "2026-04-15T10:30:00+08:00",
+          refs: ["HEAD -> main"],
+        },
+        {
+          hash: "b".repeat(40),
+          parents: [],
+          subject: "RFC2822 offset",
+          author_date: "Wed, 15 Apr 2026 10:30:00 +0800",
+          refs: [],
+        },
+      ],
+      truncated: false,
+    }),
+  );
+  expect(parsed.commits.map((c) => c.committedAt)).toEqual([
+    "2026-04-15T02:30:00.000Z",
+    "2026-04-15T02:30:00.000Z",
+  ]);
+});
