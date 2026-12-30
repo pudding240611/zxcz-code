@@ -7,8 +7,73 @@ import {
   resolveOwnedComposerAttachmentFileUri,
 } from "./lib/composerAttachmentFiles";
 
+const mockRepoEnvState = vi.hoisted(() => ({
+  env: {} as Record<string, string | undefined>,
+}));
+
+// Keep app.config.ts evaluation independent of local .env / .env.local files.
+vi.mock("../../../scripts/lib/public-config.ts", () => ({
+  loadRepoEnv: () => ({ ...mockRepoEnvState.env }),
+}));
+
 const MOBILE_ROOT = NodePath.resolve(import.meta.dirname, "..");
 const LEGAL_ATTRIBUTION_PHRASE = "Unofficial fork of T3 Code, independently maintained by zxcz.";
+
+function extractBalancedSegment(
+  source: string,
+  openIndex: number,
+  openChar: "(" | "[",
+  closeChar: ")" | "]",
+): string | null {
+  if (source[openIndex] !== openChar) return null;
+  let depth = 0;
+  for (let index = openIndex; index < source.length; index += 1) {
+    const ch = source[index];
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openIndex, index + 1);
+      }
+    }
+  }
+  return null;
+}
+
+const CLIPBOARD_EXPIRY_CALL_RE =
+  /\.expirationDate\s*:\s*Date\(\)\.addingTimeInterval\(\s*(300(?:\.0)?|(?:TimeInterval\(\s*)?(?:Self\.)?contextFragmentExpirationSeconds\s*\)?)\s*\)/;
+const CLIPBOARD_EXPIRY_CONST_RE =
+  /\bcontextFragmentExpirationSeconds\s*(?::\s*[A-Za-z0-9_]+\s*)?=\s*300(?:\.0)?(?!\d)(?=\s*(?:$|[\r\n;]|\/\/|\/\*))/m;
+
+function hasLocalOnly300sClipboardSetItems(contents: string): boolean {
+  const callRe = /UIPasteboard\.general\.setItems\s*\(/g;
+  for (let match = callRe.exec(contents); match !== null; match = callRe.exec(contents)) {
+    const openParenIndex = match.index + match[0].length - 1;
+    const callArgs = extractBalancedSegment(contents, openParenIndex, "(", ")");
+    if (!callArgs) continue;
+    const optionsMatch = /\boptions\s*:\s*\[/.exec(callArgs);
+    if (!optionsMatch) continue;
+    const optionsBlock = extractBalancedSegment(
+      callArgs,
+      optionsMatch.index + optionsMatch[0].length - 1,
+      "[",
+      "]",
+    );
+    if (!optionsBlock) continue;
+    if (!/\.localOnly\s*:\s*true\b/.test(optionsBlock)) continue;
+    const expiryMatch = CLIPBOARD_EXPIRY_CALL_RE.exec(optionsBlock);
+    if (!expiryMatch?.[1]) continue;
+    if (
+      expiryMatch[1].includes("contextFragmentExpirationSeconds") &&
+      !CLIPBOARD_EXPIRY_CONST_RE.test(contents)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 function walkFiles(dir: string, exts: ReadonlySet<string>, out: string[] = []): string[] {
   if (!NodeFS.existsSync(dir)) return out;
@@ -54,12 +119,7 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
       if (/isFraudulentWebsiteWarningEnabled\s*=\s*false/.test(contents)) {
         hasSafeBrowsingDisabled = true;
       }
-      if (
-        /contextFragmentExpirationSeconds[^=]*=\s*300\b/.test(contents) &&
-        /\.setItems\s*\([\s\S]*?\.localOnly\s*:\s*true[\s\S]*?\.expirationDate\s*:[\s\S]*?(?:300|contextFragmentExpirationSeconds)/.test(
-          contents,
-        )
-      ) {
+      if (hasLocalOnly300sClipboardSetItems(contents)) {
         hasClipboardSetItemsWithLocalOnlyAnd300sExpiry = true;
       }
     }
@@ -69,6 +129,40 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(subscriberClassName).not.toBeNull();
     expect(hasSafeBrowsingDisabled).toBe(true);
     expect(hasClipboardSetItemsWithLocalOnlyAnd300sExpiry).toBe(true);
+
+    // Guard self-check: tampered expiry arguments or split setItems calls must fail.
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        static let contextFragmentExpirationSeconds: TimeInterval = 3000
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(Self.contextFragmentExpirationSeconds),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        static let contextFragmentExpirationSeconds: TimeInterval = 300
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(Self.contextFragmentExpirationSeconds * 10),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(3000),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        UIPasteboard.general.setItems([items], options: [.localOnly: true])
+        UIPasteboard.general.setItems([items], options: [.expirationDate: Date().addingTimeInterval(300)])
+      `),
+    ).toBe(false);
 
     // Verify the subscriber class is actually registered in expo-module.config.json.
     const nativeControlsConfigPath = ["zxcz-native-controls", "t3-native-controls"]
@@ -114,9 +208,11 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     try {
       delete process.env.ZXCZ_MOBILE_APP_NAME;
       delete process.env.T3_MOBILE_APP_NAME;
-      process.env.APP_VARIANT = "production";
-      process.env.ZXCZ_IOS_PERSONAL_TEAM = "1";
-      process.env.ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID = "de.zxcz.code";
+      mockRepoEnvState.env = {
+        APP_VARIANT: "production",
+        ZXCZ_IOS_PERSONAL_TEAM: "1",
+        ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID: "de.zxcz.code",
+      };
       vi.resetModules();
       const loaded = await import("../app.config.ts");
       const config = loaded.default;
@@ -138,6 +234,7 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
       const entitlements = (config.ios?.entitlements ?? {}) as Record<string, unknown>;
       expect(entitlements["com.apple.security.application-groups"]).toBeUndefined();
     } finally {
+      mockRepoEnvState.env = {};
       process.env = originalEnv;
       vi.resetModules();
     }
