@@ -286,30 +286,84 @@ export async function downloadGatewayAssetToLocalUri(input: {
           lastAccessedAt: Date.now(),
         });
         committed = true;
-        let totalCachedBytes = 0;
-        for (const entry of completedCache.values()) {
-          totalCachedBytes += entry.sizeBytes;
+
+        const legacyDirectory = new Directory(Paths.cache, LEGACY_CACHE_DIR_NAME);
+        const candidates: Array<{
+          readonly uri: string;
+          readonly sizeBytes: number;
+          readonly sortTime: number;
+          readonly isProtected: boolean;
+          readonly cacheKey?: string;
+          readonly file?: InstanceType<typeof File>;
+        }> = [];
+
+        if (legacyDirectory.exists) {
+          let legacyEntries: ReturnType<InstanceType<typeof Directory>["list"]> = [];
+          try {
+            legacyEntries = legacyDirectory.list();
+          } catch {
+            legacyEntries = [];
+          }
+          for (const entry of legacyEntries) {
+            if (!(entry instanceof File)) {
+              continue;
+            }
+            const sizeBytes = typeof entry.size === "number" && entry.size > 0 ? entry.size : 0;
+            const fileTime = entry.lastModified ?? entry.modificationTime ?? 0;
+            candidates.push({
+              uri: entry.uri,
+              sizeBytes,
+              sortTime: fileTime,
+              isProtected: entry.uri === file.uri || activeFileUris.has(entry.uri),
+              file: entry,
+            });
+          }
         }
+
+        for (const [key, entry] of completedCache) {
+          candidates.push({
+            uri: entry.uri,
+            sizeBytes: entry.sizeBytes,
+            sortTime: entry.lastAccessedAt,
+            isProtected: entry.uri === file.uri || activeFileUris.has(entry.uri),
+            cacheKey: key,
+          });
+        }
+
+        let remainingCount = candidates.length;
+        let totalCachedBytes = candidates.reduce((sum, item) => sum + item.sizeBytes, 0);
         if (
-          completedCache.size > GATEWAY_CACHE_MAX_ASSETS ||
+          remainingCount > GATEWAY_CACHE_MAX_ASSETS ||
           totalCachedBytes > GATEWAY_CACHE_MAX_BYTES
         ) {
-          for (const [oldestKey, evicted] of completedCache) {
+          const evictable = candidates
+            .filter((item) => !item.isProtected)
+            .sort((left, right) => left.sortTime - right.sortTime);
+          for (const evicted of evictable) {
             if (
-              completedCache.size <= GATEWAY_CACHE_MAX_ASSETS &&
+              remainingCount <= GATEWAY_CACHE_MAX_ASSETS &&
               totalCachedBytes <= GATEWAY_CACHE_MAX_BYTES
             ) {
               break;
             }
-            if (evicted.uri === file.uri || activeFileUris.has(evicted.uri)) {
-              continue;
+            if (evicted.cacheKey !== undefined) {
+              completedCache.delete(evicted.cacheKey);
             }
-            completedCache.delete(oldestKey);
+            remainingCount -= 1;
             totalCachedBytes -= evicted.sizeBytes;
             try {
-              new File(evicted.uri).delete();
+              (evicted.file ?? new File(evicted.uri)).delete();
             } catch {
               // Ignore cache eviction errors.
+            }
+          }
+          if (legacyDirectory.exists) {
+            try {
+              if (legacyDirectory.list().length === 0) {
+                legacyDirectory.delete();
+              }
+            } catch {
+              // Ignore legacy directory cleanup errors.
             }
           }
         }
