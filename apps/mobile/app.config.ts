@@ -286,7 +286,8 @@ const config: ExpoConfig = {
   ios: {
     icon: variant.assets.iosIcon,
     supportsTablet: true,
-    requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
+    requireFullScreen:
+      (process.env.ZXCZ_SHOWCASE_CAPTURE_BUILD ?? process.env.T3_SHOWCASE_CAPTURE_BUILD) === "1",
     bundleIdentifier: iosBundleIdentifier,
     ...(iosBuildNumber ? { buildNumber: iosBuildNumber } : {}),
     ...(repoEnv.ZXCZ_CODE_APPLE_TEAM_ID ? { appleTeamId: repoEnv.ZXCZ_CODE_APPLE_TEAM_ID } : {}),
@@ -336,7 +337,7 @@ const config: ExpoConfig = {
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
       // Capture builds disable multitasking because iPadOS otherwise ignores orientation requests.
-      ...(process.env.T3_SHOWCASE_CAPTURE_BUILD === "1"
+      ...((process.env.ZXCZ_SHOWCASE_CAPTURE_BUILD ?? process.env.T3_SHOWCASE_CAPTURE_BUILD) === "1"
         ? {
             "UISupportedInterfaceOrientations~ipad": [
               "UIInterfaceOrientationPortrait",

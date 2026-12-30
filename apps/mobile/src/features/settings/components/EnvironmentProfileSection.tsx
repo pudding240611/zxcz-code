@@ -391,7 +391,7 @@ function ProfileRoamingPanel({
   return (
     <View className="gap-3 border-t border-border pt-3">
       <View className="gap-1">
-        <Text className="font-t3-medium text-xs text-foreground">
+        <Text className="font-zxcz-medium text-xs text-foreground">
           {gt("Global profile config (rev {revision})", { revision: String(bundle.revision) })}
         </Text>
         <Text className="text-xs text-foreground-secondary">
@@ -409,7 +409,9 @@ function ProfileRoamingPanel({
 
       <View className="gap-2 rounded-xl border border-border bg-subtle p-3">
         <View className="flex-row items-center justify-between gap-2">
-          <Text className="font-t3-medium text-xs text-foreground">{gt("Personal AGENTS.md")}</Text>
+          <Text className="font-zxcz-medium text-xs text-foreground">
+            {gt("Personal AGENTS.md")}
+          </Text>
           <Text className="text-xs text-foreground-muted">
             {gt("{bytes} / {max} B", {
               bytes: String(instructionsBytes),
@@ -488,7 +490,7 @@ function ProfileRoamingPanel({
               >
                 <View className="flex-row items-center justify-between gap-2">
                   <View className="min-w-0 flex-1">
-                    <Text className="font-t3-medium text-xs text-foreground">
+                    <Text className="font-zxcz-medium text-xs text-foreground">
                       {skill.title} ({skill.slug})
                     </Text>
                     {skill.description ? (
@@ -584,7 +586,7 @@ function ProfileRoamingPanel({
               >
                 <View className="flex-row items-center justify-between gap-2">
                   <View className="min-w-0 flex-1 gap-0.5">
-                    <Text className="font-t3-medium text-xs text-foreground">
+                    <Text className="font-zxcz-medium text-xs text-foreground">
                       {template.name} ({template.slug})
                     </Text>
                     <Text
@@ -729,7 +731,7 @@ function ProfileRoamingPanel({
                 className="flex-row items-center justify-between gap-2 rounded-xl border border-border bg-subtle px-3 py-2"
               >
                 <View className="min-w-0 flex-1">
-                  <Text className="font-t3-medium text-xs text-foreground">{peer.label}</Text>
+                  <Text className="font-zxcz-medium text-xs text-foreground">{peer.label}</Text>
                   <Text className="text-xs text-foreground-muted">
                     {peer.access === "full-access" ? peer.access : gt("Requires full-access link")}
                   </Text>

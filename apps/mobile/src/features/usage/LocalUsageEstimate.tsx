@@ -26,10 +26,12 @@ export function LocalUsageEstimate({
   return (
     <View className="gap-1.5">
       {showTitle ? (
-        <Text className="text-sm font-t3-medium text-foreground">{localUsageEstimateTitle(m)}</Text>
+        <Text className="text-sm font-zxcz-medium text-foreground">
+          {localUsageEstimateTitle(m)}
+        </Text>
       ) : null}
       <View className="flex-row flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <Text className="text-sm font-t3-medium text-foreground">{summary}</Text>
+        <Text className="text-sm font-zxcz-medium text-foreground">{summary}</Text>
         {estimate.modelFamily ? (
           <Text className="shrink text-xs text-foreground-muted">{estimate.modelFamily}</Text>
         ) : null}

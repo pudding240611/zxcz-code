@@ -96,7 +96,7 @@ function MemoryMenu<Value extends string>(props: {
       }}
     >
       <View className="min-h-11 justify-center rounded-xl bg-secondary px-3 py-2">
-        <Text className="font-t3-medium text-secondary-foreground">
+        <Text className="font-zxcz-medium text-secondary-foreground">
           {selected?.label ?? props.label}
         </Text>
       </View>
@@ -354,7 +354,7 @@ function MemoryEditor({
         </>
       ) : detail ? (
         <>
-          <Text selectable className="font-t3-medium">
+          <Text selectable className="font-zxcz-medium">
             {detail.title}
           </Text>
           <Text selectable>{detail.content}</Text>
@@ -562,7 +562,7 @@ function MemoryBank({
               <Text className="text-foreground-muted">{m(memoryCopy.consolidateEmpty)}</Text>
             ) : (
               <>
-                <Text className="font-t3-medium">
+                <Text className="font-zxcz-medium">
                   {m(memoryCopy.consolidateSummary, {
                     clusters: activePreview.clusters.length,
                     archived: activePreview.archivedCount,

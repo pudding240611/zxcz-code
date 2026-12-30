@@ -100,7 +100,7 @@ import {
   sweepGatewayAssetCache,
 } from "./gatewayCachedAsset";
 
-const CACHE_DIR = "file:///cache/t3-gateway-assets";
+const CACHE_DIR = "file:///cache/zxcz-gateway-assets";
 const ENV_ID = EnvironmentId.make("env-gateway");
 
 function fnv1a32(input: string): number {
@@ -161,8 +161,8 @@ describe("gatewayCachedAsset", () => {
     });
 
     expect(uriA).not.toBe(uriB);
-    expect(uriA).toMatch(/^file:\/\/\/cache\/t3-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
-    expect(uriB).toMatch(/^file:\/\/\/cache\/t3-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
+    expect(uriA).toMatch(/^file:\/\/\/cache\/zxcz-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
+    expect(uriB).toMatch(/^file:\/\/\/cache\/zxcz-gateway-assets\/gw-[0-9a-f]{64}\.png$/);
     expect(Buffer.from(mocks.files.get(uriA)!.bytes).toString()).toBe("first-bytes");
     expect(Buffer.from(mocks.files.get(uriB)!.bytes).toString()).toBe("second-bytes");
   });

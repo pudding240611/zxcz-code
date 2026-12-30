@@ -9,7 +9,7 @@ export function GuestMessageName(props: { readonly name: string }) {
   return (
     <Text
       accessibilityLabel={gt("{name} (guest)", { name: props.name })}
-      className="mb-1 pr-1 font-t3-medium text-2xs text-adaptive-fuchsia-600-300"
+      className="mb-1 pr-1 font-zxcz-medium text-2xs text-adaptive-fuchsia-600-300"
       numberOfLines={1}
     >
       {props.name}

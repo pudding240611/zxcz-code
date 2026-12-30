@@ -8,7 +8,7 @@ import {
   subscribeEnvironmentGatewayHeaders,
 } from "./environmentGatewayHeaders";
 
-const CACHE_DIR_NAME = "t3-gateway-assets";
+const CACHE_DIR_NAME = "zxcz-gateway-assets";
 export const GATEWAY_CACHE_MAX_ASSETS = 96;
 export const GATEWAY_CACHE_MAX_BYTES = 50 * 1024 * 1024;
 export const GATEWAY_CACHE_MAX_AGE_MS = 24 * 60 * 60_000;

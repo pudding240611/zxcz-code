@@ -126,7 +126,7 @@ export function SettingsDispatchRouteScreen({
               onPressAction={(event) => setKey(event.nativeEvent.event)}
             >
               <View className="min-h-11 justify-center rounded-xl bg-secondary px-3 py-2">
-                <AppText className="font-t3-medium text-secondary-foreground">
+                <AppText className="font-zxcz-medium text-secondary-foreground">
                   {selected.title}
                 </AppText>
               </View>
@@ -256,7 +256,7 @@ function DispatchAttention({
         ) : null}
         {[...attentionRuns, ...runningRuns].map((run) => (
           <View key={run.runId} className="gap-1">
-            <AppText className="font-t3-semibold">{run.title || run.workflow}</AppText>
+            <AppText className="font-zxcz-semibold">{run.title || run.workflow}</AppText>
             <AppText className="text-foreground-muted">
               {m(
                 run.status === "running"
@@ -274,7 +274,7 @@ function DispatchAttention({
           if (runId === undefined || activeRunIds.has(runId)) return null;
           return (
             <View key={proposal.id} className="gap-1">
-              <AppText className="font-t3-semibold">{proposal.title}</AppText>
+              <AppText className="font-zxcz-semibold">{proposal.title}</AppText>
               <AppText className="text-foreground-muted">
                 {m(proposalIterationOutcomeLabels.claimed)}
               </AppText>
@@ -344,7 +344,7 @@ function DispatchProposals({
           const retryable = isProposalRetryable(proposal);
           return (
             <View key={proposal.id} className="gap-2">
-              <AppText className="font-t3-semibold">{proposal.title}</AppText>
+              <AppText className="font-zxcz-semibold">{proposal.title}</AppText>
               <AppText className="text-foreground-muted">
                 {m(
                   retryable && proposal.latestIteration
@@ -446,7 +446,7 @@ function DispatchRadar({
         ) : null}
         {sources.data?.sources.map((source) => (
           <View key={source.sourceKey} className="gap-1">
-            <AppText className="font-t3-semibold">{source.label}</AppText>
+            <AppText className="font-zxcz-semibold">{source.label}</AppText>
             <AppText className="text-foreground-muted">
               {[
                 source.branchRef,
@@ -491,7 +491,7 @@ function DispatchRadar({
             ) : null}
             {upstreamRadarCandidateEntries(result.candidates).map(([key, candidate]) => (
               <View key={key} className="gap-1">
-                <AppText className="font-t3-semibold">{candidate.subject}</AppText>
+                <AppText className="font-zxcz-semibold">{candidate.subject}</AppText>
                 <AppText className="text-foreground-muted">
                   {[
                     m(upstreamRadarCategories[candidate.category]),

@@ -121,7 +121,7 @@ export function ComposerUsageLimits({
             {quotaSummary.balanceText !== null ? (
               <View className="flex-row items-center justify-between gap-2">
                 <Text className="text-xs text-foreground-muted">{quotaSummary.billingLabel}</Text>
-                <Text className="text-xs font-t3-medium text-foreground">
+                <Text className="text-xs font-zxcz-medium text-foreground">
                   {quotaSummary.balanceText}
                 </Text>
               </View>

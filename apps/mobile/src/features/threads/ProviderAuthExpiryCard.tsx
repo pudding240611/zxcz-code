@@ -76,7 +76,7 @@ export function ProviderAuthExpiryCard(props: {
         />
       </View>
       <View className="min-w-0 flex-1 gap-1">
-        <Text className="text-sm font-t3-medium text-foreground">
+        <Text className="text-sm font-zxcz-medium text-foreground">
           {gt("{provider} authentication expired", { provider: providerName })}
         </Text>
         <Text className="text-sm text-foreground-muted">{detail}</Text>
@@ -89,7 +89,7 @@ export function ProviderAuthExpiryCard(props: {
               onPress={props.onOpenProviders}
               className="min-h-11 justify-center active:opacity-70"
             >
-              <Text className="text-sm font-t3-medium text-primary">{actionLabel}</Text>
+              <Text className="text-sm font-zxcz-medium text-primary">{actionLabel}</Text>
             </Pressable>
           </View>
         ) : null}
