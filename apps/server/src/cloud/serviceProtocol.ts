@@ -82,6 +82,121 @@ export function serviceUnitBaseDirOf(contents: string): string | undefined {
   return task === undefined ? undefined : unquoteWindowsArgument(task);
 }
 
+function splitSystemdWords(input: string): Array<string> {
+  const words: Array<string> = [];
+  let current = "";
+  let inToken = false;
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (quote !== undefined) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        current += input[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        words.push(current.replaceAll("%%", "%"));
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      current += input[i + 1]!;
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) {
+    words.push(current.replaceAll("%%", "%"));
+  }
+  return words;
+}
+
+/**
+ * Resolves the effective base directory for a Linux systemd unit after applying
+ * `<unit>.d/*.conf` drop-ins in lexicographical order (including empty `ExecStart=`
+ * and `Environment=` resets, later `Environment=` overrides, and `--base-dir` flags).
+ */
+export function systemdEffectiveBaseDirOf(
+  unitContents: string,
+  dropIns: ReadonlyArray<string> = [],
+): string | undefined {
+  let zxczHome: string | undefined;
+  let t3codeHome: string | undefined;
+  let execStartLines: Array<string> = [];
+
+  for (const fileContents of [unitContents, ...dropIns]) {
+    let inService = false;
+    for (const rawLine of fileContents.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+      if (line.startsWith("[") && line.endsWith("]")) {
+        inService = line === "[Service]";
+        continue;
+      }
+      if (!inService) continue;
+      if (line.startsWith("Environment=")) {
+        const value = line.slice("Environment=".length).trim();
+        if (value === "") {
+          zxczHome = undefined;
+          t3codeHome = undefined;
+          continue;
+        }
+        for (const token of splitSystemdWords(value)) {
+          const eq = token.indexOf("=");
+          if (eq === -1) continue;
+          const key = token.slice(0, eq);
+          const val = token.slice(eq + 1);
+          if (key === "ZXCZ_HOME") zxczHome = val;
+          else if (key === "T3CODE_HOME") t3codeHome = val;
+        }
+      } else if (line.startsWith("ExecStart=")) {
+        const value = line.slice("ExecStart=".length).trim();
+        if (value === "") {
+          execStartLines = [];
+        } else {
+          execStartLines.push(value);
+        }
+      }
+    }
+  }
+
+  let execStartBaseDir: string | undefined;
+  for (const execLine of execStartLines) {
+    const words = splitSystemdWords(execLine);
+    for (let i = 0; i < words.length; i += 1) {
+      const arg = words[i]!;
+      if (arg === "--base-dir" && i + 1 < words.length) {
+        execStartBaseDir = words[i + 1];
+        i += 1;
+      } else if (arg.startsWith("--base-dir=")) {
+        execStartBaseDir = arg.slice("--base-dir=".length);
+      }
+    }
+  }
+
+  if (execStartBaseDir !== undefined && execStartBaseDir.trim() !== "") return execStartBaseDir;
+  if (zxczHome !== undefined && zxczHome.trim() !== "") return zxczHome;
+  if (t3codeHome !== undefined && t3codeHome.trim() !== "") return t3codeHome;
+  return undefined;
+}
+
 export function serviceUnitInstallBinDirOf(contents: string): string | undefined {
   const value = serviceUnitEnvironmentValueOf(contents, "ZXCZ_INSTALL_BIN_DIR")?.trim();
   return value && value.length > 0 ? value : undefined;

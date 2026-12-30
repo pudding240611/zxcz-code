@@ -62,6 +62,7 @@ import {
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
+  systemdEffectiveBaseDirOf,
   systemdUnitDirectoryOf,
 } from "./serviceProtocol.ts";
 
@@ -1088,12 +1089,36 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
   const isThisHome = (dir: string) =>
     Effect.zipWith(canonicalPath(dir), canonicalPath(input.baseDir), (a, b) => a === b);
-  const otherBaseDirOf = (unit: string) => {
-    const installedBaseDir = bootServiceBaseDirOf(unit);
-    return installedBaseDir === undefined
-      ? Effect.undefined
-      : Effect.map(isThisHome(installedBaseDir), (same) => (same ? undefined : installedBaseDir));
-  };
+  const readSystemdDropIns = Effect.fn("cloud.boot_service.read_systemd_drop_ins")(function* (
+    targetUnitPath: string,
+  ) {
+    if (platform !== "linux") return [] as ReadonlyArray<string>;
+    const dropInDir = `${targetUnitPath}.d`;
+    const entries = yield* fs
+      .readDirectory(dropInDir)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+    const confFiles = [...entries]
+      .filter((name) => name.endsWith(".conf"))
+      .toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const contents: Array<string> = [];
+    for (const file of confFiles) {
+      const text = yield* fs.readFileString(path.join(dropInDir, file)).pipe(Effect.option);
+      if (Option.isSome(text)) contents.push(text.value);
+    }
+    return contents as ReadonlyArray<string>;
+  });
+  const effectiveUnitBaseDirOf = (targetUnitPath: string, unit: string) =>
+    platform === "linux" && detectedManager?.kind === "systemd"
+      ? Effect.map(readSystemdDropIns(targetUnitPath), (dropIns) =>
+          systemdEffectiveBaseDirOf(unit, dropIns),
+        )
+      : Effect.succeed(bootServiceBaseDirOf(unit));
+  const otherBaseDirOf = (targetUnitPath: string, unit: string) =>
+    Effect.flatMap(effectiveUnitBaseDirOf(targetUnitPath, unit), (installedBaseDir) =>
+      installedBaseDir === undefined
+        ? Effect.undefined
+        : Effect.map(isThisHome(installedBaseDir), (same) => (same ? undefined : installedBaseDir)),
+    );
   const writeDurably = (filePath: string, contents: string | Uint8Array) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1404,7 +1429,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const refuseOtherBaseDir = Effect.gen(function* () {
       const existingUnit = yield* readUnit().pipe(Effect.option);
       const installedBaseDir = Option.isSome(existingUnit)
-        ? yield* otherBaseDirOf(existingUnit.value)
+        ? yield* otherBaseDirOf(unitPath, existingUnit.value)
         : undefined;
       if (installedBaseDir !== undefined) {
         return yield* new BootServiceOtherBaseDirError({
@@ -1554,9 +1579,30 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const installed = yield* fs
       .exists(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+    const legacyCandidate = yield* resolveLegacyUnit.pipe(
+      Effect.mapError((cause) => new BootServiceInstallError({ cause })),
+    );
+    const sameHomeLegacyUnit = yield* Effect.gen(function* () {
+      if (legacyCandidate === undefined) return undefined;
+      const legacyUnit = yield* readInstalledUnit(legacyCandidate.unitPath).pipe(Effect.option);
+      if (Option.isNone(legacyUnit)) return undefined;
+      const legacyBaseDir = yield* effectiveUnitBaseDirOf(
+        legacyCandidate.unitPath,
+        legacyUnit.value,
+      );
+      if (legacyBaseDir === undefined || !(yield* isThisHome(legacyBaseDir))) {
+        return undefined;
+      }
+      return legacyCandidate;
+    });
     // Stop outside the selection lock: the launcher may be waiting to acquire it.
     const start = options?.start !== false;
-    if (installed && start && runningInsideService && manager.kind === "systemd") {
+    if (
+      (installed || sameHomeLegacyUnit !== undefined) &&
+      start &&
+      runningInsideService &&
+      manager.kind === "systemd"
+    ) {
       // Stopping the unit from inside it kills this process before the start.
       // A transient unit runs the same install from outside, stop first, so it
       // still serialises with a remote update the launcher may be starting.
@@ -1716,6 +1762,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           if (handoff !== undefined) {
             yield* handOffRestart(handoff);
           } else if (start) {
+            if (sameHomeLegacyUnit !== undefined) {
+              yield* runSteps(sameHomeLegacyUnit.manager.deactivate);
+              yield* fs
+                .remove(sameHomeLegacyUnit.unitPath, { force: true })
+                .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+              yield* runSteps(sameHomeLegacyUnit.manager.finalize);
+            }
             yield* runSteps(manager.activate);
             yield* withSelectionLock(
               statePath,
@@ -1742,15 +1795,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return handoff !== undefined ? { ...installedPlan, handedOff: true } : installedPlan;
   });
 
-  const resolveInstalledUnit = Effect.gen(function* () {
-    if (yield* fs.exists(unitPath)) {
-      return {
-        unitPath,
-        unitFile: BOOT_SERVICE_UNIT_FILE,
-        launchdLabel: BOOT_SERVICE_LAUNCHD_LABEL,
-        manager: detectedManager,
-      } as const;
-    }
+  const resolveLegacyUnit = Effect.gen(function* () {
     if (platform === "linux" && detectedManager?.kind === "systemd") {
       const legacyManager = systemdManager({
         path,
@@ -1786,6 +1831,18 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return undefined;
   });
 
+  const resolveInstalledUnit = Effect.gen(function* () {
+    if (yield* fs.exists(unitPath)) {
+      return {
+        unitPath,
+        unitFile: BOOT_SERVICE_UNIT_FILE,
+        launchdLabel: BOOT_SERVICE_LAUNCHD_LABEL,
+        manager: detectedManager,
+      } as const;
+    }
+    return yield* resolveLegacyUnit;
+  });
+
   const restart: BootService["Service"]["restart"] = Effect.gen(function* () {
     const defaultManager = yield* requireManager;
     const installedUnit = yield* resolveInstalledUnit;
@@ -1793,7 +1850,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const manager = installedUnit.manager ?? defaultManager;
     const unit = yield* readInstalledUnit(installedUnit.unitPath).pipe(Effect.option);
     if (Option.isNone(unit)) return "skipped" as const;
-    const installedBaseDir = bootServiceBaseDirOf(unit.value);
+    const installedBaseDir = yield* effectiveUnitBaseDirOf(installedUnit.unitPath, unit.value);
     if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
       return "skipped" as const;
     }
@@ -1825,7 +1882,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const manager = installedUnit.manager ?? detectedManager;
     const unit = yield* readInstalledUnit(installedUnit.unitPath).pipe(Effect.option);
     if (Option.isNone(unit)) return yield* operation;
-    const installedBaseDir = bootServiceBaseDirOf(unit.value);
+    const installedBaseDir = yield* effectiveUnitBaseDirOf(installedUnit.unitPath, unit.value);
     if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
       return yield* operation;
     }
@@ -1870,14 +1927,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   });
 
   const uninstall: BootService["Service"]["uninstall"] = Effect.gen(function* () {
-    const manager = yield* requireManager;
-    const hasPrimary = yield* fs
-      .exists(unitPath)
-      .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-    if (!hasPrimary) return false;
+    const defaultManager = yield* requireManager;
+    const installedUnit = yield* resolveInstalledUnit.pipe(
+      Effect.mapError((cause) => new BootServiceInstallError({ cause })),
+    );
+    if (installedUnit === undefined) return false;
+    const unit = yield* readInstalledUnit(installedUnit.unitPath).pipe(Effect.option);
+    if (Option.isNone(unit)) return false;
+    const installedBaseDir = yield* effectiveUnitBaseDirOf(installedUnit.unitPath, unit.value);
+    if (installedBaseDir === undefined || !(yield* isThisHome(installedBaseDir))) {
+      return false;
+    }
+    const manager = installedUnit.manager ?? defaultManager;
     yield* runSteps(manager.deactivate);
     yield* fs
-      .remove(unitPath)
+      .remove(installedUnit.unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
     yield* runSteps(manager.finalize);
     return true;
@@ -1903,8 +1967,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     const installedVersion = Option.isSome(stateText)
       ? serviceStateActiveVersion(stateText.value)
       : undefined;
-    const installedBaseDir = bootServiceBaseDirOf(unit);
-    const otherBaseDir = yield* otherBaseDirOf(unit);
+    const installedBaseDir = yield* effectiveUnitBaseDirOf(installedUnit.unitPath, unit);
+    const otherBaseDir = yield* otherBaseDirOf(installedUnit.unitPath, unit);
     const program = serviceUnitProgramOf(unit);
     const unitVersion =
       installedBaseDir !== undefined &&

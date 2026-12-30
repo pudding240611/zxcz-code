@@ -2126,4 +2126,124 @@ process.disconnect();
         expect(commands).toContain(`launchctl bootstrap gui/501 ${legacyPlistPath}`);
       }),
   );
+
+  it.effect(
+    "respects Linux systemd drop-in Environment and ExecStart overrides when guarding restart and uninstall",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const unitPath = path.join(
+          home,
+          ".config",
+          "systemd",
+          "user",
+          BootService.BOOT_SERVICE_UNIT_FILE,
+        );
+        const dropInDir = `${unitPath}.d`;
+        const otherBaseDir = path.join(home, ".other-t3");
+        yield* fs.makeDirectory(dropInDir, { recursive: true });
+        yield* fs.writeFileString(
+          unitPath,
+          `[Service]\nEnvironment=ZXCZ_HOME=${baseDir}\nExecStart=/usr/bin/zxcz __service-launcher\n`,
+        );
+
+        // 10-env.conf overrides ZXCZ_HOME to ~/.t3.
+        const envDropIn = path.join(dropInDir, "10-env.conf");
+        yield* fs.writeFileString(envDropIn, `[Service]\nEnvironment=ZXCZ_HOME=${otherBaseDir}\n`);
+        commands.length = 0;
+        expect(yield* service.restart).toBe("skipped");
+        expect(yield* service.uninstall).toBe(false);
+        expect(yield* fs.exists(unitPath)).toBe(true);
+        expect(
+          commands.filter((command) => command.includes("stop") || command.includes("disable")),
+        ).toEqual([]);
+
+        // 20-exec.conf resets ExecStart= and points --base-dir to ~/.t3 even if env is restored.
+        yield* fs.writeFileString(envDropIn, `[Service]\nEnvironment=ZXCZ_HOME=${baseDir}\n`);
+        yield* fs.writeFileString(
+          path.join(dropInDir, "20-exec.conf"),
+          `[Service]\nExecStart=\nExecStart=/usr/bin/zxcz __service-launcher --base-dir ${otherBaseDir}\n`,
+        );
+        commands.length = 0;
+        expect(yield* service.restart).toBe("skipped");
+        expect(yield* service.uninstall).toBe(false);
+        expect(yield* fs.exists(unitPath)).toBe(true);
+        expect(
+          commands.filter((command) => command.includes("stop") || command.includes("disable")),
+        ).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "retires a same-home legacy Linux unit on install while leaving a different-home legacy unit untouched",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const unitDir = path.join(home, ".config", "systemd", "user");
+        const legacyUnitPath = path.join(unitDir, BootService.LEGACY_BOOT_SERVICE_UNIT_FILE);
+        yield* fs.makeDirectory(unitDir, { recursive: true });
+
+        // Legacy unit serving a different home must not be touched.
+        const otherBaseDir = path.join(home, ".other-t3");
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${otherBaseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        yield* service.install();
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(commands.filter((command) => command.includes("t3code.service"))).toEqual([]);
+
+        // Legacy unit serving the same home is disabled and removed on install.
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${baseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        yield* service.install();
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(commands).toContain("systemctl --user disable --now t3code.service");
+        expect(commands).toContain("systemctl --user enable zxcz.service");
+      }),
+  );
+
+  it.effect(
+    "uninstalls a same-home legacy Linux unit cleanly and skips a different-home legacy unit",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, home, baseDir, commands } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const legacyUnitPath = path.join(
+          home,
+          ".config",
+          "systemd",
+          "user",
+          BootService.LEGACY_BOOT_SERVICE_UNIT_FILE,
+        );
+        yield* fs.makeDirectory(path.dirname(legacyUnitPath), { recursive: true });
+
+        // Different home is skipped.
+        const otherBaseDir = path.join(home, ".other-t3");
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${otherBaseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        expect(yield* service.uninstall).toBe(false);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(true);
+        expect(commands.filter((command) => command.includes("t3code.service"))).toEqual([]);
+
+        // Same home is deactivated and removed.
+        yield* fs.writeFileString(
+          legacyUnitPath,
+          `[Service]\nEnvironment=T3CODE_HOME=${baseDir}\nExecStart=/usr/bin/t3 __service-launcher\n`,
+        );
+        commands.length = 0;
+        expect(yield* service.uninstall).toBe(true);
+        expect(yield* fs.exists(legacyUnitPath)).toBe(false);
+        expect(commands).toContain("systemctl --user disable --now t3code.service");
+      }),
+  );
 });

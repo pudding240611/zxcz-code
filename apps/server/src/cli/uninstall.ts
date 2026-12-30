@@ -265,8 +265,12 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   if (plan.service && (yield* service.status).otherBaseDir !== undefined) {
     yield* Console.log("Left the background service: it now serves another zxcz Code home.");
   } else if (plan.service) {
-    yield* service.uninstall;
-    yield* Console.log("Removed the background service.");
+    const removed = yield* service.uninstall;
+    yield* Console.log(
+      removed
+        ? "Removed the background service."
+        : "Left the background service: it now serves another zxcz Code home.",
+    );
   }
   for (const launcher of plan.launchers) {
     if (!(yield* ownsLauncher(launcher, plan.versionsDir))) {
