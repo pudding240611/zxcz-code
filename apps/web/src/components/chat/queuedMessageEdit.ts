@@ -21,6 +21,7 @@ import {
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
 import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
+import { neutralUploadAttachmentName } from "../../lib/neutralAttachmentName";
 import {
   attachmentContextRecord,
   isSameComposerContextPayload,
@@ -168,10 +169,15 @@ export async function prepareQueuedEditAttachments(input: {
   if (files.length !== input.files.length)
     throw new Error(m(msg("Retry or remove failed uploads before saving.")));
   const images = await Promise.all(
-    input.images.map(async (image) => ({
+    input.images.map(async (image, index) => ({
       type: "image" as const,
       id: image.id,
-      name: image.name,
+      name: neutralUploadAttachmentName({
+        kind: "image",
+        mimeType: image.mimeType,
+        originalName: image.name,
+        index: index + 1,
+      }),
       mimeType: image.mimeType,
       sizeBytes: image.sizeBytes,
       dataUrl: await input.readImage(image.file),

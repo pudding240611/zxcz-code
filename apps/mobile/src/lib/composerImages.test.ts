@@ -159,11 +159,12 @@ describe("native pasted image cleanup", () => {
         mimeType: "image/jpeg",
         fileUri: `${STORED}-pasted-image.jpeg`,
         previewUri: `${STORED}-pasted-image.jpeg`,
-        contentDigest: "sha256:aGVsbG8=",
+        contentDigest: "sha256:cmVuZGVyZWQ=",
       }),
     ]);
     expect(attachments[0]).not.toHaveProperty("dataUrl");
-    expect(files.get(`${STORED}-pasted-image.jpeg`)?.base64).toBe("aGVsbG8=");
+    expect(files.get(`${STORED}-pasted-image.jpeg`)?.base64).toBe("cmVuZGVyZWQ=");
+    expect(files.get("file:///cache/rendered.jpeg")?.deleted).toBe(true);
     expect(files.get(uri)?.deleted).toBe(false);
   });
 
@@ -227,8 +228,9 @@ describe("native pasted image cleanup", () => {
       }),
       expect.objectContaining({ mimeType: "image/gif", fileUri: `${STORED}-pasted-image.gif` }),
     ]);
-    expect(files.get(`${STORED}-pasted-image.png`)?.base64).toBe("aGVsbG8=");
+    expect(files.get(`${STORED}-pasted-image.png`)?.base64).toBe("cmVuZGVyZWQ=");
     expect(files.get(`${STORED}-pasted-image.gif`)?.base64).toBe("R0lGODlh");
+    expect(files.get("file:///cache/rendered.png")?.deleted).toBe(true);
     expect(files.get(uri)?.deleted).toBe(true);
     expect(files.get(gif)?.deleted).toBe(true);
   });
@@ -266,7 +268,7 @@ describe("native pasted image cleanup", () => {
 
     expect(attachments).toHaveLength(1);
     expect(attachments[0]?.sizeBytes).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
-    expect(files.get("file:///cache/rendered.jpeg")?.deleted).toBe(true);
+    expect(files.get("file:///cache/rendered.png")?.deleted).toBe(true);
   });
 
   it("keeps the readable images of a paste and still reports the one it dropped", async () => {

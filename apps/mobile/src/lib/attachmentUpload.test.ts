@@ -329,7 +329,7 @@ describe("prepareTurnAttachments", () => {
       expect(prepared.attachments).toEqual([
         {
           type: "image",
-          name: "photo.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
           dataUrl: "data:image/png;base64,YWJj",
@@ -428,7 +428,7 @@ describe("prepareTurnAttachments", () => {
         {
           type: "image",
           id: MINTED_ID,
-          name: "photo.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
         },
@@ -453,7 +453,7 @@ describe("prepareTurnAttachments", () => {
       expect(prepared.attachments[0]).toEqual({
         type: "image",
         id: MINTED_ID,
-        name: "photo.png",
+        name: "image-01.png",
         mimeType: "image/png",
         sizeBytes: 3,
       });
@@ -475,7 +475,7 @@ describe("prepareTurnAttachments", () => {
         expect.objectContaining({
           input: {
             type: "file",
-            name: largeImage.name,
+            name: "file-01.png",
             mimeType: "image/png",
             sizeBytes: largeImage.sizeBytes,
           },
@@ -487,7 +487,7 @@ describe("prepareTurnAttachments", () => {
         {
           type: "file",
           id: MINTED_ID,
-          name: largeImage.name,
+          name: "file-01.png",
           mimeType: "image/png",
           sizeBytes: largeImage.sizeBytes,
         },
@@ -521,7 +521,7 @@ describe("prepareTurnAttachments", () => {
       expect(prepared.attachments[0]).toEqual({
         type: "file",
         id: MINTED_ID,
-        name: "report.pdf",
+        name: "file-01.pdf",
         mimeType: "application/pdf",
         sizeBytes: 42,
         source: { _tag: "pasted-text" },
@@ -634,13 +634,13 @@ describe("prepareTurnAttachments", () => {
         {
           type: "file",
           id: "pending-existing-pdf",
-          name: "report.pdf",
+          name: "file-01.pdf",
           mimeType: "application/pdf",
           sizeBytes: 42,
         },
         {
           type: "image",
-          name: "screenshot.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
           dataUrl: "data:image/png;base64,YWJj",
@@ -700,7 +700,7 @@ describe("prepareTurnAttachments", () => {
         {
           type: "image",
           id: MINTED_ID,
-          name: image.name,
+          name: "image-01.png",
           mimeType: image.mimeType,
           sizeBytes: image.sizeBytes,
         },
@@ -727,7 +727,7 @@ describe("prepareTurnAttachments", () => {
       expect(reused.status === "ready" && reused.attachments[0]).toEqual({
         type: "image",
         id: "saved-image",
-        name: image.name,
+        name: "image-01.png",
         mimeType: image.mimeType,
         sizeBytes: image.sizeBytes,
       });

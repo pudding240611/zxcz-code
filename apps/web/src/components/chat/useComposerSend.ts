@@ -708,7 +708,10 @@ export function useComposerSend(input: ComposerSendInput) {
             context: buildMessageContext({
               ...snapshot,
               attachments: snapshot.attachments.map((attachment, index) => ({
-                attachment,
+                attachment: {
+                  ...attachment,
+                  name: attachments[index]?.name ?? attachment.name,
+                },
                 attachmentId: attachmentIds[index]!,
               })),
             }),
@@ -1111,7 +1114,10 @@ export function useComposerSend(input: ComposerSendInput) {
     // Records bind attachments by the id each side knows: the local id for the optimistic
     // row, the upload id (or local id on the data-URL path) on the wire; the server
     // rebinds them to the persisted id.
-    const buildOutgoingMessageContext = (attachmentIds: ReadonlyArray<string>) =>
+    const buildOutgoingMessageContext = (
+      attachmentIds: ReadonlyArray<string>,
+      wireNames?: ReadonlyArray<string>,
+    ) =>
       buildMessageContext({
         terminalContexts: composerTerminalContextsSnapshot,
         reviewComments: composerReviewCommentsSnapshot,
@@ -1120,7 +1126,10 @@ export function useComposerSend(input: ComposerSendInput) {
         environmentContexts: composerEnvironmentContextsSnapshot,
         replyTo,
         attachments: composerAttachmentsSnapshot.map((attachment, index) => ({
-          attachment,
+          attachment:
+            wireNames?.[index] !== undefined
+              ? { ...attachment, name: wireNames[index] }
+              : attachment,
           attachmentId: attachmentIds[index] ?? attachment.id,
         })),
       });
@@ -1620,6 +1629,7 @@ export function useComposerSend(input: ComposerSendInput) {
               text: outgoingMessageText,
               context: buildOutgoingMessageContext(
                 boundAttachmentIds(turnAttachmentsResult.value, composerAttachmentsSnapshot),
+                turnAttachmentsResult.value.map((attachment) => attachment.name),
               ),
             }),
           },

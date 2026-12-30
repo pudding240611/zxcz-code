@@ -359,7 +359,9 @@ impl AuthClient {
         let parsed = Url::parse(base_url.as_ref().trim_end_matches('/'))
             .map_err(|e| AuthError::InvalidUrl(e.to_string()))?;
         // Policy::none() is mandatory so CF Access secrets are never leaked across 3xx redirects.
+        // Neutral User-Agent avoids leaking OS/locale/device details; no Accept-Language is attached.
         let http = reqwest::Client::builder()
+            .user_agent("zxcz-client")
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(20))
@@ -1270,6 +1272,33 @@ mod tests {
             )
             .await
             .expect("upload_attachment should succeed on 204");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_http_requests_use_neutral_headers_without_accept_language() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(!req.contains("accept-language:"), "unexpected Accept-Language header: {req}");
+            assert!(req.contains("user-agent: zxcz-client"), "expected neutral User-Agent: {req}");
+            let body = r#"{"environmentId":"env-1","label":"hub","capabilities":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = AuthClient::new(format!("http://{addr}"), None).unwrap();
+        let _ = client.fetch_descriptor().await;
         server.await.unwrap();
     }
 }

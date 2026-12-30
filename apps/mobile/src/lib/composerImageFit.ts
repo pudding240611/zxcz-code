@@ -1,12 +1,5 @@
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
-import {
-  downscalableImageMimeType,
-  fitImageAttachmentSize,
-} from "@t3tools/client-runtime/image-attachment-size";
-import {
-  IMAGE_DIMENSIONS_HEADER_BYTES,
-  readImageDimensions,
-} from "@t3tools/shared/imageDimensions";
+import { fitImageAttachmentSize } from "@t3tools/client-runtime/image-attachment-size";
 import { GENERIC_MIME_TYPES } from "@t3tools/shared/image";
 import { estimateBase64ByteSize } from "./base64";
 
@@ -84,23 +77,29 @@ export async function renderPhoto(
   }
 }
 
-/** Returns null to keep original bytes if they fit, use another format, or native rendering fails. */
+/** Re-encodes static images to strip EXIF/GPS/camera metadata and bake orientation; passes GIFs through. */
 export async function fitComposerImage(image: {
   readonly uri: string;
   readonly mimeType: string;
   readonly base64: string;
-}): Promise<{ base64: string; uri: string } | null> {
-  const mimeType = downscalableImageMimeType(image.mimeType);
-  if (mimeType === null) return null;
+}): Promise<{ base64: string; uri: string; mimeType: string } | null> {
+  const normalized = image.mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (normalized === "image/gif") return null;
+  const format =
+    normalized === "image/jpeg"
+      ? "jpeg"
+      : normalized === "image/png" || normalized === "image/webp"
+        ? "png"
+        : null;
+  if (format === null) return null;
   try {
-    const header = atob(image.base64.slice(0, Math.ceil(IMAGE_DIMENSIONS_HEADER_BYTES / 3) * 4));
-    const bytes = new Uint8Array(header.length);
-    for (let index = 0; index < header.length; index += 1) bytes[index] = header.charCodeAt(index);
-    const dimensions = readImageDimensions(bytes);
-    if (dimensions === null || fitImageAttachmentSize(dimensions) === null) return null;
-    return await renderPhoto(image.uri, mimeType === "image/png" ? "png" : "jpeg");
+    const rendered = await renderPhoto(image.uri, format);
+    return {
+      ...rendered,
+      mimeType: format === "png" ? "image/png" : "image/jpeg",
+    };
   } catch (error) {
-    console.warn("[composer-images] could not scale an oversized image", error);
+    console.warn("[composer-images] could not sanitize image", error);
     return null;
   }
 }

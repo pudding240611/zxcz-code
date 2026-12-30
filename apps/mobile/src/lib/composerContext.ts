@@ -270,21 +270,31 @@ export function referencedComposerContext(text: string, context?: OrchestrationM
   return records.length === context.records.length ? context : { version: 1 as const, records };
 }
 
-/** Uploads change attachment ids; keep context bindings attached to the same ordered file. */
+/** Uploads change attachment ids and neutralize filenames; keep context bindings in sync. */
 export function uploadedComposerContext(
   context: OrchestrationMessageContext | undefined,
   drafts: readonly { readonly id: string }[],
-  uploaded: readonly { readonly id?: string }[],
+  uploaded: readonly { readonly id?: string; readonly name?: string }[],
 ): OrchestrationMessageContext | undefined {
   if (!context) return undefined;
-  const ids = new Map(drafts.map((draft, index) => [draft.id, uploaded[index]?.id]));
+  const uploadedById = new Map(drafts.map((draft, index) => [draft.id, uploaded[index]]));
   return {
     version: 1,
-    records: context.records.map((record) =>
-      "attachmentId" in record
-        ? { ...record, attachmentId: ids.get(record.attachmentId) ?? record.attachmentId }
-        : record,
-    ),
+    records: context.records.map((record) => {
+      if (!("attachmentId" in record)) return record;
+      const target = uploadedById.get(record.attachmentId);
+      if (!target) return record;
+      const nextId = target.id ?? record.attachmentId;
+      if (target.name !== undefined && (record.kind === "image" || record.kind === "file")) {
+        return {
+          ...record,
+          attachmentId: nextId,
+          name: target.name,
+          label: target.name,
+        };
+      }
+      return { ...record, attachmentId: nextId };
+    }),
   };
 }
 

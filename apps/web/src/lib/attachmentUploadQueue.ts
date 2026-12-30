@@ -38,6 +38,7 @@ import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
+import { neutralUploadAttachmentName } from "./neutralAttachmentName";
 import { m } from "../i18n/messages";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
@@ -266,7 +267,12 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
     environmentId: job.environmentId,
     upload: {
       ...(job.image.type === "file" ? { type: "file" as const } : {}),
-      name: job.image.name,
+      name: neutralUploadAttachmentName({
+        kind: job.image.type,
+        mimeType,
+        originalName: job.image.name,
+        index: 1,
+      }),
       mimeType,
       sizeBytes: file.size,
     },
@@ -620,15 +626,23 @@ export function getUploadedAttachments(input: {
   readonly images: ReadonlyArray<ComposerImageAttachment | ComposerFileAttachment>;
 }): ChatAttachment[] | null {
   const attachments: ChatAttachment[] = [];
+  let imageIndex = 0;
+  let fileIndex = 0;
   for (const image of input.images) {
     const upload = readAttachmentUpload(image.id);
     if (upload?.status !== "ready" || upload.environmentId !== input.environmentId) {
       return null;
     }
+    const index = image.type === "image" ? ++imageIndex : ++fileIndex;
     attachments.push({
       type: image.type,
       id: upload.attachmentId,
-      name: image.name,
+      name: neutralUploadAttachmentName({
+        kind: image.type,
+        mimeType: image.mimeType,
+        originalName: image.name,
+        index,
+      }),
       mimeType: image.mimeType,
       sizeBytes: image.sizeBytes,
       ...(image.source ? { source: image.source } : {}),

@@ -171,10 +171,14 @@ async function submitQueuedRunEdit(input: {
         threadContexts: content.threadContexts,
         environmentContexts: content.environmentContexts,
         replyTo: content.replyTo ?? null,
-        attachments: newAttachments.map((attachment, index) => ({
-          attachment,
-          attachmentId: uploads[editing.existingAttachments.length + index]?.id ?? attachment.id,
-        })),
+        attachments: newAttachments.map((attachment, index) => {
+          const uploaded = uploads[editing.existingAttachments.length + index];
+          return {
+            attachment:
+              uploaded !== undefined ? { ...attachment, name: uploaded.name } : attachment,
+            attachmentId: uploaded?.id ?? attachment.id,
+          };
+        }),
       })?.records ?? [];
     const result = await input.editQueuedRun({
       environmentId,

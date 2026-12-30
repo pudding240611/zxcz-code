@@ -44,7 +44,9 @@ do {
     }
 
     let pngURL = dir.appendingPathComponent("shot.png")
-    try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: pngURL)
+    // Valid 1x1 transparent PNG so ImageIO sanitization accepts and re-exports it.
+    let minimalPng = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")!
+    try minimalPng.write(to: pngURL)
     let pngResult = PendingImageAttachment.importAnyFileURL(pngURL)
     if case .success(let img) = pngResult {
         check(img.kind == .image && img.isImage && img.mimeType == "image/png", "PNG imports as .image")
