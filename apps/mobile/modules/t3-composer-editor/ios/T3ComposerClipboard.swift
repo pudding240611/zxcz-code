@@ -3,6 +3,7 @@ import UIKit
 enum T3ComposerClipboard {
   static let fragmentType = "de.zxcz.context-fragment"
   static let legacyFragmentType = "app.t3.context-fragment"
+  static let contextFragmentExpirationSeconds: TimeInterval = 300
 
   // Pasted thread links become chips in JS; packages/shared/src/threadLinks.ts parses them.
   static func hasThreadLink(_ text: String) -> Bool {
@@ -31,7 +32,18 @@ enum T3ComposerClipboard {
         items["public.html"] = Data("<pre data-t3-context-fragment=\"\(attribute)\">\(escaped)</pre>".utf8)
       }
     }
-    UIPasteboard.general.items = [items]
+    if items[fragmentType] != nil {
+      // Keep internal context fragments off Universal Clipboard and auto-expire them.
+      UIPasteboard.general.setItems(
+        [items],
+        options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(Self.contextFragmentExpirationSeconds),
+        ]
+      )
+    } else {
+      UIPasteboard.general.items = [items]
+    }
   }
 
   static func read() -> [String: String] {

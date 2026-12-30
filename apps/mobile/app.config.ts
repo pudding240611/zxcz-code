@@ -251,7 +251,9 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 const iosBuildNumber = readEnv(repoEnv, "MOBILE_IOS_BUILD_NUMBER")?.trim();
 const appDisplayName = readEnv(repoEnv, "MOBILE_APP_NAME")?.trim() || variant.appName;
-const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") !== "0";
+// Default OFF so cold launches never phone home to u.expo.dev unless explicitly opted in.
+const mobileUpdatesEnabled = readEnv(repoEnv, "MOBILE_UPDATES_ENABLED") === "1";
+const updatesEnabled = Boolean(easProjectId) && mobileUpdatesEnabled;
 const androidGoogleServicesFile = readEnv(repoEnv, "ANDROID_GOOGLE_SERVICES_FILE");
 const relayUrl = readEnvName(repoEnv, "ZXCZ_RELAY_URL", "EXPO_PUBLIC_ZXCZ_RELAY_URL") ?? null;
 const clerkPublishableKey = repoEnv.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY?.trim() || null;
@@ -276,9 +278,9 @@ const config: ExpoConfig = {
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: Boolean(easProjectId) && mobileUpdatesEnabled,
-    ...(easProjectId ? { url: `https://u.expo.dev/${easProjectId}` } : {}),
-    checkAutomatically: "ON_LOAD",
+    enabled: updatesEnabled,
+    ...(updatesEnabled && easProjectId ? { url: `https://u.expo.dev/${easProjectId}` } : {}),
+    checkAutomatically: updatesEnabled ? "ON_LOAD" : "NEVER",
     fallbackToCacheTimeout: 0,
   },
   ios: {

@@ -87,3 +87,15 @@ it("loads the body's host media in the pull request's repository, not the checko
     ),
   );
 });
+
+it("gates direct external PR videos and marks attachment links no-referrer", async () => {
+  setup();
+  await using screen = await renderBody("github", {
+    text: "https://cdn.example/demo.mp4",
+  });
+  expect(screen.container.querySelector("video")).toBeNull();
+  expect(screen.container.querySelector('[data-external-media-gate="video"]')).toHaveAttribute(
+    "data-external-media-host",
+    "cdn.example",
+  );
+});

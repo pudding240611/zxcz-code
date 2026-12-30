@@ -38,11 +38,23 @@ it.each([
   expect(config.updates?.url).toBeUndefined();
 });
 
-it("uses only the configured fork project for over-the-air updates", async () => {
+it("keeps u.expo.dev OTA checks disabled by default even when an EAS project id is configured", async () => {
   const projectId = "ca714bcc-57fb-46dc-97d6-742e8f129265";
   vi.stubEnv("ZXCZ_CODE_EAS_PROJECT_ID", projectId);
   const config = await loadConfig("production");
+  expect(config.updates?.enabled).toBe(false);
+  expect(config.updates?.checkAutomatically).toBe("NEVER");
+  expect(config.updates?.url).toBeUndefined();
+  expect(config.extra?.eas.projectId).toBe(projectId);
+});
+
+it("enables fork over-the-air updates only when explicitly opted in", async () => {
+  const projectId = "ca714bcc-57fb-46dc-97d6-742e8f129265";
+  vi.stubEnv("ZXCZ_CODE_EAS_PROJECT_ID", projectId);
+  vi.stubEnv("ZXCZ_MOBILE_UPDATES_ENABLED", "1");
+  const config = await loadConfig("production");
   expect(config.updates?.enabled).toBe(true);
+  expect(config.updates?.checkAutomatically).toBe("ON_LOAD");
   expect(config.updates?.url).toBe(`https://u.expo.dev/${projectId}`);
   expect(config.extra?.eas.projectId).toBe(projectId);
 });

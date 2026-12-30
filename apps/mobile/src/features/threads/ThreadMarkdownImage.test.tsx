@@ -165,6 +165,7 @@ it("keeps the frame size when the same image reports a different decoded width",
       root.render(
         <MarkdownImageAvailableWidthContext value={345}>
           <ThreadMarkdownImageView
+            environmentId={EnvironmentId.make("environment-1")}
             uri="https://example.test/hero.png"
             sourceKey="workspace:hero.png"
             unavailable={false}
@@ -194,6 +195,7 @@ it("retries a failed image once its URI comes back through null", async () => {
   const root = createRoot(container);
   const view = (uri: string | null) => (
     <ThreadMarkdownImageView
+      environmentId={EnvironmentId.make("environment-1")}
       uri={uri}
       sourceKey="attachment:a"
       unavailable={false}
@@ -233,6 +235,7 @@ it("fetches a failed SVG again on the next mount but keeps a parsed one", async 
     <RegistryContext.Provider value={registry}>
       {mounted ? (
         <ThreadMarkdownImageView
+          environmentId={EnvironmentId.make("environment-1")}
           uri={uri}
           sourceKey="attachment:svg"
           unavailable={false}
@@ -284,6 +287,7 @@ it("does not parse an obsolete SVG response after its last reader unmounts", asy
       root.render(
         <RegistryContext.Provider value={registry}>
           <ThreadMarkdownImageView
+            environmentId={EnvironmentId.make("environment-1")}
             uri="https://example.test/obsolete.svg"
             sourceKey="attachment:obsolete"
             unavailable={false}
@@ -319,6 +323,7 @@ const layout = (width: number, height: number) =>
 const markdownImage = (sourceKey: string, onPressPreview: () => void = () => {}) => (
   <MarkdownImageAvailableWidthContext value={345}>
     <ThreadMarkdownImageView
+      environmentId={EnvironmentId.make("environment-1")}
       uri={`https://example.test/${sourceKey}.png`}
       sourceKey={sourceKey}
       unavailable={false}
@@ -446,5 +451,46 @@ it("zooms the inline image around the pinch and keeps it until the source or fra
     }
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it("gates untrusted external http(s) images and SVGs until explicitly tapped", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const registry = AtomRegistry.make({
+    scheduleTask: (task) => {
+      queueMicrotask(task);
+      return () => {};
+    },
+  });
+  const fetchSvg = vi.mocked(fetch);
+  fetchSvg.mockReset();
+  fetchSvg.mockResolvedValue({ ok: true, status: 200, text: async () => "<svg />" } as never);
+  vi.mocked(parse).mockReturnValue({ props: {} } as ReturnType<typeof parse>);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ThreadMarkdownImageView
+            uri="https://tracker.example/pixel.svg"
+            sourceKey="external:svg"
+            unavailable={false}
+            alt="Tracker"
+            format="svg"
+            onPressPreview={() => {}}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(fetchSvg).not.toHaveBeenCalled();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain("Load external image from tracker.example");
+
+    await act(async () => harness.pressable.onPress?.({ nativeEvent: {} }));
+    await vi.waitFor(() => expect(fetchSvg).toHaveBeenCalledTimes(1));
+  } finally {
+    await act(async () => root.unmount());
+    registry.dispose();
   }
 });

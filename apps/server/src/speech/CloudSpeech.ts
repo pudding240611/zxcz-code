@@ -1,3 +1,5 @@
+import * as NodeDns from "node:dns";
+import * as NodeNet from "node:net";
 import {
   CloudSpeechApiKey,
   CloudSpeechError,
@@ -19,14 +21,169 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import {
+  hasConfiguredEnvProxy,
+  isBlockedTransitionalOrHostIp,
+  isEgressProxyRequired,
+  makeControlledFetch,
+} from "../outboundHttp.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
 import { removeSpeechFillerWords } from "./fillerWords.ts";
 import { decodeSpeechPcm, SpeechInvalidAudioError } from "./SpeechService.ts";
+
+export const NEUTRAL_SPEECH_USER_AGENT = "zxcz-client";
+export const NEUTRAL_SPEECH_ACCEPT_LANGUAGE = "en-US";
+
+const BLOCKED_SPEECH_HOSTS = new Set(["localhost", "metadata.google.internal", "metadata.goog"]);
+
+const notGlobalSpeechV4 = new NodeNet.BlockList();
+for (const [network, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const) {
+  notGlobalSpeechV4.addSubnet(network, prefix, "ipv4");
+}
+const globalUnicastSpeechV6 = new NodeNet.BlockList();
+globalUnicastSpeechV6.addSubnet("2000::", 3, "ipv6");
+const notGlobalSpeechV6 = new NodeNet.BlockList();
+for (const [network, prefix] of [
+  ["2001::", 23],
+  ["2001:db8::", 32],
+  ["2002::", 16],
+  ["3fff::", 20],
+] as const) {
+  notGlobalSpeechV6.addSubnet(network, prefix, "ipv6");
+}
+
+export function isGloballyRoutableCustomSpeechAddress(rawAddress: string): boolean {
+  const unbracketed = rawAddress.trim().replace(/^\[(.*)\]$/, "$1");
+  if (isBlockedTransitionalOrHostIp(unbracketed)) return false;
+  const family = NodeNet.isIP(unbracketed);
+  if (family === 4) return !notGlobalSpeechV4.check(unbracketed, "ipv4");
+  return (
+    family === 6 &&
+    globalUnicastSpeechV6.check(unbracketed, "ipv6") &&
+    !notGlobalSpeechV6.check(unbracketed, "ipv6")
+  );
+}
+
+export function isAllowedCustomSpeechEndpointUrl(rawUrl: string): boolean {
+  const parsed = URL.parse(rawUrl);
+  if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+    return false;
+  }
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, "$1")
+    .replace(/\.+$/, "");
+  if (
+    host.length === 0 ||
+    BLOCKED_SPEECH_HOSTS.has(host) ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return false;
+  }
+  if (NodeNet.isIP(host) !== 0) {
+    return isGloballyRoutableCustomSpeechAddress(host);
+  }
+  return true;
+}
+
+export function makeSafeCustomSpeechLookup(
+  resolveAddresses: (
+    hostname: string,
+    options: NodeDns.LookupAllOptions,
+    callback: (err: NodeJS.ErrnoException | null, addresses: Array<NodeDns.LookupAddress>) => void,
+  ) => void = (hostname, options, callback) => NodeDns.lookup(hostname, options, callback),
+): NodeNet.LookupFunction {
+  return (hostname, lookupOptions, callback) => {
+    const host = hostname
+      .toLowerCase()
+      .replace(/^\[(.*)\]$/, "$1")
+      .replace(/\.+$/, "");
+    if (
+      host.length === 0 ||
+      BLOCKED_SPEECH_HOSTS.has(host) ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal")
+    ) {
+      return callback(
+        Object.assign(new Error(`${hostname} is a blocked speech endpoint host`), {
+          code: "ECONNREFUSED",
+        }),
+        "",
+      );
+    }
+    const family = NodeNet.isIP(host);
+    if (family !== 0) {
+      if (!isGloballyRoutableCustomSpeechAddress(host)) {
+        return callback(
+          Object.assign(new Error(`${hostname} is not a public address`), {
+            code: "ECONNREFUSED",
+          }),
+          "",
+        );
+      }
+      if (lookupOptions.all === true) {
+        return callback(null, [{ address: host, family }]);
+      }
+      return callback(null, host, family);
+    }
+    resolveAddresses(hostname, { ...lookupOptions, all: true }, (error, addresses) => {
+      if (error !== null) return callback(error, "");
+      if (
+        addresses.length === 0 ||
+        addresses.some((entry) => !isGloballyRoutableCustomSpeechAddress(entry.address))
+      ) {
+        return callback(
+          Object.assign(new Error(`${hostname} resolved to a non-public address`), {
+            code: "ECONNREFUSED",
+          }),
+          "",
+        );
+      }
+      if (lookupOptions.all === true) return callback(null, addresses);
+      const [first] = addresses;
+      return callback(null, first!.address, first!.family);
+    });
+  };
+}
+
+function shouldSendSpeechHintsToCloud(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.ZXCZ_CLOUD_SPEECH_SEND_HINTS?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+function withNeutralSpeechHeaders(
+  request: HttpClientRequest.HttpClientRequest,
+): HttpClientRequest.HttpClientRequest {
+  return request.pipe(
+    HttpClientRequest.setHeader("user-agent", NEUTRAL_SPEECH_USER_AGENT),
+    HttpClientRequest.setHeader("accept-language", NEUTRAL_SPEECH_ACCEPT_LANGUAGE),
+  );
+}
 
 const endpoints = {
   openai: { url: "https://api.openai.com/v1/audio/transcriptions", model: "gpt-transcribe" },
@@ -72,16 +229,19 @@ function audioBody(
   audio: ArrayBuffer,
   language: string,
   options: SpeechTranscriptionOptions,
+  sendHints: boolean,
 ) {
   const form = new FormData();
   form.set("model", endpoints[provider].model);
   if (language !== "auto") form.set(provider === "openai" ? "languages[]" : "language", language);
-  for (const term of speechRecognitionWords(
-    options.speechHints,
-    options.speechCustomWords.map(({ term }) => term),
-  )) {
-    if (provider === "openai" && /[<>\r\n]/.test(term)) continue;
-    form.append(provider === "openai" ? "keywords[]" : "keyterm", term);
+  if (sendHints) {
+    for (const term of speechRecognitionWords(
+      options.speechHints,
+      options.speechCustomWords.map(({ term }) => term),
+    )) {
+      if (provider === "openai" && /[<>\r\n]/.test(term)) continue;
+      form.append(provider === "openai" ? "keywords[]" : "keyterm", term);
+    }
   }
   if (provider === "xai") {
     if (language !== "auto") form.set("format", "true");
@@ -119,6 +279,7 @@ function customAudioBody(
   audio: ArrayBuffer,
   language: string,
   options: SpeechTranscriptionOptions,
+  sendHints: boolean,
 ) {
   const form = new FormData();
   form.set("model", model);
@@ -127,12 +288,14 @@ function customAudioBody(
     const iso6391 = language.split("-")[0]?.trim().toLowerCase();
     if (iso6391) form.set("language", iso6391);
   }
-  const hints = speechRecognitionWords(
-    options.speechHints,
-    options.speechCustomWords.map(({ term }) => term),
-  );
-  if (hints.length > 0) {
-    form.set("prompt", hints.join(", ").slice(0, 800));
+  if (sendHints) {
+    const hints = speechRecognitionWords(
+      options.speechHints,
+      options.speechCustomWords.map(({ term }) => term),
+    );
+    if (hints.length > 0) {
+      form.set("prompt", hints.join(", ").slice(0, 800));
+    }
   }
   form.set("file", new Blob([audio], { type: "audio/wav" }), "dictation.wav");
   return HttpClientRequest.bodyFormData(form);
@@ -182,19 +345,42 @@ export const layer = Layer.effect(
         }),
       ),
     );
-    const execute = (request: HttpClientRequest.HttpClientRequest) =>
-      http
-        .execute(request)
+    const defaultControlledFetch = makeControlledFetch({ redirect: "error" });
+    const customControlledFetch = makeControlledFetch({
+      lookup: makeSafeCustomSpeechLookup(),
+      redirect: "error",
+    });
+    const execute = Effect.fn("CloudSpeech.execute")(function* (
+      provider: CloudSpeechProvider,
+      request: HttpClientRequest.HttpClientRequest,
+    ) {
+      if (isEgressProxyRequired() && !hasConfiguredEnvProxy()) {
+        return yield* new CloudSpeechError({ provider, reason: "unavailable" });
+      }
+      const providedFetch = yield* Effect.serviceOption(FetchHttpClient.Fetch);
+      const prepared = withNeutralSpeechHeaders(request);
+      const baseEffect = http
+        .execute(prepared)
         .pipe(
           Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
           Effect.provideService(HttpClient.TracerPropagationEnabled, false),
         );
+      return yield* Option.isSome(providedFetch)
+        ? baseEffect
+        : baseEffect.pipe(
+            Effect.provideService(
+              FetchHttpClient.Fetch,
+              provider === "custom" ? customControlledFetch : defaultControlledFetch,
+            ),
+          );
+    });
     const fetchCatalog = Effect.fn("CloudSpeech.catalog")(function* () {
       const unavailable = () =>
         new CloudSpeechError({ provider: "openrouter", reason: "unavailable" });
-      const response = yield* execute(HttpClientRequest.get(OPENROUTER_CATALOG_URL)).pipe(
-        Effect.mapError(unavailable),
-      );
+      const response = yield* execute(
+        "openrouter",
+        HttpClientRequest.get(OPENROUTER_CATALOG_URL),
+      ).pipe(Effect.mapError(unavailable));
       if (response.status < 200 || response.status >= 300) return yield* unavailable();
       const { data } = yield* HttpClientResponse.schemaBodyJson(OpenRouterCatalog)(response).pipe(
         Effect.mapError(unavailable),
@@ -286,13 +472,17 @@ export const layer = Layer.effect(
           provider === "custom"
             ? resolveCustomSpeechEndpointUrl(customConfig!.endpointUrl)
             : endpoints[provider].url;
+        if (provider === "custom" && !isAllowedCustomSpeechEndpointUrl(targetUrl)) {
+          return yield* new CloudSpeechError({ provider: "custom", reason: "unavailable" });
+        }
+        const sendHints = shouldSendSpeechHintsToCloud();
         const request = HttpClientRequest.post(targetUrl).pipe(
           HttpClientRequest.bearerToken(Redacted.make(key)),
           provider === "openrouter"
             ? openRouterBody(model!, audio, language)
             : provider === "custom"
-              ? customAudioBody(customConfig!.model, audio, language, options)
-              : audioBody(provider, audio, language, options),
+              ? customAudioBody(customConfig!.model, audio, language, options, sendHints)
+              : audioBody(provider, audio, language, options, sendHints),
         );
         const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
         // A catalog fetch or vault lookup may have outlived the credential or endpoint it started with.
@@ -311,7 +501,7 @@ export const layer = Layer.effect(
             return yield* new CloudSpeechError({ provider, reason: "key-changed" });
           }
         }
-        const response = yield* execute(request).pipe(Effect.mapError(unavailable));
+        const response = yield* execute(provider, request).pipe(Effect.mapError(unavailable));
         if (response.status < 200 || response.status >= 300)
           return yield* new CloudSpeechError({
             provider,

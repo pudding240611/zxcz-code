@@ -46,7 +46,13 @@ import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
 
-import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
+import {
+  assetResponseHeaders,
+  assetFileResponse,
+  downloadContentDisposition,
+  HTML_CONTENT_SECURITY_POLICY,
+  SPA_CONTENT_SECURITY_POLICY,
+} from "./http.ts";
 import * as ServerHttp from "./http.ts";
 
 describe("buffered HTTP compression", () => {
@@ -155,8 +161,9 @@ describe("MCP app asset responses", () => {
           expect(response.headers.get("etag")).toBeNull();
           expect(response.headers.get("last-modified")).toBeNull();
           expect(response.headers.get("content-security-policy")).toBe(
-            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+            HTML_CONTENT_SECURITY_POLICY,
           );
+          expect(response.headers.get("referrer-policy")).toBe("no-referrer");
           expect(yield* Effect.promise(() => response.text())).toBe(
             method === "HEAD" ? "" : expected,
           );
@@ -646,7 +653,13 @@ it.layer(
         expect(response.status).toBe(200);
         expect(yield* response.text).toBe(nextHtml);
         expect(response.headers["cache-control"]).toBe("no-cache");
-        expect(response.headers["content-security-policy"]).toBe("frame-ancestors 'none'");
+        expect(response.headers["content-security-policy"]).toBe(SPA_CONTENT_SECURITY_POLICY);
+        expect(response.headers["content-security-policy"]).toContain("img-src 'self' data: blob:");
+        expect(response.headers["content-security-policy"]).toContain("font-src 'self' data:");
+        expect(response.headers["content-security-policy"]).toContain("object-src 'none'");
+        expect(response.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+        expect(response.headers["referrer-policy"]).toBe("no-referrer");
+        expect(response.headers["x-dns-prefetch-control"]).toBe("off");
         expect(response.headers["x-frame-options"]).toBe("DENY");
         expect(response.headers["etag"]).toBeUndefined();
         expect(response.headers["last-modified"]).toBeUndefined();
@@ -1040,9 +1053,13 @@ describe("assetResponseHeaders", () => {
     for (const name of ["page.html", "page.HTM", "page.shtml"]) {
       expect(assetResponseHeaders(`/workspace/${name}`)).toMatchObject({
         "Content-Type": "text/html; charset=utf-8",
-        "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+        "Content-Security-Policy": HTML_CONTENT_SECURITY_POLICY,
+        "Referrer-Policy": "no-referrer",
       });
     }
+    expect(HTML_CONTENT_SECURITY_POLICY).toBe(
+      "sandbox allow-scripts allow-forms allow-popups allow-downloads; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; form-action 'none'",
+    );
     expect(assetResponseHeaders("/workspace/page.xhtml")).toMatchObject({
       "Content-Type": "application/xhtml+xml",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
@@ -1066,7 +1083,8 @@ describe("assetResponseHeaders", () => {
       assetResponseHeaders("/attachments/upload.bin", { mimeType: "text/html" }),
     ).toMatchObject({
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+      "Content-Security-Policy": HTML_CONTENT_SECURITY_POLICY,
+      "Referrer-Policy": "no-referrer",
     });
   });
 

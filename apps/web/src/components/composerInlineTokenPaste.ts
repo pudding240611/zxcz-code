@@ -16,7 +16,7 @@ import {
   threadLinkContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 
-import { restorePastedMarkdownLinks } from "~/markdown-clipboard";
+import { restorePastedMarkdownLinks, sanitizePastedPlainTextUrls } from "~/markdown-clipboard";
 import { readThreadShell } from "~/state/entities";
 
 const threadTitle = (ref: ScopedThreadRef) => readThreadShell(ref)?.title;
@@ -35,7 +35,8 @@ export function readPastedComposerClipboard(
   plainTextOnly = false,
 ) {
   const plain = readPastedPlainText(clipboardData);
-  if (plainTextOnly || !plain) return { text: plain, context: null };
+  if (!plain) return { text: plain, context: null };
+  if (plainTextOnly) return { text: sanitizePastedPlainTextUrls(plain), context: null };
   const html = clipboardData.getData("text/html");
   const text = restorePastedMarkdownLinks(plain, html);
   const copied =

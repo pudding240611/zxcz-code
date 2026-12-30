@@ -3,6 +3,7 @@
   "apple": {
     "modules": ["T3NativeControlsModule", "T3KeyboardCommandsModule"],
     "appDelegateSubscribers": [
+      "T3EphemeralFetchSubscriber",
       "T3WorkspaceOrientationSubscriber",
       "T3MenuDismissTouchGateSubscriber",
       "T3BackgroundGraceSubscriber"

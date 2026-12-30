@@ -132,6 +132,10 @@ export function HtmlRenderWebView(props: {
         accessibilityLabel={props.title}
         style={{ flex: 1, backgroundColor: "transparent" }}
         allowsInlineMediaPlayback
+        allowsLinkPreview={false}
+        fraudulentWebsiteWarningEnabled={false}
+        incognito={true}
+        webviewDebuggingEnabled={typeof __DEV__ === "boolean" ? __DEV__ : false}
         contentInsetAdjustmentBehavior={props.nested ? "never" : "automatic"}
         bounces={!props.nested}
         showsVerticalScrollIndicator={!props.nested}
@@ -143,7 +147,7 @@ export function HtmlRenderWebView(props: {
         nestedScrollEnabled={props.nested && overflow.y}
         overScrollMode={props.nested ? "never" : "always"}
         onShouldStartLoadWithRequest={(request) =>
-          request.isTopFrame === false ||
+          request.isTopFrame !== false &&
           withoutFragment(request.url) === withoutFragment(props.uri)
         }
         onOpenWindow={(event) => {

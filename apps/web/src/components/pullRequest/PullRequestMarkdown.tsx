@@ -18,7 +18,11 @@ import { cn } from "~/lib/utils";
 import { PULL_REQUESTS_PANEL_REF } from "~/rightPanelStore";
 
 import ChatMarkdown from "../ChatMarkdown";
-import { markdownImageCopy } from "../chat/ChatMarkdownMedia";
+import {
+  ChatMarkdownExternalMediaGate,
+  isExternalRemoteMediaUrl,
+  markdownImageCopy,
+} from "../chat/ChatMarkdownMedia";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import { splitPullRequestBody, type PullRequestBodySegment } from "./pullRequestMarkdown.logic";
 
@@ -65,8 +69,8 @@ function PullRequestHostMedia({
   };
   const assetUrl = useAssetUrlState(environmentId, resource);
   const refreshAssetUrl = useAssetUrlRefresh(environmentId, resource);
-  const src =
-    assetUrl._tag === "Success" ? assetUrl.url : assetUrl._tag === "Failure" ? fetchUrl : null;
+  // Never fall back to direct external host fetches when the authenticated Hub proxy fails.
+  const src = assetUrl._tag === "Success" ? assetUrl.url : null;
   const [kind, setKind] = useState<"image" | "video" | null>(null);
   const detected = useAtomValue(
     pullRequestMediaKind(
@@ -82,6 +86,7 @@ function PullRequestHostMedia({
   return (
     <MediaVideoPlayer
       src={src === null ? null : src + markdownImageSourceFragment(url)}
+      sourceFailed={assetUrl._tag === "Failure"}
       originalUrl={url}
       label={label ?? gt("Pull request video")}
       className="w-full"
@@ -210,7 +215,7 @@ function PullRequestBodySegmentView({
       />
     );
   }
-  return (
+  const renderVideo = () => (
     <MediaVideoPlayer
       key={`${segment.id}:${segment.url}`}
       src={segment.url}
@@ -220,6 +225,19 @@ function PullRequestBodySegmentView({
       videoClassName="rounded-lg border border-border/60"
     />
   );
+  if (isExternalRemoteMediaUrl(segment.url)) {
+    return (
+      <ChatMarkdownExternalMediaGate
+        key={`${segment.id}:${segment.url}`}
+        kind="video"
+        url={segment.url}
+        alt={segment.label ?? gt("Pull request video")}
+      >
+        {renderVideo}
+      </ChatMarkdownExternalMediaGate>
+    );
+  }
+  return renderVideo();
 }
 
 function PullRequestAttachmentLink({
@@ -236,6 +254,7 @@ function PullRequestAttachmentLink({
     <a
       href={attachmentUrl}
       rel="noreferrer noopener"
+      referrerPolicy="no-referrer"
       target="_blank"
       className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm hover:bg-muted/60"
     >

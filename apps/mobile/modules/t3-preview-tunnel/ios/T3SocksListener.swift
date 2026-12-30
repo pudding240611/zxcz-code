@@ -31,6 +31,8 @@ final class T3SocksListener {
   ) {
     let parameters = NWParameters.tcp
     parameters.allowLocalEndpointReuse = true
+    parameters.includePeerToPeer = false
+    parameters.multipathServiceType = .disabled
     parameters.requiredLocalEndpoint = .hostPort(
       host: "127.0.0.1", port: port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any
     )
@@ -135,6 +137,18 @@ private func parseConnect(_ data: [UInt8]) -> SocksRequest? {
 }
 
 private final class T3SocksConnection {
+  private static let tunnelSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.httpCookieStorage = nil
+    configuration.urlCache = nil
+    configuration.urlCredentialStorage = nil
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    configuration.multipathServiceType = .none
+    return URLSession(configuration: configuration)
+  }()
+
   private let connection: NWConnection
   private let queue: DispatchQueue
   private let requestAccess: T3SocksListener.AccessRequest
@@ -232,7 +246,9 @@ private final class T3SocksConnection {
     ]
     guard let url = components.url else { return finish(socksReply(replyFailure)) }
     // The same budget as the access request, so a stalled upgrade refuses the page promptly.
-    let tunnel = URLSession.shared.webSocketTask(with: URLRequest(url: url, timeoutInterval: 15))
+    var request = URLRequest(url: url, timeoutInterval: 15)
+    request.assumesHTTP3Capable = false
+    let tunnel = Self.tunnelSession.webSocketTask(with: request)
     tunnel.maximumMessageSize = 16 * 1024 * 1024
     self.tunnel = tunnel
     tunnel.resume()
