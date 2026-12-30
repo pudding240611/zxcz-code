@@ -4,8 +4,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
+import { PDFDocument, PDFName } from "@cantoo/pdf-lib";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fflate from "fflate";
+import sharp from "sharp";
 import * as Yauzl from "yauzl";
 
 import { extractDocumentText } from "../provider/documentTextWorker.ts";
@@ -179,18 +182,17 @@ describe("documentMetadata", () => {
     expect(mayHaveDocumentMetadata(new Uint8Array(12), "text/plain", ".txt")).toBe(false);
   });
 
-  it.effect("blanks PDF /Info and XMP metadata in place without changing byte offsets", () =>
+  it.effect("rewrites PDF via Root-reachable GC without leaking /Info, XMP, or ghost objects", () =>
     Effect.gen(function* () {
-      const { bytes, offsets } = buildTestPdf();
+      const { bytes } = buildTestPdf();
       const stripped = yield* stripDocumentMetadata(bytes, {
         mimeType: "application/pdf",
         extension: ".pdf",
       });
 
-      expect(stripped.byteLength).toBe(bytes.byteLength);
       const text = Buffer.from(stripped).toString("latin1");
 
-      // Sensitive metadata values are removed
+      // Sensitive metadata values and default pdf-lib Producer are removed
       expect(text).not.toContain("Alice");
       expect(text).not.toContain("macOS Quartz PDFContext");
       expect(text).not.toContain("FEFF004D00610063");
@@ -200,16 +202,117 @@ describe("documentMetadata", () => {
       expect(text).not.toContain("Compensation");
       expect(text).not.toContain("salary, private");
       expect(text).not.toContain("<x:xmpmeta");
+      expect(text).not.toContain("pdf-lib");
 
-      // Page content stream and xref offsets stay intact
-      expect(text).toContain("(Hello /Author (KeepPageText))");
-      for (const [index, offset] of offsets.entries()) {
-        expect(text.slice(offset, offset + 10)).toContain(`${index + 1} 0 obj`);
-      }
-      const startXrefMatch = /startxref\n(\d+)\n%%EOF/.exec(text);
-      expect(startXrefMatch).not.toBeNull();
-      const xrefOffset = Number(startXrefMatch![1]);
-      expect(text.slice(xrefOffset, xrefOffset + 4)).toBe("xref");
+      // Rewritten PDF is valid and readable
+      const reloaded = yield* Effect.promise(() =>
+        PDFDocument.load(stripped, { updateMetadata: false }),
+      );
+      expect(reloaded.getPageCount()).toBe(1);
+    }),
+  );
+
+  it.effect("rejects digitally signed PDFs fail-closed", () =>
+    Effect.gen(function* () {
+      const signedBytes = yield* Effect.promise(async () => {
+        const doc = await PDFDocument.create({ updateMetadata: false });
+        doc.addPage([200, 200]);
+        const sigDict = doc.context.obj({ Type: PDFName.of("Sig") });
+        const sigRef = doc.context.register(sigDict);
+        doc.catalog.set(PDFName.of("DSS"), sigRef);
+        return await doc.save();
+      });
+      const error = yield* Effect.flip(
+        stripDocumentMetadata(signedBytes, {
+          mimeType: "application/pdf",
+          extension: ".pdf",
+        }),
+      );
+      expect(error._tag).toBe("DocumentMetadataStripError");
+      expect(error.reason).toBe("signed_pdf");
+    }),
+  );
+
+  it.effect(
+    "strips embedded JPEG GPS inside DOCX and repacks deterministically in western TZ",
+    () =>
+      Effect.gen(function* () {
+        const gpsJpeg = yield* Effect.promise(() =>
+          sharp({
+            create: { width: 4, height: 4, channels: 3, background: { r: 10, g: 20, b: 30 } },
+          })
+            .jpeg()
+            .withExif({ IFD0: { Make: "SecretPhone" } })
+            .toBuffer(),
+        );
+        expect(gpsJpeg.toString("latin1")).toContain("SecretPhone");
+
+        const docxBytes = Fflate.zipSync({
+          "docProps/core.xml": Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Bob</dc:creator></cp:coreProperties>',
+            "utf8",
+          ),
+          "word/media/image1.jpg": gpsJpeg,
+        });
+
+        // @effect-diagnostics-next-line processEnvInEffect:off -- TZ override tests fflate western-timezone behavior.
+        const prevTz = process.env.TZ;
+        // @effect-diagnostics-next-line processEnvInEffect:off
+        process.env.TZ = "America/Phoenix";
+        try {
+          const stripped = yield* stripDocumentMetadata(docxBytes, {
+            mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            extension: ".docx",
+          });
+          const entries = yield* Effect.promise(() => readZipEntries(stripped));
+          expect(entries["docProps/core.xml"]).not.toContain("Bob");
+          const media = entries["word/media/image1.jpg"];
+          expect(media).toBeDefined();
+          expect(media).not.toContain("SecretPhone");
+        } finally {
+          // @effect-diagnostics-next-line processEnvInEffect:off
+          if (prevTz === undefined) delete process.env.TZ;
+          // @effect-diagnostics-next-line processEnvInEffect:off
+          else process.env.TZ = prevTz;
+        }
+      }),
+  );
+
+  it.effect("rejects SVG with DOCTYPE/ENTITY and strips EXIF from embedded data:image/jpeg", () =>
+    Effect.gen(function* () {
+      const xxeSvg = Buffer.from(
+        '<!DOCTYPE svg [<!ENTITY lol "lol">]><svg xmlns="http://www.w3.org/2000/svg"><text>&lol;</text></svg>',
+        "utf8",
+      );
+      const err = yield* Effect.flip(
+        stripDocumentMetadata(xxeSvg, { mimeType: "image/svg+xml", extension: ".svg" }),
+      );
+      expect(err._tag).toBe("DocumentMetadataStripError");
+      expect(err.reason).toBe("unsafe_svg");
+
+      const jpegWithExif = yield* Effect.promise(() =>
+        sharp({
+          create: { width: 4, height: 4, channels: 3, background: { r: 20, g: 30, b: 40 } },
+        })
+          .jpeg()
+          .withExif({ IFD0: { Make: "SvgSecretCam" } })
+          .toBuffer(),
+      );
+      const svgWithDataUri = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><script>alert(1)</script><image xlink:href="data:image/jpeg;base64,${jpegWithExif.toString("base64")}" /><image href="https://evil.example/track.png" /></svg>`,
+        "utf8",
+      );
+      const stripped = yield* stripDocumentMetadata(svgWithDataUri, {
+        mimeType: "image/svg+xml",
+        extension: ".svg",
+      });
+      const outText = Buffer.from(stripped).toString("utf8");
+      expect(outText).not.toContain("<script>");
+      expect(outText).not.toContain("evil.example");
+      const match = /data:image\/jpeg;base64,([A-Za-z0-9+/=]+)/.exec(outText);
+      expect(match).not.toBeNull();
+      const decodedImg = Buffer.from(match![1]!, "base64");
+      expect(decodedImg.toString("latin1")).not.toContain("SvgSecretCam");
     }),
   );
 

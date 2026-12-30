@@ -36,6 +36,7 @@ import {
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import { neutralizeAttachmentFilename } from "../../assets/attachmentPrivacy.ts";
+import { canSafelyStripMediaMime, stripMediaMetadata } from "../../assets/mediaMetadata.ts";
 import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
@@ -517,7 +518,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       (attachment.type === "file" &&
         (isPastedText ||
           (audio
-            ? input.promptCapabilities?.audio !== true
+            ? input.promptCapabilities?.audio !== true || !canSafelyStripMediaMime(mimeType)
             : !(pdf || textFile) || input.promptCapabilities?.embeddedContext !== true)));
     const attachmentPath = input.resolveAttachmentPath(attachment);
     if (!attachmentPath) {
@@ -601,7 +602,21 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     if (image) {
       blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType });
     } else if (audio) {
-      blocks.push({ type: "audio", data: Buffer.from(bytes).toString("base64"), mimeType });
+      const sanitizedAudio = yield* stripMediaMetadata(bytes, {
+        mimeType,
+        extension: path.extname(attachment.name).toLowerCase(),
+      }).pipe(
+        Effect.mapError((error) =>
+          EffectAcpErrors.AcpRequestError.invalidParams(
+            `Audio attachment '${neutralName}' could not be sanitized: ${error.message}`,
+          ),
+        ),
+      );
+      blocks.push({
+        type: "audio",
+        data: Buffer.from(sanitizedAudio).toString("base64"),
+        mimeType,
+      });
     } else {
       const encoding =
         bytes[0] === 0xff && bytes[1] === 0xfe

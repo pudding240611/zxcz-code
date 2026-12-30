@@ -1,61 +1,136 @@
-// @effect-diagnostics nodeBuiltinImport:off -- OOXML ZIP rewriting uses Node's native zlib/crc32.
-import * as NodeZlib from "node:zlib";
-
+import {
+  EncryptedPDFError,
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFName,
+  PDFNumber,
+  PDFRawStream,
+  PDFRef,
+} from "@cantoo/pdf-lib";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Fflate from "fflate";
+import { SaxesParser } from "saxes";
 import * as Yauzl from "yauzl";
+
+import { stripImageMetadata, stripJpeg } from "./imageMetadata.ts";
 
 const PDF_SIGNATURE = Buffer.from("%PDF-", "ascii");
 const ZIP_SIGNATURE = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 const OOXML_EXTENSIONS = new Set([".docx", ".xlsx", ".pptx"]);
-const OOXML_MIME_TYPES = new Set([
+const ODF_EXTENSIONS = new Set([".odt", ".ods", ".odp"]);
+const EPUB_EXTENSIONS = new Set([".epub"]);
+const ZIP_DOCUMENT_EXTENSIONS = new Set([
+  ...OOXML_EXTENSIONS,
+  ...ODF_EXTENSIONS,
+  ...EPUB_EXTENSIONS,
+]);
+
+const ZIP_DOCUMENT_MIME_TYPES = new Set([
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.oasis.opendocument.spreadsheet",
+  "application/vnd.oasis.opendocument.presentation",
+  "application/epub+zip",
 ]);
 
-const PDF_INFO_KEYS = new Set([
-  "Author",
-  "Creator",
-  "Producer",
-  "CreationDate",
-  "ModDate",
-  "Title",
-  "Subject",
-  "Keywords",
-]);
-
-const OOXML_CORE_TAGS = [
+const OOXML_CORE_STRIP_TAGS = new Set([
   "creator",
-  "lastModifiedBy",
+  "lastmodifiedby",
   "created",
   "modified",
   "title",
   "subject",
   "description",
   "keywords",
-];
+  "category",
+  "contentstatus",
+  "revision",
+]);
 
-const OOXML_APP_TAGS = ["Application", "Company", "Manager", "AppVersion"];
+const OOXML_APP_STRIP_TAGS = new Set([
+  "application",
+  "company",
+  "manager",
+  "appversion",
+  "template",
+  "totaltime",
+]);
+
+const ODF_META_STRIP_TAGS = new Set([
+  "initial-creator",
+  "creator",
+  "creation-date",
+  "date",
+  "generator",
+  "title",
+  "subject",
+  "description",
+  "keyword",
+  "editing-cycles",
+  "editing-duration",
+  "user-defined",
+  "printed-by",
+  "print-date",
+]);
+
+const EPUB_OPF_STRIP_TAGS = new Set(["creator", "contributor", "publisher"]);
 
 const MAX_ZIP_ENTRIES = 4096;
-const MAX_XML_METADATA_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+const MAX_ZIP_COMPRESSION_RATIO = 100;
+const ZIP_RATIO_CHECK_THRESHOLD_BYTES = 1024 * 1024;
 const ZIP_STORED = 0;
 const ZIP_DEFLATED = 8;
-const ZIP_UTF8_FLAG = 0x0800;
+
+// @effect-diagnostics-next-line globalDate:off -- fflate zipSync requires local 1980-01-01 Date to avoid err(10) in western timezones.
+const DETERMINISTIC_ZIP_MTIME = new Date(1980, 0, 1, 0, 0, 0);
+
+const EMBEDDED_RASTER_EXTENSIONS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".heic",
+  ".heif",
+  ".avif",
+]);
 
 export class DocumentMetadataStripError extends Schema.TaggedError<DocumentMetadataStripError>()(
   "DocumentMetadataStripError",
   {
-    reason: Schema.Literals(["invalid_document_structure"]),
+    reason: Schema.Literals([
+      "invalid_document_structure",
+      "encrypted_pdf",
+      "signed_pdf",
+      "unsafe_svg",
+      "zip_security_violation",
+    ]),
     format: Schema.NullOr(Schema.String),
   },
 ) {
   override get message(): string {
-    return "Document metadata could not be stripped because the document structure is invalid.";
+    switch (this.reason) {
+      case "encrypted_pdf":
+        return "Encrypted PDF attachments cannot be sanitized and are rejected.";
+      case "signed_pdf":
+        return "Digitally signed PDF attachments cannot be sanitized without breaking signatures and are rejected.";
+      case "unsafe_svg":
+        return "SVG attachment contains disallowed DTD, entity, or unsafe markup.";
+      case "zip_security_violation":
+        return "Document archive failed security validation (encryption, path traversal, or compression limit).";
+      case "invalid_document_structure":
+        return "Document metadata could not be stripped because the document structure is invalid.";
+    }
   }
 }
+
+const isDocumentMetadataStripError = Schema.is(DocumentMetadataStripError);
 
 function normalizeMimeType(mimeType: string): string {
   return mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
@@ -82,7 +157,7 @@ export function mayHaveDocumentMetadata(
   if (isPdfHeader(bytes) || normalizedMime === "application/pdf" || normalizedExt === ".pdf") {
     return true;
   }
-  if (OOXML_EXTENSIONS.has(normalizedExt) || OOXML_MIME_TYPES.has(normalizedMime)) {
+  if (ZIP_DOCUMENT_EXTENSIONS.has(normalizedExt) || ZIP_DOCUMENT_MIME_TYPES.has(normalizedMime)) {
     return true;
   }
   if (normalizedMime === "image/svg+xml" || normalizedExt === ".svg") {
@@ -91,204 +166,139 @@ export function mayHaveDocumentMetadata(
   return false;
 }
 
-function isPdfWhitespace(byte: number): boolean {
-  return (
-    byte === 0x00 ||
-    byte === 0x09 ||
-    byte === 0x0a ||
-    byte === 0x0c ||
-    byte === 0x0d ||
-    byte === 0x20
-  );
-}
-
-function isPdfDelimiter(byte: number): boolean {
-  return (
-    byte === 0x28 ||
-    byte === 0x29 ||
-    byte === 0x3c ||
-    byte === 0x3e ||
-    byte === 0x5b ||
-    byte === 0x5d ||
-    byte === 0x7b ||
-    byte === 0x7d ||
-    byte === 0x2f ||
-    byte === 0x25
-  );
-}
-
-function isHexChar(byte: number): boolean {
-  return (
-    (byte >= 0x30 && byte <= 0x39) ||
-    (byte >= 0x41 && byte <= 0x46) ||
-    (byte >= 0x61 && byte <= 0x66)
-  );
-}
-
-function matchAsciiCaseInsensitive(buf: Buffer, offset: number, needle: string): boolean {
-  if (offset + needle.length > buf.length) return false;
-  for (let i = 0; i < needle.length; i++) {
-    let ch = buf[offset + i]!;
-    if (ch >= 0x41 && ch <= 0x5a) ch += 0x20;
-    if (ch !== needle.charCodeAt(i)) return false;
+function isSignedPdf(doc: PDFDocument): boolean {
+  const catalog = doc.catalog;
+  if (catalog.has(PDFName.of("Perms")) || catalog.has(PDFName.of("DSS"))) {
+    return true;
   }
-  return true;
-}
-
-function blankXmpPacketsInPlace(out: Buffer): void {
-  const openTag = "<x:xmpmeta";
-  const closeTag = "</x:xmpmeta>";
-  let pos = 0;
-  while (pos < out.length) {
-    const start = out.indexOf(0x3c, pos); // '<'
-    if (start === -1) break;
-    if (!matchAsciiCaseInsensitive(out, start, openTag)) {
-      pos = start + 1;
-      continue;
+  const acroForm = catalog.lookupMaybe(PDFName.of("AcroForm"), PDFDict);
+  if (acroForm) {
+    const sigFlags = acroForm.lookupMaybe(PDFName.of("SigFlags"), PDFNumber);
+    if (sigFlags && sigFlags.asNumber() !== 0) {
+      return true;
     }
-    let end = -1;
-    let search = start + openTag.length;
-    while (search < out.length) {
-      const candidate = out.indexOf(0x3c, search);
-      if (candidate === -1) break;
-      if (matchAsciiCaseInsensitive(out, candidate, closeTag)) {
-        end = candidate + closeTag.length;
-        break;
+    const fields = acroForm.lookupMaybe(PDFName.of("Fields"), PDFArray);
+    if (fields) {
+      for (let i = 0; i < fields.size(); i++) {
+        const field = fields.lookupMaybe(i, PDFDict);
+        if (!field) continue;
+        const ft = field.lookupMaybe(PDFName.of("FT"), PDFName);
+        if (ft === PDFName.of("Sig")) return true;
+        const v = field.lookupMaybe(PDFName.of("V"), PDFDict);
+        if (v) {
+          const vType = v.lookupMaybe(PDFName.of("Type"), PDFName);
+          if (vType === PDFName.of("Sig") || vType === PDFName.of("DocTimeStamp")) return true;
+        }
       }
-      search = candidate + 1;
     }
-    if (end === -1) {
-      pos = start + 1;
-      continue;
-    }
-    out.fill(0x20, start, end);
-    pos = end;
   }
+  for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict) {
+      const type = obj.lookupMaybe(PDFName.of("Type"), PDFName);
+      if (type === PDFName.of("Sig") || type === PDFName.of("DocTimeStamp")) {
+        return true;
+      }
+      const ft = obj.lookupMaybe(PDFName.of("FT"), PDFName);
+      if (ft === PDFName.of("Sig")) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
-function isStreamKeywordAt(buf: Buffer, offset: number): number {
-  if (offset + 7 > buf.length) return -1;
-  if (
-    buf[offset] !== 0x73 ||
-    buf[offset + 1] !== 0x74 ||
-    buf[offset + 2] !== 0x72 ||
-    buf[offset + 3] !== 0x65 ||
-    buf[offset + 4] !== 0x61 ||
-    buf[offset + 5] !== 0x6d
-  ) {
-    return -1;
+function isDctDecodeImageStream(stream: PDFRawStream): boolean {
+  const subtype = stream.dict.get(PDFName.of("Subtype"));
+  if (subtype !== PDFName.of("Image")) return false;
+  const filter = stream.dict.get(PDFName.of("Filter"));
+  if (filter === PDFName.of("DCTDecode")) return true;
+  if (filter instanceof PDFArray && filter.size() === 1) {
+    return filter.get(0) === PDFName.of("DCTDecode");
   }
-  if (offset > 0) {
-    const prev = buf[offset - 1]!;
-    if (!isPdfWhitespace(prev) && !isPdfDelimiter(prev)) return -1;
-  }
-  if (buf[offset + 6] === 0x0a) return offset + 7;
-  if (buf[offset + 6] === 0x0d && buf[offset + 7] === 0x0a) return offset + 8;
-  return -1;
+  return false;
 }
 
-const ENDSTREAM_BYTES = Buffer.from("endstream", "ascii");
-
-function stripPdfMetadata(input: Buffer): Uint8Array {
+async function stripPdfMetadata(input: Buffer): Promise<Uint8Array> {
   if (!isPdfHeader(input)) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
-  const out = Buffer.from(input);
 
-  // Blank XMP packets first (they live inside metadata streams, and equal-length spaces preserve stream /Length and xref offsets).
-  blankXmpPacketsInPlace(out);
-
-  let pos = 0;
-  while (pos < out.length) {
-    const byte = out[pos]!;
-
-    // Skip over binary/compressed streams so we never corrupt page content or embedded images.
-    if (byte === 0x73) {
-      const streamBodyStart = isStreamKeywordAt(out, pos);
-      if (streamBodyStart !== -1) {
-        const endstream = out.indexOf(ENDSTREAM_BYTES, streamBodyStart);
-        if (endstream === -1) break;
-        pos = endstream + ENDSTREAM_BYTES.length;
-        continue;
-      }
-    }
-
-    if (byte !== 0x2f) {
-      pos += 1;
-      continue;
-    }
-
-    const nameStart = pos + 1;
-    let nameEnd = nameStart;
-    while (
-      nameEnd < out.length &&
-      !isPdfWhitespace(out[nameEnd]!) &&
-      !isPdfDelimiter(out[nameEnd]!)
+  let srcDoc: PDFDocument;
+  try {
+    srcDoc = await PDFDocument.load(input, {
+      updateMetadata: false,
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+    });
+  } catch (error) {
+    if (
+      error instanceof EncryptedPDFError ||
+      (error instanceof Error && error.name === "EncryptedPDFError")
     ) {
-      nameEnd += 1;
+      throw new DocumentMetadataStripError({ reason: "encrypted_pdf", format: "pdf" });
     }
-    const key = out.toString("latin1", nameStart, nameEnd);
-    pos = nameEnd;
+    throw new DocumentMetadataStripError({ reason: "invalid_document_structure", format: "pdf" });
+  }
 
-    if (!PDF_INFO_KEYS.has(key)) {
-      continue;
+  if (srcDoc.isEncrypted) {
+    throw new DocumentMetadataStripError({ reason: "encrypted_pdf", format: "pdf" });
+  }
+  if (isSignedPdf(srcDoc)) {
+    throw new DocumentMetadataStripError({ reason: "signed_pdf", format: "pdf" });
+  }
+
+  // Rebuild via PDFDocument.create + copyPages to perform Root-reachable GC and drop incremental ghost objects.
+  const outDoc = await PDFDocument.create({ updateMetadata: false });
+  const pageIndices = srcDoc.getPageIndices();
+  if (pageIndices.length > 0) {
+    const copiedPages = await outDoc.copyPages(srcDoc, pageIndices);
+    for (const page of copiedPages) {
+      outDoc.addPage(page);
     }
+  }
 
-    while (pos < out.length && isPdfWhitespace(out[pos]!)) {
-      pos += 1;
+  // Remove trailer /Info and any remaining metadata/author/embedded-file entries on reachable objects.
+  delete outDoc.context.trailerInfo.Info;
+
+  const metadataKey = PDFName.of("Metadata");
+  const pieceInfoKey = PDFName.of("PieceInfo");
+  const embeddedFilesKey = PDFName.of("EmbeddedFiles");
+  const typeKey = PDFName.of("Type");
+  const annotName = PDFName.of("Annot");
+  const subtypeKey = PDFName.of("Subtype");
+  const authorKey = PDFName.of("T");
+  const lengthKey = PDFName.of("Length");
+
+  const stripDict = (dict: PDFDict) => {
+    dict.delete(metadataKey);
+    dict.delete(pieceInfoKey);
+    dict.delete(embeddedFilesKey);
+    if (dict.get(typeKey) === annotName || (dict.has(subtypeKey) && dict.has(authorKey))) {
+      dict.delete(authorKey);
     }
-    if (pos >= out.length) break;
+  };
 
-    if (out[pos] === 0x28) {
-      // PDF literal string (...)
-      const strStart = pos;
-      let depth = 1;
-      let cursor = strStart + 1;
-      while (cursor < out.length && depth > 0) {
-        const ch = out[cursor]!;
-        if (ch === 0x5c) {
-          cursor += 2;
-          continue;
+  for (const [ref, obj] of outDoc.context.enumerateIndirectObjects()) {
+    if (obj instanceof PDFDict) {
+      stripDict(obj);
+    } else if (obj instanceof PDFRawStream) {
+      stripDict(obj.dict);
+      if (isDctDecodeImageStream(obj)) {
+        const strippedJpeg = stripJpeg(Buffer.from(obj.contents));
+        if (strippedJpeg !== null) {
+          const nextDict = obj.dict.clone(outDoc.context);
+          nextDict.set(lengthKey, PDFNumber.of(strippedJpeg.length));
+          const replacement = PDFRawStream.of(
+            nextDict,
+            new Uint8Array(strippedJpeg.buffer, strippedJpeg.byteOffset, strippedJpeg.byteLength),
+          );
+          outDoc.context.assign(ref as PDFRef, replacement);
         }
-        if (ch === 0x28) depth += 1;
-        else if (ch === 0x29) depth -= 1;
-        cursor += 1;
-      }
-      if (depth === 0) {
-        const strEnd = cursor; // exclusive, points after ')'
-        if (strEnd - strStart > 2) {
-          out[strStart] = 0x28;
-          out[strStart + 1] = 0x29;
-          out.fill(0x20, strStart + 2, strEnd);
-        }
-        pos = strEnd;
-      }
-    } else if (out[pos] === 0x3c && out[pos + 1] !== 0x3c) {
-      // PDF hex string <...> (distinct from dictionary '<<')
-      const hexStart = pos;
-      let cursor = hexStart + 1;
-      let validHex = true;
-      while (cursor < out.length && out[cursor] !== 0x3e) {
-        const ch = out[cursor]!;
-        if (!isHexChar(ch) && !isPdfWhitespace(ch)) {
-          validHex = false;
-          break;
-        }
-        cursor += 1;
-      }
-      if (validHex && cursor < out.length && out[cursor] === 0x3e) {
-        const hexEnd = cursor + 1;
-        if (hexEnd - hexStart > 2) {
-          out[hexStart] = 0x3c;
-          out[hexStart + 1] = 0x3e;
-          out.fill(0x20, hexStart + 2, hexEnd);
-        }
-        pos = hexEnd;
       }
     }
   }
 
-  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  return await outDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
 
 function decodeXmlBuffer(data: Buffer): string {
@@ -301,104 +311,99 @@ function decodeXmlBuffer(data: Buffer): string {
   return new TextDecoder(encoding).decode(data);
 }
 
-function stripXmlElements(xml: string, localNames: ReadonlyArray<string>): string {
-  let cleaned = xml.replace(/<!--[\s\S]*?-->/g, "");
-  for (const name of localNames) {
-    const pairPattern = new RegExp(
-      `<(?:[A-Za-z_][\\w.-]*:)?${name}\\b[^>]*>[\\s\\S]*?<\\/(?:[A-Za-z_][\\w.-]*:)?${name}\\s*>`,
-      "gi",
-    );
-    const selfClosingPattern = new RegExp(`<(?:[A-Za-z_][\\w.-]*:)?${name}\\b[^>]*\\/>`, "gi");
-    cleaned = cleaned.replace(pairPattern, "").replace(selfClosingPattern, "");
-  }
-  return cleaned;
+function escapeXmlText(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-interface ZipEntryData {
-  readonly fileName: Buffer;
-  readonly utf8: boolean;
-  readonly compressionMethod: number;
-  readonly crc32: number;
-  readonly compressedData: Buffer;
-  readonly uncompressedSize: number;
-  readonly externalFileAttributes: number;
+function escapeXmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
-function buildZipBuffer(entries: ReadonlyArray<ZipEntryData>): Uint8Array {
-  const localParts: Array<Buffer> = [];
-  const centralParts: Array<Buffer> = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const flags = entry.utf8 ? ZIP_UTF8_FLAG : 0;
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4); // version needed to extract
-    localHeader.writeUInt16LE(flags, 6);
-    localHeader.writeUInt16LE(entry.compressionMethod, 8);
-    localHeader.writeUInt16LE(0, 10); // zeroed mod time
-    localHeader.writeUInt16LE(0x0021, 12); // deterministic neutral date (1980-01-01)
-    localHeader.writeUInt32LE(entry.crc32 >>> 0, 14);
-    localHeader.writeUInt32LE(entry.compressedData.length >>> 0, 18);
-    localHeader.writeUInt32LE(entry.uncompressedSize >>> 0, 22);
-    localHeader.writeUInt16LE(entry.fileName.length, 26);
-    localHeader.writeUInt16LE(0, 28); // extra field length
-
-    localParts.push(localHeader, entry.fileName, entry.compressedData);
-
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE(20, 4); // version made by
-    centralHeader.writeUInt16LE(20, 6); // version needed
-    centralHeader.writeUInt16LE(flags, 8);
-    centralHeader.writeUInt16LE(entry.compressionMethod, 10);
-    centralHeader.writeUInt16LE(0, 12);
-    centralHeader.writeUInt16LE(0x0021, 14);
-    centralHeader.writeUInt32LE(entry.crc32 >>> 0, 16);
-    centralHeader.writeUInt32LE(entry.compressedData.length >>> 0, 20);
-    centralHeader.writeUInt32LE(entry.uncompressedSize >>> 0, 24);
-    centralHeader.writeUInt16LE(entry.fileName.length, 28);
-    centralHeader.writeUInt16LE(0, 30); // extra field length
-    centralHeader.writeUInt16LE(0, 32); // file comment length
-    centralHeader.writeUInt16LE(0, 34); // disk number start
-    centralHeader.writeUInt16LE(0, 36); // internal attrs
-    centralHeader.writeUInt32LE(entry.externalFileAttributes >>> 0, 38);
-    centralHeader.writeUInt32LE(offset >>> 0, 42);
-
-    centralParts.push(centralHeader, entry.fileName);
-
-    offset += localHeader.length + entry.fileName.length + entry.compressedData.length;
-  }
-
-  const centralDirectory = Buffer.concat(centralParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralDirectory.length >>> 0, 12);
-  eocd.writeUInt32LE(offset >>> 0, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  const combined = Buffer.concat([...localParts, centralDirectory, eocd]);
-  return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
+function splitQName(name: string): { readonly prefix: string; readonly local: string } {
+  const colon = name.indexOf(":");
+  if (colon === -1) return { prefix: "", local: name };
+  return { prefix: name.slice(0, colon), local: name.slice(colon + 1) };
 }
 
-function readZipStream(
-  zip: Yauzl.ZipFile,
-  entry: Yauzl.Entry,
-  options: { readonly decompress: boolean; readonly maxBytes: number },
-): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const open = (callback: (err: Error | null, stream?: NodeJS.ReadableStream) => void) => {
-      if (!options.decompress && entry.isCompressed()) {
-        zip.openReadStream(entry, { decompress: false }, callback);
-      } else {
-        zip.openReadStream(entry, callback);
+function sanitizeXmlWithSaxes(
+  xml: string,
+  options: {
+    readonly stripElements?: ReadonlySet<string>;
+    readonly stripRsid?: boolean;
+    readonly stripAuthorAttrs?: boolean;
+  },
+): string {
+  const parser = new SaxesParser({ xmlns: false });
+  const parts: Array<string> = [];
+  let skipDepth = 0;
+
+  parser.on("doctype", () => {
+    throw new Error("Disallowed DOCTYPE in XML.");
+  });
+  parser.on("opentag", (tag) => {
+    if (skipDepth > 0) {
+      skipDepth += 1;
+      return;
+    }
+    const { local } = splitQName(tag.name);
+    const localLower = local.toLowerCase();
+    if (options.stripElements?.has(localLower)) {
+      skipDepth = 1;
+      return;
+    }
+    parts.push("<", tag.name);
+    for (const [attrName, attrValue] of Object.entries(tag.attributes)) {
+      const attrLocalLower = splitQName(attrName).local.toLowerCase();
+      if (options.stripRsid && attrLocalLower.startsWith("rsid")) {
+        continue;
       }
-    };
-    open((error, stream) => {
+      if (
+        options.stripAuthorAttrs &&
+        (attrLocalLower === "author" ||
+          attrLocalLower === "initials" ||
+          (attrLocalLower === "date" &&
+            (localLower === "comment" ||
+              localLower === "ins" ||
+              localLower === "del" ||
+              localLower === "movefrom" ||
+              localLower === "moveto")))
+      ) {
+        continue;
+      }
+      parts.push(" ", attrName, '="', escapeXmlAttr(attrValue), '"');
+    }
+    parts.push(tag.isSelfClosing ? "/>" : ">");
+  });
+  parser.on("closetag", (tag) => {
+    if (skipDepth > 0) {
+      skipDepth -= 1;
+      return;
+    }
+    if (!tag.isSelfClosing) {
+      parts.push("</", tag.name, ">");
+    }
+  });
+  parser.on("text", (text: string) => {
+    if (skipDepth === 0) parts.push(escapeXmlText(text));
+  });
+  parser.on("cdata", (cdata: string) => {
+    if (skipDepth === 0) parts.push("<![CDATA[", cdata, "]]>");
+  });
+  parser.on("error", (err: Error) => {
+    throw err;
+  });
+
+  parser.write(xml).close();
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n${parts.join("")}`;
+}
+
+function readZipStream(zip: Yauzl.ZipFile, entry: Yauzl.Entry, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    zip.openReadStream(entry, (error, stream) => {
       if (error || !stream) {
         reject(error ?? new Error("Failed to open zip entry stream."));
         return;
@@ -408,7 +413,7 @@ function readZipStream(
       stream.on("error", reject);
       stream.on("data", (chunk: Buffer) => {
         total += chunk.length;
-        if (total > options.maxBytes) {
+        if (total > maxBytes) {
           reject(new Error("Zip entry exceeds size limit."));
           return;
         }
@@ -419,7 +424,26 @@ function readZipStream(
   });
 }
 
-async function stripOoxmlMetadata(input: Buffer): Promise<Uint8Array> {
+function isSafeZipPath(name: string): boolean {
+  if (name.length === 0 || name.includes("\0") || name.startsWith("/") || name.startsWith("\\")) {
+    return false;
+  }
+  const normalized = name.replaceAll("\\", "/");
+  if (/^[A-Za-z]:/.test(normalized)) return false;
+  for (const segment of normalized.split("/")) {
+    if (segment === "..") return false;
+  }
+  return true;
+}
+
+function extensionOfPath(filePath: string): string {
+  const dot = filePath.lastIndexOf(".");
+  const slash = filePath.lastIndexOf("/");
+  if (dot <= slash) return "";
+  return filePath.slice(dot).toLowerCase();
+}
+
+async function stripZipDocumentMetadata(input: Buffer, formatLabel: string): Promise<Uint8Array> {
   if (!isZipHeader(input)) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
@@ -437,11 +461,15 @@ async function stripOoxmlMetadata(input: Buffer): Promise<Uint8Array> {
 
   try {
     if (zip.entryCount > MAX_ZIP_ENTRIES) {
-      throw new Error("ZIP entry count exceeds limit.");
+      throw new DocumentMetadataStripError({
+        reason: "zip_security_violation",
+        format: formatLabel,
+      });
     }
 
-    const entries: Array<ZipEntryData> = [];
-    let modified = false;
+    const extracted = new Map<string, { readonly name: string; readonly data: Uint8Array }>();
+    const seenLowerNames = new Set<string>();
+    let totalUncompressed = 0;
 
     await new Promise<void>((resolve, reject) => {
       let seen = 0;
@@ -449,133 +477,394 @@ async function stripOoxmlMetadata(input: Buffer): Promise<Uint8Array> {
       zip.on("end", resolve);
       zip.on("entry", (entry: Yauzl.Entry) => {
         if (++seen > MAX_ZIP_ENTRIES) {
-          reject(new Error("ZIP entry count exceeds limit."));
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
           return;
         }
         if ((entry.generalPurposeBitFlag & 1) !== 0) {
-          reject(new Error("Encrypted ZIP archives are not supported."));
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
           return;
         }
         if (entry.compressionMethod !== ZIP_STORED && entry.compressionMethod !== ZIP_DEFLATED) {
-          reject(new Error("Unsupported ZIP compression method."));
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
           return;
         }
 
         const rawName = Buffer.isBuffer(entry.fileName)
-          ? entry.fileName
-          : Buffer.from(entry.fileName, "utf8");
-        const normalizedName = rawName
-          .toString("utf8")
-          .replaceAll("\\", "/")
-          .replace(/^\/+/, "")
-          .toLowerCase();
-        const isCoreProps = normalizedName === "docprops/core.xml";
-        const isAppProps = normalizedName === "docprops/app.xml";
-        const isDirectory = normalizedName.endsWith("/") && entry.uncompressedSize === 0;
-        const utf8 = (entry.generalPurposeBitFlag & ZIP_UTF8_FLAG) !== 0;
+          ? entry.fileName.toString("utf8")
+          : entry.fileName;
+        if (!isSafeZipPath(rawName)) {
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
+          return;
+        }
+        const cleanName = rawName.replaceAll("\\", "/");
+        const lowerName = cleanName.toLowerCase();
+        if (seenLowerNames.has(lowerName)) {
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
+          return;
+        }
+        seenLowerNames.add(lowerName);
 
-        const processEntry = async () => {
-          if (isDirectory) {
-            entries.push({
-              fileName: rawName,
-              utf8,
-              compressionMethod: ZIP_STORED,
-              crc32: 0,
-              compressedData: Buffer.alloc(0),
-              uncompressedSize: 0,
-              externalFileAttributes: entry.externalFileAttributes,
-            });
-            return;
-          }
+        if (cleanName.endsWith("/") && entry.uncompressedSize === 0) {
+          zip.readEntry();
+          return;
+        }
 
-          if (isCoreProps || isAppProps) {
-            if (entry.uncompressedSize > MAX_XML_METADATA_BYTES) {
-              throw new Error("OOXML metadata XML exceeds size limit.");
+        if (
+          entry.uncompressedSize > ZIP_RATIO_CHECK_THRESHOLD_BYTES &&
+          entry.compressedSize > 0 &&
+          entry.uncompressedSize / entry.compressedSize > MAX_ZIP_COMPRESSION_RATIO
+        ) {
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
+          return;
+        }
+
+        totalUncompressed += entry.uncompressedSize;
+        if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+          reject(
+            new DocumentMetadataStripError({
+              reason: "zip_security_violation",
+              format: formatLabel,
+            }),
+          );
+          return;
+        }
+
+        readZipStream(zip, entry, MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES)
+          .then(async (data) => {
+            let nextData: Uint8Array = data;
+            const ext = extensionOfPath(lowerName);
+
+            if (lowerName === "docprops/core.xml") {
+              nextData = Buffer.from(
+                sanitizeXmlWithSaxes(decodeXmlBuffer(data), {
+                  stripElements: OOXML_CORE_STRIP_TAGS,
+                }),
+                "utf8",
+              );
+            } else if (lowerName === "docprops/app.xml") {
+              nextData = Buffer.from(
+                sanitizeXmlWithSaxes(decodeXmlBuffer(data), {
+                  stripElements: OOXML_APP_STRIP_TAGS,
+                }),
+                "utf8",
+              );
+            } else if (
+              lowerName === "docprops/custom.xml" ||
+              lowerName === "docmetadata/labelinfo.xml"
+            ) {
+              nextData = Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>',
+                "utf8",
+              );
+            } else if (lowerName === "meta.xml") {
+              nextData = Buffer.from(
+                sanitizeXmlWithSaxes(decodeXmlBuffer(data), {
+                  stripElements: ODF_META_STRIP_TAGS,
+                }),
+                "utf8",
+              );
+            } else if (lowerName === "settings.xml") {
+              nextData = Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8"?>\n<office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>',
+                "utf8",
+              );
+            } else if (ext === ".opf") {
+              nextData = Buffer.from(
+                sanitizeXmlWithSaxes(decodeXmlBuffer(data), {
+                  stripElements: EPUB_OPF_STRIP_TAGS,
+                }),
+                "utf8",
+              );
+            } else if (
+              ext === ".xml" &&
+              (lowerName.startsWith("word/") ||
+                lowerName.startsWith("xl/") ||
+                lowerName.startsWith("ppt/"))
+            ) {
+              nextData = Buffer.from(
+                sanitizeXmlWithSaxes(decodeXmlBuffer(data), {
+                  stripRsid: true,
+                  stripAuthorAttrs: true,
+                }),
+                "utf8",
+              );
+            } else if (EMBEDDED_RASTER_EXTENSIONS.has(ext)) {
+              nextData = await Effect.runPromise(stripImageMetadata(data));
+            } else if (ext === ".svg") {
+              nextData = await stripSvgMetadata(data);
             }
-            const rawXml = await readZipStream(zip, entry, {
-              decompress: true,
-              maxBytes: MAX_XML_METADATA_BYTES,
-            });
-            const decoded = decodeXmlBuffer(rawXml);
-            const cleanedText = stripXmlElements(
-              decoded,
-              isCoreProps ? OOXML_CORE_TAGS : OOXML_APP_TAGS,
-            );
-            const cleanedBytes = Buffer.from(cleanedText, "utf8");
-            const deflated = NodeZlib.deflateRawSync(cleanedBytes);
-            const useDeflate = deflated.length < cleanedBytes.length;
-            modified = true;
-            entries.push({
-              fileName: rawName,
-              utf8: true,
-              compressionMethod: useDeflate ? ZIP_DEFLATED : ZIP_STORED,
-              crc32: NodeZlib.crc32(cleanedBytes),
-              compressedData: useDeflate ? deflated : cleanedBytes,
-              uncompressedSize: cleanedBytes.length,
-              externalFileAttributes: entry.externalFileAttributes,
-            });
-            return;
-          }
 
-          const rawData = await readZipStream(zip, entry, {
-            decompress: false,
-            maxBytes: Math.max(entry.compressedSize, input.length) + 1024,
-          });
-          entries.push({
-            fileName: rawName,
-            utf8,
-            compressionMethod: entry.compressionMethod,
-            crc32: entry.crc32,
-            compressedData: rawData,
-            uncompressedSize: entry.uncompressedSize,
-            externalFileAttributes: entry.externalFileAttributes,
-          });
-        };
-
-        processEntry()
-          .then(() => zip.readEntry())
+            extracted.set(cleanName, { name: cleanName, data: nextData });
+            zip.readEntry();
+          })
           .catch(reject);
       });
       zip.readEntry();
     });
 
-    if (!modified) {
-      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    // Deterministic repack with fflate: mimetype first (uncompressed) for ODF/EPUB, rest sorted.
+    const sortedNames = [...extracted.keys()].sort((a, b) => {
+      if (a === "mimetype") return -1;
+      if (b === "mimetype") return 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+
+    const zipInput: Fflate.Zippable = {};
+    for (const name of sortedNames) {
+      const item = extracted.get(name)!;
+      const isMimetype = name === "mimetype";
+      zipInput[name] = [
+        item.data,
+        {
+          level: isMimetype ? 0 : 6,
+          mtime: DETERMINISTIC_ZIP_MTIME,
+          os: 0,
+        },
+      ];
     }
-    return buildZipBuffer(entries);
+
+    return Fflate.zipSync(zipInput);
   } finally {
     zip.close();
   }
 }
 
-const SVG_EDITOR_ATTR_PATTERN =
-  /\s+(?:xmlns:(?:inkscape|sodipodi|sketch|figma|illustrator|adobe|serif|vectornator|i|rdf|cc|dc)|(?:inkscape|sodipodi|sketch|figma|illustrator|adobe|serif|vectornator|i):[A-Za-z_][\w.-]*)\s*=\s*(?:"[^"]*"|'[^']*')/gi;
+const SVG_NS = "http://www.w3.org/2000/svg";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
 
-const SVG_LOCAL_PATH_DATA_ATTR_PATTERN =
-  /\s+data-[A-Za-z0-9_.-]+\s*=\s*(?:"[^"]*(?:file:\/\/|\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^"]*"|'[^']*(?:file:\/\/|\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^']*')/gi;
+const SVG_ALLOWED_ELEMENTS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "use",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "textpath",
+  "image",
+  "clippath",
+  "mask",
+  "pattern",
+  "lineargradient",
+  "radialgradient",
+  "stop",
+  "filter",
+  "feblend",
+  "fecolormatrix",
+  "fecomponenttransfer",
+  "fecomposite",
+  "feconvolveMatrix".toLowerCase(),
+  "fediffuselighting",
+  "fedisplacementmap",
+  "fedistantlight",
+  "fedropshadow",
+  "feflood",
+  "fefunca",
+  "fefuncb",
+  "fefuncg",
+  "fefuncr",
+  "fegaussianblur",
+  "feimage",
+  "femerge",
+  "femergenode",
+  "femorphology",
+  "feoffset",
+  "fepointlight",
+  "fespecularlighting",
+  "fespotlight",
+  "fetile",
+  "feturbulence",
+  "marker",
+  "switch",
+  "style",
+  "a",
+  "view",
+]);
 
-function stripSvgMetadata(input: Buffer): Uint8Array {
+const SVG_URI_ATTRS = new Set(["href", "src"]);
+const DATA_IMAGE_URI_PATTERN = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i;
+
+function sanitizeCssText(css: string): string {
+  return css
+    .replace(/@import\b[^;]*;?/gi, "")
+    .replace(/url\(\s*['"]?(?!#)[^)]*\)/gi, "none")
+    .replace(/expression\s*\([^)]*\)/gi, "");
+}
+
+async function sanitizeSvgUriValue(value: string): Promise<string | null> {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("#")) {
+    return trimmed;
+  }
+  const dataMatch = DATA_IMAGE_URI_PATTERN.exec(trimmed);
+  if (dataMatch) {
+    const mime = dataMatch[1]!.toLowerCase();
+    if (mime === "image/svg+xml") return null;
+    const rawBytes = Buffer.from(dataMatch[2]!.replace(/\s+/g, ""), "base64");
+    try {
+      const stripped = await Effect.runPromise(stripImageMetadata(rawBytes));
+      return `data:${mime};base64,${Buffer.from(stripped).toString("base64")}`;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function stripSvgMetadata(input: Buffer): Promise<Uint8Array> {
   const text = decodeXmlBuffer(input);
   if (!/<(?:[A-Za-z_][\w.-]*:)?svg\b/i.test(text)) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
 
-  let cleaned = text.replace(/<!--[\s\S]*?-->/g, "");
-  cleaned = cleaned
-    .replace(
-      /<(?:[A-Za-z_][\w.-]*:)?metadata\b[^>]*>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?metadata\s*>/gi,
-      "",
-    )
-    .replace(/<(?:[A-Za-z_][\w.-]*:)?metadata\b[^>]*\/>/gi, "")
-    .replace(/<sodipodi:namedview\b[^>]*>[\s\S]*?<\/sodipodi:namedview\s*>/gi, "")
-    .replace(/<sodipodi:namedview\b[^>]*\/>/gi, "");
+  // Collect sanitized tokens synchronously via saxes, then resolve embedded data:image/* URIs asynchronously.
+  type SvgToken =
+    | { readonly kind: "raw"; readonly value: string }
+    | { readonly kind: "uriAttr"; readonly name: string; readonly value: string };
 
-  // Strip editor namespace declarations and attributes only inside opening tags.
-  cleaned = cleaned.replace(/<[A-Za-z_][\w:.-]*(?:\s+[^<>]*)?>/g, (tag) =>
-    tag.replace(SVG_EDITOR_ATTR_PATTERN, "").replace(SVG_LOCAL_PATH_DATA_ATTR_PATTERN, ""),
-  );
+  const tokens: Array<SvgToken> = [];
+  const parser = new SaxesParser({ xmlns: false });
+  let skipDepth = 0;
+  let inStyle = false;
+  let sawUnsafe = false;
 
-  const encoded = Buffer.from(cleaned, "utf8");
+  parser.on("doctype", () => {
+    sawUnsafe = true;
+    throw new DocumentMetadataStripError({ reason: "unsafe_svg", format: "svg" });
+  });
+  parser.on("opentag", (tag) => {
+    if (skipDepth > 0) {
+      skipDepth += 1;
+      return;
+    }
+    const { prefix, local } = splitQName(tag.name);
+    const localLower = local.toLowerCase();
+    const isSvgElement =
+      (prefix === "" || prefix === "svg") && SVG_ALLOWED_ELEMENTS.has(localLower);
+    if (!isSvgElement) {
+      skipDepth = 1;
+      return;
+    }
+    if (localLower === "style") inStyle = true;
+    tokens.push({ kind: "raw", value: `<${local}` });
+    if (localLower === "svg") {
+      tokens.push({ kind: "raw", value: ` xmlns="${SVG_NS}"` });
+    }
+    let needsXlinkNs = false;
+    const attrTokens: Array<SvgToken> = [];
+    for (const [attrName, attrValue] of Object.entries(tag.attributes)) {
+      const attrQName = splitQName(attrName);
+      if (attrName === "xmlns" || attrQName.prefix === "xmlns") continue;
+      const attrLocalLower = attrQName.local.toLowerCase();
+      if (attrLocalLower.startsWith("on") || attrLocalLower.startsWith("data-")) continue;
+      const allowedPrefix =
+        attrQName.prefix === "" || attrQName.prefix === "xlink" || attrQName.prefix === "xml";
+      if (!allowedPrefix) continue;
+
+      const outputName =
+        attrQName.prefix === "xlink"
+          ? `xlink:${attrQName.local}`
+          : attrQName.prefix === "xml"
+            ? `xml:${attrQName.local}`
+            : attrQName.local;
+      if (attrQName.prefix === "xlink") needsXlinkNs = true;
+
+      if (SVG_URI_ATTRS.has(attrLocalLower)) {
+        attrTokens.push({ kind: "uriAttr", name: outputName, value: attrValue });
+        continue;
+      }
+      const cleanVal = attrLocalLower === "style" ? sanitizeCssText(attrValue) : attrValue;
+      attrTokens.push({
+        kind: "raw",
+        value: ` ${outputName}="${escapeXmlAttr(cleanVal)}"`,
+      });
+    }
+    if (needsXlinkNs) {
+      tokens.push({ kind: "raw", value: ` xmlns:xlink="${XLINK_NS}"` });
+    }
+    tokens.push(...attrTokens);
+    tokens.push({ kind: "raw", value: tag.isSelfClosing ? "/>" : ">" });
+  });
+  parser.on("closetag", (tag) => {
+    if (skipDepth > 0) {
+      skipDepth -= 1;
+      return;
+    }
+    const { local } = splitQName(tag.name);
+    if (local.toLowerCase() === "style") inStyle = false;
+    if (!tag.isSelfClosing) {
+      tokens.push({ kind: "raw", value: `</${local}>` });
+    }
+  });
+  parser.on("text", (chunk: string) => {
+    if (skipDepth > 0) return;
+    const value = inStyle ? sanitizeCssText(chunk) : chunk;
+    tokens.push({ kind: "raw", value: escapeXmlText(value) });
+  });
+  parser.on("error", (err: Error) => {
+    throw err;
+  });
+
+  try {
+    parser.write(text).close();
+  } catch (error) {
+    if (isDocumentMetadataStripError(error)) throw error;
+    throw new DocumentMetadataStripError({
+      reason: sawUnsafe ? "unsafe_svg" : "invalid_document_structure",
+      format: "svg",
+    });
+  }
+
+  const outputParts: Array<string> = [];
+  for (const token of tokens) {
+    if (token.kind === "raw") {
+      outputParts.push(token.value);
+    } else {
+      const sanitizedUri = await sanitizeSvgUriValue(token.value);
+      if (sanitizedUri !== null) {
+        outputParts.push(` ${token.name}="${escapeXmlAttr(sanitizedUri)}"`);
+      }
+    }
+  }
+
+  const encoded = Buffer.from(outputParts.join(""), "utf8");
   return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
 }
 
@@ -588,22 +877,43 @@ export const stripDocumentMetadata = Effect.fn("DocumentMetadata.strip")(functio
   const normalizedExt = options.extension.toLowerCase();
 
   if (isPdfHeader(buffer) || normalizedMime === "application/pdf" || normalizedExt === ".pdf") {
-    return stripPdfMetadata(buffer);
+    return yield* Effect.tryPromise({
+      try: () => stripPdfMetadata(buffer),
+      catch: (error) =>
+        isDocumentMetadataStripError(error)
+          ? error
+          : new DocumentMetadataStripError({
+              reason: "invalid_document_structure",
+              format: "pdf",
+            }),
+    });
   }
 
-  if (OOXML_EXTENSIONS.has(normalizedExt) || OOXML_MIME_TYPES.has(normalizedMime)) {
+  if (ZIP_DOCUMENT_EXTENSIONS.has(normalizedExt) || ZIP_DOCUMENT_MIME_TYPES.has(normalizedMime)) {
+    const formatLabel = normalizedExt || normalizedMime || "ooxml";
     return yield* Effect.tryPromise({
-      try: () => stripOoxmlMetadata(buffer),
-      catch: () =>
-        new DocumentMetadataStripError({
-          reason: "invalid_document_structure",
-          format: normalizedExt || normalizedMime || "ooxml",
-        }),
+      try: () => stripZipDocumentMetadata(buffer, formatLabel),
+      catch: (error) =>
+        isDocumentMetadataStripError(error)
+          ? error
+          : new DocumentMetadataStripError({
+              reason: "invalid_document_structure",
+              format: formatLabel,
+            }),
     });
   }
 
   if (normalizedMime === "image/svg+xml" || normalizedExt === ".svg") {
-    return stripSvgMetadata(buffer);
+    return yield* Effect.tryPromise({
+      try: () => stripSvgMetadata(buffer),
+      catch: (error) =>
+        isDocumentMetadataStripError(error)
+          ? error
+          : new DocumentMetadataStripError({
+              reason: "invalid_document_structure",
+              format: "svg",
+            }),
+    });
   }
 
   return bytes;

@@ -48,6 +48,7 @@ import {
 } from "./imageMetadata.ts";
 import { neutralizeAttachmentFilename } from "./attachmentPrivacy.ts";
 import { mayHaveDocumentMetadata, stripDocumentMetadata } from "./documentMetadata.ts";
+import { mayHaveMediaMetadata, stripMediaMetadata } from "./mediaMetadata.ts";
 
 export const ATTACHMENT_UPLOAD_ROUTE_PREFIX = "/api/attachments/upload";
 
@@ -235,7 +236,8 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     const image =
       claims.type === "image" || mayHaveImageMetadata(header, claims.mimeType, extension);
     const document = !image && mayHaveDocumentMetadata(header, claims.mimeType, extension);
-    const bufferedBytes = image || document ? new Uint8Array(claims.sizeBytes) : undefined;
+    const media = !image && !document && mayHaveMediaMetadata(header, claims.mimeType, extension);
+    const bufferedBytes = image || document || media ? new Uint8Array(claims.sizeBytes) : undefined;
     if (bufferedBytes) {
       let offset = 0;
       yield* Stream.runForEach(body, (chunk) =>
@@ -258,10 +260,15 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
     if (bufferedBytes) {
       const stripped = image
         ? yield* stripImageMetadata(bufferedBytes)
-        : yield* stripDocumentMetadata(bufferedBytes, {
-            mimeType: claims.mimeType,
-            extension,
-          });
+        : document
+          ? yield* stripDocumentMetadata(bufferedBytes, {
+              mimeType: claims.mimeType,
+              extension,
+            })
+          : yield* stripMediaMetadata(bufferedBytes, {
+              mimeType: claims.mimeType,
+              extension,
+            });
       storedBytes = stripped.byteLength;
       yield* fileSystem.writeFile(partPath, stripped, { mode: 0o600 });
       if (storedBytes !== receivedBytes) {
@@ -331,6 +338,12 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
           detail: error.message,
         } satisfies StoreAttachmentUploadResult),
       DocumentMetadataStripError: (error) =>
+        Effect.succeed({
+          ok: false,
+          status: 422,
+          detail: error.message,
+        } satisfies StoreAttachmentUploadResult),
+      MediaMetadataStripError: (error) =>
         Effect.succeed({
           ok: false,
           status: 422,
