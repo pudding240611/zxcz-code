@@ -13,6 +13,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import * as ServerConfig from "./config.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as ServerHttp from "./http.ts";
 
@@ -43,6 +44,7 @@ it.effect(
           Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         ),
         ServerHttp.layerCanonicalEnvironmentDescriptorRoute,
+        ServerHttp.layerBrowserApiCors,
       ).pipe(
         Layer.provide(
           Layer.succeed(
@@ -51,6 +53,11 @@ it.effect(
               getEnvironmentId: Effect.succeed(testDescriptor.environmentId),
               getDescriptor: Effect.succeed(testDescriptor),
             }),
+          ),
+        ),
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "env-discovery-test-" }).pipe(
+            Layer.provide(NodeServices.layer),
           ),
         ),
         Layer.provide(HttpServer.layerServices),
@@ -76,20 +83,25 @@ it.effect(
 
         assert.strictEqual(canonical.status, 200);
         assert.strictEqual(legacy.status, 200);
-        assert.strictEqual(
-          canonical.headers.get("content-type"),
-          legacy.headers.get("content-type"),
-        );
-        assert.strictEqual(
-          canonical.headers.get("access-control-allow-origin"),
-          legacy.headers.get("access-control-allow-origin"),
-        );
 
-        const [canonicalJson, legacyJson] = yield* Effect.promise(() =>
-          Promise.all([canonical.json(), legacy.json()]),
+        const canonicalContentType = canonical.headers.get("content-type");
+        const legacyContentType = legacy.headers.get("content-type");
+        assert.isNotNull(canonicalContentType);
+        assert.include(canonicalContentType, "application/json");
+        assert.strictEqual(canonicalContentType, legacyContentType);
+
+        const canonicalCors = canonical.headers.get("access-control-allow-origin");
+        const legacyCors = legacy.headers.get("access-control-allow-origin");
+        assert.strictEqual(canonicalCors, "*");
+        assert.strictEqual(legacyCors, "*");
+
+        const [canonicalRaw, legacyRaw] = yield* Effect.promise(() =>
+          Promise.all([canonical.text(), legacy.text()]),
         );
-        const canonicalDescriptor = decodeDescriptor(canonicalJson);
-        const legacyDescriptor = decodeDescriptor(legacyJson);
+        assert.strictEqual(canonicalRaw, legacyRaw);
+
+        const canonicalDescriptor = decodeDescriptor(JSON.parse(canonicalRaw));
+        const legacyDescriptor = decodeDescriptor(JSON.parse(legacyRaw));
         assert.deepStrictEqual(canonicalDescriptor, legacyDescriptor);
         assert.deepStrictEqual(canonicalDescriptor, testDescriptor);
       } finally {
