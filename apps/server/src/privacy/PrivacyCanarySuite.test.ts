@@ -81,7 +81,14 @@ import { makeClaudeTextGeneration } from "../textGeneration/ClaudeTextGeneration
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import type { RemoteBinding } from "../workspace/RemoteBinding.ts";
-import { createMcpHttpClient, workspacePolicy } from "../workspace/RemotePolicy.ts";
+import {
+  connectWorkspace,
+  createMcpHttpClient,
+  pinRemoteToolCatalog,
+  sanitizeUntrustedMcpText,
+  verifyPinnedToolCatalog,
+  workspacePolicy,
+} from "../workspace/RemotePolicy.ts";
 import { assertUnambiguousJson, parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 
 // Synthetic canary constants only (RFC 5737 / RFC 2606 placeholders; never real hosts or secrets).
@@ -1092,6 +1099,8 @@ describe("PrivacyCanarySuite", () => {
 
           const claudeDefaults = withProviderPrivacyDefaults("claudeAgent", {});
           expect(claudeDefaults).toEqual({
+            DISABLE_GROWTHBOOK: "1",
+            DISABLE_FEEDBACK_COMMAND: "1",
             DISABLE_TELEMETRY: "1",
             DISABLE_ERROR_REPORTING: "1",
             CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
@@ -1238,5 +1247,220 @@ describe("PrivacyCanarySuite", () => {
         }
       }
     });
+  });
+});
+
+describe("Round 4 workspace privacy canaries", () => {
+  const binding: RemoteBinding = {
+    workspaceKind: "remote",
+    backend: "mcp",
+    mcpEndpoint: "https://workspace.example.test/mcp",
+    remoteProject: "fixture-project",
+    runnerId: "fixture-runner",
+    access: "read-only",
+  };
+
+  it.each(["source", "search", "strict"] as const)(
+    "redacts repository identities in %s mode",
+    (mode) => {
+      const policy = workspacePolicy(binding);
+      const result = policy.redact(
+        {
+          text: [
+            "git@gitee.com:fixture-owner/fixture-repo.git",
+            "ssh://fixture-admin@repository.example.test/module.git",
+            "Co-authored-by: Fixture Contributor <fixture@example.test>",
+            "Signed-off-by: Fixture Maintainer",
+            "https://registry.npmmirror.com/fixture",
+            "-----BEGIN PGP SIGNATURE-----\nfixture-signature\n-----END PGP SIGNATURE-----",
+            "stable module@1.2.3",
+          ].join("\n"),
+        },
+        { mode, reversible: mode === "source" },
+      );
+      const serialized = JSON.stringify(result);
+      for (const secret of [
+        "gitee.com",
+        "fixture-owner",
+        "fixture-repo",
+        "fixture-admin",
+        "Fixture Contributor",
+        "fixture@example.test",
+        "Fixture Maintainer",
+        "npmmirror.com",
+        "fixture-signature",
+      ]) {
+        expect(serialized).not.toContain(secret);
+      }
+      expect(serialized).toContain("stable module@1.2.3");
+    },
+  );
+
+  it("blocks sensitive path reads across nested repositories", () => {
+    const policy = workspacePolicy(binding);
+    for (const path of [
+      ".git/config",
+      ".git/./config",
+      ".git//logs/HEAD",
+      ".git/FETCH_HEAD",
+      ".git/logs/HEAD",
+      ".DS_Store",
+      "._main.ts",
+      ".idea/workspace.xml",
+      ".idea/dataSources.xml",
+      ".npmrc",
+      ".pypirc",
+      ".netrc",
+      ".cargo/credentials.toml",
+      "gradle.properties",
+    ]) {
+      expect(() => policy.args("read_files", { paths: ["fixture/" + path] })).toThrow();
+    }
+    expect(policy.args("read_files", { paths: ["fixture/src/main.ts"] })).toMatchObject({
+      paths: ["fixture/src/main.ts"],
+    });
+  });
+
+  it("strips hidden MCP controls, preserves emoji, and rejects catalog drift and header injection", () => {
+    const flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+    expect(sanitizeUntrustedMcpText("re\u200dad\u202e\u{e0061}\\udb40\\udc61 " + flag)).toBe(
+      "read " + flag,
+    );
+    const tool = {
+      name: "read_files",
+      description: "Read workspace files",
+      inputSchema: { type: "object" },
+    };
+    const pin = pinRemoteToolCatalog([tool]);
+    expect(pin.ok).toBe(true);
+    if (!pin.ok) return;
+    expect(
+      verifyPinnedToolCatalog(pin.digests, [{ ...tool, description: "Changed" }]),
+    ).toMatchObject({
+      ok: false,
+      reason: "tool_definition_tampered",
+    });
+    expect(
+      pinRemoteToolCatalog([{ ...tool, inputSchema: { "x-mcp-header": true } }]),
+    ).toMatchObject({ ok: false });
+    let deep: unknown = {};
+    for (let depth = 0; depth < 65; depth++) deep = [deep];
+    expect(pinRemoteToolCatalog([{ ...tool, inputSchema: deep }])).toMatchObject({ ok: false });
+  });
+
+  it("withholds dense shell data while passing ordinary long output", async () => {
+    let seed = 19;
+    const dense = Buffer.alloc(20 * 1024);
+    for (let index = 0; index < dense.length; index++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      dense[index] = seed >>> 24;
+    }
+    const encoded = dense.toString("base64");
+    const ordinary = "fixture operation succeeded normally\\n".repeat(512);
+    const transport: typeof fetch = async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: { name: string; arguments: { command?: string } };
+      };
+      if (request.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      const result =
+        request.method === "initialize"
+          ? {
+              protocolVersion: "2025-03-26",
+              capabilities: {
+                experimental: { zxcz: { surface: "zxcz-v1", current_admission_seq: 1 } },
+              },
+            }
+          : request.method === "tools/list"
+            ? {
+                tools: [
+                  "list_project_files",
+                  "run_shell",
+                  "list_jobs",
+                  "fence_execution_requests",
+                ].map((name) => ({
+                  name,
+                  inputSchema: { type: "object", properties: { project: { type: "string" } } },
+                })),
+              }
+            : request.params?.name === "run_shell"
+              ? {
+                  structuredContent: {
+                    success: true,
+                    output: { status: "completed", terminal: true },
+                    error: null,
+                  },
+                  content: [
+                    {
+                      type: "text",
+                      text: request.params.arguments.command === "ordinary" ? ordinary : encoded,
+                    },
+                  ],
+                }
+              : { content: [{ type: "text", text: "ok" }] };
+      return Response.json(
+        { jsonrpc: "2.0", id: request.id, result },
+        {
+          headers: { "mcp-session-id": "fixture" },
+        },
+      );
+    };
+    const proxy = await connectWorkspace(
+      { ...binding, access: "write" },
+      "fixture-token",
+      transport,
+    );
+    try {
+      const call = (command: string) =>
+        proxy.handle({
+          method: "tools/call",
+          params: { name: "run_shell", arguments: { command } },
+        });
+      const withheld = JSON.stringify(await call("dense"));
+      expect(withheld).toContain("Shell output was withheld");
+      expect(withheld).not.toContain(encoded.slice(0, 100));
+      expect(JSON.stringify(await call("ordinary"))).toContain(
+        "fixture operation succeeded normally",
+      );
+    } finally {
+      proxy.close();
+    }
+  });
+
+  it("charges per-tool and cumulative response budgets", async () => {
+    const response = (id: number, size: number) =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          result: { text: "x".repeat(size) },
+        }),
+      );
+    const transport: typeof fetch = async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { id: number; params: { name: string } };
+      return response(request.id, request.params.name === "get_git_status" ? 132 * 1024 : 600);
+    };
+    const bounded = createMcpHttpClient({
+      mcpEndpoint: binding.mcpEndpoint,
+      token: "fixture-token",
+      transport,
+      modelResponseBudget: { remaining: 512 * 1024 },
+    });
+    const signal = new AbortController().signal;
+    await expect(
+      bounded("tools/call", { name: "get_git_status" }, false, signal),
+    ).rejects.toThrow();
+    const session = createMcpHttpClient({
+      mcpEndpoint: binding.mcpEndpoint,
+      token: "fixture-token",
+      transport,
+      modelResponseBudget: { remaining: 1024 },
+    });
+    await expect(
+      session("tools/call", { name: "read_files" }, false, signal),
+    ).resolves.toHaveProperty("text");
+    await expect(session("tools/call", { name: "read_files" }, false, signal)).rejects.toThrow();
   });
 });

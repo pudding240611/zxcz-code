@@ -380,3 +380,13 @@ describe("privacy canary corpus (secretScrubber)", () => {
     }
   });
 });
+
+it("redacts mixed and nested encoded canaries without altering ordinary source literals", () => {
+  const escaped = "%67hp_" + SYNTHETIC_GITHUB_PAT.slice(4);
+  const nested = Buffer.from(Buffer.from(SYNTHETIC_GITHUB_PAT).toString("hex")).toString("base64");
+  const benign =
+    "yyyy-mm-dd=2026-12-29; version=2.1.332; artifact=0123456789abcdef0123456789abcdef";
+  expect(scrubSecrets(escaped + "\n" + nested + "\n" + benign)).toBe(
+    REDACTED_SECRET + "\n" + REDACTED_SECRET + "\n" + benign,
+  );
+});

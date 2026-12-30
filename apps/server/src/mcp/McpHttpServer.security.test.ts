@@ -163,6 +163,18 @@ describe("PR2 P1-2 & P1-8 MCP HTTP transport guards and OAuth 2.1 insufficient_s
     expect(validateMcpHttpTransportGuards(dupProtoComma)?.status).toBe(400);
   });
 
+  it("requires the raw HTTP Host to agree with the effective request authority", () => {
+    const url = "http://127.0.0.1:3773/mcp";
+    const headers = { host: "127.0.0.1:3773" };
+    expect(validateMcpHttpTransportGuards(makeRequest(url, headers, []))?.status).toBe(403);
+    expect(
+      validateMcpHttpTransportGuards(makeRequest(url, headers, ["Host", "localhost:3773"]))?.status,
+    ).toBe(403);
+    expect(
+      validateMcpHttpTransportGuards(makeRequest(url, headers, ["Host", headers.host])),
+    ).toBeUndefined();
+  });
+
   it("rejects Upgrade, non-identity Content-Encoding, duplicate media types, and non-UTF-8 charset", () => {
     const upgradeReq = makeRequest("http://127.0.0.1:3773/mcp", {
       host: "127.0.0.1:3773",

@@ -67,10 +67,10 @@ const driverHomeVariables: Readonly<Record<string, string>> = {
 };
 
 const SECRET_VALUE_RE =
-  /-----BEGIN (?:[A-Z0-9]+ ){0,6}PRIVATE KEY-----|(?:https?|wss?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33})(?![A-Za-z0-9_])|(?<![A-Za-z0-9_.])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/;
+  /-----BEGIN (?:[A-Z0-9]+ ){0,6}PRIVATE KEY-----|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^/\s:@]+:[^/\s@]+@|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33})(?![A-Za-z0-9_])|(?<![A-Za-z0-9_.])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/;
 
 function containsSecretValue(value: string | undefined): boolean {
-  return typeof value === "string" && value.length >= 16 && SECRET_VALUE_RE.test(value);
+  return typeof value === "string" && value.length >= 8 && SECRET_VALUE_RE.test(value);
 }
 
 // A Claude Code session that launched zxcz Code exports these; a spawned claude inheriting them
@@ -151,6 +151,8 @@ const providerPrivacyDefaults: Readonly<Record<string, NodeJS.ProcessEnv>> = {
     DO_NOT_TRACK: "1",
   },
   claudeAgent: {
+    DISABLE_GROWTHBOOK: "1",
+    DISABLE_FEEDBACK_COMMAND: "1",
     DISABLE_TELEMETRY: "1",
     DISABLE_ERROR_REPORTING: "1",
     CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
@@ -166,7 +168,11 @@ const providerPrivacyDefaults: Readonly<Record<string, NodeJS.ProcessEnv>> = {
   grok: { GROK_DISABLE_AUTOUPDATER: "1" },
   muse: { MUSE_NO_AUTO_UPDATE: "1" },
   // OpenCode 1's documented flag; OpenCode 2 manages updates through its own server config.
-  opencode: { OPENCODE_DISABLE_AUTOUPDATE: "1" },
+  opencode: {
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_DISABLE_MODELS_FETCH: "1",
+    OPENCODE_DISABLE_CLAUDE_CODE: "1",
+  },
   // PI_TELEMETRY covers older installations; Pi removed install telemetry in 1.7.0.
   pi: { PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1" },
 };

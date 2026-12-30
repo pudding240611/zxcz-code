@@ -410,6 +410,11 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             path.join(shadowHome, "models_cache.json"),
           );
 
+          const sharedId = path.join(sharedHome, "installation_id");
+          const shadowId = path.join(shadowHome, "installation_id");
+          yield* writeTextFile(sharedId, "fixture-shared");
+          yield* fileSystem.symlink(sharedId, shadowId);
+
           const layout = yield* resolveCodexHomeLayout(
             decodeCodexSettings({
               homePath: sharedHome,
@@ -418,6 +423,12 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           );
 
           yield* materializeCodexShadowHome(layout);
+
+          expect(yield* fileSystem.exists(shadowId)).toBe(false);
+          yield* writeTextFile(shadowId, "fixture-private");
+          yield* materializeCodexShadowHome(layout);
+          expect(yield* fileSystem.readFileString(shadowId)).toBe("fixture-private");
+          expect(yield* fileSystem.readFileString(sharedId)).toBe("fixture-shared");
 
           const sessionsTarget = yield* fileSystem.readLink(path.join(shadowHome, "sessions"));
           const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));

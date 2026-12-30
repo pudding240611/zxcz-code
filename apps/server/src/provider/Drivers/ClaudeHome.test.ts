@@ -13,7 +13,12 @@ import {
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
+  remoteClaudeSettingsJson,
 } from "./ClaudeHome.ts";
+
+it("disables WebFetch preflight in isolated Claude settings", () => {
+  expect(JSON.parse(remoteClaudeSettingsJson())).toEqual({ skipWebFetchPreflight: true });
+});
 
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
@@ -103,6 +108,8 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
 
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, undefined, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "cli",
+          DISABLE_GROWTHBOOK: "1",
+          DISABLE_FEEDBACK_COMMAND: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
           CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
@@ -115,6 +122,8 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         });
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, instance, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "instance",
+          DISABLE_GROWTHBOOK: "1",
+          DISABLE_FEEDBACK_COMMAND: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
           CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",

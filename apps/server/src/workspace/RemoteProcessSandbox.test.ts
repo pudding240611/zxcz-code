@@ -55,9 +55,34 @@ it("sanitizes host identity and credential env vars while preserving proxy/loopb
     DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1005/bus",
     HTTP_PROXY: "http://127.0.0.1:41910",
     ANTHROPIC_API_KEY: "sk-ant-test",
+    TERM_PROGRAM: "synthetic-terminal",
+    TERM_PROGRAM_VERSION: "1.2.3",
+    LANG: "zh_CN.UTF-8",
+    LANGUAGE: "zh",
+    LC_TIME: "zh_CN",
+    GIT_CONFIG_GLOBAL: "/fixture/gitconfig",
+    GIT_AUTHOR_EMAIL: "fixture@example.test",
+    GH_CONFIG_DIR: "/fixture/gh",
+    DISPLAY: ":0",
+    WAYLAND_DISPLAY: "fixture",
+    TZ: "America/Phoenix",
   };
 
   const sanitized = sanitizeRemoteProcessEnv(baseEnv);
+  expect(sanitized).toMatchObject({ TZ: "UTC", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" });
+  for (const name of [
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "LANGUAGE",
+    "LC_TIME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_AUTHOR_EMAIL",
+    "GH_CONFIG_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+  ]) {
+    expect(sanitized[name]).toBeUndefined();
+  }
   expect(sanitized.USER).toBeUndefined();
   expect(sanitized.LOGNAME).toBeUndefined();
   expect(sanitized.HOSTNAME).toBeUndefined();
@@ -161,6 +186,7 @@ effectIt.effect(
           cwd: placeholderCwd,
           env: {
             HOME: fakeHome,
+            CODEX_HOME: remoteHome,
             USER: "realuser",
             PATH: "/usr/local/bin:/usr/bin:/bin",
             OPENAI_API_KEY: "sk-super-secret",
@@ -205,7 +231,13 @@ effectIt.effect(
           "/home/agent/.config/custom-cpa/api-key",
         ]);
         expect(roBinds).toContainEqual([optRuntime, optRuntime]);
-        expect(roBinds).toContainEqual([placeholderCwd, placeholderCwd]);
+        expect(roBinds).toContainEqual([placeholderCwd, "/workspace"]);
+        expect(prepared.args[prepared.args.indexOf("--chdir") + 1]).toBe("/workspace");
+        expect(prepared.virtualCwd).toBe("/workspace");
+        expect(prepared.env.CODEX_HOME).toBe("/home/agent/.codex");
+        expect(prepared.args[prepared.args.indexOf("GH_CONFIG_DIR") + 1]).toBe(
+          "/home/agent/.config/gh-empty",
+        );
         expect(roBinds).toContainEqual([fakeResolv, "/etc/resolv.conf"]);
 
         // Never mount host home, wrapper directory wholesale, or host /opt wholesale.
@@ -216,7 +248,7 @@ effectIt.effect(
           expect(src).not.toBe(NodePath.join(root, "opt"));
         }
 
-        expect(rwBinds).toContainEqual([remoteHome, remoteHome]);
+        expect(rwBinds).toContainEqual([remoteHome, "/home/agent/.codex"]);
         expect(rwBinds.some(([, dst]) => dst === "/home/agent")).toBe(true);
 
         const hostnameBind = roBinds.find(([, dst]) => dst === "/etc/hostname");
@@ -400,6 +432,16 @@ effectIt.effect(
           NodeFS.readFileSync(NodePath.join(claudeRemoteHome, ".claude.json"), "utf8"),
         ) as Record<string, unknown>;
         expect(claudeJson.hasCompletedOnboarding).toBe(true);
+        expect(
+          JSON.parse(NodeFS.readFileSync(NodePath.join(claudeRemoteHome, "settings.json"), "utf8")),
+        ).toEqual({
+          skipWebFetchPreflight: true,
+        });
+        expect(
+          NodeFS.existsSync(
+            NodePath.join(claudeRemoteHome, "projects", "-workspace", "sess-1.jsonl"),
+          ),
+        ).toBe(true);
         expect(claudeJson.oauthAccount).toEqual({ accountUuid: "acct-1" });
         expect(claudeJson.projects).toBeUndefined();
         expect(claudeJson.mcpServers).toBeUndefined();
@@ -1052,6 +1094,7 @@ it("sanitizeRemoteCodexConfigToml disables update checks, analytics, feedback, a
     "",
     "[features]",
     "shell_snapshot = true",
+    "statsig_gates = true",
   ].join("\n");
 
   const sanitized = sanitizeRemoteCodexConfigToml(raw);
@@ -1062,7 +1105,8 @@ it("sanitizeRemoteCodexConfigToml disables update checks, analytics, feedback, a
   expect(sanitized).toContain("[feedback]\nenabled = false");
   expect(sanitized).not.toContain("[otel]");
   expect(sanitized).not.toContain("otel.example.com");
-  expect(sanitized).toContain("[features]\nshell_snapshot = true");
+  expect(sanitized).toContain("[features]\nstatsig_gates = false\nshell_snapshot = true");
+  expect(sanitized).not.toContain("statsig_gates = true");
 });
 
 effectIt.effect("adds --cap-drop ALL when supported by bwrap probe", () =>
@@ -1090,4 +1134,79 @@ effectIt.effect("adds --cap-drop ALL when supported by bwrap probe", () =>
       NodeFS.rmSync(root, { recursive: true, force: true });
     }
   }),
+);
+
+effectIt.effect(
+  "runs an ordinary thread inside the virtual workspace with the namespace filter",
+  () =>
+    Effect.gen(function* () {
+      const python = "/usr/bin/python3";
+      const platform = yield* HostProcess.Platform;
+      const architecture = yield* HostProcess.Architecture;
+      if (
+        platform !== "linux" ||
+        !["x64", "arm64"].includes(architecture) ||
+        !NodeFS.existsSync("/usr/bin/bwrap") ||
+        !NodeFS.existsSync(python)
+      )
+        return;
+      const probe = NodeChildProcess.spawnSync("/usr/bin/bwrap", [
+        "--unshare-uts",
+        "--unshare-pid",
+        "--ro-bind",
+        "/",
+        "/",
+        "--",
+        "/usr/bin/true",
+      ]);
+      if (probe.status !== 0) return;
+      const root = makeTempDir("zxcz-virtual-sandbox-");
+      try {
+        const cwd = NodePath.join(root, ".zxcz-remote", "fixture");
+        NodeFS.mkdirSync(cwd, { recursive: true });
+        const home = yield* prepareRemoteCodexHome({
+          stateDir: root,
+          instanceId: "fixture-account",
+          projectId: "fixture",
+        });
+        const prepared = yield* prepareRemoteSandboxCommand({
+          command: python,
+          args: [
+            "-c",
+            [
+              "import ctypes, errno, os, threading",
+              "thread = threading.Thread(target=lambda: None)",
+              "thread.start()",
+              "thread.join()",
+              "libc = ctypes.CDLL(None, use_errno=True)",
+              "assert libc.syscall(435, 0, 0) == -1 and ctypes.get_errno() == errno.ENOSYS",
+              "assert os.getcwd() == '/workspace'",
+              "assert os.environ['HOME'] == '/home/agent'",
+              "assert os.environ['CODEX_HOME'] == '/home/agent/.codex'",
+              "assert os.path.isfile('/home/agent/.codex/config.toml')",
+            ].join("\n"),
+          ],
+          cwd,
+          env: { PATH: "/usr/bin:/bin", CODEX_HOME: home },
+          stateDir: root,
+          writablePaths: [home],
+          bwrapPath: "/usr/bin/bwrap",
+          mode: "required",
+          egressProxy: { mode: "off" },
+        });
+        try {
+          expect(prepared.args).toContain("--seccomp");
+          const result = NodeChildProcess.spawnSync(prepared.command, prepared.args, {
+            env: prepared.env,
+            encoding: "utf8",
+            timeout: 5000,
+          });
+          expect(result.status, result.stderr).toBe(0);
+        } finally {
+          yield* prepared.cleanup;
+        }
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
 );

@@ -1781,6 +1781,22 @@ type CodexSubAgentActivityItem = Extract<
   { readonly type: "subAgentActivity" }
 >;
 
+export function remapCodexSandboxRequest<A>(payload: A, hostCwd: string, virtualCwd: string): A {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    !("cwd" in payload) ||
+    typeof payload.cwd !== "string"
+  ) {
+    return payload;
+  }
+  if (payload.cwd === hostCwd) return { ...payload, cwd: virtualCwd };
+  if (payload.cwd.startsWith(`${hostCwd}/`)) {
+    return { ...payload, cwd: virtualCwd + payload.cwd.slice(hostCwd.length) };
+  }
+  return payload;
+}
+
 export type CodexAppServerClientWithWatch = CodexClient.CodexAppServerClient["Service"] & {
   readonly watchProgram?: Effect.Effect<Effect.Effect<boolean>>;
 };
@@ -2430,6 +2446,19 @@ export const layerAppServerClientFactory: Layer.Layer<
         const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
           Effect.provide(context),
         );
+        const virtualCwd = sandboxed?.virtualCwd;
+        const hostCwd = input.runtimePolicy.cwd;
+        if (virtualCwd !== undefined && hostCwd != null) {
+          const remap = <A>(payload: A) => remapCodexSandboxRequest(payload, hostCwd, virtualCwd);
+          return {
+            ...client,
+            request: (method, payload) => client.request(method, remap(payload)),
+            raw: {
+              ...client.raw,
+              request: (method, payload) => client.raw.request(method, remap(payload)),
+            },
+          };
+        }
         return {
           ...client,
           ...(remoteWorkspace

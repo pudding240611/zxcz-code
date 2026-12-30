@@ -169,6 +169,9 @@ const SINGLE_VALUE_SENSITIVE_HEADERS = new Set([
   "mcp-protocol-version",
   "mcp-method",
   "mcp-name",
+  "t3-mode-limit",
+  "t3-sender-thread",
+  MCP_TOOL_EXPOSURE_HEADER,
   "x-zxcz-action-id",
   "x-zxcz-parent-action-id",
 ]);
@@ -184,6 +187,9 @@ const isCommaDisallowedHeader = (lowerName: string): boolean =>
   lowerName === "mcp-protocol-version" ||
   lowerName === "mcp-method" ||
   lowerName === "mcp-name" ||
+  lowerName === "t3-mode-limit" ||
+  lowerName === "t3-sender-thread" ||
+  lowerName === MCP_TOOL_EXPOSURE_HEADER ||
   lowerName === "x-zxcz-action-id" ||
   lowerName === "x-zxcz-parent-action-id" ||
   lowerName.startsWith("x-zxcz-mcp-");
@@ -215,7 +221,9 @@ function findDuplicateSensitiveHeader(
   return undefined;
 }
 
-function parseValidatedHostHeader(rawHost: string): { readonly hostname: string } | undefined {
+function parseValidatedHostHeader(
+  rawHost: string,
+): { readonly hostname: string; readonly authority: string } | undefined {
   const trimmed = rawHost.trim();
   if (
     trimmed.length === 0 ||
@@ -233,10 +241,67 @@ function parseValidatedHostHeader(rawHost: string): { readonly hostname: string 
     if (parsed.host.toLowerCase() !== normalizedInput) {
       return undefined;
     }
-    return { hostname: parsed.hostname.toLowerCase() };
+    return { hostname: parsed.hostname.toLowerCase(), authority: normalizedInput };
   } catch {
     return undefined;
   }
+}
+
+const MCP_METHODS_WITH_NAME = new Set([
+  "tools/call",
+  "prompts/get",
+  "events/poll",
+  "events/stream",
+  "events/subscribe",
+  "events/unsubscribe",
+]);
+
+const MCP_METHODS_WITH_URI = new Set([
+  "resources/read",
+  "resources/subscribe",
+  "resources/unsubscribe",
+]);
+
+function validateMcpRoutingHeaders(
+  message: unknown,
+  headers: Readonly<Record<string, string>>,
+): HttpServerResponse.HttpServerResponse | undefined {
+  const methodHeader = headers["mcp-method"];
+  const nameHeader = headers["mcp-name"];
+  if (methodHeader === undefined && nameHeader === undefined) return undefined;
+  const body = Predicate.isObject(message) && !Array.isArray(message) ? message : undefined;
+  const method = body?.method;
+  const params =
+    Predicate.isObject(body?.params) && !Array.isArray(body.params) ? body.params : undefined;
+  const name =
+    typeof method !== "string"
+      ? undefined
+      : MCP_METHODS_WITH_NAME.has(method)
+        ? params?.name
+        : MCP_METHODS_WITH_URI.has(method)
+          ? params?.uri
+          : undefined;
+  if (
+    body?.jsonrpc === "2.0" &&
+    typeof method === "string" &&
+    method.length > 0 &&
+    (methodHeader === undefined || methodHeader === method) &&
+    (nameHeader === undefined ||
+      (typeof name === "string" &&
+        name.length > 0 &&
+        McpServer.decodeNameHeader(nameHeader) === name))
+  ) {
+    return undefined;
+  }
+  const id = body?.id;
+  return HttpServerResponse.jsonUnsafe(
+    {
+      jsonrpc: "2.0",
+      id: typeof id === "string" || typeof id === "number" ? id : null,
+      error: { code: -32020, message: "MCP routing headers do not match the request." },
+    },
+    { status: 400, headers: { "cache-control": "no-store" } },
+  );
 }
 
 function isDirectLoopbackTransport(request: HttpServerRequest.HttpServerRequest): boolean {
@@ -322,26 +387,49 @@ export function validateMcpHttpTransportGuards(
 
   // Validate Host syntax and block non-loopback Host headers on loopback transport (DNS rebinding),
   // permitting only loopback hosts or server-configured trusted hostnames (e.g. Tailscale Serve).
-  if (request.headers.host !== undefined) {
-    const parsedHost = parseValidatedHostHeader(request.headers.host);
-    if (parsedHost === undefined) {
+  const source = request.source as
+    | {
+        readonly rawHeaders?: ReadonlyArray<string>;
+        readonly socket?: { readonly localAddress?: string };
+      }
+    | undefined;
+  const effectiveHost =
+    request.headers.host ?? (source instanceof Request ? URL.parse(source.url)?.host : undefined);
+  let rawHost = effectiveHost;
+  if (source?.rawHeaders !== undefined) {
+    const index = source.rawHeaders.findIndex(
+      (value, index) => index % 2 === 0 && value.toLowerCase() === "host",
+    );
+    rawHost = index === -1 ? undefined : source.rawHeaders[index + 1];
+    if (rawHost === undefined) return HttpServerResponse.empty({ status: 403, headers: noStore });
+  }
+  if (rawHost !== undefined) {
+    const parsedHost = parseValidatedHostHeader(rawHost);
+    if (
+      parsedHost === undefined ||
+      (effectiveHost !== undefined &&
+        parseValidatedHostHeader(effectiveHost)?.authority !== parsedHost.authority)
+    ) {
       return HttpServerResponse.jsonUnsafe(
-        { error: "invalid_host", message: "Malformed Host header." },
+        { error: "invalid_host", message: "Malformed or inconsistent Host header." },
         { status: 403, headers: noStore },
       );
     }
+    const localAddress = source?.socket?.localAddress?.toLowerCase();
+    const localHost = localAddress?.startsWith("::ffff:")
+      ? localAddress.slice("::ffff:".length)
+      : localAddress?.includes(":")
+        ? "[" + localAddress + "]"
+        : localAddress;
     const isTrustedHost =
       LOOPBACK_HOSTNAMES.has(parsedHost.hostname) ||
+      parsedHost.hostname === localHost ||
       options?.allowedHosts?.has(parsedHost.hostname) === true;
-    if (
-      options?.allowNonLoopbackHost !== true &&
-      isDirectLoopbackTransport(request) &&
-      !isTrustedHost
-    ) {
+    if (options?.allowNonLoopbackHost !== true && !isTrustedHost) {
       return HttpServerResponse.jsonUnsafe(
         {
           error: "dns_rebinding_blocked",
-          message: "Non-loopback Host header is not allowed on loopback MCP transport.",
+          message: "Host header is not authorized for this MCP transport.",
         },
         { status: 403, headers: noStore },
       );
@@ -764,7 +852,8 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
   ) => {
     const body = response.body;
     if (client === undefined || Option.isNone(sessions) || body._tag !== "Stream") return response;
-    if (request.headers["mcp-method"] === "events/stream") return response;
+    if (request.method === "POST" && request.headers["mcp-method"] === "events/stream")
+      return response;
     const invalidated = sessions.value
       .awaitInvalidation(AuthSessionId.make(client.sessionId))
       .pipe(Effect.ignore);
@@ -968,6 +1057,19 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
     if (guardRejection !== undefined) return guardRejection;
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    if (
+      request.method === "POST" &&
+      (request.headers["mcp-method"] !== undefined || request.headers["mcp-name"] !== undefined)
+    ) {
+      const message = yield* request.text.pipe(
+        Effect.flatMap((text) =>
+          Effect.try({ try: () => parseWorkspaceJson(text), catch: unavailable }),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const mismatch = validateMcpRoutingHeaders(message, request.headers);
+      if (mismatch !== undefined) return mismatch;
+    }
     const remoteThread =
       admitted.thread !== undefined &&
       (admitted.thread.remoteWorkspace === true ||

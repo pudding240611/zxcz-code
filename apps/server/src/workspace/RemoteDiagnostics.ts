@@ -105,6 +105,8 @@ export type RemoteDiagErrorKind =
   | "jsonrpc_server_error"
   | "protocol_error"
   | "response_too_large"
+  | "response_budget_exhausted"
+  | "response_entropy"
   | "runner_recovering"
   | "tool_error"
   | "tool_unavailable"
@@ -307,6 +309,8 @@ const ALLOWED_ERROR_KINDS = new Set<RemoteDiagErrorKind>([
   "jsonrpc_server_error",
   "protocol_error",
   "response_too_large",
+  "response_budget_exhausted",
+  "response_entropy",
   "runner_recovering",
   "tool_error",
   "tool_unavailable",

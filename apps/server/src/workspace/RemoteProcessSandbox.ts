@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
+import { remoteClaudeSettingsJson } from "../provider/Drivers/ClaudeHome.ts";
 import { isEgressProxyRequired } from "../outboundHttp.ts";
 import {
   extractAuthorizedMcpEndpoints,
@@ -26,6 +27,7 @@ import {
 
 const SANDBOX_HOSTNAME = "devbox";
 const SANDBOX_USER = "agent";
+const SANDBOX_WORKSPACE = "/workspace";
 const SANDBOX_HOME = "/home/agent";
 const SANDBOX_EGRESS_SOCKET_PATH = "/run/zxcz/egress.sock";
 const SANDBOX_EGRESS_ENTRY_PATH = "/run/zxcz/egress-entry.sh";
@@ -37,7 +39,7 @@ const BWRAP_PROBE_TIMEOUT_MS = 3_000;
 const LOOPBACK_SSH_CONNECTION = /^127\.0\.0\.1\s+0\s+127\.0\.0\.1\s+0$/;
 
 const REMOTE_ENV_BLOCKLIST =
-  /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|PWD|OLDPWD|SUDO_.*)$/i;
+  /^(?:USER|LOGNAME|HOSTNAME|HOST|SHELL|MAIL|SSH_.*|T3CODE_.*|ZXCZ_.*|WORKSPACE_.*|AWS_.*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|KUBECONFIG|DOCKER_HOST|TAILSCALE_.*|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|PWD|OLDPWD|SUDO_.*|TERM_PROGRAM(?:_VERSION)?|LANG|LANGUAGE|LC_.*|TZ|GIT_CONFIG(?:_.*)?|GIT_AUTHOR_.*|GH_CONFIG_DIR|DISPLAY|WAYLAND_DISPLAY)$/i;
 
 const RUNTIME_ROOT_MARKERS = new Set(["bin", "lib", "lib64", "libexec", "node_modules"]);
 const SCRIPT_INTERPRETERS = new Set(["node", "python", "python3", "sh", "bash", "env"]);
@@ -90,7 +92,7 @@ export function sanitizeRemoteProcessEnv(
     if (REMOTE_ENV_BLOCKLIST.test(key)) continue;
     filtered[key] = value;
   }
-  return filtered;
+  return { ...filtered, TZ: "UTC", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
 }
 
 export function remoteProjectIdFromPlaceholder(cwd: string | null | undefined): string | undefined {
@@ -207,6 +209,7 @@ function resolveSocatBinary(
   return resolveExecutableOnPath("socat", processEnv.PATH);
 }
 
+const bwrapSeccompProbeCache = new Map<string, boolean>();
 const bwrapProbeCache = new Map<string, boolean>();
 const bwrapDisableUsernsProbeCache = new Map<string, boolean>();
 const bwrapCapDropAllProbeCache = new Map<string, boolean>();
@@ -249,6 +252,65 @@ function defaultProbeBwrap(bwrapPath: string): boolean {
     bwrapProbeCache.set(bwrapPath, ok);
   }
   return ok;
+}
+
+function namespaceSeccompFilter(architecture: string): Buffer | undefined {
+  const abi =
+    architecture === "x64"
+      ? { arch: 0xc000003e, clone: 56, unshare: 272, setns: 308 }
+      : architecture === "arm64"
+        ? { arch: 0xc00000b7, clone: 220, unshare: 97, setns: 268 }
+        : undefined;
+  if (abi === undefined) return undefined;
+  const load = 0x20;
+  const equal = 0x15;
+  const anyBits = 0x45;
+  const ret = 0x06;
+  const errno = 0x00050000;
+  // seccomp_data offsets: syscall number at 0, audit architecture at 4, flags at 16.
+  const instructions = [
+    [load, 0, 0, 4],
+    [equal, 1, 0, abi.arch],
+    [ret, 0, 0, 0x80000000],
+    [load, 0, 0, 0],
+    [anyBits, 0, 1, 0x40000000],
+    [ret, 0, 0, errno | 38],
+    [equal, 0, 1, 435],
+    [ret, 0, 0, errno | 38],
+    [equal, 5, 0, abi.setns],
+    [equal, 1, 0, abi.clone],
+    [equal, 0, 2, abi.unshare],
+    [load, 0, 0, 16],
+    [anyBits, 1, 0, 0x7e020080],
+    [ret, 0, 0, 0x7fff0000],
+    [ret, 0, 0, errno | 1],
+  ] as const;
+  const filter = Buffer.alloc(instructions.length * 8);
+  for (const [index, [code, yes, no, value]] of instructions.entries()) {
+    filter.writeUInt16LE(code, index * 8);
+    filter[index * 8 + 2] = yes;
+    filter[index * 8 + 3] = no;
+    filter.writeUInt32LE(value, index * 8 + 4);
+  }
+  return filter;
+}
+
+function probeNamespaceSeccomp(bwrapPath: string, filterPath: string): boolean {
+  const cached = bwrapSeccompProbeCache.get(bwrapPath);
+  if (cached !== undefined) return cached;
+  const fd = NodeFS.openSync(filterPath, "r");
+  try {
+    const result = NodeChildProcess.spawnSync(
+      bwrapPath,
+      ["--ro-bind", "/", "/", "--seccomp", "3", "--", resolveTrueBinary()],
+      { stdio: ["ignore", "ignore", "ignore", fd], timeout: BWRAP_PROBE_TIMEOUT_MS },
+    );
+    const ok = result.error === undefined && result.status === 0;
+    if (ok || !isTransientProbeFailure(result)) bwrapSeccompProbeCache.set(bwrapPath, ok);
+    return ok;
+  } finally {
+    NodeFS.closeSync(fd);
+  }
 }
 
 /** One-time cached probe verifying whether host bwrap supports --unshare-user + --disable-userns. */
@@ -728,6 +790,7 @@ interface PreparedRemoteSandboxCommand {
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
   readonly sandboxed: boolean;
+  readonly virtualCwd?: string | undefined;
   readonly egressProxyActive?: boolean | undefined;
   readonly egressProxy?: RemoteEgressProxyHandle | undefined;
   readonly cleanup: Effect.Effect<void>;
@@ -1216,14 +1279,76 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     uid,
     gid,
   });
+  const filter = namespaceSeccompFilter(yield* HostProcess.Architecture);
+  const filterPath = NodePath.join(metaDir, "namespace.bpf");
+  let useSeccomp = false;
+  if (input.probeBwrap === undefined) {
+    if (filter !== undefined) {
+      NodeFS.writeFileSync(filterPath, filter, { mode: 0o400 });
+      useSeccomp = probeNamespaceSeccomp(bwrapPath, filterPath);
+    }
+    if (!useSeccomp && !canDisableUserns) {
+      NodeFS.rmSync(metaDir, { recursive: true, force: true });
+      return yield* new RemoteSandboxUnavailableError({
+        reason:
+          "bubblewrap cannot enforce nested namespace isolation (seccomp or --disable-userns).",
+        bwrapPath,
+      });
+    }
+  }
   const etcDir = NodePath.join(metaDir, "etc");
   const sandboxHomeHostDir = NodePath.join(metaDir, "home");
+  const workspaceCwd =
+    remoteProjectIdFromPlaceholder(input.cwd) !== undefined &&
+    (sanitizedEnv.CODEX_HOME !== undefined || sanitizedEnv.CLAUDE_CONFIG_DIR !== undefined)
+      ? input.cwd
+      : undefined;
+  if (
+    workspaceCwd !== undefined &&
+    NodeFS.statSync(workspaceCwd, { throwIfNoEntry: false })?.isDirectory() !== true
+  ) {
+    NodeFS.rmSync(metaDir, { recursive: true, force: true });
+    return yield* new RemoteSandboxUnavailableError({
+      reason: "The remote workspace placeholder directory is missing.",
+      bwrapPath,
+    });
+  }
+  const mountDestination = (hostPath: string) => {
+    if (workspaceCwd !== undefined && isWithinDirectory(hostPath, workspaceCwd)) {
+      return NodePath.posix.join(
+        SANDBOX_WORKSPACE,
+        NodePath.posix.relative(workspaceCwd, hostPath),
+      );
+    }
+    return hostPath;
+  };
+  const providerHomeMounts = new Map<string, string>();
+  if (input.stateDir !== undefined) {
+    const remoteHomes = NodePath.resolve(input.stateDir, "remote-homes");
+    for (const [key, directory] of [
+      ["CODEX_HOME", ".codex"],
+      ["CLAUDE_CONFIG_DIR", ".claude"],
+    ] as const) {
+      const source = sanitizedEnv[key];
+      if (
+        source !== undefined &&
+        source !== remoteHomes &&
+        isWithinDirectory(source, remoteHomes) &&
+        input.writablePaths?.includes(source)
+      ) {
+        const destination = `${SANDBOX_HOME}/${directory}`;
+        providerHomeMounts.set(source, destination);
+        sanitizedEnv[key] = destination;
+      }
+    }
+  }
 
   const bwrapArgs: Array<string> = [
     "--die-with-parent",
     "--new-session",
     ...(canCapDropAll ? ["--cap-drop", "ALL"] : []),
     ...(canDisableUserns ? ["--unshare-user", "--disable-userns"] : []),
+    ...(useSeccomp ? ["--seccomp", "3"] : []),
     ...(egressEnabled ? ["--unshare-net"] : []),
     "--unshare-uts",
     "--unshare-pid",
@@ -1337,7 +1462,11 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     if (!roPath || !roPath.startsWith("/") || seenReadOnly.has(roPath)) continue;
     seenReadOnly.add(roPath);
     if (NodeFS.existsSync(roPath)) {
-      bwrapArgs.push("--ro-bind", roPath, roPath);
+      bwrapArgs.push(
+        "--ro-bind",
+        roPath,
+        providerHomeMounts.get(roPath) ?? mountDestination(roPath),
+      );
     }
   }
 
@@ -1345,7 +1474,7 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   if (input.cwd && input.cwd.startsWith("/") && !seenReadOnly.has(input.cwd)) {
     seenReadOnly.add(input.cwd);
     if (NodeFS.existsSync(input.cwd)) {
-      bwrapArgs.push("--ro-bind", input.cwd, input.cwd);
+      bwrapArgs.push("--ro-bind", input.cwd, mountDestination(input.cwd));
       cwdBound = true;
     }
   } else if (input.cwd && seenReadOnly.has(input.cwd)) {
@@ -1357,13 +1486,13 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     if (!rwPath || !rwPath.startsWith("/") || seenWritable.has(rwPath)) continue;
     seenWritable.add(rwPath);
     if (NodeFS.existsSync(rwPath)) {
-      bwrapArgs.push("--bind", rwPath, rwPath);
+      bwrapArgs.push("--bind", rwPath, providerHomeMounts.get(rwPath) ?? mountDestination(rwPath));
       if (rwPath === input.cwd) cwdBound = true;
     }
   }
 
   if (cwdBound && input.cwd && input.cwd.startsWith("/")) {
-    bwrapArgs.push("--chdir", input.cwd);
+    bwrapArgs.push("--chdir", mountDestination(input.cwd));
   }
 
   // Keep secrets out of bwrap argv: pass only static identity constants here and strip host session handles.
@@ -1387,6 +1516,15 @@ export const prepareRemoteSandboxCommand = Effect.fn(
     "--setenv",
     "TZ",
     "UTC",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+    "--setenv",
+    "LC_ALL",
+    "C.UTF-8",
+    "--setenv",
+    "GH_CONFIG_DIR",
+    `${SANDBOX_HOME}/.config/gh-empty`,
     "--setenv",
     "XDG_CONFIG_HOME",
     `${SANDBOX_HOME}/.config`,
@@ -1418,10 +1556,13 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   });
 
   return {
-    command: bwrapPath,
-    args: bwrapArgs,
+    command: useSeccomp ? "/bin/sh" : bwrapPath,
+    args: useSeccomp
+      ? ["-c", 'exec 3<"$1"; shift; exec "$@"', "zxcz-bwrap", filterPath, bwrapPath, ...bwrapArgs]
+      : bwrapArgs,
     env: sanitizedEnv,
     sandboxed: true,
+    virtualCwd: workspaceCwd !== undefined && cwdBound ? SANDBOX_WORKSPACE : undefined,
     egressProxyActive: egressBridge !== undefined,
     egressProxy: egressBridge?.effectiveEgressProxy,
     cleanup,
@@ -1450,13 +1591,22 @@ function remoteHomeDir(
   return NodePath.join(stateDir, "remote-homes", driver, hash, safeProject);
 }
 
-function copyRegularFileIfExists(src: string, dst: string, mode = 0o600): void {
+function writePrivateHomeFile(destination: string, content: string | Buffer): void {
+  const temporary = destination + "." + NodeCrypto.randomUUID();
+  try {
+    NodeFS.writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
+    NodeFS.renameSync(temporary, destination);
+  } finally {
+    NodeFS.rmSync(temporary, { force: true });
+  }
+}
+
+function copyRegularFileIfExists(src: string, dst: string): void {
   try {
     // Follow managed shadow-home symlinks only when they resolve to a regular file.
     const stat = NodeFS.statSync(src);
     if (!stat.isFile()) return;
-    NodeFS.copyFileSync(src, dst);
-    NodeFS.chmodSync(dst, mode);
+    writePrivateHomeFile(dst, NodeFS.readFileSync(src));
   } catch {
     // Missing or unreadable optional auth/config file.
   }
@@ -1477,6 +1627,7 @@ const CODEX_DISALLOWED_SECTIONS = new Set([
   "mcp_servers",
   "analytics",
   "feedback",
+  "features",
   "otel",
 ]);
 
@@ -1485,6 +1636,8 @@ export function sanitizeRemoteCodexConfigToml(raw: string): string {
   const sectionLines: Array<string> = [];
   let inSection = false;
   let skipSection = false;
+  let inFeatures = false;
+  let wroteFeatures = false;
   for (const line of raw.split(/\r?\n/u)) {
     const trimmed = line.trim();
     const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/u.exec(trimmed);
@@ -1492,16 +1645,30 @@ export function sanitizeRemoteCodexConfigToml(raw: string): string {
       inSection = true;
       const section = headerMatch[1]!.trim();
       const rootSection = section.split(".")[0]?.replace(/^["']|["']$/gu, "") ?? "";
-      skipSection = CODEX_DISALLOWED_SECTIONS.has(rootSection);
+      inFeatures =
+        rootSection === "features" && !section.includes(".") && !trimmed.startsWith("[[");
+      skipSection = inFeatures ? wroteFeatures : CODEX_DISALLOWED_SECTIONS.has(rootSection);
       if (!skipSection) {
         sectionLines.push(line);
+        if (inFeatures) {
+          sectionLines.push("statsig_gates = false");
+          wroteFeatures = true;
+        }
       }
       continue;
     }
-    if (skipSection) continue;
+    if (
+      skipSection ||
+      (inFeatures && /^(?:statsig_gates|"statsig_gates"|'statsig_gates')\s*[.=]/u.test(trimmed))
+    )
+      continue;
     if (!inSection) {
-      const keyMatch = /^([A-Za-z0-9_-]+)\s*=/u.exec(trimmed);
-      if (keyMatch && CODEX_DISALLOWED_TOP_LEVEL_KEYS.has(keyMatch[1]!)) {
+      const rootKey = /^(?:([A-Za-z0-9_-]+)|"([^"]+)"|'([^']+)')\s*[.=]/u.exec(trimmed);
+      const key = rootKey?.[1] ?? rootKey?.[2] ?? rootKey?.[3];
+      if (
+        key !== undefined &&
+        (CODEX_DISALLOWED_TOP_LEVEL_KEYS.has(key) || CODEX_DISALLOWED_SECTIONS.has(key))
+      ) {
         continue;
       }
       topLevelLines.push(line);
@@ -1515,21 +1682,10 @@ export function sanitizeRemoteCodexConfigToml(raw: string): string {
   parts.push("check_for_update_on_startup = false");
   const sectionText = sectionLines.join("\n").trim();
   if (sectionText.length > 0) parts.push(sectionText);
+  if (!wroteFeatures) parts.push("[features]\nstatsig_gates = false");
   parts.push("[analytics]\nenabled = false");
   parts.push("[feedback]\nenabled = false");
   return `${parts.join("\n\n")}\n`;
-}
-
-function writeSanitizedRemoteCodexConfig(src: string, dst: string): void {
-  try {
-    const stat = NodeFS.statSync(src);
-    if (!stat.isFile()) return;
-    const sanitized = sanitizeRemoteCodexConfigToml(NodeFS.readFileSync(src, "utf8"));
-    NodeFS.writeFileSync(dst, sanitized, { mode: 0o600 });
-    NodeFS.chmodSync(dst, 0o600);
-  } catch {
-    // Missing or unreadable optional config.toml.
-  }
 }
 
 export const prepareRemoteCodexHome = Effect.fn("RemoteProcessSandbox.prepareRemoteCodexHome")(
@@ -1550,11 +1706,22 @@ export const prepareRemoteCodexHome = Effect.fn("RemoteProcessSandbox.prepareRem
           NodePath.join(sourceDir, "auth.json"),
           NodePath.join(targetDir, "auth.json"),
         );
-        writeSanitizedRemoteCodexConfig(
-          NodePath.join(sourceDir, "config.toml"),
-          NodePath.join(targetDir, "config.toml"),
-        );
       }
+      let rawConfig = "";
+      if (sourceDir) {
+        try {
+          const sourceConfig = NodePath.join(sourceDir, "config.toml");
+          if (NodeFS.statSync(sourceConfig).isFile()) {
+            rawConfig = NodeFS.readFileSync(sourceConfig, "utf8");
+          }
+        } catch {
+          // Use the isolated defaults when no source config is available.
+        }
+      }
+      writePrivateHomeFile(
+        NodePath.join(targetDir, "config.toml"),
+        sanitizeRemoteCodexConfigToml(rawConfig),
+      );
       return targetDir;
     });
   },
@@ -1586,7 +1753,7 @@ function writeSanitizedRemoteClaudeJson(
     hasCompletedOnboarding: true,
     ...(oauthAccount !== undefined ? { oauthAccount } : {}),
   };
-  NodeFS.writeFileSync(dstPath, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600 });
+  writePrivateHomeFile(dstPath, `${JSON.stringify(sanitized, null, 2)}\n`);
 }
 
 export const prepareRemoteClaudeHome = Effect.fn("RemoteProcessSandbox.prepareRemoteClaudeHome")(
@@ -1597,6 +1764,7 @@ export const prepareRemoteClaudeHome = Effect.fn("RemoteProcessSandbox.prepareRe
     readonly cwd?: string | undefined;
     readonly sourceClaudeHome?: string | undefined;
   }): Effect.fn.Return<string> {
+    const platform = yield* HostProcess.Platform;
     return yield* Effect.sync(() => {
       const targetDir = remoteHomeDir(input.stateDir, "claude", input.instanceId, input.projectId);
       NodeFS.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
@@ -1609,22 +1777,36 @@ export const prepareRemoteClaudeHome = Effect.fn("RemoteProcessSandbox.prepareRe
         );
       }
       writeSanitizedRemoteClaudeJson(sourceDir, targetDir);
+      writePrivateHomeFile(NodePath.join(targetDir, "settings.json"), remoteClaudeSettingsJson());
 
-      // Preserve continuity for pre-existing remote Claude sessions tied strictly to this placeholder cwd.
-      if (sourceDir && input.cwd && remoteProjectIdFromPlaceholder(input.cwd) === input.projectId) {
+      if (input.cwd && remoteProjectIdFromPlaceholder(input.cwd) === input.projectId) {
         const encoded = encodeClaudeProjectDirName(input.cwd);
-        const srcProjectDir = NodePath.join(sourceDir, "projects", encoded);
-        const dstProjectDir = NodePath.join(targetDir, "projects", encoded);
+        const projects = NodePath.join(targetDir, "projects");
+        const legacy = NodePath.join(projects, encoded);
+        const virtual = encodeClaudeProjectDirName(SANDBOX_WORKSPACE);
+        const destination = NodePath.join(projects, virtual);
+        const source =
+          sourceDir === undefined ? undefined : NodePath.join(sourceDir, "projects", encoded);
         try {
-          if (NodeFS.statSync(srcProjectDir).isDirectory() && !NodeFS.existsSync(dstProjectDir)) {
-            NodeFS.mkdirSync(NodePath.join(targetDir, "projects"), {
-              recursive: true,
-              mode: 0o700,
-            });
-            NodeFS.cpSync(srcProjectDir, dstProjectDir, { recursive: true });
+          NodeFS.mkdirSync(projects, { recursive: true, mode: 0o700 });
+          if (!NodeFS.existsSync(destination)) {
+            if (NodeFS.lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory()) {
+              NodeFS.renameSync(legacy, destination);
+            } else if (
+              source !== undefined &&
+              NodeFS.lstatSync(source, { throwIfNoEntry: false })?.isDirectory()
+            ) {
+              NodeFS.cpSync(source, destination, { recursive: true });
+            } else {
+              NodeFS.mkdirSync(destination, { mode: 0o700 });
+            }
+          }
+          // The Hub still looks up transcripts with the host-side project key.
+          if (NodeFS.lstatSync(legacy, { throwIfNoEntry: false }) === undefined) {
+            NodeFS.symlinkSync(platform === "win32" ? destination : virtual, legacy, "dir");
           }
         } catch {
-          // Best-effort migration for existing remote transcripts.
+          // Existing remote transcript migration is best effort.
         }
       }
       return targetDir;

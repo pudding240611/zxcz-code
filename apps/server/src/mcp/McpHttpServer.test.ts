@@ -1188,7 +1188,7 @@ it.effect(
               headers: {
                 accept: "application/json, text/event-stream",
                 "mcp-method": "tools/call",
-                "mcp-name": "ask",
+                "mcp-name": "=?base64?YXNr?=",
                 "mcp-protocol-version": "2026-07-28",
               },
               body: HttpBody.text(
@@ -1300,6 +1300,28 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
       const httpClient = (yield* HttpClient.HttpClient).pipe(
         HttpClient.mapRequest(HttpClientRequest.bearerToken(token)),
       );
+
+      for (const headers of [
+        { "mcp-method": "events/stream" },
+        { "mcp-method": "tools/call", "mcp-name": "different" },
+        { "mcp-name": "probe" },
+      ]) {
+        const isNameMismatch = headers["mcp-name"] === "different";
+        const mismatch = yield* httpClient.post("/mcp", {
+          headers: { ...headers, "mcp-protocol-version": "2026-07-28" },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: isNameMismatch ? "tools/call" : "tools/list",
+              params: isNameMismatch ? { name: "probe", arguments: {} } : {},
+            }),
+            "application/json",
+          ),
+        });
+        expect(mismatch.status).toBe(400);
+        expect(yield* mismatch.json).toMatchObject({ id: 2, error: { code: -32020 } });
+      }
 
       const discoverResponse = yield* httpClient.post("/mcp", {
         headers: {
