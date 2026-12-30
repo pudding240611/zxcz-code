@@ -28,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import { stripImageMetadata } from "../assets/imageMetadata.ts";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -921,6 +922,7 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
         .png()
         .toBuffer(),
     );
+    const expectedClean = Buffer.from(yield* stripImageMetadata(clean));
     const withMetadata = yield* Effect.promise(() =>
       sharp(clean)
         .png()
@@ -950,7 +952,12 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
         sizeBytes,
       })),
       [
-        { type: "image", name: "screen.png", mimeType: "image/png", sizeBytes: clean.length },
+        {
+          type: "image",
+          name: "screen.png",
+          mimeType: "image/png",
+          sizeBytes: expectedClean.length,
+        },
         { type: "file", name: "notes_fdp.html", mimeType: "text/html", sizeBytes: 3 },
         { type: "file", name: "notes.rtf", mimeType: "application/rtf", sizeBytes: 17 },
       ],
@@ -959,7 +966,7 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
     const fs = yield* FileSystem.FileSystem;
     const image = resolveAttachmentPath({ attachmentsDir, attachment: message!.attachments![0]! });
-    assert.deepEqual(Buffer.from(yield* fs.readFile(image!)), clean);
+    assert.deepEqual(Buffer.from(yield* fs.readFile(image!)), expectedClean);
     const document = resolveAttachmentPath({
       attachmentsDir,
       attachment: message!.attachments![2]!,

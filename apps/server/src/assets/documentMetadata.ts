@@ -87,8 +87,8 @@ const ZIP_RATIO_CHECK_THRESHOLD_BYTES = 1024 * 1024;
 const ZIP_STORED = 0;
 const ZIP_DEFLATED = 8;
 
-// @effect-diagnostics-next-line globalDate:off -- fflate zipSync requires local 1980-01-01 Date to avoid err(10) in western timezones.
-const DETERMINISTIC_ZIP_MTIME = new Date(1980, 0, 1, 0, 0, 0);
+// @effect-diagnostics-next-line globalDate:off -- fflate zipSync checks local year >= 1980; 1980-01-02 UTC is 1980 in every timezone (UTC-12..UTC+14).
+const DETERMINISTIC_ZIP_MTIME = new Date(Date.UTC(1980, 0, 2, 0, 0, 0));
 
 const EMBEDDED_RASTER_EXTENSIONS = new Set([
   ".jpg",
