@@ -27,17 +27,16 @@ function walkFiles(dir: string, exts: ReadonlySet<string>, out: string[] = []): 
 }
 
 describe("mobile privacy, branding, and upgrade-safety static guards", () => {
-  it("forbids URLSession.shared and enforces ephemeral sessions, Safe Browsing opt-out, and local-only clipboard expiry", () => {
+  it("forbids URLSession.shared and enforces ephemeral sessions, registered subscriber, Safe Browsing opt-out, and local-only clipboard expiry", () => {
     const modulesDir = NodePath.join(MOBILE_ROOT, "modules");
     const swiftFiles = walkFiles(modulesDir, new Set([".swift"]));
     expect(swiftFiles.length).toBeGreaterThan(0);
 
     const sharedViolations: string[] = [];
     let ephemeralCount = 0;
-    let hasEphemeralFetchSubscriber = false;
+    let subscriberClassName: string | null = null;
     let hasSafeBrowsingDisabled = false;
-    let hasClipboardLocalOnly = false;
-    let hasClipboard300sExpiry = false;
+    let hasClipboardSetItemsWithLocalOnlyAnd300sExpiry = false;
 
     for (const file of swiftFiles) {
       const contents = NodeFS.readFileSync(file, "utf8");
@@ -48,26 +47,38 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
       if (ephemeralMatches) {
         ephemeralCount += ephemeralMatches.length;
       }
-      if (/class\s+(?:Zxcz|T3)EphemeralFetchSubscriber\b/.test(contents)) {
-        hasEphemeralFetchSubscriber = true;
+      const subscriberMatch = /class\s+((?:Zxcz|T3)EphemeralFetchSubscriber)\b/.exec(contents);
+      if (subscriberMatch?.[1]) {
+        subscriberClassName = subscriberMatch[1];
       }
       if (/isFraudulentWebsiteWarningEnabled\s*=\s*false/.test(contents)) {
         hasSafeBrowsingDisabled = true;
       }
-      if (contents.includes(".localOnly")) {
-        hasClipboardLocalOnly = true;
-      }
-      if (contents.includes(".expirationDate") && contents.includes("300")) {
-        hasClipboard300sExpiry = true;
+      if (
+        /contextFragmentExpirationSeconds[^=]*=\s*300\b/.test(contents) &&
+        /\.setItems\s*\([\s\S]*?\.localOnly\s*:\s*true[\s\S]*?\.expirationDate\s*:[\s\S]*?(?:300|contextFragmentExpirationSeconds)/.test(
+          contents,
+        )
+      ) {
+        hasClipboardSetItemsWithLocalOnlyAnd300sExpiry = true;
       }
     }
 
     expect(sharedViolations).toEqual([]);
     expect(ephemeralCount).toBeGreaterThanOrEqual(5);
-    expect(hasEphemeralFetchSubscriber).toBe(true);
+    expect(subscriberClassName).not.toBeNull();
     expect(hasSafeBrowsingDisabled).toBe(true);
-    expect(hasClipboardLocalOnly).toBe(true);
-    expect(hasClipboard300sExpiry).toBe(true);
+    expect(hasClipboardSetItemsWithLocalOnlyAnd300sExpiry).toBe(true);
+
+    // Verify the subscriber class is actually registered in expo-module.config.json.
+    const nativeControlsConfigPath = ["zxcz-native-controls", "t3-native-controls"]
+      .map((dir) => NodePath.join(modulesDir, dir, "expo-module.config.json"))
+      .find((candidate) => NodeFS.existsSync(candidate));
+    expect(nativeControlsConfigPath).toBeDefined();
+    const nativeControlsConfig = JSON.parse(
+      NodeFS.readFileSync(nativeControlsConfigPath!, "utf8"),
+    ) as { readonly apple?: { readonly appDelegateSubscribers?: ReadonlyArray<string> } };
+    expect(nativeControlsConfig.apple?.appDelegateSubscribers).toContain(subscriberClassName);
   });
 
   it("forbids reintroducing user-facing 'T3 Code' branding outside the exact legal attribution phrase", () => {
@@ -85,10 +96,12 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
         continue;
       }
       const contents = NodeFS.readFileSync(file, "utf8");
-      const scrubbed = contents
-        .replaceAll(LEGAL_ATTRIBUTION_PHRASE, "")
-        // Allow localized translations of the single legal attribution notice in i18n catalogs.
-        .replace(/"1226247823c427ca":\s*"[^"]*"/g, "");
+      let scrubbed = contents;
+      if (rel === "src/features/settings/SettingsAboutRouteScreen.tsx") {
+        scrubbed = scrubbed.replaceAll(LEGAL_ATTRIBUTION_PHRASE, "");
+      } else if (rel.startsWith("src/i18n/translations/")) {
+        scrubbed = scrubbed.replace(/"1226247823c427ca":\s*"[^"]*"/g, "");
+      }
       if (/\bT3 Code\b/.test(scrubbed)) {
         violations.push(rel);
       }
@@ -96,9 +109,11 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(violations).toEqual([]);
   });
 
-  it("evaluates app.config.ts under SideStore Personal Team mode and enforces single App ID without extensions or App Groups", async () => {
+  it("evaluates app.config.ts under isolated SideStore Personal Team env and enforces single App ID without extensions or App Groups", async () => {
     const originalEnv = { ...process.env };
     try {
+      delete process.env.ZXCZ_MOBILE_APP_NAME;
+      delete process.env.T3_MOBILE_APP_NAME;
       process.env.APP_VARIANT = "production";
       process.env.ZXCZ_IOS_PERSONAL_TEAM = "1";
       process.env.ZXCZ_IOS_PERSONAL_TEAM_BUNDLE_ID = "de.zxcz.code";
