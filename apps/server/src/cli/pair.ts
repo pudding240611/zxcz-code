@@ -93,7 +93,7 @@ export class IncompatibleServerProtocolError extends Schema.TaggedError<Incompat
   override get message(): string {
     return [
       `The running zxcz Code server (${this.serverVersion}) speaks orchestration protocol ${String(this.serverProtocolVersion)}, but this CLI speaks protocol ${String(ORCHESTRATION_PROTOCOL_VERSION)}.`,
-      `Use the CLI that started this server (version ${this.serverVersion}) to run \`${this.pairCommand}\`.`,
+      `Use the CLI that started this server (version ${this.serverVersion}) to run \`${this.pairCommand}\` (e.g. \`zxcz pair\`, or \`t3 pair\` for older/bundled servers).`,
     ].join("\n");
   }
 }
@@ -559,7 +559,7 @@ export const pairCommand = Command.make("pair", {
         return yield* new IncompatibleServerProtocolError({
           serverVersion: target.descriptor.serverVersion,
           serverProtocolVersion,
-          pairCommand: `zxcz pair${baseDirArgs}`,
+          pairCommand: `<server-cli> pair${baseDirArgs}`,
         });
       }
 

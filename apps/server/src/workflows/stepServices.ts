@@ -154,7 +154,11 @@ export class Runs extends Context.Service<
 
 class ProjectBindings extends Context.Service<
   ProjectBindings,
-  Pick<WorkflowAgents["Service"], "isRemoteWorkspaceBound">
+  {
+    readonly isRemoteWorkspaceBound: NonNullable<
+      WorkflowAgents["Service"]["isRemoteWorkspaceBound"]
+    >;
+  }
 >()("t3/workflows/stepServices/ProjectBindings") {}
 
 class AgentSteps extends Context.Service<
@@ -398,7 +402,11 @@ export const forStep = (
       submit: (input) => proposalSteps?.submit(workflow, input) ?? unavailable,
       pullMuse: (input) => proposalSteps?.pullMuse(input) ?? unavailable,
     }),
-    Context.add(ProjectBindings, { isRemoteWorkspaceBound: agents.isRemoteWorkspaceBound }),
+    Context.add(ProjectBindings, {
+      isRemoteWorkspaceBound: (project) =>
+        (agents.isRemoteWorkspaceBound ?? agents.isWebCodexBound)?.(project) ??
+        Effect.succeed(false),
+    }),
     Context.add(AgentSteps, {
       isSettled: Effect.fn("AgentSteps.isSettled")(function* (step) {
         const attempts = (yield* store.steps(runId)).filter(

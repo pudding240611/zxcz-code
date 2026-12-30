@@ -500,7 +500,7 @@ describe("t3 pair", () => {
           if (Exit.isFailure(exit)) {
             assert.include(
               String(Cause.squash(exit.cause)),
-              `Use the CLI that started this server (version 0.0.45) to run \`zxcz pair --base-dir ${baseDir}\``,
+              `Use the CLI that started this server (version 0.0.45) to run \`<server-cli> pair --base-dir ${baseDir}\` (e.g. \`zxcz pair\`, or \`t3 pair\` for older/bundled servers).`,
             );
           }
         }),

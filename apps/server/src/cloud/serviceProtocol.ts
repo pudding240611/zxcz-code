@@ -65,7 +65,7 @@ export const disabledServiceTask = (taskXml: string): string =>
 
 function serviceUnitEnvironmentValueOf(
   contents: string,
-  name: "ZXCZ_HOME" | "ZXCZ_INSTALL_BIN_DIR",
+  name: "ZXCZ_HOME" | "T3CODE_HOME" | "ZXCZ_INSTALL_BIN_DIR",
 ): string | undefined {
   const systemd = new RegExp(`^Environment=${name}=(.*)$`, "m").exec(contents)?.[1];
   if (systemd !== undefined) return unquoteSystemdValue(systemd.trim());
@@ -76,6 +76,8 @@ function serviceUnitEnvironmentValueOf(
 export function serviceUnitBaseDirOf(contents: string): string | undefined {
   const unix = serviceUnitEnvironmentValueOf(contents, "ZXCZ_HOME");
   if (unix !== undefined && unix.trim() !== "") return unix;
+  const legacyUnix = serviceUnitEnvironmentValueOf(contents, "T3CODE_HOME");
+  if (legacyUnix !== undefined && legacyUnix.trim() !== "") return legacyUnix;
   const task = /<Arguments>[^<]* "--base-dir" "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
 }

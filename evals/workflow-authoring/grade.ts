@@ -126,7 +126,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const asked = new Map<string, AgentTurnInput>();
   const agents = WorkflowAgents.of({
     isSettled: Effect.fn("gradeWorkflow.agents.isSettled")(() => Effect.succeed(true)),
-    isRemoteWorkspaceBound: Effect.fn("gradeWorkflow.agents.isRemoteWorkspaceBound")(function* () {
+    isWebCodexBound: Effect.fn("gradeWorkflow.agents.isWebCodexBound")(function* () {
       return yield* Effect.succeed(false);
     }),
     start: Effect.fn("gradeWorkflow.agents.start")(function* (input) {
