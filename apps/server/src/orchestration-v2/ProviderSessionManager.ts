@@ -5,6 +5,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
   ModelSelection,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -1145,6 +1146,9 @@ export const layerWithOptions = (
           );
 
           if (releasedRequests.length === 0) continue;
+          const threadOpt = yield* projectionStore.getThread(threadId).pipe(Effect.option);
+          const isNativeSubagent =
+            Option.isSome(threadOpt) && isProviderNativeSubagentThread(threadOpt.value);
           const records = yield* projectionStore.getThreadRecords(
             threadId,
             ["nodes", "turnItems"],
@@ -1154,7 +1158,40 @@ export const layerWithOptions = (
               turnItemTypes: ["approval_request", "user_input_request"],
             },
           );
+          const DURABLE_APPROVAL_KINDS = new Set([
+            "command",
+            "file-change",
+            "file-read",
+            "mcp-elicitation",
+            "permission",
+          ]);
           for (const request of releasedRequests) {
+            const requestNode = records.nodes.find((node) => node.id === request.nodeId);
+            const preserveAsDurableApproval =
+              (input.reason === "server_shutdown" || input.reason === "runtime_error") &&
+              !isNativeSubagent &&
+              DURABLE_APPROVAL_KINDS.has(request.kind) &&
+              requestNode?.runId !== null &&
+              requestNode?.runId !== undefined;
+            if (preserveAsDurableApproval) {
+              events.push({
+                id: yield* idAllocator.allocate.event({
+                  threadId,
+                  providerSessionId,
+                }),
+                type: "runtime-request.updated",
+                threadId,
+                runId: requestNode.runId,
+                nodeId: request.nodeId,
+                driver: input.entry.runtime.driver,
+                occurredAt: now,
+                payload: {
+                  ...request,
+                  responseCapability: { type: "message" },
+                },
+              });
+              continue;
+            }
             events.push({
               id: yield* idAllocator.allocate.event({
                 threadId,
@@ -1176,7 +1213,6 @@ export const layerWithOptions = (
               },
             });
 
-            const requestNode = records.nodes.find((node) => node.id === request.nodeId);
             if (requestNode !== undefined) {
               events.push({
                 id: yield* idAllocator.allocate.event({

@@ -4774,6 +4774,14 @@
   "f8fde2e549c61546": "Adresse de la page ouverte par votre navigateur",
   "d9f6244b252d11f6": "Terminer la connexion",
   "8aecbd38f1facf71": "Autorisez l’accès dans votre navigateur. Il ouvre ensuite une page qui peut ne pas se charger : copiez l’adresse de cette page et collez-la ici.",
+  "d25661576338fcf0": "Needs you",
+  "e0d6157fbd298484": "Hide snoozed",
+  "c6cc3a595be18ab3": "{count} snoozed",
+  "17cc54a6a52ba84c": "All items snoozed",
+  "f6ae04b1cef9f3d6": "Approval",
+  "81aa190c18a38049": "Input",
+  "8cb7be05278796e8": "Stalled",
+  "5c391231edd0d3b6": "Blocked",
   "12ba9fa1445f92a2": "Travail des sous-agents",
   "4740c38b2edd194d": "Lecture seule. Ces sous-agents ne peuvent pas recevoir de messages.",
   "5a0125dd9241cdec": "Chargement…",
@@ -6164,5 +6172,7 @@
   "ad208e3e32c85029": "Tout masquer",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Appels d’outils dans la discussion",
-  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours."
+  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours.",
+  "b3a52e2cf773c4ef": "Réactiver",
+  "ef27c4211844aef9": "Mettre en veille"
 }

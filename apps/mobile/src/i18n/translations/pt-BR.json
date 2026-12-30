@@ -4774,6 +4774,14 @@
   "f8fde2e549c61546": "Endereço da página que o navegador abriu",
   "d9f6244b252d11f6": "Concluir login",
   "8aecbd38f1facf71": "Aprove o acesso no navegador. Depois ele abre uma página que pode não carregar: copie o endereço dessa página e cole aqui.",
+  "d25661576338fcf0": "Needs you",
+  "e0d6157fbd298484": "Hide snoozed",
+  "c6cc3a595be18ab3": "{count} snoozed",
+  "17cc54a6a52ba84c": "All items snoozed",
+  "f6ae04b1cef9f3d6": "Approval",
+  "81aa190c18a38049": "Input",
+  "8cb7be05278796e8": "Stalled",
+  "5c391231edd0d3b6": "Blocked",
   "12ba9fa1445f92a2": "Trabalho de subagentes",
   "4740c38b2edd194d": "Somente leitura. Estes subagentes não aceitam mensagens.",
   "5a0125dd9241cdec": "Carregando…",
@@ -6164,5 +6172,7 @@
   "ad208e3e32c85029": "Ocultar todas",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Chamadas de ferramentas no chat",
-  "8d545d54c0a9e950": "Oculta os comandos, edições e pesquisas que os agentes executam. \"Ocultar bem-sucedidas\" mantém as falhas. Zen mostra só as respostas finais. Aprovações, perguntas e erros sempre aparecem."
+  "8d545d54c0a9e950": "Oculta os comandos, edições e pesquisas que os agentes executam. \"Ocultar bem-sucedidas\" mantém as falhas. Zen mostra só as respostas finais. Aprovações, perguntas e erros sempre aparecem.",
+  "b3a52e2cf773c4ef": "Reativar",
+  "ef27c4211844aef9": "Adiar"
 }

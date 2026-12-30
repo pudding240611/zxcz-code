@@ -220,6 +220,12 @@ export const layerExecutor: Layer.Layer<
                 ? {}
                 : { unheldQueuedRunIds: effect.request.unheldQueuedRunIds }),
               ...(effect.request.cause === undefined ? {} : { cause: effect.request.cause }),
+              ...(effect.request.resumedRequestId === undefined
+                ? {}
+                : { resumedRequestId: effect.request.resumedRequestId }),
+              ...(effect.request.approvalDecisionSummary === undefined
+                ? {}
+                : { approvalDecisionSummary: effect.request.approvalDecisionSummary }),
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),

@@ -2,6 +2,9 @@ import type {
   EnvironmentId,
   ScopedThreadRef,
   ThreadId,
+  OrchestrationV2NeedsYouReason,
+  OrchestrationV2PendingRuntimeRequestSummary,
+  OrchestrationV2RemoteStopStatus,
   OrchestrationV2ThreadProjection,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2UserInputQuestion,
@@ -540,8 +543,12 @@ export function derivePendingThreadRequests(
       ...(item?.type === "approval_request" && item.options !== undefined
         ? { options: item.options }
         : {}),
-      responseCapability: responseCapability === "live" ? "live" : "not_resumable",
-      ...(request.responseCapability.type === "live" && request.responseCapability.supportsFeedback
+      responseCapability:
+        responseCapability === "live" || responseCapability === "message"
+          ? "live"
+          : "not_resumable",
+      ...(request.responseCapability.type === "message" ||
+      (request.responseCapability.type === "live" && request.responseCapability.supportsFeedback)
         ? { supportsFeedback: true }
         : {}),
     });
@@ -661,4 +668,104 @@ export function createChildThreadApprovalsAtom(input: {
   });
   const empty = Atom.make<ReadonlyArray<ChildThreadApproval>>([]);
   return (ref: ScopedThreadRef | null) => (ref === null ? empty : family(threadKey(ref)));
+}
+
+export interface NeedsYouThreadInput {
+  readonly id: ThreadId;
+  readonly environmentId: EnvironmentId;
+  readonly title: string;
+  readonly archivedAt?: string | null | undefined;
+  readonly deletedAt?: string | null | undefined;
+  readonly snoozedUntil?: string | null | undefined;
+  readonly updatedAt: string;
+  readonly pendingRuntimeRequest?: OrchestrationV2PendingRuntimeRequestSummary | null | undefined;
+  readonly lastErrorCode?: string | null | undefined;
+  readonly remoteStopStatus?: OrchestrationV2RemoteStopStatus | null | undefined;
+  readonly source?:
+    | {
+        readonly pendingRuntimeRequest?:
+          | OrchestrationV2PendingRuntimeRequestSummary
+          | null
+          | undefined;
+        readonly lastErrorCode?: string | null | undefined;
+        readonly remoteStopStatus?: OrchestrationV2RemoteStopStatus | null | undefined;
+      }
+    | undefined;
+}
+
+export interface NeedsYouQueueItem {
+  readonly threadId: ThreadId;
+  readonly environmentId: EnvironmentId;
+  readonly title: string;
+  readonly reasons: ReadonlyArray<OrchestrationV2NeedsYouReason>;
+  readonly snoozed: boolean;
+  readonly snoozedUntil: string | null;
+  readonly updatedAt: string;
+}
+
+export interface NeedsYouQueuePartition {
+  readonly active: ReadonlyArray<NeedsYouQueueItem>;
+  readonly snoozed: ReadonlyArray<NeedsYouQueueItem>;
+}
+
+function deriveThreadNeedsYouReasons(
+  thread: NeedsYouThreadInput,
+): ReadonlyArray<OrchestrationV2NeedsYouReason> {
+  const pendingRuntimeRequest =
+    thread.source?.pendingRuntimeRequest ?? thread.pendingRuntimeRequest ?? null;
+  const lastErrorCode = thread.source?.lastErrorCode ?? thread.lastErrorCode ?? null;
+  const remoteStopStatus = thread.source?.remoteStopStatus ?? thread.remoteStopStatus ?? null;
+  const reasons: Array<OrchestrationV2NeedsYouReason> = [];
+  if (pendingRuntimeRequest != null) {
+    reasons.push(
+      pendingRuntimeRequest.kind === "user_input" ? "pending_user_input" : "pending_approval",
+    );
+  }
+  if (lastErrorCode === "stalled_terminal") {
+    reasons.push("stalled_escalation");
+  }
+  if (remoteStopStatus?.needsAttention === true) {
+    reasons.push("human_blocked");
+  }
+  return reasons;
+}
+
+export function buildNeedsYouQueue(
+  threads: ReadonlyArray<NeedsYouThreadInput>,
+  nowMs: number,
+): NeedsYouQueuePartition {
+  const active: Array<NeedsYouQueueItem> = [];
+  const snoozed: Array<NeedsYouQueueItem> = [];
+
+  for (const thread of threads) {
+    if (thread.archivedAt != null || thread.deletedAt != null) continue;
+    const reasons = deriveThreadNeedsYouReasons(thread);
+    if (reasons.length === 0) continue;
+
+    const snoozedUntil = thread.snoozedUntil ?? null;
+    const snoozedUntilMs = snoozedUntil === null ? Number.NaN : Date.parse(snoozedUntil);
+    const isSnoozed = Number.isFinite(snoozedUntilMs) && snoozedUntilMs > nowMs;
+
+    const item: NeedsYouQueueItem = {
+      threadId: thread.id,
+      environmentId: thread.environmentId,
+      title: thread.title,
+      reasons,
+      snoozed: isSnoozed,
+      snoozedUntil: isSnoozed ? snoozedUntil : null,
+      updatedAt: thread.updatedAt,
+    };
+    if (isSnoozed) {
+      snoozed.push(item);
+    } else {
+      active.push(item);
+    }
+  }
+
+  const byUpdatedDesc = (a: NeedsYouQueueItem, b: NeedsYouQueueItem) =>
+    Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  active.sort(byUpdatedDesc);
+  snoozed.sort(byUpdatedDesc);
+
+  return { active, snoozed };
 }

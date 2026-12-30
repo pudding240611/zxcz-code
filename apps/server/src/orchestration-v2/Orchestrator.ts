@@ -68,6 +68,8 @@ import {
   type OrchestrationV2RemoteStopStatus,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RemoteTaskChild,
+  type OrchestrationV2RuntimeRequest,
+  type RuntimeRequestId,
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -13114,10 +13116,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: runtimeRequest.responseCapability.reason,
         });
       }
+      const supportsDurableFeedback =
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind !== "user_input";
       if (
         command.feedback !== undefined &&
-        (runtimeRequest.responseCapability.type !== "live" ||
-          !runtimeRequest.responseCapability.supportsFeedback ||
+        ((!supportsDurableFeedback &&
+          (runtimeRequest.responseCapability.type !== "live" ||
+            !runtimeRequest.responseCapability.supportsFeedback)) ||
           runtimeRequest.kind === "user_input" ||
           command.decision !== "decline" ||
           !command.feedback.trim())
@@ -13177,6 +13183,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const replies: string[] = [];
       if (
         runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind === "user_input" &&
         resolvedNodeStatus !== "cancelled"
       ) {
         if (approvalTurnItem?.type !== "user_input_request") {
@@ -13396,8 +13403,129 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
-      if (runtimeRequest.responseCapability.type === "message") {
-        if (resolvedNodeStatus === "cancelled") return;
+      const buildDurableApprovalSummary = (
+        resolvedApprovals: ReadonlyArray<{
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+        }>,
+      ): string => {
+        const lines: Array<string> = [];
+        for (const item of resolvedApprovals) {
+          lines.push(
+            `[Durable Approval Decision] Request ${item.id} (${item.kind}): ${item.decision}.`,
+          );
+          if (item.feedback !== undefined && item.feedback.trim().length > 0) {
+            lines.push(`Feedback: ${item.feedback.trim()}`);
+          }
+          if (item.answers !== undefined && Object.keys(item.answers).length > 0) {
+            const formattedAnswers = Object.entries(item.answers)
+              .map(
+                ([key, value]) =>
+                  `${key}: ${Array.isArray(value) ? value.join(", ") : String(value)}`,
+              )
+              .join("; ");
+            lines.push(`Answers: ${formattedAnswers}`);
+          }
+        }
+        const anyDeclined = resolvedApprovals.some(
+          (item) => item.decision === "decline" || item.decision === "cancel",
+        );
+        lines.push(
+          anyDeclined
+            ? "One or more actions were declined or cancelled. Acknowledge every decision above and proceed without running declined actions."
+            : "All pending actions were approved. Resume where you left off using these decisions.",
+        );
+        return lines.join("\n");
+      };
+      const collectResolvedDurableApprovalsForRun = (
+        records: {
+          readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+          readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+        },
+        sourceRunId: RunId,
+        currentOverride?: {
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+        },
+      ) => {
+        const nodeRunIdByNodeId = new Map(records.nodes.map((node) => [node.id, node.runId]));
+        const collected: Array<{
+          readonly id: RuntimeRequestId;
+          readonly kind: OrchestrationV2RuntimeRequest["kind"];
+          readonly decision: string;
+          readonly feedback?: string;
+          readonly answers?: Readonly<Record<string, unknown>>;
+          readonly sortKey: number;
+        }> = [];
+        for (const req of records.runtimeRequests) {
+          if (req.id === currentOverride?.id) continue;
+          if (
+            req.kind === "user_input" ||
+            req.responseCapability.type !== "message" ||
+            req.status !== "resolved" ||
+            req.decision === undefined
+          ) {
+            continue;
+          }
+          if (nodeRunIdByNodeId.get(req.nodeId) !== sourceRunId) continue;
+          collected.push({
+            id: req.id,
+            kind: req.kind,
+            decision: req.decision,
+            ...(req.feedback === undefined ? {} : { feedback: req.feedback }),
+            ...(req.answers === undefined ? {} : { answers: req.answers }),
+            sortKey: DateTime.toEpochMillis(req.createdAt),
+          });
+        }
+        if (currentOverride !== undefined) {
+          collected.push({
+            ...currentOverride,
+            sortKey: DateTime.toEpochMillis(runtimeRequest.createdAt),
+          });
+        }
+        collected.sort((a, b) => a.sortKey - b.sortKey || a.id.localeCompare(b.id));
+        return collected;
+      };
+      if (
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind === "user_input"
+      ) {
+        const liveRecords = yield* projectionStore
+          .getThreadRecords(command.threadId, ["runs", "nodes", "runtimeRequests"])
+          .pipe(mapDispatchError(command));
+        const hasOtherPendingRequests = liveRecords.runtimeRequests.some(
+          (candidate) => candidate.id !== command.requestId && candidate.status === "pending",
+        );
+        const sourceRunId = context.node?.runId ?? latestExecutedRun(liveRecords.runs)?.id;
+        const priorDurableApprovals =
+          !hasOtherPendingRequests && sourceRunId !== undefined
+            ? collectResolvedDurableApprovalsForRun(liveRecords, sourceRunId)
+            : [];
+        if (resolvedNodeStatus === "cancelled") {
+          if (priorDurableApprovals.length > 0 && sourceRunId !== undefined) {
+            yield* Ref.update(effects, (existing) => [
+              ...existing,
+              {
+                id: `effect:approval-resume:${sourceRunId}:${command.requestId}`,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                request: {
+                  type: "provider-runtime.continue",
+                  sourceRunId,
+                  resumedRequestId: command.requestId,
+                  approvalDecisionSummary: buildDurableApprovalSummary(priorDurableApprovals),
+                },
+              } satisfies PendingOrchestrationEffectV2,
+            ]);
+          }
+          return;
+        }
         let dispatchMode: Extract<
           OrchestrationV2Command,
           { type: "message.dispatch" }
@@ -13431,12 +13559,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             dispatchMode = { type: "steer_active", targetRunId: activeRun.id };
           }
         }
+        const combinedText =
+          priorDurableApprovals.length > 0
+            ? `${buildDurableApprovalSummary(priorDurableApprovals)}\n\n${replies.join("\n\n")}`
+            : replies.join("\n\n");
         const answer = {
           type: "message.dispatch" as const,
           commandId: command.commandId,
           threadId: command.threadId,
           messageId: MessageId.make(`async-answer:${command.requestId}`),
-          text: replies.join("\n\n"),
+          text: combinedText,
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
           createdBy: "user" as const,
           creationSource: "server" as const,
@@ -13444,6 +13576,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
         yield* dispatchMessage(answer, events, effects, { preserveQueueHold: true });
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
+      }
+      if (
+        runtimeRequest.responseCapability.type === "message" &&
+        runtimeRequest.kind !== "user_input"
+      ) {
+        if (command.decision === undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Durable approval resolution requires an explicit decision.",
+          });
+        }
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        if (thread.snoozedUntil != null) {
+          yield* emitEvent({
+            type: "thread.unsnoozed",
+            threadId: command.threadId,
+            providerInstanceId: thread.providerInstanceId,
+            occurredAt: now,
+            payload: { ...thread, snoozedUntil: null, snoozedAt: null, updatedAt: now },
+          });
+        }
+        const liveRecords = yield* projectionStore
+          .getThreadRecords(command.threadId, ["runs", "nodes", "runtimeRequests"])
+          .pipe(mapDispatchError(command));
+        const hasOtherPendingRequests = liveRecords.runtimeRequests.some(
+          (candidate) => candidate.id !== command.requestId && candidate.status === "pending",
+        );
+        if (hasOtherPendingRequests) return;
+        const sourceRunId = context.node?.runId ?? latestExecutedRun(liveRecords.runs)?.id;
+        if (sourceRunId === undefined) return;
+        const resolvedApprovals = collectResolvedDurableApprovalsForRun(liveRecords, sourceRunId, {
+          id: command.requestId,
+          kind: runtimeRequest.kind,
+          decision: command.decision,
+          ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
+          ...(answers === undefined ? {} : { answers }),
+        });
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:approval-resume:${sourceRunId}:${command.requestId}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-runtime.continue",
+              sourceRunId,
+              resumedRequestId: command.requestId,
+              approvalDecisionSummary: buildDurableApprovalSummary(resolvedApprovals),
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+        return;
       }
       if (providerSessionId === null) return;
       if (runtimeRequest.kind === "user_input" && resolvedNodeStatus === "completed") {
