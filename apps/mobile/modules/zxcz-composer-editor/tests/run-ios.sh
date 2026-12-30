@@ -10,9 +10,9 @@ python3 - "$module_dir" "$output/main.swift" <<'PYTHON'
 import sys
 from pathlib import Path
 module = Path(sys.argv[1])
-source = (module / "ios/T3ComposerEditorView.swift").read_text()
+source = (module / "ios/ZxczComposerEditorView.swift").read_text()
 source = source.replace("import ExpoModulesCore\n", "")
-clipboard = (module / "ios/T3ComposerClipboard.swift").read_text()
+clipboard = (module / "ios/ZxczComposerClipboard.swift").read_text()
 clipboard = clipboard.replace("import UIKit\n", "")
 stubs = """
 public final class AppContext {}

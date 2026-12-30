@@ -107,7 +107,7 @@ final class ZxczSidebarTabBarView: ExpoView, UITabBarDelegate {
   }
 
   private func prepareItems() {
-    let iconBundle = Bundle(for: Self.self).url(forResource: "T3NativeControlIcons", withExtension: "bundle").flatMap(Bundle.init(url:))
+    let iconBundle = Bundle(for: Self.self).url(forResource: "ZxczNativeControlIcons", withExtension: "bundle").flatMap(Bundle.init(url:))
     let pullRequestIcon = UIImage(named: "pull-request", in: iconBundle, compatibleWith: nil)?.withRenderingMode(.alwaysTemplate)
     let labels = [
       "threads": "Chats", "pullRequests": "PRs", "issues": "Issues", "workflows": "Workflows",

@@ -27,7 +27,7 @@ final class ZxczTunnelWebView: ExpoView, WKNavigationDelegate {
   func setEnvironment(_ environmentId: String) {
     guard self.environmentId == nil else { return }
     self.environmentId = environmentId
-    T3EnvironmentProxy.forEnvironment(environmentId).attach(self) { [weak self] port in
+    ZxczEnvironmentProxy.forEnvironment(environmentId).attach(self) { [weak self] port in
       self?.proxyPort = port
       self?.attachWebView()
     }
@@ -36,7 +36,7 @@ final class ZxczTunnelWebView: ExpoView, WKNavigationDelegate {
   private func attachWebView() {
     guard webView == nil, let proxyPort, let environmentId else { return }
     let configuration = WKWebViewConfiguration()
-    configuration.websiteDataStore = T3EnvironmentProxy.forEnvironment(environmentId)
+    configuration.websiteDataStore = ZxczEnvironmentProxy.forEnvironment(environmentId)
       .store(proxyPort: proxyPort)
     configuration.preferences.isFraudulentWebsiteWarningEnabled = false
     let webView = WKWebView(frame: bounds, configuration: configuration)
@@ -147,7 +147,7 @@ final class ZxczTunnelWebView: ExpoView, WKNavigationDelegate {
   // After a failed load the webview may show no page or the previous one, so retry what failed.
   func reload() {
     guard let environmentId else { return reloadPage() }
-    T3EnvironmentProxy.forEnvironment(environmentId).ensureListening { [weak self] _ in
+    ZxczEnvironmentProxy.forEnvironment(environmentId).ensureListening { [weak self] _ in
       self?.reloadPage()
     }
   }
@@ -261,7 +261,7 @@ final class ZxczTunnelWebView: ExpoView, WKNavigationDelegate {
       "url": failingUrl ?? "",
       "debug": "\(error.domain) \(error.code), port \(proxyPort.map(String.init) ?? "none"), " + T3TunnelDiagnostics.shared.summary,
       "cause": environmentId
-        .flatMap { T3EnvironmentProxy.forEnvironment($0).lastFailure?.rawValue } ?? "",
+        .flatMap { ZxczEnvironmentProxy.forEnvironment($0).lastFailure?.rawValue } ?? "",
     ])
   }
 }
@@ -270,12 +270,12 @@ final class ZxczTunnelWebView: ExpoView, WKNavigationDelegate {
 /// it down, and one in-memory data store pointed at it, so cookies survive closing or maximizing a
 /// page and never reach another environment's pages. A store saved on disk kept an old launch's
 /// proxy port on devices. Access requests go to the newest live view. Main thread only.
-private final class T3EnvironmentProxy {
-  nonisolated(unsafe) private static var proxies: [String: T3EnvironmentProxy] = [:]
+private final class ZxczEnvironmentProxy {
+  nonisolated(unsafe) private static var proxies: [String: ZxczEnvironmentProxy] = [:]
 
   nonisolated(unsafe) private static var foregroundObserver: NSObjectProtocol?
 
-  static func forEnvironment(_ environmentId: String) -> T3EnvironmentProxy {
+  static func forEnvironment(_ environmentId: String) -> ZxczEnvironmentProxy {
     if let proxy = proxies[environmentId] { return proxy }
     // A real device can drop listening sockets while the app is suspended; the simulator never does.
     foregroundObserver = foregroundObserver ?? NotificationCenter.default.addObserver(
@@ -283,7 +283,7 @@ private final class T3EnvironmentProxy {
     ) { _ in
       for proxy in proxies.values { proxy.ensureListening { _ in } }
     }
-    let proxy = T3EnvironmentProxy()
+    let proxy = ZxczEnvironmentProxy()
     proxies[environmentId] = proxy
     return proxy
   }

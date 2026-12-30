@@ -14,7 +14,11 @@ import android.content.Intent
  */
 class WidgetExpiryReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+    if (
+      intent.action == Intent.ACTION_BOOT_COMPLETED ||
+      intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+    ) {
+      migrateLegacyPreferences(context)
       val stored = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
       for ((name, value) in stored.all) {
         val deadlines = (value as? String)?.split(',')?.mapNotNull { it.toLongOrNull() }
@@ -24,8 +28,11 @@ class WidgetExpiryReceiver : BroadcastReceiver() {
       }
       return
     }
-    val name = intent.getStringExtra(EXTRA_NAME) ?: return
-    val remaining = intent.getLongArrayExtra(EXTRA_DEADLINES) ?: LongArray(0)
+    val name = intent.getStringExtra(EXTRA_NAME) ?: intent.getStringExtra(LEGACY_EXTRA_NAME) ?: return
+    val remaining =
+      intent.getLongArrayExtra(EXTRA_DEADLINES)
+        ?: intent.getLongArrayExtra(LEGACY_EXTRA_DEADLINES)
+        ?: LongArray(0)
     refresh(context, name)
     schedule(context, name, remaining)
   }
@@ -46,6 +53,25 @@ class WidgetExpiryReceiver : BroadcastReceiver() {
     private const val EXTRA_NAME = "expo.modules.zxczwidgetexpiry.NAME"
     private const val EXTRA_DEADLINES = "expo.modules.zxczwidgetexpiry.DEADLINES"
     private const val PREFERENCES = "expo.modules.zxczwidgetexpiry.DEADLINES"
+    private const val LEGACY_EXTRA_NAME = "expo.modules.t3widgetexpiry.NAME"
+    private const val LEGACY_EXTRA_DEADLINES = "expo.modules.t3widgetexpiry.DEADLINES"
+    private const val LEGACY_PREFERENCES = "expo.modules.t3widgetexpiry.DEADLINES"
+
+    private fun migrateLegacyPreferences(context: Context) {
+      val legacy = context.getSharedPreferences(LEGACY_PREFERENCES, Context.MODE_PRIVATE)
+      val entries = legacy.all
+      if (entries.isEmpty()) return
+      val current = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+      val editor = current.edit()
+      for ((name, value) in entries) {
+        if (value is String && !current.contains(name)) {
+          editor.putString(name, value)
+        }
+      }
+      if (editor.commit()) {
+        legacy.edit().clear().apply()
+      }
+    }
 
     fun schedule(context: Context, name: String, deadlines: LongArray) {
       val alarms = context.getSystemService(AlarmManager::class.java)
