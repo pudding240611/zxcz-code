@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { stripEncodedImageIccProfile } from "./imageCanvas";
 import {
   compressImageForStash,
   compressImageToByteLimit,
@@ -634,4 +635,58 @@ describe("snapshot coordinates after compression", () => {
       expect(source.accessibility).toMatchObject({ imageSize: { width: 2560, height: 1600 } });
     },
   );
+});
+
+describe("stripEncodedImageIccProfile", () => {
+  it("strips APP2 ICC_PROFILE segments from JPEG while preserving SOS entropy stream", () => {
+    const iccPayload = new TextEncoder().encode("ICC_PROFILE\0\x01\x01SkiaSRGB");
+    const app2 = new Uint8Array(4 + iccPayload.length);
+    app2[0] = 0xff;
+    app2[1] = 0xe2;
+    app2[2] = ((iccPayload.length + 2) >> 8) & 0xff;
+    app2[3] = (iccPayload.length + 2) & 0xff;
+    app2.set(iccPayload, 4);
+
+    const sos = new Uint8Array([0xff, 0xda, 0x00, 0x04, 0x01, 0x02, 0xaa, 0xbb, 0xff, 0xd9]);
+    const jpeg = new Uint8Array(2 + app2.length + sos.length);
+    jpeg[0] = 0xff;
+    jpeg[1] = 0xd8;
+    jpeg.set(app2, 2);
+    jpeg.set(sos, 2 + app2.length);
+
+    const stripped = stripEncodedImageIccProfile(jpeg, "image/jpeg");
+    expect(stripped).not.toBeNull();
+    expect(new TextDecoder("latin1").decode(stripped!)).not.toContain("ICC_PROFILE\0");
+    expect(Array.from(stripped!)).toEqual([0xff, 0xd8, ...sos]);
+  });
+
+  it("strips ICCP chunk from WebP, updates RIFF length, and clears VP8X ICC flag", () => {
+    const makeChunk = (fourcc: string, payload: Uint8Array) => {
+      const pad = payload.length % 2;
+      const out = new Uint8Array(8 + payload.length + pad);
+      out.set(new TextEncoder().encode(fourcc), 0);
+      new DataView(out.buffer).setUint32(4, payload.length, true);
+      out.set(payload, 8);
+      return out;
+    };
+    const vp8x = makeChunk("VP8X", new Uint8Array([0x30, 0, 0, 0, 1, 0, 0, 1, 0, 0])); // ICC(0x20) | ALPH(0x10)
+    const iccp = makeChunk("ICCP", new TextEncoder().encode("SkiaSRGB"));
+    const vp8 = makeChunk("VP8 ", new Uint8Array([1, 2, 3]));
+    const bodyLen = 4 + vp8x.length + iccp.length + vp8.length;
+    const webp = new Uint8Array(8 + bodyLen);
+    webp.set(new TextEncoder().encode("RIFF"), 0);
+    new DataView(webp.buffer).setUint32(4, bodyLen, true);
+    webp.set(new TextEncoder().encode("WEBP"), 8);
+    webp.set(vp8x, 12);
+    webp.set(iccp, 12 + vp8x.length);
+    webp.set(vp8, 12 + vp8x.length + iccp.length);
+
+    const stripped = stripEncodedImageIccProfile(webp, "image/webp");
+    expect(stripped).not.toBeNull();
+    expect(new TextDecoder("latin1").decode(stripped!)).not.toContain("ICCP");
+    const view = new DataView(stripped!.buffer, stripped!.byteOffset, stripped!.byteLength);
+    expect(view.getUint32(4, true)).toBe(stripped!.length - 8);
+    // VP8X flags: ICC(0x20) cleared, ALPH(0x10) preserved.
+    expect(stripped![20]).toBe(0x10);
+  });
 });

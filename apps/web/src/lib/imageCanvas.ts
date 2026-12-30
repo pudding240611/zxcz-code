@@ -45,6 +45,118 @@ export function createCanvas(
   return { canvas, context };
 }
 
+const JPEG_ICC_PREFIX = [
+  0x49, 0x43, 0x43, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0x00,
+] as const;
+
+function hasBytesAt(bytes: Uint8Array, offset: number, expected: readonly number[]): boolean {
+  if (offset + expected.length > bytes.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (bytes[offset + i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+function concatChunks(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function stripJpegIccProfile(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  const kept: Uint8Array[] = [bytes.subarray(0, 2)];
+  let offset = 2;
+  let removed = false;
+
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) return null;
+    const markerStart = offset;
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.length) return null;
+    const marker = bytes[offset]!;
+    offset += 1;
+
+    // SOS or EOI: keep the remainder (entropy stream + EOI) verbatim.
+    if (marker === 0xda || marker === 0xd9) {
+      kept.push(bytes.subarray(markerStart));
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      kept.push(bytes.subarray(markerStart, offset));
+      continue;
+    }
+    if (offset + 2 > bytes.length) return null;
+    const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
+    const segEnd = offset + segLen;
+    if (segLen < 2 || segEnd > bytes.length) return null;
+
+    if (marker === 0xe2 && segLen >= 14 && hasBytesAt(bytes, offset + 2, JPEG_ICC_PREFIX)) {
+      removed = true;
+    } else {
+      kept.push(bytes.subarray(markerStart, segEnd));
+    }
+    offset = segEnd;
+  }
+
+  return removed ? concatChunks(kept) : null;
+}
+
+function stripWebpIccProfile(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
+  if (bytes.length < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x57454250) return null;
+  const riffSize = view.getUint32(4, true);
+  const riffEnd = Math.min(bytes.length, 8 + riffSize);
+
+  const kept: Uint8Array[] = [];
+  let offset = 12;
+  let removed = false;
+
+  while (offset + 8 <= riffEnd) {
+    const fourcc = view.getUint32(offset);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const paddedEnd = offset + 8 + chunkSize + (chunkSize % 2);
+    if (paddedEnd > riffEnd) return null;
+
+    if (fourcc === 0x49434350) {
+      removed = true;
+    } else if (fourcc === 0x56503858 && chunkSize === 10) {
+      const vp8x = bytes.slice(offset, paddedEnd);
+      // Clear ICCP feature flag (bit 5 = 0x20) in VP8X payload byte 0.
+      vp8x[8] = vp8x[8]! & ~0x20;
+      kept.push(vp8x);
+    } else {
+      kept.push(bytes.subarray(offset, paddedEnd));
+    }
+    offset = paddedEnd;
+  }
+
+  if (!removed) return null;
+  const bodyLength = 4 + kept.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const header = new Uint8Array(12);
+  const headerView = new DataView(header.buffer);
+  headerView.setUint32(0, 0x52494646);
+  headerView.setUint32(4, bodyLength, true);
+  headerView.setUint32(8, 0x57454250);
+  return concatChunks([header, ...kept]);
+}
+
+/** Strips encoder-injected ICC profiles (e.g. Chromium Skia sRGB ICC in JPEG APP2 / WebP ICCP). */
+export function stripEncodedImageIccProfile(
+  bytes: Uint8Array,
+  mimeType: string,
+): Uint8Array<ArrayBuffer> | null {
+  if (mimeType === "image/jpeg") return stripJpegIccProfile(bytes);
+  if (mimeType === "image/webp") return stripWebpIccProfile(bytes);
+  return null;
+}
+
 export const encodeCanvasOnThisThread: EncodeCanvas = async (
   canvas,
   _colorSpace,
@@ -57,7 +169,13 @@ export const encodeCanvasOnThisThread: EncodeCanvas = async (
   } else {
     blob = await (canvas as OffscreenCanvas).convertToBlob({ type: mimeType, quality });
   }
-  return blob?.type === mimeType ? blob : null;
+  if (blob?.type !== mimeType) return null;
+  if (mimeType === "image/jpeg" || mimeType === "image/webp") {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const stripped = stripEncodedImageIccProfile(bytes, mimeType);
+    if (stripped) return new Blob([stripped], { type: mimeType });
+  }
+  return blob;
 };
 
 /**
