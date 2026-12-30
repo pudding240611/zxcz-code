@@ -56,8 +56,6 @@ export class ProjectAccessDeniedError extends Schema.TaggedError<ProjectAccessDe
   }
 }
 
-export const isProjectAccessDeniedError = Schema.is(ProjectAccessDeniedError);
-
 const DECISION_PRECEDENCE: Readonly<Record<ProjectAccessDecision, number>> = {
   deny: 2,
   ask: 1,
@@ -94,7 +92,7 @@ export interface ProjectProviderAccessInput {
   readonly skipInstanceEnablementCheck?: boolean | undefined;
 }
 
-export function resolveEffectiveDriver(
+function resolveEffectiveDriver(
   settings: ServerSettings | undefined,
   providerInstanceId?: ProviderInstanceId,
   driverKind?: ProviderDriverKind,

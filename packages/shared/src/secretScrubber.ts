@@ -713,7 +713,7 @@ const GENERIC_ENTROPY_ASSIGN_RE =
 const COMMON_PLACEHOLDER_RE =
   /^(?:example|changeme|placeholder|dummy|sample|test[_-]?|your[_-]?|replace[_-]?me|insert[_-]?here|todo|fixme|none|null|undefined|true|false|redacted|xxx+|000+|123456)/i;
 
-export function shannonEntropy(value: string): number {
+function shannonEntropy(value: string): number {
   if (value.length === 0) return 0;
   const counts = new Map<string, number>();
   for (let i = 0; i < value.length; i += 1) {
