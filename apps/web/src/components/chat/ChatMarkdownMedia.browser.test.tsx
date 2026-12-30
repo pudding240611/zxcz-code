@@ -139,9 +139,11 @@ describe("external markdown media privacy gate", () => {
     await userEvent.click(
       screen.getByRole("button", { name: "Load external image from tracker.example" }),
     );
-    const img = screen.container.querySelector("img");
-    expect(img).not.toBeNull();
-    expect(img?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    await vi.waitFor(() => {
+      const img = screen.container.querySelector("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    });
   });
 
   it("renders gate children only after click", async () => {
@@ -158,6 +160,8 @@ describe("external markdown media privacy gate", () => {
     await userEvent.click(
       screen.getByRole("button", { name: "Load external video from cdn.example" }),
     );
-    expect(screen.container.querySelector('[data-loaded="yes"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-loaded="yes"]')).not.toBeNull();
+    });
   });
 });
