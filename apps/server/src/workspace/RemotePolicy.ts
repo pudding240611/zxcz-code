@@ -4777,9 +4777,27 @@ export function workspacePolicy(binding: RemoteBinding) {
     }
     return redactLeaf(text, mode, false);
   };
-  const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode) =>
-    mapTree(value, (key, v) => {
+  const redactValue = (value: unknown, reversible: boolean, mode: RemoteRedactionMode): unknown => {
+    const visit = (key: string, v: unknown, depth: number): unknown => {
+      if (depth > 64) return deny();
       if (BLOCKED_RESPONSE_KEY.test(key)) return deny();
+      if (Array.isArray(v)) {
+        return v.map((item) => visit(key, item, depth + 1));
+      }
+      if (v !== null && typeof v === "object") {
+        const out: Record<string, unknown> = {};
+        const seenKeys = new Set<string>();
+        for (const [childKey, childValue] of Object.entries(v)) {
+          if (BLOCKED_RESPONSE_KEY.test(childKey)) return deny();
+          const redactedKey = redactText(childKey, false, "strict");
+          if (seenKeys.has(redactedKey)) {
+            return deny();
+          }
+          seenKeys.add(redactedKey);
+          out[redactedKey] = visit(childKey, childValue, depth + 1);
+        }
+        return out;
+      }
       if (typeof v !== "string") return v;
       if (METADATA_RESPONSE_KEY.test(key)) return IRREVERSIBLE_REDACTED;
       // A read response also carries diagnostics and routing metadata.
@@ -4787,7 +4805,9 @@ export function workspacePolicy(binding: RemoteBinding) {
       const fieldReversible = reversible && isContentField;
       const fieldMode: RemoteRedactionMode = isContentField ? mode : "strict";
       return redactText(v, fieldReversible, fieldMode);
-    });
+    };
+    return visit("", value, 0);
+  };
   const allowed = (name: string) =>
     read.has(name) ||
     (binding.access === "write" && (edit.has(name) || execute.has(name) || jobControl.has(name)));
@@ -5893,7 +5913,12 @@ export function createMcpHttpClient(clientInput: {
           pendingCarriageReturn = true;
           chunk = chunk.slice(0, -1);
         }
-        buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        const normalizedChunk = chunk.replace(/\r\n/g, "\n");
+        if (normalizedChunk.includes("\r") || (part.done && pendingCarriageReturn)) {
+          emitMetrics(false, "protocol_error");
+          return deny();
+        }
+        buffer += normalizedChunk;
         let separator = buffer.indexOf("\n\n");
         while (separator !== -1) {
           const eventText = buffer.slice(0, separator);

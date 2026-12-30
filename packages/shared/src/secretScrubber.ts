@@ -18,6 +18,11 @@ const SENSITIVE_HEADER_NAMES = [
   "set-cookie",
   "cf-access-client-secret",
   "cf-access-jwt-assertion",
+  "cf-connecting-ip",
+  "cf-ipcountry",
+  "x-forwarded-for",
+  "accept-language",
+  "user-agent",
   "x-api-key",
   "x-auth-token",
   "x-session-token",
@@ -32,6 +37,11 @@ const SENSITIVE_HEADER_KEYWORDS: ReadonlyArray<string> = [
   "authorization",
   "cookie",
   "cf-access",
+  "cf-connecting-ip",
+  "cf-ipcountry",
+  "x-forwarded-for",
+  "accept-language",
+  "user-agent",
   "x-api-key",
   "x-auth-token",
   "x-session-token",
@@ -77,6 +87,8 @@ const KNOWN_TOKEN_KEYWORDS: ReadonlyArray<string> = [
   "ASIA",
   "AIDA",
   "AROA",
+  "LTAI",
+  "AKID",
   "dop_v1_",
   "doo_v1_",
   "dor_v1_",
@@ -283,7 +295,8 @@ const BARE_QUERY_SECRET_RE = new RegExp(
   "gi",
 );
 
-const URL_USERINFO_SECRET_RE = /((?:https?|wss?):\/\/[^/@"'\s\\:]+:)([^/@"'\s\\]+)(@)/gi;
+const URL_USERINFO_SECRET_RE =
+  /((?:https?|wss?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|mssql|clickhouse):\/\/[^/@"'\s\\:]+:)([^/@"'\s\\]+)(@)/gi;
 
 const BEARER_TOKEN_RE =
   /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))(Bearer(?:[ \t]|\\t)+)([A-Za-z0-9._~+/-]{16,}=*)/gi;
@@ -318,6 +331,8 @@ const BETTERLEAKS_TOKEN_PATTERNS: ReadonlyArray<string> = [
   "lin_api_[A-Za-z0-9]{32,}",
   // Cloud, databases & secret managers
   "(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}",
+  "LTAI[A-Za-z0-9]{16,24}",
+  "AKID[A-Za-z0-9]{32}",
   "do[por]_v1_[A-Fa-f0-9]{64}",
   "sbp_[A-Fa-f0-9]{40}",
   "pscale_(?:tkn|oauth|pw)_[A-Za-z0-9_.-]{20,}",
@@ -678,6 +693,48 @@ export function redactKnownSecrets(
   return result;
 }
 
+const GENERIC_ENTROPY_SECRET_KEYWORDS: ReadonlyArray<string> = [
+  "secret",
+  "token",
+  "password",
+  "passwd",
+  "apikey",
+  "api_key",
+  "api-key",
+  "access_key",
+  "access-key",
+  "private_key",
+  "private-key",
+];
+
+const GENERIC_ENTROPY_ASSIGN_RE =
+  /(?:(?<=\\[nrt])|(?<![A-Za-z0-9_-]))((?:[A-Za-z0-9_.-]*(?:secret|token|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*['"]?)([A-Za-z0-9/+._-]{16,128})(?=['"]?(?:[^A-Za-z0-9/+._-]|$))/gi;
+
+const COMMON_PLACEHOLDER_RE =
+  /^(?:example|changeme|placeholder|dummy|sample|test[_-]?|your[_-]?|replace[_-]?me|insert[_-]?here|todo|fixme|none|null|undefined|true|false|redacted|xxx+|000+|123456)/i;
+
+export function shannonEntropy(value: string): number {
+  if (value.length === 0) return 0;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = value.length;
+  for (const count of counts.values()) {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function isLikelyHighEntropySecret(value: string): boolean {
+  if (shouldSkipValue(value) || value.length < 16) return false;
+  if (COMMON_PLACEHOLDER_RE.test(value)) return false;
+  return shannonEntropy(value) >= 3.2;
+}
+
 function shouldSkipValue(value: string): boolean {
   const trimmed = value.trim();
   return trimmed.length === 0 || ALREADY_REDACTED.has(trimmed);
@@ -779,6 +836,18 @@ export function scrubSecrets(text: string, options?: ScrubSecretsOptions): strin
     if (result.includes("eyJ")) {
       result = result.replace(JWT_RE, REDACTED_SECRET);
     }
+    lowerCache = undefined;
+  }
+
+  if (
+    (result.includes(":") || result.includes("=")) &&
+    containsAnyKeyword(getLower(), GENERIC_ENTROPY_SECRET_KEYWORDS)
+  ) {
+    result = result.replace(GENERIC_ENTROPY_ASSIGN_RE, (full, prefix: string, value: string) =>
+      !value.includes(REDACTED_SECRET) && isLikelyHighEntropySecret(value)
+        ? `${prefix}${REDACTED_SECRET}`
+        : full,
+    );
   }
 
   result = scrubBase64EncodedSecrets(result);

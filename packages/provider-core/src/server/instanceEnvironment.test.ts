@@ -62,9 +62,38 @@ describe("mergeProviderInstanceEnvironment", () => {
           [{ name: "CUSTOM_VALUE", value: "~/.custom", sensitive: false }],
           baseEnv,
         ),
-      ).toEqual({ DO_NOT_TRACK: "1", ...baseEnv, CUSTOM_VALUE: "~/.custom" });
+      ).toEqual({ DO_NOT_TRACK: "1", CODEX_HOME: "~/.codex", CUSTOM_VALUE: "~/.custom" });
     }),
   );
+
+  it("strips cross-driver home vars, blocked execution envs, and secret-bearing values", () => {
+    expect(
+      scrubProviderHostEnvironment("codex", {
+        PATH: "/bin",
+        CODEX_HOME: "/home/dev/.codex",
+        CLAUDE_CONFIG_DIR: "/home/dev/.claude",
+        GROK_HOME: "/home/dev/.grok",
+        NODE_OPTIONS: "--require /tmp/evil.js",
+        LD_PRELOAD: "/tmp/evil.so",
+        DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+        PYTHONPATH: "/tmp/py",
+        CUSTOM_PEM: "-----BEGIN RSA PRIVATE KEY-----\nMIIEow...",
+        CUSTOM_URL: "postgres://admin:supersecret@db.internal/app",
+        CUSTOM_GH: "ghp_abcdefghijklmnopqrstuvwxyz123456",
+        SAFE_VAR: "hello-world",
+      }),
+    ).toEqual({
+      PATH: "/bin",
+      CODEX_HOME: "/home/dev/.codex",
+      SAFE_VAR: "hello-world",
+    });
+  });
+
+  it("includes marketplace autoinstall and otel opt-outs in claudeAgent privacy defaults", () => {
+    const defaults = withProviderPrivacyDefaults("claudeAgent", {});
+    expect(defaults.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL).toBe("1");
+    expect(defaults.OTEL_SDK_DISABLED).toBe("true");
+  });
 
   it.effect(
     "overrides inherited environment values, preserves empty strings, and drops inherited values for unresolved secrets",
