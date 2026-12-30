@@ -76,11 +76,21 @@ function resolveTailscaleIpAdvertisedEndpoints(input: {
   return endpoints;
 }
 
-// The backend may run elsewhere (WSL), so ask it for its id instead of reading the state dir.
-const probeServesThisBackend = (localHttpUrl: string) => (baseUrl: string) =>
-  HttpClient.get(new URL("/.well-known/t3/environment", localHttpUrl)).pipe(
+const fetchLocalDescriptor = (localHttpUrl: string) =>
+  HttpClient.get(new URL("/.well-known/zxcz/environment", localHttpUrl)).pipe(
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
+    Effect.catch(() =>
+      HttpClient.get(new URL("/.well-known/t3/environment", localHttpUrl)).pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
+      ),
+    ),
+  );
+
+// The backend may run elsewhere (WSL), so ask it for its id instead of reading the state dir.
+const probeServesThisBackend = (localHttpUrl: string) => (baseUrl: string) =>
+  fetchLocalDescriptor(localHttpUrl).pipe(
     Effect.flatMap(({ environmentId }) => probeTailscaleHttpsEndpoint({ baseUrl, environmentId })),
     Effect.orElseSucceed(() => false),
   );

@@ -180,7 +180,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   );
 
   const testEnv = {
-    ZXCZ_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
+    ZXCZ_HOME: `/tmp/zxcz-desktop-updates-test-${process.pid}`,
     ZXCZ_DESKTOP_MOCK_UPDATES: "true",
     ZXCZ_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
     ...options.env,
@@ -188,7 +188,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const layerEnvironment = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
-    homeDirectory: `/tmp/t3-desktop-updates-home-${process.pid}`,
+    homeDirectory: `/tmp/zxcz-desktop-updates-home-${process.pid}`,
     platform: options.platform ?? "darwin",
     processArch: "x64",
     appVersion: options.appVersion ?? "1.2.3",
