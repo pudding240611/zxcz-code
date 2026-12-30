@@ -33,7 +33,8 @@ internal class PcmPipe private constructor(
             if (e.errno != OsConstants.EAGAIN) {
               throw VoiceTranscriptionException(
                 "incomplete-audio",
-                "On-device speech stopped reading the complete recording. No transcript was added. Retry dictation.",
+                "On-device speech stopped reading the complete recording. " +
+                  "No transcript was added. Retry dictation.",
                 e
               )
             }
@@ -44,7 +45,8 @@ internal class PcmPipe private constructor(
     } catch (e: TimeoutCancellationException) {
       throw VoiceTranscriptionException(
         "incomplete-audio",
-        "On-device speech could not read the complete recording. No transcript was added. Retry dictation.",
+        "On-device speech could not read the complete recording. " +
+          "No transcript was added. Retry dictation.",
         e
       )
     }
@@ -52,7 +54,8 @@ internal class PcmPipe private constructor(
   override fun finish() = writer.close()
   override fun verifyConsumed() {
     requireCompleteAudio(reader.available() == 0) {
-      "Speech recognition ended with unread recorded audio. No transcript was added. Retry dictation."
+      "Speech recognition ended with unread recorded audio. " +
+        "No transcript was added. Retry dictation."
     }
   }
   override fun close() {

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <item name="t3_widget_hatch" type="drawable">@drawable/zxcz_widget_hatch</item>
+</resources>

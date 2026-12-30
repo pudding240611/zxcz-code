@@ -702,8 +702,9 @@ internal class SelectionAwareEditText(
     return spans.isNotEmpty()
   }
 
-  // Mirrors the iOS key commands with Ctrl for Command. Returns `alternate`, or null to type Return.
-  // No composing-text guard: some IMEs keep a composing region over the last word while hardware typing.
+  // Mirrors the iOS key commands with Ctrl for Command. Returns `alternate`, or null to type
+  // Return. No composing-text guard: some IMEs keep a composing region over the last word while
+  // hardware typing.
   private fun returnSubmission(keyCode: Int, event: KeyEvent): Boolean? {
     val isReturn = keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
     if (!isReturn || !canSubmit() || !isFromPhysicalKeyboard(event)) return null
@@ -725,7 +726,8 @@ internal class SelectionAwareEditText(
   private fun canSubmit(): Boolean =
     submitEnabled && submitListener != null && !readOnly && isEnabled
 
-  // IMEs can send Return from device 0 without FLAG_SOFT_KEYBOARD, so only a real alphabetic keyboard counts.
+  // IMEs can send Return from device 0 without FLAG_SOFT_KEYBOARD, so only a real alphabetic
+  // keyboard counts.
   private fun isFromPhysicalKeyboard(event: KeyEvent): Boolean {
     val device = event.device
     return (event.flags and KeyEvent.FLAG_SOFT_KEYBOARD) == 0 &&
@@ -809,7 +811,8 @@ internal class SelectionAwareEditText(
           length().toLong() - (composingEnd - composingStart) + value.length > maxInputChars
         val keepTyping = if (continuesWord && exceedsInputLimit && !shouldFoldText(value)) {
           val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-          // commitText has no paste flag; inspect the clipboard only for ambiguous overflow commits.
+          // commitText has no paste flag; inspect the clipboard only for ambiguous overflow
+          // commits.
           clipboard?.primaryClip?.plainText() != value
         } else {
           false

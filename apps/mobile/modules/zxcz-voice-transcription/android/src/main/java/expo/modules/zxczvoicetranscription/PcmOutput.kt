@@ -66,7 +66,8 @@ internal fun pacedRecordedResponses(
     } catch (e: TimeoutCancellationException) {
       throw VoiceTranscriptionException(
         "incomplete-audio",
-        "Speech recognition did not finish the complete recording. No transcript was added. Retry dictation.",
+        "Speech recognition did not finish the complete recording. " +
+          "No transcript was added. Retry dictation.",
         e
       )
     } finally {
@@ -97,7 +98,8 @@ internal fun livePcmResponses(
   } catch (e: TimeoutCancellationException) {
     throw VoiceTranscriptionException(
       "incomplete-audio",
-      "Speech recognition did not finish the complete recording. No transcript was added. Retry dictation.",
+      "Speech recognition did not finish the complete recording. " +
+        "No transcript was added. Retry dictation.",
       e
     )
   } finally {

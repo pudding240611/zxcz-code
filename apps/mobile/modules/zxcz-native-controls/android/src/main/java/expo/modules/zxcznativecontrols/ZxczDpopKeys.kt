@@ -14,7 +14,9 @@ import java.security.spec.ECPoint
 import java.security.spec.ECPrivateKeySpec
 import java.security.spec.ECPublicKeySpec
 
-/** P-256 keys for DPoP proofs, as 32-byte private scalars and 65-byte uncompressed public points. */
+/**
+ * P-256 keys for DPoP proofs, as 32-byte private scalars and 65-byte uncompressed public points.
+ */
 internal object ZxczDpopKeys {
   private const val SCALAR_BYTES = 32
   private const val CURVE = "secp256r1"

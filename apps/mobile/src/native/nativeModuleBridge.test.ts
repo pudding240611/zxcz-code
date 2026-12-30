@@ -831,5 +831,32 @@ describe("mobile native module bridge contracts", () => {
     expect(androidNotifications).toContain(
       "manager(context).cancel(LEGACY_ACTIVITY_TAG, ACTIVITY_ID)",
     );
+
+    const legacyWidgetHatchAliasPath = NodePath.join(
+      modulesRoot,
+      "zxcz-widget-expiry/android/src/main/res/values/legacy_drawable_aliases.xml",
+    );
+    expect(
+      NodeFS.existsSync(NodePath.join(modulesRoot, "zxcz-widget-expiry/android/build.gradle")),
+    ).toBe(true);
+    expect(
+      NodeFS.existsSync(
+        NodePath.join(
+          modulesRoot,
+          "zxcz-widget-expiry/android/src/main/res/drawable/zxcz_widget_hatch.xml",
+        ),
+      ),
+    ).toBe(true);
+    expect(NodeFS.readFileSync(legacyWidgetHatchAliasPath, "utf8")).toContain(
+      '<item name="t3_widget_hatch" type="drawable">@drawable/zxcz_widget_hatch</item>',
+    );
+    expect(
+      NodeFS.existsSync(
+        NodePath.join(
+          modulesRoot,
+          "zxcz-subscription-widget/android/src/main/res/drawable/t3_widget_hatch.xml",
+        ),
+      ),
+    ).toBe(false);
   });
 });

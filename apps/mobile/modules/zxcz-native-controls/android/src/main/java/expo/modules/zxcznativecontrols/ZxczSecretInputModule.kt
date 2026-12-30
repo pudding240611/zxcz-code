@@ -63,7 +63,7 @@ class ZxczSecretInputModule : Module() {
  */
 class ZxczSecretInputView(
   context: Context,
-  appContext: AppContext,
+  appContext: AppContext
 ) : ExpoView(context, appContext) {
   // Yoga sizes this view; the EditText inside is laid out by Android.
   override val shouldUseAndroidLayout = true
@@ -150,7 +150,9 @@ class ZxczSecretInputView(
     applyingValue = false
   }
 
-  /** Swapping the transformation re-sets the text, so it neither echoes to JS nor moves the caret. */
+  /**
+   * Swapping the transformation re-sets the text, so it neither echoes to JS nor moves the caret.
+   */
   fun setRevealed(revealed: Boolean) {
     val method = if (revealed) null else PasswordTransformationMethod.getInstance()
     if (input.transformationMethod == method) return

@@ -924,12 +924,19 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
 
   @Test
   fun preservesRegistrationWhenFirstMigrationCommitFails() {
-    context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
-      .edit().clear().commit()
-    context.getSharedPreferences("t3-agent-notifications", android.content.Context.MODE_PRIVATE)
-      .edit()
-      .putString("deviceId", "old-device")
-      .putString("userId", "old-user")
+    val migrated = context.getSharedPreferences(
+      "zxcz-agent-notifications",
+      android.content.Context.MODE_PRIVATE
+    )
+    val legacy = context.getSharedPreferences(
+      "t3-agent-notifications",
+      android.content.Context.MODE_PRIVATE
+    )
+    migrated.edit().clear().commit()
+    legacy.edit()
+      .clear()
+      .putString("deviceId", "device")
+      .putString("userId", "user")
       .putString("scheme", "zxcz-code-dev")
       .putBoolean("enabled", true)
       .putBoolean("ongoing", true)
@@ -960,16 +967,27 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
       }
     }
 
-    AgentNotifications.configure(wrapped, "device", "user", "zxcz-code-dev", true)
+    // First operation triggers migration; commit() fails and must roll back cleanly.
+    AgentNotifications.receive(wrapped, update("during-failed-commit", false))
+
+    assertEquals("device", legacy.getString("deviceId", null))
+    assertEquals("user", legacy.getString("userId", null))
+    assertEquals("zxcz-code-dev", legacy.getString("scheme", null))
+    assertTrue(legacy.getBoolean("enabled", false))
+    assertTrue(legacy.getBoolean("ongoing", false))
+    assertTrue(migrated.all.isEmpty())
+    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert" })
+
+    // Next operation retries migration cleanly and migrates registration into the new store.
     AgentNotifications.receive(wrapped, update("after-failed-commit", false))
 
-    assertEquals(1, manager.activeNotifications.count { it.tag == "zxcz-agent-alert" })
-    val migrated = context.getSharedPreferences(
-      "zxcz-agent-notifications",
-      android.content.Context.MODE_PRIVATE
-    )
     assertEquals("device", migrated.getString("deviceId", null))
     assertEquals("user", migrated.getString("userId", null))
+    assertEquals("zxcz-code-dev", migrated.getString("scheme", null))
+    assertTrue(migrated.getBoolean("enabled", false))
+    assertTrue(migrated.getBoolean("ongoing", false))
+    assertTrue(legacy.all.isEmpty())
+    assertEquals(2, manager.activeNotifications.count { it.tag == "zxcz-agent-alert" })
   }
 
   @Test

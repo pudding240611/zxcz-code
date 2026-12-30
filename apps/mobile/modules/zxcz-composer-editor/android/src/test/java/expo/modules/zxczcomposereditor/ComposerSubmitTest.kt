@@ -80,7 +80,8 @@ class ComposerSubmitTest {
       device = keyboard(KeyCharacterMap.VIRTUAL_KEYBOARD),
       flags = KeyEvent.FLAG_SOFT_KEYBOARD
     )
-    // Some IMEs send device 0, the phone's key-only built-in "keyboard", without FLAG_SOFT_KEYBOARD.
+    // Some IMEs send device 0, the phone's key-only built-in "keyboard", without
+    // FLAG_SOFT_KEYBOARD.
     pressReturn(device = keyboard(0, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC))
 
     assertEquals(emptyList<Boolean>(), sends)
