@@ -28,9 +28,18 @@ class WidgetExpiryReceiver : BroadcastReceiver() {
       }
       return
     }
-    val name = intent.getStringExtra(EXTRA_NAME) ?: intent.getStringExtra(LEGACY_EXTRA_NAME) ?: return
+    val name =
+      intent.getStringExtra(EXTRA_NAME)
+        ?: intent.getStringExtra(LEGACY_EXTRA_NAME)
+        ?: return
+    migrateLegacyPreferences(context)
+    val storedRaw =
+      context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getString(name, null)
+    val storedDeadlines =
+      storedRaw?.split(',')?.mapNotNull { it.toLongOrNull() }?.toLongArray()
     val remaining =
-      intent.getLongArrayExtra(EXTRA_DEADLINES)
+      storedDeadlines
+        ?: intent.getLongArrayExtra(EXTRA_DEADLINES)
         ?: intent.getLongArrayExtra(LEGACY_EXTRA_DEADLINES)
         ?: LongArray(0)
     refresh(context, name)

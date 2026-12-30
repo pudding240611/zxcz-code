@@ -61,7 +61,10 @@ class ZxczSecretInputModule : Module() {
  * credential autofill, so password managers offer logins above the keyboard; this view owns the
  * EditText so it can.
  */
-class ZxczSecretInputView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
+class ZxczSecretInputView(
+  context: Context,
+  appContext: AppContext,
+) : ExpoView(context, appContext) {
   // Yoga sizes this view; the EditText inside is laid out by Android.
   override val shouldUseAndroidLayout = true
 

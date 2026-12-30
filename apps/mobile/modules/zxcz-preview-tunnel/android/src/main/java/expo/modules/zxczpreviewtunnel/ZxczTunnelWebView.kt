@@ -55,8 +55,15 @@ class ZxczTunnelWebView(context: Context, appContext: AppContext) : ExpoView(con
       fail("This WebView cannot keep environments apart. Update Android System WebView.")
       return
     }
-    val profile = "zxcz-preview-tunnel-$environmentId"
-    ProfileStore.getInstance().getOrCreateProfile(profile)
+    val profileStore = ProfileStore.getInstance()
+    val legacyProfile = "t3-preview-tunnel-$environmentId"
+    val profile =
+      if (profileStore.allProfileNames.contains(legacyProfile)) {
+        legacyProfile
+      } else {
+        "zxcz-preview-tunnel-$environmentId"
+      }
+    profileStore.getOrCreateProfile(profile)
     val webView = WebView(context)
     // The profile must be set before anything else touches this WebView.
     WebViewCompat.setProfile(webView, profile)

@@ -88,7 +88,9 @@ class ZxczWorkspaceNavigationModule : Module() {
       }
       Prop("rail") { view: ZxczWorkspaceNavigationView, value: Boolean -> view.rail = value }
       Prop("dark") { view: ZxczWorkspaceNavigationView, value: Boolean -> view.dark = value }
-      Prop("textScale") { view: ZxczWorkspaceNavigationView, value: Float -> view.textScale = value }
+      Prop("textScale") { view: ZxczWorkspaceNavigationView, value: Float ->
+        view.textScale = value
+      }
       Prop("newEnabled") { view: ZxczWorkspaceNavigationView, value: Boolean ->
         view.newEnabled = value
       }

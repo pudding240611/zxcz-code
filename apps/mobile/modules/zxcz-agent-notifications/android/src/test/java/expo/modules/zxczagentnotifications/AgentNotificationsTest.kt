@@ -871,7 +871,7 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
   fun migratesLegacyNotificationPreferencesInPlace() {
     context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
       .edit().clear().commit()
-    context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
+    context.getSharedPreferences("t3-agent-notifications", android.content.Context.MODE_PRIVATE)
       .edit()
       .putString("deviceId", "device")
       .putString("userId", "user")
@@ -907,7 +907,7 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
       migratedBeforeReceive.getStringSet("seenAlerts", emptySet())
     )
     val legacy = context.getSharedPreferences(
-      "zxcz-agent-notifications",
+      "t3-agent-notifications",
       android.content.Context.MODE_PRIVATE
     )
     assertTrue(legacy.all.isEmpty())
@@ -926,7 +926,7 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
   fun preservesRegistrationWhenFirstMigrationCommitFails() {
     context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
       .edit().clear().commit()
-    context.getSharedPreferences("zxcz-agent-notifications", android.content.Context.MODE_PRIVATE)
+    context.getSharedPreferences("t3-agent-notifications", android.content.Context.MODE_PRIVATE)
       .edit()
       .putString("deviceId", "old-device")
       .putString("userId", "old-user")
