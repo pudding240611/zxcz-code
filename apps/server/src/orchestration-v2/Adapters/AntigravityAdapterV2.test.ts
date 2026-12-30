@@ -1020,7 +1020,7 @@ describe("AntigravityAdapterV2 workspace changes", () => {
           {
             type: "resource_link",
             uri: (yield* path.toFileUrl(documentPath)).href,
-            name: "diagram.pdf",
+            name: "file-01.pdf",
             mimeType: "application/pdf",
             size: 8,
           },
