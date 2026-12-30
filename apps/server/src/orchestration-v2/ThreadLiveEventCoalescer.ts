@@ -76,6 +76,17 @@ export function coalesceLiveUpdatedEvents(
   return events.filter((_, index) => !superseded.has(index));
 }
 
+/**
+ * Coalesce intermediate streaming/running deltas before applying the 128-event
+ * resume cliff, while preserving entity-family insertion order and partial-timeline
+ * watermarks (never letting a later item overtake an earlier unseen item).
+ */
+export function coalesceReplayEvents(
+  events: ReadonlyArray<ThreadLiveEvent>,
+): ReadonlyArray<ThreadLiveEvent> {
+  return coalesceLiveUpdatedEvents(events);
+}
+
 export const makeThreadLiveEventCoalescer = Effect.fn(
   "ThreadLiveEventCoalescer.makeThreadLiveEventCoalescer",
 )(function* <E = never>(options?: {

@@ -6,6 +6,7 @@ import type {
 import { omitLocalVisibleTurnItems } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 
+import { serializedSize } from "./LiveStreamBudget.ts";
 import {
   buildBoundedThreadProjection,
   type BoundedProjectionResult,
@@ -16,6 +17,9 @@ import {
 } from "./WireProjection.ts";
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
+
+/** Upper bound on uncoalesced raw events inspected before per-(turnId, itemId) delta coalescing. */
+export const THREAD_RESUME_MAX_RAW_REPLAY_EVENTS = 1_024;
 
 export const THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES = 1_048_576;
 
@@ -32,8 +36,10 @@ export function threadReplayEncodedBytes(
 ): number {
   let total = 0;
   for (const item of items) {
-    const encoded = JSON.stringify(item);
-    total += Buffer.byteLength(encoded ?? "", "utf8");
+    total +=
+      item !== null && typeof item === "object"
+        ? serializedSize(item)
+        : Buffer.byteLength(JSON.stringify(item) ?? "", "utf8");
     if (total > limit) break;
   }
   return total;

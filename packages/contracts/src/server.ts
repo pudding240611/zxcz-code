@@ -971,6 +971,71 @@ export const ServerConfigStreamEvent = Schema.Union([
 ]);
 export type ServerConfigStreamEvent = typeof ServerConfigStreamEvent.Type;
 
+export const ServerDrainingReason = Schema.Literals(["shutdown", "upgrade"]);
+export type ServerDrainingReason = typeof ServerDrainingReason.Type;
+
+/**
+ * Lightweight WebSocket control frame broadcast before graceful shutdown/upgrade.
+ * Uses `_tag: "Pong"` so older Effect RPC clients silently ignore it as a heartbeat pong.
+ */
+export const ServerDrainingFrame = Schema.TaggedStruct("Pong", {
+  type: Schema.Literal("server.draining"),
+  reason: Schema.optional(ServerDrainingReason),
+  retryAfterMs: Schema.optional(NonNegativeInt),
+});
+export type ServerDrainingFrame = typeof ServerDrainingFrame.Type;
+
+export function encodeServerDrainingFrame(input?: {
+  readonly reason?: ServerDrainingReason;
+  readonly retryAfterMs?: number;
+}): string {
+  const retryAfterMs =
+    input?.retryAfterMs !== undefined &&
+    Number.isFinite(input.retryAfterMs) &&
+    input.retryAfterMs >= 0
+      ? Math.trunc(input.retryAfterMs)
+      : undefined;
+  return JSON.stringify({
+    _tag: "Pong",
+    type: "server.draining",
+    ...(input?.reason === undefined ? {} : { reason: input.reason }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  });
+}
+
+export function parseServerDrainingFrame(raw: unknown): ServerDrainingFrame | undefined {
+  if (typeof raw !== "string" || !raw.includes('"server.draining"')) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      parsed._tag !== "Pong" ||
+      parsed.type !== "server.draining"
+    ) {
+      return undefined;
+    }
+    const reason =
+      parsed.reason === "shutdown" || parsed.reason === "upgrade" ? parsed.reason : undefined;
+    const retryAfterMs =
+      typeof parsed.retryAfterMs === "number" &&
+      Number.isInteger(parsed.retryAfterMs) &&
+      parsed.retryAfterMs >= 0
+        ? parsed.retryAfterMs
+        : undefined;
+    return {
+      _tag: "Pong",
+      type: "server.draining",
+      ...(reason === undefined ? {} : { reason }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export const ServerSelfUpdateOutcome = Schema.Struct({
   id: TrimmedNonEmptyString,
   fromVersion: TrimmedNonEmptyString,
