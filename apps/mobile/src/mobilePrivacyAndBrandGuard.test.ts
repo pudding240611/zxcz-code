@@ -18,6 +18,31 @@ vi.mock("../../../scripts/lib/public-config.ts", () => ({
 
 const MOBILE_ROOT = NodePath.resolve(import.meta.dirname, "..");
 const LEGAL_ATTRIBUTION_PHRASE = "Unofficial fork of T3 Code, independently maintained by zxcz.";
+const LEGAL_ATTRIBUTION_TRANSLATION_KEY = "1226247823c427ca";
+const LEGAL_ATTRIBUTION_TRANSLATIONS: Readonly<Record<string, string>> = {
+  de: "Inoffizieller Fork von T3 Code, unabhängig gepflegt von zxcz. T3 Tools, Inc. unterstützt und pflegt dieses Projekt nicht.",
+  en: "Unofficial fork of T3 Code, independently maintained by zxcz. T3 Tools, Inc. does not endorse or maintain this project.",
+  es: "Fork no oficial de T3 Code, mantenido independientemente por zxcz. T3 Tools, Inc. no respalda ni mantiene este proyecto.",
+  fr: "Fork non officiel de T3 Code, maintenu indépendamment par zxcz. T3 Tools, Inc. ne soutient ni ne maintient ce projet.",
+  ja: "T3 Code の非公式フォークです。zxcz が独自に保守しています。T3 Tools, Inc. による推奨や保守はありません。",
+  ko: "zxcz가 독립적으로 유지 관리하는 T3 Code의 비공식 포크입니다. T3 Tools, Inc.는 이 프로젝트를 보증하거나 관리하지 않습니다.",
+  "pt-BR":
+    "Fork não oficial do T3 Code mantido de forma independente por zxcz. A T3 Tools, Inc. não endossa nem mantém este projeto.",
+  ru: "Неофициальный форк T3 Code. Проект независимо поддерживает zxcz. T3 Tools, Inc. не одобряет и не обслуживает этот проект.",
+  sv: "Inofficiell fork av T3 Code som underhålls självständigt av zxcz. T3 Tools, Inc. står inte bakom projektet och underhåller det inte.",
+  zh: "本项目是 T3 Code 的非官方分支，由 zxcz 独立维护。T3 Tools, Inc. 未为本项目背书，也未参与维护。",
+};
+
+function hasDisallowedBrandInTranslation(locale: string, key: string, value: string): boolean {
+  if (key === LEGAL_ATTRIBUTION_TRANSLATION_KEY) {
+    const allowedPhrase = LEGAL_ATTRIBUTION_TRANSLATIONS[locale];
+    if (!allowedPhrase || !value.includes(allowedPhrase)) {
+      return true;
+    }
+    return /\bT3 Code\b/.test(value.replace(allowedPhrase, ""));
+  }
+  return /\bT3 Code\b/.test(value);
+}
 
 function extractBalancedSegment(
   source: string,
@@ -41,10 +66,16 @@ function extractBalancedSegment(
   return null;
 }
 
-const CLIPBOARD_EXPIRY_CALL_RE =
-  /\.expirationDate\s*:\s*Date\(\)\.addingTimeInterval\(\s*(300(?:\.0)?|(?:TimeInterval\(\s*)?(?:Self\.)?contextFragmentExpirationSeconds\s*\)?)\s*\)/;
+const ALLOWED_CLIPBOARD_EXPIRY_ARGS = new Set([
+  "300",
+  "300.0",
+  "contextFragmentExpirationSeconds",
+  "Self.contextFragmentExpirationSeconds",
+  "TimeInterval(contextFragmentExpirationSeconds)",
+  "TimeInterval(Self.contextFragmentExpirationSeconds)",
+]);
 const CLIPBOARD_EXPIRY_CONST_RE =
-  /\bcontextFragmentExpirationSeconds\s*(?::\s*[A-Za-z0-9_]+\s*)?=\s*300(?:\.0)?(?!\d)(?=\s*(?:$|[\r\n;]|\/\/|\/\*))/m;
+  /^[\t ]*(?:(?:private|fileprivate|internal|static|let)\s+)+contextFragmentExpirationSeconds(?:\s*:\s*(?:TimeInterval|Double|Int))?\s*=\s*300(?:\.0)?[\t ]*$/m;
 
 function hasLocalOnly300sClipboardSetItems(contents: string): boolean {
   const callRe = /UIPasteboard\.general\.setItems\s*\(/g;
@@ -62,10 +93,17 @@ function hasLocalOnly300sClipboardSetItems(contents: string): boolean {
     );
     if (!optionsBlock) continue;
     if (!/\.localOnly\s*:\s*true\b/.test(optionsBlock)) continue;
-    const expiryMatch = CLIPBOARD_EXPIRY_CALL_RE.exec(optionsBlock);
-    if (!expiryMatch?.[1]) continue;
+    const expiryPrefix = /\.expirationDate\s*:\s*Date\(\)\.addingTimeInterval\s*\(/.exec(
+      optionsBlock,
+    );
+    if (!expiryPrefix) continue;
+    const argOpenIndex = expiryPrefix.index + expiryPrefix[0].length - 1;
+    const balancedArg = extractBalancedSegment(optionsBlock, argOpenIndex, "(", ")");
+    if (!balancedArg) continue;
+    const normalizedArg = balancedArg.slice(1, -1).replace(/\s+/g, "");
+    if (!ALLOWED_CLIPBOARD_EXPIRY_ARGS.has(normalizedArg)) continue;
     if (
-      expiryMatch[1].includes("contextFragmentExpirationSeconds") &&
+      normalizedArg.includes("contextFragmentExpirationSeconds") &&
       !CLIPBOARD_EXPIRY_CONST_RE.test(contents)
     ) {
       continue;
@@ -151,6 +189,24 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     ).toBe(false);
     expect(
       hasLocalOnly300sClipboardSetItems(`
+        static let contextFragmentExpirationSeconds: TimeInterval = 300
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(TimeInterval(Self.contextFragmentExpirationSeconds) * 10),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
+        static let contextFragmentExpirationSeconds: TimeInterval = 300 /* seconds */ * 10
+        UIPasteboard.general.setItems([items], options: [
+          .localOnly: true,
+          .expirationDate: Date().addingTimeInterval(Self.contextFragmentExpirationSeconds),
+        ])
+      `),
+    ).toBe(false);
+    expect(
+      hasLocalOnly300sClipboardSetItems(`
         UIPasteboard.general.setItems([items], options: [
           .localOnly: true,
           .expirationDate: Date().addingTimeInterval(3000),
@@ -184,23 +240,47 @@ describe("mobile privacy, branding, and upgrade-safety static guards", () => {
     expect(i18nFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
-    for (const file of [...srcFiles, ...i18nFiles]) {
+    for (const file of srcFiles) {
       const rel = NodePath.relative(MOBILE_ROOT, file).replaceAll("\\", "/");
       if (rel.endsWith(".test.ts") || rel.endsWith(".test.tsx")) {
         continue;
       }
       const contents = NodeFS.readFileSync(file, "utf8");
-      let scrubbed = contents;
-      if (rel === "src/features/settings/SettingsAboutRouteScreen.tsx") {
-        scrubbed = scrubbed.replaceAll(LEGAL_ATTRIBUTION_PHRASE, "");
-      } else if (rel.startsWith("src/i18n/translations/")) {
-        scrubbed = scrubbed.replace(/"1226247823c427ca":\s*"[^"]*"/g, "");
-      }
+      const scrubbed =
+        rel === "src/features/settings/SettingsAboutRouteScreen.tsx"
+          ? contents.replace(LEGAL_ATTRIBUTION_PHRASE, "")
+          : contents;
       if (/\bT3 Code\b/.test(scrubbed)) {
         violations.push(rel);
       }
     }
+    for (const file of i18nFiles) {
+      const rel = NodePath.relative(MOBILE_ROOT, file).replaceAll("\\", "/");
+      const locale = NodePath.basename(file, ".json");
+      const parsed = JSON.parse(NodeFS.readFileSync(file, "utf8")) as Record<string, unknown>;
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string" && hasDisallowedBrandInTranslation(locale, key, value)) {
+          violations.push(`${rel}#${key}`);
+        }
+      }
+    }
     expect(violations).toEqual([]);
+
+    // Guard self-check: appending extra T3 Code branding inside the legal attribution key must fail.
+    expect(
+      hasDisallowedBrandInTranslation(
+        "en",
+        LEGAL_ATTRIBUTION_TRANSLATION_KEY,
+        `${LEGAL_ATTRIBUTION_TRANSLATIONS.en} Download T3 Code today.`,
+      ),
+    ).toBe(true);
+    expect(
+      hasDisallowedBrandInTranslation(
+        "zh",
+        LEGAL_ATTRIBUTION_TRANSLATION_KEY,
+        `${LEGAL_ATTRIBUTION_TRANSLATIONS.zh} Download T3 Code today.`,
+      ),
+    ).toBe(true);
   });
 
   it("evaluates app.config.ts under isolated SideStore Personal Team env and enforces single App ID without extensions or App Groups", async () => {
