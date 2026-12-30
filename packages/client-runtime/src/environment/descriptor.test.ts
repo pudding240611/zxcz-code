@@ -206,4 +206,109 @@ describe("fetchRemoteEnvironmentDescriptor", () => {
         }
       }),
   );
+
+  it.effect(
+    "falls back to /.well-known/t3/environment on 503 Web UI is not built from legacy headless server",
+    () =>
+      Effect.gen(function* () {
+        const requestedUrls: string[] = [];
+        const fetchFn: typeof globalThis.fetch = async (input) => {
+          const url = String(input);
+          requestedUrls.push(url);
+          if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+            return new Response("Web UI is not built. Run `vp run build` first.", {
+              status: 503,
+              headers: { "content-type": "text/plain; charset=utf-8" },
+            });
+          }
+          if (url.endsWith(LEGACY_T3_ENVIRONMENT_DESCRIPTOR_PATH)) {
+            return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        };
+
+        const result = yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl: "https://remote.example.test",
+        }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn)));
+
+        expect(result.environmentId).toBe("env-123");
+        expect(requestedUrls).toEqual([
+          "https://remote.example.test/.well-known/zxcz/environment",
+          "https://remote.example.test/.well-known/t3/environment",
+        ]);
+      }),
+  );
+
+  it.effect("does not fall back on generic 503 gateway or JSON errors", () =>
+    Effect.gen(function* () {
+      const responses = [
+        new Response("Service Unavailable", {
+          status: 503,
+          headers: { "content-type": "text/plain" },
+        }),
+        new Response(JSON.stringify({ error: "Upstream unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      ];
+
+      for (const response of responses) {
+        const requestedUrls: string[] = [];
+        const fetchFn: typeof globalThis.fetch = async (input) => {
+          const url = String(input);
+          requestedUrls.push(url);
+          if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+            return response.clone();
+          }
+          return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        };
+
+        const exit = yield* Effect.exit(
+          fetchRemoteEnvironmentDescriptor({
+            httpBaseUrl: "https://remote.example.test",
+          }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
+        );
+
+        expect(exit._tag).toBe("Failure");
+        expect(requestedUrls).toEqual(["https://remote.example.test/.well-known/zxcz/environment"]);
+      }
+    }),
+  );
+
+  it.effect(
+    "fails without falling back when 200 text/html response body is JSON missing environmentId",
+    () =>
+      Effect.gen(function* () {
+        const requestedUrls: string[] = [];
+        const fetchFn: typeof globalThis.fetch = async (input) => {
+          const url = String(input);
+          requestedUrls.push(url);
+          if (url.endsWith(ZXCZ_ENVIRONMENT_DESCRIPTOR_PATH)) {
+            return new Response("{}", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            });
+          }
+          return new Response(JSON.stringify(SAMPLE_DESCRIPTOR), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        };
+
+        const exit = yield* Effect.exit(
+          fetchRemoteEnvironmentDescriptor({
+            httpBaseUrl: "https://remote.example.test",
+          }).pipe(Effect.provide(layerRemoteHttpClient(fetchFn))),
+        );
+
+        expect(exit._tag).toBe("Failure");
+        expect(requestedUrls).toEqual(["https://remote.example.test/.well-known/zxcz/environment"]);
+      }),
+  );
 });

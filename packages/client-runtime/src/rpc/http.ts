@@ -53,6 +53,7 @@ export class RemoteEnvironmentAuthUndeclaredStatusError extends Schema.TaggedErr
   {
     status: Schema.Number,
     requestUrl: Schema.String,
+    isLegacyWebUiNotBuiltFallback: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -291,6 +292,7 @@ const failRemoteRequest = (
       response.status === 302 ||
       response.status === 401 ||
       response.status === 403 ||
+      response.status === 503 ||
       (contentType?.toLowerCase().includes("text/html") ?? false);
     const bodyEffect = shouldInspectBody
       ? Effect.suspend(() => {
@@ -342,7 +344,13 @@ const failRemoteRequest = (
         }
         if (response.status < 200 || response.status >= 300) {
           return Effect.fail(
-            new RemoteEnvironmentAuthUndeclaredStatusError({ requestUrl, status: response.status }),
+            new RemoteEnvironmentAuthUndeclaredStatusError({
+              requestUrl,
+              status: response.status,
+              ...(response.status === 503 && bodyText.includes("Web UI is not built")
+                ? { isLegacyWebUiNotBuiltFallback: true }
+                : {}),
+            }),
           );
         }
         const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
@@ -356,7 +364,9 @@ const failRemoteRequest = (
             cause,
             status: response.status,
             ...(contentType !== null ? { contentType } : {}),
-            ...(response.status === 200 && mediaType === "text/html"
+            ...(response.status === 200 &&
+            mediaType === "text/html" &&
+            bodyText.trimStart().startsWith("<")
               ? { isHtmlResponse: true }
               : {}),
           }),
