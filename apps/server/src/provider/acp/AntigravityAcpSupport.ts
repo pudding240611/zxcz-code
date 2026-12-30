@@ -35,6 +35,7 @@ import {
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import { neutralizeAttachmentFilename } from "../../assets/attachmentPrivacy.ts";
 import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
 
@@ -490,13 +491,19 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   let totalBytes = 0;
   let inlineMediaBytes = 0;
 
-  for (const attachment of input.attachments ?? []) {
+  for (const [index, attachment] of (input.attachments ?? []).entries()) {
     const isPastedText =
       attachment.type === "file" &&
       "source" in attachment &&
       attachment.source?._tag === "pasted-text";
     // The text already carries the path; keep folded pastes lazy so agents can search without embedding the whole file.
     const mimeType = attachment.mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    const neutralName = neutralizeAttachmentFilename({
+      type: attachment.type,
+      mimeType,
+      fileName: attachment.name,
+      index: index + 1,
+    });
     const image = attachment.type === "image" && IMAGE_MIME_TYPES.has(mimeType);
     const audio = attachment.type === "file" && AUDIO_MIME_TYPES.has(mimeType);
     const pdf = attachment.type === "file" && mimeType === "application/pdf";
@@ -515,7 +522,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     const attachmentPath = input.resolveAttachmentPath(attachment);
     if (!attachmentPath) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Invalid attachment '${attachment.name}'.`,
+        `Invalid attachment '${neutralName}'.`,
       );
     }
     const info = yield* fileSystem
@@ -523,13 +530,13 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       .pipe(
         Effect.mapError(() =>
           EffectAcpErrors.AcpRequestError.invalidParams(
-            `Could not read attachment '${attachment.name}'.`,
+            `Could not read attachment '${neutralName}'.`,
           ),
         ),
       );
     if (info.type !== "File") {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Could not read attachment '${attachment.name}'.`,
+        `Could not read attachment '${neutralName}'.`,
       );
     }
     if (isPathOnly) continue;
@@ -558,17 +565,17 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
     totalBytes += size;
     if (size > limit || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
+        `Image '${neutralName}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
       );
     }
     const uri = yield* path.toFileUrl(attachmentPath).pipe(
       Effect.map((url) => url.href),
       Effect.mapError(() =>
-        EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${attachment.name}'.`),
+        EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${neutralName}'.`),
       ),
     );
     if (pdf) {
-      blocks.push({ type: "resource_link", uri, name: attachment.name, mimeType, size });
+      blocks.push({ type: "resource_link", uri, name: neutralName, mimeType, size });
       continue;
     }
     const bytes = yield* fileSystem.stream(attachmentPath, { bytesToRead: limit + 1 }).pipe(
@@ -576,7 +583,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       Effect.map((chunks) => Buffer.concat(chunks)),
       Effect.mapError(() =>
         EffectAcpErrors.AcpRequestError.invalidParams(
-          `Could not read attachment '${attachment.name}'.`,
+          `Could not read attachment '${neutralName}'.`,
         ),
       ),
     );
@@ -588,7 +595,7 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
       inlineMediaBytes > ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES
     ) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Attachment '${attachment.name}' changed while being read and is too large.`,
+        `Attachment '${neutralName}' changed while being read and is too large.`,
       );
     }
     if (image) {

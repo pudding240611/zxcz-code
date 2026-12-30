@@ -7,6 +7,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
+import { neutralizeAttachmentFilename } from "../../../assets/attachmentPrivacy.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
@@ -95,10 +96,18 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
-            const attachments = yield* resolveAttachmentReferences(
+            const attachments = (yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),
-            );
+            )).map((attachment, index) => ({
+              ...attachment,
+              name: neutralizeAttachmentFilename({
+                type: attachment.type,
+                mimeType: attachment.mimeType,
+                fileName: attachment.name,
+                index: index + 1,
+              }),
+            }));
             const commandId = yield* newCommandId();
             const messageId = MessageId.make(commandId);
             const result = yield* ThreadMessageIntake.sendToThread({

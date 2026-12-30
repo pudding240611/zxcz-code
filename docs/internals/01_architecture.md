@@ -29,8 +29,8 @@ default or sync promise.
 
 ## Target multi-environment topology
 
-For account-free Mac and VPS hosts, follow [A+](../REMOTE_WORKSPACES_A_PLUS.md).
-The workbench on oracle-phi owns provider credentials, automation and durable thread state.
+For account-free sandboxed runner hosts, follow [A+](../REMOTE_WORKSPACES_A_PLUS.md).
+The control hub workbench owns provider credentials, automation and durable thread state.
 The isolated runner owns repository I/O. Losing either side stops remote work.
 Independent native hubs may delegate over [peer links](./05_remote.md). Profile-scoped roaming
 of approved artifacts never changes ownership or moves a running thread.

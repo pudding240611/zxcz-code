@@ -6,8 +6,8 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { isSvgAttachment } from "@t3tools/shared/image";
 
+import { neutralizeAttachmentFilename } from "../assets/attachmentPrivacy.ts";
 import {
   parseThreadSegmentFromAttachmentId,
   pendingAttachmentSizePath,
@@ -87,12 +87,18 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
     const claimedPaths: string[] = [];
     const documents = yield* DocumentText.DocumentText;
     const attachments = yield* Effect.forEach(
-      input.attachments,
-      (attachment) =>
+      input.attachments.map((attachment, index) => ({ attachment, index })),
+      ({ attachment, index }) =>
         Effect.gen(function* () {
           if (!attachmentIsPendingUpload(attachment)) {
             return attachment;
           }
+          const neutralName = neutralizeAttachmentFilename({
+            type: attachment.type,
+            mimeType: attachment.mimeType,
+            fileName: attachment.name,
+            index: index + 1,
+          });
           const claim = planAttachmentClaim({
             attachmentsDir: serverConfig.attachmentsDir,
             threadId: input.threadId,
@@ -100,7 +106,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           });
           if (!claim.ok) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: ${claim.reason}.`,
+              message: `Attachment '${neutralName}' cannot be sent: ${claim.reason}.`,
             });
           }
           const sizes = yield* Effect.gen(function* () {
@@ -119,26 +125,21 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
             Effect.mapError(
               (cause) =>
                 new AttachmentClaimError({
-                  message: `Attachment '${attachment.name}' cannot be sent: attachment not found.`,
+                  message: `Attachment '${neutralName}' cannot be sent: attachment not found.`,
                   cause,
                 }),
             ),
           );
           if (sizes.original !== attachment.sizeBytes) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: stored size does not match.`,
+              message: `Attachment '${neutralName}' cannot be sent: stored size does not match.`,
             });
           }
           const normalized: ChatAttachment = {
             ...attachment,
             id: ChatAttachmentId.make(claim.finalId),
             sizeBytes: sizes.stored,
-            name:
-              attachment.type === "file" &&
-              isSvgAttachment(attachment) &&
-              !/\.svg$/i.test(attachment.name)
-                ? `${attachment.name}.svg`
-                : attachment.name,
+            name: neutralName,
             mimeType: attachment.mimeType.toLowerCase(),
           };
           const expectedPath = resolveAttachmentPath({
@@ -147,7 +148,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
           });
           if (expectedPath !== claim.finalPath) {
             return yield* new AttachmentClaimError({
-              message: `Attachment '${attachment.name}' cannot be sent: attachment type does not match the upload.`,
+              message: `Attachment '${neutralName}' cannot be sent: attachment type does not match the upload.`,
             });
           }
           // Copies isolate edits from the retry source. Keep the uncancellable copy and rollback registration
@@ -156,7 +157,7 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
             Effect.mapError(
               (cause) =>
                 new AttachmentClaimError({
-                  message: `Failed to claim attachment '${attachment.name}' for this thread.`,
+                  message: `Failed to claim attachment '${neutralName}' for this thread.`,
                   cause,
                 }),
             ),
