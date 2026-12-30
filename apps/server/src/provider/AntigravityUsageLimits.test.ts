@@ -622,4 +622,66 @@ it.layer(NodeServices.layer)("Antigravity official usage limits", (it) => {
         expect(yield* Ref.get(fixture.launches)).toBe(4);
       }),
   );
+
+  it.effect(
+    "derives a stable shared credentialFingerprint from id_token_email in native agy CLI tokens",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+
+        const fixtureA = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureA.tokenPath,
+          JSON.stringify({
+            token: {
+              access_token: "access-token-a",
+              refresh_token: "refresh-token-a",
+              token_type: "Bearer",
+              expires_in: 3599,
+            },
+            auth_method: "consumer",
+            id_token_email: "Alice@Example.com",
+          }),
+        );
+        const usageA = yield* fixtureA.create;
+        yield* usageA.refresh(false);
+        const fpA = (yield* usageA.get)?.usageLimits?.credentialFingerprint;
+
+        const fixtureB = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureB.tokenPath,
+          JSON.stringify({
+            token: {
+              access_token: "access-token-b",
+              refresh_token: "refresh-token-b",
+              token_type: "Bearer",
+              expires_in: 3599,
+            },
+            auth_method: "consumer",
+            id_token_email: "alice@example.com",
+          }),
+        );
+        const usageB = yield* fixtureB.create;
+        yield* usageB.refresh(false);
+        const fpB = (yield* usageB.get)?.usageLimits?.credentialFingerprint;
+
+        const fixtureOther = yield* makeFixture();
+        yield* fs.writeFileString(
+          fixtureOther.tokenPath,
+          JSON.stringify({
+            token: { access_token: "access-token-c" },
+            auth_method: "consumer",
+            id_token_email: "bob@example.com",
+          }),
+        );
+        const usageOther = yield* fixtureOther.create;
+        yield* usageOther.refresh(false);
+        const fpOther = (yield* usageOther.get)?.usageLimits?.credentialFingerprint;
+
+        expect(fpA).toBeTruthy();
+        expect(fpA).toBe(fpB);
+        expect(fpOther).toBeTruthy();
+        expect(fpOther).not.toBe(fpA);
+      }),
+  );
 });

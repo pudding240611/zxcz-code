@@ -2389,6 +2389,27 @@ it.layer(
         );
       });
 
+      it("populates a legacy cached Google account with email discovered on restart and drops stale cache on account change", () => {
+        const probeWithEmail = {
+          ...restartProbe,
+          auth: { status: "unknown", type: "oauth-personal", email: "alice@gmail.com" },
+        } as const satisfies ServerProvider;
+        const upgraded = ProviderRegistry.mergeProviderSnapshot(signedIn, probeWithEmail);
+        assert.deepStrictEqual(upgraded.auth, {
+          ...signedIn.auth,
+          email: "alice@gmail.com",
+        });
+        assert.equal(upgraded.status, "ready");
+
+        const probeWithOtherEmail = {
+          ...restartProbe,
+          auth: { status: "unknown", type: "oauth-personal", email: "bob@gmail.com" },
+        } as const satisfies ServerProvider;
+        const switched = ProviderRegistry.mergeProviderSnapshot(upgraded, probeWithOtherEmail);
+        assert.deepStrictEqual(switched.auth, probeWithOtherEmail.auth);
+        assert.equal(switched.status, "warning");
+      });
+
       it("does not invent an account after sign-out, disable, uninstall, or for other providers", () => {
         const untouched = [
           { ...restartProbe, auth: { status: "unauthenticated" } },

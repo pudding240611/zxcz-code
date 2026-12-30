@@ -356,9 +356,21 @@ const carrySavedAntigravityAccount = (
   ) {
     return undefined;
   }
+  const previousEmail = previousProvider.auth.email?.trim();
+  const nextEmail = nextProvider.auth.email?.trim();
+  if (previousEmail && nextEmail && previousEmail.toLowerCase() !== nextEmail.toLowerCase()) {
+    return undefined;
+  }
   const status =
     nextProvider.installed && nextProvider.status === "warning" ? "ready" : nextProvider.status;
-  return { auth: previousProvider.auth, status };
+  const email = nextEmail ?? previousEmail;
+  return {
+    auth: {
+      ...previousProvider.auth,
+      ...(email ? { email } : {}),
+    },
+    status,
+  };
 };
 
 /** One failed check after a ready one is often transient, so its retained catalog stays offered. */

@@ -1059,6 +1059,12 @@ export function ProviderInstanceCard({
       <>
         {statusDotNode}
         <span>{summary.headline}</span>
+        {enabled && authEmail ? (
+          <>
+            <span>·</span>
+            <ProviderAuthEmail email={authEmail} />
+          </>
+        ) : null}
         {inlineStatusDetail ? (
           <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
         ) : null}

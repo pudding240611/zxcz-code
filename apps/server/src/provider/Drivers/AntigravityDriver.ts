@@ -57,6 +57,7 @@ import {
   makeAntigravityUsageLimits,
   type AntigravityUsageLimits,
 } from "../AntigravityUsageLimits.ts";
+import { readAntigravityOAuthAccountEmail } from "../antigravityOAuthToken.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -906,6 +907,13 @@ export const AntigravityDriver: ProviderDriver<
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => false),
       ),
+      ...(antigravityAuthUsesBrowser(auth.authMethod)
+        ? {
+            readAccountEmail: readAntigravityOAuthAccountEmail(profileDirectory).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ),
+          }
+        : {}),
     }).pipe(
       Effect.mapError(
         (cause) =>

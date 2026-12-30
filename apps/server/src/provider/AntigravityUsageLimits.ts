@@ -12,10 +12,8 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
-import * as Base64Url from "effect/encoding/Base64Url";
 import * as Hex from "effect/encoding/Hex";
 import * as Clock from "effect/Clock";
-import * as Result from "effect/Result";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -40,11 +38,15 @@ import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_OAUTH_TOKEN_FILE,
+  extractAntigravityStableAccountIdentifier,
+} from "./antigravityOAuthToken.ts";
 import { isProviderAuthExpiredMessage } from "./providerAuthExpiry.ts";
 
 const MINIMUM_CLI_VERSION = "1.5.22";
 const ON_DEMAND_COOLDOWN_MS = 30_000;
-const OAUTH_TOKEN_FILE = "antigravity-oauth-token";
+const OAUTH_TOKEN_FILE = ANTIGRAVITY_OAUTH_TOKEN_FILE;
 
 const DIAGNOSTIC_MESSAGES = {
   antigravity_cli_missing: "Install the Antigravity CLI in provider settings to see limits.",
@@ -121,62 +123,8 @@ const WINDOWS = new Map<
   ["weekly", { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 }],
 ]);
 
-function extractJwtAccountClaim(token: string): string | undefined {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[1]) return undefined;
-  const decoded = Base64Url.decodeString(parts[1]);
-  if (!Result.isSuccess(decoded)) return undefined;
-  try {
-    const payload: unknown = JSON.parse(decoded.success);
-    if (typeof payload !== "object" || payload === null) return undefined;
-    const record = payload as Record<string, unknown>;
-    if (typeof record.sub === "string" && record.sub.trim().length > 0) {
-      return `sub:${record.sub.trim()}`;
-    }
-    if (typeof record.email === "string" && record.email.trim().length > 0) {
-      return `email:${record.email.trim().toLowerCase()}`;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function extractStableAccountIdentifier(rawToken: string): string | undefined {
-  const trimmed = rawToken.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-      const record = parsed as Record<string, unknown>;
-      for (const jwtKey of ["id_token", "idToken"]) {
-        if (typeof record[jwtKey] === "string") {
-          const claim = extractJwtAccountClaim(record[jwtKey]);
-          if (claim !== undefined) return claim;
-        }
-      }
-      if (typeof record.sub === "string" && record.sub.trim().length > 0) {
-        return `sub:${record.sub.trim()}`;
-      }
-      if (typeof record.email === "string" && record.email.trim().length > 0) {
-        return `email:${record.email.trim().toLowerCase()}`;
-      }
-      for (const idKey of ["account_id", "accountId", "user_id", "userId"]) {
-        if (typeof record[idKey] === "string" && record[idKey].trim().length > 0) {
-          return `acct:${record[idKey].trim()}`;
-        }
-      }
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  return extractJwtAccountClaim(trimmed);
-}
-
 async function computeAntigravityAccountFingerprint(rawToken: string): Promise<string | undefined> {
-  const stableId = extractStableAccountIdentifier(rawToken);
+  const stableId = extractAntigravityStableAccountIdentifier(rawToken);
   if (stableId === undefined) return undefined;
   const bytes = new Uint8Array(
     await globalThis.crypto.subtle.digest(
