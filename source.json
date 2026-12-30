@@ -23,6 +23,16 @@
       "category": "developer",
       "versions": [
         {
+          "version": "2.5.1",
+          "buildVersion": "5",
+          "date": "2026-12-30T07:48:40Z",
+          "localizedDescription": "Privacy & zero-telemetry hardening: Automatic photo sanitization, non-passthrough video export, local-only ATS, PrivacyInfo.xcprivacy",
+          "downloadURL": "https://github.com/pudding240611/zxcz-code/releases/download/ios-v2.5.1-b5/zxcz-code-2.5.1-b5-ios-sidestore.ipa",
+          "size": 46813311,
+          "sha256": "602ce7e75359aa0ecb18bfab4c76778347e00c72c8966886aa4c69485bcf59ca",
+          "minOSVersion": "18.0"
+        },
+        {
           "version": "2.5.0",
           "buildVersion": "4",
           "date": "2026-12-28T07:40:38Z",
@@ -48,11 +58,11 @@
           "keychain-access-groups"
         ],
         "privacy": {
-          "NSLocalNetworkUsageDescription": "Allow zxcz Code to connect to zxcz Code servers on your local network or tailnet.",
           "NSCameraUsageDescription": "Allow zxcz Code to access your camera so you can scan pairing QR codes.",
           "NSPhotoLibraryAddUsageDescription": "Allow zxcz Code to save images to your photo library.",
           "NSMicrophoneUsageDescription": "Allow zxcz Code to use your microphone for voice input.",
-          "NSFaceIDUsageDescription": "Allow zxcz Code to access your Face ID biometric data."
+          "NSFaceIDUsageDescription": "Allow zxcz Code to access your Face ID biometric data.",
+          "NSLocalNetworkUsageDescription": "Allow zxcz Code to connect to zxcz Code servers on your local network or tailnet."
         }
       }
     }
