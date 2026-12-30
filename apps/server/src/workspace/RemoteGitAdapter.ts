@@ -3,7 +3,6 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   GitCommandError,
-  GitRefName,
   ProjectReadFileError,
   type ProjectFileFailure,
   type ProjectFileOperation,
@@ -33,7 +32,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import { ServerConfig } from "../config.ts";
 import {
   type CapturedRemoteServices,
@@ -41,7 +39,6 @@ import {
   normalizedBinding,
   readValidatedRemoteToken,
   type RemoteBinding,
-  validateRemoteSubRepoPath,
 } from "./RemoteBinding.ts";
 import {
   DISABLED_REMOTE_DIAG_SINK,
@@ -77,7 +74,26 @@ import {
   type ZxczV1InitCapabilities,
 } from "./RemotePolicy.ts";
 
-const HEX_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+import {
+  ALLOWED_REMOTE_GIT_ERROR_CODES,
+  asZxczJsonRecord,
+  decodeGitSnapshotRecord,
+  decodeReadGitLogRecord,
+  decodeReadGitRefsRecord,
+  decodeReadWorkspaceChangesRecord,
+  decodeReviewChangesRecord,
+  HEX_COMMIT_PATTERN,
+  type ParsedLogCommit,
+  type ParsedLogOutput,
+  type ParsedRemoteGitRefs,
+  type ParsedReviewChanges,
+  type ParsedReviewDiffFile,
+  type ParsedReviewFileStat,
+  type ParsedReviewHunk,
+  sanitizeOptionalBoundedString,
+  sanitizeRemoteBranch,
+} from "./zxczV1Schemas.ts";
+
 const SHA1_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_COMMIT_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -87,33 +103,6 @@ function scrubGatewayErrorText(value: string, redact: (text: string) => string):
     { includeCredentialJsonKeys: true },
   );
 }
-const ALLOWED_REMOTE_GIT_ERROR_CODES = new Set([
-  "merge_commit_parent_policy_required",
-  "not_a_git_repo",
-  "not_a_git_repository",
-  "read_file_failed",
-  "outside_project",
-  "path_outside_project",
-  "range_too_large",
-  "invalid_utf8",
-  "not_found",
-  "invalid_argument",
-  "invalid_revision",
-  "invalid_ref",
-  "invalid_path",
-  "ambiguous_ref",
-  "binary_file",
-  "file_too_large",
-  "output_too_large",
-  "timeout",
-  "cancelled",
-  "permission_denied",
-  "conflict",
-  "unsupported",
-  "rate_limited",
-  "busy",
-  "internal_error",
-]);
 const EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const STAT_SENTINEL_PATH = "__zxcz_stat_only__";
@@ -126,98 +115,6 @@ const MAX_EXPAND_FILE_MEMORY_GUARD_BYTES = 1536 * 1024;
 const EXPAND_FILE_CHUNK_LINES = 400;
 const MAX_EXPAND_FILE_CHUNKS = 64;
 export const MAX_REMOTE_FILE_PREVIEW_BYTES = 256 * 1024;
-const MAX_REMOTE_SUB_REPOS = 32;
-const isGitRefName = Schema.is(GitRefName);
-
-const INVALID_GIT_REF_PATTERN = /[\x20\x09-\x0d~^:?*[\\\x00-\x1f\x7f]|\.\.|@\{|\/\//;
-
-function sanitizeRemoteBranch(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.replace(/^[\x20\x09-\x0d]+|[\x20\x09-\x0d]+$/g, "");
-  const cleaned = trimmed === "" || trimmed === "null" ? null : trimmed;
-  if (
-    cleaned === null ||
-    !isGitRefName(cleaned) ||
-    INVALID_GIT_REF_PATTERN.test(cleaned) ||
-    cleaned.startsWith("/") ||
-    cleaned.endsWith("/") ||
-    cleaned.startsWith(".") ||
-    cleaned.endsWith(".")
-  ) {
-    return null;
-  }
-  return cleaned;
-}
-
-function sanitizeOptionalBoundedString(raw: unknown, maxLength: number): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 && trimmed.length <= maxLength ? trimmed : null;
-}
-
-function sanitizeNonNegativeInt(raw: unknown): number {
-  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0;
-}
-
-function sanitizeRemoteSubRepos(raw: unknown): ReadonlyArray<VcsSubRepositorySummary> {
-  if (!Array.isArray(raw)) return [];
-  const results: Array<VcsSubRepositorySummary> = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (results.length >= MAX_REMOTE_SUB_REPOS) break;
-    const rec = asJsonRecord(item);
-    if (!rec) continue;
-    const validPath = typeof rec.path === "string" ? validateRemoteSubRepoPath(rec.path) : null;
-    if (!validPath || seen.has(validPath)) continue;
-    seen.add(validPath);
-    const head = sanitizeOptionalBoundedString(rec.head, 64);
-    const upstream = sanitizeOptionalBoundedString(rec.upstream, 256);
-    results.push({
-      path: validPath,
-      branch: sanitizeRemoteBranch(rec.branch),
-      ...(head !== null ? { head } : {}),
-      ...(upstream !== null ? { upstream } : {}),
-      aheadCount: sanitizeNonNegativeInt(rec.ahead),
-      behindCount: sanitizeNonNegativeInt(rec.behind),
-      clean: rec.clean === true,
-      dirtyCount: sanitizeNonNegativeInt(rec.dirty_count),
-    });
-  }
-  return results;
-}
-
-function parseDiffFilesArray(rawFiles: unknown): ReadonlyArray<ParsedReviewDiffFile> {
-  if (!Array.isArray(rawFiles)) return [];
-  const diffFiles: ParsedReviewDiffFile[] = [];
-  for (const rawFile of rawFiles) {
-    const df = asJsonRecord(rawFile);
-    const filePath = typeof df?.path === "string" ? df.path : "";
-    if (!filePath) continue;
-    const hunks: ParsedReviewHunk[] = [];
-    if (Array.isArray(df?.hunks)) {
-      for (const rawHunk of df.hunks) {
-        const hunk = asJsonRecord(rawHunk);
-        if (typeof hunk?.diff !== "string") continue;
-        hunks.push({
-          diff: hunk.diff,
-          header:
-            typeof hunk.header === "string" ? hunk.header : (hunk.diff.split("\n", 1)[0] ?? ""),
-          truncated: hunk.truncated === true,
-        });
-      }
-    }
-    diffFiles.push({
-      path: filePath,
-      oldPath:
-        typeof df?.old_path === "string" && df.old_path.trim().length > 0
-          ? df.old_path.trim()
-          : null,
-      status: typeof df?.status === "string" ? df.status : "modified",
-      hunks,
-    });
-  }
-  return diffFiles;
-}
 
 function parseGitSnapshotRecord(
   record: Readonly<Record<string, unknown>>,
@@ -231,23 +128,7 @@ function parseGitSnapshotRecord(
   if (hasGatewayErrorRecord(record)) {
     throw makeUserGitError(extractGatewayErrorDetail(record, redact));
   }
-  if (typeof record.is_git_repo !== "boolean") {
-    throw new Error("Unrecognized remote git snapshot response.");
-  }
-  if (!record.is_git_repo) {
-    return {
-      isRepo: false,
-      refName: null,
-      subRepos: sanitizeRemoteSubRepos(record.sub_repos),
-      subReposTruncated: record.sub_repos_truncated === true,
-    };
-  }
-  return {
-    isRepo: true,
-    refName: sanitizeRemoteBranch(record.branch),
-    subRepos: [],
-    subReposTruncated: false,
-  };
+  return decodeGitSnapshotRecord(record);
 }
 
 export interface RemoteCommitParentPolicy {
@@ -268,67 +149,6 @@ export interface RemoteGitTransportOptions {
 export interface RemoteWorkspaceCapabilitySnapshot {
   readonly capabilities: ZxczV1InitCapabilities;
   readonly usedSupportedToolsFastPath: boolean;
-}
-
-interface ParsedLogCommit {
-  readonly sha: string;
-  readonly parents: ReadonlyArray<string>;
-  readonly subject: string;
-  readonly committedAt: string;
-  readonly refs: ReadonlyArray<string>;
-}
-
-interface ParsedLogOutput {
-  readonly headCommit?: string | null;
-  readonly commits: ReadonlyArray<ParsedLogCommit>;
-  readonly truncated: boolean;
-  readonly continuation?: string | undefined;
-}
-
-interface ParsedReviewHunk {
-  readonly diff: string;
-  readonly header: string;
-  readonly truncated: boolean;
-  readonly continued?: boolean | undefined;
-}
-
-interface ParsedReviewDiffFile {
-  readonly path: string;
-  readonly oldPath: string | null;
-  readonly status: string;
-  readonly hunks: ReadonlyArray<ParsedReviewHunk>;
-}
-
-interface ParsedReviewFileStat {
-  readonly path: string;
-  readonly oldPath: string | null;
-  readonly status: string;
-  readonly kind: string;
-  readonly additions: number;
-  readonly deletions: number;
-}
-
-interface ParsedReviewSnapshotSource {
-  readonly kind: string;
-  readonly requestedBase: string | null;
-  readonly requestedHead: string | null;
-  readonly mergeBase: string | null;
-  readonly headCommit: string | null;
-  readonly frozenTree: string | null;
-  readonly statusFingerprint: string | null;
-}
-
-interface ParsedReviewChanges {
-  readonly continuation: string | null;
-  readonly hasMore: boolean;
-  readonly diffTruncated: boolean;
-  readonly diffFiles: ReadonlyArray<ParsedReviewDiffFile>;
-  readonly files: ReadonlyArray<ParsedReviewFileStat>;
-  readonly branch: string | null;
-  readonly nonGitProject: boolean;
-  readonly headCommit: string | null;
-  readonly snapshotId?: string | undefined;
-  readonly snapshotSource?: ParsedReviewSnapshotSource | undefined;
 }
 
 const userDetailByError = new WeakMap<object, string>();
@@ -356,11 +176,6 @@ function makeGitCommandError(
     cwd,
     detail,
   });
-}
-
-function stripOptionalNull(value: string): string | null {
-  const trimmed = value.trim();
-  return trimmed === "" || trimmed === "null" ? null : trimmed;
 }
 
 function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
@@ -446,185 +261,22 @@ function parseReadGitLogRecord(record: Readonly<Record<string, unknown>>): Parse
   if (hasGatewayErrorRecord(record)) {
     throw new Error(extractGatewayErrorDetail(record));
   }
-  if (!Array.isArray(record.commits)) {
-    throw new Error("Unrecognized remote git log response.");
-  }
-  const commits: ParsedLogCommit[] = [];
-  for (const rawCommit of record.commits) {
-    const entry = asJsonRecord(rawCommit);
-    const sha = typeof entry?.hash === "string" ? entry.hash.trim() : "";
-    if (!HEX_COMMIT_PATTERN.test(sha)) continue;
-    const refs = Array.isArray(entry?.refs)
-      ? entry.refs.filter((r): r is string => typeof r === "string")
-      : [];
-    const parents = Array.isArray(entry?.parents)
-      ? entry.parents
-          .map((p) => (typeof p === "string" ? p.trim().toLowerCase() : ""))
-          .filter((p) => HEX_COMMIT_PATTERN.test(p))
-      : [];
-    commits.push({
-      sha: sha.toLowerCase(),
-      parents,
-      subject: typeof entry?.subject === "string" ? entry.subject : "",
-      committedAt: typeof entry?.author_date === "string" ? entry.author_date.trim() : "",
-      refs,
-    });
-  }
-  const suggestedCall = asJsonRecord(record.suggested_call);
-  const suggestedArgs =
-    suggestedCall?.tool === undefined || suggestedCall.tool === "read_git_log"
-      ? asJsonRecord(suggestedCall?.arguments)
-      : undefined;
-  const continuation =
-    typeof suggestedArgs?.continuation === "string"
-      ? stripOptionalNull(suggestedArgs.continuation)
-      : null;
-  const head = record.head_commit;
-  return {
-    commits,
-    truncated: record.truncated === true,
-    ...(continuation !== null ? { continuation } : {}),
-    ...("head_commit" in record
-      ? {
-          headCommit:
-            typeof head === "string" && HEX_COMMIT_PATTERN.test(head.trim())
-              ? head.trim().toLowerCase()
-              : null,
-        }
-      : {}),
-  };
+  return decodeReadGitLogRecord(record);
 }
 
 export function parseReadGitLogOutput(text: string): ParsedLogOutput {
   return parseReadGitLogRecord(unwrapStructuredJson(text));
 }
 
-export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, unknown>>): {
-  readonly branch: string | null;
-  readonly headCommit: string | null;
-  readonly clean: boolean;
-  readonly nonGitProject: boolean;
-  readonly filesTruncated: boolean;
-  readonly hasLineStats: boolean;
-  readonly files: ReadonlyArray<{
-    readonly path: string;
-    readonly insertions: number;
-    readonly deletions: number;
-  }>;
-  readonly fileStats: ReadonlyArray<ParsedReviewFileStat>;
-  readonly diffFiles: ReadonlyArray<ParsedReviewDiffFile>;
-  readonly diffTruncated: boolean;
-  readonly subRepos: ReadonlyArray<VcsSubRepositorySummary>;
-  readonly subReposTruncated: boolean;
-  readonly insertions: number;
-  readonly deletions: number;
-} {
-  const summaryObj = asJsonRecord(record.summary);
+export function parseReadWorkspaceChangesRecord(record: Readonly<Record<string, unknown>>) {
+  const summaryObj = asZxczJsonRecord(record.summary);
   if (
     hasGatewayErrorRecord(record) ||
     (summaryObj !== undefined && hasGatewayErrorRecord(summaryObj))
   ) {
     throw new Error("Remote workspace changes query returned an error.");
   }
-  if (record.non_git_project === true || summaryObj?.non_git_project === true) {
-    return {
-      branch: null,
-      headCommit: null,
-      clean: true,
-      nonGitProject: true,
-      filesTruncated: false,
-      hasLineStats: true,
-      files: [],
-      fileStats: [],
-      diffFiles: [],
-      diffTruncated: false,
-      subRepos: sanitizeRemoteSubRepos(record.sub_repos ?? summaryObj?.sub_repos),
-      subReposTruncated:
-        record.sub_repos_truncated === true || summaryObj?.sub_repos_truncated === true,
-      insertions: 0,
-      deletions: 0,
-    };
-  }
-  const rawFiles = Array.isArray(record.files) ? record.files : undefined;
-  if (!rawFiles) {
-    throw new Error("Unrecognized remote workspace changes response.");
-  }
-  let totalInsertions = 0;
-  let totalDeletions = 0;
-  let hasLineStats = true;
-  const files: Array<{
-    readonly path: string;
-    readonly insertions: number;
-    readonly deletions: number;
-  }> = [];
-  const fileStats: Array<ParsedReviewFileStat> = [];
-  for (const rawFile of rawFiles) {
-    const file = asJsonRecord(rawFile);
-    const filePath = typeof file?.path === "string" ? file.path : "";
-    if (!filePath || !isSafeRelativePath(filePath)) continue;
-    const rawIns =
-      typeof file?.additions === "number" && Number.isFinite(file.additions)
-        ? file.additions
-        : typeof file?.insertions === "number" && Number.isFinite(file.insertions)
-          ? file.insertions
-          : undefined;
-    const rawDel =
-      typeof file?.deletions === "number" && Number.isFinite(file.deletions)
-        ? file.deletions
-        : undefined;
-    if (rawIns === undefined || rawDel === undefined) {
-      hasLineStats = false;
-    }
-    const insertions = sanitizeNonNegativeInt(rawIns);
-    const deletions = sanitizeNonNegativeInt(rawDel);
-    totalInsertions += insertions;
-    totalDeletions += deletions;
-    files.push({ path: filePath, insertions, deletions });
-    fileStats.push({
-      path: filePath,
-      oldPath:
-        typeof file?.old_path === "string" && file.old_path.trim().length > 0
-          ? file.old_path.trim()
-          : null,
-      status: typeof file?.status === "string" ? file.status : "modified",
-      kind: typeof file?.kind === "string" ? file.kind : "text",
-      additions: insertions,
-      deletions,
-    });
-  }
-  const branchRaw =
-    typeof record.branch === "string"
-      ? record.branch
-      : typeof summaryObj?.branch === "string"
-        ? summaryObj.branch
-        : null;
-  const headObj = asJsonRecord(record.head) ?? asJsonRecord(summaryObj?.head);
-  const headRaw = typeof headObj?.commit === "string" ? headObj.commit.trim().toLowerCase() : "";
-  const headCommit = HEX_COMMIT_PATTERN.test(headRaw) ? headRaw : null;
-  const diffObj = asJsonRecord(record.diff);
-  const diffFiles = parseDiffFilesArray(
-    Array.isArray(record.hunks) ? record.hunks : diffObj?.files,
-  );
-  return {
-    branch: sanitizeRemoteBranch(branchRaw),
-    headCommit,
-    clean: record.clean === true || summaryObj?.clean === true,
-    nonGitProject: false,
-    filesTruncated: record.files_truncated === true || summaryObj?.files_truncated === true,
-    hasLineStats,
-    files,
-    fileStats,
-    diffFiles,
-    diffTruncated:
-      record.hunks_truncated === true ||
-      record.output_truncated === true ||
-      record.truncated === true ||
-      diffObj?.truncated === true,
-    subRepos: [],
-    subReposTruncated: false,
-    insertions: totalInsertions,
-    deletions: totalDeletions,
-  };
+  return decodeReadWorkspaceChangesRecord(record);
 }
 
 export function parseReadWorkspaceChangesOutput(text: string) {
@@ -635,120 +287,15 @@ function parseReviewChangesRecord(record: Readonly<Record<string, unknown>>): Pa
   if (hasGatewayErrorRecord(record)) {
     throw new Error(extractGatewayErrorDetail(record));
   }
-  const diffObj = asJsonRecord(record.diff);
-  const summaryObj = asJsonRecord(record.summary);
-  if (diffObj === undefined && !Array.isArray(record.files) && summaryObj === undefined) {
-    throw new Error("Unrecognized remote review_changes response.");
-  }
+  const diffObj = asZxczJsonRecord(record.diff);
+  const summaryObj = asZxczJsonRecord(record.summary);
   if (
     (diffObj && hasGatewayErrorRecord(diffObj)) ||
     (summaryObj && hasGatewayErrorRecord(summaryObj))
   ) {
     throw new Error("Remote review_changes query returned an error.");
   }
-  const diffFiles: ParsedReviewDiffFile[] = [];
-  if (Array.isArray(diffObj?.files)) {
-    for (const rawFile of diffObj.files) {
-      const df = asJsonRecord(rawFile);
-      const filePath = typeof df?.path === "string" ? df.path : "";
-      if (!filePath) continue;
-      const hunks: ParsedReviewHunk[] = [];
-      if (Array.isArray(df?.hunks)) {
-        for (const rawHunk of df.hunks) {
-          const hunk = asJsonRecord(rawHunk);
-          if (typeof hunk?.diff !== "string") continue;
-          hunks.push({
-            diff: hunk.diff,
-            header:
-              typeof hunk.header === "string" ? hunk.header : (hunk.diff.split("\n", 1)[0] ?? ""),
-            truncated: hunk.truncated === true,
-            ...(hunk.continued === true ? { continued: true } : {}),
-          });
-        }
-      }
-      diffFiles.push({
-        path: filePath,
-        oldPath:
-          typeof df?.old_path === "string"
-            ? df.old_path || null
-            : typeof df?.previous_path === "string"
-              ? df.previous_path || null
-              : null,
-        status: typeof df?.status === "string" && df.status.trim() ? df.status.trim() : "modified",
-        hunks,
-      });
-    }
-  }
-  const files: ParsedReviewFileStat[] = [];
-  if (Array.isArray(record.files)) {
-    for (const rawStat of record.files) {
-      const stat = asJsonRecord(rawStat);
-      const filePath = typeof stat?.path === "string" ? stat.path : "";
-      if (!filePath) continue;
-      files.push({
-        path: filePath,
-        oldPath:
-          typeof stat?.previous_path === "string"
-            ? stat.previous_path || null
-            : typeof stat?.old_path === "string"
-              ? stat.old_path || null
-              : null,
-        status:
-          typeof stat?.status === "string" && stat.status.trim() ? stat.status.trim() : "modified",
-        kind: typeof stat?.kind === "string" && stat.kind.trim() ? stat.kind.trim() : "tracked",
-        additions:
-          typeof stat?.additions === "number" && Number.isFinite(stat.additions)
-            ? stat.additions
-            : 0,
-        deletions:
-          typeof stat?.deletions === "number" && Number.isFinite(stat.deletions)
-            ? stat.deletions
-            : 0,
-      });
-    }
-  }
-  const snapshotObj = asJsonRecord(record.snapshot);
-  const snapshotId =
-    sanitizeOptionalBoundedString(snapshotObj?.snapshot_id, 128) ??
-    sanitizeOptionalBoundedString(snapshotObj?.id, 128) ??
-    sanitizeOptionalBoundedString(record.snapshot_id, 128) ??
-    undefined;
-  const sourceObj = asJsonRecord(snapshotObj?.source);
-  const normalizeHex = (value: unknown): string | null =>
-    typeof value === "string" && HEX_COMMIT_PATTERN.test(value.trim())
-      ? value.trim().toLowerCase()
-      : null;
-  const snapshotSource: ParsedReviewSnapshotSource | undefined =
-    sourceObj && typeof sourceObj.kind === "string"
-      ? {
-          kind: sourceObj.kind,
-          requestedBase: normalizeHex(sourceObj.requested_base),
-          requestedHead: normalizeHex(sourceObj.requested_head),
-          mergeBase: normalizeHex(sourceObj.merge_base),
-          headCommit: normalizeHex(sourceObj.head_commit),
-          frozenTree: sanitizeOptionalBoundedString(sourceObj.frozen_tree, 128),
-          statusFingerprint: sanitizeOptionalBoundedString(sourceObj.status_fingerprint, 256),
-        }
-      : undefined;
-  const headObj = asJsonRecord(summaryObj?.head);
-  const rawHead =
-    (typeof headObj?.commit === "string" ? stripOptionalNull(headObj.commit) : null) ??
-    snapshotSource?.headCommit ??
-    snapshotSource?.requestedHead ??
-    null;
-  return {
-    continuation:
-      typeof record.continuation === "string" ? stripOptionalNull(record.continuation) : null,
-    hasMore: diffObj?.has_more === true,
-    diffTruncated: diffObj?.truncated === true,
-    diffFiles,
-    files,
-    branch: typeof summaryObj?.branch === "string" ? stripOptionalNull(summaryObj.branch) : null,
-    nonGitProject: summaryObj?.non_git_project === true,
-    headCommit: rawHead && HEX_COMMIT_PATTERN.test(rawHead) ? rawHead.toLowerCase() : null,
-    ...(snapshotId !== undefined ? { snapshotId } : {}),
-    ...(snapshotSource ? { snapshotSource } : {}),
-  };
+  return decodeReviewChangesRecord(record);
 }
 
 export function parseReviewChangesOutput(text: string): ParsedReviewChanges {
@@ -2950,91 +2497,12 @@ const DEFAULT_REMOTE_LIST_REFS_PAGE_LIMIT = 100;
 const MAX_REMOTE_LIST_REFS_PAGE_LIMIT = 200;
 const SYMBOLIC_REF_HEADROOM = 2;
 
-interface ParsedRemoteGitRefs {
-  readonly refs: ReadonlyArray<VcsRef>;
-  readonly commitByName: ReadonlyMap<string, string>;
-  readonly hasPrimaryRemote: boolean;
-  readonly truncated: boolean;
-}
-
-const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
-
 function parseReadGitRefsRecord(
   output: Readonly<Record<string, unknown>>,
   kind: "local" | "remote",
   expectedSubRepo?: string | undefined,
 ): ParsedRemoteGitRefs {
-  if (output.ref_kind !== undefined && output.ref_kind !== kind) {
-    throw makeUserGitError("Remote tool 'read_git_refs' returned a mismatched ref_kind.");
-  }
-  const returnedSubRepo = output.sub_repo ?? undefined;
-  if (
-    expectedSubRepo !== undefined
-      ? returnedSubRepo !== expectedSubRepo
-      : returnedSubRepo !== undefined
-  ) {
-    throw makeUserGitError("Remote tool 'read_git_refs' returned a mismatched sub_repo.");
-  }
-  if (!Array.isArray(output.refs)) {
-    throw makeUserGitError("Remote tool 'read_git_refs' returned a malformed ref list.");
-  }
-  const expectedPrefix = kind === "local" ? "refs/heads/" : "refs/remotes/";
-  const refs: VcsRef[] = [];
-  const commitByName = new Map<string, string>();
-  const seen = new Set<string>();
-  let hasPrimaryRemote = false;
-
-  for (const rawItem of output.refs) {
-    const rec = asJsonRecord(rawItem);
-    if (!rec) continue;
-    const name = sanitizeRemoteBranch(rec.name);
-    if (name === null) continue;
-    if (typeof rec.full_ref !== "string" || rec.full_ref !== `${expectedPrefix}${name}`) {
-      continue;
-    }
-    const commitSha =
-      typeof rec.commit === "string" && FULL_COMMIT_SHA_PATTERN.test(rec.commit.trim())
-        ? rec.commit.trim().toLowerCase()
-        : undefined;
-
-    if (kind === "remote") {
-      const slashIdx = name.indexOf("/");
-      if (slashIdx <= 0 || slashIdx >= name.length - 1) continue;
-      const remoteName = sanitizeRemoteBranch(name.slice(0, slashIdx));
-      if (remoteName === null) continue;
-      hasPrimaryRemote = true;
-      if (rec.is_symbolic === true) continue;
-      if (seen.has(name)) continue;
-      seen.add(name);
-      if (commitSha !== undefined) commitByName.set(name, commitSha);
-      refs.push({
-        name,
-        isRemote: true,
-        remoteName,
-        current: false,
-        isDefault: false,
-        worktreePath: null,
-      });
-    } else {
-      if (rec.is_symbolic === true) continue;
-      if (seen.has(name)) continue;
-      seen.add(name);
-      if (commitSha !== undefined) commitByName.set(name, commitSha);
-      refs.push({
-        name,
-        current: rec.is_head === true,
-        isDefault: name === "main" || name === "master",
-        worktreePath: null,
-      });
-    }
-  }
-
-  return {
-    refs,
-    commitByName,
-    hasPrimaryRemote,
-    truncated: output.truncated === true,
-  };
+  return decodeReadGitRefsRecord(output, kind, expectedSubRepo, makeUserGitError);
 }
 
 async function resolveRemoteBaseRefCommit(input: {
