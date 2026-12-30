@@ -152,4 +152,110 @@ var singleForm = UserInputFormState(questions: [regionQuestion])
 precondition(singleForm.selectOptionAndAdvanceIfAppropriate("eu-west-1", for: "region") == .stayed)
 precondition(singleForm.canSubmit && singleForm.builtAnswers?["region"] == .text("eu-west-1"))
 
+// Sendable prompt key resolution (number selection, Enter next/submit, modifier/editor guards).
+let key1 = PromptKeyInput(keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1")
+let key2 = PromptKeyInput(keyCode: 19, hasModifiers: false, charactersIgnoringModifiers: "2")
+let key9 = PromptKeyInput(keyCode: 25, hasModifiers: false, charactersIgnoringModifiers: "9")
+let enterKey = PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r")
+let numpadEnter = PromptKeyInput(keyCode: 76, hasModifiers: false, charactersIgnoringModifiers: "\r")
+let cmd1 = PromptKeyInput(keyCode: 18, hasModifiers: true, charactersIgnoringModifiers: "1")
+
+var keyForm = UserInputFormState(questions: questions)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .selectOption(index: 0))
+precondition(keyForm.resolvePromptKey(key2, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .selectOption(index: 1))
+precondition(keyForm.resolvePromptKey(key9, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(cmd1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: true) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: true, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(key1, isApproval: false, canRespond: false, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+
+// Background/other window, modal sheet/popover occlusion, and unfocused card must never consume keys.
+let otherWindowKey = PromptKeyInput(
+    keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
+    isHostWindowKey: false, hasModalOrPopoverOverlay: false, isCardFocused: true
+)
+let overlayOccludedEnter = PromptKeyInput(
+    keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r",
+    isHostWindowKey: true, hasModalOrPopoverOverlay: true, isCardFocused: true
+)
+let unfocusedCardKey = PromptKeyInput(
+    keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1",
+    isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: false
+)
+let unfocusedCardEnter = PromptKeyInput(
+    keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r",
+    isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: false
+)
+precondition(keyForm.resolvePromptKey(otherWindowKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(overlayOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+
+keyForm.toggleOption("us-east-1", for: "region")
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
+precondition(keyForm.resolvePromptKey(numpadEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .goNext)
+keyForm.selectQuestion(at: 2)
+precondition(keyForm.resolvePromptKey(enterKey, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .submit)
+precondition(keyForm.resolvePromptKey(overlayOccludedEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+precondition(keyForm.resolvePromptKey(unfocusedCardEnter, isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false) == .none)
+
+// Two cards in the same window, clicking empty transcript space, and modal/popover overlay suppression.
+var focusTracker = PromptCardFocusState()
+precondition(!focusTracker.isFocused("card-A") && !focusTracker.isFocused("card-B"))
+
+// Focus card A -> only card A responds; focusing card B immediately defocuses card A.
+focusTracker.focus(cardId: "card-A")
+precondition(focusTracker.isFocused("card-A") && !focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-A")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .submit
+)
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+focusTracker.focus(cardId: "card-B")
+precondition(!focusTracker.isFocused("card-A") && focusTracker.isFocused("card-B"))
+
+// Clicking empty transcript space (same host window, outside card B's bounds) clears focus immediately.
+let clearedOnTranscriptClick = focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: true, insideCardBounds: false)
+precondition(clearedOnTranscriptClick && !focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 36, hasModifiers: false, charactersIgnoringModifiers: "\r", isHostWindowKey: true, hasModalOrPopoverOverlay: false, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+// Clicking inside card B preserves focus; opening a modal sheet or popover still suppresses shortcuts.
+focusTracker.focus(cardId: "card-B")
+precondition(!focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: true, insideCardBounds: true))
+precondition(focusTracker.isFocused("card-B"))
+precondition(
+    keyForm.resolvePromptKey(
+        PromptKeyInput(keyCode: 18, hasModifiers: false, charactersIgnoringModifiers: "1", isHostWindowKey: true, hasModalOrPopoverOverlay: true, isCardFocused: focusTracker.isFocused("card-B")),
+        isApproval: false, canRespond: true, controlsEnabled: true, isEditingText: false
+    ) == .none
+)
+
+// Clicking another window also clears card focus.
+precondition(focusTracker.handlePointerDown(forCardId: "card-B", inHostWindow: false, insideCardBounds: false))
+precondition(!focusTracker.isFocused("card-B"))
+
+// Card scrolled out of a clipped scroll viewport must defocus even if its unclipped bounds overlap the click point.
+focusTracker.focus(cardId: "card-A")
+let clearedScrolledOut = focusTracker.handlePointerDown(
+    forCardId: "card-A",
+    inHostWindow: true,
+    cardVisibleInViewport: false,
+    insideCardBounds: true
+)
+precondition(clearedScrolledOut && !focusTracker.isFocused("card-A"))
+
 print("User input answer state tests passed.")

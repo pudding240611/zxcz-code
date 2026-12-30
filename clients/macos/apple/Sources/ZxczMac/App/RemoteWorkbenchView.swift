@@ -25,6 +25,7 @@ struct RemoteWorkbenchView: View {
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    var isDedicatedWindow: Bool = false
     @SceneStorage("zxcz.lastPrimarySurface") private var savedPrimarySurfaceRaw: String = SessionSurface.conversation.rawValue
     @SceneStorage("zxcz.lastSecondarySurface") private var savedSecondarySurfaceRaw: String = SessionSurface.conversation.rawValue
     @State private var primarySurface: SessionSurface = .conversation
@@ -139,7 +140,8 @@ struct RemoteWorkbenchView: View {
             selectedFileID: lane == .primary ? $primaryFileID : $secondaryFileID,
             showSidebarToggle: lane == .primary && showSidebarToggle,
             onExpandSidebar: lane == .primary ? onExpandSidebar : nil,
-            commandBridge: lane == .primary ? commandBridge : nil
+            commandBridge: lane == .primary ? commandBridge : nil,
+            isDedicatedWindow: isDedicatedWindow
         )
             .id(lane)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,12 +152,19 @@ private struct WorkspaceSessionPane: View {
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     let lane: WorkbenchSession
     @Binding var surface: SessionSurface
     @Binding var selectedFileID: DiffFileID?
     var showSidebarToggle: Bool = false
     var onExpandSidebar: (() -> Void)? = nil
     var commandBridge: WorkbenchCommandBridge? = nil
+    var isDedicatedWindow: Bool = false
+    private struct ActiveProviderAuthSheet: Identifiable {
+        let provider: FfiProviderEntry
+        let autoStartAuth: Bool
+        var id: String { provider.instanceId }
+    }
     @State private var composerHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
     @State private var isThreadDropTargeted: Bool = false
@@ -174,6 +183,9 @@ private struct WorkspaceSessionPane: View {
     @State private var showTerminalDrawer: Bool = false
     @State private var showThreadFamilySheet: Bool = false
     @State private var showModelPopover: Bool = false
+    @State private var activeProviderAuthSheet: ActiveProviderAuthSheet? = nil
+    @State private var showDedicatedProvidersSettingsSheet: Bool = false
+    @State private var dismissedProviderNotices: [String: String] = [:]
     @State private var requestedPreviewFile: RemoteFilePreviewRequest? = nil
     @State private var findQuery: String = ""
     @State private var findMatchIndex: Int = 0
@@ -203,16 +215,72 @@ private struct WorkspaceSessionPane: View {
                     .frame(height: 0.75)
             }
             let paneError = isPrimary ? store.primaryError : store.secondaryError
-            if let error = paneError {
+            let paneAuthErrorState = isPrimary ? store.primaryAuthErrorState : store.secondaryAuthErrorState
+            let threadProvider = store.provider(forThread: thread)
+            let threadNotice = threadProvider?.threadAuthNotice
+            let visibleThreadNotice: ThreadProviderAuthNotice? = {
+                guard let threadNotice,
+                      dismissedProviderNotices[threadNotice.instanceId] != threadNotice.dismissSignature else {
+                    return nil
+                }
+                return threadNotice
+            }()
+            let suppressDuplicateAuthError = ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+                paneError: paneError,
+                paneErrorOriginProviderId: paneAuthErrorState?.originProviderInstanceId,
+                threadProviderNotice: visibleThreadNotice
+            )
+            if let error = paneError, !suppressDuplicateAuthError {
+                let errorMatchesAuthExpiry = ProviderAuthHealth.isAuthExpiredMessage(error)
+                let errorOriginProvider: FfiProviderEntry? = {
+                    if let frozen = paneAuthErrorState, frozen.errorText == error {
+                        return store.providers.first(where: { $0.instanceId == frozen.originProviderInstanceId })
+                    }
+                    return nil
+                }()
+                let unrecoveredThreadProvider: FfiProviderEntry? = {
+                    guard errorMatchesAuthExpiry,
+                          let candidate = errorOriginProvider,
+                          candidate.isExplicitAuthFailureState
+                    else {
+                        return nil
+                    }
+                    return candidate
+                }()
+                let showOpenProvidersFallback = errorMatchesAuthExpiry
+                    && unrecoveredThreadProvider == nil
+                    && !store.providersRequiringReauth.isEmpty
                 HStack(spacing: AppSpacing.sm) {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(theme.statusWarning)
+                        .foregroundStyle(unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning)
                     Text(error)
                         .font(AppTypography.caption)
                         .foregroundStyle(theme.textPrimary.opacity(0.92))
                         .lineLimit(2)
                     Spacer()
+                    if let target = unrecoveredThreadProvider {
+                        if target.canAuthenticate && store.canOperateServerProviders {
+                            Button("Re-authenticate") {
+                                activeProviderAuthSheet = ActiveProviderAuthSheet(provider: target, autoStartAuth: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.statusDanger)
+                            .controlSize(.mini)
+                        } else {
+                            Button("Open Providers") {
+                                openProviderSettings(focusInstanceId: target.instanceId, autoStartAuth: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    } else if showOpenProvidersFallback {
+                        Button("Open Providers") {
+                            openProviderSettings(focusInstanceId: nil, autoStartAuth: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                     Button {
                         if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
                     } label: {
@@ -226,10 +294,14 @@ private struct WorkspaceSessionPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, AppSpacing.lg)
                 .padding(.vertical, 7)
-                .background(theme.statusWarning.opacity(0.08))
+                .background((unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning).opacity(0.08))
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(theme.statusWarning.opacity(0.18)).frame(height: 0.75)
+                    Rectangle().fill((unrecoveredThreadProvider != nil || showOpenProvidersFallback ? theme.statusDanger : theme.statusWarning).opacity(0.20)).frame(height: 0.75)
                 }
+            }
+            if let threadProvider,
+               let notice = visibleThreadNotice {
+                providerAuthBanner(notice: notice, provider: threadProvider)
             }
             if let thread, let visit = draft.visit {
                 sessionBody(thread, visit: visit)
@@ -343,6 +415,18 @@ private struct WorkspaceSessionPane: View {
             slashCommandsTask = nil
             providerSlashCommands = []
             loadedSlashCommands = false
+            dismissedProviderNotices.removeAll()
+            activeProviderAuthSheet = nil
+            showDedicatedProvidersSettingsSheet = false
+        }
+        .onChange(of: store.providers.compactMap { $0.threadAuthNotice?.dismissSignature }) { _, _ in
+            let activeSignatures = Dictionary(uniqueKeysWithValues: store.providers.compactMap { provider -> (String, String)? in
+                guard let notice = provider.threadAuthNotice else { return nil }
+                return (notice.instanceId, notice.dismissSignature)
+            })
+            dismissedProviderNotices = dismissedProviderNotices.filter { key, sig in
+                activeSignatures[key] == sig
+            }
         }
         .onChange(of: canAct) { _, value in
             if value, surface == .changes, diff == nil, diffError == nil, !isLoadingDiff { refreshDiff() }
@@ -816,7 +900,7 @@ private struct WorkspaceSessionPane: View {
             .disabled(!canAct)
             .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                 TwoColumnModelPickerPopover(
-                    providers: store.providers.filter { $0.enabled && !$0.models.isEmpty },
+                    providers: store.providers.filter { $0.enabled && (!$0.models.isEmpty || $0.threadAuthNotice != nil) },
                     currentProviderInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
                     currentModelLabel: thread.modelSelection?.model ?? thread.modelLabel,
                     isTurnRunning: thread.activeRunId != nil,
@@ -824,6 +908,17 @@ private struct WorkspaceSessionPane: View {
                     allProviderInstanceIds: Set(store.providers.map(\.instanceId)),
                     onRefreshProviders: { store.refreshServerProviders() },
                     onRefreshUsageLimits: { store.refreshUsageLimits(force: false) },
+                    onAuthenticateProvider: { provider in
+                        showModelPopover = false
+                        if provider.canAuthenticate && store.canOperateServerProviders {
+                            activeProviderAuthSheet = ActiveProviderAuthSheet(
+                                provider: provider,
+                                autoStartAuth: provider.isReauthRequired
+                            )
+                        } else {
+                            openProviderSettings(focusInstanceId: provider.instanceId, autoStartAuth: false)
+                        }
+                    },
                     onSelect: { provider, model in
                         showModelPopover = false
                         guard owns(visit), canAct else { return }
@@ -1150,6 +1245,119 @@ private struct WorkspaceSessionPane: View {
             if let tid = threadId {
                 ThreadFamilySheet(threadId: tid, isSecondary: !isPrimary).environment(store)
             }
+        }
+        .sheet(item: $activeProviderAuthSheet) { item in
+            ProviderAuthSheet(provider: item.provider, autoStartAuth: item.autoStartAuth)
+                .environment(store)
+        }
+        .sheet(isPresented: $showDedicatedProvidersSettingsSheet) {
+            SettingsView(initialSection: .serverProviders, showsDoneButton: true)
+                .environment(store)
+        }
+    }
+
+    private func openProviderSettings(focusInstanceId: String?, autoStartAuth: Bool) {
+        if isDedicatedWindow {
+            // Detached thread windows have their own ClientStore (and potentially a different server
+            // environment) than the global Settings scene, so present Providers settings in-window
+            // and expand the requested provider without skipping the settings view.
+            store.requestProviderSettings(
+                focusInstanceId: focusInstanceId,
+                openAuthSheet: autoStartAuth,
+                autoStartAuth: autoStartAuth
+            )
+            showDedicatedProvidersSettingsSheet = true
+            return
+        }
+        store.requestProviderSettings(
+            focusInstanceId: focusInstanceId,
+            openAuthSheet: autoStartAuth,
+            autoStartAuth: autoStartAuth
+        )
+        openSettings()
+        NotificationCenter.default.post(
+            name: Notification.Name("zxcz.openSettingsSection"),
+            object: SettingsSection.serverProviders.rawValue,
+            userInfo: store.activeProfile.map { ["environmentId": $0.environmentId] }
+        )
+    }
+
+    @ViewBuilder
+    private func providerAuthBanner(notice: ThreadProviderAuthNotice, provider: FfiProviderEntry) -> some View {
+        let isExpired = notice.kind == .reauthRequired
+        let accentColor = isExpired ? theme.statusDanger : theme.statusWarning
+        let titleColor = isExpired ? theme.statusDangerText : theme.statusWarningText
+        HStack(spacing: AppSpacing.sm) {
+            Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(accentColor)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(notice.headline)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                if let detail = notice.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(AppTypography.caption)
+                        .foregroundStyle(theme.textPrimary.opacity(0.88))
+                        .lineLimit(2)
+                }
+            }
+            .help(notice.detail ?? notice.headline)
+            Spacer(minLength: 8)
+            if notice.canAuthenticate && store.canOperateServerProviders {
+                Button(isExpired ? "Re-authenticate" : "Sign In") {
+                    activeProviderAuthSheet = ActiveProviderAuthSheet(
+                        provider: provider,
+                        autoStartAuth: isExpired
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isExpired ? theme.statusDanger : theme.accent)
+                .controlSize(.mini)
+            } else {
+                Button("Open Providers") {
+                    openProviderSettings(focusInstanceId: provider.instanceId, autoStartAuth: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help(store.providerOperateDisabledReason ?? "Inspect provider authentication in Settings")
+            }
+            Button {
+                store.refreshServerProviders()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+            .disabled(store.isRefreshingProviders)
+            .help("Refresh provider status")
+            Button {
+                dismissedProviderNotices[notice.instanceId] = notice.dismissSignature
+                let currentError = isPrimary ? store.primaryError : store.secondaryError
+                let currentOriginId = (isPrimary ? store.primaryAuthErrorState : store.secondaryAuthErrorState)?.originProviderInstanceId
+                if ProviderAuthHealth.shouldDeduplicateAuthExpiryPaneError(
+                    paneError: currentError,
+                    paneErrorOriginProviderId: currentOriginId,
+                    threadProviderNotice: notice
+                ) {
+                    if isPrimary { store.clearPrimaryError() } else { store.clearSecondaryError() }
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
+            .help("Dismiss notice")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, 7)
+        .background(accentColor.opacity(isExpired ? 0.10 : 0.08))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(accentColor.opacity(0.22)).frame(height: 0.75)
         }
     }
 

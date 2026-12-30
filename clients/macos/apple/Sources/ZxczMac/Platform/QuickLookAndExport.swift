@@ -49,10 +49,11 @@ final class QuickLookPreviewController: NSObject, QLPreviewPanelDataSource, QLPr
     }
 
     nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        MainActor.assumeIsolated {
+        let url: URL? = MainActor.assumeIsolated {
             guard index >= 0, index < previewURLs.count else { return nil }
-            return previewURLs[index] as NSURL
+            return previewURLs[index]
         }
+        return url as NSURL?
     }
 }
 

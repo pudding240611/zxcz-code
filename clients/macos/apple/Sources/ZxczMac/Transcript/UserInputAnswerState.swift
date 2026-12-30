@@ -323,3 +323,129 @@ struct UserInputFormState: Equatable, Sendable {
         fallbackFreeText = ""
     }
 }
+
+/// Sendable key-event snapshot extracted on the AppKit event loop before entering `@MainActor`,
+/// avoiding non-`Sendable` `NSEvent` captures across Swift 6 actor boundaries.
+struct PromptKeyInput: Equatable, Sendable {
+    let keyCode: UInt16
+    let hasModifiers: Bool
+    let charactersIgnoringModifiers: String?
+    let isHostWindowKey: Bool
+    let hasModalOrPopoverOverlay: Bool
+    let isCardFocused: Bool
+
+    init(
+        keyCode: UInt16,
+        hasModifiers: Bool,
+        charactersIgnoringModifiers: String?,
+        isHostWindowKey: Bool = true,
+        hasModalOrPopoverOverlay: Bool = false,
+        isCardFocused: Bool = true
+    ) {
+        self.keyCode = keyCode
+        self.hasModifiers = hasModifiers
+        self.charactersIgnoringModifiers = charactersIgnoringModifiers
+        self.isHostWindowKey = isHostWindowKey
+        self.hasModalOrPopoverOverlay = hasModalOrPopoverOverlay
+        self.isCardFocused = isCardFocused
+    }
+}
+
+enum PromptKeyAction: Equatable, Sendable {
+    case none
+    case goNext
+    case submit
+    case selectOption(index: Int)
+}
+
+extension UserInputFormState {
+    func resolvePromptKey(
+        _ input: PromptKeyInput,
+        isApproval: Bool,
+        canRespond: Bool,
+        controlsEnabled: Bool,
+        isEditingText: Bool
+    ) -> PromptKeyAction {
+        guard !isApproval,
+              canRespond,
+              controlsEnabled,
+              input.isHostWindowKey,
+              !input.hasModalOrPopoverOverlay,
+              input.isCardFocused,
+              !input.hasModifiers,
+              !isEditingText else {
+            return .none
+        }
+
+        // Return / Numpad Enter: advance to next step or confirm/submit.
+        if input.keyCode == 36 || input.keyCode == 76 {
+            if !isLastQuestion && canGoNext {
+                return .goNext
+            }
+            if canSubmit {
+                return .submit
+            }
+            return .none
+        }
+
+        // Number keys 1..9 quick-select an option on the active question.
+        if let chars = input.charactersIgnoringModifiers,
+           chars.count == 1,
+           let digit = Int(chars),
+           digit >= 1, digit <= 9,
+           let active = activeQuestion,
+           digit <= active.options.count {
+            return .selectOption(index: digit - 1)
+        }
+
+        return .none
+    }
+}
+
+/// Pure focus tracker for one or more prompt cards in a window:
+/// - focusing a card clears focus from any sibling card in the same window;
+/// - any pointer down outside the focused card's bounds (including empty transcript space)
+///   or in another window immediately clears card focus so Return / digit shortcuts never fire.
+struct PromptCardFocusState: Equatable, Sendable {
+    private(set) var focusedCardId: String?
+
+    init(focusedCardId: String? = nil) {
+        self.focusedCardId = focusedCardId
+    }
+
+    func isFocused(_ cardId: String) -> Bool {
+        focusedCardId == cardId
+    }
+
+    mutating func focus(cardId: String) {
+        focusedCardId = cardId
+    }
+
+    mutating func clearFocus(cardId: String? = nil) {
+        if let cardId {
+            if focusedCardId == cardId {
+                focusedCardId = nil
+            }
+        } else {
+            focusedCardId = nil
+        }
+    }
+
+    /// Evaluates a local mouse-down event (left/right/other) against a specific card.
+    /// A card scrolled out of its clip viewport (`!cardVisibleInViewport`) must always defocus
+    /// even if its unclipped frame overlaps the clicked point in window coordinates.
+    @discardableResult
+    mutating func handlePointerDown(
+        forCardId cardId: String,
+        inHostWindow: Bool,
+        cardVisibleInViewport: Bool = true,
+        insideCardBounds: Bool
+    ) -> Bool {
+        guard focusedCardId == cardId else { return false }
+        if !inHostWindow || !cardVisibleInViewport || !insideCardBounds {
+            focusedCardId = nil
+            return true
+        }
+        return false
+    }
+}

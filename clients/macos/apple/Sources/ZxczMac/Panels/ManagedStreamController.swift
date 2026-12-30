@@ -25,6 +25,12 @@ final class ManagedStreamController {
     private(set) var isLoading = false
     private(set) var errorMsg: String?
     private(set) var activeStreamId: UInt64?
+    private(set) var didReceiveEvent = false
+
+    /// True only while an active subscription has received at least one live snapshot and has not closed/errored.
+    var isLiveReady: Bool {
+        activeStreamId != nil && didReceiveEvent && errorMsg == nil
+    }
 
     private var activeToken: UUID?
     private var activeTransport: (any ManagedStreamTransport)?
@@ -57,6 +63,7 @@ final class ManagedStreamController {
         activeTransport = transport
         isLoading = true
         errorMsg = nil
+        didReceiveEvent = false
 
         let reservedId: UInt64
         do {
@@ -84,18 +91,26 @@ final class ManagedStreamController {
                             guard let controller = self, controller.activeToken == token else { return }
                             controller.isLoading = false
                             controller.errorMsg = nil
+                            controller.didReceiveEvent = true
                             controller.onEventHandler?(json)
                         }
                     },
                     onClosed: { [weak self] reason in
                         Task { @MainActor in
                             guard let controller = self, controller.activeToken == token else { return }
+                            let receivedEventBeforeClose = controller.didReceiveEvent
                             controller.isLoading = false
+                            controller.didReceiveEvent = false
                             if controller.activeStreamId == reservedId {
                                 controller.activeStreamId = nil
                             }
-                            if let reason {
-                                controller.errorMsg = reason
+                            let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let trimmedReason, !trimmedReason.isEmpty {
+                                controller.errorMsg = trimmedReason
+                            } else if !receivedEventBeforeClose {
+                                controller.errorMsg = "Stream closed before receiving initial status."
+                            } else if controller.reconnectOnLive {
+                                controller.errorMsg = "Subscription closed unexpectedly."
                             }
                             let closedHandler = controller.onClosedHandler
                             if !controller.reconnectOnLive {
@@ -111,6 +126,7 @@ final class ManagedStreamController {
                 await MainActor.run { [weak self] in
                     guard let controller = self, controller.activeToken == token else { return }
                     controller.isLoading = false
+                    controller.didReceiveEvent = false
                     if controller.activeStreamId == reservedId {
                         controller.activeStreamId = nil
                     }
@@ -129,6 +145,7 @@ final class ManagedStreamController {
 
     private func suspendActiveStream() {
         activeToken = nil
+        didReceiveEvent = false
         if let id = activeStreamId, let transport = activeTransport {
             activeStreamId = nil
             transport.closeStream(streamId: id)
@@ -138,6 +155,7 @@ final class ManagedStreamController {
 
     func stop() {
         suspendActiveStream()
+        errorMsg = nil
         lastConfig = nil
         onEventHandler = nil
         onClosedHandler = nil

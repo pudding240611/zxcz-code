@@ -11,6 +11,7 @@ struct TwoColumnModelPickerPopover: View {
     var allProviderInstanceIds: Set<String> = []
     var onRefreshProviders: (() -> Void)? = nil
     var onRefreshUsageLimits: (() -> Void)? = nil
+    var onAuthenticateProvider: ((FfiProviderEntry) -> Void)? = nil
     let onSelect: (FfiProviderEntry, FfiProviderModel) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -68,12 +69,41 @@ struct TwoColumnModelPickerPopover: View {
         guard !q.isEmpty else { return [] }
         var out: [(FfiProviderEntry, FfiProviderModel)] = []
         for p in providers {
+            let providerMatched = ProviderAuthHealth.providerMatchesSearchQuery(
+                query: q,
+                displayName: p.displayName,
+                instanceId: p.instanceId,
+                driver: p.driver
+            )
             for m in p.models {
-                if m.name.lowercased().contains(q)
-                    || m.slug.lowercased().contains(q)
-                    || p.displayName.lowercased().contains(q) {
+                if providerMatched
+                    || m.name.lowercased().contains(q)
+                    || m.slug.lowercased().contains(q) {
                     out.append((p, m))
                 }
+            }
+        }
+        return out
+    }
+
+    private var matchingAuthProviders: [(provider: FfiProviderEntry, notice: ThreadProviderAuthNotice)] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        var seen = Set<String>()
+        var out: [(FfiProviderEntry, ThreadProviderAuthNotice)] = []
+        for p in providers {
+            guard let notice = p.threadAuthNotice else { continue }
+            let providerMatched = ProviderAuthHealth.providerMatchesSearchQuery(
+                query: q,
+                displayName: p.displayName,
+                instanceId: p.instanceId,
+                driver: p.driver
+            )
+            let modelMatched = p.models.contains {
+                $0.name.localizedCaseInsensitiveContains(q) || $0.slug.localizedCaseInsensitiveContains(q)
+            }
+            if (providerMatched || modelMatched) && seen.insert(p.instanceId).inserted {
+                out.append((p, notice))
             }
         }
         return out
@@ -117,15 +147,57 @@ struct TwoColumnModelPickerPopover: View {
 
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let matches = searchMatches
-                if matches.isEmpty {
+                let authProviders = matchingAuthProviders
+                if matches.isEmpty && authProviders.isEmpty {
                     ContentUnavailableView("No Matching Models", systemImage: "cpu")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            if !authProviders.isEmpty {
+                                ForEach(authProviders, id: \.provider.instanceId) { item in
+                                    let isExpired = item.notice.kind == .reauthRequired
+                                    let tint = isExpired ? theme.statusDanger : theme.statusWarning
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(tint)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.provider.displayName)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(theme.textPrimary)
+                                                .lineLimit(1)
+                                            Text(isExpired ? "Authentication expired" : "Not signed in")
+                                                .font(AppTypography.micro)
+                                                .foregroundStyle(isExpired ? theme.statusDangerText : theme.statusWarningText)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 6)
+                                        if let onAuthenticateProvider {
+                                            Button(isExpired ? "Re-authenticate" : "Sign In") {
+                                                onAuthenticateProvider(item.provider)
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(isExpired ? theme.statusDanger : theme.accent)
+                                            .controlSize(.mini)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.sm, style: .continuous)
+                                            .strokeBorder(tint.opacity(0.24), lineWidth: 0.75)
+                                    )
+                                }
+                                if !matches.isEmpty {
+                                    Divider().opacity(0.45).padding(.vertical, 2)
+                                }
+                            }
                             ForEach(Array(matches.enumerated()), id: \.offset) { _, item in
                                 let isCurrent = isCurrentSelection(provider: item.provider, model: item.model)
                                 let locked = isProviderLockedMidTurn(item.provider)
+                                let needsReauth = item.provider.isReauthRequired
                                 Button {
                                     guard !locked else { return }
                                     onSelect(item.provider, item.model)
@@ -134,16 +206,26 @@ struct TwoColumnModelPickerPopover: View {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(item.model.name)
                                                 .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(locked ? .tertiary : .primary)
-                                            Text(item.provider.displayName)
-                                                .font(AppTypography.micro)
-                                                .foregroundStyle(theme.textSecondary)
+                                                .foregroundStyle(locked ? theme.textTertiary : theme.textPrimary)
+                                            HStack(spacing: 5) {
+                                                Text(item.provider.displayName)
+                                                    .font(AppTypography.micro)
+                                                    .foregroundStyle(needsReauth ? theme.statusDangerText : theme.textSecondary)
+                                                if needsReauth {
+                                                    Text("Re-auth")
+                                                        .font(.system(size: 9, weight: .semibold))
+                                                        .foregroundStyle(theme.statusDangerText)
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 0.5)
+                                                        .background(theme.statusDanger.opacity(0.14), in: Capsule())
+                                                }
+                                            }
                                         }
                                         Spacer()
                                         if locked {
                                             Image(systemName: "lock.fill")
                                                 .font(.system(size: 9.5))
-                                                .foregroundStyle(.tertiary)
+                                                .foregroundStyle(theme.textTertiary)
                                         } else if isCurrent {
                                             Image(systemName: "checkmark")
                                                 .font(.system(size: 10.5, weight: .semibold))
@@ -171,22 +253,43 @@ struct TwoColumnModelPickerPopover: View {
                                 let selected = activeProvider?.instanceId == provider.instanceId
                                 let locked = isProviderLockedMidTurn(provider)
                                 let minLeft = lowestRemainingPercent(for: provider)
+                                let reauthRequired = provider.isReauthRequired
+                                let dotColor: Color = {
+                                    if locked { return Color.secondary.opacity(0.45) }
+                                    switch provider.authStatusKind {
+                                    case .error: return theme.statusDanger
+                                    case .warning: return theme.statusWarning
+                                    case .ready: return theme.doneGreen
+                                    case .disabled, .neutral: return Color.secondary.opacity(0.6)
+                                    }
+                                }()
                                 Button {
                                     selectedProviderId = provider.instanceId
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle()
-                                            .fill(locked ? Color.secondary.opacity(0.45) : theme.doneGreen)
+                                            .fill(dotColor)
                                             .frame(width: 6, height: 6)
                                         Text(provider.displayName)
                                             .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                            .foregroundStyle(locked ? .tertiary : (selected ? .primary : .secondary))
+                                            .foregroundStyle(
+                                                locked
+                                                    ? theme.textTertiary
+                                                    : (reauthRequired ? theme.statusDangerText : (selected ? theme.textPrimary : theme.textSecondary))
+                                            )
                                             .lineLimit(1)
                                         Spacer(minLength: 4)
                                         if locked {
                                             Image(systemName: "lock.fill")
                                                 .font(.system(size: 9))
                                                 .foregroundStyle(.tertiary)
+                                        } else if reauthRequired {
+                                            Text("Re-auth")
+                                                .font(.system(size: 9, weight: .semibold))
+                                                .foregroundStyle(theme.statusDangerText)
+                                                .padding(.horizontal, 4.5)
+                                                .padding(.vertical, 1)
+                                                .background(theme.statusDanger.opacity(0.14), in: Capsule())
                                         } else if let minLeft {
                                             QuotaCircularRing(remainingPercent: minLeft, size: 12, lineWidth: 1.8)
                                         }
@@ -211,7 +314,33 @@ struct TwoColumnModelPickerPopover: View {
                     // Right column: Models for selected Provider
                     if let provider = activeProvider {
                         let locked = isProviderLockedMidTurn(provider)
+                        let authNotice = provider.threadAuthNotice
                         VStack(spacing: 0) {
+                            if let authNotice, let onAuthenticateProvider {
+                                let isExpired = authNotice.kind == .reauthRequired
+                                let tint = isExpired ? theme.statusDanger : theme.statusWarning
+                                HStack(spacing: 6) {
+                                    Image(systemName: isExpired ? "exclamationmark.triangle.fill" : "person.badge.key.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(tint)
+                                    Text(isExpired ? "Authentication expired" : "Not signed in")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(isExpired ? theme.statusDangerText : theme.statusWarningText)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Button(isExpired ? "Re-authenticate" : "Sign In") {
+                                        onAuthenticateProvider(provider)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(isExpired ? theme.statusDanger : theme.accent)
+                                    .controlSize(.mini)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(tint.opacity(0.10))
+                                Divider().opacity(0.5)
+                            }
                             if locked {
                                 HStack(spacing: 6) {
                                     Image(systemName: "clock.badge.exclamationmark")
@@ -228,45 +357,63 @@ struct TwoColumnModelPickerPopover: View {
                                 .background(Color.orange.opacity(0.1))
                                 Divider().opacity(0.5)
                             }
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(provider.models, id: \.slug) { model in
-                                        let isCurrent = isCurrentSelection(provider: provider, model: model)
-                                        Button {
-                                            guard !locked else { return }
-                                            onSelect(provider, model)
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                VStack(alignment: .leading, spacing: 1) {
-                                                    Text(model.name)
-                                                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                                                        .foregroundStyle(locked ? .tertiary : .primary)
-                                                        .lineLimit(1)
-                                                    if model.slug != model.name {
-                                                        Text(model.slug)
-                                                            .font(AppTypography.monoCaption)
-                                                            .foregroundStyle(theme.textSecondary)
+                            if provider.models.isEmpty {
+                                VStack(spacing: 8) {
+                                    Image(systemName: authNotice != nil ? "person.badge.key" : "cpu")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(theme.textTertiary)
+                                    Text(
+                                        authNotice != nil
+                                            ? "Sign in to load available models for \(provider.displayName)."
+                                            : "No models available for \(provider.displayName)."
+                                    )
+                                    .font(AppTypography.caption)
+                                    .foregroundStyle(theme.textSecondary)
+                                    .multilineTextAlignment(.center)
+                                }
+                                .padding(16)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 2) {
+                                        ForEach(provider.models, id: \.slug) { model in
+                                            let isCurrent = isCurrentSelection(provider: provider, model: model)
+                                            Button {
+                                                guard !locked else { return }
+                                                onSelect(provider, model)
+                                            } label: {
+                                                HStack(spacing: 8) {
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(model.name)
+                                                            .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                                            .foregroundStyle(locked ? theme.textTertiary : theme.textPrimary)
                                                             .lineLimit(1)
+                                                        if model.slug != model.name {
+                                                            Text(model.slug)
+                                                                .font(AppTypography.monoCaption)
+                                                                .foregroundStyle(theme.textSecondary)
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                    Spacer(minLength: 4)
+                                                    if isCurrent {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.system(size: 10.5, weight: .semibold))
+                                                            .foregroundStyle(theme.accent)
                                                     }
                                                 }
-                                                Spacer(minLength: 4)
-                                                if isCurrent {
-                                                    Image(systemName: "checkmark")
-                                                        .font(.system(size: 10.5, weight: .semibold))
-                                                        .foregroundStyle(theme.accent)
-                                                }
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 6)
+                                                .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
                                             }
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 6)
-                                            .interactiveRowBackground(isSelected: isCurrent, cornerRadius: AppRadius.sm)
+                                            .buttonStyle(.plain)
+                                            .disabled(locked)
                                         }
-                                        .buttonStyle(.plain)
-                                        .disabled(locked)
                                     }
+                                    .padding(7)
                                 }
-                                .padding(7)
+                                .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
                         }
                         .frame(maxWidth: .infinity)
                     }

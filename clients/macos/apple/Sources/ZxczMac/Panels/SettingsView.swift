@@ -97,8 +97,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    var initialSection: SettingsSection? = nil
+    var showsDoneButton: Bool = false
     @Environment(ClientStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @State private var selection: SettingsSection = .macAppearance
     @State private var prefs = MacPreferences.shared
 
@@ -114,6 +117,7 @@ struct SettingsView: View {
     // Interactive pane states
     private struct ProviderSheetItem: Identifiable {
         let provider: FfiProviderEntry
+        let autoStartAuth: Bool
         var id: String { provider.instanceId }
     }
 
@@ -153,32 +157,71 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle().fill(theme.hairlineBorder).frame(width: 0.75)
-            detail
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                sidebar
+                Rectangle().fill(theme.hairlineBorder).frame(width: 0.75)
+                detail
+            }
+            if showsDoneButton {
+                Rectangle().fill(theme.hairlineBorder).frame(height: 0.75)
+                HStack {
+                    if let profile = store.activeProfile {
+                        Text("\(profile.label) · \(profile.url)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .controlSize(.regular)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(theme.bgSidebar)
+            }
         }
         .frame(minWidth: 780, minHeight: 560)
         .background(theme.bgApp)
         .tint(theme.accent)
         .preferredColorScheme(prefs.appearanceMode.colorScheme)
         .onAppear {
+            if let initialSection {
+                selection = initialSection
+            }
             if let pending = store.pendingSettingsSection,
                let sec = SettingsSection(rawValue: pending) {
                 selection = sec
                 store.pendingSettingsSection = nil
             }
+            consumePendingProviderAuthRequestIfReady()
             loadServerSettingsIfNeeded()
             seedServerDraftsIfNeeded(force: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("zxcz.openSettingsSection"))) { note in
+            if let targetEnv = note.userInfo?["environmentId"] as? String,
+               !targetEnv.isEmpty,
+               let currentEnv = store.activeProfile?.environmentId,
+               currentEnv != targetEnv {
+                return
+            }
             if let raw = note.object as? String, let sec = SettingsSection(rawValue: raw) {
                 selection = sec
                 store.pendingSettingsSection = nil
             }
+            consumePendingProviderAuthRequestIfReady()
+        }
+        .onChange(of: store.providers.map(\.instanceId)) { _, _ in
+            consumePendingProviderAuthRequestIfReady()
         }
         .onChange(of: store.connectionGeneration) { _, _ in
             didSeedServerDrafts = false
+            activeProviderAuthSheet = nil
+            pendingDeleteProvider = nil
+            pendingResetProvider = nil
+            deletingProviderIds = []
             acpProviders = []
             discoveredSkills = []
             skillsMcpError = nil
@@ -238,6 +281,21 @@ struct SettingsView: View {
             if let profile = profileToRemove {
                 Text("Remove \"\(profile.label)\" (\(profile.url)) and delete its Keychain credentials from this Mac?")
             }
+        }
+    }
+
+    private func consumePendingProviderAuthRequestIfReady() {
+        guard let targetId = store.pendingProviderAuthInstanceId, !targetId.isEmpty else { return }
+        guard let provider = store.providers.first(where: { $0.instanceId == targetId }) else { return }
+        let shouldOpenSheet = store.pendingProviderAuthOpenSheet
+        let autoStart = store.pendingProviderAuthAutoStart
+        store.pendingProviderAuthInstanceId = nil
+        store.pendingProviderAuthOpenSheet = false
+        store.pendingProviderAuthAutoStart = false
+        selection = .serverProviders
+        expandedProviderIds.insert(provider.instanceId)
+        if shouldOpenSheet {
+            activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: autoStart)
         }
     }
 
@@ -337,6 +395,18 @@ struct SettingsView: View {
                     .font(active ? AppTypography.rowTitleActive : AppTypography.rowTitle)
                     .foregroundStyle(active ? theme.textPrimary : theme.textSecondary)
                 Spacer()
+                if item == .serverProviders {
+                    let reauthCount = store.providersRequiringReauth.count
+                    if reauthCount > 0 {
+                        Text("\(reauthCount)")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(theme.statusDanger, in: Capsule())
+                            .help("\(reauthCount) provider\(reauthCount == 1 ? "" : "s") require re-authentication")
+                    }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6.5)
@@ -1014,8 +1084,55 @@ struct SettingsView: View {
             if let providerActionError {
                 Text(providerActionError)
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(theme.statusWarningText)
                     .textSelection(.enabled)
+            }
+
+            let reauthProviders = store.providersRequiringReauth
+            if !reauthProviders.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(theme.statusDanger)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                reauthProviders.count == 1
+                                    ? "\(reauthProviders[0].displayName) authentication expired"
+                                    : "\(reauthProviders.count) providers require re-authentication"
+                            )
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(theme.statusDangerText)
+                            Text(
+                                reauthProviders.count == 1
+                                    ? (reauthProviders[0].reauthDetailMessage ?? "Session expired or revoked. Sign in again to restore access.")
+                                    : reauthProviders.map(\.displayName).joined(separator: ", ")
+                            )
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if reauthProviders.count == 1,
+                           let target = reauthProviders.first,
+                           target.canAuthenticate {
+                            Button("Re-authenticate") {
+                                activeProviderAuthSheet = ProviderSheetItem(provider: target, autoStartAuth: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.statusDanger)
+                            .controlSize(.small)
+                            .disabled(!store.canOperateServerProviders)
+                        }
+                    }
+                }
+                .padding(11)
+                .background(theme.statusDanger.opacity(0.11), in: RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+                        .strokeBorder(theme.statusDanger.opacity(0.32), lineWidth: 0.75)
+                )
             }
 
             if store.providers.isEmpty {
@@ -1044,7 +1161,8 @@ struct SettingsView: View {
                             let isExpanded = expandedProviderIds.contains(provider.instanceId)
                             let isDeleting = deletingProviderIds.contains(provider.instanceId)
                             let isDefaultDirty = provider.isDefault && explicitIds.contains(provider.instanceId)
-                        let supportsSetup = provider.canAuthenticate || provider.canInstall || provider.canLogout
+                            let summary = provider.authStatusSummary
+                            let supportsSetup = provider.canAuthenticate || provider.canInstall || provider.canLogout
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
                                 Circle()
@@ -1054,19 +1172,19 @@ struct SettingsView: View {
                                     HStack(spacing: 6) {
                                         Text(provider.displayName)
                                             .font(.system(size: 13, weight: .semibold))
-                                        Text(provider.status)
+                                        Text(providerStatusBadgeTitle(summary: summary))
                                             .font(.system(size: 10, weight: .medium))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
                                             .background(providerStatusColor(provider).opacity(0.14), in: Capsule())
-                                            .foregroundStyle(providerStatusColor(provider))
+                                            .foregroundStyle(providerStatusTextColor(provider))
                                         if !provider.installed {
                                             Text("Not installed")
                                                 .font(.system(size: 10, weight: .medium))
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1.5)
-                                                .background(Color.orange.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(.orange)
+                                                .background(theme.statusWarning.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(theme.statusWarningText)
                                         }
                                         if let email = provider.authEmail, !email.isEmpty {
                                             Text(email)
@@ -1076,6 +1194,15 @@ struct SettingsView: View {
                                                 .truncationMode(.middle)
                                         }
                                     }
+                                    if summary.reauthRequired || summary.statusKind == .error || summary.statusKind == .warning,
+                                       let detail = summary.detail,
+                                       !detail.isEmpty {
+                                        Text(detail)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(summary.reauthRequired ? theme.statusDangerText : theme.textSecondary)
+                                            .lineLimit(2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                     Text("\(provider.driver) · \(provider.instanceId)\(provider.version.map { " · v\($0)" } ?? "") · \(provider.models.count) models")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.tertiary)
@@ -1083,15 +1210,29 @@ struct SettingsView: View {
                                 Spacer()
 
                                 if supportsSetup {
-                                    Button {
-                                        activeProviderAuthSheet = ProviderSheetItem(provider: provider)
-                                    } label: {
-                                        Text(providerSetupButtonTitle(provider))
-                                            .font(.system(size: 11, weight: .medium))
+                                    let canInspectReadOnlyInstall = store.isLiveConnection && provider.canInstall
+                                    if store.canOperateServerProviders && summary.reauthRequired && provider.canAuthenticate {
+                                        Button {
+                                            activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: true)
+                                        } label: {
+                                            Text(providerSetupButtonTitle(provider))
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(theme.statusDanger)
+                                        .controlSize(.mini)
+                                        .disabled(isDeleting)
+                                    } else {
+                                        Button {
+                                            activeProviderAuthSheet = ProviderSheetItem(provider: provider, autoStartAuth: false)
+                                        } label: {
+                                            Text(store.canOperateServerProviders ? providerSetupButtonTitle(provider) : "Install Status")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .disabled((!store.canOperateServerProviders && !canInspectReadOnlyInstall) || isDeleting)
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                    .disabled(!store.canManageServerProviders || isDeleting)
                                 }
 
                                 if !provider.isDefault && store.canManageServerProviders {
@@ -1223,26 +1364,36 @@ struct SettingsView: View {
                                         }
                                     }
 
-                                    if store.canManageServerProviders && (!provider.isDefault || isDefaultDirty || supportsSetup) {
+                                    let canInspectReadOnlyInstall = store.isLiveConnection && provider.canInstall
+                                    if ((store.canOperateServerProviders && supportsSetup) || canInspectReadOnlyInstall)
+                                        || (store.canManageServerProviders && (!provider.isDefault || isDefaultDirty)) {
                                         HStack(spacing: 8) {
-                                            if supportsSetup {
+                                            if (supportsSetup && store.canOperateServerProviders) || canInspectReadOnlyInstall {
                                                 Button {
-                                                    activeProviderAuthSheet = ProviderSheetItem(provider: provider)
+                                                    activeProviderAuthSheet = ProviderSheetItem(
+                                                        provider: provider,
+                                                        autoStartAuth: store.canOperateServerProviders && summary.reauthRequired
+                                                    )
                                                 } label: {
-                                                    Label("Install & Sign-In…", systemImage: "person.badge.key")
+                                                    Label(
+                                                        !store.canOperateServerProviders
+                                                            ? "View Install Status…"
+                                                            : (summary.reauthRequired ? "Re-authenticate…" : "Install & Sign-In…"),
+                                                        systemImage: store.canOperateServerProviders ? "person.badge.key" : "arrow.down.circle"
+                                                    )
                                                 }
                                                 .buttonStyle(.bordered)
                                                 .controlSize(.small)
                                             }
                                             Spacer()
-                                            if isDefaultDirty {
+                                            if store.canManageServerProviders && isDefaultDirty {
                                                 Button("Reset to Defaults") {
                                                     pendingResetProvider = provider
                                                 }
                                                 .buttonStyle(.bordered)
                                                 .controlSize(.small)
                                                 .disabled(isDeleting)
-                                            } else if !provider.isDefault {
+                                            } else if store.canManageServerProviders && !provider.isDefault {
                                                 Button(role: .destructive) {
                                                     pendingDeleteProvider = provider
                                                 } label: {
@@ -1283,7 +1434,7 @@ struct SettingsView: View {
                 .environment(store)
         }
         .sheet(item: $activeProviderAuthSheet) { item in
-            ProviderAuthSheet(provider: item.provider)
+            ProviderAuthSheet(provider: item.provider, autoStartAuth: item.autoStartAuth)
                 .environment(store)
         }
         .alert(
@@ -1327,9 +1478,7 @@ struct SettingsView: View {
     }
 
     private func providerSetupButtonTitle(_ provider: FfiProviderEntry) -> String {
-        if !provider.installed && provider.canInstall { return "Install" }
-        if provider.authStatus == "unauthenticated" && provider.canAuthenticate { return "Sign In" }
-        return "Setup"
+        provider.authStatusSummary.actionTitle ?? "Setup"
     }
 
     private var explicitProviderInstanceIds: Set<String> {
@@ -1373,11 +1522,32 @@ struct SettingsView: View {
     }
 
     private func providerStatusColor(_ provider: FfiProviderEntry) -> Color {
-        if !provider.enabled { return .secondary }
-        let s = provider.status.lowercased()
-        if s == "ready" || s == "ok" || s == "available" { return theme.doneGreen }
-        if s == "warning" || s == "degraded" { return .orange }
-        return .red
+        switch provider.authStatusKind {
+        case .disabled, .neutral: return .secondary
+        case .ready: return theme.doneGreen
+        case .warning: return theme.statusWarning
+        case .error: return theme.statusDanger
+        }
+    }
+
+    private func providerStatusBadgeTitle(summary: ProviderAuthSummary) -> String {
+        if summary.reauthRequired { return "Re-auth required" }
+        switch summary.statusKind {
+        case .disabled: return "Disabled"
+        case .neutral: return "Sign-in unchecked"
+        case .ready: return "Ready"
+        case .warning: return "Needs attention"
+        case .error: return "Unavailable"
+        }
+    }
+
+    private func providerStatusTextColor(_ provider: FfiProviderEntry) -> Color {
+        switch provider.authStatusKind {
+        case .disabled, .neutral: return theme.textSecondary
+        case .ready: return theme.statusSuccessText
+        case .warning: return theme.statusWarningText
+        case .error: return theme.statusDangerText
+        }
     }
 
     private func supportedQuotaModes(for driver: String) -> [String] {

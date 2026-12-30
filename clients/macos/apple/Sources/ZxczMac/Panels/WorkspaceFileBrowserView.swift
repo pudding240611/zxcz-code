@@ -704,6 +704,7 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
         var lastAttributedIdentity: ObjectIdentifier?
 
         func bind(scrollView: NSScrollView, textView: NSTextView, ruler: WorkspaceLineNumberRulerView) {
+            NotificationCenter.default.removeObserver(self)
             self.textView = textView
             self.rulerView = ruler
             NotificationCenter.default.addObserver(
@@ -712,6 +713,10 @@ private struct WorkspaceCodeTextView: NSViewRepresentable {
                 name: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView
             )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
         }
 
         @objc private func clipBoundsDidChange(_ note: Notification) {

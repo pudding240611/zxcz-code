@@ -28,8 +28,16 @@ pub struct ProviderCatalogEntry {
     pub installed: bool,
     pub version: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
     pub auth_status: String,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub auth_label: Option<String>,
     pub auth_email: Option<String>,
+    #[serde(default)]
+    pub usage_unavailable_message: Option<String>,
     pub can_authenticate: bool,
     pub can_logout: bool,
     pub can_install: bool,
@@ -153,7 +161,7 @@ impl ServerConfigStore {
                         && let Some(prev) = prev_by_id.get(id)
                         && let Some(obj) = next.as_object_mut()
                     {
-                        for keep_key in ["models", "slashCommands", "skills", "usageLimits", "auth", "setup", "quotaMode"] {
+                        for keep_key in ["models", "slashCommands", "skills", "auth", "setup", "quotaMode"] {
                             if !obj.contains_key(keep_key)
                                 && let Some(prev_val) = prev.get(keep_key)
                             {
@@ -224,14 +232,40 @@ impl ServerConfigStore {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let message = p
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let auth = p.get("auth");
                 let auth_status = auth
                     .and_then(|a| a.get("status"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
+                let auth_type = auth
+                    .and_then(|a| a.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let auth_label = auth
+                    .and_then(|a| a.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let auth_email = auth
                     .and_then(|a| a.get("email").or_else(|| a.get("label")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let usage_unavailable_message = p
+                    .get("usageLimits")
+                    .and_then(|u| u.get("unavailable"))
+                    .and_then(|u| u.get("message"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -291,8 +325,12 @@ impl ServerConfigStore {
                     installed,
                     version,
                     status,
+                    message,
                     auth_status,
+                    auth_type,
+                    auth_label,
                     auth_email,
+                    usage_unavailable_message,
                     can_authenticate,
                     can_logout,
                     can_install,
@@ -944,8 +982,36 @@ mod tests {
         assert_eq!(store.quota_accounts()[0].plan.as_deref(), Some("Google AI Ultra"));
         assert_eq!(store.quota_accounts()[0].windows.len(), 2);
 
-        // Delta omitting usageLimits and auth must preserve them.
-        let delta_raw = RawValue::from_string(
+        // Standard `providerStatusDeltas` retains `auth` when omitted in partial fixtures,
+        // and clears `usageLimits` (windows + unavailable) when omitted per `serverProviderDeltas` contract.
+        let delta_with_limits = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [{
+                    "instanceId": "antigravity_a2",
+                    "driver": "antigravity",
+                    "displayName": "A_ultra",
+                    "enabled": true,
+                    "status": "ready",
+                    "usageLimits": {
+                        "checkedAt": "2026-12-18T06:05:00Z",
+                        "windows": [
+                            { "id": "gemini-5h", "label": "Gemini Models · 5-hour", "usedPercent": 20.0, "resetsAt": "2026-12-18T07:01:39Z" },
+                            { "id": "gemini-weekly", "label": "Gemini Models · Weekly", "usedPercent": 33.3, "resetsAt": "2026-12-23T03:15:54Z" }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ev2 = ServerConfigStreamEvent::from_raw(delta_with_limits).unwrap();
+        assert!(store.apply_event(&ev2));
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
+        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+
+        let delta_omitting_limits = RawValue::from_string(
             serde_json::json!({
                 "type": "providerStatusDeltas",
                 "providers": [{
@@ -959,11 +1025,9 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let ev2 = ServerConfigStreamEvent::from_raw(delta_raw).unwrap();
-        assert!(store.apply_event(&ev2));
-        assert_eq!(store.quota_accounts().len(), 1);
-        assert_eq!(store.quota_accounts()[0].windows.len(), 2);
-        assert_eq!(store.quota_accounts()[0].email.as_deref(), Some("user@example.com"));
+        let ev3 = ServerConfigStreamEvent::from_raw(delta_omitting_limits).unwrap();
+        assert!(store.apply_event(&ev3));
+        assert!(store.quota_accounts().is_empty());
     }
 
     #[test]
@@ -1049,6 +1113,175 @@ mod tests {
         assert!(after[0].installed);
         assert!(after[0].can_install && after[0].can_authenticate);
         assert_eq!(after[0].auth_status, "unauthenticated");
+    }
+
+    #[test]
+    fn providers_extract_auth_expiry_diagnostics_and_clear_message_on_recovery_delta() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.25"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "error",
+                            "message": "OAuth refresh token was revoked. Sign in again.",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": {
+                                "status": "unauthenticated",
+                                "type": "chatgpt",
+                                "label": "ChatGPT Plus",
+                                "email": "dev@example.com",
+                                "canLogout": true
+                            },
+                            "usageLimits": {
+                                "unavailable": {
+                                    "message": "HTTP 401 unauthorized"
+                                }
+                            },
+                            "models": []
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        let before = store.providers();
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            before[0].message.as_deref(),
+            Some("OAuth refresh token was revoked. Sign in again.")
+        );
+        assert_eq!(before[0].auth_type.as_deref(), Some("chatgpt"));
+        assert_eq!(before[0].auth_label.as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(
+            before[0].usage_unavailable_message.as_deref(),
+            Some("HTTP 401 unauthorized")
+        );
+
+        // Recovery delta clears `message` and restores `authenticated`.
+        let recovery_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [
+                    {
+                        "instanceId": "codex",
+                        "driver": "codex",
+                        "displayName": "Codex",
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "auth": {
+                            "status": "authenticated",
+                            "type": "chatgpt",
+                            "label": "ChatGPT Plus",
+                            "email": "dev@example.com",
+                            "canLogout": true
+                        },
+                        "usageLimits": {
+                            "windows": []
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(recovery_raw).unwrap()));
+        let after = store.providers();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, "ready");
+        assert_eq!(after[0].auth_status, "authenticated");
+        assert_eq!(after[0].message, None);
+        assert_eq!(after[0].usage_unavailable_message, None);
+    }
+
+    #[test]
+    fn provider_status_delta_omitting_usage_limits_clears_stale_windows_and_unavailable_diagnostic() {
+        let mut store = ServerConfigStore::default();
+        let snap_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "snapshot",
+                "config": {
+                    "environment": {
+                        "environmentId": "e1",
+                        "label": "srv",
+                        "platform": {"os": "linux", "arch": "arm64"},
+                        "serverVersion": "0.1.25"
+                    },
+                    "providers": [
+                        {
+                            "instanceId": "codex",
+                            "driver": "codex",
+                            "displayName": "Codex",
+                            "enabled": true,
+                            "installed": true,
+                            "status": "error",
+                            "setup": { "canAuthenticate": true, "canInstall": true },
+                            "auth": { "status": "unauthenticated", "type": "chatgpt" },
+                            "usageLimits": {
+                                "windows": [
+                                    { "id": "codex-5h", "label": "5-hour", "usedPercent": 42.0 }
+                                ],
+                                "unavailable": {
+                                    "message": "HTTP 401 unauthorized"
+                                }
+                            },
+                            "models": []
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(snap_raw).unwrap()));
+        assert_eq!(
+            store.providers()[0].usage_unavailable_message.as_deref(),
+            Some("HTTP 401 unauthorized")
+        );
+        assert_eq!(store.quota_accounts().len(), 1);
+        assert_eq!(store.quota_accounts()[0].windows.len(), 1);
+
+        // Delta omits `usageLimits` completely while provider stays `unauthenticated` (e.g. clean logout / account switch).
+        // Both stale quota windows and stale 401 unavailable diagnostics must be cleared.
+        let delta_raw = RawValue::from_string(
+            serde_json::json!({
+                "type": "providerStatusDeltas",
+                "providers": [
+                    {
+                        "instanceId": "codex",
+                        "driver": "codex",
+                        "displayName": "Codex",
+                        "enabled": true,
+                        "installed": true,
+                        "status": "warning",
+                        "auth": { "status": "unauthenticated", "type": "chatgpt" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(store.apply_event(&ServerConfigStreamEvent::from_raw(delta_raw).unwrap()));
+        let after = store.providers();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].auth_status, "unauthenticated");
+        assert_eq!(after[0].usage_unavailable_message, None);
+        assert!(store.quota_accounts().is_empty());
     }
 
     #[test]
