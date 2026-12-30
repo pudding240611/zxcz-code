@@ -1,5 +1,6 @@
 import {
   isProviderAvailable,
+  isProviderDriverDisallowedForProject,
   resolveProjectProviderInstanceEnabled,
   resolveProviderBillingKind,
   type IsoDateTime,
@@ -29,7 +30,6 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { normalizeModelSlug, readCustomModelEntries } from "@t3tools/shared/model";
-import { resolveProjectAutoResumeLimitedThreads } from "@t3tools/shared/projectSettings";
 import {
   antigravityUsageWindowMatchesModel,
   canonicalQuotaEndpoint,
@@ -201,9 +201,11 @@ interface SelectForModelInput {
   readonly projectId: ProjectId | null;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
   readonly allowBalanceRelay?: boolean | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
+  readonly excludeSameAccountAsInstanceId?: ProviderInstanceId | undefined;
   readonly reserveProbe?: boolean | undefined;
   readonly reserveConcurrency?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
@@ -222,6 +224,7 @@ interface SelectForChainInput {
   readonly projectId: ProjectId | null;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
   readonly allowBalanceRelay?: boolean | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
@@ -242,6 +245,7 @@ interface IsInstanceHealthyInput {
   readonly projectId: ProjectId | null;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
@@ -498,7 +502,7 @@ export function resolveProviderAccountIdentity(
   const email = provider.auth.email?.trim().toLowerCase();
   if (email) {
     return {
-      key: `${provider.driver}:email:${email}:${provider.auth.workspaceId ?? ""}`,
+      key: `${provider.driver}:email:${email}:${provider.auth.workspaceId?.trim() ?? ""}`,
       kind: "single",
     };
   }
@@ -516,9 +520,11 @@ export function resolveProviderAccountIdentity(
       kind: "single",
     };
   }
-  if (provider.runtimePaths) {
+  const effectiveHome =
+    provider.runtimePaths?.shadowHomePath?.trim() || provider.runtimePaths?.homePath?.trim();
+  if (effectiveHome) {
     return {
-      key: `${provider.driver}:home:${provider.runtimePaths.shadowHomePath ?? provider.runtimePaths.homePath}`,
+      key: `${provider.driver}:home:${effectiveHome}`,
       kind: "single",
     };
   }
@@ -1675,6 +1681,7 @@ export function rankQuotaCandidates(input: {
   readonly lastAssignedSeqByScopeInstance?: ReadonlyMap<string, number> | undefined;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
   readonly allowBalanceRelay?: boolean | undefined;
   readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
   readonly excludeAccountKeys?: ReadonlySet<string> | undefined;
@@ -1715,7 +1722,17 @@ export function rankQuotaCandidates(input: {
       provider.status === "disabled" ||
       provider.auth.status === "unauthenticated" ||
       !input.orchestrationCapableInstanceIds.has(provider.instanceId) ||
-      !resolveProjectProviderInstanceEnabled(input.settings, input.projectId, provider.instanceId)
+      !resolveProjectProviderInstanceEnabled(
+        input.settings,
+        input.projectId,
+        provider.instanceId,
+      ) ||
+      isProviderDriverDisallowedForProject(
+        input.settings,
+        input.projectId,
+        provider.driver,
+        input.disallowedDrivers,
+      )
     ) {
       continue;
     }
@@ -1909,6 +1926,72 @@ export function rankQuotaCandidates(input: {
     );
 }
 
+export function countEnabledSameModelAccounts(input: {
+  readonly model: string;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly sources: ReadonlyArray<UsageLimitSourceSnapshot>;
+  readonly settings: RoutingSettings;
+  readonly orchestrationCapableInstanceIds: ReadonlySet<ProviderInstanceId>;
+  readonly projectId: ProjectId | null;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly remoteWorkspace?: boolean | undefined;
+  readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
+  readonly driverKind?: ProviderDriverKind | undefined;
+  readonly allowBalanceRelay?: boolean | undefined;
+}): number {
+  const allowBalanceRelay = input.allowBalanceRelay ?? false;
+  const distinctKeys = new Set<string>();
+  for (const provider of input.providers) {
+    if (input.driverKind !== undefined && provider.driver !== input.driverKind) continue;
+    if (input.remoteWorkspace === true && !REMOTE_SUPPORTED_DRIVERS.has(provider.driver)) continue;
+    if (
+      !provider.enabled ||
+      !provider.installed ||
+      !isProviderAvailable(provider) ||
+      provider.status === "error" ||
+      provider.status === "disabled" ||
+      provider.auth.status === "unauthenticated" ||
+      !input.orchestrationCapableInstanceIds.has(provider.instanceId) ||
+      !resolveProjectProviderInstanceEnabled(
+        input.settings,
+        input.projectId,
+        provider.instanceId,
+      ) ||
+      isProviderDriverDisallowedForProject(
+        input.settings,
+        input.projectId,
+        provider.driver,
+        input.disallowedDrivers,
+      )
+    ) {
+      continue;
+    }
+    if (
+      input.runtimeMode !== undefined &&
+      provider.supportedRuntimeModes !== undefined &&
+      provider.supportedRuntimeModes.length > 0 &&
+      !provider.supportedRuntimeModes.includes(input.runtimeMode)
+    ) {
+      continue;
+    }
+    const instanceConfig = Object.hasOwn(input.settings.providerInstances, provider.instanceId)
+      ? input.settings.providerInstances[provider.instanceId]
+      : undefined;
+    const billingKind = resolveProviderBillingKind(instanceConfig, provider.driver);
+    if (billingKind === "balance_relay" && !allowBalanceRelay) continue;
+    const customModels =
+      instanceConfig?.config !== null &&
+      typeof instanceConfig?.config === "object" &&
+      !Array.isArray(instanceConfig.config)
+        ? (instanceConfig.config as { readonly customModels?: unknown }).customModels
+        : undefined;
+    if (!resolveProviderModelForCanonical(provider, input.model, customModels)) continue;
+    const identity = resolveProviderAccountIdentity(provider, input.sources);
+    distinctKeys.add(identity.kind === "single" ? identity.key : `instance:${provider.instanceId}`);
+  }
+  return distinctKeys.size;
+}
+
 export class QuotaRoutingService extends Context.Service<
   QuotaRoutingService,
   {
@@ -1919,6 +2002,19 @@ export class QuotaRoutingService extends Context.Service<
       input: SelectForChainInput,
     ) => Effect.Effect<Option.Option<QuotaRouteSelection>>;
     readonly isInstanceHealthyForModel: (input: IsInstanceHealthyInput) => Effect.Effect<boolean>;
+    readonly hasSameModelMultiAccountPool: (input: {
+      readonly model: string;
+      readonly projectId: ProjectId | null;
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly remoteWorkspace?: boolean | undefined;
+      readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
+      readonly driverKind?: ProviderDriverKind | undefined;
+      readonly allowBalanceRelay?: boolean | undefined;
+      readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+      readonly sources?: ReadonlyArray<UsageLimitSourceSnapshot> | undefined;
+      readonly settings?: RoutingSettings | undefined;
+      readonly orchestrationCapableInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
+    }) => Effect.Effect<boolean>;
     readonly recordFailure: (input: RecordFailureInput) => Effect.Effect<void>;
     readonly recordTransientFailure: (input: {
       readonly instanceId: ProviderInstanceId;
@@ -2219,6 +2315,7 @@ const make = Effect.gen(function* () {
       readonly projectId: ProjectId | null;
       readonly driverKind?: ProviderDriverKind | undefined;
       readonly remoteWorkspace?: boolean | undefined;
+      readonly disallowedDrivers?: ReadonlyArray<ProviderDriverKind> | undefined;
       readonly excludeInstanceIds?: ReadonlySet<ProviderInstanceId> | undefined;
     }) {
       const refreshUsageLimits = providerRegistry.refreshUsageLimits;
@@ -2255,6 +2352,12 @@ const make = Effect.gen(function* () {
             input.settings,
             input.projectId,
             provider.instanceId,
+          ) ||
+          isProviderDriverDisallowedForProject(
+            input.settings,
+            input.projectId,
+            provider.driver,
+            input.disallowedDrivers,
           )
         ) {
           continue;
@@ -2560,6 +2663,7 @@ const make = Effect.gen(function* () {
         projectId: input.projectId,
         driverKind: input.driverKind,
         remoteWorkspace: input.remoteWorkspace,
+        disallowedDrivers: input.disallowedDrivers,
         excludeInstanceIds: input.excludeInstanceIds,
       });
       if (refreshed) {
@@ -2567,6 +2671,20 @@ const make = Effect.gen(function* () {
       }
     }
     const evidence = yield* observeProviders(ctx.providers, ctx.sources, ctx.observedAtMs);
+    let effectiveExcludeAccountKeys = input.excludeAccountKeys;
+    if (input.excludeSameAccountAsInstanceId !== undefined) {
+      const excludedProvider = ctx.providers.find(
+        (candidate) => candidate.instanceId === input.excludeSameAccountAsInstanceId,
+      );
+      if (excludedProvider !== undefined) {
+        const excludedIdentity = resolveProviderAccountIdentity(excludedProvider, ctx.sources);
+        if (excludedIdentity.kind === "single") {
+          const merged = new Set(effectiveExcludeAccountKeys);
+          merged.add(excludedIdentity.key);
+          effectiveExcludeAccountKeys = merged;
+        }
+      }
+    }
     const result = yield* selectionLock.withPermits(1)(
       Effect.gen(function* () {
         const nowMs = input.nowMs ?? DateTime.toEpochMillis(yield* DateTime.now);
@@ -2578,6 +2696,9 @@ const make = Effect.gen(function* () {
         const ranked = rankQuotaCandidates({
           ...input,
           ...ctx,
+          ...(effectiveExcludeAccountKeys === undefined
+            ? {}
+            : { excludeAccountKeys: effectiveExcludeAccountKeys }),
           allProviders: ctx.providers,
           observedWorkspaces: evidence.byInstance,
           nowMs,
@@ -2673,6 +2794,7 @@ const make = Effect.gen(function* () {
         maxAgeMs: input.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
         projectId: input.projectId,
         remoteWorkspace: input.remoteWorkspace,
+        disallowedDrivers: input.disallowedDrivers,
       });
       if (refreshed) {
         ctx = yield* loadContext(input);
@@ -2734,6 +2856,9 @@ const make = Effect.gen(function* () {
           ...(input.remoteWorkspace === undefined
             ? {}
             : { remoteWorkspace: input.remoteWorkspace }),
+          ...(input.disallowedDrivers === undefined
+            ? {}
+            : { disallowedDrivers: input.disallowedDrivers }),
           allowBalanceRelay,
           maxAgeMs,
           ...ctx,
@@ -2766,6 +2891,12 @@ const make = Effect.gen(function* () {
               ctx.settings,
               input.projectId,
               entryProvider.instanceId,
+            ) ||
+            isProviderDriverDisallowedForProject(
+              ctx.settings,
+              input.projectId,
+              entryProvider.driver,
+              input.disallowedDrivers,
             )
           ) {
             return null;
@@ -3001,10 +3132,39 @@ const make = Effect.gen(function* () {
         projectId: input.projectId,
         ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
         ...(input.remoteWorkspace === undefined ? {} : { remoteWorkspace: input.remoteWorkspace }),
+        ...(input.disallowedDrivers === undefined
+          ? {}
+          : { disallowedDrivers: input.disallowedDrivers }),
         ...(input.maxAgeMs === undefined ? {} : { maxAgeMs: input.maxAgeMs }),
         allowBalanceRelay: true,
       });
       return candidates.length > 0;
+    });
+
+  const hasSameModelMultiAccountPool: QuotaRoutingService["Service"]["hasSameModelMultiAccountPool"] =
+    Effect.fn("QuotaRoutingService.hasSameModelMultiAccountPool")(function* (input) {
+      const ctx = yield* loadContext(input);
+      return (
+        countEnabledSameModelAccounts({
+          model: input.model,
+          providers: ctx.providers,
+          sources: ctx.sources,
+          settings: ctx.settings,
+          orchestrationCapableInstanceIds: ctx.orchestrationCapableInstanceIds,
+          projectId: input.projectId,
+          ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+          ...(input.remoteWorkspace === undefined
+            ? {}
+            : { remoteWorkspace: input.remoteWorkspace }),
+          ...(input.disallowedDrivers === undefined
+            ? {}
+            : { disallowedDrivers: input.disallowedDrivers }),
+          ...(input.driverKind === undefined ? {} : { driverKind: input.driverKind }),
+          ...(input.allowBalanceRelay === undefined
+            ? {}
+            : { allowBalanceRelay: input.allowBalanceRelay }),
+        }) >= 2
+      );
     });
 
   const recordFailure: QuotaRoutingService["Service"]["recordFailure"] = Effect.fn(
@@ -4017,12 +4177,6 @@ const make = Effect.gen(function* () {
           item.softThresholdModels.length > 0 &&
           evalProjectIds.some(
             (pid) =>
-              (settings.modelOrchestration.enabled ||
-                resolveProjectAutoResumeLimitedThreads(
-                  settings,
-                  pid,
-                  serverSettings.managedPolicy,
-                )) &&
               resolveProjectProviderInstanceEnabled(settings, pid, item.provider.instanceId) &&
               item.softThresholdModels.some((modelSlug) =>
                 evaluated.some((other) => {
@@ -4464,6 +4618,7 @@ const make = Effect.gen(function* () {
     selectForModel,
     selectForChain,
     isInstanceHealthyForModel,
+    hasSameModelMultiAccountPool,
     recordFailure,
     recordTransientFailure,
     recordSuccess,

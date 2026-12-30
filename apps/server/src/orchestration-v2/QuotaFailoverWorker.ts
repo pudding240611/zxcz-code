@@ -5,6 +5,7 @@ import {
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  type ProviderDriverKind,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -63,6 +64,7 @@ interface FailoverEligibilityContext {
   readonly thread: OrchestrationV2AppThread;
   readonly isBalanceRelay: boolean;
   readonly autoFailoverEnabled: boolean;
+  readonly sameModelAccountFailover?: boolean | undefined;
 }
 
 function computeNaturalFailoverJitterMs(
@@ -83,7 +85,15 @@ function computeNaturalFailoverJitterMs(
 }
 
 export function shouldAttemptQuotaFailover(input: FailoverEligibilityContext): boolean {
-  const { failedRun, failure, runs, thread, isBalanceRelay, autoFailoverEnabled } = input;
+  const {
+    failedRun,
+    failure,
+    runs,
+    thread,
+    isBalanceRelay,
+    autoFailoverEnabled,
+    sameModelAccountFailover,
+  } = input;
   if (failedRun.status !== "failed") return false;
   if (latestExecutedRun(runs)?.id !== failedRun.id) return false;
   const classification = classifyProviderFailureForRouting(failure, { isBalanceRelay });
@@ -93,7 +103,7 @@ export function shouldAttemptQuotaFailover(input: FailoverEligibilityContext): b
     classification.kind === "auth_revoked" ||
     classification.kind === "transient_server_error";
   if (!eligibleFailure) return false;
-  if (!autoFailoverEnabled) return false;
+  if (!autoFailoverEnabled && sameModelAccountFailover !== true) return false;
   if (thread.limitRecovery?.cancelled === true) return false;
   if (runs.some((candidate) => candidate.status === "queued")) return false;
   return true;
@@ -295,27 +305,33 @@ export const layer = Layer.effectDiscard(
           )
         : Effect.void;
 
-    const isRemoteWorkspace = Effect.fnUntraced(function* (
+    const resolveWorkspaceRoutingContext = Effect.fnUntraced(function* (
       threadId: OrchestrationV2AppThread["id"],
       thread: OrchestrationV2AppThread,
-    ) {
-      if (
-        Option.isSome(mcpSessionRegistryOption) &&
-        mcpSessionRegistryOption.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
-        mcpSessionRegistryOption.value.remoteRoutes.isKnownRemote(threadId)
-      ) {
-        return true;
-      }
-      if (RemoteBinding.isRemotePlaceholderPath(thread.worktreePath)) return true;
+    ): Effect.fn.Return<{
+      readonly remoteWorkspace: boolean;
+      readonly disallowedDrivers: ReadonlyArray<ProviderDriverKind>;
+    }> {
+      let remoteWorkspace =
+        (Option.isSome(mcpSessionRegistryOption) &&
+          mcpSessionRegistryOption.value.remoteRoutes instanceof RemoteBinding.RemoteRoutes &&
+          mcpSessionRegistryOption.value.remoteRoutes.isKnownRemote(threadId)) ||
+        RemoteBinding.isRemotePlaceholderPath(thread.worktreePath);
       let projectCwd: string | undefined;
       if (Option.isSome(projectServiceOption)) {
         const project = yield* projectServiceOption.value
           .getById(thread.projectId, { includeDeleted: true })
           .pipe(Effect.option);
-        if (Option.isNone(project)) return true;
-        projectCwd = Option.getOrUndefined(project.value)?.workspaceRoot;
-        if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) return true;
+        if (Option.isNone(project)) {
+          remoteWorkspace = true;
+        } else {
+          projectCwd = Option.getOrUndefined(project.value)?.workspaceRoot;
+          if (RemoteBinding.isRemotePlaceholderPath(projectCwd)) {
+            remoteWorkspace = true;
+          }
+        }
       }
+      let disallowedDrivers: ReadonlyArray<ProviderDriverKind> = [];
       if (
         Option.isSome(serverConfigOption) &&
         Option.isSome(fsOption) &&
@@ -327,15 +343,26 @@ export const layer = Layer.effectDiscard(
           Effect.provideService(Path.Path, pathOption.value),
           Effect.option,
         );
-        if (Option.isNone(bindings)) return true;
-        return RemoteBinding.isRemoteProjectOrPlaceholder(
-          bindings.value,
-          thread.projectId,
-          projectCwd,
-          thread.worktreePath,
-        );
+        if (Option.isNone(bindings)) {
+          remoteWorkspace = true;
+        } else {
+          disallowedDrivers = RemoteBinding.extractBindingDisallowedProviders(
+            bindings.value,
+            thread.projectId,
+          );
+          if (
+            RemoteBinding.isRemoteProjectOrPlaceholder(
+              bindings.value,
+              thread.projectId,
+              projectCwd,
+              thread.worktreePath,
+            )
+          ) {
+            remoteWorkspace = true;
+          }
+        }
       }
-      return false;
+      return { remoteWorkspace, disallowedDrivers };
     });
 
     const handleCompletedRun = Effect.fn("QuotaFailoverWorker.handleCompletedRun")(function* (
@@ -399,13 +426,32 @@ export const layer = Layer.effectDiscard(
       }
 
       const settings = yield* serverSettings.getSettings;
-      const autoFailoverEnabled =
+      const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceRoutingContext(
+        threadId,
+        projection.thread,
+      );
+      const autoResumeEnabled =
         resolveProjectAutoResumeLimitedThreads(
           settings,
           projection.thread.projectId,
           serverSettings.managedPolicy,
         ) || settings.modelOrchestration.enabled;
-      if (!autoFailoverEnabled) return;
+      const sameModelAccountFailover = yield* callQuotaMethod(
+        () =>
+          typeof quotaRouting.hasSameModelMultiAccountPool === "function"
+            ? quotaRouting.hasSameModelMultiAccountPool({
+                model: completedRun.modelSelection.model,
+                projectId: projection.thread.projectId,
+                runtimeMode: projection.thread.runtimeMode,
+                remoteWorkspace,
+                disallowedDrivers,
+                driverKind: currentProvider.driver,
+                settings,
+              })
+            : Effect.succeed(false),
+        false,
+      );
+      if (!autoResumeEnabled && !sameModelAccountFailover) return;
 
       const sources = Option.isSome(usageLimitSourcesOption)
         ? yield* usageLimitSourcesOption.value.current.pipe(
@@ -419,7 +465,6 @@ export const layer = Layer.effectDiscard(
       const excludeAccountKeys = new Set<string>(
         currentIdentity.kind === "single" ? [currentIdentity.key] : [],
       );
-      const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
       // Scan all healthy same-model/same-bucket native candidates until finding one with plentiful (<80%) headroom.
       const warmExcludedInstances = new Set<ProviderInstanceId>([instanceId]);
       let chosenWarmSelection: OrchestrationV2Run["modelSelection"] | undefined;
@@ -432,6 +477,7 @@ export const layer = Layer.effectDiscard(
           projectId: projection.thread.projectId,
           runtimeMode: projection.thread.runtimeMode,
           remoteWorkspace,
+          disallowedDrivers,
           allowBalanceRelay: false,
           excludeInstanceIds: warmExcludedInstances,
           excludeAccountKeys,
@@ -549,12 +595,31 @@ export const layer = Layer.effectDiscard(
           ? DateTime.toEpochMillis(failedRun.startedAt)
           : DateTime.toEpochMillis(failedRun.requestedAt);
 
-        const autoFailoverEnabled =
+        const { remoteWorkspace, disallowedDrivers } = yield* resolveWorkspaceRoutingContext(
+          threadId,
+          projection.thread,
+        );
+        const autoResumeEnabled =
           resolveProjectAutoResumeLimitedThreads(
             settings,
             projection.thread.projectId,
             serverSettings.managedPolicy,
           ) || settings.modelOrchestration.enabled;
+        const sameModelAccountFailover = yield* callQuotaMethod(
+          () =>
+            typeof quotaRouting.hasSameModelMultiAccountPool === "function"
+              ? quotaRouting.hasSameModelMultiAccountPool({
+                  model: failedRun.modelSelection.model,
+                  projectId: projection.thread.projectId,
+                  runtimeMode: projection.thread.runtimeMode,
+                  remoteWorkspace,
+                  disallowedDrivers,
+                  settings,
+                })
+              : Effect.succeed(false),
+          false,
+        );
+        const autoFailoverEnabled = autoResumeEnabled || sameModelAccountFailover;
 
         const canStillResumeAfterSleep = Effect.fnUntraced(function* () {
           const latest = yield* projections
@@ -776,7 +841,12 @@ export const layer = Layer.effectDiscard(
               Effect.timeout("25 seconds"),
               Effect.orElseSucceed(() => ({ redeemed: false, quotaCleared: false })),
             );
-          if (redeemed.redeemed && redeemed.quotaCleared && canResumeFailedRun) {
+          if (
+            redeemed.redeemed &&
+            redeemed.quotaCleared &&
+            autoResumeEnabled &&
+            canResumeFailedRun
+          ) {
             const id = `limit-failover:${threadId}:${failedRun.id}:${failedRun.providerInstanceId}:redeem`;
             yield* orchestrator
               .dispatch({
@@ -829,7 +899,6 @@ export const layer = Layer.effectDiscard(
           }
         }
 
-        const remoteWorkspace = yield* isRemoteWorkspace(threadId, projection.thread);
         const dispatchCandidate = Effect.fnUntraced(function* (
           target: OrchestrationV2Run["modelSelection"],
           eventName: string,
@@ -880,9 +949,11 @@ export const layer = Layer.effectDiscard(
             projectId: projection.thread.projectId,
             runtimeMode: projection.thread.runtimeMode,
             remoteWorkspace,
+            disallowedDrivers,
             allowBalanceRelay: settings.modelOrchestration.enabled,
             excludeInstanceIds: sameModelExcludedInstances,
             excludeAccountKeys: triedAccountKeys,
+            excludeSameAccountAsInstanceId: failedRun.providerInstanceId,
             nowMs: routeNowMs,
           });
           if (Option.isNone(nextRoute)) break;
@@ -926,6 +997,7 @@ export const layer = Layer.effectDiscard(
               projectId: projection.thread.projectId,
               runtimeMode: projection.thread.runtimeMode,
               remoteWorkspace,
+              disallowedDrivers,
               allowBalanceRelay: true,
               excludeInstanceIds: rejectedForEntry,
               nowMs: routeNowMs,
