@@ -5,6 +5,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 
+import legacyT3ConnectBaseline from "./debrandGuard.legacyT3ConnectBaseline.json" with { type: "json" };
+
 const TARGET_DIRS = [
   "apps/web/src",
   "apps/desktop/src",
@@ -26,20 +28,46 @@ const EXPECTED_WEB_TRANSLATION_FILES = [
   "zh.json",
 ] as const;
 
-const DISALLOWED_PATTERNS: ReadonlyArray<RegExp> = [/\bt3\s+code\b/i, /Run `t3 /i];
+const T3_CODE_PATTERN = /\bt3\s+code\b/i;
+const T3_CONNECT_PATTERN = /\bt3\s+connect\b/i;
+const LEGACY_CLI_PATTERN = /Run `t3 /i;
 
-// Legacy CLI references awaiting separate web and cross-app client-runtime i18n cleanup.
-const ALLOWED_LEGACY_CLI_FILES = new Set([
-  "apps/desktop/src/wsl/DesktopWslBackend.ts",
-  "apps/web/src/components/cloud/ConnectCliAuthSurface.tsx",
-  "apps/web/src/components/settings/SavedEnvironmentRows.tsx",
-  "packages/client-runtime/src/connection/diagnosis.ts",
-]);
+const DISALLOWED_PATTERNS: ReadonlyArray<RegExp> = [
+  T3_CODE_PATTERN,
+  T3_CONNECT_PATTERN,
+  LEGACY_CLI_PATTERN,
+];
+
+// Exact existing legacy CLI instruction snippets awaiting separate cleanup (never whole-file exemptions).
+const ALLOWED_LEGACY_CLI_LINE_SNIPPETS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "apps/desktop/src/wsl/DesktopWslBackend.ts": [
+    "run `t3 service uninstall` and optionally reinstall with `t3 service install`",
+  ],
+  "apps/web/src/components/cloud/ConnectCliAuthSurface.tsx": [
+    "Re-run `t3 connect` in your terminal and open the freshly printed URL.",
+  ],
+  "apps/web/src/components/settings/SavedEnvironmentRows.tsx": [
+    "Run `t3 connect link` on the host to link it again.",
+    "Run `t3 connect link` on the host, then restart zxcz Code there.",
+  ],
+  "packages/client-runtime/src/connection/diagnosis.ts": [
+    "On {host}, check Settings > Sharing & access or run `t3 connect status`.",
+    "Or run `t3 auth connect-device approve {code}` on {host}.",
+  ],
+};
+
+const ALLOWED_LEGACY_T3_CONNECT_LINES: Readonly<Record<string, ReadonlySet<string>>> =
+  Object.fromEntries(
+    Object.entries(legacyT3ConnectBaseline.sourceLines).map(([relPath, lines]) => [
+      relPath,
+      new Set(lines),
+    ]),
+  );
 
 // Exact About-page legal attribution key across all 10 web locale catalogs.
 const ALLOWED_WEB_TRANSLATION_ATTRIBUTION_KEYS = new Set(["a2c8d3233040963e"]);
 
-// Legacy CLI keys in web en.json whose source strings are tracked in ALLOWED_LEGACY_CLI_FILES.
+// Legacy CLI keys in web en.json whose source strings are tracked in ALLOWED_LEGACY_CLI_LINE_SNIPPETS.
 const ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS = new Set([
   "5d11910833c27d35",
   "9cc57bb41f513f35",
@@ -47,6 +75,21 @@ const ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS = new Set([
   "bf1a82ceb6a864f5",
   "e7f1b51dc64d2ed6",
 ]);
+
+const ALLOWED_WEB_TRANSLATION_LEGACY_T3_CONNECT_KEYS = new Set(
+  legacyT3ConnectBaseline.translationKeys,
+);
+
+function findJsonKeyLineNumber(raw: string, key: string): number {
+  const needle = `${JSON.stringify(key)}:`;
+  const lines = raw.split("\n");
+  for (let idx = 0; idx < lines.length; idx++) {
+    if ((lines[idx] ?? "").includes(needle)) {
+      return idx + 1;
+    }
+  }
+  return 1;
+}
 
 function isLegalForkAttributionText(text: string): boolean {
   return (
@@ -58,26 +101,41 @@ function isLegalForkAttributionText(text: string): boolean {
 
 /**
  * Only exact legal MIT/trademark fork attribution lines, legacy Windows userData
- * migration profile names, and existing `t3` CLI binary instructions may match.
+ * migration profile names, exact existing `t3` CLI binary instructions, and exact
+ * baseline `T3 Connect` relay lines may match.
  */
 function isAllowedLegacyReferenceLine(relPath: string, line: string): boolean {
-  if (
-    relPath === "apps/desktop/src/app/DesktopUserData.ts" ||
-    relPath === "apps/desktop/src/app/DesktopLegacyLocalStorage.ts"
-  ) {
-    return line.includes('"T3 Code (Alpha)"');
+  const hasT3Code = T3_CODE_PATTERN.test(line);
+  const hasT3Connect = T3_CONNECT_PATTERN.test(line);
+  const hasLegacyCli = LEGACY_CLI_PATTERN.test(line);
+
+  if (hasT3Code) {
+    const allowedT3Code =
+      ((relPath === "apps/desktop/src/app/DesktopUserData.ts" ||
+        relPath === "apps/desktop/src/app/DesktopLegacyLocalStorage.ts") &&
+        line.includes('"T3 Code (Alpha)"')) ||
+      ((relPath === "apps/desktop/src/app/DesktopAppIdentity.ts" ||
+        relPath === "apps/web/src/components/settings/SettingsPanels.tsx" ||
+        relPath.startsWith("apps/marketing/src/")) &&
+        isLegalForkAttributionText(line));
+    if (!allowedT3Code) return false;
   }
-  if (
-    relPath === "apps/desktop/src/app/DesktopAppIdentity.ts" ||
-    relPath === "apps/web/src/components/settings/SettingsPanels.tsx" ||
-    relPath.startsWith("apps/marketing/src/")
-  ) {
-    return isLegalForkAttributionText(line);
+
+  if (hasLegacyCli) {
+    const allowedSnippets = ALLOWED_LEGACY_CLI_LINE_SNIPPETS[relPath];
+    if (!allowedSnippets?.some((snippet) => line.includes(snippet))) {
+      return false;
+    }
   }
-  if (ALLOWED_LEGACY_CLI_FILES.has(relPath) && !/\bt3\s+code\b/i.test(line)) {
-    return /Run `t3 /i.test(line);
+
+  if (hasT3Connect) {
+    const allowedLines = ALLOWED_LEGACY_T3_CONNECT_LINES[relPath];
+    if (!allowedLines?.has(line.trim())) {
+      return false;
+    }
   }
-  return false;
+
+  return hasT3Code || hasT3Connect || hasLegacyCli;
 }
 
 const collectSourceFiles = (
@@ -168,22 +226,25 @@ describe("debrand regression guard", () => {
           const catalog = JSON.parse(raw) as Record<string, unknown>;
           for (const [key, value] of Object.entries(catalog)) {
             const text = typeof value === "string" ? value : JSON.stringify(value);
-            const hasT3Code = /\bt3\s+code\b/i.test(text);
-            const hasLegacyCli = /Run `t3 /i.test(text);
-            if (!hasT3Code && !hasLegacyCli) continue;
+            const hasT3Code = T3_CODE_PATTERN.test(text);
+            const hasT3Connect = T3_CONNECT_PATTERN.test(text);
+            const hasLegacyCli = LEGACY_CLI_PATTERN.test(text);
+            if (!hasT3Code && !hasT3Connect && !hasLegacyCli) continue;
 
-            if (
-              hasT3Code &&
-              !hasLegacyCli &&
-              ALLOWED_WEB_TRANSLATION_ATTRIBUTION_KEYS.has(key) &&
-              isLegalForkAttributionText(text)
-            ) {
+            const t3CodeAllowed =
+              !hasT3Code ||
+              (ALLOWED_WEB_TRANSLATION_ATTRIBUTION_KEYS.has(key) &&
+                isLegalForkAttributionText(text));
+            const t3ConnectAllowed =
+              !hasT3Connect || ALLOWED_WEB_TRANSLATION_LEGACY_T3_CONNECT_KEYS.has(key);
+            const legacyCliAllowed =
+              !hasLegacyCli || ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS.has(key);
+
+            if (t3CodeAllowed && t3ConnectAllowed && legacyCliAllowed) {
               continue;
             }
-            if (!hasT3Code && hasLegacyCli && ALLOWED_WEB_TRANSLATION_LEGACY_CLI_KEYS.has(key)) {
-              continue;
-            }
-            violations.push(`${relPath}[${key}]: ${text}`);
+            const lineNumber = findJsonKeyLineNumber(raw, key);
+            violations.push(`${relPath}:${lineNumber} [${key}]: ${text}`);
           }
         }
 
