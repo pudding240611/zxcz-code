@@ -284,7 +284,7 @@ export function bwrapCanDisableUserns(bwrapPath?: string): boolean {
 }
 
 /** One-time cached probe verifying whether host bwrap supports --cap-drop ALL. */
-export function bwrapCanCapDropAll(bwrapPath?: string): boolean {
+function bwrapCanCapDropAll(bwrapPath?: string): boolean {
   const resolved = resolveBwrapBinary(bwrapPath);
   if (resolved === undefined) return false;
   const cached = bwrapCapDropAllProbeCache.get(resolved);
