@@ -66,9 +66,21 @@ do {
 
     let expanded = DiffFileTreeBuilder.flatten(tree, collapsedFolderIds: [])
     check(expanded.count == 4, "Expanded tree has 1 folder + 2 nested files + 1 root file")
+    let expandedFileIDs = DiffFileTreeBuilder.visibleFileIDs(in: expanded)
+    check(expandedFileIDs == ["f1", "f2", "f3"], "Visible file order should follow flattened tree order: \(expandedFileIDs)")
+    check(
+        DiffFileListNavigation.adjacentFileID(in: expandedFileIDs, selectedID: "f1", movingUp: false) == "f2",
+        "Tree mode down arrow advances to next visible file"
+    )
 
     let collapsed = DiffFileTreeBuilder.flatten(tree, collapsedFolderIds: [tree[0].id])
     check(collapsed.count == 2, "Collapsed folder hides its 2 nested files")
+    let collapsedFileIDs = DiffFileTreeBuilder.visibleFileIDs(in: collapsed)
+    check(collapsedFileIDs == ["f3"], "Collapsed folder files must be skipped by tree arrow navigation: \(collapsedFileIDs)")
+    check(
+        DiffFileListNavigation.adjacentFileID(in: collapsedFileIDs, selectedID: "f1", movingUp: false) == "f3",
+        "Moving down when previously selected file is hidden inside a collapsed folder lands on first visible file"
+    )
 }
 
 // 4. Flat diff file list keyboard navigation boundaries.

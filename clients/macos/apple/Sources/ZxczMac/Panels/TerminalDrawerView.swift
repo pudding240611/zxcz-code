@@ -42,6 +42,16 @@ struct TerminalDrawerView: View {
     @State private var commandInput: String = ""
     @State private var isExpanded: Bool = false
     @State private var portNotice: String?
+    @State private var pendingFocusTabId: UUID? = nil
+    @State private var windowBox = TerminalWindowBox()
+    @FocusState private var isCommandInputFocused: Bool
+
+    private var activeTab: TerminalTab? {
+        let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
+        return tabs.indices.contains(safeIdx) ? tabs[safeIdx] : nil
+    }
+
+    private var activeTabId: UUID? { activeTab?.id }
 
     private var controller: TerminalSessionController {
         let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
@@ -75,10 +85,10 @@ struct TerminalDrawerView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.statusWarning)
                     Text(warning)
                         .font(.system(size: 11))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.statusWarningText)
                         .lineLimit(2)
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
@@ -95,7 +105,7 @@ struct TerminalDrawerView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.14))
+                .background(theme.statusWarning.opacity(colorScheme == .dark ? 0.16 : 0.11))
                 Divider().opacity(0.45)
             }
 
@@ -106,7 +116,7 @@ struct TerminalDrawerView: View {
                         .foregroundStyle(theme.accent)
                     Text(portNotice)
                         .font(.system(size: 11))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(2)
                     Spacer(minLength: 8)
                     Button {
@@ -114,13 +124,14 @@ struct TerminalDrawerView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss port notice")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(theme.accent.opacity(0.10))
+                .background(theme.accentSoft)
                 Divider().opacity(0.45)
             }
 
@@ -128,10 +139,10 @@ struct TerminalDrawerView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "xmark.octagon.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(theme.statusDanger)
                     Text(actionError)
                         .font(.system(size: 11))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.statusDangerText)
                         .lineLimit(2)
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
@@ -140,13 +151,15 @@ struct TerminalDrawerView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Dismiss terminal error")
                     .help("Dismiss error")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(Color.red.opacity(0.14))
+                .background(theme.statusDanger.opacity(colorScheme == .dark ? 0.16 : 0.10))
                 Divider().opacity(0.45)
             }
 
@@ -169,8 +182,10 @@ struct TerminalDrawerView: View {
                 )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
+                    .focused($isCommandInputFocused)
                     .disabled(!controller.canWrite)
                     .onSubmit { sendCommandLine() }
+                    .onExitCommand { handleEscapeKey() }
                 Button("Ctrl+C") {
                     controller.sendInterrupt()
                 }
@@ -190,8 +205,18 @@ struct TerminalDrawerView: View {
             .background(theme.bgHeader)
         }
         .frame(height: isExpanded ? 360 : 220)
-        .onAppear { syncScopeAndAttach() }
+        .background(
+            TerminalDrawerWindowAnchor(box: windowBox)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        )
+        .onExitCommand { handleEscapeKey() }
+        .onAppear {
+            syncScopeAndAttach()
+            requestCommandInputFocusForActiveTab()
+        }
         .onDisappear {
+            pendingFocusTabId = nil
             persistCurrentTabs()
             for idx in tabs.indices {
                 tabs[idx].controller.detach()
@@ -200,14 +225,21 @@ struct TerminalDrawerView: View {
         }
         .onChange(of: attachKey) { _, _ in
             syncScopeAndAttach()
+            requestCommandInputFocusForActiveTab()
         }
-        .onChange(of: activeTabIndex) { _, newIdx in
+        .onChange(of: activeTabId) { _, _ in
             guard loadedScopeKey == currentScopeKey else { return }
-            let safeIdx = min(max(newIdx, 0), max(tabs.count - 1, 0))
+            let safeIdx = min(max(activeTabIndex, 0), max(tabs.count - 1, 0))
             if tabs.indices.contains(safeIdx), tabs[safeIdx].attachedKey != attachKey {
                 attachActiveTab(resume: true)
             }
             persistCurrentTabs()
+            requestCommandInputFocusForActiveTab()
+        }
+        .onChange(of: controller.canWrite) { _, canWrite in
+            if canWrite {
+                fulfillPendingCommandInputFocusIfReady(deferred: true)
+            }
         }
         .onChange(of: store.connectionState) { oldState, newState in
             if case .live = newState {
@@ -225,62 +257,70 @@ struct TerminalDrawerView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(controller.canWrite ? Color.green : (controller.isCheckoutMismatched ? Color.orange : Color.secondary))
+                .fill(controller.canWrite ? theme.statusSuccess : (controller.isCheckoutMismatched ? theme.statusWarning : theme.textTertiary))
                 .frame(width: 7, height: 7)
 
-            // Multi-tab strip
-            HStack(spacing: 4) {
-                ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
-                    let isSelected = idx == activeTabIndex
-                    HStack(spacing: 4) {
-                        Button {
-                            activeTabIndex = idx
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "terminal")
-                                    .font(.system(size: 10))
-                                Text(tab.title)
-                                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        if tabs.count > 1 {
+            // Horizontally scrollable multi-tab strip prevents crowding trailing controls in narrow windows.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
+                        let isSelected = idx == activeTabIndex
+                        HStack(spacing: 4) {
                             Button {
-                                closeTab(at: idx)
+                                activeTabIndex = idx
                             } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "terminal")
+                                        .font(.system(size: 10))
+                                    Text(tab.title)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                }
                             }
                             .buttonStyle(.plain)
+                            if tabs.count > 1 {
+                                Button {
+                                    closeTab(at: idx)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(theme.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Close \(tab.title)")
+                            }
                         }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(isSelected ? theme.accentSoft : Color.clear)
+                        )
+                        .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(isSelected ? theme.accent.opacity(0.16) : Color.clear)
-                    )
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                }
 
-                Button {
-                    addNewTab()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(4)
+                    Button {
+                        addNewTab()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New terminal tab")
+                    .help("New terminal tab")
                 }
-                .buttonStyle(.plain)
-                .help("New terminal tab")
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
 
             Text(controller.displayedCheckoutPath)
                 .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(controller.isCheckoutMismatched ? Color.orange : Color.secondary)
+                .foregroundStyle(controller.isCheckoutMismatched ? theme.statusWarningText : theme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.head)
+                .layoutPriority(-1)
 
             // Detected listening ports -> one-click Preview Tunnel chips
             ForEach(detectedPorts.prefix(3), id: \.self) { port in
@@ -295,14 +335,14 @@ struct TerminalDrawerView: View {
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.16), in: Capsule())
-                    .foregroundStyle(.green)
+                    .background(theme.statusSuccess.opacity(colorScheme == .dark ? 0.18 : 0.13), in: Capsule())
+                    .foregroundStyle(theme.statusSuccessText)
                 }
                 .buttonStyle(.plain)
                 .help("Open port \(port) via Preview Tunnel")
             }
 
-            Spacer()
+            Spacer(minLength: 4)
             Button {
                 controller.clearTerminal()
             } label: {
@@ -311,6 +351,7 @@ struct TerminalDrawerView: View {
             }
             .buttonStyle(.borderless)
             .disabled(!controller.canWrite)
+            .accessibilityLabel("Clear terminal")
             .help("Clear terminal")
 
             Button {
@@ -320,22 +361,82 @@ struct TerminalDrawerView: View {
                     .font(.system(size: 11))
             }
             .buttonStyle(.borderless)
+            .accessibilityLabel(isExpanded ? "Compact terminal height" : "Expand terminal height")
             .help(isExpanded ? "Compact height" : "Expand height")
 
             Button {
-                persistCurrentTabs()
-                for tab in tabs { tab.controller.detach() }
-                onClose()
+                closeDrawer()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.borderless)
-            .help("Hide Terminal")
+            .accessibilityLabel("Hide Terminal")
+            .help("Hide Terminal (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(theme.bgHeader)
+    }
+
+    private func requestCommandInputFocusForActiveTab() {
+        guard let tabId = activeTabId else { return }
+        pendingFocusTabId = tabId
+        fulfillPendingCommandInputFocusIfReady(deferred: false)
+    }
+
+    private func fulfillPendingCommandInputFocusIfReady(deferred: Bool) {
+        guard let tabId = activeTabId,
+              pendingFocusTabId == tabId,
+              controller.canWrite else {
+            return
+        }
+        pendingFocusTabId = nil
+        if deferred, !Self.canClaimDeferredTerminalFocus(
+            hostWindow: windowBox.window,
+            isAlreadyFocused: isCommandInputFocused
+        ) {
+            return
+        }
+        isCommandInputFocused = true
+    }
+
+    @MainActor
+    private static func canClaimDeferredTerminalFocus(
+        hostWindow: NSWindow?,
+        isAlreadyFocused: Bool
+    ) -> Bool {
+        if isAlreadyFocused { return true }
+        guard let hostWindow,
+              let keyWindow = NSApp?.keyWindow,
+              keyWindow === hostWindow else { return false }
+        if keyWindow.attachedSheet != nil { return false }
+        if let responder = keyWindow.firstResponder {
+            if let textView = responder as? NSTextView, textView.isEditable {
+                return false
+            }
+            if let textField = responder as? NSTextField, textField.isEditable {
+                return false
+            }
+            if responder is NSSearchField || responder is NSComboBox {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func handleEscapeKey() {
+        if !commandInput.isEmpty {
+            commandInput = ""
+            return
+        }
+        closeDrawer()
+    }
+
+    private func closeDrawer() {
+        persistCurrentTabs()
+        for tab in tabs { tab.controller.detach() }
+        onClose()
     }
 
     private func syncScopeAndAttach() {
@@ -761,5 +862,35 @@ private final class TerminalDrawerTabRegistry {
     private func touch(_ key: AnyHashable) {
         order.removeAll { $0 == key }
         order.append(key)
+    }
+}
+
+@MainActor
+private final class TerminalWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct TerminalDrawerWindowAnchor: NSViewRepresentable {
+    let box: TerminalWindowBox
+
+    final class AnchorView: NSView {
+        weak var box: TerminalWindowBox?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.window = window
+        }
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView(frame: .zero)
+        view.box = box
+        box.window = view.window
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        nsView.box = box
+        box.window = nsView.window
     }
 }

@@ -85,6 +85,7 @@ struct InlineThreadChanges: View {
     @State private var reviewComments: [DiffReviewComment] = []
     @State private var collapsedFolderIds: Set<String> = []
     @FocusState private var isFlatFileListFocused: Bool
+    @FocusState private var isTreeFileListFocused: Bool
 
     @AppStorage("zxcz.diffViewStyle") private var viewStyleRaw: String = DiffViewStyle.unified.rawValue
     @AppStorage("zxcz.diffHideWhitespace") private var hideWhitespace: Bool = false
@@ -346,53 +347,58 @@ struct InlineThreadChanges: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            scopeMenu
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    scopeMenu
 
-            if scope == .branchRange, controller.workspaceRoot != nil {
-                baseRefMenu
-            }
+                    if scope == .branchRange, controller.workspaceRoot != nil {
+                        baseRefMenu
+                    }
 
-            if !controller.isRootRepo && !controller.subRepos.isEmpty {
-                subRepoMenu
-                if let selectedSubRepo = controller.selectedSubRepoSummary {
-                    subRepoBranchBadge(selectedSubRepo)
+                    if !controller.isRootRepo && !controller.subRepos.isEmpty {
+                        subRepoMenu
+                        if let selectedSubRepo = controller.selectedSubRepoSummary {
+                            subRepoBranchBadge(selectedSubRepo)
+                        }
+                    }
+
+                    if let cwd = controller.workspaceRoot, !controller.isViewingSubRepo {
+                        branchMenu(cwd: cwd)
+
+                        Button {
+                            pullBranch(cwd: cwd)
+                        } label: {
+                            Label("Pull", systemImage: "arrow.down.circle")
+                                .labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!canRefresh || controller.isGitBusy)
+                        .accessibilityLabel("Git Pull")
+                        .help("Git Pull")
+                    }
+
+                    if let diff = activeDiff {
+                        Text("\(diff.files.count) files")
+                            .foregroundStyle(theme.textSecondary)
+                        Text("+\(diff.totalAdditions)").foregroundStyle(theme.statusSuccessText)
+                        Text("-\(diff.totalDeletions)").foregroundStyle(theme.statusDangerText)
+                        if let badge = activeNotice.badgeLabel {
+                            Label(badge, systemImage: activeNotice.hasWarning ? "exclamationmark.triangle" : "eye")
+                                .foregroundStyle(activeNotice.hasWarning ? theme.statusWarningText : theme.textSecondary)
+                                .help(activeNotice.bannerMessage ?? badge)
+                        }
+                    }
+
+                    if let note = controller.gitStatusNote {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
-
-            if let cwd = controller.workspaceRoot, !controller.isViewingSubRepo {
-                branchMenu(cwd: cwd)
-
-                Button {
-                    pullBranch(cwd: cwd)
-                } label: {
-                    Label("Pull", systemImage: "arrow.down.circle")
-                        .labelStyle(.iconOnly)
-                }
-                .buttonStyle(.borderless)
-                .disabled(!canRefresh || controller.isGitBusy)
-                .help("Git Pull")
-            }
-
-            if let diff = activeDiff {
-                Text("\(diff.files.count) files")
-                    .foregroundStyle(theme.textSecondary)
-                Text("+\(diff.totalAdditions)").foregroundStyle(theme.statusSuccessText)
-                Text("-\(diff.totalDeletions)").foregroundStyle(theme.statusDangerText)
-                if let badge = activeNotice.badgeLabel {
-                    Label(badge, systemImage: activeNotice.hasWarning ? "exclamationmark.triangle" : "eye")
-                        .foregroundStyle(activeNotice.hasWarning ? theme.statusWarningText : theme.textSecondary)
-                        .help(activeNotice.bannerMessage ?? badge)
-                }
-            }
-
-            if let note = controller.gitStatusNote {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Unified <-> Split toggle
             Picker("Diff Layout", selection: $viewStyleRaw) {
@@ -422,6 +428,7 @@ struct InlineThreadChanges: View {
                 .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(hideWhitespace ? theme.accentBorder : theme.hairlineBorder, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(hideWhitespace ? "Include whitespace changes" : "Hide whitespace changes")
             .help(hideWhitespace ? "Showing diff without whitespace changes (click to include whitespace)" : "Hide whitespace-only changes")
 
             Button {
@@ -429,10 +436,11 @@ struct InlineThreadChanges: View {
             } label: {
                 Image(systemName: showFileTree ? "list.bullet.indent" : "list.bullet")
                     .font(.system(size: 11))
-                    .foregroundStyle(showFileTree ? theme.accent : Color.secondary)
+                    .foregroundStyle(showFileTree ? theme.accentText : theme.textSecondary)
                     .frame(width: 22, height: 20)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(showFileTree ? "Switch to flat file list" : "Switch to file tree")
             .help(showFileTree ? "Switch to flat file list" : "Switch to hierarchical file tree")
 
             Button(action: {
@@ -447,6 +455,7 @@ struct InlineThreadChanges: View {
             }
             .buttonStyle(.borderless)
             .disabled(!canRefresh || activeLoading || controller.isRefreshingSubRepos)
+            .accessibilityLabel("Refresh Changes")
             .help("Refresh Changes")
         }
         .font(.caption.monospacedDigit())
@@ -603,7 +612,7 @@ struct InlineThreadChanges: View {
             if !repo.clean && repo.dirtyCount > 0 {
                 Text(verbatim: "· \(repo.dirtyCount)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color.orange)
+                    .foregroundStyle(theme.statusWarningText)
             }
         }
         .padding(.horizontal, 7)
@@ -763,85 +772,105 @@ struct InlineThreadChanges: View {
             }
             let tree = DiffFileTreeBuilder.build(inputs)
             let rows = DiffFileTreeBuilder.flatten(tree, collapsedFolderIds: collapsedFolderIds)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(rows) { row in
-                        switch row.kind {
-                        case .folder(let folderId, let fileCount, let isCollapsed):
-                            Button {
-                                if isCollapsed {
-                                    collapsedFolderIds.remove(folderId)
-                                } else {
-                                    collapsedFolderIds.insert(folderId)
+            let visibleIDs = DiffFileTreeBuilder.visibleFileIDs(in: rows)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(rows) { row in
+                            switch row.kind {
+                            case .folder(let folderId, let fileCount, let isCollapsed):
+                                Button {
+                                    if isCollapsed {
+                                        collapsedFolderIds.remove(folderId)
+                                    } else {
+                                        collapsedFolderIds.insert(folderId)
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(theme.textTertiary)
+                                            .frame(width: 10)
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(theme.folderBlue)
+                                        Text(verbatim: row.name)
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(theme.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 4)
+                                        Text("\(fileCount)")
+                                            .font(.system(size: 10).monospacedDigit())
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                    .padding(.leading, CGFloat(row.depth) * 12 + 8)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                        .frame(width: 10)
-                                    Image(systemName: isCollapsed ? "folder.fill" : "folder.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(theme.folderBlue)
-                                    Text(verbatim: row.name)
-                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                    Text("\(fileCount)")
-                                        .font(.system(size: 10).monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.leading, CGFloat(row.depth) * 12 + 8)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(row.name) folder, \(fileCount) files, \(isCollapsed ? "collapsed" : "expanded")")
 
-                        case .file(let fileId, let fullPath, _, let additions, let deletions):
-                            let selected = selectedFileID == fileId
-                            let fStyle = FileTypeStyle.forPath(fullPath)
-                            Button {
-                                selectedFileID = fileId
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: fStyle.symbol)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(fStyle.color)
-                                        .frame(width: 14)
-                                    Text(verbatim: row.name)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular, design: .monospaced))
-                                        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.88))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                    if additions > 0 {
-                                        Text("+\(additions)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(theme.statusSuccessText)
+                            case .file(let fileId, let fullPath, _, let additions, let deletions):
+                                let selected = selectedFileID == fileId
+                                let fStyle = FileTypeStyle.forPath(fullPath)
+                                Button {
+                                    selectedFileID = fileId
+                                    isTreeFileListFocused = true
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: fStyle.symbol)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(fStyle.color)
+                                            .frame(width: 14)
+                                        Text(verbatim: row.name)
+                                            .font(.system(size: 12, weight: selected ? .semibold : .regular, design: .monospaced))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 4)
+                                        if additions > 0 {
+                                            Text("+\(additions)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(theme.statusSuccessText)
+                                        }
+                                        if deletions > 0 {
+                                            Text("-\(deletions)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(theme.statusDangerText)
+                                        }
                                     }
-                                    if deletions > 0 {
-                                        Text("-\(deletions)")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(theme.statusDangerText)
-                                    }
+                                    .padding(.leading, CGFloat(row.depth) * 12 + 12)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 4.5)
+                                    .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
                                 }
-                                .padding(.leading, CGFloat(row.depth) * 12 + 12)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 4.5)
-                                .interactiveRowBackground(isSelected: selected, cornerRadius: AppRadius.sm)
+                                .buttonStyle(.plain)
+                                .id(fileId)
+                                .help(fullPath)
                             }
-                            .buttonStyle(.plain)
-                            .help(fullPath)
                         }
                     }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 4)
                 }
-                .padding(.vertical, 6)
-                .padding(.horizontal, 4)
+                .background(theme.bgSidebar)
+                .focusable()
+                .focused($isTreeFileListFocused)
+                .focusEffectDisabled()
+                .onMoveCommand { direction in
+                    guard direction == .up || direction == .down else { return }
+                    if let nextID = DiffFileListNavigation.adjacentFileID(
+                        in: visibleIDs,
+                        selectedID: selectedFileID,
+                        movingUp: direction == .up
+                    ) {
+                        selectedFileID = nextID
+                        scrollProxy.scrollTo(nextID)
+                    }
+                }
             }
-            .background(theme.bgSidebar)
         } else {
             ScrollViewReader { scrollProxy in
                 ScrollView {

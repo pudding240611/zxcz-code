@@ -60,6 +60,7 @@ struct SidebarView: View {
     @State private var collapsedProjectIds: Set<String> = []
     @State private var showInlineFilter: Bool = false
     @State private var showEnvironmentPopover: Bool = false
+    @FocusState private var isInlineFilterFocused: Bool
 
     private var theme: AppTheme { AppTheme(scheme: colorScheme) }
 
@@ -102,11 +103,17 @@ struct SidebarView: View {
                 sidebarIconButton(
                     "magnifyingglass",
                     isActive: showInlineFilter,
+                    accessibilityLabel: "Filter Threads",
                     help: "Filter Threads / Quick Switcher (⌘P)"
                 ) {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         showInlineFilter.toggle()
-                        if !showInlineFilter { store.searchQuery = "" }
+                        if showInlineFilter {
+                            isInlineFilterFocused = true
+                        } else {
+                            isInlineFilterFocused = false
+                            store.searchQuery = ""
+                        }
                     }
                 }
                 sidebarIconButton("command", help: "Command Palette (⌘K)") {
@@ -200,6 +207,14 @@ struct SidebarView: View {
                     ))
                     .textFieldStyle(.plain)
                     .font(AppTypography.callout)
+                    .focused($isInlineFilterFocused)
+                    .onExitCommand {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            store.searchQuery = ""
+                            showInlineFilter = false
+                            isInlineFilterFocused = false
+                        }
+                    }
                     if !store.searchQuery.isEmpty {
                         Button {
                             store.searchQuery = ""
@@ -209,6 +224,7 @@ struct SidebarView: View {
                                 .foregroundStyle(theme.textTertiary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear thread filter")
                     }
                 }
                 .padding(.horizontal, 9)
@@ -540,6 +556,7 @@ struct SidebarView: View {
     private func sidebarIconButton(
         _ systemImage: String,
         isActive: Bool = false,
+        accessibilityLabel: String? = nil,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -549,6 +566,7 @@ struct SidebarView: View {
                 .foregroundStyle(isActive ? theme.accent : theme.textSecondary)
         }
         .buttonStyle(QuietIconButtonStyle(isActive: isActive, size: 24, cornerRadius: AppRadius.sm))
+        .accessibilityLabel(accessibilityLabel ?? help)
         .help(help)
     }
 
@@ -1043,6 +1061,7 @@ private struct ProjectSectionHeaderRow: View {
             }
             .buttonStyle(QuietIconButtonStyle(size: 20, cornerRadius: AppRadius.xs))
             .opacity(isHovered ? 1.0 : 0.75)
+            .accessibilityLabel("New thread in \(title)")
             .help("New thread in \(title) (instant)")
         }
         .padding(.horizontal, 7)

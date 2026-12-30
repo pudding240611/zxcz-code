@@ -377,6 +377,17 @@ enum DiffFileTreeBuilder {
         }
         return total
     }
+
+    /// Extracts ordered file IDs visible in the flattened tree (skipping files inside collapsed folders)
+    /// so Up/Down arrow navigation works identically in tree and flat sidebar modes.
+    static func visibleFileIDs<ID: Hashable>(in rows: [DiffFlatTreeRow<ID>]) -> [ID] {
+        rows.compactMap { row in
+            if case .file(let fileId, _, _, _, _) = row.kind {
+                return fileId
+            }
+            return nil
+        }
+    }
 }
 
 enum DiffFileListNavigation {

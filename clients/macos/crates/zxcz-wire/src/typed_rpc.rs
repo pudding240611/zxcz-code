@@ -110,6 +110,8 @@ pub struct ProjectReadFileResult {
     pub contents: String,
     #[serde(default)]
     pub byte_length: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,5 +684,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_runner.remote_refs_supported, Some(false));
+    }
+
+    #[test]
+    fn project_read_file_result_decodes_truncated_flag_with_default_false() {
+        let server_truncated: ProjectReadFileResult = serde_json::from_value(serde_json::json!({
+            "relativePath": "src/big.ts",
+            "contents": "line1\nline2\n",
+            "byteLength": 500000,
+            "truncated": true
+        }))
+        .unwrap();
+        assert_eq!(server_truncated.contents, "line1\nline2\n");
+        assert_eq!(server_truncated.byte_length, Some(500000));
+        assert!(server_truncated.truncated);
+
+        let legacy_omitted: ProjectReadFileResult = serde_json::from_value(serde_json::json!({
+            "contents": "hello",
+            "byteLength": 5
+        }))
+        .unwrap();
+        assert_eq!(legacy_omitted.contents, "hello");
+        assert_eq!(legacy_omitted.byte_length, Some(5));
+        assert!(!legacy_omitted.truncated);
     }
 }
