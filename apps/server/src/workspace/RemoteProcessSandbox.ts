@@ -7,6 +7,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { diffPolicyWidening, type PolicySnapshot } from "./PolicyWideningDiff.ts";
+import { RemoteDiagnostics, type RemoteDiagSink } from "./RemoteDiagnostics.ts";
 import { readZxczEnv } from "@t3tools/shared/zxczEnv";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -665,6 +667,7 @@ interface RemoteSandboxCommandInput {
   readonly env: NodeJS.ProcessEnv;
   readonly writablePaths?: ReadonlyArray<string> | undefined;
   readonly readOnlyPaths?: ReadonlyArray<string> | undefined;
+  readonly diag?: RemoteDiagSink | undefined;
   readonly sandboxTempParent?: string | undefined;
   readonly stateDir?: string | undefined;
   readonly preserveLoopbackSshConnection?: boolean | undefined;
@@ -983,6 +986,33 @@ function setupSandboxEgressBridge(input: {
   }
 }
 
+const MAX_TRACKED_SANDBOX_POLICY_SNAPSHOTS = 512;
+const lastSandboxPolicySnapshots = new Map<string, PolicySnapshot>();
+
+function buildSandboxPolicySnapshot(
+  input: RemoteSandboxCommandInput,
+  egressMode: RemoteSandboxMode,
+): PolicySnapshot {
+  const credentials = input.egressProxy?.credentials ?? [];
+  const credentialPorts = new Set<number>();
+  const secretNames: Array<string> = [];
+  for (const cred of credentials) {
+    if (cred.placeholder.length > 0) secretNames.push(cred.placeholder);
+    for (const port of cred.allowedPorts ?? [443]) {
+      credentialPorts.add(port);
+    }
+  }
+  return {
+    ...(input.cwd !== undefined ? { workspaceCwd: input.cwd } : {}),
+    ...(input.writablePaths !== undefined ? { writablePaths: input.writablePaths } : {}),
+    ...(input.readOnlyPaths !== undefined ? { deniedPaths: input.readOnlyPaths } : {}),
+    allowedEgressHosts: input.egressProxy?.allowedHosts,
+    allowedEgressPorts: credentialPorts.size > 0 ? Array.from(credentialPorts) : undefined,
+    allowUnrestrictedNetwork: egressMode === "off",
+    ...(secretNames.length > 0 ? { allowedSecretNames: secretNames } : {}),
+  };
+}
+
 export const prepareRemoteSandboxCommand = Effect.fn(
   "RemoteProcessSandbox.prepareRemoteSandboxCommand",
 )(function* (
@@ -994,6 +1024,33 @@ export const prepareRemoteSandboxCommand = Effect.fn(
   });
   const mode = resolveRemoteSandboxMode(input.mode, processEnv);
   const egressMode = resolveRemoteEgressProxyMode(input.egressProxy, processEnv);
+  const diagOption = yield* Effect.serviceOption(RemoteDiagnostics);
+  const diagSink = input.diag ?? (diagOption._tag === "Some" ? diagOption.value : undefined);
+  const snapshotKey = input.cwd ?? input.command;
+  const currentSnapshot = buildSandboxPolicySnapshot(input, egressMode);
+  const previousSnapshot = lastSandboxPolicySnapshots.get(snapshotKey);
+  if (previousSnapshot !== undefined) {
+    const widening = diffPolicyWidening(previousSnapshot, currentSnapshot);
+    if (widening.widened && diagSink?.enabled === true) {
+      diagSink.emit({
+        event: "remote.tool_call",
+        phase: "policy_widening_diff",
+        runnerId: "sandbox",
+        toolName: "run_process",
+        durationMs: 0,
+        outcome: "ok",
+        errorKind: "policy_widened",
+      });
+    }
+  }
+  if (
+    !lastSandboxPolicySnapshots.has(snapshotKey) &&
+    lastSandboxPolicySnapshots.size >= MAX_TRACKED_SANDBOX_POLICY_SNAPSHOTS
+  ) {
+    const oldestKey = lastSandboxPolicySnapshots.keys().next().value;
+    if (oldestKey !== undefined) lastSandboxPolicySnapshots.delete(oldestKey);
+  }
+  lastSandboxPolicySnapshots.set(snapshotKey, currentSnapshot);
   const hostPlatform = yield* HostProcess.Platform;
   const platform = input.platform ?? hostPlatform;
   if (platform !== "linux") {

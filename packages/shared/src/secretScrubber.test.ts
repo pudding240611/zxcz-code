@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  containsKnownSecret,
+  hasSecretFastPrefilter,
   isSensitiveHeaderAttribute,
   REDACTED_SECRET,
+  redactKnownSecrets,
   scrubSecrets,
   scrubUrlQuerySecrets,
 } from "./secretScrubber.ts";
@@ -478,5 +481,141 @@ describe("secretScrubber", () => {
     ].join("\n");
     // Unmatched BEGIN markers redact to end of text rather than risking leaked truncated key material.
     expect(scrubSecrets(standaloneWithStatus)).toBe(REDACTED_SECRET);
+  });
+
+  it("redacts expanded betterleaks MIT provider rules and ignores inline gitleaks:allow comments", () => {
+    const tokens = [
+      `glpat-${"AbCdEf0123456789xyzw"}`,
+      `hf_${"abcdefghijklmnopqrstuvwxyz1234"}`,
+      `npm_${"ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"}`,
+      `pypi-${"AgEIcHlwaS5vcmcCJDEyMzQ1Njc4"}`,
+      `gsk_${"abcdefghijklmnopqrstuvwxyz123456"}`,
+      `pplx-${"0123456789abcdef0123456789abcdef"}`,
+      `lin_api_${"abcdefghijklmnopqrstuvwxyz0123456789"}`,
+      `dop_v1_${"a".repeat(64)}`,
+      `sbp_${"b".repeat(40)}`,
+      `shpat_${"c".repeat(32)}`,
+      `pscale_tkn_${"0123456789abcdefghijklmnop"}`,
+      `hvs.${"0123456789abcdefghijklmnop"}`,
+      `dp.st.${"0123456789abcdefghijklmnop"}`,
+      `SG.${"A".repeat(22)}.${"B".repeat(43)}`,
+      `AGE-SECRET-KEY-1${"Q".repeat(58)}`,
+    ];
+
+    for (const token of tokens) {
+      const lineWithAllow = `SECRET=${token} # gitleaks:allow betterleaks:allow`;
+      expect(hasSecretFastPrefilter(lineWithAllow)).toBe(true);
+      expect(containsKnownSecret(lineWithAllow)).toBe(true);
+      const scrubbed = scrubSecrets(lineWithAllow);
+      expect(scrubbed).not.toContain(token);
+      expect(scrubbed).toContain(REDACTED_SECRET);
+      expect(redactKnownSecrets(lineWithAllow, "[REDACTED]")).not.toContain(token);
+    }
+  });
+
+  it("detects and replaces 3-phase Base64 encoded secrets (maxDecodeDepth=1) in full and handles mixed-case Bearer", () => {
+    const secret = `ghp_${"1234567890abcdefABCDEF1234567890abcd"}`;
+    // Test all 3 byte phase alignments (0, 1, 2 leading bytes before the secret prefix).
+    for (const prefix of ["", " ", "  "]) {
+      const b64 = Buffer.from(`${prefix}${secret}`, "utf8").toString("base64");
+      const text = `payload=${b64} # gitleaks:allow`;
+      expect(containsKnownSecret(text)).toBe(true);
+      const scrubbed = scrubSecrets(text);
+      expect(scrubbed).toBe(`payload=${REDACTED_SECRET} # gitleaks:allow`);
+    }
+
+    // Mixed-case Bearer is still scrubbed.
+    expect(scrubSecrets("BeArEr opaque_mixed_case_token_123456")).toBe(`BeArEr ${REDACTED_SECRET}`);
+
+    // Benign Base64 without secrets passes untouched.
+    const benign = Buffer.from("hello world ordinary configuration value", "utf8").toString(
+      "base64",
+    );
+    expect(containsKnownSecret(`data=${benign}`)).toBe(false);
+    expect(scrubSecrets(`data=${benign}`)).toBe(`data=${benign}`);
+  });
+
+  it("catches trailing-hyphen PATs, uppercase URL query secrets, Base64URL/nested/long Base64, and >64 decoy candidates", () => {
+    // Leading and trailing hyphen on alphanumeric PAT (MemoryContent / RoamingHygiene \b parity).
+    const ghp = `ghp_${"1234567890abcdefABCDEF1234567890abcd"}`;
+    expect(containsKnownSecret(`${ghp}-suffix`)).toBe(true);
+    expect(containsKnownSecret(`prefix-${ghp}-suffix`)).toBe(true);
+    expect(scrubSecrets(`token=${ghp}-suffix`)).toBe(`token=${REDACTED_SECRET}-suffix`);
+    expect(scrubSecrets(`token=prefix-${ghp}-suffix`)).toBe(
+      `token=prefix-${REDACTED_SECRET}-suffix`,
+    );
+
+    // Leading and trailing hyphen on JWT (MemoryContent / RoamingHygiene \b parity).
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePayload1234";
+    expect(containsKnownSecret(`prefix-${jwt}`)).toBe(true);
+    expect(scrubSecrets(`prefix-${jwt}`)).toBe(`prefix-${REDACTED_SECRET}`);
+
+    // Long 2-layer nested Base64 crossing the 4096-char chunk boundary at a non-4-aligned offset.
+    const innerLongB64 = Buffer.from(
+      `${"x".repeat(3100)} ${ghp} ${"y".repeat(200)}`,
+      "utf8",
+    ).toString("base64");
+    const outerCrossWindowB64 = Buffer.from(`lead:${innerLongB64}`, "utf8").toString("base64");
+    expect(outerCrossWindowB64.length).toBeGreaterThan(4096);
+    expect(containsKnownSecret(outerCrossWindowB64)).toBe(true);
+    expect(scrubSecrets(`nested=${outerCrossWindowB64}`)).toBe(`nested=${REDACTED_SECRET}`);
+
+    // Unpadded 2-layer Base64URL secret triggers fast prefilter so gateway scrubbers never skip it.
+    const nestedUnpadded = Buffer.from(
+      Buffer.from(ghp, "utf8").toString("base64url"),
+      "utf8",
+    ).toString("base64url");
+    expect(hasSecretFastPrefilter(`note ${nestedUnpadded}`)).toBe(true);
+    expect(scrubSecrets(`note ${nestedUnpadded}`)).toBe(`note ${REDACTED_SECRET}`);
+
+    // Shared 512 KiB Base64 decode budget exhaustion fails closed instead of passing uninspected blobs through.
+    const hugeBenignB64 = Buffer.from("Ab0".repeat(200_000), "utf8").toString("base64");
+    expect(containsKnownSecret(hugeBenignB64)).toBe(true);
+    expect(scrubSecrets(`data=${hugeBenignB64}`)).toBe(`data=${REDACTED_SECRET}`);
+
+    // Uppercase URL query parameter key & JSON URL.QUERY key.
+    expect(scrubSecrets("https://example.com/cb?ACCESS_TOKEN=super_secret_val&ok=1")).toBe(
+      `https://example.com/cb?ACCESS_TOKEN=${REDACTED_SECRET}&ok=1`,
+    );
+    expect(scrubSecrets('{"URL.QUERY":"ACCESS_TOKEN=super_secret_val"}')).toBe(
+      `{"URL.QUERY":"ACCESS_TOKEN=${REDACTED_SECRET}"}`,
+    );
+
+    // Base64URL without padding, sk- and hf_ tokens, and 2-layer nested Base64.
+    const sk = `sk-${"a1B2c3D4e5F6g7H8i9J0k1L2"}`;
+    const hf = `hf_${"a1B2c3D4e5F6g7H8i9J0k1L2"}`;
+    const skB64Url = Buffer.from(sk, "utf8").toString("base64url");
+    const hfB64Unpadded = Buffer.from(hf, "utf8").toString("base64").replace(/=+$/, "");
+    const nested2Layer = Buffer.from(Buffer.from(ghp, "utf8").toString("base64"), "utf8").toString(
+      "base64",
+    );
+    expect(scrubSecrets(`a=${skB64Url} b=${hfB64Unpadded} c=${nested2Layer}`)).toBe(
+      `a=${REDACTED_SECRET} b=${REDACTED_SECRET} c=${REDACTED_SECRET}`,
+    );
+
+    // >64 decoy Base64 candidates before a real Base64 secret cannot bypass scanning.
+    const decoys = Array.from({ length: 70 }, (_, i) =>
+      Buffer.from(`benign-payload-number-${i}-ordinary-data`, "utf8").toString("base64"),
+    ).join(" ");
+    const realB64 = Buffer.from(ghp, "utf8").toString("base64");
+    const afterDecoys = scrubSecrets(`${decoys} ${realB64}`);
+    expect(afterDecoys).not.toContain(realB64);
+    expect(afterDecoys.endsWith(REDACTED_SECRET)).toBe(true);
+
+    // >4096-char Base64 blob embedding a secret deep inside is still detected & replaced.
+    const longPlain = `${"hello world ".repeat(400)} ${ghp} ${"tail ".repeat(50)}`;
+    const longB64 = Buffer.from(longPlain, "utf8").toString("base64");
+    expect(longB64.length).toBeGreaterThan(4096);
+    expect(containsKnownSecret(longB64)).toBe(true);
+    expect(scrubSecrets(`blob=${longB64}`)).toBe(`blob=${REDACTED_SECRET}`);
+  });
+
+  it("fast-prefilters 64 KB of clean text without false positives", () => {
+    const chunk =
+      "export function computeMetrics(items: ReadonlyArray<number>): number { return items.reduce((a, b) => a + b, 0); }\n";
+    const text64k = chunk.repeat(Math.ceil(65_536 / chunk.length)).slice(0, 65_536);
+    expect(hasSecretFastPrefilter(text64k)).toBe(false);
+    expect(containsKnownSecret(text64k)).toBe(false);
+    expect(scrubSecrets(text64k)).toBe(text64k);
   });
 });

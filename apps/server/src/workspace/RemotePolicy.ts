@@ -2,11 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  hasSecretFastPrefilter,
   isSensitiveHeaderAttribute,
   REDACTED_SECRET,
   scrubSecrets,
 } from "@t3tools/shared/secretScrubber";
 
+import { diffPolicyWidening, type PolicySnapshot } from "./PolicyWideningDiff.ts";
 import {
   DISABLED_REMOTE_DIAG_SINK,
   type McpWireMetrics,
@@ -1055,8 +1057,7 @@ function isStrictCredentialJsonKey(key: string): boolean {
   );
 }
 
-const POSSIBLE_CREDENTIAL_PRECHECK =
-  /[:=]|PRIVATE KEY|\b(?:Bearer|Basic|Digest|Token|Negotiate)\b|(?:sk[-_]|rk_|gh[pousr]_|github_pat_|xox[bpasr]-|AKIA|ASIA|wc_(?:pat|pair|agent)_|AIza|xai-|eyJ)/i;
+const POSSIBLE_CREDENTIAL_PRECHECK = /[:=]|\b(?:Bearer|Basic|Digest|Token|Negotiate)\b/i;
 const INLINE_SENSITIVE_HEADER_PREFIX =
   /(?<![?&A-Za-z0-9_.-])((?:http\.(?:request|response)\.header\.)?(?:Proxy-Authorization|Authorization|Set-Cookie|Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion|X-Api-Key|X-Auth-Token|X-Session-Token|X-Access-Token|X-Csrf-Token|X-Xsrf-Token))[^\S\r\n\u2028\u2029]*[:=][^\S\r\n\u2028\u2029]*/gi;
 const AUTH_SCHEME_STICKY = /(Bearer|Basic|Digest|Token|Negotiate)[^\S\r\n\u2028\u2029]+/iy;
@@ -2496,7 +2497,7 @@ export function scrubGatewayCredentialsLinear(
   text: string,
   options?: { readonly includeCredentialJsonKeys?: boolean | undefined },
 ): string {
-  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text)) return text;
+  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text) && !hasSecretFastPrefilter(text)) return text;
   const includeCredentialJsonKeys = options?.includeCredentialJsonKeys === true;
   const matchKey = includeCredentialJsonKeys
     ? (key: string) => isStrictCredentialJsonKey(key) || /^env$/i.test(key)
@@ -4892,6 +4893,72 @@ export interface ConnectWorkspaceOptions {
   readonly projectId?: string | undefined;
   readonly diag?: RemoteDiagSink | undefined;
   readonly resolveTurnNonce?: (() => string | undefined) | undefined;
+  readonly previousPolicySnapshot?: PolicySnapshot | undefined;
+  readonly policySnapshotOverrides?: Partial<PolicySnapshot> | undefined;
+}
+
+const REMOTE_WRITE_POLICY_TOOLS: ReadonlySet<string> = new Set([
+  "edit_project_files",
+  "apply_patch",
+  "write_project_file",
+  "run_shell",
+  "run_process",
+]);
+
+const MAX_TRACKED_POLICY_SNAPSHOTS = 512;
+const lastConnectedPolicySnapshots = new Map<string, PolicySnapshot>();
+
+function buildRemoteBindingPolicySnapshot(
+  binding: RemoteBinding,
+  rawToolNames: ReadonlySet<string>,
+  overrides?: Partial<PolicySnapshot>,
+): PolicySnapshot {
+  const allowedWriteTools = Array.from(rawToolNames)
+    .filter((name) => REMOTE_WRITE_POLICY_TOOLS.has(name))
+    .sort();
+  return {
+    access: binding.access,
+    allowedWriteTools,
+    allowedDelegateProjects: binding.allowedDelegateProjects,
+    ...(overrides?.runtimeMode !== undefined ? { runtimeMode: overrides.runtimeMode } : {}),
+    ...(overrides?.workspaceCwd !== undefined ? { workspaceCwd: overrides.workspaceCwd } : {}),
+    ...(overrides?.workspaceExtraRoots !== undefined
+      ? { workspaceExtraRoots: overrides.workspaceExtraRoots }
+      : {}),
+    ...(overrides?.writablePaths !== undefined ? { writablePaths: overrides.writablePaths } : {}),
+    ...(overrides?.deniedPaths !== undefined ? { deniedPaths: overrides.deniedPaths } : {}),
+    ...(overrides?.deniedTools !== undefined ? { deniedTools: overrides.deniedTools } : {}),
+    ...(overrides?.allowDestructiveTools !== undefined
+      ? { allowDestructiveTools: overrides.allowDestructiveTools }
+      : {}),
+    ...(overrides?.allowCrossProjectDelegation !== undefined
+      ? { allowCrossProjectDelegation: overrides.allowCrossProjectDelegation }
+      : {}),
+    ...(overrides?.allowLinkedEnvironmentDelegation !== undefined
+      ? { allowLinkedEnvironmentDelegation: overrides.allowLinkedEnvironmentDelegation }
+      : {}),
+    ...(overrides?.maxDelegationDepth !== undefined
+      ? { maxDelegationDepth: overrides.maxDelegationDepth }
+      : {}),
+    ...(overrides?.allowedEgressHosts !== undefined
+      ? { allowedEgressHosts: overrides.allowedEgressHosts }
+      : {}),
+    ...(overrides?.allowedEgressPorts !== undefined
+      ? { allowedEgressPorts: overrides.allowedEgressPorts }
+      : {}),
+    ...(overrides?.allowPrivateNetworks !== undefined
+      ? { allowPrivateNetworks: overrides.allowPrivateNetworks }
+      : {}),
+    ...(overrides?.allowUnrestrictedNetwork !== undefined
+      ? { allowUnrestrictedNetwork: overrides.allowUnrestrictedNetwork }
+      : {}),
+    ...(overrides?.allowedCredentialScopes !== undefined
+      ? { allowedCredentialScopes: overrides.allowedCredentialScopes }
+      : {}),
+    ...(overrides?.allowedSecretNames !== undefined
+      ? { allowedSecretNames: overrides.allowedSecretNames }
+      : {}),
+  };
 }
 
 export const ZXCZ_MCP_HEADERS = {
@@ -6182,6 +6249,37 @@ export async function connectWorkspace(
   const pinnedToolDigests = initialPin.digests;
   const initialTools = parseToolList(list.tools);
   const rawToolNames = initialTools.rawToolNames;
+  const policySnapshotKey = `${binding.runnerId}:${binding.remoteProject}`;
+  const currentPolicySnapshot = buildRemoteBindingPolicySnapshot(
+    binding,
+    rawToolNames,
+    options?.policySnapshotOverrides,
+  );
+  const previousPolicySnapshot =
+    options?.previousPolicySnapshot ?? lastConnectedPolicySnapshots.get(policySnapshotKey);
+  if (previousPolicySnapshot !== undefined) {
+    const widening = diffPolicyWidening(previousPolicySnapshot, currentPolicySnapshot);
+    if (widening.widened && diag.enabled) {
+      diag.emit({
+        event: "remote.tool_call",
+        phase: "policy_widening_diff",
+        runnerId: binding.runnerId,
+        projectId,
+        toolName: "tools/list",
+        durationMs: 0,
+        outcome: "ok",
+        errorKind: "policy_widened",
+      });
+    }
+  }
+  if (
+    !lastConnectedPolicySnapshots.has(policySnapshotKey) &&
+    lastConnectedPolicySnapshots.size >= MAX_TRACKED_POLICY_SNAPSHOTS
+  ) {
+    const oldestKey = lastConnectedPolicySnapshots.keys().next().value;
+    if (oldestKey !== undefined) lastConnectedPolicySnapshots.delete(oldestKey);
+  }
+  lastConnectedPolicySnapshots.set(policySnapshotKey, currentPolicySnapshot);
   const toolInjectProject = initialTools.toolInjectProject;
   const controlToolInjectProject = new Map(toolInjectProject);
   const tools = initialTools.publicTools;
