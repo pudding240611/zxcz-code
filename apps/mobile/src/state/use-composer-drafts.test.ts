@@ -1378,7 +1378,7 @@ describe("mobile composer drafts", () => {
       expect(prepared.attachments).toEqual([
         {
           type: "image",
-          name: "photo.png",
+          name: "image-01.png",
           mimeType: "image/png",
           sizeBytes: 3,
           dataUrl: "data:image/png;base64,YWJj",

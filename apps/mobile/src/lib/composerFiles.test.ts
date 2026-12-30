@@ -246,11 +246,47 @@ describe("composer file attachments", () => {
       expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
     });
 
+    it("keeps original gif bytes from the picker file", async () => {
+      const name = "photo.gif";
+      const base64 = "R0lGODlh";
+      mocks.pickMedia.mockResolvedValue({
+        canceled: false,
+        assets: [{ ...photo, fileName: name, mimeType: "image/gif" }],
+      });
+      mocks.readBase64.mockResolvedValue(base64);
+      imageFiles.set(photo.uri, base64);
+
+      const result = await pickComposerImages({ existingCount: 0 });
+
+      expect(mocks.manipulate).not.toHaveBeenCalled();
+      expect(mocks.readBase64).toHaveBeenCalledWith(photo.uri);
+      expect(result.error).toBeNull();
+      expect(result.images).toEqual([
+        expect.objectContaining({
+          name,
+          mimeType: "image/gif",
+          fileUri: `${STORED}-${name}`,
+          sizeBytes: Buffer.from(base64, "base64").byteLength,
+        }),
+      ]);
+      expect(result.images[0]).not.toHaveProperty("dataUrl");
+      expect(imageFiles.get(`${STORED}-${name}`)).toBe(base64);
+    });
+
     it.each([
-      { extension: "png", mimeType: "image/png", base64: "iVBORw0KGgo=" },
-      { extension: "gif", mimeType: "image/gif", base64: "R0lGODlh" },
-      { extension: "webp", mimeType: "image/webp", base64: "UklGRgQAAABXRUJQ" },
-    ])("keeps original $extension bytes from the picker file", async (original) => {
+      {
+        extension: "png",
+        mimeType: "image/png",
+        expectedMimeType: "image/png",
+        base64: "iVBORw0KGgo=",
+      },
+      {
+        extension: "webp",
+        mimeType: "image/webp",
+        expectedMimeType: "image/png",
+        base64: "UklGRgQAAABXRUJQ",
+      },
+    ])("re-encodes static $extension picker images to strip metadata", async (original) => {
       const name = `photo.${original.extension}`;
       mocks.pickMedia.mockResolvedValue({
         canceled: false,
@@ -261,19 +297,19 @@ describe("composer file attachments", () => {
 
       const result = await pickComposerImages({ existingCount: 0 });
 
-      expect(mocks.manipulate).not.toHaveBeenCalled();
-      expect(mocks.readBase64).toHaveBeenCalledWith(photo.uri);
+      expect(mocks.manipulate).toHaveBeenCalledWith(photo.uri);
       expect(result.error).toBeNull();
       expect(result.images).toEqual([
         expect.objectContaining({
           name,
-          mimeType: original.mimeType,
+          mimeType: original.expectedMimeType,
           fileUri: `${STORED}-${name}`,
-          sizeBytes: Buffer.from(original.base64, "base64").byteLength,
+          sizeBytes: 4,
         }),
       ]);
       expect(result.images[0]).not.toHaveProperty("dataUrl");
-      expect(imageFiles.get(`${STORED}-${name}`)).toBe(original.base64);
+      expect(imageFiles.get(`${STORED}-${name}`)).toBe(rendered.base64);
+      expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
     });
 
     it("shrinks a fitted PNG further when re-encoding it exceeds the image limit", async () => {
@@ -573,43 +609,90 @@ describe("composer file attachments", () => {
   });
 
   describe("images chosen through the file picker", () => {
-    it.each([
-      { name: "photo.bin", mimeType: "image/jpeg", expected: "image/jpeg" },
-      { name: "photo.png", mimeType: "image/png", expected: "image/png" },
-      { name: "photo.gif", mimeType: "image/gif", expected: "image/gif" },
-      { name: "photo.webp", mimeType: "image/webp", expected: "image/webp" },
-      { name: "photo.JPG", mimeType: undefined, expected: "image/jpeg" },
-      { name: "photo.PNG", mimeType: "application/octet-stream", expected: "image/png" },
-      { name: "photo.gif", mimeType: "binary/octet-stream", expected: "image/gif" },
-      { name: "photo.webp", mimeType: "application/unknown", expected: "image/webp" },
-      { name: "photo.jpg", mimeType: "IMAGE/PNG; charset=binary", expected: "image/png" },
-    ])("prepares $name ($mimeType) as $expected", async ({ name, mimeType, expected }) => {
-      mocks.pickFile.mockResolvedValue({
-        canceled: false,
-        assets: [{ uri: `file:///picker/${name}`, name, mimeType, size: 3 }],
-      });
-      sizeOtherFilesAs(3);
-      mocks.readBase64.mockResolvedValue("YWJj");
+    const rendered = { uri: "file:///cache/file-picker-rendered.jpg", base64: "cmVuZA==" };
 
-      const result = await pickComposerFiles({ existingCount: 0 });
-
-      expect(result).toEqual({
-        files: [
-          {
-            id: "attachment-id",
-            type: "image",
-            name,
-            mimeType: expected,
-            sizeBytes: 3,
-            fileUri: `${STORED}-${name}`,
-            previewUri: `${STORED}-${name}`,
-          },
-        ],
-        error: null,
+    beforeEach(() => {
+      mocks.manipulate.mockImplementation(() => {
+        const context = {
+          resize: () => context,
+          renderAsync: async () => ({
+            width: 100,
+            height: 100,
+            release: vi.fn(),
+            saveAsync: async () => rendered,
+          }),
+        };
+        return context;
       });
-      expect(mocks.manipulate).not.toHaveBeenCalled();
-      expect(mocks.delete).not.toHaveBeenCalled();
     });
+
+    it.each([
+      { name: "photo.bin", mimeType: "image/jpeg", expected: "image/jpeg", reencoded: true },
+      { name: "photo.png", mimeType: "image/png", expected: "image/png", reencoded: true },
+      { name: "photo.gif", mimeType: "image/gif", expected: "image/gif", reencoded: false },
+      { name: "photo.webp", mimeType: "image/webp", expected: "image/png", reencoded: true },
+      { name: "photo.JPG", mimeType: undefined, expected: "image/jpeg", reencoded: true },
+      {
+        name: "photo.PNG",
+        mimeType: "application/octet-stream",
+        expected: "image/png",
+        reencoded: true,
+      },
+      {
+        name: "photo.gif",
+        mimeType: "binary/octet-stream",
+        expected: "image/gif",
+        reencoded: false,
+      },
+      {
+        name: "photo.webp",
+        mimeType: "application/unknown",
+        expected: "image/png",
+        reencoded: true,
+      },
+      {
+        name: "photo.jpg",
+        mimeType: "IMAGE/PNG; charset=binary",
+        expected: "image/png",
+        reencoded: true,
+      },
+    ])(
+      "prepares $name ($mimeType) as $expected",
+      async ({ name, mimeType, expected, reencoded }) => {
+        mocks.pickFile.mockResolvedValue({
+          canceled: false,
+          assets: [{ uri: `file:///picker/${name}`, name, mimeType, size: 3 }],
+        });
+        mocks.size.mockImplementation((uri: string) =>
+          uri === rendered.uri || (reencoded && uri === `${STORED}-${name}`) ? 4 : 3,
+        );
+        mocks.readBase64.mockResolvedValue("YWJj");
+
+        const result = await pickComposerFiles({ existingCount: 0 });
+
+        expect(result).toEqual({
+          files: [
+            {
+              id: "attachment-id",
+              type: "image",
+              name,
+              mimeType: expected,
+              sizeBytes: reencoded ? 4 : 3,
+              fileUri: `${STORED}-${name}`,
+              previewUri: `${STORED}-${name}`,
+            },
+          ],
+          error: null,
+        });
+        if (reencoded) {
+          expect(mocks.manipulate).toHaveBeenCalledTimes(1);
+          expect(mocks.delete).toHaveBeenCalledWith(rendered.uri);
+        } else {
+          expect(mocks.manipulate).not.toHaveBeenCalled();
+          expect(mocks.delete).not.toHaveBeenCalled();
+        }
+      },
+    );
 
     it.each([
       { name: "diagram.svg", mimeType: "image/svg+xml" },
