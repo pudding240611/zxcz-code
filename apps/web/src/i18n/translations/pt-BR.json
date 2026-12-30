@@ -5020,6 +5020,12 @@
   "81cbd4ade23efc77": "Abrir fork",
   "c026ded437a942ee": "em {environment}",
   "29b99b6828ed8295": "Nova sessão",
+  "ffc1c85b8af164db": "Quota-aware handoff pending",
+  "c36435648095b419": "Quota-aware context handoff",
+  "199401c15e6cff7e": "Account switch pending",
+  "bc7145db362f9091": "Proactive account switch",
+  "63dcd2823b5b5cc5": "Quota failover pending",
+  "90d1538fec1c71a3": "Quota failover handoff",
   "42606de8b5a5e786": "Transferência de contexto pendente",
   "4d765811334b8edf": "Transferência de contexto",
   "54915723f9384a19": [
