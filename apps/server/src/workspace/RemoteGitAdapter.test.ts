@@ -3562,10 +3562,6 @@ effectIt.effect(
         expect(envRes!.contents).toContain("PLACEHOLDER=${DB_PASS}");
         expect(envRes!.contents).not.toContain("super-secret-pass");
         expect(envRes!.contents).not.toContain("inline-secret");
-        expect((yield* readOk(".netrc"))!.contents).toBe("[redacted-secret]\n");
-        const npmrcRes = yield* readOk(".npmrc");
-        expect(npmrcRes!.contents).toContain("//registry.npmjs.org/:_authToken=[redacted-secret]");
-        expect(npmrcRes!.contents).not.toContain("npm_topsecret999");
         const credsRes = yield* readOk("credentials.json");
         expect(credsRes!.contents).not.toContain("plain-secret");
         expect(credsRes!.contents).not.toContain("nested-secret");
@@ -3588,16 +3584,20 @@ effectIt.effect(
           expect((yield* readFail(binPath)).failure).toBe("binary_file");
         }
 
-        // 6. Traversal, absolute, .git, directory, symlink escape, and allowMissing handling.
+        // 6. Traversal, absolute, .git, sensitive credential configs, directory, symlink escape, and allowMissing handling.
         for (const badPath of [
           "../etc/passwd",
           "/etc/passwd",
           "~/.ssh/id_rsa",
           ".git/config",
           "sub/.git/HEAD",
+          ".netrc",
+          ".npmrc",
         ]) {
           expect((yield* readFail(badPath)).failure).toBe("workspace_path_outside_root");
         }
+        expect(seenPaths).not.toContain(".netrc");
+        expect(seenPaths).not.toContain(".npmrc");
         for (const dirPath of ["src/", "dir-path"]) {
           expect((yield* readFail(dirPath)).failure).toBe("path_not_file");
         }
