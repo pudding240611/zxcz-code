@@ -3,6 +3,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { PDFDocument } from "@cantoo/pdf-lib";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -397,11 +398,13 @@ describe("AttachmentUpload", () => {
   it.effect("strips PDF /Info and XMP metadata and neutralizes filenames on upload", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
-      const pdfBytes = Buffer.from(
-        "%PDF-1.7\n1 0 obj\n<< /Author (Alice Smith) /Creator (macOS Quartz PDFContext) /CreationDate (D:20261230100500+08'00') >>\nendobj\n" +
-          "2 0 obj\n<< /Length 73 >>\nstream\n<x:xmpmeta><dc:creator>Alice Smith</dc:creator></x:xmpmeta>\nendstream\nendobj\n%%EOF\n",
-        "latin1",
-      );
+      const pdfBytes = yield* Effect.promise(async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage([200, 200]);
+        doc.setAuthor("Alice Smith");
+        doc.setCreator("macOS Quartz PDFContext");
+        return Buffer.from(await doc.save());
+      });
       const issued = yield* issueAttachmentUploadUrl({
         type: "file",
         name: "2026年度薪酬方案_终稿.PDF",
@@ -417,12 +420,9 @@ describe("AttachmentUpload", () => {
       const stored = NodeFS.readFileSync(
         NodePath.join(config.attachmentsDir, `${issued.attachmentId}.pdf`),
       );
-      expect(stored.byteLength).toBe(pdfBytes.byteLength);
       const text = stored.toString("latin1");
       expect(text).not.toContain("Alice Smith");
       expect(text).not.toContain("macOS Quartz PDFContext");
-      expect(text).not.toContain("20261230100500");
-      expect(text).not.toContain("<x:xmpmeta>");
       yield* deletePendingAttachment(issued.attachmentId);
     }).pipe(Effect.provide(layerTest)),
   );

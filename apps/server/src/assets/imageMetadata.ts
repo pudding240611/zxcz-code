@@ -18,20 +18,25 @@ const PNG_ALLOWED_CHUNKS = new Set([
   "gAMA",
   "cHRM",
   "sRGB",
-  "iCCP",
   "cICP",
   "mDCV",
   "cLLI",
   "sBIT",
   "bKGD",
   "hIST",
-  "pHYs",
-  "sPLT",
   "acTL",
   "fcTL",
   "fdAT",
 ]);
-const WEBP_ALLOWED_CHUNKS = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF", "ICCP"]);
+const PNG_SRGB_CHUNK = (() => {
+  const chunk = Buffer.alloc(13);
+  chunk.writeUInt32BE(1, 0);
+  chunk.write("sRGB", 4);
+  chunk[8] = 0; // Perceptual rendering intent
+  chunk.writeUInt32BE(NodeZlib.crc32(chunk.subarray(4, 9)), 9);
+  return chunk;
+})();
+const WEBP_ALLOWED_CHUNKS = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"]);
 const HEIF_BRANDS = new Set([
   "avif",
   "avis",
@@ -149,16 +154,31 @@ class ImageEdits {
     this.input = input;
   }
 
+  private ensureCapacity(required: number) {
+    if (!this.output) {
+      this.output = Buffer.allocUnsafe(Math.max(this.input.length, required));
+      return;
+    }
+    if (required <= this.output.length) return;
+    const grown = Buffer.allocUnsafe(Math.max(required, this.output.length * 2));
+    this.output.copy(grown, 0, 0, this.written);
+    this.output = grown;
+  }
+
   replace(start: number, end: number, replacement?: Buffer) {
     if (replacement?.equals(this.input.subarray(start, end))) return;
-    this.output ??= Buffer.allocUnsafe(this.input.length);
-    this.written += this.input.copy(this.output, this.written, this.copiedThrough, start);
-    if (replacement) this.written += replacement.copy(this.output, this.written);
+    const prefixLen = start - this.copiedThrough;
+    const replLen = replacement?.length ?? 0;
+    this.ensureCapacity(this.written + prefixLen + replLen);
+    this.written += this.input.copy(this.output!, this.written, this.copiedThrough, start);
+    if (replacement) this.written += replacement.copy(this.output!, this.written);
     this.copiedThrough = end;
   }
 
   finish(end = this.input.length) {
     if (!this.output) return this.input.subarray(0, end);
+    const tailLen = end - this.copiedThrough;
+    this.ensureCapacity(this.written + tailLen);
     this.written += this.input.copy(this.output, this.written, this.copiedThrough, end);
     return this.output.subarray(0, this.written);
   }
@@ -201,7 +221,7 @@ function orientationTiff(orientation: number) {
   return tiff;
 }
 
-function stripJpeg(bytes: Buffer) {
+export function stripJpeg(bytes: Buffer) {
   const edits = new ImageEdits(bytes);
   let offset = 2;
   let inScan = false;
@@ -248,7 +268,6 @@ function stripJpeg(bytes: Buffer) {
       marker === 0xfe ||
       (marker >= 0xe0 &&
         marker <= 0xef &&
-        !(marker === 0xe2 && payload.toString("latin1", 0, 12) === "ICC_PROFILE\0") &&
         !(marker === 0xee && payload.length === 12 && payload.toString("latin1", 0, 5) === "Adobe"))
     ) {
       edits.replace(start, end);
@@ -273,6 +292,7 @@ function pngOrientationChunk(orientation: number) {
 function stripPng(bytes: Buffer) {
   const edits = new ImageEdits(bytes);
   let sawData = false;
+  let sawSrgb = false;
   let orientation: number | undefined;
   for (let offset = PNG_SIGNATURE.length; offset + 12 <= bytes.length;) {
     const length = bytes.readUInt32BE(offset);
@@ -284,6 +304,7 @@ function stripPng(bytes: Buffer) {
       return null;
     if (type === "IEND") return sawData && length === 0 ? edits.finish(end) : null;
     if (type === "IDAT") sawData = true;
+    if (type === "sRGB") sawSrgb = true;
     if (type === "eXIf") {
       const found = readOrientation(bytes.subarray(offset + 8, end - 4));
       edits.replace(
@@ -294,6 +315,21 @@ function stripPng(bytes: Buffer) {
           : undefined,
       );
       orientation ??= found;
+    } else if (type === "iCCP") {
+      // Fold display/custom ICC profiles into standard sRGB (or drop if sRGB already present).
+      edits.replace(offset, end, sawSrgb ? undefined : PNG_SRGB_CHUNK);
+      sawSrgb = true;
+    } else if (type === "pHYs") {
+      // Strip square Retina DPI fingerprints (xPpu === yPpu); keep non-square pixel aspect ratios.
+      if (length !== 9) {
+        edits.replace(offset, end);
+      } else {
+        const xPpu = bytes.readUInt32BE(offset + 8);
+        const yPpu = bytes.readUInt32BE(offset + 12);
+        if (xPpu === yPpu) {
+          edits.replace(offset, end);
+        }
+      }
     } else if (!PNG_ALLOWED_CHUNKS.has(type)) {
       edits.replace(offset, end);
     }
@@ -302,6 +338,7 @@ function stripPng(bytes: Buffer) {
   return null;
 }
 
+const WEBP_ICCP_FLAG = 0x20;
 const WEBP_EXIF_FLAG = 0x08;
 const WEBP_XMP_FLAG = 0x04;
 
@@ -357,7 +394,7 @@ function stripWebp(bytes: Buffer) {
   const stripped = edits.finish(riffEnd);
   const flags = hasExtendedHeader ? bytes[20]! : 0;
   const keptFlags =
-    (flags & ~(WEBP_EXIF_FLAG | WEBP_XMP_FLAG)) |
+    (flags & ~(WEBP_EXIF_FLAG | WEBP_XMP_FLAG | WEBP_ICCP_FLAG)) |
     (hasExtendedHeader && orientation !== undefined && orientation > 1 ? WEBP_EXIF_FLAG : 0);
   if (stripped.length === riffEnd && keptFlags === flags) return stripped;
   const output = stripped.buffer === bytes.buffer ? Buffer.from(stripped) : stripped;
@@ -408,7 +445,8 @@ function stripGif(bytes: Buffer) {
         bytes[offset + 12] === 3 &&
         bytes[offset + 13] === 1 &&
         end === offset + 17;
-      if (label === 0xfe || (label === 0xff && !isLoopControl)) edits.replace(start, end);
+      if (label === 0x01 || label === 0xfe || (label === 0xff && !isLoopControl))
+        edits.replace(start, end);
     }
     offset = end;
   }
@@ -575,6 +613,8 @@ function stripIsobmff(bytes: Buffer) {
   let iinf: IsoBox | null = null;
   let iloc: IsoBox | null = null;
   let iref: IsoBox | null = null;
+  let iprp: IsoBox | null = null;
+  let dinf: IsoBox | null = null;
   let idat: IsoBox | null = null;
 
   for (let pos = meta.bodyStart + 4; pos < meta.end;) {
@@ -595,6 +635,12 @@ function stripIsobmff(bytes: Buffer) {
     } else if (child.type === "iref") {
       if (iref !== null) return null;
       iref = child;
+    } else if (child.type === "iprp") {
+      if (iprp !== null) return null;
+      iprp = child;
+    } else if (child.type === "dinf") {
+      if (dinf !== null) return null;
+      dinf = child;
     } else if (child.type === "idat") {
       if (idat !== null) return null;
       idat = child;
@@ -613,6 +659,53 @@ function stripIsobmff(bytes: Buffer) {
   ) {
     return null;
   }
+  // Strip hdlr name string (offset 24..end in FullBox body: version/flags 4 + pre_defined 4 + handler_type 4 + reserved 12).
+  if (hdlr.bodyStart + 24 < hdlr.end) {
+    zeroRanges.push({ start: hdlr.bodyStart + 24, end: hdlr.end });
+  }
+
+  // Strip ICC profiles (prof / rICC) inside iprp/ipco/colr without shifting box offsets.
+  if (iprp !== null) {
+    for (let pos = iprp.bodyStart; pos < iprp.end;) {
+      const iprpChild = readIsoBox(bytes, pos, iprp.end);
+      if (iprpChild === null) return null;
+      if (iprpChild.type === "ipco") {
+        for (let cPos = iprpChild.bodyStart; cPos < iprpChild.end;) {
+          const prop = readIsoBox(bytes, cPos, iprpChild.end);
+          if (prop === null) return null;
+          if (prop.type === "colr" && prop.bodyStart + 4 <= prop.end) {
+            const colourType = bytes.toString("latin1", prop.bodyStart, prop.bodyStart + 4);
+            if (colourType === "prof" || colourType === "rICC") {
+              neutralizeBoxes.push(prop);
+            }
+          }
+          cPos = prop.end;
+        }
+      }
+      pos = iprpChild.end;
+    }
+  }
+
+  // Strip external URLs inside dinf/dref.
+  if (dinf !== null) {
+    for (let pos = dinf.bodyStart; pos < dinf.end;) {
+      const dref = readIsoBox(bytes, pos, dinf.end);
+      if (dref === null) return null;
+      if (dref.type === "dref" && dref.bodyStart + 8 <= dref.end) {
+        const entryCount = bytes.readUInt32BE(dref.bodyStart + 4);
+        let dPos = dref.bodyStart + 8;
+        for (let i = 0; i < entryCount && dPos < dref.end; i++) {
+          const entry = readIsoBox(bytes, dPos, dref.end);
+          if (entry === null) return null;
+          if ((entry.type === "url " || entry.type === "urn ") && entry.bodyStart + 4 < entry.end) {
+            zeroRanges.push({ start: entry.bodyStart + 4, end: entry.end });
+          }
+          dPos = entry.end;
+        }
+      }
+      pos = dref.end;
+    }
+  }
 
   if (pitm.bodyStart + 4 > pitm.end) return null;
   const pitmVersion = bytes[pitm.bodyStart]!;
@@ -620,13 +713,39 @@ function stripIsobmff(bytes: Buffer) {
   const primaryItemId = readIsoUInt(bytes, pitm.bodyStart + 4, pitmVersion === 0 ? 2 : 4);
   if (primaryItemId === null) return null;
 
+  // Pre-scan iref for embedded thumbnail (`thmb`) item IDs so their extents and infe entries are stripped.
+  const thumbnailIds = new Set<number>();
+  if (iref !== null) {
+    if (iref.bodyStart + 4 > iref.end) return null;
+    const irefVersion = bytes[iref.bodyStart]!;
+    if (irefVersion !== 0 && irefVersion !== 1) return null;
+    const refIdSize = irefVersion === 0 ? 2 : 4;
+    for (let pos = iref.bodyStart + 4; pos < iref.end;) {
+      const refBox = readIsoBox(bytes, pos, iref.end);
+      if (refBox === null || refBox.bodyStart + refIdSize + 2 > refBox.end) return null;
+      const fromId = readIsoUInt(bytes, refBox.bodyStart, refIdSize);
+      const refCount = readIsoUInt(bytes, refBox.bodyStart + refIdSize, 2);
+      if (
+        fromId === null ||
+        refCount === null ||
+        refBox.bodyStart + refIdSize + 2 + refCount * refIdSize !== refBox.end
+      ) {
+        return null;
+      }
+      if (refBox.type === "thmb" && fromId !== primaryItemId) {
+        thumbnailIds.add(fromId);
+      }
+      pos = refBox.end;
+    }
+  }
+
   if (iinf.bodyStart + 4 > iinf.end) return null;
   const iinfVersion = bytes[iinf.bodyStart]!;
   const entryCountSize = iinfVersion === 0 ? 2 : 4;
   const entryCount = readIsoUInt(bytes, iinf.bodyStart + 4, entryCountSize);
   if (entryCount === null) return null;
 
-  const metadataIds = new Set<number>();
+  const metadataIds = new Set<number>(thumbnailIds);
   const metadataInfes: Array<{ readonly infe: IsoBox; readonly itemTypeOffset: number }> = [];
   let iinfPos = iinf.bodyStart + 4 + entryCountSize;
   for (let i = 0; i < entryCount; i++) {
@@ -640,10 +759,13 @@ function stripIsobmff(bytes: Buffer) {
     const itemTypeOffset = infe.bodyStart + 4 + idSize + 2;
     if (itemId === null || protectionIndex !== 0 || itemTypeOffset + 4 > infe.end) return null;
     const itemType = bytes.toString("latin1", itemTypeOffset, itemTypeOffset + 4);
-    if (ISOBMFF_METADATA_ITEM_TYPES.has(itemType)) {
+    if (ISOBMFF_METADATA_ITEM_TYPES.has(itemType) || thumbnailIds.has(itemId)) {
       if (itemId === primaryItemId) return null;
       metadataIds.add(itemId);
       metadataInfes.push({ infe, itemTypeOffset });
+    } else if (itemTypeOffset + 4 < infe.end) {
+      // Strip item_name strings on kept image infe boxes.
+      zeroRanges.push({ start: itemTypeOffset + 4, end: infe.end });
     }
     iinfPos = infe.end;
   }
@@ -789,7 +911,8 @@ function stripIsobmff(bytes: Buffer) {
       ) {
         return null;
       }
-      let referencesMetadata = refBox.type === "cdsc" || metadataIds.has(fromId);
+      let referencesMetadata =
+        refBox.type === "cdsc" || refBox.type === "thmb" || metadataIds.has(fromId);
       for (let r = 0; !referencesMetadata && r < refCount; r++) {
         const toId = readIsoUInt(
           bytes,

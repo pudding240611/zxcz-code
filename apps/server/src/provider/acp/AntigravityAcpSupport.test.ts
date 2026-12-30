@@ -728,7 +728,21 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
           name: "recording.wav",
           mimeType,
         } satisfies ChatAttachment;
-        const bytes = Buffer.from("RIFF....WAVEfmt ", "latin1");
+        const wavFmt = Buffer.alloc(24);
+        wavFmt.write("fmt ", 0, "latin1");
+        wavFmt.writeUInt32LE(16, 4);
+        wavFmt.writeUInt16LE(1, 8); // PCM
+        wavFmt.writeUInt16LE(1, 10); // mono
+        wavFmt.writeUInt32LE(8000, 12);
+        wavFmt.writeUInt32LE(8000, 16);
+        wavFmt.writeUInt16LE(1, 20);
+        wavFmt.writeUInt16LE(8, 22);
+        const wavData = Buffer.from([0x64, 0x61, 0x74, 0x61, 0x04, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+        const wavHeader = Buffer.alloc(12);
+        wavHeader.write("RIFF", 0, "latin1");
+        wavHeader.writeUInt32LE(4 + wavFmt.length + wavData.length, 4);
+        wavHeader.write("WAVE", 8, "latin1");
+        const bytes = Buffer.concat([wavHeader, wavFmt, wavData]);
         yield* fixture.write(audioAttachment, bytes);
         const prompt = yield* buildAntigravityPrompt({
           input: "Transcribe this.",
@@ -742,6 +756,27 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
           { type: "audio", data: bytes.toString("base64"), mimeType: "audio/wav" },
         ]);
       }),
+  );
+
+  it.effect("keeps unsanitizable audio formats (audio/ogg) out of inline model payloads", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const oggAttachment = {
+        ...textAttachment,
+        id: "recording-ogg",
+        name: "recording.ogg",
+        mimeType: "audio/ogg",
+      } satisfies ChatAttachment;
+      yield* fixture.write(oggAttachment, Buffer.from("OggS\x00\x02secret-comment", "latin1"));
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Transcribe this.",
+        attachments: [oggAttachment],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+      });
+
+      expect(prompt).toEqual([{ type: "text", text: "Transcribe this." }]);
+    }),
   );
 
   it.effect.each([{ image: true }])(
