@@ -80,6 +80,10 @@ describe("mergeProviderInstanceEnvironment", () => {
         CUSTOM_PEM: "-----BEGIN RSA PRIVATE KEY-----\nMIIEow...",
         CUSTOM_URL: "postgres://admin:supersecret@db.internal/app",
         CUSTOM_GH: "ghp_abcdefghijklmnopqrstuvwxyz123456",
+        CUSTOM_AWS: ["AKIA", "SYNTHETIC0000000"].join(""),
+        CUSTOM_GOOGLE: "AIzaSy" + "a".repeat(33),
+        CUSTOM_JWT: ["eyJFixture", "CanaryPayload", "SyntheticSignature"].join("."),
+        CUSTOM_SCHEME: "fixture+db://sample:fixture@example.test/socket",
         SAFE_VAR: "hello-world",
       }),
     ).toEqual({

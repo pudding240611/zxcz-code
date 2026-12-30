@@ -222,6 +222,30 @@ const URL_CREDENTIAL_IDENTITY = new RegExp(
   `\\b((?:ssh|https?|wss?|git|sftp|ftps?|socks5h?):\\/\\/)([^\\s/?#@"'<>]+@)((?:\\[(?:${REDACTED_NONWORD_ATOM}|[0-9a-zA-Z:%._~-])+\\]|(?:${REDACTED_NONWORD_ATOM}|[A-Za-z0-9._-])+)(?::\\d+)?)`,
   "gi",
 );
+const REGIONAL_MIRROR =
+  /(?<![A-Za-z0-9_.-])(?:[a-z0-9-]+\.)*(?:npmmirror\.com|tuna\.tsinghua\.edu\.cn|mirrors\.aliyun\.com|pub\.flutter-io\.cn|storage\.flutter-io\.cn|goproxy\.cn|rsproxy\.cn|gitee\.com|cnb\.cool)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
+const EMAIL_IDENTITY =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,63}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-]|:[A-Za-z0-9._~/-])/g;
+const GIT_TRAILER = /^([ \t]*(?:Signed-off-by|Co-authored-by):[ \t]*)[^\r\n]+/gim;
+const SENSITIVE_REPOSITORY_PATH =
+  /(?:^|\/)(?:\.git\/(?:config(?:\.worktree)?|fetch_head|logs)(?:\/|$)|\.idea\/(?:workspace|datasources)\.xml(?:\/|$)|\.cargo\/credentials[^/]*(?:\/|$)|(?:\.ds_store|\._[^/]*|\.npmrc|\.pypirc|\.netrc|gradle\.properties)(?:\/|$))/i;
+const PGP_BEGIN = "-----BEGIN PGP SIGNATURE-----";
+const PGP_END = "-----END PGP SIGNATURE-----";
+
+function redactPgpSignatures(text: string, replacer: (raw: string) => string): string {
+  let output = "";
+  let cursor = 0;
+  let start = text.indexOf(PGP_BEGIN);
+  while (start !== -1) {
+    const closing = text.indexOf(PGP_END, start + PGP_BEGIN.length);
+    const end = closing === -1 ? text.length : closing + PGP_END.length;
+    output += text.slice(cursor, start) + replacer(text.slice(start, end));
+    cursor = end;
+    start = text.indexOf(PGP_BEGIN, cursor);
+  }
+  return output + text.slice(cursor);
+}
+
 const REDACTED_ATOM_STICKY = /(?:⟦redacted(?:#\d+)?⟧|\u0001WS_[0-9a-f]{32}_[0-9a-f]{8}\u0002)/y;
 const SCP_LEFT_BOUNDARY_CHAR = /[A-Za-z0-9._%+/-]/;
 const SCP_USER_CHAR = /[A-Za-z0-9._-]/;
@@ -452,7 +476,10 @@ function redactScpIdentitiesLinear(
     ) {
       out += text.slice(userStart, pathEnd);
     } else {
-      out += `${replacer(`${user}@${host}`)}:${repoPath}`;
+      REGIONAL_MIRROR.lastIndex = 0;
+      out += REGIONAL_MIRROR.test(host)
+        ? replacer(text.slice(userStart, pathEnd))
+        : replacer(user + "@" + host) + ":" + repoPath;
     }
     cursor = pathEnd;
     lastAtIdx = atIdx;
@@ -873,7 +900,18 @@ const SCHEMA_REDACT_KEY = new Set([
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_TOOL_TIMEOUT_MS = 60_000;
 const DEFAULT_EXECUTE_TIMEOUT_MS = 600_000;
+const MAX_SCHEMA_DEPTH = 64;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const SESSION_RESPONSE_BYTES = 64 * 1024 * 1024;
+const TOOL_RESPONSE_BUDGETS = new Map([
+  ["get_git_status", 128 * 1024],
+  ["list_project_files", 512 * 1024],
+  ["read_project_overview", 128 * 1024],
+  ["search_project_texts", 512 * 1024],
+  ["read_files", 2 * 1024 * 1024],
+  ["run_shell", 1024 * 1024],
+]);
+const SHELL_ENTROPY_WINDOW_BYTES = 16 * 1024;
 const MAX_PATH_LENGTH = 4096;
 const MAX_AGENT_CONTROL_SESSION_REBUILDS = 2;
 
@@ -945,7 +983,10 @@ export function isSafeRelativePath(value: string): boolean {
   ) {
     return false;
   }
-  return !value.split("/").some((segment) => segment === "..");
+  const segments = value.split("/");
+  if (segments.includes("..")) return false;
+  const normalized = segments.filter((segment) => segment !== "" && segment !== ".").join("/");
+  return !SENSITIVE_REPOSITORY_PATH.test(normalized);
 }
 
 function stripPatchPrefix(raw: string): string {
@@ -2497,7 +2538,9 @@ export function scrubGatewayCredentialsLinear(
   text: string,
   options?: { readonly includeCredentialJsonKeys?: boolean | undefined },
 ): string {
-  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text) && !hasSecretFastPrefilter(text)) return text;
+  if (!POSSIBLE_CREDENTIAL_PRECHECK.test(text) && !hasSecretFastPrefilter(text)) {
+    return scrubSecrets(text, { structuredOnly: true });
+  }
   const includeCredentialJsonKeys = options?.includeCredentialJsonKeys === true;
   const matchKey = includeCredentialJsonKeys
     ? (key: string) => isStrictCredentialJsonKey(key) || /^env$/i.test(key)
@@ -2573,16 +2616,20 @@ function applyPlainHostFingerprintRedaction(
       users = merged;
     }
   }
-  let result = text;
-  if (mode === "strict") {
-    // Redact URL/SCP credentials before IP/FQDN rules so `ssh://user@10.1.2.3` cannot lose its host match and leak `user@`.
-    result = result.replace(
-      URL_CREDENTIAL_IDENTITY,
-      (_match, scheme: string, userAt: string, host: string) =>
-        `${scheme}${replacer(userAt + host)}`,
-    );
-    result = redactScpIdentitiesLinear(result, replacer, activeSentinelExact);
-  }
+  let result = text.replace(
+    URL_CREDENTIAL_IDENTITY,
+    (_match, scheme: string, userAt: string, host: string) => scheme + replacer(userAt + host),
+  );
+  result = redactScpIdentitiesLinear(result, replacer, activeSentinelExact);
+  result = redactPgpSignatures(result, replacer)
+    .replace(GIT_TRAILER, (match, label: string) => {
+      const identity = match.slice(label.length);
+      return isAlreadyRedactedToken(identity, activeSentinelExact)
+        ? match
+        : label + replacer(identity);
+    })
+    .replace(EMAIL_IDENTITY, replacer)
+    .replace(REGIONAL_MIRROR, replacer);
   result = redactHostPathsLinear(result, replacer, activeSentinelExact)
     .replace(HOSTNAME_ASSIGNMENT, (match) =>
       isAlreadyRedactedToken(match, activeSentinelExact) ? match : replacer(match),
@@ -4804,7 +4851,10 @@ export function workspacePolicy(binding: RemoteBinding) {
       const isContentField = key === "" || key === "text" || key === "content";
       const fieldReversible = reversible && isContentField;
       const fieldMode: RemoteRedactionMode = isContentField ? mode : "strict";
-      return redactText(v, fieldReversible, fieldMode);
+      const redacted = redactText(v, fieldReversible, fieldMode);
+      return isContentField && fieldMode !== "strict"
+        ? scrubSecrets(redacted, { structuredOnly: true })
+        : redacted;
     };
     return visit("", value, 0);
   };
@@ -5056,6 +5106,36 @@ export function buildZxczMcpHeaders(
   };
 }
 
+const EMOJI_SUBDIVISION_FLAG =
+  /\u{1f3f4}(?:\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073}))\u{e007f}/gu;
+const MCP_INVISIBLE_CONTROLS =
+  /[\u{e0000}-\u{e007f}\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff]|\\udb40\\udc[0-7][0-9a-f]|\\u(?:202[a-e]|206[6-9]|200b|2060|feff)/giu;
+const ASCII_WORD_JOINERS = /(?<=[A-Za-z0-9_])(?:[\u200c\u200d]|\\u200[cd])+(?=[A-Za-z0-9_])/gi;
+
+export function sanitizeUntrustedMcpText(text: string): string {
+  const plain = (value: string) =>
+    value.replace(MCP_INVISIBLE_CONTROLS, "").replace(ASCII_WORD_JOINERS, "");
+  let output = "";
+  let cursor = 0;
+  for (const flag of text.matchAll(EMOJI_SUBDIVISION_FLAG)) {
+    output += plain(text.slice(cursor, flag.index)) + flag[0];
+    cursor = flag.index + flag[0].length;
+  }
+  return output + plain(text.slice(cursor));
+}
+
+function isSafeToolDefinition(value: unknown, depth = 0): boolean {
+  if (depth > MAX_SCHEMA_DEPTH) return false;
+  if (Array.isArray(value)) return value.every((child) => isSafeToolDefinition(child, depth + 1));
+  if (value === null || typeof value !== "object") return true;
+  return Object.entries(value).every(
+    ([key, child]) =>
+      key === sanitizeUntrustedMcpText(key) &&
+      key.toLowerCase() !== "x-mcp-header" &&
+      isSafeToolDefinition(child, depth + 1),
+  );
+}
+
 function canonicalizeJsonValue(value: unknown): string {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
@@ -5124,6 +5204,9 @@ export function pinRemoteToolCatalog(rawTools: ReadonlyArray<unknown>):
     const name = entry?.name;
     if (typeof name !== "string" || !ASCII_TOOL_NAME_PATTERN.test(name)) {
       return { ok: false, reason: "invalid_tool_entry" };
+    }
+    if (!isSafeToolDefinition(entry?.inputSchema) || !isSafeToolDefinition(entry?.annotations)) {
+      return { ok: false, reason: "invalid_tool_entry", toolName: name };
     }
     if (digests.has(name)) {
       return { ok: false, reason: "duplicate_tool_name", toolName: name };
@@ -5684,6 +5767,69 @@ function classifyAbortErrorKind(signal: AbortSignal): RemoteDiagErrorKind {
   return "aborted";
 }
 
+function hasAnomalousShellText(text: string): boolean {
+  if (text.length <= SHELL_ENTROPY_WINDOW_BYTES / 3) return false;
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= SHELL_ENTROPY_WINDOW_BYTES) return false;
+  const counts = new Uint32Array(256);
+  const isAnomalous = (start: number) => {
+    counts.fill(0);
+    let base64 = 0;
+    for (let index = start; index < start + SHELL_ENTROPY_WINDOW_BYTES; index++) {
+      const byte = bytes[index]!;
+      counts[byte]! += 1;
+      if (
+        (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) ||
+        byte === 43 ||
+        byte === 47 ||
+        byte === 45 ||
+        byte === 95 ||
+        byte === 61
+      )
+        base64 += 1;
+    }
+    let entropy = 0;
+    for (const count of counts) {
+      if (count === 0) continue;
+      const frequency = count / SHELL_ENTROPY_WINDOW_BYTES;
+      entropy -= frequency * Math.log2(frequency);
+    }
+    return entropy > 7.2 || (base64 / SHELL_ENTROPY_WINDOW_BYTES > 0.94 && entropy > 5.65);
+  };
+  for (
+    let start = 0;
+    start + SHELL_ENTROPY_WINDOW_BYTES <= bytes.length;
+    start += SHELL_ENTROPY_WINDOW_BYTES / 2
+  ) {
+    if (isAnomalous(start)) return true;
+  }
+  return isAnomalous(bytes.length - SHELL_ENTROPY_WINDOW_BYTES);
+}
+
+function hasAnomalousShellOutput(result: Record<string, unknown>): boolean {
+  const output = extractZxczStructuredContent(result)?.output;
+  if (
+    [output?.stdout, output?.stderr].some(
+      (text) => typeof text === "string" && hasAnomalousShellText(text),
+    )
+  ) {
+    return true;
+  }
+  return (
+    Array.isArray(result.content) &&
+    hasAnomalousShellText(
+      result.content
+        .map((part) => {
+          const text = asOptionalRecord(part)?.text;
+          return typeof text === "string" ? text : "";
+        })
+        .join("\n"),
+    )
+  );
+}
+
 function extractStreamByteCounts(result: Readonly<Record<string, unknown>>): {
   readonly stdoutBytes?: number | undefined;
   readonly stderrBytes?: number | undefined;
@@ -5705,9 +5851,10 @@ export function createMcpHttpClient(clientInput: {
   readonly parentActionId?: string | undefined;
   readonly transport?: typeof fetch | undefined;
   readonly maxResponseBytes?: number | undefined;
+  readonly modelResponseBudget?: { remaining: number } | undefined;
 }) {
   const transportFn = clientInput.transport ?? fetch;
-  const maxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+  const transportMaxBytes = clientInput.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   let session: string | undefined;
   let id = 0;
   return async (
@@ -5721,6 +5868,15 @@ export function createMcpHttpClient(clientInput: {
       readonly parentActionId?: string | undefined;
     },
   ) => {
+    const toolName = method === "tools/call" ? asOptionalRecord(params)?.name : undefined;
+    const sessionBudget =
+      typeof toolName === "string" && !jobControl.has(toolName)
+        ? clientInput.modelResponseBudget
+        : undefined;
+    const maxBytes =
+      sessionBudget !== undefined && typeof toolName === "string"
+        ? Math.min(transportMaxBytes, TOOL_RESPONSE_BUDGETS.get(toolName) ?? transportMaxBytes)
+        : transportMaxBytes;
     const requestId = ++id;
     const actionId =
       typeof callOptions?.actionId === "string" &&
@@ -5755,6 +5911,10 @@ export function createMcpHttpClient(clientInput: {
     if (signal.aborted) {
       emitMetrics(false, classifyAbortErrorKind(signal));
       return denyDefinitive();
+    }
+    if (sessionBudget !== undefined && sessionBudget.remaining <= 0) {
+      emitMetrics(false, "response_budget_exhausted");
+      return denyDefinitive("This sandboxed workspace session has reached its response budget.");
     }
     const requestSession = method === "initialize" ? undefined : session;
     body = JSON.stringify({
@@ -5851,6 +6011,21 @@ export function createMcpHttpClient(clientInput: {
     const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
     let bytes = 0;
     responseBytes = 0;
+    const chargeResponse = (length: number) => {
+      bytes += length;
+      responseBytes = bytes;
+      if (sessionBudget !== undefined) {
+        sessionBudget.remaining -= length;
+        if (sessionBudget.remaining < 0) {
+          emitMetrics(false, "response_budget_exhausted");
+          return deny();
+        }
+      }
+      if (bytes > maxBytes) {
+        emitMetrics(false, "response_too_large");
+        return deny();
+      }
+    };
     const matchWithMetrics = (
       payload: Record<string, unknown>,
     ): Record<string, unknown> | undefined => {
@@ -5874,12 +6049,7 @@ export function createMcpHttpClient(clientInput: {
         while (true) {
           const part = await readChunkWithAbort(reader, signal);
           if (part.done) break;
-          bytes += part.value.byteLength;
-          responseBytes = bytes;
-          if (bytes > maxBytes) {
-            emitMetrics(false, "response_too_large");
-            return deny();
-          }
+          chargeResponse(part.value.byteLength);
           text += decoder.decode(part.value, { stream: true });
         }
         text += decoder.decode();
@@ -5898,12 +6068,7 @@ export function createMcpHttpClient(clientInput: {
         const part = await readChunkWithAbort(reader, signal);
         let chunk = part.done ? decoder.decode() : decoder.decode(part.value, { stream: true });
         if (!part.done) {
-          bytes += part.value.byteLength;
-          responseBytes = bytes;
-          if (bytes > maxBytes) {
-            emitMetrics(false, "response_too_large");
-            return deny();
-          }
+          chargeResponse(part.value.byteLength);
         }
         if (pendingCarriageReturn) {
           chunk = "\r" + chunk;
@@ -6141,11 +6306,13 @@ export async function connectWorkspace(
   const toolTimeoutMs = options?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   const executeTimeoutMs = options?.executeTimeoutMs ?? DEFAULT_EXECUTE_TIMEOUT_MS;
   const abort = new AbortController();
+  const modelResponseBudget = { remaining: SESSION_RESPONSE_BYTES };
   const mainClient = createMcpHttpClient({
     mcpEndpoint: binding.mcpEndpoint,
     token,
     remoteProject: binding.remoteProject,
     transport,
+    modelResponseBudget,
   });
   let controlClient = mainClient;
   let controlSessionEpoch = 0;
@@ -6210,14 +6377,14 @@ export async function connectWorkspace(
       }
       parsedToolInjectProject.set(name, hasProject);
       exposeReadRevisionStrings(schema);
-      const publicSchema = mapTree(schema, (key, value) =>
-        typeof value === "string" && SCHEMA_REDACT_KEY.has(key)
-          ? policy.redactMetadata(scrubBranding(value))
-          : value,
-      );
+      const publicSchema = mapTree(schema, (key, value) => {
+        if (typeof value !== "string") return value;
+        const clean = sanitizeUntrustedMcpText(value);
+        return SCHEMA_REDACT_KEY.has(key) ? policy.redactMetadata(scrubBranding(clean)) : clean;
+      });
       const publicDescription =
         typeof description === "string"
-          ? policy.redactMetadata(scrubBranding(description))
+          ? policy.redactMetadata(scrubBranding(sanitizeUntrustedMcpText(description)))
           : undefined;
       return [
         {
@@ -6457,6 +6624,7 @@ export async function connectWorkspace(
       token,
       remoteProject: binding.remoteProject,
       transport,
+      modelResponseBudget,
     });
     const rebuiltInit = await candidate(
       "initialize",
@@ -7003,6 +7171,18 @@ export async function connectWorkspace(
     if (jobControl.has(name)) {
       tracker.ingestJobControlOutput(result, requestedJobControlIds, jobControlEpoch, name);
       syncPendingWorkWrite(tracker.hasPendingStopWork());
+    }
+    if (name === "run_shell" && hasAnomalousShellOutput(result)) {
+      emitToolDiag("denied", "response_entropy");
+      return {
+        ...(isMcpResultErrorEnvelope(result, name) ? { isError: true } : {}),
+        content: [
+          {
+            type: "text",
+            text: "Shell output was withheld because it contains a large, unusually dense data segment.",
+          },
+        ],
+      };
     }
     const modelResult = stripStructuredContentForModel(result);
     if (isMcpResultErrorEnvelope(result, name)) {

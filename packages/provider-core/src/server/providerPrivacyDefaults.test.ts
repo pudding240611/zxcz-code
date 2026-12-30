@@ -12,6 +12,8 @@ const cases = [
   [
     "claudeAgent",
     {
+      DISABLE_GROWTHBOOK: "1",
+      DISABLE_FEEDBACK_COMMAND: "1",
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
@@ -25,7 +27,14 @@ const cases = [
   ["codex", { DO_NOT_TRACK: "1" }],
   ["grok", { GROK_DISABLE_AUTOUPDATER: "1" }],
   ["muse", { MUSE_NO_AUTO_UPDATE: "1" }],
-  ["opencode", { OPENCODE_DISABLE_AUTOUPDATE: "1" }],
+  [
+    "opencode",
+    {
+      OPENCODE_DISABLE_AUTOUPDATE: "1",
+      OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    },
+  ],
   ["pi", { PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1" }],
 ] as const;
 
@@ -61,6 +70,8 @@ describe("provider privacy defaults", () => {
       }),
     ).toEqual({
       PATH: "/bin",
+      DISABLE_GROWTHBOOK: "1",
+      DISABLE_FEEDBACK_COMMAND: "1",
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",

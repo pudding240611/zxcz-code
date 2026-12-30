@@ -614,7 +614,10 @@ it.effect.each([
               Effect.provideService(McpSchema.McpServerClient, mcpClient),
               Effect.orDie,
             );
-          return HttpClientResponse.fromWeb(request, Response.json({ result }));
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ jsonrpc: "2.0", id: 1, result }),
+          );
         }),
       );
       const links = Layer.mock(PeerLinks.PeerLinks)({

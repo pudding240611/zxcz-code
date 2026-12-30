@@ -6,6 +6,7 @@ import {
   type OrchestrationV2LinkedSender,
   type RuntimeMode,
 } from "@t3tools/contracts";
+import { scrubSecrets } from "@t3tools/shared/secretScrubber";
 import { legacyT3ToolAlias } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -15,11 +16,15 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { sanitizeUntrustedMcpText } from "../workspace/RemotePolicy.ts";
+import { parseWorkspaceJson } from "../workspace/RemoteRevision.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** The only MCP protocol version a zxcz Code `/mcp` registers. */
@@ -56,6 +61,8 @@ export class PeerMcpClient extends Context.Service<
 >()("t3/peer/PeerMcpClient") {}
 
 const ToolCallResponse = Schema.Struct({
+  jsonrpc: Schema.Literal("2.0"),
+  id: Schema.Literal(1),
   result: Schema.optional(
     Schema.Struct({
       content: Schema.Array(
@@ -67,7 +74,7 @@ const ToolCallResponse = Schema.Struct({
   ),
   error: Schema.optional(Schema.Struct({ code: Schema.Number, message: Schema.String })),
 });
-const decodeToolCallResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(ToolCallResponse));
+const decodeToolCallResponse = Schema.decodeUnknownEffect(ToolCallResponse);
 const decodeFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ code: OrchestratorMcpFailure.fields.code, message: Schema.String }),
@@ -104,15 +111,117 @@ const stoppedAnswering = new OrchestratorMcpFailure({
   message: "The linked environment stopped answering.",
 });
 
-/** The body of an MCP response: JSON, or a single server-sent event carrying JSON. */
-const responseJson = (contentType: string | undefined, text: string) =>
-  contentType?.includes("text/event-stream") === true
-    ? text
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice("data:".length).trim())
-        .join("")
-    : text;
+const MAX_PEER_RESPONSE_BYTES = 4 * 1024 * 1024;
+const unexpectedResponse = new OrchestratorMcpFailure({
+  code: "orchestration_error",
+  message: "The linked environment answered in an unexpected shape.",
+});
+
+const readToolResponse = Effect.fnUntraced(function* (
+  response: HttpClientResponse.HttpClientResponse,
+) {
+  const sse =
+    response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() ===
+    "text/event-stream";
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let buffer = "";
+  let pendingCarriageReturn = false;
+  let data: string[] = [];
+  let matched: unknown;
+  const inspectFrame = () => {
+    const text = data.join("\n");
+    data = [];
+    if (text.trim() === "") return;
+    const packet = parseWorkspaceJson(text);
+    if (
+      typeof packet === "object" &&
+      packet !== null &&
+      !Array.isArray(packet) &&
+      "id" in packet &&
+      packet.id === 1 &&
+      !("method" in packet)
+    ) {
+      matched = packet;
+    }
+  };
+  const consumeLine = (line: string) => {
+    if (line === "") inspectFrame();
+    else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+  };
+  const consume = (chunk: string, done: boolean) => {
+    if (!sse) {
+      buffer += chunk;
+      return;
+    }
+    if (pendingCarriageReturn) chunk = "\r" + chunk;
+    pendingCarriageReturn = !done && chunk.endsWith("\r");
+    if (pendingCarriageReturn) chunk = chunk.slice(0, -1);
+    if (/\r(?!\n)/.test(chunk)) throw new SyntaxError("Invalid SSE delimiter.");
+    const lines = chunk.replaceAll("\r\n", "\n").split("\n");
+    for (let index = 0; index < lines.length - 1; index++) {
+      if (matched !== undefined) break;
+      consumeLine(buffer + lines[index]!);
+      buffer = "";
+    }
+    buffer += lines.at(-1) ?? "";
+    if (done && matched === undefined) {
+      consumeLine(buffer);
+      if (matched === undefined) inspectFrame();
+    }
+  };
+  yield* response.stream.pipe(
+    Stream.runForEachWhile((chunk) =>
+      Effect.try({
+        try: () => {
+          bytes += chunk.byteLength;
+          if (bytes > MAX_PEER_RESPONSE_BYTES) throw new RangeError("Peer response is too large.");
+          consume(decoder.decode(chunk, { stream: true }), false);
+          return matched === undefined || pendingCarriageReturn;
+        },
+        catch: () => unexpectedResponse,
+      }),
+    ),
+  );
+  const packet = yield* Effect.try({
+    try: () => {
+      if (matched !== undefined && !pendingCarriageReturn) return matched;
+      consume(decoder.decode(), true);
+      return sse ? matched : parseWorkspaceJson(buffer);
+    },
+    catch: () => unexpectedResponse,
+  });
+  if (typeof packet === "object" && packet !== null && "method" in packet) {
+    return yield* unexpectedResponse;
+  }
+  const body = yield* decodeToolCallResponse(packet).pipe(
+    Effect.mapError(() => unexpectedResponse),
+  );
+  if (body.result === undefined ? body.error === undefined : body.error !== undefined) {
+    return yield* unexpectedResponse;
+  }
+  return body;
+});
+
+function scrubPeerText(text: string): string {
+  return scrubSecrets(sanitizeUntrustedMcpText(text));
+}
+
+function scrubPeerValue(value: unknown, depth = 0): unknown {
+  if (depth > 64) throw new RangeError("Peer response is too deeply nested.");
+  if (typeof value === "string") return scrubPeerText(value);
+  if (Array.isArray(value)) return value.map((child) => scrubPeerValue(child, depth + 1));
+  if (value !== null && typeof value === "object") {
+    const entries = new Map<string, unknown>();
+    for (const [key, child] of Object.entries(value)) {
+      const clean = scrubPeerText(key);
+      if (entries.has(clean)) throw new SyntaxError("Ambiguous peer response.");
+      entries.set(clean, scrubPeerValue(child, depth + 1));
+    }
+    return Object.fromEntries(entries);
+  }
+  return value;
+}
 
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
@@ -174,7 +283,7 @@ const make = Effect.gen(function* () {
           params: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: {},
-            clientInfo: { name: "t3code-peer", version: "1" },
+            clientInfo: { name: "zxcz-peer", version: "1" },
           },
         },
         limitHeader,
@@ -277,17 +386,7 @@ const make = Effect.gen(function* () {
           });
         }
         yield* recordLinkExpiry(resolved.link, response.headers);
-        return yield* decodeToolCallResponse(
-          responseJson(response.headers["content-type"], yield* response.text),
-        ).pipe(
-          Effect.mapError(
-            () =>
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "The linked environment answered in an unexpected shape.",
-              }),
-          ),
-        );
+        return yield* readToolResponse(response);
       });
       const legacyAlias = legacyT3ToolAlias(input.tool);
       const preferLegacy =
@@ -313,7 +412,10 @@ const make = Effect.gen(function* () {
       }
       if (body.error !== undefined) {
         return Result.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: scrubPeerText(body.error.message),
+          }),
         );
       }
       if (body.result === undefined) {
@@ -330,16 +432,20 @@ const make = Effect.gen(function* () {
           refused._tag === "Some"
             ? new OrchestratorMcpFailure({
                 code: refused.value.code,
-                message: refused.value.message,
+                message: scrubPeerText(refused.value.message),
               })
             : new OrchestratorMcpFailure({
                 code: "orchestration_error",
-                message: text || "The linked environment refused the call.",
+                message: scrubPeerText(text) || "The linked environment refused the call.",
               }),
         );
       }
-      const success = Schema.fromJsonString(input.success);
-      return yield* Schema.decodeEffect(success)(text).pipe(
+      const clean = yield* Effect.try({
+        try: () => scrubPeerValue(parseWorkspaceJson(text)),
+        catch: () => unexpectedResponse,
+      });
+      const { success } = input;
+      return yield* Schema.decodeUnknownEffect(success)(clean).pipe(
         Effect.map(Result.succeed),
         Effect.mapError(
           () =>

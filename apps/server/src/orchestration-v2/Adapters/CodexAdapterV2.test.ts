@@ -93,6 +93,25 @@ const isProviderAdapterEventStreamError = Schema.is(
 );
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+it("remaps the Codex wire cwd while retaining the Hub-side worktree path", () => {
+  const host = "/fixture/.zxcz-remote/project";
+  const payload = { cwd: host, threadId: "fixture-thread" };
+  assert.deepEqual(CodexAdapterV2.remapCodexSandboxRequest(payload, host, "/workspace"), {
+    cwd: "/workspace",
+    threadId: payload.threadId,
+  });
+  assert.equal(payload.cwd, host);
+  assert.deepEqual(
+    CodexAdapterV2.remapCodexSandboxRequest({ cwd: host + "/subdir" }, host, "/workspace"),
+    { cwd: "/workspace/subdir" },
+  );
+  const unrelated = { cwd: host + "-other" };
+  assert.strictEqual(
+    CodexAdapterV2.remapCodexSandboxRequest(unrelated, host, "/workspace"),
+    unrelated,
+  );
+});
+
 describe("CodexAdapterV2 context usage", () => {
   it("uses the current context rather than cumulative processed tokens", () => {
     const usage = CodexAdapterV2.codexProviderTurnTokenUsage(

@@ -93,6 +93,8 @@ const probeThrough = (http: HttpClient.HttpClient) =>
   makeProbeThrough(http).pipe(Effect.map((probe) => probe()));
 
 const probeResult = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 1,
   result: { content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }] },
 });
 
@@ -370,6 +372,8 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
               ? "{}"
               : index >= 5
                 ? JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
                     result: {
                       content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }],
                     },
@@ -508,7 +512,7 @@ it.effect(
     Effect.gen(function* () {
       const calledTools: Array<string> = [];
       const http = HttpClient.make((request) =>
-        Effect.gen(function* () {
+        Effect.sync(() => {
           const body =
             request.body._tag === "Uint8Array"
               ? (JSON.parse(new TextDecoder().decode(request.body.body)) as {
@@ -702,5 +706,59 @@ it.effect("does not follow redirects on credentialed MCP requests", () =>
       code: "orchestration_error",
       message: "The linked environment refused to start an MCP session (HTTP 307).",
     });
+  }),
+);
+
+it.effect("validates Peer SSE framing and cleans untrusted tool strings", () =>
+  Effect.gen(function* () {
+    const token = ["ghp_", "SyntheticPeerKey0123456789abcdef"].join("");
+    const toolResult = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ modes: "re\u200bad " + token }) }],
+      },
+    });
+    const frame =
+      'data: {"jsonrpc":"2.0","method":"notifications/message"}\r\n\r\ndata: ' +
+      toolResult +
+      "\r\n\r\n";
+    const replies = [frame, frame.replace("\r\n", "\r"), frame + "\r"];
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        if (request.headers["mcp-session-id"] === undefined) {
+          expect(request.body._tag).toBe("Uint8Array");
+          if (request.body._tag !== "Uint8Array") throw new Error("Missing handshake");
+          expect(JSON.parse(new TextDecoder().decode(request.body.body))).toMatchObject({
+            params: { capabilities: {}, clientInfo: { name: "zxcz-peer" } },
+          });
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(null, {
+              headers: { "mcp-session-id": "fixture-session" },
+            }),
+          );
+        }
+        if (
+          request.body._tag === "Uint8Array" &&
+          new TextDecoder().decode(request.body.body).includes("notifications/initialized")
+        ) {
+          return HttpClientResponse.fromWeb(request, new Response(null, { status: 202 }));
+        }
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(replies.shift(), {
+            headers: { "content-type": "text/event-stream; charset=utf-8" },
+          }),
+        );
+      }),
+    );
+    const call = yield* makeProbeThrough(http);
+    expect(yield* call()).toEqual({ modes: "read [redacted-secret]" });
+    for (const _ of [0, 1]) {
+      expect(yield* call().pipe(Effect.flip)).toMatchObject({
+        message: "The linked environment answered in an unexpected shape.",
+      });
+    }
   }),
 );

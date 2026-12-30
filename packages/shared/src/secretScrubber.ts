@@ -3,9 +3,12 @@
  * Curated token patterns and 3-phase Base64 prefilter concepts adapted from
  * betterleaks/betterleaks (MIT License, https://github.com/betterleaks/betterleaks).
  */
+import { redactStructuredDlp } from "./structuredDlp.ts";
+
 export const REDACTED_SECRET = "[redacted-secret]";
 
 export interface ScrubSecretsOptions {
+  readonly structuredOnly?: boolean;
   readonly json?: boolean;
 }
 
@@ -750,9 +753,42 @@ export function scrubUrlQuerySecrets(query: string): string {
   return scrubSecrets(scrubQueryParams(query, BARE_QUERY_SECRET_RE));
 }
 
+function* decodedSecretSpans(text: string) {
+  for (const pattern of [KNOWN_TOKEN_RE, JWT_RE]) {
+    pattern.lastIndex = 0;
+    for (const match of text.matchAll(pattern)) {
+      yield { start: match.index, end: match.index + match[0].length };
+    }
+  }
+  for (const pattern of [
+    BEARER_TOKEN_RE,
+    URL_USERINFO_SECRET_RE,
+    URL_QUERY_SECRET_RE,
+    AWS_SECRET_KEY_ASSIGN_RE,
+  ]) {
+    pattern.lastIndex = 0;
+    for (const match of text.matchAll(pattern)) {
+      const value = match[2]!;
+      if (shouldSkipValue(value)) continue;
+      const start = match.index + match[1]!.length;
+      yield { start, end: start + value.length };
+    }
+  }
+  PEM_BEGIN_RE.lastIndex = 0;
+  for (const match of text.matchAll(PEM_BEGIN_RE)) {
+    const closing = `-----END ${match[1]}-----`;
+    const end = text.indexOf(closing, match.index + match[0].length);
+    yield { start: match.index, end: end === -1 ? text.length : end + closing.length };
+    if (end === -1) break;
+  }
+}
+
 export function scrubSecrets(text: string, options?: ScrubSecretsOptions): string {
   if (text.length === 0) return text;
 
+  if (options?.structuredOnly === true) {
+    return redactStructuredDlp(text, decodedSecretSpans, REDACTED_SECRET, true);
+  }
   let result = scrubPemPrivateKeys(text, options?.json === true);
   let lowerCache: string | undefined;
   const getLower = () => (lowerCache ??= result.toLowerCase());
@@ -851,6 +887,5 @@ export function scrubSecrets(text: string, options?: ScrubSecretsOptions): strin
   }
 
   result = scrubBase64EncodedSecrets(result);
-
-  return result;
+  return redactStructuredDlp(result, decodedSecretSpans, REDACTED_SECRET);
 }

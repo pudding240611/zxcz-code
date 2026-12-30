@@ -34,7 +34,12 @@ const KNOWN_SHARED_DIRECTORIES = [
 ] as const;
 
 // auth.lock guards the shadow home's private auth.json.
-const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+const PRIVATE_ENTRY_NAMES = new Set([
+  "auth.json",
+  "auth.lock",
+  "models_cache.json",
+  "installation_id",
+]);
 // Windows SQLite names -wal/-shm after the path it opens, so a linked database gets a second WAL.
 // Shadow homes open the shared databases in place through CODEX_SQLITE_HOME instead.
 const SQLITE_ENTRY_PATTERN = /\.sqlite(?:-wal|-shm|-journal)?$/i;
