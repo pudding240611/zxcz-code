@@ -6,6 +6,13 @@ import {
   type RemoteDiagFenceVerdict,
   type RemoteDiagSink,
 } from "./RemoteDiagnostics.ts";
+import {
+  asZxczJsonRecord,
+  decodeOrthogonalJobState,
+  decodeStopJobState,
+  decodeZxczStructuredContent,
+  TERMINAL_JOB_LIFECYCLES as TERMINAL_LIFECYCLES,
+} from "./zxczV1Schemas.ts";
 
 export interface RemoteStopResult {
   readonly attempted: boolean;
@@ -147,23 +154,6 @@ export function isSessionExpiredControlError(error: unknown): boolean {
 const SAFE_JOB_ID_PATTERN = /^wc_job_[A-Za-z0-9_-]{1,128}$/;
 const SAFE_CLIENT_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
-const ACTIVE_LIFECYCLES = new Set([
-  "queued",
-  "agent_queued",
-  "started",
-  "running",
-  "stop_requested",
-]);
-const TERMINAL_LIFECYCLES = new Set([
-  "completed",
-  "failed",
-  "stopped",
-  "timeout",
-  "timed_out",
-  "lost",
-  "cancelled",
-]);
-
 const SETTLED_FENCE_STATUSES = new Set([
   "fenced_not_admitted",
   "completed_sync",
@@ -189,33 +179,12 @@ function isValidSentAfterSeq(seq: unknown): seq is number {
   return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0;
 }
 
-function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
+const asJsonRecord = asZxczJsonRecord;
 
 export function extractZxczStructuredContent(
   result: Readonly<Record<string, unknown>>,
 ): ZxczStructuredContent | undefined {
-  const sc = asJsonRecord(result.structuredContent);
-  if (!sc || typeof sc.success !== "boolean") return undefined;
-  if (sc.error !== null && sc.error !== undefined && typeof sc.error !== "string") {
-    return undefined;
-  }
-  const output = asJsonRecord(sc.output);
-  if (!output) {
-    return {
-      success: sc.success,
-      output: sc.output === undefined || sc.output === null ? {} : { value: sc.output },
-      error: sc.error ?? null,
-    };
-  }
-  return {
-    success: sc.success,
-    output,
-    error: sc.error ?? null,
-  };
+  return decodeZxczStructuredContent(result);
 }
 
 function isErrorFlag(record: Readonly<Record<string, unknown>>): boolean {
@@ -239,58 +208,8 @@ function isControlMcpResultFailure(record: Readonly<Record<string, unknown>>): b
   return hasExplicitFailureFlag(record) || hasNonEmptyErrorField(record);
 }
 
-function classifyOrthogonalJobState(
-  record: Readonly<Record<string, unknown>>,
-): "active" | "terminal" | "invalid" {
-  const recovery = record.server_recovery_state;
-  const terminal = record.terminal;
-  const lifecycle = record.lifecycle;
-  if (recovery !== "none" && recovery !== "recovering") return "invalid";
-  if (recovery === "recovering") {
-    if (terminal === true) return "invalid";
-    if (
-      lifecycle !== undefined &&
-      lifecycle !== null &&
-      (typeof lifecycle !== "string" ||
-        (!ACTIVE_LIFECYCLES.has(lifecycle) && !TERMINAL_LIFECYCLES.has(lifecycle)))
-    ) {
-      return "invalid";
-    }
-    return "active";
-  }
-  if (typeof terminal !== "boolean") return "invalid";
-  if (terminal) {
-    return typeof lifecycle === "string" && TERMINAL_LIFECYCLES.has(lifecycle)
-      ? "terminal"
-      : "invalid";
-  }
-  if (
-    lifecycle === undefined ||
-    lifecycle === null ||
-    (typeof lifecycle === "string" && ACTIVE_LIFECYCLES.has(lifecycle))
-  ) {
-    return "active";
-  }
-  return "invalid";
-}
-
-function classifyStopJobState(
-  output: Readonly<Record<string, unknown>>,
-): "active" | "terminal" | "invalid" {
-  const statusAfter = output.status_after;
-  const terminal = output.terminal;
-  const recovery = output.server_recovery_state;
-  if (recovery === "recovering" || statusAfter === "recovering") {
-    return terminal === true ? "invalid" : "active";
-  }
-  if (typeof terminal !== "boolean" || typeof statusAfter !== "string") {
-    return "invalid";
-  }
-  if (terminal) {
-    return TERMINAL_LIFECYCLES.has(statusAfter) ? "terminal" : "invalid";
-  }
-  return ACTIVE_LIFECYCLES.has(statusAfter) ? "active" : "invalid";
-}
+const classifyOrthogonalJobState = decodeOrthogonalJobState;
+const classifyStopJobState = decodeStopJobState;
 
 function isContinuationPaged(output: Readonly<Record<string, unknown>>): boolean {
   const continuation = asJsonRecord(output.continuation);
