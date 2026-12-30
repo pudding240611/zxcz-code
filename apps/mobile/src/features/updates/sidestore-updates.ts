@@ -193,7 +193,11 @@ export async function checkSideStoreUpdate(options?: {
   try {
     const response = await fetchImpl(config.sourceUrl, {
       cache: "no-store",
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "zxcz-client",
+        "Accept-Language": "en-US",
+      },
       signal: controller.signal,
     });
     if (!response.ok) {

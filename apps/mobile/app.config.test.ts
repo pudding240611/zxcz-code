@@ -111,3 +111,34 @@ it("includes @clerk/expo and omits the compat plugin when EXPO_PUBLIC_CLERK_PUBL
   ).toBe(true);
   expect(config.plugins).not.toContain("./plugins/withAndroidClerkPackagingCompat.cjs");
 });
+
+it("hardens iOS ATS to local networking, disables Expo telemetry, and declares zero-tracking privacy manifests", async () => {
+  const config = await loadConfig("production");
+  expect(process.env.EXPO_NO_TELEMETRY).toBe("1");
+  expect(config.ios?.infoPlist?.NSAppTransportSecurity).toEqual({
+    NSAllowsLocalNetworking: true,
+  });
+  expect(config.ios?.privacyManifests).toEqual({
+    NSPrivacyTracking: false,
+    NSPrivacyTrackingDomains: [],
+    NSPrivacyCollectedDataTypes: [],
+    NSPrivacyAccessedAPITypes: [
+      {
+        NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryUserDefaults",
+        NSPrivacyAccessedAPITypeReasons: ["CA92.1"],
+      },
+      {
+        NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+        NSPrivacyAccessedAPITypeReasons: ["C617.1"],
+      },
+      {
+        NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategorySystemBootTime",
+        NSPrivacyAccessedAPITypeReasons: ["35F9.1"],
+      },
+      {
+        NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryDiskSpace",
+        NSPrivacyAccessedAPITypeReasons: ["E174.1"],
+      },
+    ],
+  });
+});

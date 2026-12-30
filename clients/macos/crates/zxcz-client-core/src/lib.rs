@@ -1878,6 +1878,12 @@ impl ZxczClientCore {
                 message: "attachment data must not be empty".into(),
             });
         }
+        // Defense-in-depth Rust-side metadata stripping before any attachment bytes leave the client.
+        let data = zxcz_media_strip::strip_image_metadata(&data, &mime_type).map_err(|err| {
+            CoreError::InvalidArgument {
+                message: format!("failed to sanitize image attachment: {err}"),
+            }
+        })?;
         let (active_env, handle, auth) = {
             let guard = self.session.lock().map_err(lock_err)?;
             let sess = guard.as_ref().ok_or(CoreError::NotConnected)?;

@@ -179,7 +179,7 @@ final class MacPreferences {
         let timeRaw = defaults.string(forKey: "mac.timestampFormat") ?? MacTimestampFormat.relative.rawValue
         self.timestampFormat = MacTimestampFormat(rawValue: timeRaw) ?? .relative
 
-        self.autoCheckAppUpdates = defaults.object(forKey: "mac.autoCheckAppUpdates") as? Bool ?? true
+        self.autoCheckAppUpdates = defaults.object(forKey: "mac.autoCheckAppUpdates") as? Bool ?? false
         let storedRepo = defaults.string(forKey: "mac.updateGitHubRepo")?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.updateGitHubRepo = (storedRepo?.isEmpty == false ? storedRepo! : "pudding240611/zxcz-code")
     }
@@ -199,7 +199,7 @@ final class MacPreferences {
         followUpBehavior = .steer
         toolCallVisibility = .showAll
         timestampFormat = .relative
-        autoCheckAppUpdates = true
+        autoCheckAppUpdates = false
         updateGitHubRepo = "pudding240611/zxcz-code"
     }
 }

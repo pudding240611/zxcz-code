@@ -273,7 +273,11 @@ async function uploadFileBytes(
     }
     const { headers, hasGatewayHeaders } = mergeSameOriginHeaders(
       url,
-      { "Content-Type": composerAttachmentWireMimeType(attachment) },
+      {
+        "Content-Type": composerAttachmentWireMimeType(attachment),
+        "User-Agent": "zxcz-client",
+        "Accept-Language": "en-US",
+      },
       environmentId,
     );
     let status: number;

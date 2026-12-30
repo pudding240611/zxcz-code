@@ -350,7 +350,7 @@ describe("HEIC attachment preparation", () => {
     expect(result.ok && result.file.name).toBe("IMG_1234.jpg");
     expect(result.ok && result.file.type).toBe("image/jpeg");
     expect(result.ok && result.file.size).toBe(4);
-    expect(result.ok && result.file.lastModified).toBe(123);
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(result.ok && result.recompressed).toBe(true);
   });
 
@@ -439,17 +439,24 @@ describe("attachment max edge", () => {
   function stubDecoder(bitmapSize: { width: number; height: number }) {
     const decode = vi.fn(async () => ({ ...bitmapSize, close: vi.fn() }));
     const canvases: Array<{ width: number; height: number }> = [];
+    const createdCanvases: Array<{ width: number; height: number }> = [];
+    const contextOptions: Array<unknown> = [];
     const encodes: Array<{ type: string; quality: number }> = [];
     const fillRect = vi.fn();
     vi.stubGlobal("createImageBitmap", decode);
     vi.stubGlobal(
       "OffscreenCanvas",
       class {
-        constructor(width: number, height: number) {
+        constructor(
+          public width: number,
+          public height: number,
+        ) {
           canvases.push({ width, height });
+          createdCanvases.push(this);
         }
-        getContext() {
-          return { fillRect, drawImage: vi.fn() };
+        getContext(_type: string, options?: unknown) {
+          contextOptions.push(options);
+          return { fillStyle: "", fillRect, drawImage: vi.fn() };
         }
         async convertToBlob(options: { type: string; quality: number }) {
           encodes.push(options);
@@ -457,52 +464,99 @@ describe("attachment max edge", () => {
         }
       },
     );
-    return { decode, canvases, encodes, fillRect };
+    return { decode, canvases, createdCanvases, contextOptions, encodes, fillRect };
   }
 
   it("scales a large PNG screenshot under the byte cap to 2000px and keeps it a PNG", async () => {
-    const { decode, canvases, encodes, fillRect } = stubDecoder({ width: 3024, height: 1964 });
+    const { decode, canvases, createdCanvases, contextOptions, encodes, fillRect } = stubDecoder({
+      width: 3024,
+      height: 1964,
+    });
     const original = image(pngHeader(3024, 1964), "shot.png", "image/png");
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
     expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
     expect(canvases).toEqual([{ width: 2000, height: 1299 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
     expect(encodes.map(({ type }) => type)).toEqual(["image/png"]);
     expect(fillRect).not.toHaveBeenCalled();
     expect(result.ok && result.recompressed).toBe(true);
     expect(result.ok && result.imageSize).toEqual({ width: 2000, height: 1299 });
     expect(result.ok && result.file.name).toBe("shot.png");
     expect(result.ok && result.file.type).toBe("image/png");
+    expect(result.ok && result.file.lastModified).toBe(0);
   });
 
   it("scales a rotated JPEG by its displayed size and keeps it a JPEG", async () => {
-    const { canvases, encodes } = stubDecoder({ width: 3024, height: 4032 });
+    const { canvases, createdCanvases, contextOptions, encodes } = stubDecoder({
+      width: 3024,
+      height: 4032,
+    });
     const original = image(jpegHeader(4032, 3024), "photo.jpg", "image/jpeg");
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
     expect(canvases).toEqual([{ width: 1500, height: 2000 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
     expect(encodes).toEqual([{ type: "image/jpeg", quality: 0.92 }]);
     expect(result.ok && result.file.type).toBe("image/jpeg");
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
   });
 
-  it.each([
-    { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" },
-    {
-      label: "a 3000px GIF",
-      header: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0xb8, 0x0b, 0x10, 0x04],
-      type: "image/gif",
-    },
-  ])("passes $label through without decoding it", async ({ header, type }) => {
-    const { decode } = stubDecoder({ width: 3000, height: 1040 });
-    const original = image(header, "image", type);
+  it("forces sRGB canvas re-encoding for static images already within the max edge", async () => {
+    const { decode, canvases, createdCanvases, contextOptions, encodes } = stubDecoder({
+      width: 1200,
+      height: 800,
+    });
+    const original = new File(
+      [new Uint8Array([...pngHeader(1200, 800), ...new Uint8Array(2048).fill(7)])],
+      "small.png",
+      { type: "image/png", lastModified: 1_700_000_000_000 },
+    );
 
     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
-    expect(result.ok && result.file).toBe(original);
+    expect(decode).toHaveBeenCalledExactlyOnceWith(original, { imageOrientation: "from-image" });
+    expect(canvases).toEqual([{ width: 1200, height: 800 }]);
+    expect(contextOptions).toEqual([{ colorSpace: "srgb" }]);
+    expect(createdCanvases.every((canvas) => canvas.width === 0 && canvas.height === 0)).toBe(true);
+    expect(encodes.map(({ type }) => type)).toEqual(["image/png"]);
+    expect(result.ok && result.recompressed).toBe(true);
+    expect(result.ok && result.file.lastModified).toBe(0);
+    expect(result.ok && result.imageSize).toEqual({ width: 1200, height: 800 });
+  });
+
+  it("passes animated GIFs through without canvas decode while zeroing lastModified", async () => {
+    const { decode } = stubDecoder({ width: 3000, height: 1040 });
+    const original = new File(
+      [
+        new Uint8Array([
+          0x47,
+          0x49,
+          0x46,
+          0x38,
+          0x39,
+          0x61,
+          0xb8,
+          0x0b,
+          0x10,
+          0x04,
+          ...new Uint8Array(2048).fill(7),
+        ]),
+      ],
+      "anim.gif",
+      { type: "image/gif", lastModified: 1_700_000_000_000 },
+    );
+
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
+
     expect(result.ok && result.recompressed).toBe(false);
+    expect(result.ok && result.file.type).toBe("image/gif");
+    expect(result.ok && result.file.lastModified).toBe(0);
     expect(decode).not.toHaveBeenCalled();
   });
 });

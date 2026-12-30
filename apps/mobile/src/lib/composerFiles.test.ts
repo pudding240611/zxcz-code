@@ -486,6 +486,8 @@ describe("composer file attachments", () => {
         expect.objectContaining({
           mediaTypes: ["images", "videos"],
           shouldDownloadFromNetwork: true,
+          preferredAssetRepresentationMode: "automatic",
+          videoExportPreset: 2,
         }),
       );
       expect(result).toEqual({
